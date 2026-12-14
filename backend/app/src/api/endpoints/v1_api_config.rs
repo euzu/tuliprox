@@ -439,7 +439,14 @@ async fn validate_sources_against_persisted_config(
         .inputs
         .iter()
         .map(|dto| {
+            // The validation copy resolves env references with the
+            // same resolver the file readers use, so a placeholder
+            // selection matches the directory it names on load. The
+            // dto that gets saved keeps the placeholder.
             let mut dto = dto.clone();
+            for name in &mut dto.directories {
+                *name = tuliprox_core::utils::resolve_env_var(name);
+            }
             dto.normalize_directories();
             Arc::new(tuliprox_core::model::ConfigInput::from(&dto))
         })
@@ -2580,6 +2587,77 @@ mod tests {
             .expect("a missing config file keeps the live fallback");
         std::env::remove_var("TULIPROX_TEST_CR6_SOURCES_DIR");
         let _ = sources_file;
+    }
+
+    #[tokio::test]
+    async fn save_config_sources_resolves_env_in_incoming_selection() {
+        use shared::model::{
+            ConfigInputDto, InputType, LibraryConfigDto, LibraryContentType, LibraryScanDirectoryDto, SourcesConfigDto,
+        };
+
+        std::env::set_var("TULIPROX_TEST_CR9_DIR", "jazz");
+        let temp = tempfile::tempdir().unwrap();
+        let media = temp.path().join("media");
+        tokio::fs::create_dir_all(&media).await.unwrap();
+        let config_file = temp.path().join("config.yml");
+        let directory = LibraryScanDirectoryDto {
+            path: media.to_string_lossy().into_owned(),
+            name: "jazz".to_string(),
+            content_type: LibraryContentType::Music,
+            ..LibraryScanDirectoryDto::default()
+        };
+        let live_library = crate::model::LibraryConfig::from(&LibraryConfigDto {
+            enabled: true,
+            scan_directories: vec![directory.clone()],
+            ..LibraryConfigDto::default()
+        });
+        let config = crate::model::Config {
+            backup_dir: Some(temp.path().join("backup").to_string_lossy().into_owned()),
+            library: Some(live_library),
+            ..Default::default()
+        };
+        let app = crate::api::model::create_test_app_state(config);
+        let mut paths = app.app_config.paths.load_full().as_ref().clone();
+        paths.home_path = temp.path().to_string_lossy().into_owned();
+        paths.config_path.clone_from(&paths.home_path);
+        paths.storage_path.clone_from(&paths.home_path);
+        paths.config_file_path = config_file.to_string_lossy().into_owned();
+        app.app_config.paths.store(Arc::new(paths));
+
+        let persisted_dto = ConfigDto {
+            backup_dir: Some(temp.path().join("backup").to_string_lossy().into_owned()),
+            library: Some(LibraryConfigDto {
+                enabled: true,
+                scan_directories: vec![directory],
+                ..LibraryConfigDto::default()
+            }),
+            ..ConfigDto::default()
+        };
+        tokio::fs::write(&config_file, serde_saphyr::to_string(&persisted_dto).unwrap()).await.unwrap();
+
+        // The incoming selection carries an env placeholder, as a
+        // hand-written source.yml can. Validation resolves it in the
+        // copy it checks; the saved dto keeps the placeholder.
+        let sources = SourcesConfigDto {
+            inputs: vec![ConfigInputDto {
+                name: Arc::from("musicin"),
+                input_type: InputType::MusicLibrary,
+                directories: vec![" ${env:TULIPROX_TEST_CR9_DIR} ".to_string()],
+                ..ConfigInputDto::default()
+            }],
+            ..SourcesConfigDto::default()
+        };
+        super::validate_sources_against_persisted_config(&app, &sources)
+            .await
+            .expect("the resolved selection matches the configured directory");
+        assert_eq!(sources.inputs[0].directories, vec![" ${env:TULIPROX_TEST_CR9_DIR} ".to_string()]);
+
+        std::env::set_var("TULIPROX_TEST_CR9_DIR", "other");
+        let err = super::validate_sources_against_persisted_config(&app, &sources)
+            .await
+            .expect_err("a selection resolving elsewhere stays rejected");
+        assert!(err.to_string().contains("unknown library directory 'other'"), "{err}");
+        std::env::remove_var("TULIPROX_TEST_CR9_DIR");
     }
 
     #[tokio::test]

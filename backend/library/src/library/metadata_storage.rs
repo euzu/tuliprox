@@ -191,11 +191,26 @@ impl MetadataStorage {
             Err(err) => return Err(err),
         }
 
-        let cached_entries = self.load_all().await?;
-
+        // The unlink above is the delete. The reference listing
+        // only decides which thumbnails leave with the row: a row
+        // without references needs no listing, and a listing that
+        // fails keeps the thumbnails instead of failing the delete.
         if let Some(entry) = entry {
-            for thumbnail_id in referenced_thumbnail_ids_for_entry(&entry) {
-                self.delete_unreferenced_thumbnail(thumbnail_id.as_str(), Some(&cached_entries)).await;
+            let thumbnail_ids = referenced_thumbnail_ids_for_entry(&entry);
+            if !thumbnail_ids.is_empty() {
+                match self.load_all().await {
+                    Ok(cached_entries) => {
+                        for thumbnail_id in &thumbnail_ids {
+                            self.delete_unreferenced_thumbnail(thumbnail_id.as_str(), Some(&cached_entries)).await;
+                        }
+                    }
+                    Err(err) => {
+                        warn!(
+                            "Failed to load catalog entries after deleting {}: {err}; keeping its thumbnails",
+                            entry.file_path
+                        );
+                    }
+                }
             }
         }
 
@@ -797,6 +812,70 @@ mod tests {
             .delete_by_uuid("00000000-0000-4000-8000-000000000000")
             .await
             .expect("deleting a missing row stays a success");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_delete_by_uuid_without_thumbnail_refs_skips_listing() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let storage = MetadataStorage::new(dir.path().to_path_buf());
+        storage.initialize().await.unwrap();
+        let entry = MetadataCacheEntry::new(
+            "/test/movie.mp4".to_string(),
+            1024,
+            1_234_567_890,
+            MediaMetadata::Movie(MovieMetadata::default()),
+        );
+        storage.store(&entry).await.unwrap();
+        let library_dir = dir.path().join(LIBRARY_PATH);
+
+        // Write+execute without read: the unlink succeeds, a listing
+        // fails. A row without thumbnail references needs no listing,
+        // so the delete still reports success.
+        std::fs::set_permissions(&library_dir, std::fs::Permissions::from_mode(0o300)).unwrap();
+        if std::fs::read_dir(&library_dir).is_ok() {
+            std::fs::set_permissions(&library_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+            return;
+        }
+        let result = storage.delete_by_uuid(&entry.uuid).await;
+        std::fs::set_permissions(&library_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(result.is_ok(), "no listing runs for a row without thumbnail references: {result:?}");
+        assert!(storage.load_by_uuid(&entry.uuid).await.is_none());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_delete_by_uuid_keeps_thumbnails_when_listing_fails() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let storage = MetadataStorage::new(dir.path().to_path_buf());
+        storage.initialize().await.unwrap();
+        let mut entry = MetadataCacheEntry::new(
+            "/test/movie.mp4".to_string(),
+            1024,
+            1_234_567_890,
+            MediaMetadata::Movie(MovieMetadata::default()),
+        );
+        entry.thumbnail_hash = Some("thumb-keep-me".to_string());
+        storage.store(&entry).await.unwrap();
+        storage.store_thumbnail("thumb-keep-me", b"jpeg").await.unwrap();
+        let library_dir = dir.path().join(LIBRARY_PATH);
+
+        // The unlink succeeds but the reference listing fails: the
+        // delete reports success and the thumbnail stays.
+        std::fs::set_permissions(&library_dir, std::fs::Permissions::from_mode(0o300)).unwrap();
+        if std::fs::read_dir(&library_dir).is_ok() {
+            std::fs::set_permissions(&library_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+            return;
+        }
+        let result = storage.delete_by_uuid(&entry.uuid).await;
+        std::fs::set_permissions(&library_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(result.is_ok(), "a failed reference listing does not fail a completed unlink: {result:?}");
+        assert!(storage.load_by_uuid(&entry.uuid).await.is_none());
+        assert!(storage.has_thumbnail("thumb-keep-me").await);
     }
 
     #[tokio::test]

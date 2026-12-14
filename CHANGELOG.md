@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- **Library scans and config saves stay exact after a reclassification.** A sources save now resolves `${env:...}`
+  references in the incoming `directories` selection before validating it (the saved file keeps the placeholder), so
+  a selection that names a configured directory through an env variable is accepted. In a library scan, a file path
+  that a retained series row and a track or movie row share now continues the row of the kind the scan builds,
+  instead of writing a new row on every scan; a series row whose episodes all became tracks leaves only when video
+  is consumed for its directory in that scan, so a music-only scan keeps it until a video consumer runs. Deleting a
+  catalog row reports only unlink failures: when the deleted row has thumbnail references the scan keeps them if
+  the reference listing fails, and skips the listing when it has none.
+
 - **Library scans reclassify a directory once after a classification change and freeze it after a failed listing.**
   Each scan directory stores a fingerprint of the extension lists and its `content_type`; when the fingerprint
   changes, the next scan re-derives every file of that directory under the current lists instead of dropping its
