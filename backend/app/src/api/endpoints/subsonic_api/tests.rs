@@ -143,10 +143,11 @@ fn test_state_with_storage(
     state
 }
 
-/// Removes alice from the configured accounts, runs the orphan
-/// cleanup, and adds her back as a legacy account with a fresh
-/// incarnation. Stands in for a delete plus recreate of the account.
-async fn recreate_alice(state: &Arc<crate::api::model::AppState>) {
+/// Removes alice from the configured accounts (the sync retires
+/// her legacy state file) and adds her back as a legacy account
+/// with a fresh incarnation. Stands in for a delete plus recreate
+/// of the account.
+fn recreate_alice(state: &Arc<crate::api::model::AppState>) {
     state.subsonic_users.seed_accounts_for_test(&[
         ("bob", None),
         ("carol", None),
@@ -156,7 +157,6 @@ async fn recreate_alice(state: &Arc<crate::api::model::AppState>) {
         ("grace", None),
         ("mallory", None),
     ]);
-    state.subsonic_users.cleanup_orphans().await;
     state.subsonic_users.seed_accounts_for_test(&[
         ("alice", None),
         ("bob", None),
@@ -2554,7 +2554,7 @@ async fn scrobble_keeps_the_epoch_captured_at_authentication() {
         super::auth::authenticate(&state, &params, "127.0.0.1", &config, super::auth::AuthKind::Authenticated)
             .expect("alice authenticates");
     let epoch_at_auth = state.subsonic_users.epoch("alice");
-    recreate_alice(&state).await;
+    recreate_alice(&state);
     let addr: std::net::SocketAddr = "127.0.0.1:12345".parse().expect("socket addr");
     let make_request = |params: super::params::SubsonicParams| {
         let index = state.music_index.load();
@@ -2608,7 +2608,7 @@ async fn user_state_writes_keep_the_epoch_captured_at_authentication() {
     let auth_user =
         super::auth::authenticate(&state, &params, "127.0.0.1", &config, super::auth::AuthKind::Authenticated)
             .expect("alice authenticates");
-    recreate_alice(&state).await;
+    recreate_alice(&state);
     let addr: std::net::SocketAddr = "127.0.0.1:12345".parse().expect("socket addr");
     let make_request = |extra: &str| {
         let index = state.music_index.load();
@@ -2773,7 +2773,7 @@ async fn now_playing_annotations_stay_with_the_entry_incarnation() {
     assert_eq!(entry["userRating"], 5, "alice sees her own rating on her entry: {entry}");
     assert_eq!(entry["playCount"], 1, "alice sees her play count on her entry: {entry}");
 
-    recreate_alice(&state).await;
+    recreate_alice(&state);
     let (_, body) =
         call(&state, Method::GET, &format!("/rest/scrobble?f=json&id={beta}&submission=false&c=PhoneApp&{auth}"), None)
             .await;
@@ -2797,7 +2797,7 @@ async fn stale_epoch_reads_do_not_leak_recreated_user_state() {
     let auth_user =
         super::auth::authenticate(&state, &params, "127.0.0.1", &config, super::auth::AuthKind::Authenticated)
             .expect("alice authenticates");
-    recreate_alice(&state).await;
+    recreate_alice(&state);
     // The recreated alice stores private state through fresh sign-ins.
     for uri in [
         format!("/rest/setRating?f=json&id={alpha}&rating=5&{auth}"),
@@ -2923,7 +2923,7 @@ async fn get_playlists_fails_when_the_account_is_deleted_mid_call() {
         tokio::time::sleep(std::time::Duration::from_millis(2)).await;
     }
     assert_eq!(hold.entered_count(), 2, "the handler reached the gate after the own-state read");
-    recreate_alice(&state).await;
+    recreate_alice(&state);
     hold.release();
     let mut completed = None;
     for _ in 0..1000 {
@@ -3576,7 +3576,14 @@ async fn listings_show_only_configured_accounts() {
     assert!(body.contains("pl-alice"), "configured owner playlist lists: {body}");
     assert!(!body.contains("pl-ghost"), "unconfigured owner playlist stays out: {body}");
     let ghost_file = users_dir.join(format!("{}.json", hex::encode(blake3::hash(b"ghost").as_bytes())));
-    assert!(ghost_file.exists(), "the ghost file stays on disk until orphan cleanup runs");
+    assert!(!ghost_file.exists(), "the removed legacy ghost file moved aside");
+    let retired: Vec<std::path::PathBuf> = std::fs::read_dir(&users_dir)
+        .expect("users dir")
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| path.to_string_lossy().contains(".retired-"))
+        .collect();
+    assert_eq!(retired.len(), 1, "the ghost state remains on disk under its retired name: {retired:?}");
     let alice = auth_query("alice", "musicpass");
     let (_, body) = call(&state, Method::GET, &format!("/rest/getNowPlaying?f=json&{alice}"), None).await;
     assert!(payload_of(&body)["nowPlaying"].get("entry").is_none(), "unconfigured owner never shows: {body}");
@@ -3888,6 +3895,44 @@ async fn duplicate_api_key_is_rejected_not_first_match() {
     assert!(state.app_config.api_proxy.load_full().is_some(), "the startup publish stores the config");
     let (_, body) = call(&state, Method::GET, "/rest/ping?f=json&apiKey=musicpass", None).await;
     assert_eq!(error_code(&body), 44);
+}
+
+#[tokio::test]
+async fn duplicate_music_id_blocks_music_auth_for_both_accounts_only() {
+    let state = test_state(true, false);
+    let mut alice = user("alice", "alicepass", Some("musicpass"), true);
+    alice.music_id = Some("shared-id".to_string());
+    let mut mallory = user("mallory", "mallorypass", Some("mallorymusic"), true);
+    mallory.music_id = Some(" shared-id ".to_string());
+    let dto = ApiProxyConfigDto {
+        user: vec![TargetUserDto {
+            target: "main".to_string(),
+            credentials: vec![alice, mallory, user("bob", "bobpass", None, true)],
+        }],
+        ..Default::default()
+    };
+    let mut api_proxy = ApiProxyConfig::from(&dto);
+    for target_user in &mut api_proxy.user {
+        for credentials in &mut target_user.credentials {
+            Arc::make_mut(credentials).resolve_plan(&std::collections::HashMap::new());
+        }
+    }
+    state.app_config.set_api_proxy_at_startup(api_proxy).expect("startup tolerates an existing duplicate music id");
+    state.subsonic_users.seed_accounts_for_test(&[
+        ("alice", Some("shared-id")),
+        ("mallory", Some("shared-id")),
+        ("bob", None),
+    ]);
+
+    let (_, body) =
+        call(&state, Method::GET, &format!("/rest/ping?f=json&{}", auth_query("alice", "musicpass")), None).await;
+    assert_eq!(error_code(&body), 50, "alice has no music access while the id collides: {body}");
+    let (_, body) =
+        call(&state, Method::GET, &format!("/rest/ping?f=json&{}", auth_query("mallory", "mallorymusic")), None).await;
+    assert_eq!(error_code(&body), 50, "mallory has no music access while the id collides: {body}");
+    let (_, body) =
+        call(&state, Method::GET, &format!("/rest/ping?f=json&{}", auth_query("bob", "bobpass")), None).await;
+    assert_eq!(status_field(&body), "ok", "an unrelated account keeps its music access: {body}");
 }
 
 #[tokio::test]

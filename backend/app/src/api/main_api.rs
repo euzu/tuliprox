@@ -535,10 +535,9 @@ async fn create_shared_data(
     )));
 
     // Startup syncs the published accounts into the music state
-    // store before anyone can authenticate, then deletes state files
-    // no configured account references.
+    // store before anyone can authenticate. State files of accounts
+    // that are not published stay on disk untouched.
     app_state.subsonic_users.sync_from_config(app_config);
-    app_state.subsonic_users.cleanup_orphans().await;
 
     Ok((app_state, lanes.system_binding))
 }

@@ -15,7 +15,7 @@ use crate::{
         NetworkAccessDecision,
     },
 };
-use log::warn;
+use log::{error, warn};
 use md5::Digest;
 use shared::utils::sanitize_sensitive_info;
 use std::sync::Arc;
@@ -204,6 +204,14 @@ fn authorize(
         return Err(SubsonicError::not_authorized());
     };
     let key = user.music_state_key();
+    if let Some(usernames) = state.subsonic_users.blocked_usernames_for_key(&key) {
+        error!(
+            "Subsonic access denied for '{}': users {} share the music state key '{key}'",
+            sanitize_sensitive_info(&user.username),
+            usernames.join(", ")
+        );
+        return Err(SubsonicError::not_authorized());
+    }
     let epoch = state.subsonic_users.epoch(&key);
     Ok(SubsonicUser { username: user.username.clone(), credentials: user, target, key, epoch })
 }

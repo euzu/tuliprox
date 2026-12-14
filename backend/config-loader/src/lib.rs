@@ -170,17 +170,22 @@ fn duplicate_music_password_username(users: &[TargetUser]) -> Option<String> {
     None
 }
 
-/// First username of a duplicated explicit music id in the candidate,
-/// in encounter order.
-fn duplicate_music_id_username(users: &[TargetUser]) -> Option<String> {
-    let mut ids: HashSet<&str> = HashSet::new();
+/// First username whose effective music state key another account
+/// already carries in the candidate, in encounter order. The key
+/// is the namespaced music id when set, the username otherwise.
+fn duplicate_music_key_username(users: &[TargetUser]) -> Option<String> {
+    let duplicates = tuliprox_core::model::duplicate_music_state_keys(users);
+    if duplicates.is_empty() {
+        return None;
+    }
+    let mut seen: HashSet<String> = HashSet::new();
     for target_user in users {
         for user in &target_user.credentials {
-            if let Some(music_id) = user.music_id.as_deref().map(str::trim).filter(|value| !value.is_empty()) {
-                if !ids.insert(music_id) {
-                    return Some(user.username.clone());
-                }
+            let key = user.music_state_key();
+            if duplicates.contains_key(&key) && !seen.insert(key.clone()) {
+                return Some(user.username.clone());
             }
+            seen.insert(key);
         }
     }
     None
@@ -229,12 +234,19 @@ async fn read_api_proxy_config_inner(
                     "Non unique subsonic_password found for user {username}"
                 )));
             }
-            if let Some(username) = duplicate_music_id_username(&candidate) {
+            if let Some(username) = duplicate_music_key_username(&candidate) {
                 return Err(TuliproxError::ConfigApiProxy(format!("Non unique music_id found for user {username}")));
             }
         }
         apply_authoritative_plans(config, &mut api_proxy, resolve_env).await;
-        migrate_api_user_loaded(&mut api_proxy, config, &mut errors, &stored_users, candidate).await;
+        let complete = migrate_api_user_loaded(&mut api_proxy, config, &mut errors, &stored_users, candidate).await;
+        // Startup only: a strict reload never assigns ids, so a
+        // hand-written account added later keeps its legacy key
+        // until the next restart. An incomplete list (unreadable
+        // user DB, failed merge) skips the migration entirely.
+        if allow_duplicate_subsonic_passwords && complete {
+            migrate_music_ids(config, &mut api_proxy).await;
+        }
         if !errors.is_empty() {
             for error in errors {
                 error!("{error}");
@@ -1536,9 +1548,6 @@ async fn backfill_output_clusters_to_file(api_proxy: &ApiProxyConfig, cfg: &AppC
 /// # Panics
 pub async fn migrate_api_user(api_proxy: &mut ApiProxyConfig, cfg: &AppConfig, errors: &mut Vec<String>) {
     let stored_users = read_stored_users(cfg).await;
-    // A failed DB load leaves the DB accounts out of the list, so
-    // music state cleanup must not treat the rest as every account.
-    api_proxy.accounts_complete = stored_users.load_error.is_none();
     if let Some(message) = &stored_users.load_error {
         errors.push(message.clone());
         return;
@@ -1549,21 +1558,20 @@ pub async fn migrate_api_user(api_proxy: &mut ApiProxyConfig, cfg: &AppConfig, e
 
 /// Persists the merged candidate built from the one DB read of this
 /// call. Strict reads validated the candidate before any write, so
-/// this only moves credentials between the stores.
+/// this only moves credentials between the stores. Returns whether
+/// the published list holds every configured account: a failed DB
+/// load and a failed merge fallback (DB users only) do not.
 async fn migrate_api_user_loaded(
     api_proxy: &mut ApiProxyConfig,
     cfg: &AppConfig,
     errors: &mut Vec<String>,
     stored_users: &StoredUsers,
     candidate: Vec<TargetUser>,
-) {
+) -> bool {
     // A failed DB load was already logged. The file users stay in
     // memory and no store is rewritten on top of an unreadable DB.
-    // The published list is incomplete then, so music state cleanup
-    // keeps every state file while it is synced from this config.
-    api_proxy.accounts_complete = stored_users.load_error.is_none();
     if stored_users.load_error.is_some() {
-        return;
+        return false;
     }
     let paths = ArcSwap::load(&cfg.paths);
     let api_proxy_file = paths.api_proxy_file_path.as_str();
@@ -1576,7 +1584,7 @@ async fn migrate_api_user_loaded(
                 let mut users = stored_users.users.clone();
                 api_proxy.resolve_target_users(&mut users);
                 api_proxy.user = users;
-                return;
+                return false;
             }
             let config = ArcSwap::load(&cfg.config);
             let backup_dir = config.get_backup_dir();
@@ -1618,6 +1626,107 @@ async fn migrate_api_user_loaded(
                 }
                 Err(err) => errors.push(err),
             }
+        }
+    }
+    true
+}
+
+/// Startup id migration: every account without a music id gets a
+/// generated one, persisted to the store that owns the account
+/// (`api-proxy.yml`, or the user DB while `use_user_db` is on).
+/// Only after the persist succeeded are the legacy username-keyed
+/// state files renamed to the id-keyed paths, and only into paths
+/// that do not exist yet. A persist failure only logs: the affected
+/// accounts keep their legacy key for this run and the migration
+/// retries at the next startup. The caller runs this only when the
+/// startup account list is complete; hand-written accounts added
+/// later keep the legacy key until the next restart assigns theirs.
+async fn migrate_music_ids(cfg: &AppConfig, api_proxy: &mut ApiProxyConfig) {
+    use tuliprox_core::model::{generate_music_id, music_state_key_for, music_state_stem};
+
+    let mut taken: HashSet<String> = HashSet::new();
+    for target_user in &api_proxy.user {
+        for user in &target_user.credentials {
+            if let Some(music_id) = user.normalized_music_id() {
+                taken.insert(music_id);
+            }
+        }
+    }
+    // (username, legacy key, new key) per account that needs an id.
+    let mut planned: Vec<(String, String, String)> = Vec::new();
+    for target_user in &mut api_proxy.user {
+        for user in &mut target_user.credentials {
+            if user.normalized_music_id().is_some() {
+                continue;
+            }
+            let mut music_id = generate_music_id();
+            while !taken.insert(music_id.clone()) {
+                music_id = generate_music_id();
+            }
+            let legacy_key = user.username.clone();
+            let new_key = music_state_key_for(&user.username, Some(&music_id));
+            Arc::make_mut(user).music_id = Some(music_id);
+            planned.push((user.username.clone(), legacy_key, new_key));
+        }
+    }
+    if planned.is_empty() {
+        return;
+    }
+    let usernames: Vec<&str> = planned.iter().map(|(username, _, _)| username.as_str()).collect();
+    let persist_result = if api_proxy.use_user_db {
+        tuliprox_repository::store_api_user(cfg, &api_proxy.user).await.map(|_| ()).map_err(|err| err.to_string())
+    } else {
+        let paths = ArcSwap::load(&cfg.paths);
+        let api_proxy_file = paths.api_proxy_file_path.clone();
+        let config = ArcSwap::load(&cfg.config);
+        let backup_dir = config.get_backup_dir();
+        let dto = ApiProxyConfigDto::from(&*api_proxy);
+        let _lock = cfg.file_locks.write_lock(Path::new(&api_proxy_file)).await;
+        save_api_proxy(&api_proxy_file, backup_dir.as_ref(), &dto).await.map_err(|err| err.to_string())
+    };
+    if let Err(err) = persist_result {
+        error!(
+            "Music id migration could not persist for user(s) {}; they keep their legacy state key this run: {err}",
+            usernames.join(", ")
+        );
+        for target_user in &mut api_proxy.user {
+            for user in &mut target_user.credentials {
+                if planned.iter().any(|(username, _, _)| username == &user.username) {
+                    Arc::make_mut(user).music_id = None;
+                }
+            }
+        }
+        return;
+    }
+    info!("Assigned music ids to user(s) {}", usernames.join(", "));
+    let users_dir = cfg.resolve_storage_dir().join("subsonic").join("users");
+    for (username, legacy_key, new_key) in &planned {
+        rename_legacy_state_files(&users_dir, &music_state_stem(legacy_key), &music_state_stem(new_key), username);
+    }
+}
+
+/// Renames one legacy state file and its sidecars to the id-keyed
+/// names of the migrated account. An existing target name is never
+/// overwritten. Best effort: failures only log.
+fn rename_legacy_state_files(users_dir: &Path, legacy_stem: &str, new_stem: &str, username: &str) {
+    let legacy_prefix = format!("{legacy_stem}.json");
+    let Ok(entries) = std::fs::read_dir(users_dir) else { return };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name != legacy_prefix && !name.starts_with(&format!("{legacy_prefix}.")) {
+            continue;
+        }
+        let target_name = format!("{}{}", new_stem, &name[legacy_stem.len()..]);
+        let target = users_dir.join(&target_name);
+        if target.exists() {
+            continue;
+        }
+        if let Err(err) = std::fs::rename(entry.path(), &target) {
+            warn!(
+                "Could not move music state of {username} from {} to {}: {err}",
+                entry.path().display(),
+                target.display()
+            );
         }
     }
 }
@@ -2441,11 +2550,14 @@ plans:
         assert_eq!(api_proxy.user.len(), 1);
         assert_eq!(api_proxy.user[0].credentials.len(), 1);
         assert_eq!(api_proxy.user[0].credentials[0].username, "alice");
-        assert!(!api_proxy.accounts_complete, "a failed user db load marks the account list incomplete");
+        assert_eq!(
+            api_proxy.user[0].credentials[0].music_id, None,
+            "an incomplete startup list skips the music id migration"
+        );
     }
 
     #[tokio::test]
-    async fn startup_read_with_readable_user_db_marks_accounts_complete() {
+    async fn startup_read_with_readable_user_db_assigns_music_ids() {
         let dir = tempdir().expect("temp dir");
         let (_proxy_path, app_config) = seed_proxy_and_sources(dir.path(), ALICE_YAML).await;
         let db_users = vec![tuliprox_core::model::TargetUser {
@@ -2457,13 +2569,152 @@ plans:
         let result = super::read_api_proxy_config_at_startup(&app_config, true).await;
 
         let api_proxy = result.expect("startup read").expect("api proxy found");
-        assert!(api_proxy.accounts_complete, "a readable user db keeps the account list complete");
         let usernames: Vec<String> = api_proxy
             .user
             .iter()
             .flat_map(|target| target.credentials.iter().map(|cred| cred.username.clone()))
             .collect();
         assert_eq!(usernames, vec!["alice".to_string(), "mallory".to_string()]);
+        let music_ids: Vec<String> = api_proxy
+            .user
+            .iter()
+            .flat_map(|target| target.credentials.iter())
+            .map(|cred| cred.music_id.clone().expect("a complete startup list assigns music ids"))
+            .collect();
+        assert_eq!(music_ids.len(), 2);
+        assert!(music_ids.iter().all(|id| id.len() == 32), "generated ids are 128 bit hex: {music_ids:?}");
+        assert_ne!(music_ids[0], music_ids[1], "each account gets its own id");
+    }
+
+    fn state_file_path(storage: &Path, key: &str) -> std::path::PathBuf {
+        let stem = tuliprox_core::model::music_state_stem(key);
+        storage.join("subsonic").join("users").join(format!("{stem}.json"))
+    }
+
+    fn set_storage_path(app_config: &tuliprox_core::model::AppConfig, storage: &Path) {
+        let mut paths = (**app_config.paths.load()).clone();
+        paths.storage_path = storage.to_string_lossy().into_owned();
+        app_config.paths.store(std::sync::Arc::new(paths));
+    }
+
+    #[tokio::test]
+    async fn startup_migration_persists_yaml_id_and_moves_legacy_state_file() {
+        let dir = tempdir().expect("temp dir");
+        let storage = dir.path().join("storage");
+        let legacy = state_file_path(&storage, "alice");
+        std::fs::create_dir_all(legacy.parent().expect("users dir")).expect("users dir");
+        std::fs::write(&legacy, "{\"starred\":{}}").expect("legacy state file");
+        let mut sidecar_name = legacy.clone().into_os_string();
+        sidecar_name.push(".corrupt-1");
+        let legacy_sidecar = std::path::PathBuf::from(sidecar_name);
+        std::fs::write(&legacy_sidecar, "evidence").expect("legacy sidecar");
+
+        let (proxy_path, app_config) = seed_proxy_and_sources(dir.path(), ALICE_YAML).await;
+        set_storage_path(&app_config, &storage);
+
+        let api_proxy = super::read_api_proxy_config_at_startup(&app_config, true)
+            .await
+            .expect("startup read")
+            .expect("api proxy found");
+        let alice = &api_proxy.user[0].credentials[0];
+        let music_id = alice.music_id.clone().expect("startup migration assigns the id");
+        assert_eq!(music_id.len(), 32);
+
+        let yaml_after = tokio::fs::read_to_string(&proxy_path).await.expect("api-proxy.yml");
+        assert!(yaml_after.contains(&music_id), "the id is persisted to api-proxy.yml: {yaml_after}");
+        assert!(!legacy.exists(), "the legacy file moved to the id-keyed path");
+        assert!(!legacy_sidecar.exists(), "the legacy sidecar moved with the file");
+        let moved = state_file_path(&storage, &format!("music:{music_id}"));
+        assert_eq!(std::fs::read(&moved).expect("moved state file"), b"{\"starred\":{}}");
+        let mut moved_sidecar_name = moved.clone().into_os_string();
+        moved_sidecar_name.push(".corrupt-1");
+        assert_eq!(std::fs::read(moved_sidecar_name).expect("moved sidecar"), b"evidence");
+    }
+
+    #[tokio::test]
+    async fn startup_migration_persists_db_id_and_moves_legacy_state_file() {
+        let dir = tempdir().expect("temp dir");
+        let storage = dir.path().join("storage");
+        let legacy = state_file_path(&storage, "bob");
+        std::fs::create_dir_all(legacy.parent().expect("users dir")).expect("users dir");
+        std::fs::write(&legacy, "{}").expect("legacy state file");
+
+        let yaml = "server:\n  - name: default\n    protocol: http\n    host: localhost\n    port: 8901\n    timezone: UTC\n    message: ''\n    path: /\nuse_user_db: true\n";
+        let (_proxy_path, app_config) = seed_proxy_and_sources(dir.path(), yaml).await;
+        set_storage_path(&app_config, &storage);
+        let db_users = vec![tuliprox_core::model::TargetUser {
+            target: "default".to_string(),
+            credentials: vec![std::sync::Arc::new(db_credential("bob", "bobpass", "bob-music"))],
+        }];
+        tuliprox_repository::store_api_user(&app_config, &db_users).await.expect("seed user db");
+
+        let api_proxy = super::read_api_proxy_config_at_startup(&app_config, true)
+            .await
+            .expect("startup read")
+            .expect("api proxy found");
+        let bob = &api_proxy.user[0].credentials[0];
+        assert_eq!(bob.username, "bob");
+        let music_id = bob.music_id.clone().expect("startup migration assigns the id");
+
+        let stored = tuliprox_repository::load_api_user(&app_config).await.expect("user db loads");
+        let stored_bob = stored
+            .iter()
+            .flat_map(|target| target.credentials.iter())
+            .find(|cred| cred.username == "bob")
+            .expect("bob in db");
+        assert_eq!(stored_bob.music_id.as_deref(), Some(music_id.as_str()), "the id is persisted to the user db");
+        assert!(!legacy.exists(), "the legacy file moved to the id-keyed path");
+        assert!(state_file_path(&storage, &format!("music:{music_id}")).exists(), "the id-keyed file exists");
+    }
+
+    #[tokio::test]
+    async fn startup_migration_persist_failure_keeps_the_legacy_key() {
+        let dir = tempdir().expect("temp dir");
+        let storage = dir.path().join("storage");
+        let legacy = state_file_path(&storage, "alice");
+        std::fs::create_dir_all(legacy.parent().expect("users dir")).expect("users dir");
+        std::fs::write(&legacy, "{}").expect("legacy state file");
+
+        let (proxy_path, app_config) = seed_proxy_and_sources(dir.path(), ALICE_YAML).await;
+        set_storage_path(&app_config, &storage);
+        // A regular file where the backup directory would be created
+        // makes every config save fail.
+        let blocker = dir.path().join("blocker");
+        std::fs::write(&blocker, b"blocked").expect("blocking file");
+        {
+            let mut config = (**app_config.config.load()).clone();
+            config.backup_dir = Some(blocker.join("backup").to_string_lossy().into_owned());
+            app_config.config.store(std::sync::Arc::new(config));
+        }
+
+        let api_proxy = super::read_api_proxy_config_at_startup(&app_config, true)
+            .await
+            .expect("startup read stays tolerant")
+            .expect("api proxy found");
+        assert_eq!(
+            api_proxy.user[0].credentials[0].music_id, None,
+            "a persist failure keeps the legacy key for this run"
+        );
+        assert!(legacy.exists(), "the legacy file stays in place after a persist failure");
+        let yaml_after = tokio::fs::read_to_string(&proxy_path).await.expect("api-proxy.yml");
+        assert!(!yaml_after.contains("music_id"), "no id reached the file: {yaml_after}");
+    }
+
+    #[tokio::test]
+    async fn strict_read_keeps_legacy_key_without_assigning_ids() {
+        let dir = tempdir().expect("temp dir");
+        let storage = dir.path().join("storage");
+        let legacy = state_file_path(&storage, "alice");
+        std::fs::create_dir_all(legacy.parent().expect("users dir")).expect("users dir");
+        std::fs::write(&legacy, "{}").expect("legacy state file");
+
+        let (_proxy_path, app_config) = seed_proxy_and_sources(dir.path(), ALICE_YAML).await;
+        set_storage_path(&app_config, &storage);
+
+        let api_proxy =
+            super::read_api_proxy_config(&app_config, true).await.expect("strict read").expect("api proxy found");
+        assert_eq!(api_proxy.user[0].credentials[0].music_id, None, "a reload never assigns ids");
+        assert!(legacy.exists(), "a reload never moves the legacy file");
     }
 
     #[tokio::test]

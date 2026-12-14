@@ -38,21 +38,28 @@ fn scrobbling_config(state: &AppState) -> ScrobblingConfig {
     loaded.subsonic.as_ref().map_or_else(ScrobblingConfig::default, |subsonic| subsonic.scrobbling.clone())
 }
 
-/// The public status of one user. Credential presence only: no token
-/// and no session key anywhere in this value.
-fn status_value(state: &AppState, data: &UserStateData) -> Value {
+/// The public status built from status fields. Credential presence
+/// only: no token and no session key anywhere in this value. The
+/// mutating endpoints pass the fields their epoch-checked mutation
+/// just committed, so the answer describes the account the mutation
+/// changed even when it was renamed right afterwards.
+fn status_json(state: &AppState, listenbrainz_configured: bool, lastfm_username: Option<&str>) -> Value {
     let scrobbling = scrobbling_config(state);
     json!({
-        "listenbrainz": { "configured": data.listenbrainz_token.is_some() },
+        "listenbrainz": { "configured": listenbrainz_configured },
         "lastfm": {
-            "connected": data.lastfm.is_some(),
-            "username": data.lastfm.as_ref().map(|session| session.username.clone()),
+            "connected": lastfm_username.is_some(),
+            "username": lastfm_username,
         },
         "services": {
             "listenbrainz_enabled": scrobbling.listenbrainz.enabled,
             "lastfm_enabled": scrobbling.lastfm.enabled,
         },
     })
+}
+
+fn status_value(state: &AppState, data: &UserStateData) -> Value {
+    status_json(state, data.listenbrainz_token.is_some(), data.lastfm.as_ref().map(|session| session.username.as_str()))
 }
 
 fn error_response(status: StatusCode, message: &str) -> Response {
@@ -134,19 +141,20 @@ async fn put_listenbrainz(
         .subsonic_users
         .update_if_epoch(&key, epoch, |data| {
             data.listenbrainz_token.clone_from(&token);
-            Ok(())
+            Ok((data.listenbrainz_token.is_some(), data.lastfm.as_ref().map(|session| session.username.clone())))
         })
         .await;
-    if let Err(err) = saved {
-        if matches!(err, crate::api::model::UserStateError::Stale | crate::api::model::UserStateError::Retired) {
-            return error_response(StatusCode::CONFLICT, "The user state changed while saving; try again");
+    match saved {
+        Ok((listenbrainz_configured, lastfm_username)) => {
+            Json(status_json(&state, listenbrainz_configured, lastfm_username.as_deref())).into_response()
         }
-        log::warn!("Saving the ListenBrainz token of {username} failed: {err}");
-        return error_response(StatusCode::INTERNAL_SERVER_ERROR, "Could not save the user state");
-    }
-    match load_user(&state, &username).await {
-        Ok(data) => Json(status_value(&state, &data)).into_response(),
-        Err(status) => error_response(status, "Could not load the user state"),
+        Err(err) => {
+            if matches!(err, crate::api::model::UserStateError::Stale | crate::api::model::UserStateError::Retired) {
+                return error_response(StatusCode::CONFLICT, "The user state changed while saving; try again");
+            }
+            log::warn!("Saving the ListenBrainz token of {username} failed: {err}");
+            error_response(StatusCode::INTERNAL_SERVER_ERROR, "Could not save the user state")
+        }
     }
 }
 
@@ -444,19 +452,20 @@ async fn delete_lastfm(
         .update_if_epoch(&key, epoch, |data| {
             data.lastfm = None;
             data.lastfm_auth_attempt = attempt;
-            Ok(())
+            Ok((data.listenbrainz_token.is_some(), data.lastfm.as_ref().map(|session| session.username.clone())))
         })
         .await;
-    if let Err(err) = cleared {
-        if matches!(err, crate::api::model::UserStateError::Stale | crate::api::model::UserStateError::Retired) {
-            return error_response(StatusCode::CONFLICT, "The user state changed while saving; try again");
+    match cleared {
+        Ok((listenbrainz_configured, lastfm_username)) => {
+            Json(status_json(&state, listenbrainz_configured, lastfm_username.as_deref())).into_response()
         }
-        log::warn!("Clearing the Last.fm session of {username} failed: {err}");
-        return error_response(StatusCode::INTERNAL_SERVER_ERROR, "Could not save the user state");
-    }
-    match load_user(&state, &username).await {
-        Ok(data) => Json(status_value(&state, &data)).into_response(),
-        Err(status) => error_response(status, "Could not load the user state"),
+        Err(err) => {
+            if matches!(err, crate::api::model::UserStateError::Stale | crate::api::model::UserStateError::Retired) {
+                return error_response(StatusCode::CONFLICT, "The user state changed while saving; try again");
+            }
+            log::warn!("Clearing the Last.fm session of {username} failed: {err}");
+            error_response(StatusCode::INTERNAL_SERVER_ERROR, "Could not save the user state")
+        }
     }
 }
 

@@ -1811,17 +1811,23 @@ mod tests {
         let (forwarder, channels) = ScrobbleForwarder::with_capacity(holder, 1000);
         let hook: Arc<dyn ScrobbleHook> = forwarder.clone();
         state.subsonic_users.set_scrobble_hook(Some(hook));
+        let predecessor_epoch = state.subsonic_users.epoch("alice");
         let event = ScrobbleEvent {
             key: "alice".to_string(),
             username: "alice".to_string(),
             track_id: track_id.clone(),
             played_at_ms: 1_700_000_000_000,
             submission: true,
-            epoch: 0,
+            epoch: predecessor_epoch,
         };
         state.subsonic_users.fire_scrobble(&event);
         state.subsonic_users.seed_accounts_for_test(&[]);
         state.subsonic_users.seed_accounts_for_test(&[("alice", None)]);
+        assert_ne!(
+            state.subsonic_users.epoch("alice"),
+            predecessor_epoch,
+            "recreation assigns a fresh incarnation before the worker starts"
+        );
         set_credentials(&state, Some("new-token"), None).await;
         let cancel = CancellationToken::new();
         tokio::spawn(run_scrobble_worker(

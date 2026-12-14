@@ -267,6 +267,46 @@ pub fn music_state_key_for(username: &str, music_id: Option<&str>) -> String {
     }
 }
 
+/// A fresh stable music id for one account: 128 random bits as
+/// lowercase hex. API creates and the startup id migration share
+/// this generator, so both hand out indistinguishable ids.
+pub fn generate_music_id() -> String {
+    use rand::RngExt as _;
+    let mut secret = [0u8; 16];
+    rand::rng().fill(&mut secret);
+    hex_encode(&secret)
+}
+
+/// The file stem of one effective state key: the hex blake3 hash
+/// of the key. For a legacy key (the username) this is exactly the
+/// file name existing installs already use.
+pub fn music_state_stem(key: &str) -> String { hex_encode(blake3::hash(key.as_bytes()).as_bytes()) }
+
+fn hex_encode(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut encoded = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        encoded.push(HEX[(byte >> 4) as usize] as char);
+        encoded.push(HEX[(byte & 0x0f) as usize] as char);
+    }
+    encoded
+}
+
+/// Effective music state keys that more than one account maps to,
+/// each with the usernames behind it in encounter order. Two
+/// accounts with the same music id collide here, and so does a
+/// legacy username equal to another account's `music:<id>` key.
+pub fn duplicate_music_state_keys(target_users: &[TargetUser]) -> HashMap<String, Vec<String>> {
+    let mut by_key: HashMap<String, Vec<String>> = HashMap::new();
+    for target_user in target_users {
+        for user in &target_user.credentials {
+            by_key.entry(user.music_state_key()).or_default().push(user.username.clone());
+        }
+    }
+    by_key.retain(|_, usernames| usernames.len() > 1);
+    by_key
+}
+
 macros::from_impl!(ProxyUserCredentials);
 impl From<&ProxyUserCredentialsDto> for ProxyUserCredentials {
     fn from(dto: &ProxyUserCredentialsDto) -> Self {
@@ -672,6 +712,54 @@ mod tests {
         assert_eq!(dto.music_id.as_deref(), Some("abc123"));
         let back = ProxyUserCredentials::from(&dto);
         assert_eq!(back.music_state_key(), "music:abc123");
+    }
+
+    #[test]
+    fn generated_music_ids_are_128_bit_lowercase_hex_and_unique() {
+        let first = super::generate_music_id();
+        let second = super::generate_music_id();
+        assert_eq!(first.len(), 32);
+        assert!(first.chars().all(|ch| ch.is_ascii_hexdigit() && !ch.is_ascii_uppercase()), "{first}");
+        assert_ne!(first, second);
+    }
+
+    #[test]
+    fn music_state_stem_is_the_blake3_hex_of_the_complete_key() {
+        // The hash input is the complete effective key, prefix included.
+        use std::fmt::Write as _;
+        let mut expected = String::new();
+        for byte in blake3::hash(b"music:abc123").as_bytes() {
+            let _ = write!(expected, "{byte:02x}");
+        }
+        assert_eq!(super::music_state_stem("music:abc123"), expected);
+        assert_eq!(super::music_state_stem("music:abc123").len(), 64);
+        assert_ne!(super::music_state_stem("music:abc123"), super::music_state_stem("abc123"));
+    }
+
+    #[test]
+    fn duplicate_music_state_keys_find_id_and_legacy_collisions() {
+        let make = |username: &str, music_id: Option<&str>| {
+            let dto = ProxyUserCredentialsDto {
+                username: username.to_string(),
+                music_id: music_id.map(str::to_string),
+                ..Default::default()
+            };
+            Arc::new(ProxyUserCredentials::from(&dto))
+        };
+        let users = vec![TargetUser {
+            target: "main".to_string(),
+            credentials: vec![
+                make("alice", Some("shared")),
+                make("mallory", Some("shared")),
+                make("music:legacy", None),
+                make("bob", Some("legacy")),
+                make("carol", None),
+            ],
+        }];
+        let duplicates = super::duplicate_music_state_keys(&users);
+        assert_eq!(duplicates.len(), 2, "{duplicates:?}");
+        assert_eq!(duplicates["music:shared"], vec!["alice".to_string(), "mallory".to_string()]);
+        assert_eq!(duplicates["music:legacy"], vec!["music:legacy".to_string(), "bob".to_string()]);
     }
 
     #[test]

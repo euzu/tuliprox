@@ -364,17 +364,18 @@ struct CachedDiskSnapshot {
 
 /// The configured accounts of this store, by effective state key and
 /// by username. `loaded` stays false until the first authoritative
-/// account list arrives; orphan cleanup and the disk listings fail
-/// closed while it is false. `complete` stays false while the synced
-/// list lacks accounts (the user DB could not be read); orphan
-/// cleanup then deletes nothing, but the known accounts still serve.
+/// account list arrives; state access and the disk listings fail
+/// closed while it is false. A key that more than one account maps
+/// to stays in `blocked` and serves no account, so colliding
+/// accounts never share one state. `legacy_keys` holds the keys of
+/// accounts without a music id, whose key is the username itself.
 #[derive(Default)]
 struct MusicAccounts {
     loaded: bool,
-    complete: bool,
-    incomplete_warned: bool,
     by_key: HashMap<String, String>,
     by_username: HashMap<String, String>,
+    blocked: HashMap<String, Vec<String>>,
+    legacy_keys: HashSet<String>,
 }
 
 /// One point where a test parks one account key call until it
@@ -415,6 +416,10 @@ pub struct SubsonicUserState {
     storage_dir: PathBuf,
     /// State entries by effective state key.
     users: Mutex<HashMap<String, Arc<UserEntry>>>,
+    /// Entries of the keys the latest sync removed, kept until an
+    /// explicit account delete consumed them, so the delete can wait
+    /// for their write lock before it unlinks the state files.
+    retired_entries: Mutex<HashMap<String, Arc<UserEntry>>>,
     /// The configured accounts, synced from the published api-proxy
     /// config at startup and after every accounts reload or change.
     accounts: Mutex<MusicAccounts>,
@@ -458,6 +463,7 @@ impl SubsonicUserState {
         Self {
             storage_dir,
             users: Mutex::new(HashMap::new()),
+            retired_entries: Mutex::new(HashMap::new()),
             accounts: Mutex::new(MusicAccounts::default()),
             now_playing: Mutex::new(Vec::new()),
             scrobble_hook: Mutex::new(None),
@@ -492,24 +498,51 @@ impl SubsonicUserState {
     /// later work for that key fails closed, and a later account
     /// under a new key can never see its state. A kept key under a
     /// new username keeps its state; only the displayed name moves.
+    /// A removed legacy key (an account without a music id) has its
+    /// state file moved aside, so a re-added account under the same
+    /// name starts empty; a removed id-keyed file stays on disk,
+    /// unreachable behind its random id. Nothing is ever deleted
+    /// here: only an explicit account delete removes files.
     pub fn sync_accounts(&self, proxy: &crate::model::ApiProxyConfig) {
         let mut by_key: HashMap<String, String> = HashMap::new();
         let mut by_username: HashMap<String, String> = HashMap::new();
+        let mut blocked: HashMap<String, Vec<String>> = HashMap::new();
+        let mut legacy_keys: HashSet<String> = HashSet::new();
         for target_user in &proxy.user {
             for user in &target_user.credentials {
                 let key = user.music_state_key();
+                if user.normalized_music_id().is_none() {
+                    legacy_keys.insert(key.clone());
+                }
                 by_username.insert(user.username.clone(), key.clone());
-                by_key.insert(key, user.username.clone());
+                match by_key.entry(key) {
+                    std::collections::hash_map::Entry::Occupied(existing) => {
+                        blocked
+                            .entry(existing.key().clone())
+                            .or_insert_with(|| vec![existing.get().clone()])
+                            .push(user.username.clone());
+                    }
+                    std::collections::hash_map::Entry::Vacant(slot) => {
+                        slot.insert(user.username.clone());
+                    }
+                }
             }
         }
-        self.apply_accounts(by_key, by_username, proxy.accounts_complete);
+        self.apply_accounts(by_key, by_username, blocked, legacy_keys);
     }
 
-    fn apply_accounts(&self, by_key: HashMap<String, String>, by_username: HashMap<String, String>, complete: bool) {
-        let (was_loaded, removed, renamed, carry_warned) = {
+    fn apply_accounts(
+        &self,
+        by_key: HashMap<String, String>,
+        by_username: HashMap<String, String>,
+        blocked: HashMap<String, Vec<String>>,
+        legacy_keys: HashSet<String>,
+    ) {
+        let (was_loaded, removed, renamed, added, blocked_changed, retire_legacy) = {
             let accounts = lock(&self.accounts);
             let mut removed = Vec::new();
             let mut renamed = Vec::new();
+            let mut added = Vec::new();
             if accounts.loaded {
                 for (key, old_name) in &accounts.by_key {
                     match by_key.get(key) {
@@ -518,26 +551,32 @@ impl SubsonicUserState {
                         Some(_) => {}
                     }
                 }
+                for key in by_key.keys() {
+                    if !accounts.by_key.contains_key(key) {
+                        added.push(key.clone());
+                    }
+                }
             }
-            let carry_warned = accounts.loaded && !accounts.complete && accounts.incomplete_warned;
-            (accounts.loaded, removed, renamed, carry_warned)
+            let retire_legacy: Vec<String> = removed
+                .iter()
+                .filter(|key| accounts.legacy_keys.contains(*key) && !accounts.blocked.contains_key(*key))
+                .cloned()
+                .collect();
+            let blocked_changed = accounts.loaded && accounts.blocked != blocked;
+            (accounts.loaded, removed, renamed, added, blocked_changed, retire_legacy)
         };
         {
             let mut accounts = lock(&self.accounts);
-            *accounts = MusicAccounts {
-                loaded: true,
-                complete,
-                incomplete_warned: !complete && carry_warned,
-                by_key,
-                by_username,
-            };
+            *accounts = MusicAccounts { loaded: true, by_key, by_username, blocked, legacy_keys };
         }
+        lock(&self.retired_entries).clear();
         for key in &removed {
             lock(&self.epochs).remove(key);
             let entry = lock(&self.users).remove(key);
             if let Some(entry) = entry {
                 entry.retired.store(true, Ordering::SeqCst);
                 entry.flush_generation.fetch_add(1, Ordering::SeqCst);
+                lock(&self.retired_entries).insert(key.clone(), Arc::clone(&entry));
             }
             lock(&self.disk_cache).remove(&self.user_path(key));
             lock(&self.lastfm_pending).retain(|_, pending| &pending.key != key);
@@ -548,21 +587,69 @@ impl SubsonicUserState {
                 lock(&entry.data).username.clone_from(name);
             }
         }
-        if !was_loaded || !removed.is_empty() || !renamed.is_empty() {
+        for key in &retire_legacy {
+            self.retire_legacy_file(key);
+        }
+        if !was_loaded || !removed.is_empty() || !renamed.is_empty() || !added.is_empty() || blocked_changed {
             self.invalidate_disk_listing();
         }
     }
 
-    /// Whether `key` belongs to a configured account.
-    pub fn is_configured(&self, key: &str) -> bool {
-        let accounts = lock(&self.accounts);
-        accounts.loaded && accounts.by_key.contains_key(key)
+    /// Moves the state file of a removed legacy account aside to a
+    /// timestamped retired sidecar, so a later account under the
+    /// same username starts empty instead of inheriting the file.
+    /// Best effort: a failure only logs.
+    fn retire_legacy_file(&self, key: &str) {
+        let path = self.user_path(key);
+        if std::fs::metadata(&path).is_err() {
+            return;
+        }
+        let mut stamp = now_ms();
+        loop {
+            let mut retired_name = path.clone().into_os_string();
+            retired_name.push(format!(".retired-{stamp}"));
+            let retired = PathBuf::from(retired_name);
+            if !retired.exists() {
+                match std::fs::rename(&path, &retired) {
+                    Ok(()) => {
+                        log::info!(
+                            "Retired music state of removed legacy account {key}: moved to {}",
+                            retired.display()
+                        );
+                    }
+                    Err(err) => {
+                        log::warn!("Could not retire music state {} of {key}: {err}", path.display());
+                    }
+                }
+                return;
+            }
+            stamp = stamp.saturating_add(1);
+        }
     }
 
-    /// The current username of the account behind `key`, when configured.
+    /// Whether `key` belongs to one configured account that may use
+    /// music state. A blocked key of colliding accounts serves none.
+    pub fn is_configured(&self, key: &str) -> bool {
+        let accounts = lock(&self.accounts);
+        accounts.loaded && accounts.by_key.contains_key(key) && !accounts.blocked.contains_key(key)
+    }
+
+    /// The usernames behind `key` when more than one account maps
+    /// to it. Their music access stays disabled until the collision
+    /// is fixed.
+    pub fn blocked_usernames_for_key(&self, key: &str) -> Option<Vec<String>> {
+        let accounts = lock(&self.accounts);
+        accounts.loaded.then(|| accounts.blocked.get(key).cloned()).flatten()
+    }
+
+    /// The current username of the account behind `key`, when one
+    /// account alone maps to it.
     pub fn username_for_key(&self, key: &str) -> Option<String> {
         let accounts = lock(&self.accounts);
-        accounts.loaded.then(|| accounts.by_key.get(key).cloned()).flatten()
+        if !accounts.loaded || accounts.blocked.contains_key(key) {
+            return None;
+        }
+        accounts.by_key.get(key).cloned()
     }
 
     /// The effective state key of the configured account `username`.
@@ -571,32 +658,26 @@ impl SubsonicUserState {
         accounts.loaded.then(|| accounts.by_username.get(username).cloned()).flatten()
     }
 
-    /// Deletes the state files whose key belongs to no configured
-    /// account, plus their corrupt and retired sidecars. Best effort:
-    /// every failure only logs, so a cleanup problem never blocks a
-    /// startup, reload or delete. Nothing is deleted while the
-    /// configured account list has not loaded or is incomplete (the
-    /// user DB could not be read, so DB users look like orphans), and
-    /// a configured account file is never touched.
-    pub async fn cleanup_orphans(&self) {
-        let stems: HashSet<String> = {
-            let mut accounts = lock(&self.accounts);
-            if !accounts.loaded {
-                return;
-            }
-            if !accounts.complete {
-                let first = !accounts.incomplete_warned;
-                accounts.incomplete_warned = true;
-                drop(accounts);
-                if first {
-                    log::warn!(
-                        "music state orphan cleanup skipped: the configured account list is incomplete (user db could not be read)"
-                    );
-                }
-                return;
-            }
-            accounts.by_key.keys().map(|key| state_stem(key)).collect()
+    /// Deletes the state file of one key plus its sidecars. This is
+    /// the only file deletion in the store, and the account delete
+    /// endpoint is its only caller. The entry stays reachable while
+    /// this waits for its write lock, so a flush that already passed
+    /// the retired check lands its write first and the unlink below
+    /// still removes it; afterwards the retired flag drops every
+    /// later write, so nothing recreates the file. Best effort:
+    /// every failure only logs.
+    pub async fn delete_state_for_key(&self, key: &str) {
+        let entry = lock(&self.users).get(key).cloned().or_else(|| lock(&self.retired_entries).remove(key));
+        let guard = match &entry {
+            Some(entry) => Some(entry.write_lock.lock().await),
+            None => None,
         };
+        if let Some(entry) = &entry {
+            entry.retired.store(true, Ordering::SeqCst);
+            entry.flush_generation.fetch_add(1, Ordering::SeqCst);
+        }
+        let stem = state_stem(key);
+        let main_name = format!("{stem}.json");
         let dir = self.storage_dir.join("subsonic").join("users");
         let Ok(mut entries) = tokio::fs::read_dir(&dir).await else { return };
         let mut paths: Vec<PathBuf> = Vec::new();
@@ -613,15 +694,10 @@ impl SubsonicUserState {
         let mut deleted_any = false;
         for path in paths {
             let Some(name) = path.file_name().map(|name| name.to_string_lossy().into_owned()) else { continue };
-            let is_state = path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("json"));
-            let is_sidecar = name.contains(".json.corrupt-")
-                || name.contains(".json.retired-")
-                || name.contains(".json.pending-cleanup");
-            if !is_state && !is_sidecar {
-                continue;
-            }
-            let Some(base) = name.split(".json").next() else { continue };
-            if stems.contains(base) {
+            // The main file and every sidecar of it (`.corrupt-`,
+            // `.retired-`, `.pending-cleanup` suffixes) belong to
+            // this key; nothing else in the directory is touched.
+            if name != main_name && !name.starts_with(&format!("{main_name}.")) {
                 continue;
             }
             match tokio::fs::metadata(&path).await {
@@ -631,7 +707,7 @@ impl SubsonicUserState {
                         lock(&self.disk_cache).remove(&path);
                     }
                     Err(err) if err.kind() != std::io::ErrorKind::NotFound => {
-                        log::warn!("could not delete orphaned music state {}: {err}", path.display());
+                        log::warn!("could not delete music state {}: {err}", path.display());
                     }
                     Err(_) => {}
                 },
@@ -641,15 +717,20 @@ impl SubsonicUserState {
                         lock(&self.disk_cache).remove(&path);
                     }
                     Err(err) if err.kind() != std::io::ErrorKind::NotFound => {
-                        log::warn!("could not delete orphaned music state dir {}: {err}", path.display());
+                        log::warn!("could not delete music state dir {}: {err}", path.display());
                     }
                     Err(_) => {}
                 },
-                Ok(_) => log::warn!("orphaned music state {} is not a file; leaving it", path.display()),
+                Ok(_) => log::warn!("music state {} is not a file or directory; leaving it", path.display()),
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-                Err(err) => log::warn!("could not stat orphaned music state {}: {err}", path.display()),
+                Err(err) => log::warn!("could not stat music state {}: {err}", path.display()),
             }
         }
+        if let Some(entry) = &entry {
+            self.drop_deleted_entry(key, Some(entry));
+        }
+        lock(&self.retired_entries).remove(key);
+        drop(guard);
         if deleted_any {
             self.invalidate_disk_listing();
         }
@@ -661,12 +742,27 @@ impl SubsonicUserState {
     pub fn seed_accounts_for_test(&self, accounts: &[(&str, Option<&str>)]) {
         let mut by_key: HashMap<String, String> = HashMap::new();
         let mut by_username: HashMap<String, String> = HashMap::new();
+        let mut blocked: HashMap<String, Vec<String>> = HashMap::new();
+        let mut legacy_keys: HashSet<String> = HashSet::new();
         for (username, music_id) in accounts {
             let key = tuliprox_core::model::music_state_key_for(username, *music_id);
+            if music_id.is_none_or(|value| value.trim().is_empty()) {
+                legacy_keys.insert(key.clone());
+            }
             by_username.insert((*username).to_string(), key.clone());
-            by_key.insert(key, (*username).to_string());
+            match by_key.entry(key) {
+                std::collections::hash_map::Entry::Occupied(existing) => {
+                    blocked
+                        .entry(existing.key().clone())
+                        .or_insert_with(|| vec![existing.get().clone()])
+                        .push((*username).to_string());
+                }
+                std::collections::hash_map::Entry::Vacant(slot) => {
+                    slot.insert((*username).to_string());
+                }
+            }
         }
-        self.apply_accounts(by_key, by_username, true);
+        self.apply_accounts(by_key, by_username, blocked, legacy_keys);
     }
 
     /// Registers the scrobble hook. There is at most one hook; registering
@@ -835,8 +931,15 @@ impl SubsonicUserState {
     /// The current usernames of the configured keys with state
     /// loaded or created so far, sorted.
     pub fn usernames(&self) -> Vec<String> {
-        let by_key: HashMap<String, String> = lock(&self.accounts).by_key.clone();
-        let mut names: Vec<String> = lock(&self.users).keys().filter_map(|key| by_key.get(key).cloned()).collect();
+        let accounts = lock(&self.accounts);
+        let by_key: HashMap<String, String> = accounts.by_key.clone();
+        let blocked = accounts.blocked.clone();
+        drop(accounts);
+        let mut names: Vec<String> = lock(&self.users)
+            .keys()
+            .filter(|key| !blocked.contains_key(*key))
+            .filter_map(|key| by_key.get(key).cloned())
+            .collect();
         names.sort();
         names
     }
@@ -1125,17 +1228,23 @@ impl SubsonicUserState {
     /// configured account behind each file key. Accounts that never
     /// touched this process still show up here, so public playlists
     /// survive a restart. Files whose key belongs to no configured
-    /// account stay out (orphan cleanup deletes them), and while the
-    /// account list has not loaded nothing shows up at all. Users
-    /// already loaded in memory skip the disk pass, and other files
-    /// reuse their cached parse while mtime and length stay unchanged.
+    /// account (or to a blocked colliding key) stay out, and while
+    /// the account list has not loaded nothing shows up at all.
+    /// Users already loaded in memory skip the disk pass, and other
+    /// files reuse their cached parse while mtime and length stay
+    /// unchanged.
     pub async fn disk_snapshots(&self) -> Vec<(String, UserStateData)> {
         let usernames_by_stem: HashMap<String, String> = {
             let accounts = lock(&self.accounts);
             if !accounts.loaded {
                 return Vec::new();
             }
-            accounts.by_key.iter().map(|(key, username)| (state_stem(key), username.clone())).collect()
+            accounts
+                .by_key
+                .iter()
+                .filter(|(key, _)| !accounts.blocked.contains_key(*key))
+                .map(|(key, username)| (state_stem(key), username.clone()))
+                .collect()
         };
         let loaded_paths: std::collections::HashSet<PathBuf> = {
             let users = lock(&self.users);
@@ -1286,6 +1395,11 @@ enum PersistOutcome {
     Retired,
 }
 
+/// The file stem of one effective state key: the hex blake3 hash of
+/// the complete key. For a legacy key (the username) this is exactly
+/// the file name existing installs already use.
+fn state_stem(key: &str) -> String { tuliprox_core::model::music_state_stem(key) }
+
 /// Writes one snapshot unless a newer or equal version is already on
 /// disk. The write lock serializes the writers of one user, and the
 /// generation and version check under that lock drops snapshots that
@@ -1293,11 +1407,6 @@ enum PersistOutcome {
 /// a version rollover writes nothing. A retired entry writes nothing.
 /// Failures come back as errors; callers that flush in the background
 /// log them at their task boundary.
-/// The file stem of one effective state key: the hex blake3 hash of
-/// the key. For a legacy key (the username) this is exactly the file
-/// name existing installs already use.
-fn state_stem(key: &str) -> String { hex::encode(blake3::hash(key.as_bytes()).as_bytes()) }
-
 async fn persist_snapshot(
     storage_dir: &std::path::Path,
     entry: &Arc<UserEntry>,
@@ -1713,8 +1822,14 @@ mod tests {
             .await
             .expect("second commit");
         store.seed_accounts_for_test(&[("bob", None)]);
-        store.cleanup_orphans().await;
-        assert!(!user_file(dir.path(), "alice").exists(), "state file deleted");
+        assert!(!user_file(dir.path(), "alice").exists(), "legacy state file moved aside on removal");
+        let retired: Vec<PathBuf> = std::fs::read_dir(user_file(dir.path(), "alice").parent().expect("parent"))
+            .expect("users dir")
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .filter(|path| path.to_string_lossy().contains(".retired-"))
+            .collect();
+        assert_eq!(retired.len(), 1, "one retired sidecar: {retired:?}");
         assert!(!store.usernames().iter().any(|name| name == "alice"), "cached entry dropped");
         assert!(store.take_lastfm_pending("tok-1").is_none(), "pending authorizations invalidated");
         for _ in 0..40 {
@@ -1733,11 +1848,13 @@ mod tests {
     /// carries the file user alice with the user DB active, and the
     /// storage dir holds the state files of alice and of the DB user
     /// bob. With `readable_db` the DB loads and holds alice only, so
-    /// bob is a true orphan; without it the DB file is garbage and the
-    /// startup read keeps the file users only. Returns which state
-    /// files survive the startup sync plus orphan cleanup, and the
-    /// published usernames.
-    async fn startup_cleanup_scenario(readable_db: bool) -> (bool, bool, Vec<String>) {
+    /// the startup migration assigns her an id and moves her legacy
+    /// file; without it the DB file is garbage, the startup read
+    /// keeps the file users only and skips the migration. Returns
+    /// `(bob file survives, alice legacy file survives, alice
+    /// id-keyed file survives, alice music id, published usernames)`.
+    #[allow(clippy::too_many_lines)]
+    async fn startup_scenario(readable_db: bool) -> (bool, bool, bool, Option<String>, Vec<String>) {
         use arc_swap::{ArcSwap, ArcSwapAny};
         use std::sync::Arc as StdArc;
         use tuliprox_core::{
@@ -1828,63 +1945,103 @@ mod tests {
             })
             .unwrap_or_default();
 
+        let music_id = app_config
+            .api_proxy
+            .load()
+            .as_ref()
+            .and_then(|live| {
+                live.user.iter().flat_map(|target| target.credentials.iter()).find(|cred| cred.username == "alice")
+            })
+            .and_then(|cred| cred.music_id.clone());
+        let alice_id_file =
+            music_id.as_ref().is_some_and(|id| user_file_for_key(&storage_dir, &format!("music:{id}")).exists());
+
         let store = SubsonicUserState::open(storage_dir.clone(), None);
         store.sync_from_config(&app_config);
-        store.cleanup_orphans().await;
-        (bob_file.exists(), alice_file.exists(), usernames)
+        (bob_file.exists(), alice_file.exists(), alice_id_file, music_id, usernames)
     }
 
     #[tokio::test]
     async fn startup_with_unreadable_user_db_keeps_every_state_file() {
-        let (bob_survives, alice_survives, usernames) = startup_cleanup_scenario(false).await;
+        let (bob_survives, alice_survives, alice_id_survives, music_id, usernames) = startup_scenario(false).await;
         assert_eq!(usernames, vec!["alice".to_string()], "the file accounts stay published");
-        assert!(alice_survives, "the configured account keeps its state file");
+        assert_eq!(music_id, None, "an incomplete startup list assigns no ids");
+        assert!(alice_survives, "the configured account keeps its legacy state file");
+        assert!(!alice_id_survives, "no id-keyed file appears without migration");
         assert!(bob_survives, "a DB user state file survives while the user DB could not be read");
     }
 
     #[tokio::test]
-    async fn startup_with_readable_user_db_cleans_orphan_state_files() {
-        let (bob_survives, alice_survives, usernames) = startup_cleanup_scenario(true).await;
+    async fn startup_with_readable_user_db_assigns_id_and_keeps_unreferenced_file() {
+        let (bob_survives, alice_survives, alice_id_survives, music_id, usernames) = startup_scenario(true).await;
         assert_eq!(usernames, vec!["alice".to_string()], "the merged accounts stay published");
-        assert!(alice_survives, "the configured account keeps its state file");
-        assert!(!bob_survives, "a true orphan state file is still deleted");
+        let music_id = music_id.expect("a complete startup list assigns the id");
+        assert_eq!(music_id.len(), 32);
+        assert!(!alice_survives, "the legacy alice file moved to the id-keyed path");
+        assert!(alice_id_survives, "the id-keyed alice file exists after the migration");
+        assert!(bob_survives, "an unreferenced state file stays on disk: nothing is swept at startup");
     }
 
     #[tokio::test]
-    async fn incomplete_account_list_blocks_orphan_cleanup() {
+    async fn duplicate_effective_keys_block_music_access_for_colliding_accounts_only() {
         let dir = TempDir::new().expect("temp dir");
         let store = SubsonicUserState::open(dir.path().to_path_buf(), None);
-        let alice_file = user_file_for_key(dir.path(), "alice");
-        let bob_file = user_file_for_key(dir.path(), "bob");
-        if let Some(parent) = alice_file.parent() {
-            tokio::fs::create_dir_all(parent).await.expect("users dir");
+        // Files for the colliding shared key and for bob sit on disk.
+        for key in ["music:shared", "bob"] {
+            let path = user_file_for_key(dir.path(), key);
+            std::fs::create_dir_all(path.parent().expect("parent")).expect("users dir");
+            let data = UserStateData { username: "owner".to_string(), version: 1, ..UserStateData::default() };
+            std::fs::write(&path, serde_json::to_vec(&data).expect("state json")).expect("state file");
         }
-        tokio::fs::write(&alice_file, "{}").await.expect("alice state file");
-        tokio::fs::write(&bob_file, "{}").await.expect("bob state file");
+        store.seed_accounts_for_test(&[
+            ("alice", Some("shared")),
+            ("mallory", Some("shared")),
+            ("music:legacy", None),
+            ("carol", Some("legacy")),
+            ("bob", None),
+        ]);
 
-        let mut alice = crate::model::ProxyUserCredentials::default();
-        alice.username = "alice".to_string();
-        alice.password = "alicepass".to_string();
-        let proxy_with = |accounts_complete: bool| crate::model::ApiProxyConfig {
-            user: vec![crate::model::TargetUser {
-                target: "default".to_string(),
-                credentials: vec![Arc::new(alice.clone())],
-            }],
-            accounts_complete,
-            ..Default::default()
-        };
-
-        store.sync_accounts(&proxy_with(false));
-        assert_eq!(store.key_for_username("alice"), Some("alice".to_string()));
-        assert!(store.is_configured("alice"), "known accounts stay configured");
-        store.cleanup_orphans().await;
-        assert!(alice_file.exists(), "the known account keeps its state file");
-        assert!(bob_file.exists(), "an incomplete list deletes nothing");
-
-        store.sync_accounts(&proxy_with(true));
-        store.cleanup_orphans().await;
-        assert!(alice_file.exists(), "the configured account keeps its state file");
-        assert!(!bob_file.exists(), "a complete list cleans true orphans");
+        assert_eq!(
+            store.blocked_usernames_for_key("music:shared"),
+            Some(vec!["alice".to_string(), "mallory".to_string()]),
+            "both accounts behind the shared id are named"
+        );
+        assert_eq!(
+            store.blocked_usernames_for_key("music:legacy"),
+            Some(vec!["music:legacy".to_string(), "carol".to_string()]),
+            "a legacy username equal to another music id key collides too"
+        );
+        assert!(!store.is_configured("music:shared"), "the shared id key serves nobody");
+        assert!(!store.is_configured("music:legacy"), "the colliding legacy key serves nobody");
+        assert!(store.is_configured("bob"), "an unrelated account keeps its access");
+        assert!(
+            matches!(store.snapshot("music:shared").await, Err(UserStateError::Retired)),
+            "shared snapshot fails closed"
+        );
+        assert!(
+            matches!(store.snapshot("music:legacy").await, Err(UserStateError::Retired)),
+            "legacy snapshot fails closed"
+        );
+        assert!(
+            matches!(
+                store
+                    .update("music:shared", |data| {
+                        data.starred.insert("song-1".to_string(), 100);
+                        Ok(())
+                    })
+                    .await,
+                Err(UserStateError::Retired)
+            ),
+            "shared update fails closed"
+        );
+        // The disk listing runs before bob loads in memory: loaded
+        // accounts skip the disk pass by design.
+        let listing = store.disk_snapshots().await;
+        assert_eq!(listing.len(), 1, "blocked files stay out of the disk listing: {listing:?}");
+        assert_eq!(listing[0].0, "bob");
+        let bob = store.snapshot("bob").await.expect("bob still loads");
+        assert_eq!(bob.version, 1);
+        assert_eq!(store.usernames(), vec!["bob".to_string()], "only bob lists as a loaded account");
     }
 
     #[test]
@@ -2172,7 +2329,6 @@ mod tests {
             .expect("commit");
         store.flush_user("alice").await.expect("flush");
         store.seed_accounts_for_test(&[("bob", None)]);
-        store.cleanup_orphans().await;
         assert!(store.snapshot("alice").await.is_err(), "unconfigured snapshot must fail");
         assert!(
             store
@@ -2361,6 +2517,7 @@ mod tests {
         let store = SubsonicUserState {
             storage_dir: dir.path().to_path_buf(),
             users: std::sync::Mutex::new(std::collections::HashMap::new()),
+            retired_entries: std::sync::Mutex::new(std::collections::HashMap::new()),
             accounts: std::sync::Mutex::new(super::MusicAccounts::default()),
             now_playing: std::sync::Mutex::new(Vec::new()),
             scrobble_hook: std::sync::Mutex::new(None),
@@ -2418,7 +2575,6 @@ mod tests {
             .await
             .expect("commit at current epoch");
         store.seed_accounts_for_test(&[("bob", None)]);
-        store.cleanup_orphans().await;
         store.seed_accounts_for_test(&[("alice", None), ("bob", None)]);
         let second_epoch = store.epoch("alice");
         assert_ne!(second_epoch, first_epoch, "removal and re-add assigns a fresh incarnation");
@@ -2457,12 +2613,14 @@ mod tests {
             expires_at_ms: 4_000_000_000_000,
             epoch,
         };
-        store.set_now_playing(entry(store.epoch("alice")));
+        let predecessor_epoch = store.epoch("alice");
+        store.set_now_playing(entry(predecessor_epoch));
         assert_eq!(store.now_playing_entries().len(), 1, "entry of the current epoch lands");
         store.seed_accounts_for_test(&[("bob", None)]);
         store.seed_accounts_for_test(&[("alice", None), ("bob", None)]);
         assert!(store.now_playing_entries().is_empty(), "removal drops the entries");
-        store.set_now_playing(entry(0));
+        assert_ne!(store.epoch("alice"), predecessor_epoch, "recreation assigns a fresh incarnation");
+        store.set_now_playing(entry(predecessor_epoch));
         assert!(store.now_playing_entries().is_empty(), "insert of the old incarnation is dropped");
         store.set_now_playing(entry(store.epoch("alice")));
         assert_eq!(store.now_playing_entries().len(), 1, "entry of the new epoch lands");
@@ -2556,7 +2714,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn recreated_music_id_starts_empty_and_cleanup_removes_old_file() {
+    async fn recreated_music_id_starts_empty_and_old_file_stays_on_disk() {
         let dir = TempDir::new().expect("temp dir");
         let store = SubsonicUserState::open(dir.path().to_path_buf(), None);
         store.seed_accounts_for_test(&[("alice", Some("id-1")), ("bob", None)]);
@@ -2578,8 +2736,7 @@ mod tests {
 
         store.seed_accounts_for_test(&[("bob", None)]);
         assert!(matches!(store.snapshot("music:id-1").await, Err(UserStateError::Retired)), "old key fails closed");
-        store.cleanup_orphans().await;
-        assert!(!old_path.exists(), "orphan cleanup deletes the old account file");
+        assert!(old_path.exists(), "a removed id-keyed file stays on disk, unreachable behind its random id");
 
         store.seed_accounts_for_test(&[("alice", Some("id-2")), ("bob", None)]);
         let fresh = store.snapshot("music:id-2").await.expect("recreated account loads");
@@ -2589,37 +2746,124 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn orphan_cleanup_deletes_only_unreferenced_files() {
+    async fn sync_never_deletes_files_and_retires_only_removed_legacy_state() {
         let dir = TempDir::new().expect("temp dir");
-        let alice_path = user_file(dir.path(), "alice");
-        let bob_path = user_file(dir.path(), "bob");
-        std::fs::create_dir_all(alice_path.parent().expect("parent")).expect("users dir");
-        std::fs::write(&alice_path, b"{}").expect("alice file");
-        std::fs::write(&bob_path, b"{}").expect("bob file");
-        let sidecar = |path: &PathBuf, suffix: &str| {
-            let mut name = path.clone().into_os_string();
-            name.push(suffix);
+        let store = SubsonicUserState::open(dir.path().to_path_buf(), None);
+        store.seed_accounts_for_test(&[("alice", None), ("carol", Some("id-1"))]);
+        for key in ["alice", "music:id-1", "ghost"] {
+            let path = user_file_for_key(dir.path(), key);
+            std::fs::create_dir_all(path.parent().expect("parent")).expect("users dir");
+            std::fs::write(&path, b"{}").expect("state file");
+        }
+        let alice_sidecar = {
+            let mut name = user_file(dir.path(), "alice").into_os_string();
+            name.push(".corrupt-1");
             PathBuf::from(name)
         };
-        let alice_sidecar = sidecar(&alice_path, ".corrupt-1");
-        let bob_sidecar = sidecar(&bob_path, ".corrupt-1");
         std::fs::write(&alice_sidecar, b"evidence").expect("alice sidecar");
-        std::fs::write(&bob_sidecar, b"evidence").expect("bob sidecar");
+        let ghost_path = user_file(dir.path(), "ghost");
 
-        let store = SubsonicUserState::open(dir.path().to_path_buf(), None);
-        store.cleanup_orphans().await;
-        assert!(alice_path.exists() && bob_path.exists(), "nothing is deleted before accounts load");
-
-        store.seed_accounts_for_test(&[("alice", None)]);
-        store.cleanup_orphans().await;
-        assert!(alice_path.exists(), "configured account file survives");
-        assert!(alice_sidecar.exists(), "configured account sidecar survives");
-        assert!(!bob_path.exists(), "unreferenced file is deleted");
-        assert!(!bob_sidecar.exists(), "unreferenced sidecar is deleted");
-
+        // Removing every account deletes nothing: the legacy alice
+        // file moves aside (its sidecar stays), the id-keyed carol
+        // file and the never-configured ghost file stay put.
         store.seed_accounts_for_test(&[]);
-        store.cleanup_orphans().await;
-        assert!(!alice_path.exists(), "with no accounts every state file is an orphan");
+        assert!(!user_file(dir.path(), "alice").exists(), "the removed legacy file moved aside");
+        assert!(alice_sidecar.exists(), "only the main legacy file moves aside");
+        assert!(user_file_for_key(dir.path(), "music:id-1").exists(), "the removed id-keyed file stays on disk");
+        assert!(ghost_path.exists(), "an unconfigured file stays on disk");
+
+        // A re-added legacy account starts empty: its old file is the
+        // retired sidecar now, not the live path.
+        store.seed_accounts_for_test(&[("alice", None)]);
+        let fresh = store.snapshot("alice").await.expect("re-added legacy account loads");
+        assert_eq!(fresh.version, 0);
+        assert!(fresh.starred.is_empty());
+    }
+
+    #[tokio::test]
+    async fn delete_state_waits_for_an_in_flight_flush_and_removes_the_file() {
+        let dir = TempDir::new().expect("temp dir");
+        let store = Arc::new(test_store(dir.path()));
+        store
+            .update("alice", |data| {
+                data.starred.insert("song-1".to_string(), 100);
+                Ok(())
+            })
+            .await
+            .expect("commit");
+        store.flush_user("alice").await.expect("first flush");
+        store
+            .update("alice", |data| {
+                data.starred.insert("song-2".to_string(), 200);
+                Ok(())
+            })
+            .await
+            .expect("second commit");
+        let path = user_file(dir.path(), "alice");
+        assert!(path.exists(), "the first flush wrote the file");
+
+        // Hold the entry write lock like a flush writing right now,
+        // queue a second flush behind it, then run the delete the
+        // way the endpoint does: sync the account away, delete its
+        // state. The delete must wait for both writers and still
+        // leave no file behind.
+        let entry = store.entry_for("alice");
+        let guard = entry.write_lock.lock().await;
+        let flush_store = Arc::clone(&store);
+        let flush = tokio::spawn(async move { flush_store.flush_user("alice").await });
+        for _ in 0..20 {
+            tokio::task::yield_now().await;
+        }
+        store.seed_accounts_for_test(&[("bob", None)]);
+        let delete_store = Arc::clone(&store);
+        let delete = tokio::spawn(async move { delete_store.delete_state_for_key("alice").await });
+        for _ in 0..20 {
+            tokio::task::yield_now().await;
+        }
+        assert!(!delete.is_finished(), "the delete waits for the in-flight flush");
+        // The flush queued first writes its version, then the
+        // delete acquires the lock, retires the entry, and unlinks.
+        drop(guard);
+        let _ = flush.await.expect("flush task");
+        delete.await.expect("delete task");
+        assert!(!path.exists(), "no state file survives the delete, admitted flush included");
+        assert!(store.snapshot("alice").await.is_err(), "the deleted key stays unconfigured");
+        let leftovers: Vec<PathBuf> = std::fs::read_dir(path.parent().expect("parent"))
+            .expect("users dir")
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .filter(|candidate| {
+                let name = candidate.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
+                name.starts_with(&format!("{}.json", super::state_stem("alice")))
+            })
+            .collect();
+        // The retired sidecar the sync moved aside is deleted too:
+        // only a file the flush wrote after the retire move could
+        // remain, and the delete removed it as well.
+        assert!(leftovers.is_empty(), "no alice state or sidecar remains: {leftovers:?}");
+    }
+
+    #[tokio::test]
+    async fn disk_listing_cache_invalidates_when_a_key_is_added() {
+        let dir = TempDir::new().expect("temp dir");
+        let store = SubsonicUserState::open(dir.path().to_path_buf(), None);
+        store.seed_accounts_for_test(&[("alice", None)]);
+        for username in ["alice", "bob"] {
+            let path = user_file(dir.path(), username);
+            std::fs::create_dir_all(path.parent().expect("parent")).expect("users dir");
+            let data = UserStateData { username: username.to_string(), version: 1, ..UserStateData::default() };
+            std::fs::write(&path, serde_json::to_vec(&data).expect("state json")).expect("state file");
+        }
+        let first = store.disk_snapshots_cached().await;
+        let first_names: Vec<&str> = first.iter().map(|(name, _)| name.as_str()).collect();
+        assert_eq!(first_names, vec!["alice"], "bob is not configured yet");
+
+        // Bob joins without any removal or rename. The cached
+        // listing must not hide his existing file until the TTL.
+        store.seed_accounts_for_test(&[("alice", None), ("bob", None)]);
+        let second = store.disk_snapshots_cached().await;
+        let second_names: Vec<&str> = second.iter().map(|(name, _)| name.as_str()).collect();
+        assert_eq!(second_names, vec!["alice", "bob"], "adding a key invalidates the cached listing");
     }
 
     #[tokio::test]

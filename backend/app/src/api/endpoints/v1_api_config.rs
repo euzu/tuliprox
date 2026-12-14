@@ -1265,10 +1265,6 @@ async fn save_config_api_proxy_config(
     // Plans live in plans.yml, so re-inject them (the DTO round-trip drops them).
     let mut stored_api_proxy =
         ApiProxyConfig::from_dto_with_templates(&updated_api_proxy_dto, updated_api_proxy.templates.clone());
-    // The DTO round-trip drops the runtime completeness of the live
-    // list this save was built from; keep it so orphan cleanup stays
-    // off while the user DB users are not part of the published list.
-    stored_api_proxy.accounts_complete = updated_api_proxy.accounts_complete;
     stored_api_proxy.set_plans(stored_plans);
 
     // Validate before persistence: a rejected candidate leaves the
@@ -1287,7 +1283,6 @@ async fn save_config_api_proxy_config(
             .into_response();
     }
     app_state.subsonic_users.sync_from_config(&app_state.app_config);
-    app_state.subsonic_users.cleanup_orphans().await;
 
     let updated_revision = match read_file_revision(&api_proxy_file_path).await {
         Ok(revision) => revision,
@@ -2760,22 +2755,27 @@ mod tests {
 
         let temp = tempfile::tempdir().unwrap();
         let media = temp.path().join("media");
-        tokio::fs::create_dir_all(&media).await.unwrap();
+        tokio::fs::create_dir_all(media.join("music")).await.unwrap();
+        tokio::fs::create_dir_all(media.join("jazz")).await.unwrap();
         let config_file = temp.path().join("config.yml");
         let sources_file = temp.path().join("source.yml");
+        // Each directory name owns its own path, so a track under
+        // jazz is visible only while the jazz root is live.
         let directory = |name: &str| LibraryScanDirectoryDto {
-            path: media.to_string_lossy().into_owned(),
+            path: media.join(name).to_string_lossy().into_owned(),
             name: name.to_string(),
             content_type: LibraryContentType::Music,
             ..LibraryScanDirectoryDto::default()
         };
         let live_library = crate::model::LibraryConfig::from(&LibraryConfigDto {
             enabled: true,
-            scan_directories: vec![directory("music"), directory("jazz")],
+            scan_directories: vec![directory("music")],
             ..LibraryConfigDto::default()
         });
         let config = crate::model::Config {
             backup_dir: Some(temp.path().join("backup").to_string_lossy().into_owned()),
+            storage_dir: temp.path().to_string_lossy().into_owned(),
+            subsonic: Some(crate::model::SubsonicConfig { enabled: true, ..Default::default() }),
             library: Some(live_library),
             ..Default::default()
         };
@@ -2787,6 +2787,27 @@ mod tests {
         paths.config_file_path = config_file.to_string_lossy().into_owned();
         paths.sources_file_path = sources_file.to_string_lossy().into_owned();
         app.app_config.paths.store(Arc::new(paths));
+
+        // One catalog track, reachable only under the jazz root.
+        let jazz_track_path = media.join("jazz").join("Artist").join("Album").join("01 - Song.mp3");
+        let jazz_track_id = crate::library::track_id(&jazz_track_path.to_string_lossy()).to_string();
+        {
+            let storage_path = crate::library::resolve_metadata_storage_path(None, temp.path().to_str().unwrap());
+            let storage = crate::library::MetadataStorage::new(storage_path);
+            storage.initialize().await.unwrap();
+            let entry = crate::library::MetadataCacheEntry::new(
+                jazz_track_path.to_string_lossy().into_owned(),
+                10,
+                1,
+                crate::library::MediaMetadata::Music(crate::library::MusicMetadata {
+                    title: "Song".to_string(),
+                    artist: "Artist".to_string(),
+                    album: "Album".to_string(),
+                    ..crate::library::MusicMetadata::default()
+                }),
+            );
+            storage.store(&entry).await.unwrap();
+        }
 
         // The persisted config knows only the jazz directory (hot reload off).
         let persisted_dto = ConfigDto {
@@ -2852,14 +2873,30 @@ mod tests {
             original_sources,
             "the rollback restores the sources file"
         );
-        assert_eq!(
-            live_names(&app),
-            vec!["music".to_string(), "jazz".to_string()],
-            "the rollback restores the previous live scan roots"
+        assert_eq!(live_names(&app), vec!["music".to_string()], "the rollback restores the previous live scan roots");
+
+        // Wait for the rollback build itself: it runs over the
+        // restored music root, so the jazz track stays invisible
+        // and no later timestamp change can be mistaken for it.
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            if app.music_index.built_at_ms() != built_before {
+                break;
+            }
+            assert!(tokio::time::Instant::now() < deadline, "the rollback rebuild runs");
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let rollback_built_at = app.music_index.built_at_ms();
+        assert_ne!(rollback_built_at, built_before, "the rollback build published");
+        assert_eq!(app.music_index.load().track_count(), 0, "the rollback index holds no jazz track");
+        assert!(
+            app.music_index.load().track(&jazz_track_id).is_none(),
+            "the jazz track is invisible under the restored roots"
         );
 
         // With the bouquet dir readable again, the retry syncs the
-        // roots anew and rebuilds the music index over them.
+        // roots anew and must publish an index that actually
+        // contains the jazz track, the retry-only root's track.
         tokio::fs::remove_file(&bouquet_dir).await.unwrap();
         tokio::fs::create_dir_all(&bouquet_dir).await.unwrap();
         let response = save(app.clone(), sources_file.clone(), updated_sources).await;
@@ -2867,12 +2904,18 @@ mod tests {
         assert_eq!(live_names(&app), vec!["jazz".to_string()], "the retry publishes the persisted roots");
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
         loop {
-            if app.music_index.built_at_ms() != built_before {
+            let index = app.music_index.load();
+            if app.music_index.built_at_ms() != rollback_built_at && index.track(&jazz_track_id).is_some() {
                 break;
             }
-            assert!(tokio::time::Instant::now() < deadline, "the music index rebuild runs after the retry");
+            assert!(tokio::time::Instant::now() < deadline, "the retry rebuild publishes the jazz track");
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
+        let index = app.music_index.load();
+        assert_eq!(index.track_count(), 1, "the retry index holds exactly the jazz track");
+        let track = index.track(&jazz_track_id).expect("the jazz track is visible after the retry");
+        assert_eq!(track.title.as_ref(), "Song");
+        assert_eq!(track.path.as_ref(), jazz_track_path.to_str().expect("utf8 track path"));
     }
 
     #[tokio::test]

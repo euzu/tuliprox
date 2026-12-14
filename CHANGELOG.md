@@ -2,19 +2,20 @@
 
 ## Unreleased
 
-- **Music user state is keyed by a stable per-account `music_id`.** Accounts created through the API or the Web UI
-  get a generated id and keep it across updates and renames, so a rename keeps stars, playlists, play counts and
-  scrobbling credentials, while delete plus recreate with the same username starts empty and the deleted
-  account's state file is removed by orphan cleanup. Two accounts with the same explicit `music_id` are a config
-  error. Hand-written accounts without a `music_id` keep the legacy username-derived state file, so existing
-  installs keep their data without migration; the strong empty-start guarantee needs the id. The former
-  `accepted_users.json` registry and its cleanup markers are gone: the store syncs the configured accounts at
-  startup and after every reload, create, update and delete, listings only show configured accounts under their
-  current username, and state files no account references are deleted best-effort (never while the account list
-  could not be loaded, and never blocking a startup, reload or delete). While the account list is incomplete
-  because the user database could not be read, cleanup deletes nothing and the server serves the file accounts.
-  A username starting with `music:` is rejected, because without a `music_id` it would share the state key of
-  the account whose id is the rest of the name.
+- **Music user state is keyed by a stable per-account `music_id`, assigned at startup.** Accounts created through
+  the API or the Web UI always get a generated id (a request id is ignored), updates always keep the stored id,
+  and at startup every account without one gets a generated id persisted to the store that owns it
+  (`api-proxy.yml` or the user DB), after which its legacy username-keyed state file moves to the id-keyed path.
+  A failed persist only logs and keeps the legacy key for that run; an incomplete startup account list (for
+  example an unreadable user DB) skips the migration. Hand-written accounts added later keep the legacy key until
+  the next restart assigns their id. State files are never swept automatically: a removed account's id-keyed file
+  stays on disk unreachable behind its random id, a removed legacy account's file moves aside on reload so a
+  re-added name starts empty, and only an explicit API delete removes the state file and sidecars (after in-flight
+  writes drained, best effort). Two accounts that share one effective state key still publish at startup but lose
+  their music access until fixed; saves and reloads reject duplicates. A username starting with `music:` is
+  accepted again, so existing IPTV accounts keep working after upgrade. The former `accepted_users.json` registry
+  and its cleanup markers are gone: the store syncs the configured accounts at startup and after every reload,
+  create, update and delete, and listings only show configured accounts under their current username.
 
 - **Failed sources saves and mixed-kind scans keep live and catalog state exact.** A config hot reload now takes
   the same save lock as a sources save, so a reload cannot publish a newer library between a save's scan-root

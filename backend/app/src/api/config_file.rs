@@ -350,12 +350,11 @@ impl ConfigFile {
                 // Point the music state store at the published
                 // accounts: kept keys keep their state (also across
                 // a password change or a rename with the same music
-                // id), removed keys fail closed, and a new account
-                // under an old name reads only its own key. Then
-                // delete state files no account references; cleanup
-                // is best effort and never fails the reload.
+                // id), removed keys fail closed, a removed legacy
+                // account has its file moved aside, and a new account
+                // under an old name reads only its own key. Nothing
+                // is deleted on a reload.
                 app_state.subsonic_users.sync_from_config(&app_state.app_config);
-                app_state.subsonic_users.cleanup_orphans().await;
                 let paths = app_state.app_config.paths.load();
                 info!("Loaded Api Proxy File: {:?}", paths.api_proxy_file_path);
             }
@@ -1076,11 +1075,10 @@ mod tests {
                 .await?;
             app_state.subsonic_users.flush_user(username).await?;
         }
-        // Bob was deleted through the API (sync plus orphan cleanup)
-        // while the published config still lists him, and Carol is a
-        // name with no configured account yet.
+        // Bob was deleted through the API (sync retires his legacy
+        // file) while the published config still lists him, and
+        // Carol is a name with no configured account yet.
         app_state.subsonic_users.seed_accounts_for_test(&[("alice", None)]);
-        app_state.subsonic_users.cleanup_orphans().await;
         // Stale state of an earlier account with Carol's name sits on disk.
         let carol_file = storage
             .join("subsonic")
@@ -1120,10 +1118,10 @@ mod tests {
             app_state.subsonic_users.snapshot("alice").await.is_err(),
             "removed user is unconfigured after the reload"
         );
-        assert!(!alice_file.exists(), "removed user state file is gone");
+        assert!(!alice_file.exists(), "the removed legacy user file moved aside");
         let bob = app_state.subsonic_users.snapshot("bob").await?;
-        assert!(bob.starred.is_empty(), "the deleted user file was cleaned, so bob restarts empty");
-        assert!(!carol_file.exists(), "the stale legacy carol file is orphan-cleaned at the reload");
+        assert!(bob.starred.is_empty(), "the deleted user file was retired, so bob restarts empty");
+        assert!(carol_file.exists(), "the stale legacy carol file stays on disk, unreachable at the reload");
         let carol = app_state.subsonic_users.snapshot("music:carol-id-1").await?;
         assert!(carol.starred.is_empty(), "added user starts with empty state");
         assert_eq!(carol.listenbrainz_token, None, "added user sees no stale ListenBrainz token");
@@ -1228,8 +1226,8 @@ mod tests {
         ConfigFile::ApiProxy.reload(&api_proxy_yml, &app_state).await?;
 
         assert!(app_state.subsonic_users.snapshot("alice").await.is_err(), "removed user is unconfigured");
-        assert!(!alice_file.exists(), "removed user file is orphan-cleaned at the reload");
-        assert!(!carol_file.exists(), "stale legacy carol file is orphan-cleaned at the reload");
+        assert!(!alice_file.exists(), "the removed legacy user file moved aside at the reload");
+        assert!(carol_file.exists(), "the stale legacy carol file stays on disk at the reload");
         let carol = app_state.subsonic_users.snapshot("music:carol-id-1").await?;
         assert!(carol.starred.is_empty(), "added music id user starts empty: {:?}", carol.starred);
         assert_eq!(carol.listenbrainz_token, None, "added music id user sees no stale token");
@@ -1246,7 +1244,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn api_proxy_reload_publishes_despite_a_blocked_orphan_cleanup() -> Result<(), Box<dyn std::error::Error>> {
+    async fn api_proxy_reload_never_sweeps_an_unconfigured_legacy_path() -> Result<(), Box<dyn std::error::Error>> {
         let dir = tempfile::tempdir()?;
         let storage = dir.path().join("storage");
         std::fs::create_dir_all(&storage)?;
@@ -1257,25 +1255,33 @@ mod tests {
         let app_state = reload_test_app_state(&dir, &storage, &api_proxy_yml, &sources_yml);
         ConfigFile::ApiProxy.reload(&api_proxy_yml, &app_state).await?;
 
-        // A directory at Carol's legacy state path blocks file
-        // deletion. The reload must still publish; cleanup is
-        // best effort.
+        // Carol arrives with her own music id. A directory sits at
+        // her unconfigured legacy path: the reload publishes her,
+        // serves her id-keyed state, and leaves the obstruction
+        // exactly where it is. A reload never sweeps files.
         let carol_file = reload_state_file(&storage, "carol");
         std::fs::create_dir_all(&carol_file)?;
-        std::fs::write(&api_proxy_yml, reload_users_yaml(&["alice", "bob", "carol"]))?;
+        let mut with_carol = reload_users_yaml(&["alice", "bob"]);
+        with_carol.push_str("      - username: carol\n        password: pw-carol\n        music_id: carol-id-1\n");
+        std::fs::write(&api_proxy_yml, with_carol)?;
         ConfigFile::ApiProxy.reload(&api_proxy_yml, &app_state).await?;
         let published = app_state.app_config.api_proxy.load();
         let names = published.as_ref().map_or_else(Vec::new, |proxy| published_usernames(proxy));
         assert_eq!(
             names,
             vec!["alice".to_string(), "bob".to_string(), "carol".to_string()],
-            "the reload publishes carol despite the blocked cleanup"
+            "the reload publishes carol"
         );
+        assert!(carol_file.is_dir(), "the unconfigured legacy path is untouched by the reload");
+        let carol = app_state.subsonic_users.snapshot("music:carol-id-1").await?;
+        assert!(carol.starred.is_empty(), "carol serves her own id-keyed state: {:?}", carol.starred);
 
+        // Clearing the obstruction and reloading again still
+        // deletes nothing: a stale file at the legacy path remains.
         std::fs::remove_dir_all(&carol_file)?;
+        std::fs::write(&carol_file, b"{}")?;
         ConfigFile::ApiProxy.reload(&api_proxy_yml, &app_state).await?;
-        let carol = app_state.subsonic_users.snapshot("carol").await?;
-        assert!(carol.starred.is_empty(), "carol starts empty once the block clears: {:?}", carol.starred);
+        assert!(carol_file.exists(), "a later reload still sweeps nothing");
         Ok(())
     }
 

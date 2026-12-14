@@ -20,7 +20,7 @@ use std::{path::Path, sync::Arc};
 
 /// A fresh stable music id for a newly created account: 128 random
 /// bits as lowercase hex.
-fn generate_music_id() -> String { hex::encode(uuid::Uuid::new_v4().as_bytes()) }
+fn generate_music_id() -> String { tuliprox_core::model::generate_music_id() }
 
 async fn validate_user_filter(
     axum::extract::State(app_state): axum::extract::State<Arc<AppState>>,
@@ -108,23 +108,24 @@ async fn save_config_api_proxy_user(
             }
         }
     }
-    // The stable music id keys the account music state. A request
-    // without one keeps the stored id on update and gets a generated
-    // id on create, so delete plus recreate with the same name starts
-    // with empty state while an update or rename keeps it.
-    if credential.music_id.as_deref().is_none_or(|value| value.trim().is_empty()) {
-        let stored_music_id = api_proxy
+    // The stable music id keys the account music state. A create
+    // always gets a freshly generated id, ignoring any request
+    // value, so delete plus recreate with the same name starts
+    // empty even when a removed account's file survived on disk.
+    // An update always keeps the stored id and ignores the request
+    // value, so an edit can never move the account onto another
+    // account's state or orphan its own. Hand-written YAML may
+    // still set ids; the next startup migration assigns the rest.
+    credential.music_id = if is_update {
+        api_proxy
             .user
             .iter()
             .flat_map(|target| target.credentials.iter())
             .find(|user| user.username == credential.username)
-            .and_then(|user| user.normalized_music_id());
-        credential.music_id = match stored_music_id {
-            Some(music_id) => Some(music_id),
-            None if !is_update => Some(generate_music_id()),
-            None => None,
-        };
-    }
+            .and_then(|user| user.normalized_music_id())
+    } else {
+        Some(generate_music_id())
+    };
     let new_user = {
         let mut user = ProxyUserCredentials::from(&credential);
         user.resolve_plan_with_templates(&api_proxy.plan_map(), api_proxy.templates.as_deref());
@@ -243,11 +244,9 @@ async fn save_config_api_proxy_user(
         return (axum::http::StatusCode::INTERNAL_SERVER_ERROR, axum::Json(json!({"error": err.to_string()})))
             .into_response();
     }
-    // Point the music state store at the published accounts and
-    // delete state files no account references any more. Cleanup is
-    // best effort and never fails the save.
+    // Point the music state store at the published accounts. State
+    // files of accounts that are not published stay on disk.
     app_state.subsonic_users.sync_accounts(&new_api_proxy);
-    app_state.subsonic_users.cleanup_orphans().await;
     // Only after the write succeeded and the new config is live: an event
     // published before the store could describe a state no reader can see.
     app_state.event_manager.send_event(EventMessage::UserLifecycle(UserLifecycleEvent::new(
@@ -309,8 +308,14 @@ async fn delete_config_api_proxy_user(
         let mut api_proxy = (*old_api_proxy).clone();
         let mut modified = false;
 
+        let mut deleted_music_key: Option<String> = None;
         for target_user in &mut api_proxy.user {
             if target_user.target == target_name {
+                deleted_music_key = target_user
+                    .credentials
+                    .iter()
+                    .find(|user| user.username == username)
+                    .map(|user| user.music_state_key());
                 let count = target_user.credentials.len();
                 target_user.credentials.retain(|user| user.username != username);
                 modified = count != target_user.credentials.len();
@@ -359,13 +364,16 @@ async fn delete_config_api_proxy_user(
             }
             // Published: the account removal is committed. Syncing
             // drops the deleted account from the music state store
-            // (late writes for its key fail closed) and the orphan
-            // cleanup deletes its state files, scrobbling credentials
-            // included. Cleanup is best effort and never fails the
-            // delete. A password change does not reach this path and
-            // keeps the state.
+            // (late writes for its key fail closed), then its state
+            // file and sidecars are deleted explicitly after its
+            // in-flight flush drained, scrobbling credentials
+            // included. The deletion is best effort and never fails
+            // the delete. A password change does not reach this
+            // path and keeps the state.
             app_state.subsonic_users.sync_accounts(&new_api_proxy);
-            app_state.subsonic_users.cleanup_orphans().await;
+            if let Some(key) = &deleted_music_key {
+                app_state.subsonic_users.delete_state_for_key(key).await;
+            }
             if let Err(err) =
                 tuliprox_repository::user_settings_repository::remove_settings_unlocked(&settings_path, &settings_owner)
                     .await
@@ -827,7 +835,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn blocked_music_cleanup_still_removes_the_account_and_a_later_cleanup_finishes_it(
+    async fn blocked_music_delete_still_removes_the_account_and_stays_best_effort(
     ) -> Result<(), Box<dyn std::error::Error>> {
         let dir = tempfile::tempdir()?;
         let backup_dir = dir.path().join("backup");
@@ -899,6 +907,9 @@ mod tests {
         assert!(subsonic_path.exists(), "subsonic state file written");
         std::fs::remove_file(&subsonic_path)?;
         std::fs::create_dir(&subsonic_path)?;
+        // A file inside the directory keeps it from being removed
+        // as an empty dir: the explicit delete stays best effort.
+        std::fs::write(subsonic_path.join("blocker"), b"blocked")?;
 
         let router = v1_api_user_register_with_permissions(Router::new(), &app_state).with_state(app_state.clone());
         let response = router
@@ -914,16 +925,19 @@ mod tests {
         assert_eq!(response.status(), StatusCode::OK, "blocked music delete does not fail the account delete");
         let api_proxy = app_state.app_config.api_proxy.load();
         let creds = api_proxy.as_ref().unwrap().user[0].credentials.clone();
-        assert!(creds.is_empty(), "account removed although the music cleanup is blocked");
+        assert!(creds.is_empty(), "account removed although the music delete is blocked");
         assert!(!settings_path.exists(), "settings cleanup continues after the blocked music delete");
-        assert!(app_state.subsonic_users.snapshot("bob").await.is_err(), "bob stays unconfigured while blocked");
-
-        let _ = std::fs::remove_dir(&subsonic_path);
-        app_state.subsonic_users.cleanup_orphans().await;
-        assert!(!subsonic_path.exists(), "cleanup finishes the blocked deletion");
+        assert!(app_state.subsonic_users.snapshot("bob").await.is_err(), "bob stays unconfigured after the delete");
+        assert!(!subsonic_path.exists(), "the legacy path moved aside at the sync");
+        let retired: Vec<std::path::PathBuf> = std::fs::read_dir(subsonic_path.parent().expect("users dir"))?
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .filter(|path| path.to_string_lossy().contains(".retired-"))
+            .collect();
+        assert_eq!(retired.len(), 1, "the blocked directory remains under its retired name: {retired:?}");
+        assert!(retired[0].is_dir(), "the blocked directory itself was kept, best effort");
         let snapshots = app_state.subsonic_users.disk_snapshots().await;
         assert!(snapshots.iter().all(|(name, _)| name != "bob"), "no bob state lists after the delete");
-        assert!(app_state.subsonic_users.snapshot("bob").await.is_err(), "bob stays unconfigured after cleanup");
         Ok(())
     }
 
@@ -1133,7 +1147,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn user_with_music_prefix_username_is_rejected_on_create_and_update() -> Result<(), Box<dyn std::error::Error>>
+    async fn user_with_music_prefix_username_is_accepted_on_create_and_update() -> Result<(), Box<dyn std::error::Error>>
     {
         let dir = tempfile::tempdir()?;
         let backup_dir = dir.path().join("backup");
@@ -1183,24 +1197,23 @@ mod tests {
                     .body(Body::from(serde_json::to_string(&credential)?))?,
             )
             .await?;
-        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "a create with a music: username must answer 400");
-        let body = to_bytes(response.into_body(), 4096).await?;
-        let text = String::from_utf8_lossy(&body);
-        assert!(text.contains("must not start with 'music:'"), "clear message expected: {text}");
-        assert!(app_state.app_config.api_proxy.load_full().is_none(), "the rejected user must not go live");
+        assert_eq!(response.status(), StatusCode::OK, "a create with a music: username succeeds");
+        let live = app_state.app_config.api_proxy.load_full().expect("live api proxy config");
+        let evil = live
+            .user
+            .iter()
+            .flat_map(|target| target.credentials.iter())
+            .find(|user| user.username == "music:evil")
+            .expect("the music: user is live");
+        let music_id = evil.music_id.clone().expect("the create generated an id");
+        assert_eq!(music_id.len(), 32);
+        assert_ne!(music_id, "evil", "the generated id is not the username rest");
+        let fresh = app_state.subsonic_users.snapshot(&evil.music_state_key()).await?;
+        assert!(fresh.starred.is_empty(), "the music: user starts with empty state");
 
-        let alice_dto = shared::model::ProxyUserCredentialsDto {
-            username: "alice".to_string(),
-            password: "alicepass".to_string(),
-            ..Default::default()
-        };
-        app_state.app_config.api_proxy.store(Some(Arc::new(ApiProxyConfig {
-            user: vec![crate::model::TargetUser {
-                target: "main".to_string(),
-                credentials: vec![Arc::new(crate::model::ProxyUserCredentials::from(&alice_dto))],
-            }],
-            ..Default::default()
-        })));
+        // An update of the same account keeps working and keeps its id.
+        let mut updated = credential.clone();
+        updated.password = "newpass".to_string();
         let response = router
             .oneshot(
                 Request::builder()
@@ -1208,19 +1221,23 @@ mod tests {
                     .uri("/user/main")
                     .header("Authorization", format!("Bearer {writer}"))
                     .header("Content-Type", "application/json")
-                    .body(Body::from(serde_json::to_string(&credential)?))?,
+                    .body(Body::from(serde_json::to_string(&updated)?))?,
             )
             .await?;
-        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "an update to a music: username must answer 400");
+        assert_eq!(response.status(), StatusCode::OK, "an update of a music: username succeeds");
         let live = app_state.app_config.api_proxy.load_full().expect("live api proxy config");
-        let usernames: Vec<&str> =
-            live.user.iter().flat_map(|target| target.credentials.iter().map(|user| user.username.as_str())).collect();
-        assert_eq!(usernames, vec!["alice"], "the rejected update must not go live");
+        let evil = live
+            .user
+            .iter()
+            .flat_map(|target| target.credentials.iter())
+            .find(|user| user.username == "music:evil")
+            .expect("the music: user is still live");
+        assert_eq!(evil.music_id.as_deref(), Some(music_id.as_str()), "the update keeps the generated id");
         Ok(())
     }
 
     #[tokio::test]
-    async fn create_user_generates_music_id_starts_empty_and_cleans_stale_state(
+    async fn create_user_generates_music_id_starts_empty_and_leaves_stale_legacy_file(
     ) -> Result<(), Box<dyn std::error::Error>> {
         let dir = tempfile::tempdir()?;
         let backup_dir = dir.path().join("backup");
@@ -1297,7 +1314,7 @@ mod tests {
         };
         let response = router.clone().oneshot(create("alice")).await?;
         assert_eq!(response.status(), StatusCode::OK, "create succeeds");
-        assert!(!alice_path.exists(), "stale legacy state file deleted by orphan cleanup on create");
+        assert!(alice_path.exists(), "the stale legacy file stays on disk, unreachable behind the generated id");
         let live = app_state.app_config.api_proxy.load_full().expect("live api proxy config");
         let alice_key = live
             .user
@@ -1312,8 +1329,8 @@ mod tests {
         assert!(fresh.lastfm.is_none(), "new user inherits no Last.fm session");
 
         // A directory where dave state would sit cannot block the
-        // create: the account gets its own key and the orphan cleanup
-        // removes the empty directory.
+        // create: the account gets its own key and the directory
+        // stays where it is.
         let dave_path = state_file("dave");
         std::fs::create_dir_all(&dave_path)?;
         let response = router.oneshot(create("dave")).await?;
@@ -1322,13 +1339,12 @@ mod tests {
         let usernames: Vec<&str> =
             live.user.iter().flat_map(|target| target.credentials.iter().map(|user| user.username.as_str())).collect();
         assert_eq!(usernames, vec!["alice", "dave"], "dave is created despite the blocked stale path");
-        assert!(!dave_path.exists(), "orphan cleanup removed the empty stale directory");
+        assert!(dave_path.is_dir(), "the blocked stale directory is untouched");
         Ok(())
     }
 
     #[tokio::test]
-    async fn create_user_with_duplicate_music_id_is_rejected_before_persist() -> Result<(), Box<dyn std::error::Error>>
-    {
+    async fn create_user_ignores_a_request_music_id() -> Result<(), Box<dyn std::error::Error>> {
         let dir = tempfile::tempdir()?;
         let backup_dir = dir.path().join("backup");
         std::fs::create_dir_all(&backup_dir)?;
@@ -1393,18 +1409,32 @@ mod tests {
                     .body(Body::from(serde_json::to_string(&duplicate)?))?,
             )
             .await?;
-        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "a duplicate music id must answer 400");
-        let body = to_bytes(response.into_body(), 4096).await?;
-        let text = String::from_utf8_lossy(&body);
-        assert!(text.contains("music_id"), "{text}");
+        assert_eq!(response.status(), StatusCode::OK, "a create with a request music id succeeds with a generated one");
         let live = app_state.app_config.api_proxy.load_full().expect("live api proxy config");
         let usernames: Vec<&str> =
             live.user.iter().flat_map(|target| target.credentials.iter().map(|user| user.username.as_str())).collect();
-        assert_eq!(usernames, vec!["alice"], "the rejected user must not go live");
+        assert_eq!(usernames, vec!["alice", "mallory"], "both users are live");
+        let mallory = live
+            .user
+            .iter()
+            .flat_map(|target| target.credentials.iter())
+            .find(|user| user.username == "mallory")
+            .expect("mallory is live");
+        let generated = mallory.music_id.clone().expect("mallory got a generated id");
+        assert_eq!(generated.len(), 32);
+        assert_ne!(generated, "shared-music-id", "the request id is ignored on create");
+        let alice = live
+            .user
+            .iter()
+            .flat_map(|target| target.credentials.iter())
+            .find(|user| user.username == "alice")
+            .expect("alice is live");
+        assert_eq!(alice.music_id.as_deref(), Some("shared-music-id"), "alice keeps her own id");
         Ok(())
     }
 
     #[tokio::test]
+    #[allow(clippy::too_many_lines)]
     async fn update_without_music_id_keeps_the_stored_id_and_state() -> Result<(), Box<dyn std::error::Error>> {
         let dir = tempfile::tempdir()?;
         let backup_dir = dir.path().join("backup");
@@ -1468,6 +1498,7 @@ mod tests {
         };
         let router = v1_api_user_register_with_permissions(Router::new(), &app_state).with_state(app_state.clone());
         let response = router
+            .clone()
             .oneshot(
                 Request::builder()
                     .method("PUT")
@@ -1488,6 +1519,34 @@ mod tests {
         assert_eq!(alice.music_id.as_deref(), Some("fixed-music-id"), "update without a music id keeps the stored id");
         let kept = app_state.subsonic_users.snapshot("music:fixed-music-id").await?;
         assert_eq!(kept.starred.get("song-1"), Some(&100), "update keeps the music state");
+
+        // A request id on update is ignored too: the stored id wins,
+        // so an edit can neither orphan the state nor steal a key.
+        let mut forged = updated.clone();
+        forged.password = "thirdpass".to_string();
+        forged.music_id = Some("someone-elses-id".to_string());
+        let response = router
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri("/user/main")
+                    .header("Authorization", format!("Bearer {writer}"))
+                    .header("Content-Type", "application/json")
+                    .body(Body::from(serde_json::to_string(&forged)?))?,
+            )
+            .await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        let live = app_state.app_config.api_proxy.load_full().expect("live api proxy config");
+        let alice = live
+            .user
+            .iter()
+            .flat_map(|target| target.credentials.iter())
+            .find(|user| user.username == "alice")
+            .expect("alice is live");
+        assert_eq!(alice.music_id.as_deref(), Some("fixed-music-id"), "update ignores a foreign request id");
+        let kept = app_state.subsonic_users.snapshot("music:fixed-music-id").await?;
+        assert_eq!(kept.starred.get("song-1"), Some(&100), "the state stayed under the stored id");
+        assert_eq!(app_state.subsonic_users.key_for_username("alice").as_deref(), Some("music:fixed-music-id"));
         Ok(())
     }
 }

@@ -108,9 +108,11 @@ Optionally set a per-user `subsonic_password` on the user (`user[].credentials[]
 are described under Authentication.
 
 Each account also carries a stable `music_id` (`user[].credentials[].music_id`) that keys its music state. Accounts
-created through the API or the Web UI get a generated one and keep it across updates and renames; you normally never
-edit it. Two accounts must not share one explicit `music_id`; a save that tries answers with a config error.
-Hand-written accounts without a `music_id` keep the legacy username-derived state file (see Per-user data).
+created through the API or the Web UI get a generated one (a `music_id` sent with the create request is ignored) and
+keep it across updates and renames; you normally never edit it, and an update always keeps the stored id. Two
+accounts must not end up with the same effective state key; a save that tries answers with a config error. At
+startup, every account without a `music_id` gets a generated one assigned and persisted (see Per-user data); a
+hand-written account added later keeps the legacy username-derived key until the next restart assigns its id.
 
 ### Full example
 
@@ -389,7 +391,7 @@ releases its slot and its connection.
 
 Playlists, stars, ratings, play counts, the play queue and bookmarks are stored per user in one JSON file each:
 `<storage_dir>/subsonic/users/<hash>.json`, where `<hash>` is the hex BLAKE3 hash of the account effective state
-key: its `music_id` when set, otherwise the username (the legacy key, so existing installs keep their files). The state is kept
+key: `music:<music_id>` when an id is set, otherwise the username (the legacy key, so existing installs keep their files). The state is kept
 in memory while the server runs and written back through atomic file writes, debounced about 2 seconds behind the
 last change and flushed on shutdown. Because the file also holds the scrobbling credentials, treat `storage_dir` as
 confidential.
@@ -405,23 +407,30 @@ A state file with invalid JSON is moved aside to `<file>.corrupt-<unix-seconds>`
 user starts with empty state; the next flush then writes a fresh file instead of overwriting the corrupt one. Other
 read errors fail the request and leave the file untouched.
 
-When an account is deleted, its state file is deleted too. Deleting an account and creating one with the same
+When an account is deleted through the API, its state file is deleted too. Deleting an account and creating one with the same
 username starts empty, because the new account gets a new `music_id` and reads only its own key. Renaming an
 account (same `music_id`, new username) keeps the state, as does a password change or a move to another target.
 A request that authenticated before the deletion answers not authorized (error 50) when it resumes afterwards, on
 reads and writes alike, and never sees the recreated account's state. A track file replaced on disk by a directory
 or a fifo answers like an unknown id on `stream` and `download`, as it already did on `HEAD`.
 
-Hand-written accounts without a `music_id` keep the legacy key derived from the username, exactly as before, so
-existing installs keep their files without migration. A username must not start with `music:`; the prefix is
-reserved for the state keys of accounts with a `music_id`, so such a username is rejected. For those accounts,
-delete plus recreate under the same name
-addresses the same legacy file; the strong empty-start guarantee needs a `music_id`, so create the account through
-the API or add one by hand. Startup, every api-proxy reload and every account delete also remove state files whose
-key belongs to no configured account. Cleanup failures only log and never block startup, a reload or a delete, and
-nothing is deleted while the configured account list could not be loaded or is incomplete because the user
-database could not be read at startup (the server then serves the file accounts and leaves every state file in
-place). Public playlist and now-playing listings
+At startup, after the account list has been read completely (config file and, when enabled, the user database),
+every account without a `music_id` gets a generated one. The id is persisted to the store that owns the account
+(`api-proxy.yml`, or the user database while `use_user_db` is on), and only then is the legacy username-keyed state
+file, with its sidecars, renamed to the id-keyed path when that path is still free. If persisting fails, the
+account keeps its legacy key for this run (the failure is logged) and the migration retries at the next startup; if
+the account list could not be read completely, the migration is skipped and nothing is moved. A hand-written
+account added after startup keeps the legacy key derived from the username until the next restart assigns its id.
+
+State files are never deleted automatically. Removing an account from the config leaves an id-keyed file on disk,
+unreachable behind its random id; a removed legacy account has its file moved aside to a timestamped
+`<file>.retired-<time>` sidecar on reload, so a re-added account under the same name starts empty. The one
+deletion is an explicit account delete through the API: it removes that account's state file and sidecars after
+any in-flight write drained, best effort (a failure is logged and never fails the delete). A username may start
+with `music:`; it only collides when another account carries the id behind the prefix or two accounts share an
+id. Startup still publishes such accounts, but every colliding account loses its music access (the music API
+answers not authorized and the log names the accounts) until the collision is fixed, while saves and reloads keep
+rejecting duplicates. Public playlist and now-playing listings
 only ever show configured accounts, under their current username.
 
 ## Scrobbling

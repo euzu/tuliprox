@@ -5,10 +5,10 @@ use crate::{
     utils::{deserialize_timestamp, is_blank_optional_string},
 };
 
-/// Reserved prefix of the music state keys of accounts that carry a
-/// music id. A username must not start with it: without a music id the
-/// username itself is the state key, so such a name would collide with
-/// the key of the account whose music id is the rest.
+/// Prefix of the music state keys of accounts that carry a music
+/// id. A username may start with it: it then only collides when
+/// another account carries the id behind the prefix, and duplicate
+/// startup accounts lose their music state access instead.
 pub const MUSIC_STATE_KEY_PREFIX: &str = "music:";
 
 #[derive(Debug, Copy, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
@@ -82,12 +82,6 @@ impl ProxyUserCredentialsDto {
         templates: Option<&[crate::model::PatternTemplate]>,
     ) -> Result<(), TuliproxError> {
         self.trim();
-        if self.username.starts_with(MUSIC_STATE_KEY_PREFIX) {
-            return Err(TuliproxError::ProxyUser(format!(
-                "Username '{}' must not start with '{MUSIC_STATE_KEY_PREFIX}'",
-                self.username
-            )));
-        }
         if let Some(na) = &mut self.network_access {
             na.prepare()?;
             if na.is_empty() {
@@ -137,12 +131,6 @@ impl ProxyUserCredentialsDto {
     pub fn validate(&self) -> Result<(), TuliproxError> {
         if self.username.is_empty() {
             return Err(TuliproxError::ProxyUser("Username required".to_string()));
-        }
-        let username = self.username.trim();
-        if username.starts_with(MUSIC_STATE_KEY_PREFIX) {
-            return Err(TuliproxError::ProxyUser(format!(
-                "Username '{username}' must not start with '{MUSIC_STATE_KEY_PREFIX}'"
-            )));
         }
         if self.password.is_empty() {
             return Err(TuliproxError::ProxyUser("Password required".to_string()));
@@ -458,25 +446,15 @@ mod tests {
     }
 
     #[test]
-    fn prepare_rejects_username_with_music_prefix() {
+    fn prepare_and_validate_accept_username_with_music_prefix() {
         let mut user = ProxyUserCredentialsDto {
             username: "music:evil".to_string(),
             password: "secret".to_string(),
             ..Default::default()
         };
-        let err = user.prepare().expect_err("a music: username must be rejected");
-        assert_eq!(err.message(), "Username 'music:evil' must not start with 'music:'");
-    }
-
-    #[test]
-    fn validate_rejects_username_with_music_prefix() {
-        let user = ProxyUserCredentialsDto {
-            username: "music:evil".to_string(),
-            password: "secret".to_string(),
-            ..Default::default()
-        };
-        let err = user.validate().expect_err("a music: username must be rejected");
-        assert_eq!(err.message(), "Username 'music:evil' must not start with 'music:'");
+        assert!(user.prepare().is_ok(), "an existing music: username must keep loading");
+        assert_eq!(user.username, "music:evil");
+        assert!(user.validate().is_ok(), "an existing music: username must stay valid");
     }
 
     #[test]
