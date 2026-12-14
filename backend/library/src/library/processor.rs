@@ -357,29 +357,46 @@ fn entry_file_paths(entry: &MetadataCacheEntry) -> Vec<&str> {
     paths
 }
 
+/// The paths of `paths` where a stored row of the other media
+/// kind than `music` still waits: a failed replacement leaves
+/// that row unresolved, so every directory covering the path has
+/// reconciliation left.
+fn reconcile_paths_for(snapshot_rows: &HashSet<(String, bool)>, paths: &[&str], music: bool) -> HashSet<String> {
+    paths
+        .iter()
+        .filter(|path| snapshot_rows.iter().any(|(row_path, row_music)| row_path == *path && *row_music != music))
+        .map(|path| (*path).to_string())
+        .collect()
+}
+
 /// Marks every configured scan directory that reaches one of
-/// `paths` for the media kind `music` as scanned incompletely in
-/// this run, by directory index. Such a directory keeps its stored
-/// fingerprint, so the next scan retries its reclassification.
-/// Tracking the index, not the path, keeps a failure below a
-/// recursive directory from blocking a non-recursive sibling on
-/// the same path that never reaches the failed file. The kind
-/// keeps a movie-only failure from blocking a music directory on
-/// the same path (and the other way round): only a directory whose
-/// content type catalogs the failed kind can have had work depend
-/// on it. Callers pass the failed group's kind, or the old row's
-/// kind when a failed replacement or deletion leaves that row
-/// unresolved.
+/// `paths` as scanned incompletely in this run, by directory
+/// index. Such a directory keeps its stored fingerprint, so the
+/// next scan retries its reclassification. Tracking the index,
+/// not the path, keeps a failure below a recursive directory from
+/// blocking a non-recursive sibling on the same path that never
+/// reaches the failed file. A directory counts when it reaches
+/// the path for the failed kind `music`, or when the path is in
+/// `reconcile_paths`: a stored row of another kind, or the failed
+/// row itself at a delete site, still waits there, so every
+/// directory covering the path has reconciliation left even when
+/// its `content_type` no longer accepts the old kind. Callers
+/// pass the failed group's kind for `music`, or `None` when no
+/// new row is involved.
 fn mark_incomplete_roots(
     incomplete_roots: &mut HashSet<usize>,
     directories: &[LibraryScanDirectory],
     paths: &[&str],
-    music: bool,
+    music: Option<bool>,
+    reconcile_paths: &HashSet<String>,
 ) {
     for (index, directory) in directories.iter().enumerate() {
-        if accepts_extension(directory.content_type, music)
-            && paths.iter().any(|path| root_reaches_path(directory, Path::new(path)))
-        {
+        let marked = paths.iter().any(|path| {
+            root_reaches_path(directory, Path::new(path))
+                && (music.is_some_and(|kind| accepts_extension(directory.content_type, kind))
+                    || reconcile_paths.contains(*path))
+        });
+        if marked {
             incomplete_roots.insert(index);
         }
     }
@@ -792,6 +809,17 @@ impl LibraryProcessor {
             existing_map.entry(entry.file_path.clone()).or_default().push(entry.clone());
         }
         let path_owners = PathOwnerIndex::build(&existing_entries);
+        // Stored rows by (file path, is music) for the scan snapshot:
+        // a failed group leaves a row of the other kind at its path
+        // unresolved, and every directory covering that path then
+        // keeps its fingerprint pending (see `mark_incomplete_roots`).
+        let snapshot_rows: HashSet<(String, bool)> = existing_entries
+            .iter()
+            .flat_map(|entry| {
+                let entry_music = matches!(entry.metadata, MediaMetadata::Music(_));
+                entry_file_paths(entry).into_iter().map(move |path| (path.to_string(), entry_music))
+            })
+            .collect();
 
         // Check global ffprobe config
         let ffprobe_enabled = self.is_local_ffprobe_enabled().await;
@@ -880,25 +908,48 @@ impl LibraryProcessor {
                         processed_paths.extend(paths.iter().map(|path| (*path).to_string()));
                     } else {
                         let music = matches!(group, MediaGroup::Track { .. });
-                        mark_incomplete_roots(&mut incomplete_roots, &self.config.scan_directories, &paths, music);
+                        let reconcile = reconcile_paths_for(&snapshot_rows, &paths, music);
+                        mark_incomplete_roots(
+                            &mut incomplete_roots,
+                            &self.config.scan_directories,
+                            &paths,
+                            Some(music),
+                            &reconcile,
+                        );
                     }
                 }
                 Err(e) => {
                     error!("Error processing {group}: {e}");
                     result.errors += 1;
                     let music = matches!(group, MediaGroup::Track { .. });
-                    mark_incomplete_roots(&mut incomplete_roots, &self.config.scan_directories, &paths, music);
+                    let reconcile = reconcile_paths_for(&snapshot_rows, &paths, music);
+                    mark_incomplete_roots(
+                        &mut incomplete_roots,
+                        &self.config.scan_directories,
+                        &paths,
+                        Some(music),
+                        &reconcile,
+                    );
                 }
             }
             for failed_uuid in uuid_claims.superseded_delete_failures.drain(..) {
                 result.errors += 1;
                 if let Some(entry) = existing_entries.iter().find(|entry| entry.uuid == failed_uuid) {
-                    // The old row stays unresolved, so its kind keeps
-                    // its root incomplete; the replacement row itself
-                    // was already written or confirmed.
+                    // The old row stays unresolved, so every
+                    // directory covering its paths stays incomplete,
+                    // even one whose content type no longer accepts
+                    // the old kind; the replacement row itself was
+                    // already written or confirmed.
                     let entry_paths = entry_file_paths(entry);
-                    let music = matches!(entry.metadata, MediaMetadata::Music(_));
-                    mark_incomplete_roots(&mut incomplete_roots, &self.config.scan_directories, &entry_paths, music);
+                    let reconcile: HashSet<String> = entry_paths.iter().map(|path| (*path).to_string()).collect();
+                    let music = matches!(group, MediaGroup::Track { .. });
+                    mark_incomplete_roots(
+                        &mut incomplete_roots,
+                        &self.config.scan_directories,
+                        &entry_paths,
+                        Some(music),
+                        &reconcile,
+                    );
                 }
             }
             result.errors += std::mem::take(&mut uuid_claims.deferred_incomplete_groups);
@@ -1003,9 +1054,19 @@ impl LibraryProcessor {
                 debug!("Removing orphaned entry for: {}", entry.file_path);
                 if let Err(e) = self.storage.delete_by_uuid(&entry.uuid).await {
                     error!("Failed to delete orphaned entry: {e}");
+                    // The failed row itself waits at its paths, so
+                    // every directory covering them stays incomplete,
+                    // even one whose content type no longer accepts
+                    // the row's kind.
                     let entry_paths = entry_file_paths(entry);
-                    let music = matches!(entry.metadata, MediaMetadata::Music(_));
-                    mark_incomplete_roots(&mut incomplete_roots, &self.config.scan_directories, &entry_paths, music);
+                    let reconcile: HashSet<String> = entry_paths.iter().map(|path| (*path).to_string()).collect();
+                    mark_incomplete_roots(
+                        &mut incomplete_roots,
+                        &self.config.scan_directories,
+                        &entry_paths,
+                        None,
+                        &reconcile,
+                    );
                     // Counted in every mode: the standalone scan
                     // task runs best-effort and must see the failure.
                     result.errors += 1;
@@ -5144,6 +5205,216 @@ mod tests {
             stored.get(&root_key),
             Some(&combined_fingerprint(&[expected_top, old_all])),
             "combined fingerprint mixes the completed top value with the pending all value"
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_reclassification_keeps_old_kind_sibling_fingerprint_pending() {
+        let storage = tempfile::tempdir().unwrap();
+        let media_root = tempfile::tempdir().unwrap();
+        tokio::fs::write(media_root.path().join("Clip.mp4"), b"fake clip").await.unwrap();
+        let root_path = media_root.path().to_string_lossy().into_owned();
+        let make = |vod: &[&str], audio: &[&str], fallback: bool| {
+            let config = LibraryConfig::from(&LibraryConfigDto {
+                enabled: true,
+                supported_vod_extensions: vod.iter().map(std::string::ToString::to_string).collect(),
+                supported_audio_extensions: audio.iter().map(std::string::ToString::to_string).collect(),
+                scan_directories: vec![
+                    LibraryScanDirectoryDto {
+                        path: root_path.clone(),
+                        name: "music".to_string(),
+                        content_type: LibraryContentType::Music,
+                        ..LibraryScanDirectoryDto::default()
+                    },
+                    LibraryScanDirectoryDto {
+                        path: root_path.clone(),
+                        name: "movie".to_string(),
+                        content_type: LibraryContentType::Movie,
+                        ..LibraryScanDirectoryDto::default()
+                    },
+                ],
+                metadata: shared::model::LibraryMetadataConfigDto {
+                    fallback_to_filename: fallback,
+                    ..Default::default()
+                },
+                ..LibraryConfigDto::default()
+            });
+            LibraryProcessor::new(config, None, reqwest::Client::new(), storage.path().to_str().unwrap())
+        };
+
+        // mp4 starts in the audio list: the file catalogs as a track
+        // under the music directory.
+        let first = make(&["mkv"], &["mp4"], true);
+        let initial_result = first.scan(false).await.expect("first scan");
+        assert_eq!(initial_result.errors, 0);
+        let initial = first.get_all_entries().await.unwrap();
+        assert_eq!(catalog_kinds_of(&initial), vec!["music"]);
+        let music_uuid = initial[0].uuid.clone();
+        let before = first.storage.load_scan_fingerprints().await;
+        let music_key = fingerprint_key(&root_path, "music");
+        let movie_key = fingerprint_key(&root_path, "movie");
+        assert!(before.contains_key(&music_key), "music fingerprint stored: {before:?}");
+        assert!(before.contains_key(&movie_key), "movie fingerprint stored: {before:?}");
+
+        // mp4 moves to the video list and the movie cannot resolve
+        // without the filename fallback. The failed replacement
+        // leaves the old music row unresolved, so the music
+        // directory keeps its fingerprint pending as well.
+        let failing = make(&["mkv", "mp4"], &["mp3"], false);
+        let result = failing.scan(false).await.expect("scan with failing replacement");
+        assert!(result.errors >= 1, "the replacement fails metadata resolution: {result:?}");
+        let entries = failing.get_all_entries().await.unwrap();
+        assert_eq!(catalog_kinds_of(&entries), vec!["music"], "the old music row survives the failed replacement");
+        assert_eq!(entries[0].uuid, music_uuid);
+        let after = failing.storage.load_scan_fingerprints().await;
+        assert_eq!(after.get(&music_key), before.get(&music_key), "the music root fingerprint stays pending");
+        assert_eq!(after.get(&movie_key), before.get(&movie_key), "the movie root fingerprint stays pending");
+
+        // With the fallback back, the retry replaces the music row
+        // under the same uuid and both fingerprints advance.
+        let retry = make(&["mkv", "mp4"], &["mp3"], true);
+        let result = retry.scan(false).await.expect("retry scan");
+        assert_eq!(result.errors, 0);
+        let entries = retry.get_all_entries().await.unwrap();
+        assert_eq!(catalog_kinds_of(&entries), vec!["movie"]);
+        assert_eq!(entries[0].uuid, music_uuid);
+        let stored = retry.storage.load_scan_fingerprints().await;
+        assert_eq!(
+            stored.get(&music_key),
+            Some(&classification_fingerprint(&retry.config, &retry.config.scan_directories[0])),
+            "the music root fingerprint advances once the row is replaced"
+        );
+        assert_eq!(
+            stored.get(&movie_key),
+            Some(&classification_fingerprint(&retry.config, &retry.config.scan_directories[1])),
+            "the movie root fingerprint advances once the row is replaced"
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_superseded_delete_after_switch_keeps_fingerprint_pending() {
+        let storage = tempfile::tempdir().unwrap();
+        let media_root = tempfile::tempdir().unwrap();
+        let first = media_root.path().join("Show.S01E01.mkv");
+        let second = media_root.path().join("Show.S01E02.mkv");
+        tokio::fs::write(&first, b"fake episode one").await.unwrap();
+        tokio::fs::write(&second, b"fake episode two").await.unwrap();
+        let root_key = media_root.path().to_string_lossy().into_owned();
+        let make = |vod: &[&str], audio: &[&str], content_type: LibraryContentType| {
+            LibraryProcessor::new(
+                typed_config(media_root.path(), vod, audio, content_type),
+                None,
+                reqwest::Client::new(),
+                storage.path().to_str().unwrap(),
+            )
+        };
+
+        // mkv starts in the audio list under a music directory: both
+        // episodes catalog as tracks.
+        let music_first = make(&["mp4"], &["mkv"], LibraryContentType::Music);
+        music_first.scan(false).await.expect("music-first scan");
+        let initial = music_first.get_all_entries().await.unwrap();
+        assert_eq!(catalog_kinds_of(&initial), vec!["music", "music"]);
+        let blocked_uuid = initial
+            .iter()
+            .find(|entry| entry.file_path == first.to_string_lossy())
+            .expect("first episode track")
+            .uuid
+            .clone();
+        let old_fingerprints = music_first.storage.load_scan_fingerprints().await;
+        assert!(old_fingerprints.contains_key(&root_key));
+
+        // The directory switches to series and mkv moves to the
+        // video list. The series row writes, but the superseded
+        // delete of one music row fails once. The directory no
+        // longer accepts music, yet it still covers the unresolved
+        // row, so its fingerprint stays pending.
+        let failing = make(&["mkv"], &["mp3"], LibraryContentType::Series);
+        let attempts = failing.storage.fail_next_delete(&blocked_uuid);
+        let result = failing.scan(false).await.expect("scan with a failed superseded delete");
+        assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 1, "the superseded delete ran");
+        assert_eq!(result.errors, 1, "a failed superseded delete is a scan error");
+        let entries = failing.get_all_entries().await.unwrap();
+        assert_eq!(catalog_kinds_of(&entries), vec!["music", "series"]);
+        assert_eq!(
+            entries.iter().filter(|entry| entry.uuid == blocked_uuid).count(),
+            1,
+            "the row whose delete failed remains in the catalog"
+        );
+        assert_eq!(
+            failing.storage.load_scan_fingerprints().await,
+            old_fingerprints,
+            "the fingerprint stays pending while the superseded row is unresolved"
+        );
+
+        // The retry scan removes the remaining music row and stores
+        // the new fingerprint.
+        let retry = make(&["mkv"], &["mp3"], LibraryContentType::Series);
+        let result = retry.scan(false).await.expect("retry scan");
+        assert_eq!(result.errors, 0);
+        let entries = retry.get_all_entries().await.unwrap();
+        assert_eq!(catalog_kinds_of(&entries), vec!["series"]);
+        assert_eq!(
+            retry.storage.load_scan_fingerprints().await.get(&root_key),
+            Some(&classification_fingerprint(&retry.config, &retry.config.scan_directories[0])),
+            "the fingerprint advances once the superseded row is gone"
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_orphan_delete_after_switch_keeps_fingerprint_pending() {
+        let storage = tempfile::tempdir().unwrap();
+        let media_root = tempfile::tempdir().unwrap();
+        let song = media_root.path().join("Song.mp3");
+        tokio::fs::write(&song, b"fake audio").await.unwrap();
+        let root_key = media_root.path().to_string_lossy().into_owned();
+        let make = |content_type: LibraryContentType| {
+            LibraryProcessor::new(
+                typed_config(media_root.path(), &["mkv"], &["mp3"], content_type),
+                None,
+                reqwest::Client::new(),
+                storage.path().to_str().unwrap(),
+            )
+        };
+
+        let music_first = make(LibraryContentType::Music);
+        music_first.scan(false).await.expect("music-first scan");
+        let initial = music_first.get_all_entries().await.unwrap();
+        assert_eq!(catalog_kinds_of(&initial), vec!["music"]);
+        let music_uuid = initial[0].uuid.clone();
+        let old_fingerprints = music_first.storage.load_scan_fingerprints().await;
+        assert!(old_fingerprints.contains_key(&root_key));
+
+        // The directory switches to movie and the file leaves the
+        // disk. The orphan delete of the music row fails once. The
+        // directory no longer accepts music, yet it still covers
+        // the unresolved row, so its fingerprint stays pending.
+        tokio::fs::remove_file(&song).await.unwrap();
+        let failing = make(LibraryContentType::Movie);
+        let attempts = failing.storage.fail_next_delete(&music_uuid);
+        let result = failing.scan(false).await.expect("scan with a failed orphan delete");
+        assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 1, "the orphan delete ran");
+        assert_eq!(result.errors, 1, "a failed orphan delete is a scan error");
+        let entries = failing.get_all_entries().await.unwrap();
+        assert_eq!(catalog_kinds_of(&entries), vec!["music"], "the row whose delete failed remains");
+        assert_eq!(entries[0].uuid, music_uuid);
+        assert_eq!(
+            failing.storage.load_scan_fingerprints().await,
+            old_fingerprints,
+            "the fingerprint stays pending while the orphan row is unresolved"
+        );
+
+        // The retry scan removes the orphan row and stores the new
+        // fingerprint.
+        let retry = make(LibraryContentType::Movie);
+        let result = retry.scan(false).await.expect("retry scan");
+        assert_eq!(result.errors, 0);
+        let entries = retry.get_all_entries().await.unwrap();
+        assert_eq!(catalog_kinds_of(&entries), Vec::<&str>::new());
+        assert_eq!(
+            retry.storage.load_scan_fingerprints().await.get(&root_key),
+            Some(&classification_fingerprint(&retry.config, &retry.config.scan_directories[0])),
+            "the fingerprint advances once the orphan row is gone"
         );
     }
 
