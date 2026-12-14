@@ -39,7 +39,11 @@ pub(in crate::api::endpoints::hls_api::tests) fn test_app_config() -> Arc<AppCon
         ..Default::default()
     };
     Arc::new(AppConfig {
-        config: Arc::new(ArcSwap::from_pointee(Config { custom_stream_response_enabled: true, ..Default::default() })),
+        config: Arc::new(ArcSwap::from_pointee(Config {
+            custom_stream_response_enabled: true,
+            storage_dir: crate::api::model::test_storage_dir(),
+            ..Default::default()
+        })),
         sources: Arc::new(ArcSwap::from_pointee(SourcesConfig::default())),
         hdhomerun: Arc::new(ArcSwapOption::empty()),
         plugins: Arc::default(),

@@ -667,6 +667,7 @@ mod tests {
             config: Arc::new(ArcSwap::from_pointee(Config {
                 user_access_control: true,
                 custom_stream_response_enabled: true,
+                storage_dir: crate::api::model::test_storage_dir(),
                 ..Config::default()
             })),
             sources: Arc::new(ArcSwap::from_pointee(sources)),

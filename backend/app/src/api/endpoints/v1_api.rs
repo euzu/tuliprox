@@ -681,6 +681,7 @@ mod tests {
             ..Default::default()
         };
         app_state.app_config.set_api_proxy(crate::model::ApiProxyConfig::from(&api_proxy_dto))?;
+        app_state.subsonic_users.seed_accepted_for_test(&["alice"]);
         app_state.subsonic_users.store_lastfm_pending(
             "tok-v1".to_string(),
             "alice".to_string(),

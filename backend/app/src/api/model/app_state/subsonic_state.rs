@@ -420,7 +420,6 @@ pub struct SubsonicUserState {
     pending_delete_generation: AtomicU64,
     lastfm_attempts: AtomicU64,
     accepted_users: Mutex<Option<HashSet<String>>>,
-    accepted_legacy: AtomicBool,
     accepted_write_lock: tokio::sync::Mutex<()>,
     #[cfg(test)]
     test_load_hold: Mutex<Option<Arc<TestLoadHold>>>,
@@ -445,7 +444,7 @@ impl SubsonicUserState {
     }
 
     fn open(storage_dir: PathBuf, shutdown: Option<CancellationToken>, config_users: HashSet<String>) -> Self {
-        let (accepted_users, accepted_legacy) = load_accepted_registry(&storage_dir, config_users);
+        let accepted_users = load_accepted_registry(&storage_dir, config_users);
         Self {
             storage_dir,
             users: Mutex::new(HashMap::new()),
@@ -463,7 +462,6 @@ impl SubsonicUserState {
             pending_delete_generation: AtomicU64::new(0),
             lastfm_attempts: AtomicU64::new(u64::try_from(now_ms()).unwrap_or(0)),
             accepted_users: Mutex::new(accepted_users),
-            accepted_legacy: AtomicBool::new(accepted_legacy),
             accepted_write_lock: tokio::sync::Mutex::new(()),
             #[cfg(test)]
             test_load_hold: Mutex::new(None),
@@ -476,51 +474,24 @@ impl SubsonicUserState {
     fn accepted_path(&self) -> PathBuf { accepted_registry_path(&self.storage_dir) }
 
     /// Whether the incarnation of `username` was accepted for state
-    /// access. An unaccepted name answers like a tombstone. Before
-    /// the first registry write of an install without a registry
-    /// file every name counts as migrated and accepted.
+    /// access. An unaccepted name answers like a tombstone. An
+    /// install without a registry file starts with exactly the
+    /// configured users accepted; state files of other names stay
+    /// unaccepted until they are prepared as new users.
     pub fn is_accepted_user(&self, username: &str) -> bool {
-        if self.accepted_legacy.load(Ordering::SeqCst) {
-            return true;
-        }
         match &*lock(&self.accepted_users) {
             Some(users) => users.contains(username),
             None => false,
         }
     }
 
-    /// The usernames stored in the state files currently on disk.
-    fn disk_usernames_sync(&self) -> HashSet<String> {
-        let dir = self.storage_dir.join("subsonic").join("users");
-        let Ok(entries) = std::fs::read_dir(&dir) else { return HashSet::new() };
-        let mut names = HashSet::new();
-        for entry in entries.flatten() {
-            if entry.path().extension().is_none_or(|ext| ext != "json") {
-                continue;
-            }
-            let Ok(bytes) = std::fs::read(entry.path()) else { continue };
-            let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes) else { continue };
-            if let Some(username) = value.get("username").and_then(serde_json::Value::as_str) {
-                if !username.is_empty() {
-                    names.insert(username.to_string());
-                }
-            }
-        }
-        names
-    }
-
     /// Rewrites the accepted-users registry from the current set
     /// with `apply` applied, then swaps the in-memory set. The
     /// in-memory set changes only after the write succeeded, so a
-    /// failed write keeps the previous acceptance decision. Before
-    /// the first write of a migrated install the base set also
-    /// gains the users whose state files are on disk.
+    /// failed write keeps the previous acceptance decision.
     async fn update_accepted_users(&self, apply: impl FnOnce(&mut HashSet<String>)) -> Result<(), UserStateError> {
-        let legacy_users =
-            if self.accepted_legacy.load(Ordering::SeqCst) { self.disk_usernames_sync() } else { HashSet::new() };
         let _guard = self.accepted_write_lock.lock().await;
         let mut next = lock(&self.accepted_users).clone().unwrap_or_default();
-        next.extend(legacy_users);
         apply(&mut next);
         let mut sorted: Vec<String> = next.iter().cloned().collect();
         sorted.sort();
@@ -536,19 +507,17 @@ impl SubsonicUserState {
             UserStateError::Io(format!("could not write music user registry {}: {err}", path.display()))
         })?;
         *lock(&self.accepted_users) = Some(next);
-        self.accepted_legacy.store(false, Ordering::SeqCst);
         Ok(())
     }
 
     /// Test helper: marks the given names accepted in memory, like
-    /// a startup above a registry that holds them. The migration
-    /// mode ends, so later registry writes build on this set.
+    /// a startup above a registry that holds them, so later
+    /// registry writes build on this set.
     #[cfg(test)]
     pub fn seed_accepted_for_test(&self, names: &[&str]) {
         let mut accepted = lock(&self.accepted_users).clone().unwrap_or_default();
         accepted.extend(names.iter().copied().map(str::to_string));
         *lock(&self.accepted_users) = Some(accepted);
-        self.accepted_legacy.store(false, Ordering::SeqCst);
     }
 
     /// Drops every accepted name that is not a candidate and accepts
@@ -1383,33 +1352,31 @@ fn accepted_registry_path(storage_dir: &std::path::Path) -> PathBuf {
 }
 
 /// Loads the accepted-users registry at store creation. A readable
-/// file wins. A missing file starts a migrated install with the
-/// config users accepted until the first registry write. An
-/// unreadable or corrupt file fails closed: no user is accepted
+/// file wins. A missing file starts a migrated install with
+/// exactly the config users accepted, so their stored state
+/// survives while stale files of unconfigured names stay blocked.
+/// An unreadable or corrupt file fails closed: no user is accepted
 /// until a later write replaces it with a readable one.
-fn load_accepted_registry(
-    storage_dir: &std::path::Path,
-    config_users: HashSet<String>,
-) -> (Option<HashSet<String>>, bool) {
+fn load_accepted_registry(storage_dir: &std::path::Path, config_users: HashSet<String>) -> Option<HashSet<String>> {
     let path = accepted_registry_path(storage_dir);
     match std::fs::read(&path) {
         Ok(bytes) => match serde_json::from_slice::<AcceptedUsersFile>(&bytes) {
-            Ok(file) => (Some(file.users.into_iter().collect()), false),
+            Ok(file) => Some(file.users.into_iter().collect()),
             Err(err) => {
                 log::error!(
                     "music user registry {} is unreadable: {err}; no user state is served until it is readable again",
                     path.display()
                 );
-                (None, false)
+                None
             }
         },
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => (Some(config_users), true),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Some(config_users),
         Err(err) => {
             log::error!(
                 "music user registry {} could not be read: {err}; no user state is served until it is readable again",
                 path.display()
             );
-            (None, false)
+            None
         }
     }
 }
@@ -1566,9 +1533,10 @@ mod tests {
     use std::{path::PathBuf, sync::Arc};
     use tempfile::TempDir;
 
-    fn test_store(root: &std::path::Path) -> SubsonicUserState {
-        let root = root.to_path_buf();
-        SubsonicUserState::new(move || root.clone())
+    fn test_store(root: &std::path::Path) -> SubsonicUserState { test_store_with_config_users(root, &["alice", "bob"]) }
+
+    fn test_store_with_config_users(root: &std::path::Path, config_users: &[&str]) -> SubsonicUserState {
+        SubsonicUserState::open(root.to_path_buf(), None, config_users.iter().map(|name| (*name).to_string()).collect())
     }
 
     fn user_file(root: &std::path::Path, username: &str) -> PathBuf {
@@ -1822,6 +1790,7 @@ mod tests {
         let current = Arc::new(std::sync::Mutex::new(dir_a.path().to_path_buf()));
         let provider = Arc::clone(&current);
         let store = SubsonicUserState::new(move || provider.lock().expect("provider lock").clone());
+        store.seed_accepted_for_test(&["alice"]);
         // A reload that changes storage_dir: the provider now answers
         // the new directory, but this store keeps the old one.
         *current.lock().expect("provider lock") = dir_b.path().to_path_buf();
@@ -2064,6 +2033,7 @@ mod tests {
         use std::future::Future as _;
         let dir = TempDir::new().expect("temp dir");
         let store = test_store(dir.path());
+        store.seed_accepted_for_test(&["dummy"]);
         let users_dir = dir.path().join("subsonic").join("users");
         std::fs::create_dir_all(&users_dir).expect("users dir");
         let write_state = |username: &str, data: UserStateData| {
@@ -2718,7 +2688,9 @@ mod tests {
     async fn missing_registry_migrates_existing_state_and_tracks_delete_and_readd() {
         let dir = TempDir::new().expect("temp dir");
         write_stale_state(dir.path(), "alice");
-        let store = test_store(dir.path());
+        // Only alice is configured at startup, so only her state
+        // migrates; bob joins through prepare below.
+        let store = test_store_with_config_users(dir.path(), &["alice"]);
         let migrated = store.snapshot("alice").await.expect("existing state loads without a registry");
         assert_eq!(migrated.starred.get("song-old"), Some(&100), "migration keeps the stored state");
         store.prepare_new_user("bob").await.expect("prepare bob");
@@ -2733,6 +2705,24 @@ mod tests {
         store.prepare_new_user("bob").await.expect("re-add bob");
         let fresh = store.snapshot("bob").await.expect("re-added user loads");
         assert!(fresh.starred.is_empty(), "re-added user starts empty");
+    }
+
+    #[tokio::test]
+    async fn missing_registry_does_not_migrate_an_unconfigured_users_stale_state() {
+        let dir = TempDir::new().expect("temp dir");
+        let stale_path = write_stale_state(dir.path(), "mallory");
+        // No registry file and no configured users: the stale file
+        // of a deleted account must not migrate into acceptance.
+        let root = dir.path().to_path_buf();
+        let store = SubsonicUserState::new(move || root.clone());
+        assert!(
+            matches!(store.snapshot("mallory").await, Err(UserStateError::Retired)),
+            "unconfigured stale state stays retired without a registry"
+        );
+        store.prepare_new_user("mallory").await.expect("adding mallory clears the stale state first");
+        assert!(!stale_path.exists(), "prepare removed the stale file");
+        let fresh = store.snapshot("mallory").await.expect("added user loads");
+        assert!(fresh.starred.is_empty(), "added user starts empty, not with the stale stars");
     }
 
     #[tokio::test]
@@ -2803,6 +2793,9 @@ mod tests {
     fn now_playing_caps_per_user_and_total() {
         let dir = TempDir::new().expect("temp dir");
         let store = test_store(dir.path());
+        let extra_users: Vec<String> = (0..10).map(|index| format!("user-{index}")).collect();
+        let extra_refs: Vec<&str> = extra_users.iter().map(String::as_str).collect();
+        store.seed_accepted_for_test(&extra_refs);
         let entry = |username: &str, client: &str| NowPlayingEntry {
             username: username.to_string(),
             track_id: "song-1".to_string(),
@@ -2854,8 +2847,7 @@ mod tests {
             pending_deletes: std::sync::Mutex::new(std::collections::HashMap::new()),
             pending_delete_generation: std::sync::atomic::AtomicU64::new(0),
             lastfm_attempts: std::sync::atomic::AtomicU64::new(0),
-            accepted_users: std::sync::Mutex::new(Some(std::collections::HashSet::new())),
-            accepted_legacy: std::sync::atomic::AtomicBool::new(true),
+            accepted_users: std::sync::Mutex::new(Some(std::collections::HashSet::from(["alice".to_string()]))),
             accepted_write_lock: tokio::sync::Mutex::new(()),
             #[cfg(test)]
             test_load_hold: std::sync::Mutex::new(None),

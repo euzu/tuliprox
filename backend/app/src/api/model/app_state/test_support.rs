@@ -237,7 +237,10 @@ pub fn create_test_app_state_with_playlist_updates(
     )
 }
 
-fn test_app_config(config: Config) -> Arc<AppConfig> {
+fn test_app_config(mut config: Config) -> Arc<AppConfig> {
+    if config.storage_dir.trim().is_empty() {
+        config.storage_dir = test_storage_dir();
+    }
     Arc::new(AppConfig {
         config: Arc::new(ArcSwap::from_pointee(config)),
         sources: Arc::new(ArcSwap::from_pointee(SourcesConfig::default())),
@@ -342,6 +345,20 @@ fn build_test_app_state(
         failover_switch_registry: Arc::default(),
         plugins,
     })
+}
+
+/// A fresh storage directory for one test state. The directory
+/// lives in the system temp area and stays alive for the process,
+/// so a test store can never write below the repository when its
+/// config carries no storage dir.
+///
+/// # Panics
+/// When the temp directory cannot be created.
+pub fn test_storage_dir() -> String {
+    let dir = tempfile::TempDir::new().expect("test storage dir");
+    let path = dir.path().to_string_lossy().into_owned();
+    std::mem::forget(dir);
+    path
 }
 
 /// A maintenance registry for tests: persisted under the configured storage dir,

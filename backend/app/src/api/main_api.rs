@@ -1375,7 +1375,10 @@ mod tests {
                 sources: vec![],
             };
             Arc::new(AppConfig {
-                config: Arc::new(ArcSwap::from_pointee(Config::default())),
+                config: Arc::new(ArcSwap::from_pointee(Config {
+                    storage_dir: crate::api::model::test_storage_dir(),
+                    ..Config::default()
+                })),
                 sources: Arc::new(ArcSwap::from_pointee(sources)),
                 hdhomerun: Arc::new(ArcSwapOption::empty()),
                 plugins: Arc::default(),

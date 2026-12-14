@@ -512,6 +512,38 @@ fn overlapping_folders_keep_separate_directory_nodes() {
     assert_eq!(music_root.id.as_ref(), expected_music_id, "unambiguous paths keep their existing id");
 }
 
+#[test]
+fn overlapping_folder_dir_id_stays_stable_when_sibling_gains_a_track() {
+    let dirs = vec![
+        scan_dir("/music"),
+        MusicScanDir {
+            path: "/music/archive".to_string(),
+            name: String::new(),
+            content_type: LibraryContentType::Music,
+            recursive: false,
+        },
+    ];
+    let deep_only = build(&[track("/music/archive/sub/Deep.mp3", "Deep", "Artist", "Album")], &dirs);
+    let music_root = deep_only.root_dir(1).expect("music root dir");
+    assert_eq!(music_root.child_dir_ids.len(), 1);
+    let archive_before = &deep_only.dirs()[music_root.child_dir_ids[0]];
+    assert_eq!(archive_before.path.as_ref(), "/music/archive");
+    let archive_id_before = archive_before.id.clone();
+
+    let both = build(
+        &[
+            track("/music/archive/Top.mp3", "Top", "Artist", "Album"),
+            track("/music/archive/sub/Deep.mp3", "Deep", "Artist", "Album"),
+        ],
+        &dirs,
+    );
+    let music_root_after = both.root_dir(1).expect("music root dir after");
+    let archive_after = &both.dirs()[music_root_after.child_dir_ids[0]];
+    assert_eq!(archive_after.path.as_ref(), "/music/archive");
+    assert_eq!(archive_after.id, archive_id_before, "parent dir id must not change when archive gains Top.mp3");
+    assert!(both.dir(archive_after.id.as_ref()).is_some(), "old getMusicDirectory id still resolves");
+}
+
 fn artist_dir_index(index: &MusicIndex, name: &str) -> usize {
     index.dirs().iter().position(|dir| dir.name.as_ref() == name).expect("dir fixture")
 }

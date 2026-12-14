@@ -54,7 +54,7 @@ pub use self::test_support::{
     create_test_app_state_with_playlist_lane, create_test_app_state_with_playlist_updates,
     create_test_app_state_with_plugins, create_test_app_state_with_system_jobs,
     create_test_app_state_with_unbound_system_jobs, create_test_maintenance, lock_sanitize_flag, sample_job_alert,
-    sample_job_changed_event, sample_job_changed_event_job,
+    sample_job_changed_event, sample_job_changed_event_job, test_storage_dir,
 };
 pub use self::{
     auth_state::*, cancel_tokens::*, hls_state::*, http_clients::*, music_target_catalogs::*, music_view::*,

@@ -4283,6 +4283,7 @@ mod tests {
             ..Default::default()
         };
         app_state.app_config.set_api_proxy(crate::model::ApiProxyConfig::from(&published_dto))?;
+        app_state.subsonic_users.seed_accepted_for_test(&["alice", "bob"]);
         app_state
             .subsonic_users
             .update("bob", |data| {

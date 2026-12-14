@@ -42,7 +42,10 @@ pub(in crate::api::model::streams::active_client_stream::tests) fn create_test_a
     let sources = SourcesConfig { inputs: vec![input], ..SourcesConfig::default() };
 
     AppConfig {
-        config: Arc::new(ArcSwap::from_pointee(Config::default())),
+        config: Arc::new(ArcSwap::from_pointee(Config {
+            storage_dir: crate::api::model::test_storage_dir(),
+            ..Config::default()
+        })),
         sources: Arc::new(ArcSwap::from_pointee(sources)),
         hdhomerun: Arc::new(ArcSwapOption::default()),
         plugins: Arc::default(),

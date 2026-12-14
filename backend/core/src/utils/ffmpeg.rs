@@ -1821,16 +1821,25 @@ mod tests {
         std::fs::remove_file(&path).expect("remove song");
         let fifo_text = std::ffi::CString::new(path.to_string_lossy().as_bytes()).expect("fifo path");
         assert_eq!(unsafe { libc::mkfifo(fifo_text.as_ptr(), 0o644) }, 0, "fifo creation succeeds");
-        let mut process = FfmpegExecutor::new()
-            .spawn_transcode_stdin(handle, "libmp3lame", "mp3", 64, 0.25)
-            .expect("stdin transcode spawns");
-        let mut output = Vec::new();
-        let outcome =
-            tokio::time::timeout(std::time::Duration::from_secs(10), process.stdout.read_to_end(&mut output)).await;
-        assert!(outcome.is_ok(), "transcode output finishes without opening the fifo");
-        outcome.expect("read completes").expect("transcode output reads");
-        assert!(output.len() > 100, "transcoded output is present: {} bytes", output.len());
-        assert!(output.starts_with(b"ID3") || output[0] == 0xFF, "mp3 header is present");
+        // Raw PCM needs no optional encoder. The fixture holds
+        // 8000 mono samples at 16 bit, so offset 0 yields 8000
+        // samples and offset 0.25 yields the remaining 6000.
+        for (offset, expected_samples) in [(0.0, 8000_usize), (0.25, 6000_usize)] {
+            let cloned = handle.try_clone().expect("handle clones");
+            let mut process = FfmpegExecutor::new()
+                .spawn_transcode_stdin(cloned, "pcm_s16le", "s16le", 64, offset)
+                .expect("stdin transcode spawns");
+            let mut output = Vec::new();
+            let outcome =
+                tokio::time::timeout(std::time::Duration::from_secs(10), process.stdout.read_to_end(&mut output)).await;
+            assert!(outcome.is_ok(), "transcode output finishes without opening the fifo");
+            outcome.expect("read completes").expect("transcode output reads");
+            let status = tokio::time::timeout(std::time::Duration::from_secs(10), process.child.wait()).await;
+            assert!(status.is_ok(), "transcode process finishes");
+            assert!(status.expect("wait completes").expect("wait status").success(), "transcode succeeds");
+            assert_eq!(output.len() / 2, expected_samples, "sample count at offset {offset}");
+            assert_eq!(output.len() % 2, 0, "pcm output holds whole 16-bit samples at offset {offset}");
+        }
     }
 
     #[test]

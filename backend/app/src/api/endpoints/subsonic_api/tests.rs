@@ -2923,6 +2923,7 @@ async fn get_playlists_disk_pass_skips_owner_loaded_mid_call() {
     // separate store, so the fixture store has no entry for them.
     let seed_dir = dir.path().to_path_buf();
     let seed_store = crate::api::model::SubsonicUserState::new(move || seed_dir.clone());
+    seed_store.seed_accepted_for_test(&["bob", "carol"]);
     for (owner, id, name) in [("bob", "pl-bob", "BobPublic"), ("carol", "pl-carol", "CarolPublic")] {
         seed_store
             .update(owner, |data| {
@@ -4351,6 +4352,7 @@ fn view_test_state(storage: &std::path::Path) -> (Arc<crate::api::model::AppStat
         }
     }
     state.app_config.set_api_proxy(api_proxy).expect("api proxy stays valid");
+    state.subsonic_users.seed_accepted_for_test(&["genreuser", "urluser", "emptyuser"]);
 
     let entries = vec![
         view_track("/one/Artist A/Alpha/01 - One.mp3", "One", "Artist A", "Alpha", "Rock", 100, 1),

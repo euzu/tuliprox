@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- **Shared-path scans, music folder ids and the accepted users migration stay per directory and per user.** A
+  music directory node inside overlapping folders keeps its id when another folder gains its first track, so a
+  saved folder id keeps working. A scan directory that no enabled input selects keeps its pending classification
+  fingerprint without sending a completed sibling's unchanged files through metadata resolution on every scan,
+  and a processing failure only keeps the fingerprint of directories that reach the failed file pending, so a
+  non-recursive sibling on the same path can still complete. An unreadable lyrics candidate keeps its stored
+  path for its own track even when a sibling track read the folder first. An install without an accepted-users
+  registry now migrates only the users configured at startup; the stale state file of a deleted account with an
+  unconfigured name stays blocked until the name is added again, which clears it first.
+
 - **Music streams, catalog views and playlist reads keep the served snapshot exact.** A transcoded stream now
   hands the checked track file itself to ffmpeg on stdin, so a file swapped in during the admission waits can
   no longer redirect the transcode to a fifo or another file, and seeking for a time offset keeps working.

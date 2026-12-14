@@ -47,6 +47,7 @@ pub(in crate::api::model::streams::active_client_stream::tests) fn create_test_a
             hls_origin_telemetry: None,
         }),
         user_access_control: true,
+        storage_dir: crate::api::model::test_storage_dir(),
         ..Config::default()
     };
 

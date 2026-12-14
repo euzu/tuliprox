@@ -1269,7 +1269,9 @@ mod tests {
             storage_dir: dir.to_string_lossy().into_owned(),
             ..Config::default()
         };
-        create_test_app_state(config)
+        let state = create_test_app_state(config);
+        state.subsonic_users.seed_accepted_for_test(&["alice"]);
+        state
     }
 
     struct WorkerFixture {

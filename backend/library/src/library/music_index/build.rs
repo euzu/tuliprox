@@ -286,7 +286,7 @@ pub(super) fn build_index(
     let genre_names = sort_genres(&builders.genre_names, &mut tracks);
     let albums = finalize_albums(&builders, &tracks, &genre_names);
     let artists = finalize_artists(&builders, &albums, &articles_lower);
-    let (dirs, folder_root_dirs) = build_dirs(&tracks, &folders);
+    let (dirs, folder_root_dirs) = build_dirs(&tracks, &folders, &roots);
     let search_strings = build_search(&tracks, &albums, &artists);
     let genre_by_name: HashMap<Arc<str>, usize> =
         genre_names.iter().enumerate().map(|(index, name)| (Arc::from(name.to_lowercase().as_str()), index)).collect();
@@ -698,7 +698,7 @@ fn ensure_dir(
     path: &Path,
     parent: Option<usize>,
     music_folder_id: u32,
-    shared_paths: &HashSet<PathBuf>,
+    folder_roots: &[PathBuf],
 ) -> usize {
     let key = (music_folder_id, path.to_path_buf());
     if let Some(existing) = by_path.get(&key).copied() {
@@ -707,9 +707,12 @@ fn ensure_dir(
     let index = dirs.len();
     let path_text = path.to_string_lossy().into_owned();
     by_path.insert(key, index);
-    // A path inside several folder trees gets one node and one id
-    // per folder; every other path keeps the plain path hash.
-    let id = if shared_paths.contains(path) {
+    // A path inside several folder roots gets one node and one id
+    // per folder; every other path keeps the plain path hash. The
+    // roots alone decide this, so adding a track in one folder
+    // never changes the id of a node in another folder.
+    let shared = folder_roots.iter().filter(|root| path.starts_with(root.as_path())).count() > 1;
+    let id = if shared {
         format!("dr-{}", hash16(&format!("{music_folder_id}:{path_text}")))
     } else {
         format!("dr-{}", hash16(&path_text))
@@ -729,28 +732,19 @@ fn ensure_dir(
     index
 }
 
-fn build_dirs(tracks: &[MusicTrack], folders: &[MusicFolder]) -> (Vec<MusicDir>, Vec<usize>) {
+fn build_dirs(tracks: &[MusicTrack], folders: &[MusicFolder], roots: &[Root]) -> (Vec<MusicDir>, Vec<usize>) {
     // One reach rule can put files of one physical directory into
-    // different folders, so a path may appear in several folder
-    // trees. Those paths get a separate node per folder.
-    let mut folders_by_path: HashMap<PathBuf, HashSet<u32>> = HashMap::new();
-    for folder in folders {
-        let root_path = Path::new(folder.path.as_ref());
-        folders_by_path.entry(root_path.to_path_buf()).or_default().insert(folder.id);
-        for track in tracks.iter().filter(|track| track.music_folder_id == Some(folder.id)) {
-            for path in dir_chain(root_path, &track.path) {
-                folders_by_path.entry(path).or_default().insert(folder.id);
-            }
-        }
-    }
-    let shared_paths: HashSet<PathBuf> =
-        folders_by_path.iter().filter(|(_, ids)| ids.len() > 1).map(|(path, _)| path.clone()).collect();
+    // different folders, so a path below several folder roots gets
+    // a separate node per folder. Every configured root counts,
+    // also an empty one without a folder yet, so a folder gaining
+    // its first track never rekeys a node of another folder.
+    let folder_roots: Vec<PathBuf> = roots.iter().map(|root| root.path.clone()).collect();
     let mut dirs: Vec<MusicDir> = Vec::new();
     let mut by_path: HashMap<(u32, PathBuf), usize> = HashMap::new();
     let mut folder_root_dirs: Vec<usize> = Vec::with_capacity(folders.len());
     for folder in folders {
         let root_path = Path::new(folder.path.as_ref());
-        let root_index = ensure_dir(&mut dirs, &mut by_path, root_path, None, folder.id, &shared_paths);
+        let root_index = ensure_dir(&mut dirs, &mut by_path, root_path, None, folder.id, &folder_roots);
         dirs[root_index].name = Arc::clone(&folder.name);
         folder_root_dirs.push(root_index);
         for (track_index, track) in tracks.iter().enumerate() {
@@ -761,7 +755,7 @@ fn build_dirs(tracks: &[MusicTrack], folders: &[MusicFolder]) -> (Vec<MusicDir>,
             let mut parent_index = root_index;
             for path in chain.iter().skip(1) {
                 parent_index =
-                    ensure_dir(&mut dirs, &mut by_path, path.as_path(), Some(parent_index), folder.id, &shared_paths);
+                    ensure_dir(&mut dirs, &mut by_path, path.as_path(), Some(parent_index), folder.id, &folder_roots);
             }
             dirs[parent_index].track_ids.push(track_index);
         }

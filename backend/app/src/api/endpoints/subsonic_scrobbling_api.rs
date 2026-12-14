@@ -553,6 +553,7 @@ mod tests {
         };
         let api_proxy = ApiProxyConfig::from(&dto);
         state.app_config.set_api_proxy(api_proxy).expect("api proxy stays valid");
+        state.subsonic_users.seed_accepted_for_test(&["alice"]);
     }
 
     fn open_router(state: &Arc<AppState>) -> Router {
@@ -827,6 +828,7 @@ mod tests {
     async fn unknown_user_answers_404_on_every_route_and_stores_nothing() {
         let dir = tempfile::TempDir::new().expect("temp dir");
         let state = test_state(dir.path(), "https://api.listenbrainz.org", false);
+        state.subsonic_users.seed_accepted_for_test(&["ghost"]);
 
         let (status, _) = call(open_router(&state), "GET", "/subsonic/users/ghost/scrobbling", None, None).await;
         assert_eq!(status, StatusCode::NOT_FOUND);
@@ -905,6 +907,7 @@ mod tests {
             ..Config::default()
         };
         let state = create_test_app_state(config);
+        state.subsonic_users.seed_accepted_for_test(&["alice"]);
         let mut headers = HeaderMap::new();
         headers.insert("host", "evil.example".parse().expect("host"));
         let auth_url = lastfm_connect_with_base(&state, "alice", &headers, mock.url()).await.expect("connect");

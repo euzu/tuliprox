@@ -563,6 +563,7 @@ mod tests {
         writer: &str,
     ) -> Result<std::path::PathBuf, Box<dyn std::error::Error>> {
         // Seed Subsonic state with scrobbling credentials for bob.
+        app_state.subsonic_users.seed_accepted_for_test(&["bob"]);
         app_state
             .subsonic_users
             .update("bob", |data| {
@@ -795,6 +796,7 @@ mod tests {
             ..Default::default()
         };
         app_state.app_config.set_api_proxy(ApiProxyConfig::from(&api_proxy_dto))?;
+        app_state.subsonic_users.seed_accepted_for_test(&["bob"]);
         {
             let mut cfg = (**app_state.app_config.config.load()).clone();
             cfg.storage_dir = dir.path().to_string_lossy().into_owned();
@@ -894,6 +896,7 @@ mod tests {
             ..Default::default()
         };
         app_state.app_config.set_api_proxy(ApiProxyConfig::from(&api_proxy_dto))?;
+        app_state.subsonic_users.seed_accepted_for_test(&["bob"]);
         {
             let mut cfg = (**app_state.app_config.config.load()).clone();
             cfg.storage_dir = dir.path().to_string_lossy().into_owned();
