@@ -648,6 +648,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[allow(clippy::too_many_lines)]
     async fn lastfm_callback_and_scrobbling_permissions_through_v1_mount() -> Result<(), Box<dyn std::error::Error>> {
         let dir = tempfile::TempDir::new()?;
         let mut config = config_with_recording_and_web_auth(true);
@@ -674,6 +675,7 @@ mod tests {
                 credentials: vec![shared::model::ProxyUserCredentialsDto {
                     username: "alice".to_string(),
                     password: "pass".to_string(),
+                    music_id: Some("alice-id".to_string()),
                     ui_enabled: true,
                     ..Default::default()
                 }],
@@ -681,14 +683,14 @@ mod tests {
             ..Default::default()
         };
         app_state.app_config.set_api_proxy(crate::model::ApiProxyConfig::from(&api_proxy_dto))?;
-        app_state.subsonic_users.seed_accounts_for_test(&[("alice", None)]);
+        app_state.subsonic_users.seed_accounts_for_test(&[("alice", Some("alice-id"))]);
         app_state.subsonic_users.store_lastfm_pending(
             "tok-v1".to_string(),
-            "alice".to_string(),
+            "music:alice-id".to_string(),
             "alice".to_string(),
             i64::MAX / 4,
             0,
-            app_state.subsonic_users.epoch("alice"),
+            app_state.subsonic_users.epoch("music:alice-id"),
         );
         let router = v1_api_register(true, &app_state, "/admin").with_state(std::sync::Arc::clone(&app_state));
 

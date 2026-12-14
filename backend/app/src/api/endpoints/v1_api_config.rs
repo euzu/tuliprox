@@ -4434,11 +4434,13 @@ mod tests {
                     ProxyUserCredentialsDto {
                         username: "alice".to_string(),
                         password: "alicepass".to_string(),
+                        music_id: Some("alice-id".to_string()),
                         ..Default::default()
                     },
                     ProxyUserCredentialsDto {
                         username: "bob".to_string(),
                         password: "bobpass".to_string(),
+                        music_id: Some("bob-id".to_string()),
                         ..Default::default()
                     },
                 ],
@@ -4446,15 +4448,15 @@ mod tests {
             ..Default::default()
         };
         app_state.app_config.set_api_proxy(crate::model::ApiProxyConfig::from(&published_dto))?;
-        app_state.subsonic_users.seed_accounts_for_test(&[("alice", None), ("bob", None)]);
+        app_state.subsonic_users.seed_accounts_for_test(&[("alice", Some("alice-id")), ("bob", Some("bob-id"))]);
         app_state
             .subsonic_users
-            .update("bob", |data| {
+            .update("music:bob-id", |data| {
                 data.starred.insert("song-1".to_string(), 100);
                 Ok(())
             })
             .await?;
-        app_state.subsonic_users.flush_user("bob").await?;
+        app_state.subsonic_users.flush_user("music:bob-id").await?;
 
         let result = ConfigFile::ApiProxy.reload(&api_proxy_file, &app_state).await;
 
@@ -4472,7 +4474,7 @@ mod tests {
             .unwrap_or_default();
         usernames.sort();
         assert_eq!(usernames, vec!["alice".to_string(), "bob".to_string()]);
-        let kept = app_state.subsonic_users.snapshot("bob").await?;
+        let kept = app_state.subsonic_users.snapshot("music:bob-id").await?;
         assert_eq!(kept.starred.get("song-1"), Some(&100), "bob music state stays after a rejected reload");
         Ok(())
     }

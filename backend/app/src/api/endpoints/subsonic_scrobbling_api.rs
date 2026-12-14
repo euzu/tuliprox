@@ -77,17 +77,35 @@ fn require_user(state: &AppState, username: &str) -> Option<Response> {
     }
 }
 
-/// The effective state key of the named configured account.
+/// The music state key of the named configured account. An account
+/// without a music id has no key and no music state access.
 fn user_key(state: &AppState, username: &str) -> Option<String> {
     state
         .app_config
         .get_user_credentials(username)
-        .map(|credentials| credentials.music_state_key())
+        .and_then(|credentials| credentials.music_state_key())
         .or_else(|| state.subsonic_users.key_for_username(username))
+}
+
+/// Logs why a configured account has no music state access: without
+/// a music id the account gets none until the next startup or an API
+/// save assigns one.
+fn log_no_music_id(state: &AppState, username: &str) {
+    let has_no_id = state
+        .app_config
+        .get_user_credentials(username)
+        .is_some_and(|credentials| credentials.normalized_music_id().is_none());
+    if has_no_id {
+        log::warn!(
+            "Music state of {username} unavailable: the account has no music id; restart tuliprox or \
+             save the account once to assign one"
+        );
+    }
 }
 
 async fn load_user(state: &AppState, username: &str) -> Result<UserStateData, StatusCode> {
     let Some(key) = user_key(state, username) else {
+        log_no_music_id(state, username);
         log::warn!("Loading Subsonic state of {username} failed: user not found");
         return Err(StatusCode::INTERNAL_SERVER_ERROR);
     };
@@ -124,6 +142,7 @@ async fn put_listenbrainz(
         return response;
     }
     let Some(key) = user_key(&state, &username) else {
+        log_no_music_id(&state, &username);
         return error_response(StatusCode::NOT_FOUND, "User not found");
     };
     let epoch = state.subsonic_users.epoch(&key);
@@ -270,6 +289,7 @@ async fn lastfm_connect_with_base(
     // flight; the callback then rejects the stale attempt instead of
     // installing its session.
     let Some(key) = user_key(state, username) else {
+        log_no_music_id(state, username);
         return Err(ConnectError::Upstream);
     };
     let (attempt, epoch) = state.subsonic_users.begin_lastfm_auth(&key).await.map_err(|_err| ConnectError::Upstream)?;
@@ -443,6 +463,7 @@ async fn delete_lastfm(
     // an authorization that began before it cannot install a session
     // afterwards.
     let Some(key) = user_key(&state, &username) else {
+        log_no_music_id(&state, &username);
         return error_response(StatusCode::NOT_FOUND, "User not found");
     };
     let epoch = state.subsonic_users.epoch(&key);
@@ -576,6 +597,7 @@ mod tests {
                 credentials: vec![ProxyUserCredentialsDto {
                     username: "alice".to_string(),
                     password: "alicepass".to_string(),
+                    music_id: Some("alice-id".to_string()),
                     ..Default::default()
                 }],
             }],
@@ -583,7 +605,7 @@ mod tests {
         };
         let api_proxy = ApiProxyConfig::from(&dto);
         state.app_config.set_api_proxy(api_proxy).expect("api proxy stays valid");
-        state.subsonic_users.seed_accounts_for_test(&[("alice", None)]);
+        state.subsonic_users.seed_accounts_for_test(&[("alice", Some("alice-id"))]);
     }
 
     fn open_router(state: &Arc<AppState>) -> Router {
@@ -621,7 +643,7 @@ mod tests {
     async fn set_credentials(state: &AppState) {
         state
             .subsonic_users
-            .update("alice", |data| {
+            .update("music:alice-id", |data| {
                 data.listenbrainz_token = Some("lb-secret-token".to_string());
                 data.lastfm =
                     Some(LastFmSessionData { session_key: "lf-secret-key".to_string(), username: "lfuser".into() });
@@ -651,7 +673,7 @@ mod tests {
             call(open_router(&state), "DELETE", "/subsonic/users/alice/scrobbling/lastfm", None, None).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(body["lastfm"]["connected"], false);
-        let stored = state.subsonic_users.snapshot("alice").await.expect("snapshot");
+        let stored = state.subsonic_users.snapshot("music:alice-id").await.expect("snapshot");
         assert!(stored.lastfm.is_none());
     }
 
@@ -674,7 +696,7 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(body["listenbrainz"]["configured"], true);
-        let stored = state.subsonic_users.snapshot("alice").await.expect("snapshot");
+        let stored = state.subsonic_users.snapshot("music:alice-id").await.expect("snapshot");
         assert_eq!(stored.listenbrainz_token.as_deref(), Some("good-token"));
 
         let (status, _) = call(
@@ -686,7 +708,7 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
-        let stored = state.subsonic_users.snapshot("alice").await.expect("snapshot");
+        let stored = state.subsonic_users.snapshot("music:alice-id").await.expect("snapshot");
         assert_eq!(stored.listenbrainz_token.as_deref(), Some("good-token"), "invalid token not stored");
 
         let (status, body) = call(
@@ -699,7 +721,7 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(body["listenbrainz"]["configured"], false);
-        let stored = state.subsonic_users.snapshot("alice").await.expect("snapshot");
+        let stored = state.subsonic_users.snapshot("music:alice-id").await.expect("snapshot");
         assert_eq!(stored.listenbrainz_token, None);
 
         let requests = mock.requests();
@@ -769,7 +791,7 @@ mod tests {
 
         let outcome = lastfm_callback_with_base(&state, "tok-xyz", mock.url()).await;
         assert!(matches!(outcome, CallbackOutcome::Connected(ref name) if name == "lfuser"));
-        let stored = state.subsonic_users.snapshot("alice").await.expect("snapshot");
+        let stored = state.subsonic_users.snapshot("music:alice-id").await.expect("snapshot");
         assert_eq!(
             stored.lastfm,
             Some(LastFmSessionData { session_key: "lf-key-1".to_string(), username: "lfuser".to_string() })
@@ -804,7 +826,7 @@ mod tests {
         );
         let (status, _) = call(open_router(&state), "GET", "/subsonic/lastfm/callback?token=tok-old", None, None).await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
-        let stored = state.subsonic_users.snapshot("alice").await.expect("snapshot");
+        let stored = state.subsonic_users.snapshot("music:alice-id").await.expect("snapshot");
         assert!(stored.lastfm.is_none(), "expired callback stored nothing");
         assert!(state.subsonic_users.take_lastfm_pending("tok-old").is_none(), "expired token consumed");
     }
@@ -859,7 +881,7 @@ mod tests {
     async fn unknown_user_answers_404_on_every_route_and_stores_nothing() {
         let dir = tempfile::TempDir::new().expect("temp dir");
         let state = test_state(dir.path(), "https://api.listenbrainz.org", false);
-        state.subsonic_users.seed_accounts_for_test(&[("ghost", None)]);
+        state.subsonic_users.seed_accounts_for_test(&[("ghost", Some("ghost-id"))]);
 
         let (status, _) = call(open_router(&state), "GET", "/subsonic/users/ghost/scrobbling", None, None).await;
         assert_eq!(status, StatusCode::NOT_FOUND);
@@ -882,7 +904,7 @@ mod tests {
             call(open_router(&state), "DELETE", "/subsonic/users/ghost/scrobbling/lastfm", None, None).await;
         assert_eq!(status, StatusCode::NOT_FOUND);
 
-        let stored = state.subsonic_users.snapshot("ghost").await.expect("snapshot");
+        let stored = state.subsonic_users.snapshot("music:ghost-id").await.expect("snapshot");
         assert_eq!(stored.listenbrainz_token, None);
         assert!(stored.lastfm.is_none());
     }
@@ -938,7 +960,7 @@ mod tests {
             ..Config::default()
         };
         let state = create_test_app_state(config);
-        state.subsonic_users.seed_accounts_for_test(&[("alice", None)]);
+        state.subsonic_users.seed_accounts_for_test(&[("alice", Some("alice-id"))]);
         let mut headers = HeaderMap::new();
         headers.insert("host", "evil.example".parse().expect("host"));
         let auth_url = lastfm_connect_with_base(&state, "alice", &headers, mock.url()).await.expect("connect");
@@ -1016,7 +1038,7 @@ mod tests {
 
         let outcome = lastfm_callback_with_base(&state, "tok-disc", mock.url()).await;
         assert!(matches!(outcome, CallbackOutcome::BadRequest), "stale callback rejected");
-        let stored = state.subsonic_users.snapshot("alice").await.expect("snapshot");
+        let stored = state.subsonic_users.snapshot("music:alice-id").await.expect("snapshot");
         assert!(stored.lastfm.is_none(), "disconnect-in-flight callback installed nothing");
     }
 
@@ -1040,7 +1062,7 @@ mod tests {
         assert!(matches!(outcome, CallbackOutcome::Connected(ref name) if name == "second"));
         let outcome = lastfm_callback_with_base(&state, "tok-first", mock.url()).await;
         assert!(matches!(outcome, CallbackOutcome::BadRequest), "older callback rejected");
-        let stored = state.subsonic_users.snapshot("alice").await.expect("snapshot");
+        let stored = state.subsonic_users.snapshot("music:alice-id").await.expect("snapshot");
         assert_eq!(
             stored.lastfm,
             Some(LastFmSessionData { session_key: "lf-key-2".to_string(), username: "second".to_string() })
@@ -1089,7 +1111,7 @@ mod tests {
         }
         let outcome = lastfm_callback_with_base(&state, "tok-dis", mock.url()).await;
         assert!(matches!(outcome, CallbackOutcome::Failed), "disabled Last.fm callback must fail");
-        let stored = state.subsonic_users.snapshot("alice").await.expect("snapshot");
+        let stored = state.subsonic_users.snapshot("music:alice-id").await.expect("snapshot");
         assert!(stored.lastfm.is_none(), "disabled callback stored no session");
         assert_eq!(mock.request_count(), 1, "session exchange not attempted while disabled");
     }
@@ -1106,16 +1128,17 @@ mod tests {
         let state = test_state(dir.path(), "https://api.listenbrainz.org", false);
         let mut headers = HeaderMap::new();
         headers.insert("host", "tuliprox.example".parse().expect("host"));
-        let (_, old_epoch) = state.subsonic_users.begin_lastfm_auth("alice").await.expect("first begin");
+        let (_, old_epoch) = state.subsonic_users.begin_lastfm_auth("music:alice-id").await.expect("first begin");
         lastfm_connect_with_base(&state, "alice", &headers, mock.url()).await.expect("first connect");
         state.subsonic_users.seed_accounts_for_test(&[]);
-        state.subsonic_users.seed_accounts_for_test(&[("alice", None)]);
-        let (_, _) = state.subsonic_users.begin_lastfm_auth("alice").await.expect("second begin");
+        state.subsonic_users.seed_accounts_for_test(&[("alice", Some("alice-id"))]);
+        let (_, _) = state.subsonic_users.begin_lastfm_auth("music:alice-id").await.expect("second begin");
         lastfm_connect_with_base(&state, "alice", &headers, mock.url()).await.expect("second connect");
-        let current_attempt = state.subsonic_users.snapshot("alice").await.expect("snapshot").lastfm_auth_attempt;
+        let current_attempt =
+            state.subsonic_users.snapshot("music:alice-id").await.expect("snapshot").lastfm_auth_attempt;
         state.subsonic_users.store_lastfm_pending(
             "tok-stale-epoch".to_string(),
-            "alice".to_string(),
+            "music:alice-id".to_string(),
             "alice".to_string(),
             i64::MAX / 4,
             current_attempt,
@@ -1123,7 +1146,7 @@ mod tests {
         );
         let outcome = lastfm_callback_with_base(&state, "tok-stale-epoch", mock.url()).await;
         assert!(matches!(outcome, CallbackOutcome::BadRequest), "stale-epoch callback rejected");
-        let stored = state.subsonic_users.snapshot("alice").await.expect("snapshot");
+        let stored = state.subsonic_users.snapshot("music:alice-id").await.expect("snapshot");
         assert!(stored.lastfm.is_none(), "stale-epoch callback installed nothing");
     }
 }

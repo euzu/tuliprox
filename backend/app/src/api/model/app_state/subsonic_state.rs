@@ -2,11 +2,10 @@
 //! play queue and bookmarks, plus the in-memory now playing list.
 //!
 //! One JSON file per account under `<storage_dir>/subsonic/users/`,
-//! named by the hex blake3 hash of the account effective state key
-//! and written through the atomic file store. The effective key is
-//! the stable per-account music id when the account carries one, and
-//! the username otherwise (the legacy key, which keeps the file name
-//! existing installs already use). The watch progress store follows
+//! named by the hex blake3 hash of the account state key
+//! `music:<music_id>` and written through the atomic file store. An
+//! account without a music id has no key and no music state access.
+//! The watch progress store follows
 //! the same one-file-per-user pattern, but it reloads the file on
 //! every operation; this store keeps the state in memory instead,
 //! because browsing reads annotations on every request and scrobble
@@ -21,7 +20,7 @@
 
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     fmt,
     path::PathBuf,
     sync::{
@@ -314,6 +313,8 @@ struct UserEntry {
     /// flush of such an entry must never recreate its file.
     retired: AtomicBool,
     write_lock: tokio::sync::Mutex<()>,
+    #[cfg(test)]
+    test_flush_hold: Mutex<Option<Arc<TestLoadHold>>>,
 }
 
 impl UserEntry {
@@ -326,6 +327,8 @@ impl UserEntry {
             flush_generation: AtomicU64::new(0),
             retired: AtomicBool::new(false),
             write_lock: tokio::sync::Mutex::new(()),
+            #[cfg(test)]
+            test_flush_hold: Mutex::new(None),
         }
     }
 
@@ -362,20 +365,19 @@ struct CachedDiskSnapshot {
     data: UserStateData,
 }
 
-/// The configured accounts of this store, by effective state key and
+/// The configured accounts of this store, by music state key and
 /// by username. `loaded` stays false until the first authoritative
 /// account list arrives; state access and the disk listings fail
 /// closed while it is false. A key that more than one account maps
 /// to stays in `blocked` and serves no account, so colliding
-/// accounts never share one state. `legacy_keys` holds the keys of
-/// accounts without a music id, whose key is the username itself.
+/// accounts never share one state. Accounts without a music id have
+/// no key and appear in neither map.
 #[derive(Default)]
 struct MusicAccounts {
     loaded: bool,
     by_key: HashMap<String, String>,
     by_username: HashMap<String, String>,
     blocked: HashMap<String, Vec<String>>,
-    legacy_keys: HashSet<String>,
 }
 
 /// One point where a test parks one account key call until it
@@ -387,6 +389,9 @@ pub enum TestGatePoint {
     Load,
     /// In `read` and `update`, after loading and before the data lock.
     BeforeDataLock,
+    /// In the flush write, after the retired check and before the
+    /// atomic file write, with the entry write lock held.
+    BeforeAtomicWrite,
 }
 
 /// A test hold on one key at one gate point. The call that reaches
@@ -498,22 +503,16 @@ impl SubsonicUserState {
     /// later work for that key fails closed, and a later account
     /// under a new key can never see its state. A kept key under a
     /// new username keeps its state; only the displayed name moves.
-    /// A removed legacy key (an account without a music id) has its
-    /// state file moved aside, so a re-added account under the same
-    /// name starts empty; a removed id-keyed file stays on disk,
-    /// unreachable behind its random id. Nothing is ever deleted
-    /// here: only an explicit account delete removes files.
+    /// Accounts without a music id have no key and no music state
+    /// access. Nothing is ever deleted or moved here: state files
+    /// stay on disk, and only an explicit account delete removes them.
     pub fn sync_accounts(&self, proxy: &crate::model::ApiProxyConfig) {
         let mut by_key: HashMap<String, String> = HashMap::new();
         let mut by_username: HashMap<String, String> = HashMap::new();
         let mut blocked: HashMap<String, Vec<String>> = HashMap::new();
-        let mut legacy_keys: HashSet<String> = HashSet::new();
         for target_user in &proxy.user {
             for user in &target_user.credentials {
-                let key = user.music_state_key();
-                if user.normalized_music_id().is_none() {
-                    legacy_keys.insert(key.clone());
-                }
+                let Some(key) = user.music_state_key() else { continue };
                 by_username.insert(user.username.clone(), key.clone());
                 match by_key.entry(key) {
                     std::collections::hash_map::Entry::Occupied(existing) => {
@@ -528,7 +527,7 @@ impl SubsonicUserState {
                 }
             }
         }
-        self.apply_accounts(by_key, by_username, blocked, legacy_keys);
+        self.apply_accounts(by_key, by_username, blocked);
     }
 
     fn apply_accounts(
@@ -536,9 +535,8 @@ impl SubsonicUserState {
         by_key: HashMap<String, String>,
         by_username: HashMap<String, String>,
         blocked: HashMap<String, Vec<String>>,
-        legacy_keys: HashSet<String>,
     ) {
-        let (was_loaded, removed, renamed, added, blocked_changed, retire_legacy) = {
+        let (was_loaded, removed, renamed, added, blocked_changed) = {
             let accounts = lock(&self.accounts);
             let mut removed = Vec::new();
             let mut renamed = Vec::new();
@@ -557,17 +555,12 @@ impl SubsonicUserState {
                     }
                 }
             }
-            let retire_legacy: Vec<String> = removed
-                .iter()
-                .filter(|key| accounts.legacy_keys.contains(*key) && !accounts.blocked.contains_key(*key))
-                .cloned()
-                .collect();
             let blocked_changed = accounts.loaded && accounts.blocked != blocked;
-            (accounts.loaded, removed, renamed, added, blocked_changed, retire_legacy)
+            (accounts.loaded, removed, renamed, added, blocked_changed)
         };
         {
             let mut accounts = lock(&self.accounts);
-            *accounts = MusicAccounts { loaded: true, by_key, by_username, blocked, legacy_keys };
+            *accounts = MusicAccounts { loaded: true, by_key, by_username, blocked };
         }
         lock(&self.retired_entries).clear();
         for key in &removed {
@@ -587,43 +580,8 @@ impl SubsonicUserState {
                 lock(&entry.data).username.clone_from(name);
             }
         }
-        for key in &retire_legacy {
-            self.retire_legacy_file(key);
-        }
         if !was_loaded || !removed.is_empty() || !renamed.is_empty() || !added.is_empty() || blocked_changed {
             self.invalidate_disk_listing();
-        }
-    }
-
-    /// Moves the state file of a removed legacy account aside to a
-    /// timestamped retired sidecar, so a later account under the
-    /// same username starts empty instead of inheriting the file.
-    /// Best effort: a failure only logs.
-    fn retire_legacy_file(&self, key: &str) {
-        let path = self.user_path(key);
-        if std::fs::metadata(&path).is_err() {
-            return;
-        }
-        let mut stamp = now_ms();
-        loop {
-            let mut retired_name = path.clone().into_os_string();
-            retired_name.push(format!(".retired-{stamp}"));
-            let retired = PathBuf::from(retired_name);
-            if !retired.exists() {
-                match std::fs::rename(&path, &retired) {
-                    Ok(()) => {
-                        log::info!(
-                            "Retired music state of removed legacy account {key}: moved to {}",
-                            retired.display()
-                        );
-                    }
-                    Err(err) => {
-                        log::warn!("Could not retire music state {} of {key}: {err}", path.display());
-                    }
-                }
-                return;
-            }
-            stamp = stamp.saturating_add(1);
         }
     }
 
@@ -695,8 +653,8 @@ impl SubsonicUserState {
         for path in paths {
             let Some(name) = path.file_name().map(|name| name.to_string_lossy().into_owned()) else { continue };
             // The main file and every sidecar of it (`.corrupt-`,
-            // `.retired-`, `.pending-cleanup` suffixes) belong to
-            // this key; nothing else in the directory is touched.
+            // `.pending-cleanup` suffixes) belong to this key;
+            // nothing else in the directory is touched.
             if name != main_name && !name.starts_with(&format!("{main_name}.")) {
                 continue;
             }
@@ -743,12 +701,8 @@ impl SubsonicUserState {
         let mut by_key: HashMap<String, String> = HashMap::new();
         let mut by_username: HashMap<String, String> = HashMap::new();
         let mut blocked: HashMap<String, Vec<String>> = HashMap::new();
-        let mut legacy_keys: HashSet<String> = HashSet::new();
         for (username, music_id) in accounts {
-            let key = tuliprox_core::model::music_state_key_for(username, *music_id);
-            if music_id.is_none_or(|value| value.trim().is_empty()) {
-                legacy_keys.insert(key.clone());
-            }
+            let Some(key) = tuliprox_core::model::music_state_key_for(*music_id) else { continue };
             by_username.insert((*username).to_string(), key.clone());
             match by_key.entry(key) {
                 std::collections::hash_map::Entry::Occupied(existing) => {
@@ -762,7 +716,7 @@ impl SubsonicUserState {
                 }
             }
         }
-        self.apply_accounts(by_key, by_username, blocked, legacy_keys);
+        self.apply_accounts(by_key, by_username, blocked);
     }
 
     /// Registers the scrobble hook. There is at most one hook; registering
@@ -842,6 +796,11 @@ impl SubsonicUserState {
         let (released, _) = tokio::sync::watch::channel(false);
         let hold = Arc::new(TestLoadHold { key: key.to_string(), point, entered: AtomicU64::new(0), released });
         *lock(&self.test_load_hold) = Some(Arc::clone(&hold));
+        if point == TestGatePoint::BeforeAtomicWrite {
+            if let Some(entry) = lock(&self.users).get(key).cloned() {
+                *lock(&entry.test_flush_hold) = Some(Arc::clone(&hold));
+            }
+        }
         hold
     }
 
@@ -904,7 +863,15 @@ impl SubsonicUserState {
 
     fn entry_for(&self, key: &str) -> Arc<UserEntry> {
         let mut users = lock(&self.users);
-        users.entry(key.to_string()).or_insert_with(|| Arc::new(UserEntry::new())).clone()
+        let entry = users.entry(key.to_string()).or_insert_with(|| Arc::new(UserEntry::new())).clone();
+        #[cfg(test)]
+        {
+            let armed = lock(&self.test_load_hold);
+            if armed.as_ref().is_some_and(|hold| hold.key == key && hold.point == TestGatePoint::BeforeAtomicWrite) {
+                *lock(&entry.test_flush_hold) = armed.clone();
+            }
+        }
+        entry
     }
 
     /// The entry of one key, unless the key belongs to no configured
@@ -1395,9 +1362,8 @@ enum PersistOutcome {
     Retired,
 }
 
-/// The file stem of one effective state key: the hex blake3 hash of
-/// the complete key. For a legacy key (the username) this is exactly
-/// the file name existing installs already use.
+/// The file stem of one music state key: the hex blake3 hash of
+/// the complete key.
 fn state_stem(key: &str) -> String { tuliprox_core::model::music_state_stem(key) }
 
 /// Writes one snapshot unless a newer or equal version is already on
@@ -1440,6 +1406,15 @@ async fn persist_snapshot(
             .await
             .map_err(|err| UserStateError::Io(format!("could not create {}: {err}", parent.display())))?;
     }
+    #[cfg(test)]
+    {
+        let hold = lock(&entry.test_flush_hold).clone();
+        if let Some(hold) = hold.filter(|hold| hold.key == key && hold.point == TestGatePoint::BeforeAtomicWrite) {
+            hold.entered.fetch_add(1, Ordering::SeqCst);
+            let mut released = hold.released.subscribe();
+            let _ = released.wait_for(|value| *value).await;
+        }
+    }
     write_file_atomic_owner_only(&path, &bytes)
         .await
         .map_err(|err| UserStateError::Io(format!("could not write user state {}: {err}", path.display())))?;
@@ -1461,7 +1436,7 @@ mod tests {
 
     fn test_store_with_config_users(root: &std::path::Path, config_users: &[&str]) -> SubsonicUserState {
         let store = SubsonicUserState::open(root.to_path_buf(), None);
-        let accounts: Vec<(&str, Option<&str>)> = config_users.iter().map(|name| (*name, None)).collect();
+        let accounts: Vec<(&str, Option<&str>)> = config_users.iter().map(|name| (*name, Some(*name))).collect();
         store.seed_accounts_for_test(&accounts);
         store
     }
@@ -1477,29 +1452,31 @@ mod tests {
         let dir = TempDir::new().expect("temp dir");
         let store = test_store(dir.path());
         store
-            .update("alice", |data| {
+            .update("music:alice", |data| {
                 data.starred.insert("song-1".to_string(), 100);
                 Ok(())
             })
             .await
             .expect("first commit");
-        store.flush_user("alice").await.expect("flush");
-        let entry = store.entry_for("alice");
+        store.flush_user("music:alice").await.expect("flush");
+        let entry = store.entry_for("music:alice");
         let stale = FlushSnapshot {
             generation: entry.rollover_generation.load(std::sync::atomic::Ordering::SeqCst),
             version: 1,
             data: UserStateData { version: 1, ..UserStateData::default() },
         };
-        persist_snapshot(&store.storage_dir, &entry, "alice", "alice", &stale).await.expect("stale write stays ok");
+        persist_snapshot(&store.storage_dir, &entry, "music:alice", "alice", &stale)
+            .await
+            .expect("stale write stays ok");
         let on_disk: UserStateData =
-            serde_json::from_slice(&std::fs::read(user_file(dir.path(), "alice")).expect("state file"))
+            serde_json::from_slice(&std::fs::read(user_file(dir.path(), "music:alice")).expect("state file"))
                 .expect("state json");
         assert_eq!(on_disk.version, 1);
         assert_eq!(on_disk.starred.get("song-1"), Some(&100));
         // A closure that validates before it mutates leaves the state
         // unchanged when it answers an error.
         let failed = store
-            .update("alice", |data| {
+            .update("music:alice", |data| {
                 if data.starred.contains_key("song-1") {
                     return Err(UserStateError::limit("no room"));
                 }
@@ -1508,7 +1485,7 @@ mod tests {
             })
             .await;
         assert!(failed.is_err());
-        let after = store.snapshot("alice").await.expect("snapshot");
+        let after = store.snapshot("music:alice").await.expect("snapshot");
         assert_eq!(after.version, 1);
         assert!(!after.starred.contains_key("song-2"));
     }
@@ -1520,19 +1497,19 @@ mod tests {
         for index in 0..3 {
             let id = format!("song-{index}");
             store
-                .update("alice", move |data| {
+                .update("music:alice", move |data| {
                     data.starred.insert(id, 100);
                     Ok(())
                 })
                 .await
                 .expect("commit");
         }
-        assert!(!user_file(dir.path(), "alice").exists(), "flush waits for the delay");
+        assert!(!user_file(dir.path(), "music:alice").exists(), "flush waits for the delay");
         // Sleep on the paused clock until the flush has written. The
         // clock auto-advances only while the runtime is idle, and the
         // blocking file write inhibits that, so a slow disk under load
         // cannot outrun the loop.
-        let entry = store.entry_for("alice");
+        let entry = store.entry_for("music:alice");
         let mut flushed = false;
         for _ in 0..400 {
             if entry.persisted_marker() == (0, 3) {
@@ -1543,7 +1520,7 @@ mod tests {
         }
         assert!(flushed, "flush runs after the delay");
         let on_disk: UserStateData =
-            serde_json::from_slice(&std::fs::read(user_file(dir.path(), "alice")).expect("state file"))
+            serde_json::from_slice(&std::fs::read(user_file(dir.path(), "music:alice")).expect("state file"))
                 .expect("state json");
         assert_eq!(on_disk.starred.len(), 3);
         assert_eq!(on_disk.version, 3);
@@ -1555,16 +1532,16 @@ mod tests {
         let root = dir.path().to_path_buf();
         let first = test_store(&root);
         first
-            .update("bob", |data| {
+            .update("music:bob", |data| {
                 data.ratings.insert("album-1".to_string(), 4);
                 data.plays.insert("song-1".to_string(), super::PlayStat { count: 2, last_ms: 500 });
                 Ok(())
             })
             .await
             .expect("commit");
-        first.flush_user("bob").await.expect("flush");
+        first.flush_user("music:bob").await.expect("flush");
         let second = test_store(&root);
-        let loaded = second.snapshot("bob").await.expect("snapshot");
+        let loaded = second.snapshot("music:bob").await.expect("snapshot");
         assert_eq!(loaded.ratings.get("album-1"), Some(&4));
         assert_eq!(loaded.plays.get("song-1").map(|stat| stat.count), Some(2));
         assert_eq!(loaded.version, 1);
@@ -1573,11 +1550,11 @@ mod tests {
     #[tokio::test]
     async fn corrupt_state_file_moves_aside_and_starts_empty() {
         let dir = TempDir::new().expect("temp dir");
-        let path = user_file(dir.path(), "alice");
+        let path = user_file(dir.path(), "music:alice");
         std::fs::create_dir_all(path.parent().expect("parent")).expect("users dir");
         std::fs::write(&path, b"not json").expect("corrupt file");
         let store = test_store(dir.path());
-        let loaded = store.snapshot("alice").await.expect("corrupt file loads empty");
+        let loaded = store.snapshot("music:alice").await.expect("corrupt file loads empty");
         assert_eq!(loaded.version, 0);
         assert!(loaded.starred.is_empty());
         assert!(!path.exists(), "corrupt file moved aside");
@@ -1592,26 +1569,26 @@ mod tests {
         assert_eq!(std::fs::read(&aside).expect("aside bytes"), b"not json");
         // The empty start owns a fresh file on the next commit.
         store
-            .update("alice", |data| {
+            .update("music:alice", |data| {
                 data.starred.insert("song-1".to_string(), 100);
                 Ok(())
             })
             .await
             .expect("commit after corrupt file");
-        store.flush_user("alice").await.expect("flush after corrupt file");
+        store.flush_user("music:alice").await.expect("flush after corrupt file");
         assert!(path.exists(), "fresh state file written");
     }
 
     #[tokio::test]
     async fn unreadable_state_file_fails_the_caller_without_overwriting() {
         let dir = TempDir::new().expect("temp dir");
-        let path = user_file(dir.path(), "alice");
+        let path = user_file(dir.path(), "music:alice");
         std::fs::create_dir_all(&path).expect("blocking directory");
         let store = test_store(dir.path());
-        let read_err = store.snapshot("alice").await.expect_err("read must fail");
+        let read_err = store.snapshot("music:alice").await.expect_err("read must fail");
         assert!(matches!(read_err, UserStateError::Io(_)), "read error is Io: {read_err}");
         let update_err = store
-            .update("alice", |data| {
+            .update("music:alice", |data| {
                 data.starred.insert("song-1".to_string(), 100);
                 Ok(())
             })
@@ -1629,7 +1606,7 @@ mod tests {
             ..UserStateData::default()
         };
         std::fs::write(&path, serde_json::to_vec(&stored).expect("stored json")).expect("state file");
-        let loaded = store.snapshot("alice").await.expect("fixed file loads");
+        let loaded = store.snapshot("music:alice").await.expect("fixed file loads");
         assert_eq!(loaded.version, 7);
         assert_eq!(loaded.starred.get("song-9"), Some(&900));
     }
@@ -1638,21 +1615,21 @@ mod tests {
     async fn flush_all_writes_every_dirty_user() {
         let dir = TempDir::new().expect("temp dir");
         let store = test_store(dir.path());
-        for (username, song) in [("alice", "song-1"), ("bob", "song-2")] {
+        for (key, song) in [("music:alice", "song-1"), ("music:bob", "song-2")] {
             store
-                .update(username, |data| {
+                .update(key, |data| {
                     data.starred.insert(song.to_string(), 100);
                     Ok(())
                 })
                 .await
                 .expect("commit");
         }
-        assert!(!user_file(dir.path(), "alice").exists());
-        assert!(!user_file(dir.path(), "bob").exists());
+        assert!(!user_file(dir.path(), "music:alice").exists());
+        assert!(!user_file(dir.path(), "music:bob").exists());
         store.flush_all().await;
-        for (username, song) in [("alice", "song-1"), ("bob", "song-2")] {
+        for (key, song) in [("music:alice", "song-1"), ("music:bob", "song-2")] {
             let on_disk: UserStateData =
-                serde_json::from_slice(&std::fs::read(user_file(dir.path(), username)).expect("state file"))
+                serde_json::from_slice(&std::fs::read(user_file(dir.path(), key)).expect("state file"))
                     .expect("state json");
             assert_eq!(on_disk.version, 1);
             assert_eq!(on_disk.starred.get(song), Some(&100));
@@ -1663,7 +1640,7 @@ mod tests {
     async fn disk_snapshots_cache_unchanged_files_and_skip_loaded_users() {
         let dir = TempDir::new().expect("temp dir");
         let store = test_store(dir.path());
-        let path = user_file(dir.path(), "bob");
+        let path = user_file(dir.path(), "music:bob");
         std::fs::create_dir_all(path.parent().expect("parent")).expect("users dir");
         let bob = UserStateData { username: "bob".to_string(), version: 1, ..UserStateData::default() };
         std::fs::write(&path, serde_json::to_vec(&bob).expect("bob json")).expect("bob file");
@@ -1683,7 +1660,7 @@ mod tests {
         assert_eq!(store.disk_read_count(), 2);
         assert_eq!(third[0].1.version, 2);
 
-        store.snapshot("bob").await.expect("bob loads in memory");
+        store.snapshot("music:bob").await.expect("bob loads in memory");
         let after_load = store.disk_snapshots().await;
         assert_eq!(after_load.len(), 0);
         assert_eq!(store.disk_read_count(), 2);
@@ -1696,7 +1673,7 @@ mod tests {
         let dir = TempDir::new().expect("temp dir");
         let store = test_store(dir.path());
         store
-            .update("alice", |data| {
+            .update("music:alice", |data| {
                 data.listenbrainz_token = Some("lb-secret".to_string());
                 data.lastfm = Some(super::LastFmSessionData {
                     session_key: "lf-secret".to_string(),
@@ -1706,8 +1683,8 @@ mod tests {
             })
             .await
             .expect("commit");
-        store.flush_user("alice").await.expect("flush");
-        let mode = std::fs::metadata(user_file(dir.path(), "alice")).expect("state file").permissions().mode();
+        store.flush_user("music:alice").await.expect("flush");
+        let mode = std::fs::metadata(user_file(dir.path(), "music:alice")).expect("state file").permissions().mode();
         assert_eq!(mode & 0o777, 0o600);
     }
 
@@ -1718,26 +1695,26 @@ mod tests {
         let current = Arc::new(std::sync::Mutex::new(dir_a.path().to_path_buf()));
         let provider = Arc::clone(&current);
         let store = SubsonicUserState::new(move || provider.lock().expect("provider lock").clone());
-        store.seed_accounts_for_test(&[("alice", None)]);
+        store.seed_accounts_for_test(&[("alice", Some("alice"))]);
         // A reload that changes storage_dir: the provider now answers
         // the new directory, but this store keeps the old one.
         *current.lock().expect("provider lock") = dir_b.path().to_path_buf();
         store
-            .update("alice", |data| {
+            .update("music:alice", |data| {
                 data.starred.insert("song-1".to_string(), 100);
                 Ok(())
             })
             .await
             .expect("commit");
-        store.flush_user("alice").await.expect("flush");
-        assert!(user_file(dir_a.path(), "alice").exists(), "state writes to the start directory");
-        assert!(!user_file(dir_b.path(), "alice").exists(), "state must not write into the new directory");
+        store.flush_user("music:alice").await.expect("flush");
+        assert!(user_file(dir_a.path(), "music:alice").exists(), "state writes to the start directory");
+        assert!(!user_file(dir_b.path(), "music:alice").exists(), "state must not write into the new directory");
     }
 
     #[tokio::test]
     async fn corrupt_file_that_cannot_move_aside_fails_and_stays_unloaded() {
         let dir = TempDir::new().expect("temp dir");
-        let path = user_file(dir.path(), "alice");
+        let path = user_file(dir.path(), "music:alice");
         std::fs::create_dir_all(path.parent().expect("parent")).expect("users dir");
         std::fs::write(&path, b"not json").expect("corrupt file");
         // Block the quarantine target names with directories, so the
@@ -1754,12 +1731,12 @@ mod tests {
             blockers.push(blocker);
         }
         let store = test_store(dir.path());
-        let result = store.snapshot("alice").await;
+        let result = store.snapshot("music:alice").await;
         for blocker in &blockers {
             std::fs::remove_dir(blocker).expect("remove blocking directory");
         }
         assert!(matches!(result, Err(UserStateError::Io(_))), "rename failure is Io: {result:?}");
-        let loaded = store.snapshot("alice").await.expect("entry stayed unloaded, retry loads");
+        let loaded = store.snapshot("music:alice").await.expect("entry stayed unloaded, retry loads");
         assert_eq!(loaded.version, 0);
         assert!(!path.exists(), "corrupt file moved aside on retry");
     }
@@ -1769,26 +1746,26 @@ mod tests {
         let dir = TempDir::new().expect("temp dir");
         let store = test_store(dir.path());
         store
-            .update("alice", |data| {
+            .update("music:alice", |data| {
                 data.starred.insert("song-1".to_string(), 100);
                 Ok(())
             })
             .await
             .expect("commit");
-        store.flush_user("alice").await.expect("first flush");
-        let users_dir = user_file(dir.path(), "alice").parent().expect("parent").to_path_buf();
+        store.flush_user("music:alice").await.expect("first flush");
+        let users_dir = user_file(dir.path(), "music:alice").parent().expect("parent").to_path_buf();
         std::fs::remove_dir_all(&users_dir).expect("remove users dir");
         std::fs::write(&users_dir, b"blocked").expect("blocking file");
         store
-            .update("alice", |data| {
+            .update("music:alice", |data| {
                 data.starred.insert("song-2".to_string(), 200);
                 Ok(())
             })
             .await
             .expect("second commit");
-        let result = store.flush_user("alice").await;
+        let result = store.flush_user("music:alice").await;
         assert!(matches!(result, Err(UserStateError::Io(_))), "persist failure propagates: {result:?}");
-        assert_eq!(store.entry_for("alice").persisted_marker(), (0, 1));
+        assert_eq!(store.entry_for("music:alice").persisted_marker(), (0, 1));
     }
 
     #[tokio::test(start_paused = true)]
@@ -1796,49 +1773,51 @@ mod tests {
         let dir = TempDir::new().expect("temp dir");
         let store = test_store(dir.path());
         store
-            .update("alice", |data| {
+            .update("music:alice", |data| {
                 data.starred.insert("song-1".to_string(), 100);
                 data.listenbrainz_token = Some("lb-secret".to_string());
                 Ok(())
             })
             .await
             .expect("commit");
-        store.flush_user("alice").await.expect("flush");
+        store.flush_user("music:alice").await.expect("flush");
         store.store_lastfm_pending(
             "tok-1".to_string(),
-            "alice".to_string(),
+            "music:alice".to_string(),
             "alice".to_string(),
             i64::MAX / 4,
             1,
-            store.epoch("alice"),
+            store.epoch("music:alice"),
         );
         // A second commit schedules a debounced flush; removing the
         // account before it fires must cancel that write for good.
+        // The file from the first flush stays on disk unchanged: a
+        // sync never deletes or moves state files.
         store
-            .update("alice", |data| {
+            .update("music:alice", |data| {
                 data.starred.insert("song-2".to_string(), 200);
                 Ok(())
             })
             .await
             .expect("second commit");
-        store.seed_accounts_for_test(&[("bob", None)]);
-        assert!(!user_file(dir.path(), "alice").exists(), "legacy state file moved aside on removal");
-        let retired: Vec<PathBuf> = std::fs::read_dir(user_file(dir.path(), "alice").parent().expect("parent"))
-            .expect("users dir")
-            .filter_map(Result::ok)
-            .map(|entry| entry.path())
-            .filter(|path| path.to_string_lossy().contains(".retired-"))
-            .collect();
-        assert_eq!(retired.len(), 1, "one retired sidecar: {retired:?}");
+        store.seed_accounts_for_test(&[("bob", Some("bob"))]);
+        let kept_path = user_file(dir.path(), "music:alice");
+        let kept: UserStateData =
+            serde_json::from_slice(&std::fs::read(&kept_path).expect("kept state file")).expect("state json");
+        assert_eq!(kept.version, 1, "the removed account file stays on disk at the first flush version");
+        assert_eq!(kept.starred.get("song-1"), Some(&100));
+        assert!(!kept.starred.contains_key("song-2"), "the delayed flush wrote nothing after the removal");
         assert!(!store.usernames().iter().any(|name| name == "alice"), "cached entry dropped");
         assert!(store.take_lastfm_pending("tok-1").is_none(), "pending authorizations invalidated");
         for _ in 0..40 {
             tokio::time::advance(std::time::Duration::from_millis(250)).await;
             tokio::task::yield_now().await;
         }
-        assert!(!user_file(dir.path(), "alice").exists(), "delayed flush did not recreate the file");
-        assert!(store.snapshot("alice").await.is_err(), "removed key loads nothing");
-        store.seed_accounts_for_test(&[("alice", Some("fresh-id")), ("bob", None)]);
+        let after: UserStateData =
+            serde_json::from_slice(&std::fs::read(&kept_path).expect("kept state file")).expect("state json");
+        assert_eq!(after.version, 1, "delayed flush did not touch the kept file");
+        assert!(store.snapshot("music:alice").await.is_err(), "removed key loads nothing");
+        store.seed_accounts_for_test(&[("alice", Some("fresh-id")), ("bob", Some("bob"))]);
         let fresh = store.snapshot("music:fresh-id").await.expect("recreated user loads");
         assert!(fresh.starred.is_empty(), "recreated user inherits no stars");
         assert_eq!(fresh.listenbrainz_token, None);
@@ -1848,11 +1827,12 @@ mod tests {
     /// carries the file user alice with the user DB active, and the
     /// storage dir holds the state files of alice and of the DB user
     /// bob. With `readable_db` the DB loads and holds alice only, so
-    /// the startup migration assigns her an id and moves her legacy
-    /// file; without it the DB file is garbage, the startup read
-    /// keeps the file users only and skips the migration. Returns
-    /// `(bob file survives, alice legacy file survives, alice
-    /// id-keyed file survives, alice music id, published usernames)`.
+    /// the startup migration assigns her an id; without it the DB
+    /// file is garbage, the startup read keeps the file users only
+    /// and skips the migration. The username-keyed files stay on
+    /// disk either way. Returns `(bob file survives, alice
+    /// username-keyed file survives, alice id-keyed file survives,
+    /// alice music id, published usernames)`.
     #[allow(clippy::too_many_lines)]
     async fn startup_scenario(readable_db: bool) -> (bool, bool, bool, Option<String>, Vec<String>) {
         use arc_swap::{ArcSwap, ArcSwapAny};
@@ -1966,39 +1946,41 @@ mod tests {
         let (bob_survives, alice_survives, alice_id_survives, music_id, usernames) = startup_scenario(false).await;
         assert_eq!(usernames, vec!["alice".to_string()], "the file accounts stay published");
         assert_eq!(music_id, None, "an incomplete startup list assigns no ids");
-        assert!(alice_survives, "the configured account keeps its legacy state file");
+        assert!(alice_survives, "the configured account keeps its username-keyed state file");
         assert!(!alice_id_survives, "no id-keyed file appears without migration");
         assert!(bob_survives, "a DB user state file survives while the user DB could not be read");
     }
 
     #[tokio::test]
-    async fn startup_with_readable_user_db_assigns_id_and_keeps_unreferenced_file() {
+    async fn startup_with_readable_user_db_assigns_id_and_keeps_every_state_file() {
         let (bob_survives, alice_survives, alice_id_survives, music_id, usernames) = startup_scenario(true).await;
         assert_eq!(usernames, vec!["alice".to_string()], "the merged accounts stay published");
         let music_id = music_id.expect("a complete startup list assigns the id");
         assert_eq!(music_id.len(), 32);
-        assert!(!alice_survives, "the legacy alice file moved to the id-keyed path");
-        assert!(alice_id_survives, "the id-keyed alice file exists after the migration");
+        assert!(alice_survives, "the username-keyed alice file is not moved by the migration");
+        assert!(!alice_id_survives, "no id-keyed alice file appears from the migration");
         assert!(bob_survives, "an unreferenced state file stays on disk: nothing is swept at startup");
     }
 
     #[tokio::test]
-    async fn duplicate_effective_keys_block_music_access_for_colliding_accounts_only() {
+    async fn duplicate_music_ids_block_music_access_for_colliding_accounts_only() {
         let dir = TempDir::new().expect("temp dir");
         let store = SubsonicUserState::open(dir.path().to_path_buf(), None);
         // Files for the colliding shared key and for bob sit on disk.
-        for key in ["music:shared", "bob"] {
+        for key in ["music:shared", "music:bob"] {
             let path = user_file_for_key(dir.path(), key);
             std::fs::create_dir_all(path.parent().expect("parent")).expect("users dir");
             let data = UserStateData { username: "owner".to_string(), version: 1, ..UserStateData::default() };
             std::fs::write(&path, serde_json::to_vec(&data).expect("state json")).expect("state file");
         }
+        // The account named `music:shared` carries no music id, so it
+        // has no key and cannot collide with the shared id behind it.
         store.seed_accounts_for_test(&[
             ("alice", Some("shared")),
             ("mallory", Some("shared")),
-            ("music:legacy", None),
+            ("music:shared", None),
             ("carol", Some("legacy")),
-            ("bob", None),
+            ("bob", Some("bob")),
         ]);
 
         assert_eq!(
@@ -2008,19 +1990,16 @@ mod tests {
         );
         assert_eq!(
             store.blocked_usernames_for_key("music:legacy"),
-            Some(vec!["music:legacy".to_string(), "carol".to_string()]),
-            "a legacy username equal to another music id key collides too"
+            None,
+            "carol alone carries that id, so nothing is blocked"
         );
         assert!(!store.is_configured("music:shared"), "the shared id key serves nobody");
-        assert!(!store.is_configured("music:legacy"), "the colliding legacy key serves nobody");
-        assert!(store.is_configured("bob"), "an unrelated account keeps its access");
+        assert!(store.is_configured("music:legacy"), "carol keeps her access under her own id key");
+        assert!(store.is_configured("music:bob"), "an unrelated account keeps its access");
+        assert_eq!(store.key_for_username("music:shared"), None, "the id-less account has no music state key");
         assert!(
             matches!(store.snapshot("music:shared").await, Err(UserStateError::Retired)),
             "shared snapshot fails closed"
-        );
-        assert!(
-            matches!(store.snapshot("music:legacy").await, Err(UserStateError::Retired)),
-            "legacy snapshot fails closed"
         );
         assert!(
             matches!(
@@ -2039,7 +2018,7 @@ mod tests {
         let listing = store.disk_snapshots().await;
         assert_eq!(listing.len(), 1, "blocked files stay out of the disk listing: {listing:?}");
         assert_eq!(listing[0].0, "bob");
-        let bob = store.snapshot("bob").await.expect("bob still loads");
+        let bob = store.snapshot("music:bob").await.expect("bob still loads");
         assert_eq!(bob.version, 1);
         assert_eq!(store.usernames(), vec!["bob".to_string()], "only bob lists as a loaded account");
     }
@@ -2049,14 +2028,14 @@ mod tests {
         let dir = TempDir::new().expect("temp dir");
         let store = test_store(dir.path());
         let entry = |client: &str, expires_at_ms: i64| NowPlayingEntry {
-            key: "alice".to_string(),
+            key: "music:alice".to_string(),
             username: "alice".to_string(),
             track_id: "song-1".to_string(),
             client: client.to_string(),
             player_id: 0,
             started_ms: 1000,
             expires_at_ms,
-            epoch: store.epoch("alice"),
+            epoch: store.epoch("music:alice"),
         };
         store.set_now_playing(entry("phone", 1));
         store.set_now_playing(entry("desktop", 4_000_000_000_000));
@@ -2094,14 +2073,14 @@ mod tests {
         let dir = TempDir::new().expect("temp dir");
         let store = test_store(dir.path());
         let entry = |track: &str, client: &str| NowPlayingEntry {
-            key: "alice".to_string(),
+            key: "music:alice".to_string(),
             username: "alice".to_string(),
             track_id: track.to_string(),
             client: client.to_string(),
             player_id: 0,
             started_ms: 1000,
             expires_at_ms: 4_000_000_000_000,
-            epoch: store.epoch("alice"),
+            epoch: store.epoch("music:alice"),
         };
         store.set_now_playing(entry("song-1", "phone"));
         store.set_now_playing(entry("song-2", "phone"));
@@ -2114,7 +2093,7 @@ mod tests {
         let events = Arc::new(std::sync::Mutex::new(Vec::new()));
         store.set_scrobble_hook(Some(Arc::new(RecordingHook { events: Arc::clone(&events) })));
         store.fire_scrobble(&ScrobbleEvent {
-            key: "alice".to_string(),
+            key: "music:alice".to_string(),
             username: "alice".to_string(),
             track_id: "song-2".to_string(),
             played_at_ms: 42,
@@ -2134,7 +2113,7 @@ mod tests {
         let events = Arc::new(std::sync::Mutex::new(Vec::new()));
         store.set_scrobble_hook(Some(Arc::new(RecordingHook { events: Arc::clone(&events) })));
         store.fire_scrobble(&ScrobbleEvent {
-            key: "alice".to_string(),
+            key: "music:alice".to_string(),
             username: "alice".to_string(),
             track_id: "song-2".to_string(),
             played_at_ms: 42,
@@ -2150,7 +2129,7 @@ mod tests {
     async fn disk_listing_cache_reuses_the_scan_until_the_ttl_passes() {
         let dir = TempDir::new().expect("temp dir");
         let store = test_store(dir.path());
-        let path = user_file(dir.path(), "bob");
+        let path = user_file(dir.path(), "music:bob");
         std::fs::create_dir_all(path.parent().expect("parent")).expect("users dir");
         let bob = UserStateData { username: "bob".to_string(), version: 1, ..UserStateData::default() };
         std::fs::write(&path, serde_json::to_vec(&bob).expect("bob json")).expect("bob file");
@@ -2179,31 +2158,34 @@ mod tests {
         let dir = TempDir::new().expect("temp dir");
         let store = test_store(dir.path());
         store
-            .update("alice", |data| {
+            .update("music:alice", |data| {
                 data.starred.insert("song-1".to_string(), 100);
                 Ok(())
             })
             .await
             .expect("commit");
-        store.flush_user("alice").await.expect("flush");
-        store.seed_accounts_for_test(&[("bob", None)]);
-        let has_entry = |store: &SubsonicUserState| store.users.lock().expect("users lock").contains_key("alice");
+        store.flush_user("music:alice").await.expect("flush");
+        store.seed_accounts_for_test(&[("bob", Some("bob"))]);
+        let has_entry = |store: &SubsonicUserState| store.users.lock().expect("users lock").contains_key("music:alice");
         assert!(!has_entry(&store), "removal drops the entry");
-        assert!(matches!(store.snapshot("alice").await, Err(UserStateError::Retired)), "snapshot retired");
+        assert!(matches!(store.snapshot("music:alice").await, Err(UserStateError::Retired)), "snapshot retired");
         assert!(!has_entry(&store), "snapshot leaves no zombie entry");
-        assert!(matches!(store.read("alice", |_| ()).await, Err(UserStateError::Retired)), "read retired");
+        assert!(matches!(store.read("music:alice", |_| ()).await, Err(UserStateError::Retired)), "read retired");
         assert!(!has_entry(&store), "read leaves no zombie entry");
-        assert!(matches!(store.update("alice", |_| Ok(())).await, Err(UserStateError::Retired)), "update retired");
+        assert!(
+            matches!(store.update("music:alice", |_| Ok(())).await, Err(UserStateError::Retired)),
+            "update retired"
+        );
         assert!(!has_entry(&store), "update leaves no zombie entry");
-        assert!(matches!(store.flush_user("alice").await, Err(UserStateError::Retired)), "flush retired");
+        assert!(matches!(store.flush_user("music:alice").await, Err(UserStateError::Retired)), "flush retired");
         assert!(!has_entry(&store), "flush leaves no zombie entry");
         assert!(
-            matches!(store.read_if_epoch("alice", 0, |_| ()).await, Err(UserStateError::Retired)),
+            matches!(store.read_if_epoch("music:alice", 0, |_| ()).await, Err(UserStateError::Retired)),
             "read_if_epoch retired"
         );
         assert!(!has_entry(&store), "read_if_epoch leaves no zombie entry");
         assert!(
-            matches!(store.update_if_epoch("alice", 0, |_| Ok(())).await, Err(UserStateError::Retired)),
+            matches!(store.update_if_epoch("music:alice", 0, |_| Ok(())).await, Err(UserStateError::Retired)),
             "update_if_epoch retired"
         );
         assert!(!has_entry(&store), "update_if_epoch leaves no zombie entry");
@@ -2215,15 +2197,15 @@ mod tests {
         let dir = TempDir::new().expect("temp dir");
         let store = test_store(dir.path());
         store
-            .update("alice", |data| {
+            .update("music:alice", |data| {
                 data.starred.insert("song-1".to_string(), 100);
                 Ok(())
             })
             .await
             .expect("commit");
-        store.flush_user("alice").await.expect("flush");
-        let hold = store.arm_test_hold("alice", super::TestGatePoint::BeforeDataLock);
-        let mut pending = std::pin::pin!(store.update("alice", |data| {
+        store.flush_user("music:alice").await.expect("flush");
+        let hold = store.arm_test_hold("music:alice", super::TestGatePoint::BeforeDataLock);
+        let mut pending = std::pin::pin!(store.update("music:alice", |data| {
             data.starred.insert("song-2".to_string(), 200);
             Ok(())
         }));
@@ -2237,7 +2219,7 @@ mod tests {
             tokio::task::yield_now().await;
         }
         assert_eq!(hold.entered_count(), 1, "update parks before the data lock");
-        store.seed_accounts_for_test(&[("bob", None)]);
+        store.seed_accounts_for_test(&[("bob", Some("bob"))]);
         hold.release();
         let mut result = None;
         for _ in 0..1000 {
@@ -2257,15 +2239,15 @@ mod tests {
         let dir = TempDir::new().expect("temp dir");
         let store = test_store(dir.path());
         store
-            .update("alice", |data| {
+            .update("music:alice", |data| {
                 data.starred.insert("song-1".to_string(), 100);
                 Ok(())
             })
             .await
             .expect("commit");
-        store.flush_user("alice").await.expect("flush");
-        let hold = store.arm_test_hold("alice", super::TestGatePoint::BeforeDataLock);
-        let mut pending = std::pin::pin!(store.read("alice", |data| data.starred.clone()));
+        store.flush_user("music:alice").await.expect("flush");
+        let hold = store.arm_test_hold("music:alice", super::TestGatePoint::BeforeDataLock);
+        let mut pending = std::pin::pin!(store.read("music:alice", |data| data.starred.clone()));
         let waker = std::task::Waker::noop();
         let mut context = std::task::Context::from_waker(waker);
         for _ in 0..1000 {
@@ -2276,7 +2258,7 @@ mod tests {
             tokio::task::yield_now().await;
         }
         assert_eq!(hold.entered_count(), 1, "read parks before the data lock");
-        store.seed_accounts_for_test(&[("bob", None)]);
+        store.seed_accounts_for_test(&[("bob", Some("bob"))]);
         hold.release();
         let mut result = None;
         for _ in 0..1000 {
@@ -2295,7 +2277,7 @@ mod tests {
         let dir = TempDir::new().expect("temp dir");
         let store = test_store(dir.path());
         store
-            .update("alice", |data| {
+            .update("music:alice", |data| {
                 data.playlists.push(super::PlaylistData {
                     id: "pl-1".to_string(),
                     name: "Mix".to_string(),
@@ -2321,18 +2303,18 @@ mod tests {
         let dir = TempDir::new().expect("temp dir");
         let store = test_store(dir.path());
         store
-            .update("alice", |data| {
+            .update("music:alice", |data| {
                 data.starred.insert("song-1".to_string(), 100);
                 Ok(())
             })
             .await
             .expect("commit");
-        store.flush_user("alice").await.expect("flush");
-        store.seed_accounts_for_test(&[("bob", None)]);
-        assert!(store.snapshot("alice").await.is_err(), "unconfigured snapshot must fail");
+        store.flush_user("music:alice").await.expect("flush");
+        store.seed_accounts_for_test(&[("bob", Some("bob"))]);
+        assert!(store.snapshot("music:alice").await.is_err(), "unconfigured snapshot must fail");
         assert!(
             store
-                .update("alice", |data| {
+                .update("music:alice", |data| {
                     data.starred.insert("song-2".to_string(), 200);
                     Ok(())
                 })
@@ -2340,18 +2322,22 @@ mod tests {
                 .is_err(),
             "unconfigured update must fail"
         );
-        assert!(store.flush_user("alice").await.is_err(), "unconfigured flush must fail");
-        assert!(!user_file(dir.path(), "alice").exists(), "no file recreated");
+        assert!(store.flush_user("music:alice").await.is_err(), "unconfigured flush must fail");
+        let kept: UserStateData =
+            serde_json::from_slice(&std::fs::read(user_file(dir.path(), "music:alice")).expect("kept state file"))
+                .expect("state json");
+        assert_eq!(kept.version, 1, "the kept file was not rewritten after the removal");
+        assert!(!kept.starred.contains_key("song-2"));
     }
 
     #[tokio::test]
     async fn unconfigured_never_loaded_key_fails_closed() {
         let dir = TempDir::new().expect("temp dir");
         let store = test_store(dir.path());
-        assert!(store.snapshot("ghost").await.is_err(), "unconfigured ghost snapshot must fail");
+        assert!(store.snapshot("music:ghost").await.is_err(), "unconfigured ghost snapshot must fail");
         assert!(
             store
-                .update("ghost", |data| {
+                .update("music:ghost", |data| {
                     data.starred.insert("song-1".to_string(), 100);
                     Ok(())
                 })
@@ -2364,37 +2350,37 @@ mod tests {
     #[tokio::test]
     async fn version_overflow_resets_and_persists() {
         let dir = TempDir::new().expect("temp dir");
-        let path = user_file(dir.path(), "alice");
+        let path = user_file(dir.path(), "music:alice");
         std::fs::create_dir_all(path.parent().expect("parent")).expect("users dir");
         let stored = UserStateData { username: "alice".to_string(), version: u64::MAX, ..UserStateData::default() };
         std::fs::write(&path, serde_json::to_vec(&stored).expect("stored json")).expect("state file");
         let store = test_store(dir.path());
-        let loaded = store.snapshot("alice").await.expect("snapshot at max version");
+        let loaded = store.snapshot("music:alice").await.expect("snapshot at max version");
         assert_eq!(loaded.version, u64::MAX);
         store
-            .update("alice", |data| {
+            .update("music:alice", |data| {
                 data.starred.insert("song-1".to_string(), 100);
                 Ok(())
             })
             .await
             .expect("commit past max version");
-        let after = store.snapshot("alice").await.expect("snapshot after overflow");
+        let after = store.snapshot("music:alice").await.expect("snapshot after overflow");
         assert_eq!(after.version, 1, "overflow resets version to 1");
-        store.flush_user("alice").await.expect("flush after overflow");
+        store.flush_user("music:alice").await.expect("flush after overflow");
         let on_disk: UserStateData =
             serde_json::from_slice(&std::fs::read(&path).expect("state file")).expect("state json");
         assert_eq!(on_disk.version, 1, "reset version reaches disk");
         assert_eq!(on_disk.starred.get("song-1"), Some(&100));
         store
-            .update("alice", |data| {
+            .update("music:alice", |data| {
                 data.starred.insert("song-2".to_string(), 200);
                 Ok(())
             })
             .await
             .expect("second commit");
-        let after = store.snapshot("alice").await.expect("snapshot after second commit");
+        let after = store.snapshot("music:alice").await.expect("snapshot after second commit");
         assert_eq!(after.version, 2);
-        store.flush_user("alice").await.expect("second flush");
+        store.flush_user("music:alice").await.expect("second flush");
         let on_disk: UserStateData =
             serde_json::from_slice(&std::fs::read(&path).expect("state file")).expect("state json");
         assert_eq!(on_disk.version, 2);
@@ -2403,34 +2389,34 @@ mod tests {
     #[tokio::test]
     async fn stale_flush_snapshot_does_not_mark_the_rollover_version_persisted() {
         let dir = TempDir::new().expect("temp dir");
-        let path = user_file(dir.path(), "alice");
+        let path = user_file(dir.path(), "music:alice");
         std::fs::create_dir_all(path.parent().expect("parent")).expect("users dir");
         let stored = UserStateData { username: "alice".to_string(), version: u64::MAX, ..UserStateData::default() };
         std::fs::write(&path, serde_json::to_vec(&stored).expect("stored json")).expect("state file");
         let store = test_store(dir.path());
-        let loaded = store.snapshot("alice").await.expect("snapshot at max version");
+        let loaded = store.snapshot("music:alice").await.expect("snapshot at max version");
         assert_eq!(loaded.version, u64::MAX);
         // A flush snapshot captured before the rollover, like a
         // debounced flush captures it.
-        let entry = store.entry_for("alice");
+        let entry = store.entry_for("music:alice");
         let stale = FlushSnapshot { generation: 0, version: u64::MAX, data: loaded.clone() };
         store
-            .update("alice", |data| {
+            .update("music:alice", |data| {
                 data.starred.insert("song-1".to_string(), 100);
                 Ok(())
             })
             .await
             .expect("rollover commit");
         store
-            .update("alice", |data| {
+            .update("music:alice", |data| {
                 data.starred.insert("song-2".to_string(), 200);
                 Ok(())
             })
             .await
             .expect("second commit");
-        persist_snapshot(&store.storage_dir, &entry, "alice", "alice", &stale).await.expect("stale persist");
+        persist_snapshot(&store.storage_dir, &entry, "music:alice", "alice", &stale).await.expect("stale persist");
         assert_eq!(entry.persisted_marker(), (1, 0), "pre-rollover snapshot must not mark the new version persisted");
-        store.flush_user("alice").await.expect("flush current state");
+        store.flush_user("music:alice").await.expect("flush current state");
         let on_disk: UserStateData =
             serde_json::from_slice(&std::fs::read(&path).expect("state file")).expect("state json");
         assert_eq!(on_disk.version, 2);
@@ -2441,21 +2427,21 @@ mod tests {
     #[tokio::test]
     async fn explicit_flush_across_a_rollover_persists_the_latest_version() {
         let dir = TempDir::new().expect("temp dir");
-        let path = user_file(dir.path(), "alice");
+        let path = user_file(dir.path(), "music:alice");
         std::fs::create_dir_all(path.parent().expect("parent")).expect("users dir");
         let stored = UserStateData { username: "alice".to_string(), version: u64::MAX, ..UserStateData::default() };
         std::fs::write(&path, serde_json::to_vec(&stored).expect("stored json")).expect("state file");
         let store = Arc::new(test_store(dir.path()));
-        assert_eq!(store.snapshot("alice").await.expect("snapshot").version, u64::MAX);
-        let entry = store.entry_for("alice");
+        assert_eq!(store.snapshot("music:alice").await.expect("snapshot").version, u64::MAX);
+        let entry = store.entry_for("music:alice");
         let guard = entry.write_lock.lock().await;
         let flush_store = Arc::clone(&store);
-        let flush = tokio::spawn(async move { flush_store.flush_user("alice").await });
+        let flush = tokio::spawn(async move { flush_store.flush_user("music:alice").await });
         for _ in 0..20 {
             tokio::task::yield_now().await;
         }
         store
-            .update("alice", |data| {
+            .update("music:alice", |data| {
                 data.starred.insert("song-1".to_string(), 100);
                 Ok(())
             })
@@ -2463,7 +2449,7 @@ mod tests {
             .expect("rollover commit");
         drop(guard);
         flush.await.expect("flush task").expect("explicit flush persists");
-        let memory = store.snapshot("alice").await.expect("snapshot after flush");
+        let memory = store.snapshot("music:alice").await.expect("snapshot after flush");
         let on_disk: UserStateData =
             serde_json::from_slice(&std::fs::read(&path).expect("state file")).expect("state json");
         assert_eq!(on_disk.version, memory.version, "disk holds the in-memory version");
@@ -2475,18 +2461,21 @@ mod tests {
         let dir = TempDir::new().expect("temp dir");
         let store = test_store(dir.path());
         let extra_users: Vec<String> = (0..10).map(|index| format!("user-{index}")).collect();
-        let mut accounts: Vec<(&str, Option<&str>)> = vec![("alice", None), ("bob", None)];
-        accounts.extend(extra_users.iter().map(|name| (name.as_str(), None)));
+        let mut accounts: Vec<(&str, Option<&str>)> = vec![("alice", Some("alice")), ("bob", Some("bob"))];
+        accounts.extend(extra_users.iter().map(|name| (name.as_str(), Some(name.as_str()))));
         store.seed_accounts_for_test(&accounts);
-        let entry = |username: &str, client: &str| NowPlayingEntry {
-            key: username.to_string(),
-            username: username.to_string(),
-            track_id: "song-1".to_string(),
-            client: client.to_string(),
-            player_id: 0,
-            started_ms: 1000,
-            expires_at_ms: 4_000_000_000_000,
-            epoch: store.epoch(username),
+        let entry = |username: &str, client: &str| {
+            let key = format!("music:{username}");
+            NowPlayingEntry {
+                key: key.clone(),
+                username: username.to_string(),
+                track_id: "song-1".to_string(),
+                client: client.to_string(),
+                player_id: 0,
+                started_ms: 1000,
+                expires_at_ms: 4_000_000_000_000,
+                epoch: store.epoch(&key),
+            }
         };
         for index in 0..150 {
             store.set_now_playing(entry("alice", &format!("client-{index}")));
@@ -2535,19 +2524,19 @@ mod tests {
             #[cfg(test)]
             test_disk_listing: std::sync::Mutex::new(None),
         };
-        store.seed_accounts_for_test(&[("alice", None)]);
+        store.seed_accounts_for_test(&[("alice", Some("alice"))]);
         store
-            .update("alice", |data| {
+            .update("music:alice", |data| {
                 data.starred.insert("song-1".to_string(), 100);
                 Ok(())
             })
             .await
             .expect("commit");
-        assert!(!user_file(dir.path(), "alice").exists(), "flush waits behind the delay");
+        assert!(!user_file(dir.path(), "music:alice").exists(), "flush waits behind the delay");
         token.cancel();
         let mut flushed = false;
         for _ in 0..2000 {
-            if user_file(dir.path(), "alice").exists() {
+            if user_file(dir.path(), "music:alice").exists() {
                 flushed = true;
                 break;
             }
@@ -2556,7 +2545,7 @@ mod tests {
         }
         assert!(flushed, "token cancel wakes the debounced flush");
         let on_disk: UserStateData =
-            serde_json::from_slice(&std::fs::read(user_file(dir.path(), "alice")).expect("state file"))
+            serde_json::from_slice(&std::fs::read(user_file(dir.path(), "music:alice")).expect("state file"))
                 .expect("state json");
         assert_eq!(on_disk.version, 1);
         assert_eq!(on_disk.starred.get("song-1"), Some(&100));
@@ -2566,34 +2555,34 @@ mod tests {
     async fn epoch_changes_on_removal_and_stale_commits_are_rejected() {
         let dir = TempDir::new().expect("temp dir");
         let store = test_store(dir.path());
-        let first_epoch = store.epoch("alice");
+        let first_epoch = store.epoch("music:alice");
         store
-            .update_if_epoch("alice", first_epoch, |data| {
+            .update_if_epoch("music:alice", first_epoch, |data| {
                 data.starred.insert("song-1".to_string(), 100);
                 Ok(())
             })
             .await
             .expect("commit at current epoch");
-        store.seed_accounts_for_test(&[("bob", None)]);
-        store.seed_accounts_for_test(&[("alice", None), ("bob", None)]);
-        let second_epoch = store.epoch("alice");
+        store.seed_accounts_for_test(&[("bob", Some("bob"))]);
+        store.seed_accounts_for_test(&[("alice", Some("alice")), ("bob", Some("bob"))]);
+        let second_epoch = store.epoch("music:alice");
         assert_ne!(second_epoch, first_epoch, "removal and re-add assigns a fresh incarnation");
         assert!(second_epoch > first_epoch, "incarnation ids only grow");
         let stale = store
-            .update_if_epoch("alice", first_epoch, |data| {
+            .update_if_epoch("music:alice", first_epoch, |data| {
                 data.starred.insert("song-2".to_string(), 200);
                 Ok(())
             })
             .await;
         assert!(matches!(stale, Err(UserStateError::Stale)), "old epoch commit rejected: {stale:?}");
         store
-            .update_if_epoch("alice", second_epoch, |data| {
+            .update_if_epoch("music:alice", second_epoch, |data| {
                 data.starred.insert("song-3".to_string(), 300);
                 Ok(())
             })
             .await
             .expect("commit at recreated epoch");
-        let fresh = store.snapshot("alice").await.expect("snapshot");
+        let fresh = store.snapshot("music:alice").await.expect("snapshot");
         assert!(!fresh.starred.contains_key("song-2"), "stale commit stored nothing");
         assert_eq!(fresh.starred.get("song-3"), Some(&300));
         assert!(!fresh.starred.contains_key("song-1"), "recreated user inherits no stars");
@@ -2604,7 +2593,7 @@ mod tests {
         let dir = TempDir::new().expect("temp dir");
         let store = test_store(dir.path());
         let entry = |epoch: u64| NowPlayingEntry {
-            key: "alice".to_string(),
+            key: "music:alice".to_string(),
             username: "alice".to_string(),
             track_id: "song-1".to_string(),
             client: "phone".to_string(),
@@ -2613,16 +2602,16 @@ mod tests {
             expires_at_ms: 4_000_000_000_000,
             epoch,
         };
-        let predecessor_epoch = store.epoch("alice");
+        let predecessor_epoch = store.epoch("music:alice");
         store.set_now_playing(entry(predecessor_epoch));
         assert_eq!(store.now_playing_entries().len(), 1, "entry of the current epoch lands");
-        store.seed_accounts_for_test(&[("bob", None)]);
-        store.seed_accounts_for_test(&[("alice", None), ("bob", None)]);
+        store.seed_accounts_for_test(&[("bob", Some("bob"))]);
+        store.seed_accounts_for_test(&[("alice", Some("alice")), ("bob", Some("bob"))]);
         assert!(store.now_playing_entries().is_empty(), "removal drops the entries");
-        assert_ne!(store.epoch("alice"), predecessor_epoch, "recreation assigns a fresh incarnation");
+        assert_ne!(store.epoch("music:alice"), predecessor_epoch, "recreation assigns a fresh incarnation");
         store.set_now_playing(entry(predecessor_epoch));
         assert!(store.now_playing_entries().is_empty(), "insert of the old incarnation is dropped");
-        store.set_now_playing(entry(store.epoch("alice")));
+        store.set_now_playing(entry(store.epoch("music:alice")));
         assert_eq!(store.now_playing_entries().len(), 1, "entry of the new epoch lands");
     }
 
@@ -2630,61 +2619,61 @@ mod tests {
     async fn lastfm_attempts_never_repeat_across_recreation() {
         let dir = TempDir::new().expect("temp dir");
         let store = test_store(dir.path());
-        let (first_attempt, first_epoch) = store.begin_lastfm_auth("alice").await.expect("first begin");
-        let (bob_attempt, _) = store.begin_lastfm_auth("bob").await.expect("bob begin");
+        let (first_attempt, first_epoch) = store.begin_lastfm_auth("music:alice").await.expect("first begin");
+        let (bob_attempt, _) = store.begin_lastfm_auth("music:bob").await.expect("bob begin");
         assert_eq!(bob_attempt, first_attempt + 1, "attempts come from one store-wide counter");
-        store.seed_accounts_for_test(&[("bob", None)]);
-        store.seed_accounts_for_test(&[("alice", None), ("bob", None)]);
-        let (second_attempt, second_epoch) = store.begin_lastfm_auth("alice").await.expect("second begin");
+        store.seed_accounts_for_test(&[("bob", Some("bob"))]);
+        store.seed_accounts_for_test(&[("alice", Some("alice")), ("bob", Some("bob"))]);
+        let (second_attempt, second_epoch) = store.begin_lastfm_auth("music:alice").await.expect("second begin");
         assert_eq!(second_attempt, bob_attempt + 1, "recreated user never reuses an attempt number");
         assert_ne!(second_epoch, first_epoch);
-        let pending_epoch = store.epoch("alice");
+        let pending_epoch = store.epoch("music:alice");
         assert_eq!(pending_epoch, second_epoch);
     }
 
     #[tokio::test]
-    async fn legacy_account_reads_existing_username_keyed_file() {
+    async fn account_without_music_id_has_no_music_state_access() {
         let dir = TempDir::new().expect("temp dir");
-        let path = user_file(dir.path(), "alice");
-        std::fs::create_dir_all(path.parent().expect("parent")).expect("users dir");
+        // A username-keyed file sits on disk for alice, who carries
+        // no music id in this store.
+        let username_path = user_file_for_key(dir.path(), "alice");
+        std::fs::create_dir_all(username_path.parent().expect("parent")).expect("users dir");
         let stored = UserStateData {
             username: "alice".to_string(),
             version: 3,
             starred: std::collections::HashMap::from([("song-old".to_string(), 100)]),
-            listenbrainz_token: Some("lb-old".to_string()),
             ..UserStateData::default()
         };
-        std::fs::write(&path, serde_json::to_vec(&stored).expect("stored json")).expect("state file");
-        let store = test_store(dir.path());
-        let loaded = store.snapshot("alice").await.expect("legacy file loads");
-        assert_eq!(loaded.version, 3);
-        assert_eq!(loaded.starred.get("song-old"), Some(&100));
-        assert_eq!(loaded.listenbrainz_token.as_deref(), Some("lb-old"));
-        store
-            .update("alice", |data| {
-                data.starred.insert("song-new".to_string(), 200);
-                Ok(())
-            })
-            .await
-            .expect("commit");
-        store.flush_user("alice").await.expect("flush");
-        let on_disk: UserStateData =
-            serde_json::from_slice(&std::fs::read(&path).expect("legacy file")).expect("state json");
-        assert_eq!(on_disk.version, 4, "legacy account keeps writing the same file");
-        assert_eq!(on_disk.starred.len(), 2);
-        let files: Vec<PathBuf> = std::fs::read_dir(path.parent().expect("parent"))
-            .expect("users dir")
-            .filter_map(Result::ok)
-            .map(|entry| entry.path())
-            .collect();
-        assert_eq!(files, vec![path.clone()], "no migration file appears beside the legacy file");
+        let stored_bytes = serde_json::to_vec(&stored).expect("stored json");
+        std::fs::write(&username_path, &stored_bytes).expect("state file");
+        let store = SubsonicUserState::open(dir.path().to_path_buf(), None);
+        store.seed_accounts_for_test(&[("alice", None), ("bob", Some("bob"))]);
+
+        assert_eq!(store.key_for_username("alice"), None, "an account without a music id has no state key");
+        assert!(
+            matches!(store.snapshot("alice").await, Err(UserStateError::Retired)),
+            "no state loads through the username"
+        );
+        assert!(
+            matches!(store.snapshot("music:alice").await, Err(UserStateError::Retired)),
+            "no state loads through a key the account does not carry"
+        );
+        let listing = store.disk_snapshots().await;
+        assert!(listing.is_empty(), "the username-keyed file stays out of the listing: {listing:?}");
+        assert_eq!(
+            std::fs::read(&username_path).expect("username-keyed file stays"),
+            stored_bytes,
+            "the username-keyed file is untouched"
+        );
+        let bob = store.snapshot("music:bob").await.expect("bob loads");
+        assert_eq!(bob.version, 0, "an account with a music id starts empty beside the stale file");
     }
 
     #[tokio::test]
     async fn music_id_rename_keeps_state_and_shows_current_name() {
         let dir = TempDir::new().expect("temp dir");
         let store = SubsonicUserState::open(dir.path().to_path_buf(), None);
-        store.seed_accounts_for_test(&[("alice", Some("id-1")), ("bob", None)]);
+        store.seed_accounts_for_test(&[("alice", Some("id-1")), ("bob", Some("bob"))]);
         store
             .update("music:id-1", |data| {
                 data.starred.insert("song-1".to_string(), 100);
@@ -2696,9 +2685,9 @@ mod tests {
         store.flush_user("music:id-1").await.expect("flush");
         let music_path = user_file_for_key(dir.path(), "music:id-1");
         assert!(music_path.exists(), "music id account writes its own file");
-        assert!(!user_file(dir.path(), "alice").exists(), "no legacy file for a music id account");
+        assert!(!user_file(dir.path(), "alice").exists(), "no username-keyed file for a music id account");
 
-        store.seed_accounts_for_test(&[("alice2", Some("id-1")), ("bob", None)]);
+        store.seed_accounts_for_test(&[("alice2", Some("id-1")), ("bob", Some("bob"))]);
         let renamed = store.snapshot("music:id-1").await.expect("renamed account loads");
         assert_eq!(renamed.username, "alice2");
         assert_eq!(renamed.starred.get("song-1"), Some(&100), "rename keeps the stars");
@@ -2706,7 +2695,7 @@ mod tests {
         assert_eq!(store.usernames(), vec!["alice2".to_string()], "listing shows only the new name");
 
         let fresh = SubsonicUserState::open(dir.path().to_path_buf(), None);
-        fresh.seed_accounts_for_test(&[("alice2", Some("id-1")), ("bob", None)]);
+        fresh.seed_accounts_for_test(&[("alice2", Some("id-1")), ("bob", Some("bob"))]);
         let listing = fresh.disk_snapshots().await;
         assert_eq!(listing.len(), 1);
         assert_eq!(listing[0].0, "alice2", "disk listing shows the current username");
@@ -2717,7 +2706,7 @@ mod tests {
     async fn recreated_music_id_starts_empty_and_old_file_stays_on_disk() {
         let dir = TempDir::new().expect("temp dir");
         let store = SubsonicUserState::open(dir.path().to_path_buf(), None);
-        store.seed_accounts_for_test(&[("alice", Some("id-1")), ("bob", None)]);
+        store.seed_accounts_for_test(&[("alice", Some("id-1")), ("bob", Some("bob"))]);
         store
             .update("music:id-1", |data| {
                 data.starred.insert("song-1".to_string(), 100);
@@ -2734,11 +2723,11 @@ mod tests {
         let old_path = user_file_for_key(dir.path(), "music:id-1");
         assert!(old_path.exists());
 
-        store.seed_accounts_for_test(&[("bob", None)]);
+        store.seed_accounts_for_test(&[("bob", Some("bob"))]);
         assert!(matches!(store.snapshot("music:id-1").await, Err(UserStateError::Retired)), "old key fails closed");
         assert!(old_path.exists(), "a removed id-keyed file stays on disk, unreachable behind its random id");
 
-        store.seed_accounts_for_test(&[("alice", Some("id-2")), ("bob", None)]);
+        store.seed_accounts_for_test(&[("alice", Some("id-2")), ("bob", Some("bob"))]);
         let fresh = store.snapshot("music:id-2").await.expect("recreated account loads");
         assert!(fresh.starred.is_empty(), "recreated account inherits no stars");
         assert_eq!(fresh.listenbrainz_token, None, "recreated account inherits no ListenBrainz token");
@@ -2746,38 +2735,54 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn sync_never_deletes_files_and_retires_only_removed_legacy_state() {
+    async fn sync_never_deletes_or_moves_files() {
         let dir = TempDir::new().expect("temp dir");
         let store = SubsonicUserState::open(dir.path().to_path_buf(), None);
-        store.seed_accounts_for_test(&[("alice", None), ("carol", Some("id-1"))]);
-        for key in ["alice", "music:id-1", "ghost"] {
+        store.seed_accounts_for_test(&[("alice", Some("alice")), ("carol", Some("id-1"))]);
+        for key in ["music:alice", "music:id-1", "ghost"] {
             let path = user_file_for_key(dir.path(), key);
             std::fs::create_dir_all(path.parent().expect("parent")).expect("users dir");
             std::fs::write(&path, b"{}").expect("state file");
         }
+        // A username-keyed file for alice sits beside her id-keyed
+        // file. It belongs to no key and must never be read or moved.
+        let username_path = user_file_for_key(dir.path(), "alice");
+        let stale = UserStateData {
+            username: "alice".to_string(),
+            version: 9,
+            starred: std::collections::HashMap::from([("song-old".to_string(), 100)]),
+            ..UserStateData::default()
+        };
+        let stale_bytes = serde_json::to_vec(&stale).expect("stale json");
+        std::fs::write(&username_path, &stale_bytes).expect("username-keyed file");
         let alice_sidecar = {
-            let mut name = user_file(dir.path(), "alice").into_os_string();
+            let mut name = user_file(dir.path(), "music:alice").into_os_string();
             name.push(".corrupt-1");
             PathBuf::from(name)
         };
         std::fs::write(&alice_sidecar, b"evidence").expect("alice sidecar");
-        let ghost_path = user_file(dir.path(), "ghost");
+        let ghost_path = user_file_for_key(dir.path(), "ghost");
 
-        // Removing every account deletes nothing: the legacy alice
-        // file moves aside (its sidecar stays), the id-keyed carol
-        // file and the never-configured ghost file stay put.
+        // Removing every account deletes and moves nothing: the
+        // id-keyed files, the sidecar, the username-keyed file and
+        // the never-configured ghost file all stay put.
         store.seed_accounts_for_test(&[]);
-        assert!(!user_file(dir.path(), "alice").exists(), "the removed legacy file moved aside");
-        assert!(alice_sidecar.exists(), "only the main legacy file moves aside");
-        assert!(user_file_for_key(dir.path(), "music:id-1").exists(), "the removed id-keyed file stays on disk");
+        assert!(user_file(dir.path(), "music:alice").exists(), "the removed id-keyed file stays on disk");
+        assert!(alice_sidecar.exists(), "the sidecar stays put");
+        assert_eq!(
+            std::fs::read(&username_path).expect("username-keyed file stays"),
+            stale_bytes,
+            "the username-keyed file is untouched"
+        );
+        assert!(user_file_for_key(dir.path(), "music:id-1").exists(), "the removed carol file stays on disk");
         assert!(ghost_path.exists(), "an unconfigured file stays on disk");
 
-        // A re-added legacy account starts empty: its old file is the
-        // retired sidecar now, not the live path.
-        store.seed_accounts_for_test(&[("alice", None)]);
-        let fresh = store.snapshot("alice").await.expect("re-added legacy account loads");
+        // A re-added account under the same id loads its id-keyed
+        // file again; the username-keyed file beside it is ignored.
+        store.seed_accounts_for_test(&[("alice", Some("alice"))]);
+        let fresh = store.snapshot("music:alice").await.expect("re-added account loads");
         assert_eq!(fresh.version, 0);
-        assert!(fresh.starred.is_empty());
+        assert!(fresh.starred.is_empty(), "the username-keyed file is never read");
     }
 
     #[tokio::test]
@@ -2785,21 +2790,21 @@ mod tests {
         let dir = TempDir::new().expect("temp dir");
         let store = Arc::new(test_store(dir.path()));
         store
-            .update("alice", |data| {
+            .update("music:alice", |data| {
                 data.starred.insert("song-1".to_string(), 100);
                 Ok(())
             })
             .await
             .expect("commit");
-        store.flush_user("alice").await.expect("first flush");
+        store.flush_user("music:alice").await.expect("first flush");
         store
-            .update("alice", |data| {
+            .update("music:alice", |data| {
                 data.starred.insert("song-2".to_string(), 200);
                 Ok(())
             })
             .await
             .expect("second commit");
-        let path = user_file(dir.path(), "alice");
+        let path = user_file(dir.path(), "music:alice");
         assert!(path.exists(), "the first flush wrote the file");
 
         // Hold the entry write lock like a flush writing right now,
@@ -2807,16 +2812,16 @@ mod tests {
         // way the endpoint does: sync the account away, delete its
         // state. The delete must wait for both writers and still
         // leave no file behind.
-        let entry = store.entry_for("alice");
+        let entry = store.entry_for("music:alice");
         let guard = entry.write_lock.lock().await;
         let flush_store = Arc::clone(&store);
-        let flush = tokio::spawn(async move { flush_store.flush_user("alice").await });
+        let flush = tokio::spawn(async move { flush_store.flush_user("music:alice").await });
         for _ in 0..20 {
             tokio::task::yield_now().await;
         }
-        store.seed_accounts_for_test(&[("bob", None)]);
+        store.seed_accounts_for_test(&[("bob", Some("bob"))]);
         let delete_store = Arc::clone(&store);
-        let delete = tokio::spawn(async move { delete_store.delete_state_for_key("alice").await });
+        let delete = tokio::spawn(async move { delete_store.delete_state_for_key("music:alice").await });
         for _ in 0..20 {
             tokio::task::yield_now().await;
         }
@@ -2827,19 +2832,81 @@ mod tests {
         let _ = flush.await.expect("flush task");
         delete.await.expect("delete task");
         assert!(!path.exists(), "no state file survives the delete, admitted flush included");
-        assert!(store.snapshot("alice").await.is_err(), "the deleted key stays unconfigured");
+        assert!(store.snapshot("music:alice").await.is_err(), "the deleted key stays unconfigured");
         let leftovers: Vec<PathBuf> = std::fs::read_dir(path.parent().expect("parent"))
             .expect("users dir")
             .filter_map(Result::ok)
             .map(|entry| entry.path())
             .filter(|candidate| {
                 let name = candidate.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
-                name.starts_with(&format!("{}.json", super::state_stem("alice")))
+                name.starts_with(&format!("{}.json", super::state_stem("music:alice")))
             })
             .collect();
-        // The retired sidecar the sync moved aside is deleted too:
-        // only a file the flush wrote after the retire move could
-        // remain, and the delete removed it as well.
+        // The delete removes the main file and every sidecar of
+        // the key, including anything a racing flush published.
+        assert!(leftovers.is_empty(), "no alice state or sidecar remains: {leftovers:?}");
+    }
+
+    #[tokio::test]
+    async fn admitted_flush_publishes_before_the_delete_unlinks() {
+        let dir = TempDir::new().expect("temp dir");
+        let store = Arc::new(test_store(dir.path()));
+        store
+            .update("music:alice", |data| {
+                data.starred.insert("song-1".to_string(), 100);
+                Ok(())
+            })
+            .await
+            .expect("commit");
+        store.flush_user("music:alice").await.expect("first flush");
+        store
+            .update("music:alice", |data| {
+                data.starred.insert("song-2".to_string(), 200);
+                Ok(())
+            })
+            .await
+            .expect("second commit");
+        let path = user_file(dir.path(), "music:alice");
+        assert!(path.exists(), "the first flush wrote the file");
+
+        // Park an admitted flush after its retired check, with the
+        // write lock held and the atomic write still pending. The
+        // delete the endpoint runs after the sync must wait for the
+        // lock, then unlink the file the flush publishes.
+        let hold = store.arm_test_hold("music:alice", super::TestGatePoint::BeforeAtomicWrite);
+        let flush_store = Arc::clone(&store);
+        let flush = tokio::spawn(async move { flush_store.flush_user("music:alice").await });
+        for _ in 0..1000 {
+            if hold.entered_count() >= 1 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(hold.entered_count(), 1, "the flush parks before the atomic write");
+        store.seed_accounts_for_test(&[("bob", Some("bob"))]);
+        let delete_store = Arc::clone(&store);
+        let delete = tokio::spawn(async move { delete_store.delete_state_for_key("music:alice").await });
+        for _ in 0..20 {
+            tokio::task::yield_now().await;
+        }
+        assert!(!delete.is_finished(), "the delete waits for the admitted flush");
+        let on_disk: UserStateData =
+            serde_json::from_slice(&std::fs::read(&path).expect("state file")).expect("state json");
+        assert_eq!(on_disk.version, 1, "the parked flush has not published yet");
+        hold.release();
+        flush.await.expect("flush task").expect("admitted flush writes");
+        delete.await.expect("delete task");
+        assert!(!path.exists(), "the delete unlinks the file the admitted flush published");
+        assert!(store.snapshot("music:alice").await.is_err(), "the deleted key stays unconfigured");
+        let leftovers: Vec<PathBuf> = std::fs::read_dir(path.parent().expect("parent"))
+            .expect("users dir")
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .filter(|candidate| {
+                let name = candidate.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
+                name.starts_with(&format!("{}.json", super::state_stem("music:alice")))
+            })
+            .collect();
         assert!(leftovers.is_empty(), "no alice state or sidecar remains: {leftovers:?}");
     }
 
@@ -2847,9 +2914,9 @@ mod tests {
     async fn disk_listing_cache_invalidates_when_a_key_is_added() {
         let dir = TempDir::new().expect("temp dir");
         let store = SubsonicUserState::open(dir.path().to_path_buf(), None);
-        store.seed_accounts_for_test(&[("alice", None)]);
-        for username in ["alice", "bob"] {
-            let path = user_file(dir.path(), username);
+        store.seed_accounts_for_test(&[("alice", Some("alice"))]);
+        for (key, username) in [("music:alice", "alice"), ("music:bob", "bob")] {
+            let path = user_file(dir.path(), key);
             std::fs::create_dir_all(path.parent().expect("parent")).expect("users dir");
             let data = UserStateData { username: username.to_string(), version: 1, ..UserStateData::default() };
             std::fs::write(&path, serde_json::to_vec(&data).expect("state json")).expect("state file");
@@ -2860,7 +2927,7 @@ mod tests {
 
         // Bob joins without any removal or rename. The cached
         // listing must not hide his existing file until the TTL.
-        store.seed_accounts_for_test(&[("alice", None), ("bob", None)]);
+        store.seed_accounts_for_test(&[("alice", Some("alice")), ("bob", Some("bob"))]);
         let second = store.disk_snapshots_cached().await;
         let second_names: Vec<&str> = second.iter().map(|(name, _)| name.as_str()).collect();
         assert_eq!(second_names, vec!["alice", "bob"], "adding a key invalidates the cached listing");
@@ -2869,8 +2936,8 @@ mod tests {
     #[tokio::test]
     async fn disk_listing_shows_only_configured_accounts() {
         let dir = TempDir::new().expect("temp dir");
-        let write_file = |username: &str| {
-            let path = user_file(dir.path(), username);
+        let write_file = |key: &str, username: &str| {
+            let path = user_file(dir.path(), key);
             std::fs::create_dir_all(path.parent().expect("parent")).expect("users dir");
             let data = UserStateData {
                 username: username.to_string(),
@@ -2889,10 +2956,10 @@ mod tests {
             std::fs::write(&path, serde_json::to_vec(&data).expect("state json")).expect("state file");
             path
         };
-        write_file("alice");
-        let ghost_path = write_file("ghost");
+        write_file("music:alice", "alice");
+        let ghost_path = write_file("ghost", "ghost");
         let store = SubsonicUserState::open(dir.path().to_path_buf(), None);
-        store.seed_accounts_for_test(&[("alice", None)]);
+        store.seed_accounts_for_test(&[("alice", Some("alice"))]);
         let listing = store.disk_snapshots().await;
         assert_eq!(listing.len(), 1, "only the configured account lists");
         assert_eq!(listing[0].0, "alice");

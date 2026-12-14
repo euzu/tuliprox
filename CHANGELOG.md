@@ -3,19 +3,21 @@
 ## Unreleased
 
 - **Music user state is keyed by a stable per-account `music_id`, assigned at startup.** Accounts created through
-  the API or the Web UI always get a generated id (a request id is ignored), updates always keep the stored id,
-  and at startup every account without one gets a generated id persisted to the store that owns it
-  (`api-proxy.yml` or the user DB), after which its legacy username-keyed state file moves to the id-keyed path.
-  A failed persist only logs and keeps the legacy key for that run; an incomplete startup account list (for
-  example an unreadable user DB) skips the migration. Hand-written accounts added later keep the legacy key until
-  the next restart assigns their id. State files are never swept automatically: a removed account's id-keyed file
-  stays on disk unreachable behind its random id, a removed legacy account's file moves aside on reload so a
-  re-added name starts empty, and only an explicit API delete removes the state file and sidecars (after in-flight
-  writes drained, best effort). Two accounts that share one effective state key still publish at startup but lose
-  their music access until fixed; saves and reloads reject duplicates. A username starting with `music:` is
-  accepted again, so existing IPTV accounts keep working after upgrade. The former `accepted_users.json` registry
-  and its cleanup markers are gone: the store syncs the configured accounts at startup and after every reload,
-  create, update and delete, and listings only show configured accounts under their current username.
+  the API or the Web UI always get a generated id (a request id is ignored), updates keep the stored id or assign
+  one when the account has none yet, and at startup every account without one gets a generated id filled into the
+  store that owns it (`api-proxy.yml` or the user DB) after user DB recovery and the store merge, without touching
+  any other field or row and without moving any state file. When both stores hold the same account, an existing id
+  from either side wins. An account that still has no id (a failed persist, or hand-written config added at reload)
+  has no music state access until the next startup or an API save assigns one; the music API answers not authorized
+  and logs the account name, while IPTV access is unaffected, and reloads never write files. State files are never
+  swept automatically: a removed account's id-keyed file stays on disk unreachable behind its random id, and only an
+  explicit API delete removes the state file and sidecars after in-flight writes drained (best effort, so a
+  successful delete does not guarantee the file is gone, and skipped while another account still carries the same
+  id). Two accounts that share one `music_id` still publish at startup but lose their music access until fixed;
+  saves and reloads reject duplicates. A username starting with `music:` is just a username. The former
+  `accepted_users.json` registry and its cleanup markers are gone: the store syncs the configured accounts at
+  startup and after every reload, create, update and delete, and listings only show configured accounts under their
+  current username.
 
 - **Failed sources saves and mixed-kind scans keep live and catalog state exact.** A config hot reload now takes
   the same save lock as a sources save, so a reload cannot publish a newer library between a save's scan-root
@@ -31,8 +33,7 @@
   fingerprint without sending a completed sibling's unchanged files through metadata resolution on every scan,
   and a processing failure only keeps the fingerprint of directories that reach the failed file pending, so a
   non-recursive sibling on the same path can still complete. An unreadable lyrics candidate keeps its stored
-  path for its own track even when a sibling track read the folder first. Existing installs keep their per-user
-  music state files under the legacy username key (see the `music_id` entry above).
+  path for its own track even when a sibling track read the folder first.
 
 - **Music streams, catalog views and playlist reads keep the served snapshot exact.** A transcoded stream now
   hands the checked track file itself to ffmpeg on stdin, so a file swapped in during the admission waits can

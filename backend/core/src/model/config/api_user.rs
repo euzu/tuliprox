@@ -243,8 +243,8 @@ pub struct ProxyUserCredentials {
     /// Optional music-only password. When set, the music API accepts
     /// only it; it never grants IPTV access.
     pub subsonic_password: Option<String>,
-    /// Stable per-account id that keys the music user state. None
-    /// keeps the legacy username-derived key.
+    /// Stable per-account id that keys the music user state. An
+    /// account without one has no music state access.
     pub music_id: Option<String>,
 }
 
@@ -257,14 +257,10 @@ fn normalize_subsonic_password(value: Option<&String>) -> Option<String> {
 /// Trims a music id; a blank value counts as unset.
 fn normalize_music_id(value: Option<&String>) -> Option<String> { normalize_subsonic_password(value) }
 
-/// The effective music state key for one username and optional music id:
-/// the namespaced id when set, otherwise the username itself, which
-/// keeps the legacy state file name for existing installs.
-pub fn music_state_key_for(username: &str, music_id: Option<&str>) -> String {
-    match music_id.map(str::trim).filter(|trimmed| !trimmed.is_empty()) {
-        Some(id) => format!("{MUSIC_STATE_KEY_PREFIX}{id}"),
-        None => username.to_string(),
-    }
+/// The music state key of one account: the namespaced music id.
+/// An account without a music id has no key and no music state access.
+pub fn music_state_key_for(music_id: Option<&str>) -> Option<String> {
+    music_id.map(str::trim).filter(|trimmed| !trimmed.is_empty()).map(|id| format!("{MUSIC_STATE_KEY_PREFIX}{id}"))
 }
 
 /// A fresh stable music id for one account: 128 random bits as
@@ -277,9 +273,8 @@ pub fn generate_music_id() -> String {
     hex_encode(&secret)
 }
 
-/// The file stem of one effective state key: the hex blake3 hash
-/// of the key. For a legacy key (the username) this is exactly the
-/// file name existing installs already use.
+/// The file stem of one music state key: the hex blake3 hash of
+/// the complete key.
 pub fn music_state_stem(key: &str) -> String { hex_encode(blake3::hash(key.as_bytes()).as_bytes()) }
 
 fn hex_encode(bytes: &[u8]) -> String {
@@ -292,15 +287,16 @@ fn hex_encode(bytes: &[u8]) -> String {
     encoded
 }
 
-/// Effective music state keys that more than one account maps to,
-/// each with the usernames behind it in encounter order. Two
-/// accounts with the same music id collide here, and so does a
-/// legacy username equal to another account's `music:<id>` key.
+/// Music state keys that more than one account maps to, each with
+/// the usernames behind it in encounter order. Only accounts with a
+/// music id have a key, so only a duplicated id collides here.
 pub fn duplicate_music_state_keys(target_users: &[TargetUser]) -> HashMap<String, Vec<String>> {
     let mut by_key: HashMap<String, Vec<String>> = HashMap::new();
     for target_user in target_users {
         for user in &target_user.credentials {
-            by_key.entry(user.music_state_key()).or_default().push(user.username.clone());
+            if let Some(key) = user.music_state_key() {
+                by_key.entry(key).or_default().push(user.username.clone());
+            }
         }
     }
     by_key.retain(|_, usernames| usernames.len() > 1);
@@ -545,9 +541,9 @@ impl ProxyUserCredentials {
     /// stored value counts as unset.
     pub fn normalized_music_id(&self) -> Option<String> { normalize_music_id(self.music_id.as_ref()) }
 
-    /// The effective key of this account's music state: the namespaced
-    /// music id when set, otherwise the username (the legacy key).
-    pub fn music_state_key(&self) -> String { music_state_key_for(&self.username, self.music_id.as_deref()) }
+    /// The key of this account's music state: the namespaced music
+    /// id, or none when the account carries no music id.
+    pub fn music_state_key(&self) -> Option<String> { music_state_key_for(self.music_id.as_deref()) }
 
     #[inline]
     pub fn has_permissions(&self, app_config: &AppConfig) -> bool {
@@ -682,11 +678,11 @@ mod tests {
     }
 
     #[test]
-    fn music_state_key_uses_id_when_set_and_username_otherwise() {
-        let legacy_dto = ProxyUserCredentialsDto { username: "alice".to_string(), ..Default::default() };
-        let legacy = ProxyUserCredentials::from(&legacy_dto);
-        assert_eq!(legacy.music_state_key(), "alice");
-        assert_eq!(legacy.normalized_music_id(), None);
+    fn music_state_key_comes_from_the_id_only() {
+        let no_id_dto = ProxyUserCredentialsDto { username: "alice".to_string(), ..Default::default() };
+        let no_id = ProxyUserCredentials::from(&no_id_dto);
+        assert_eq!(no_id.music_state_key(), None);
+        assert_eq!(no_id.normalized_music_id(), None);
 
         let with_id_dto = ProxyUserCredentialsDto {
             username: "alice".to_string(),
@@ -695,7 +691,7 @@ mod tests {
         };
         let with_id = ProxyUserCredentials::from(&with_id_dto);
         assert_eq!(with_id.normalized_music_id().as_deref(), Some("abc123"));
-        assert_eq!(with_id.music_state_key(), "music:abc123");
+        assert_eq!(with_id.music_state_key().as_deref(), Some("music:abc123"));
 
         let blank_dto = ProxyUserCredentialsDto {
             username: "bob".to_string(),
@@ -703,15 +699,17 @@ mod tests {
             ..Default::default()
         };
         let blank = ProxyUserCredentials::from(&blank_dto);
-        assert_eq!(blank.music_state_key(), "bob");
+        assert_eq!(blank.music_state_key(), None);
 
-        assert_eq!(music_state_key_for("carol", Some("id-1")), "music:id-1");
-        assert_eq!(music_state_key_for("carol", None), "carol");
+        assert_eq!(music_state_key_for(Some("id-1")).as_deref(), Some("music:id-1"));
+        assert_eq!(music_state_key_for(Some("  id-1  ")).as_deref(), Some("music:id-1"));
+        assert_eq!(music_state_key_for(None), None);
+        assert_eq!(music_state_key_for(Some("   ")), None);
 
         let dto = ProxyUserCredentialsDto::from(&with_id);
         assert_eq!(dto.music_id.as_deref(), Some("abc123"));
         let back = ProxyUserCredentials::from(&dto);
-        assert_eq!(back.music_state_key(), "music:abc123");
+        assert_eq!(back.music_state_key().as_deref(), Some("music:abc123"));
     }
 
     #[test]
@@ -737,7 +735,7 @@ mod tests {
     }
 
     #[test]
-    fn duplicate_music_state_keys_find_id_and_legacy_collisions() {
+    fn duplicate_music_state_keys_find_duplicated_ids_only() {
         let make = |username: &str, music_id: Option<&str>| {
             let dto = ProxyUserCredentialsDto {
                 username: username.to_string(),
@@ -750,16 +748,15 @@ mod tests {
             target: "main".to_string(),
             credentials: vec![
                 make("alice", Some("shared")),
-                make("mallory", Some("shared")),
-                make("music:legacy", None),
-                make("bob", Some("legacy")),
+                make("mallory", Some(" shared ")),
+                make("music:shared", None),
+                make("bob", Some("bob-id")),
                 make("carol", None),
             ],
         }];
         let duplicates = super::duplicate_music_state_keys(&users);
-        assert_eq!(duplicates.len(), 2, "{duplicates:?}");
+        assert_eq!(duplicates.len(), 1, "{duplicates:?}");
         assert_eq!(duplicates["music:shared"], vec!["alice".to_string(), "mallory".to_string()]);
-        assert_eq!(duplicates["music:legacy"], vec!["music:legacy".to_string(), "bob".to_string()]);
     }
 
     #[test]

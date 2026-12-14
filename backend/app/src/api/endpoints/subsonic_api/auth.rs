@@ -39,8 +39,8 @@ pub struct SubsonicUser {
     pub username: String,
     pub credentials: Arc<ProxyUserCredentials>,
     pub target: Arc<ConfigTarget>,
-    /// Effective music state key of the account, from its music id
-    /// or its username for a legacy account.
+    /// Music state key of the account, from its music id. Accounts
+    /// without a music id never reach this struct.
     pub key: String,
     /// Incarnation epoch sampled when the credentials validated.
     /// Handlers commit against this epoch, so work authenticated
@@ -203,7 +203,14 @@ fn authorize(
         warn!("Subsonic access denied, no target for '{}'", sanitize_sensitive_info(&user.username));
         return Err(SubsonicError::not_authorized());
     };
-    let key = user.music_state_key();
+    let Some(key) = user.music_state_key() else {
+        error!(
+            "Subsonic access denied for '{}': the account has no music id; restart tuliprox or save the \
+             account once to assign one, music access stays disabled until then",
+            sanitize_sensitive_info(&user.username)
+        );
+        return Err(SubsonicError::not_authorized());
+    };
     if let Some(usernames) = state.subsonic_users.blocked_usernames_for_key(&key) {
         error!(
             "Subsonic access denied for '{}': users {} share the music state key '{key}'",

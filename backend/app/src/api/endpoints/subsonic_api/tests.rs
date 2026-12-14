@@ -35,6 +35,7 @@ fn user(username: &str, password: &str, music_password: Option<&str>, music: boo
         username: username.to_string(),
         password: password.to_string(),
         subsonic_password: music_password.map(str::to_string),
+        music_id: Some(format!("{username}-id")),
         player_features: Some(PlayerFeaturesDto { music: Some(music), ..Default::default() }),
         ..Default::default()
     }
@@ -131,14 +132,14 @@ fn test_state_with_storage(
     }
     state.app_config.set_api_proxy(api_proxy).expect("api proxy stays valid");
     state.subsonic_users.seed_accounts_for_test(&[
-        ("alice", None),
-        ("bob", None),
-        ("carol", None),
-        ("dave", None),
-        ("erin", None),
-        ("frank", None),
-        ("grace", None),
-        ("mallory", None),
+        ("alice", Some("alice-id")),
+        ("bob", Some("bob-id")),
+        ("carol", Some("carol-id")),
+        ("dave", Some("dave-id")),
+        ("erin", Some("erin-id")),
+        ("frank", Some("frank-id")),
+        ("grace", Some("grace-id")),
+        ("mallory", Some("mallory-id")),
     ]);
     state
 }
@@ -149,23 +150,23 @@ fn test_state_with_storage(
 /// of the account.
 fn recreate_alice(state: &Arc<crate::api::model::AppState>) {
     state.subsonic_users.seed_accounts_for_test(&[
-        ("bob", None),
-        ("carol", None),
-        ("dave", None),
-        ("erin", None),
-        ("frank", None),
-        ("grace", None),
-        ("mallory", None),
+        ("bob", Some("bob-id")),
+        ("carol", Some("carol-id")),
+        ("dave", Some("dave-id")),
+        ("erin", Some("erin-id")),
+        ("frank", Some("frank-id")),
+        ("grace", Some("grace-id")),
+        ("mallory", Some("mallory-id")),
     ]);
     state.subsonic_users.seed_accounts_for_test(&[
-        ("alice", None),
-        ("bob", None),
-        ("carol", None),
-        ("dave", None),
-        ("erin", None),
-        ("frank", None),
-        ("grace", None),
-        ("mallory", None),
+        ("alice", Some("alice-id")),
+        ("bob", Some("bob-id")),
+        ("carol", Some("carol-id")),
+        ("dave", Some("dave-id")),
+        ("erin", Some("erin-id")),
+        ("frank", Some("frank-id")),
+        ("grace", Some("grace-id")),
+        ("mallory", Some("mallory-id")),
     ]);
 }
 
@@ -2375,7 +2376,7 @@ async fn playlist_entries_with_missing_tracks_are_skipped_on_read() {
     let playlist_id = payload_of(&body)["playlist"]["id"].as_str().expect("playlist id").to_string();
     state
         .subsonic_users
-        .update("alice", |data| {
+        .update("music:alice-id", |data| {
             data.playlists[0].entries.insert(0, "bogus-track".to_string());
             Ok(())
         })
@@ -2392,7 +2393,7 @@ async fn playlist_entries_with_missing_tracks_are_skipped_on_read() {
     assert_eq!(playlist["songCount"], 1);
     assert_eq!(ids_at(&playlist["entry"]), vec![alpha]);
     // The stored entries keep the missing id.
-    let data = state.subsonic_users.snapshot("alice").await.expect("snapshot");
+    let data = state.subsonic_users.snapshot("music:alice-id").await.expect("snapshot");
     assert_eq!(data.playlists[0].entries.len(), 2);
 }
 
@@ -2553,7 +2554,7 @@ async fn scrobble_keeps_the_epoch_captured_at_authentication() {
     let auth_user =
         super::auth::authenticate(&state, &params, "127.0.0.1", &config, super::auth::AuthKind::Authenticated)
             .expect("alice authenticates");
-    let epoch_at_auth = state.subsonic_users.epoch("alice");
+    let epoch_at_auth = state.subsonic_users.epoch("music:alice-id");
     recreate_alice(&state);
     let addr: std::net::SocketAddr = "127.0.0.1:12345".parse().expect("socket addr");
     let make_request = |params: super::params::SubsonicParams| {
@@ -2648,7 +2649,7 @@ async fn user_state_writes_keep_the_epoch_captured_at_authentication() {
         super::user::create_bookmark(make_request(&format!("id={alpha}&position=10"))).await.is_err(),
         "stale bookmark must fail"
     );
-    let data = state.subsonic_users.snapshot("alice").await.expect("snapshot");
+    let data = state.subsonic_users.snapshot("music:alice-id").await.expect("snapshot");
     assert!(data.starred.is_empty(), "recreated user gained no star: {data:?}");
     assert!(data.ratings.is_empty(), "recreated user gained no rating: {data:?}");
     assert!(data.playlists.is_empty(), "recreated user gained no playlist: {data:?}");
@@ -2658,7 +2659,7 @@ async fn user_state_writes_keep_the_epoch_captured_at_authentication() {
     // A fresh sign-in writes normally again.
     let (_, body) = call(&state, Method::GET, &format!("/rest/star?f=json&id={alpha}&{auth}"), None).await;
     assert_eq!(status_field(&body), "ok", "{body}");
-    let data = state.subsonic_users.snapshot("alice").await.expect("snapshot");
+    let data = state.subsonic_users.snapshot("music:alice-id").await.expect("snapshot");
     assert!(data.starred.contains_key(alpha.as_str()), "fresh star lands: {data:?}");
 }
 
@@ -2875,21 +2876,21 @@ async fn get_playlists_fails_when_the_account_is_deleted_mid_call() {
     // A test hold parks every `aaa` load at the gate. One poll of
     // the load parks on every scheduler, as in the disk-pass test.
     state.subsonic_users.seed_accounts_for_test(&[
-        ("aaa", None),
-        ("alice", None),
-        ("bob", None),
-        ("carol", None),
-        ("dave", None),
-        ("erin", None),
-        ("frank", None),
-        ("grace", None),
-        ("mallory", None),
+        ("aaa", Some("aaa-id")),
+        ("alice", Some("alice-id")),
+        ("bob", Some("bob-id")),
+        ("carol", Some("carol-id")),
+        ("dave", Some("dave-id")),
+        ("erin", Some("erin-id")),
+        ("frank", Some("frank-id")),
+        ("grace", Some("grace-id")),
+        ("mallory", Some("mallory-id")),
     ]);
-    let hold = state.subsonic_users.arm_test_hold("aaa", crate::api::model::TestGatePoint::Load);
+    let hold = state.subsonic_users.arm_test_hold("music:aaa-id", crate::api::model::TestGatePoint::Load);
     let waker = std::task::Waker::noop();
     let mut cx = Context::from_waker(waker);
     {
-        let mut pending = std::pin::pin!(state.subsonic_users.snapshot("aaa"));
+        let mut pending = std::pin::pin!(state.subsonic_users.snapshot("music:aaa-id"));
         let polled = pending.as_mut().poll(&mut cx);
         assert!(matches!(polled, Poll::Pending), "aaa load parks at the gate, got {polled:?}");
         assert_eq!(hold.entered_count(), 1, "the pre-create poll reached the gate");
@@ -2941,7 +2942,7 @@ async fn get_playlists_fails_when_the_account_is_deleted_mid_call() {
 async fn get_playlists_propagates_own_state_io_error() {
     let dir = tempfile::TempDir::new().expect("temp dir");
     let (state, _fixture) = state_with_fixture_in(Some(dir.path()));
-    let stem = hex::encode(blake3::hash(b"alice").as_bytes());
+    let stem = hex::encode(blake3::hash(b"music:alice-id").as_bytes());
     let path = dir.path().join("subsonic").join("users").join(format!("{stem}.json"));
     std::fs::create_dir_all(&path).expect("state path is a directory");
     let auth = auth_query("alice", "musicpass");
@@ -2961,10 +2962,12 @@ async fn get_playlists_disk_pass_skips_owner_loaded_mid_call() {
     // separate store, so the fixture store has no entry for them.
     let seed_dir = dir.path().to_path_buf();
     let seed_store = crate::api::model::SubsonicUserState::new(move || seed_dir.clone());
-    seed_store.seed_accounts_for_test(&[("bob", None), ("carol", None)]);
-    for (owner, id, name) in [("bob", "pl-bob", "BobPublic"), ("carol", "pl-carol", "CarolPublic")] {
+    seed_store.seed_accounts_for_test(&[("bob", Some("bob-id")), ("carol", Some("carol-id"))]);
+    for (owner, key, id, name) in
+        [("bob", "music:bob-id", "pl-bob", "BobPublic"), ("carol", "music:carol-id", "pl-carol", "CarolPublic")]
+    {
         seed_store
-            .update(owner, |data| {
+            .update(key, |data| {
                 data.username = owner.to_string();
                 data.playlists.push(crate::api::model::PlaylistData {
                     id: id.to_string(),
@@ -2979,39 +2982,39 @@ async fn get_playlists_disk_pass_skips_owner_loaded_mid_call() {
             })
             .await
             .expect("seed owner");
-        seed_store.flush_user(owner).await.expect("flush owner");
+        seed_store.flush_user(key).await.expect("flush owner");
     }
     drop(seed_store);
     let primed = state.subsonic_users.disk_snapshots_cached().await;
-    for owner in ["bob", "carol"] {
+    for (owner, key) in [("bob", "music:bob-id"), ("carol", "music:carol-id")] {
         assert!(
             primed.iter().any(|(name, data)| name == owner && data.playlists.iter().any(|playlist| playlist.public)),
             "primed listing holds {owner} public copy: {primed:?}"
         );
-        assert!(!state.subsonic_users.is_loaded(owner), "{owner} is not loaded in the fixture store");
+        assert!(!state.subsonic_users.is_loaded(key), "{owner} is not loaded in the fixture store");
     }
     // A test hold parks every `aaa` load at the gate inside the
     // first load, before any file read starts. One poll of the load
     // therefore always parks, on every scheduler and platform.
     state.subsonic_users.seed_accounts_for_test(&[
-        ("aaa", None),
-        ("alice", None),
-        ("bob", None),
-        ("carol", None),
-        ("dave", None),
-        ("erin", None),
-        ("frank", None),
-        ("grace", None),
-        ("mallory", None),
+        ("aaa", Some("aaa-id")),
+        ("alice", Some("alice-id")),
+        ("bob", Some("bob-id")),
+        ("carol", Some("carol-id")),
+        ("dave", Some("dave-id")),
+        ("erin", Some("erin-id")),
+        ("frank", Some("frank-id")),
+        ("grace", Some("grace-id")),
+        ("mallory", Some("mallory-id")),
     ]);
-    let hold = state.subsonic_users.arm_test_hold("aaa", crate::api::model::TestGatePoint::Load);
+    let hold = state.subsonic_users.arm_test_hold("music:aaa-id", crate::api::model::TestGatePoint::Load);
     // Pre-create an unloaded entry so the handler parks on its load
     // after it captured the username list. Bob and carol have no
     // entry yet, so the captured list cannot cover them later.
     let waker = std::task::Waker::noop();
     let mut cx = std::task::Context::from_waker(waker);
     {
-        let mut pending = std::pin::pin!(state.subsonic_users.snapshot("aaa"));
+        let mut pending = std::pin::pin!(state.subsonic_users.snapshot("music:aaa-id"));
         let polled = pending.as_mut().poll(&mut cx);
         assert!(matches!(polled, std::task::Poll::Pending), "aaa load parks at the gate, got {polled:?}");
         assert_eq!(hold.entered_count(), 1, "the pre-create poll reached the gate");
@@ -3056,7 +3059,7 @@ async fn get_playlists_disk_pass_skips_owner_loaded_mid_call() {
     // disk copy stays public while the flush is debounced.
     state
         .subsonic_users
-        .update("bob", |data| {
+        .update("music:bob-id", |data| {
             assert!(data.playlists.iter().any(|playlist| playlist.id == "pl-bob" && playlist.public));
             for playlist in &mut data.playlists {
                 if playlist.id == "pl-bob" {
@@ -3067,8 +3070,8 @@ async fn get_playlists_disk_pass_skips_owner_loaded_mid_call() {
         })
         .await
         .expect("bob marks playlist private");
-    assert!(state.subsonic_users.is_loaded("bob"), "bob is loaded now");
-    assert!(!state.subsonic_users.is_loaded("carol"), "carol stays unloaded");
+    assert!(state.subsonic_users.is_loaded("music:bob-id"), "bob is loaded now");
+    assert!(!state.subsonic_users.is_loaded("music:carol-id"), "carol stays unloaded");
     // Inject the primed listing as the current disk cache, so the
     // handler reads the stale public copy at the disk-pass
     // boundary regardless of the listing TTL clock.
@@ -3117,7 +3120,7 @@ async fn set_rating_rejects_playlist_deleted_before_the_call() {
         call(&state, Method::GET, &format!("/rest/setRating?f=json&id={playlist_id}&rating=5&{auth}"), None).await;
     assert_eq!(status_field(&body), "failed", "rating a deleted playlist must fail: {body}");
     assert_eq!(error_code(&body), 70, "rating a deleted playlist code: {body}");
-    let data = state.subsonic_users.snapshot("alice").await.expect("snapshot");
+    let data = state.subsonic_users.snapshot("music:alice-id").await.expect("snapshot");
     assert!(!data.ratings.contains_key(playlist_id.as_str()), "no orphan rating stored: {data:?}");
 }
 
@@ -3195,7 +3198,7 @@ async fn play_queue_by_index_without_a_visible_current_omits_index_and_position(
     assert!(by_index.get("currentIndex").is_none(), "hidden current has no index: {by_index}");
     assert!(by_index.get("position").is_none(), "hidden current has no position: {by_index}");
     assert_eq!(ids_at(&by_index["entry"]), vec![alpha.clone()]);
-    let data = state.subsonic_users.snapshot("alice").await.expect("snapshot");
+    let data = state.subsonic_users.snapshot("music:alice-id").await.expect("snapshot");
     assert_eq!(data.play_queue.entries, vec![alpha.clone(), beta.clone()]);
     assert_eq!(data.play_queue.current.as_deref(), Some(beta.as_str()));
     write_visible_tracks(&state, &fixture.index);
@@ -3438,7 +3441,7 @@ async fn loaded_owner_state_beats_the_stale_disk_cache_for_playlists() {
     )
     .await;
     assert_eq!(status_field(&body), "ok");
-    state.subsonic_users.flush_user("alice").await.expect("flush alice state");
+    state.subsonic_users.flush_user("music:alice-id").await.expect("flush alice state");
 
     // A fresh store over the same directory: alice is not loaded yet.
     let (state, _fixture) = state_with_fixture_in(Some(dir.path()));
@@ -3534,8 +3537,8 @@ async fn listings_show_only_configured_accounts() {
     let alpha = fixture.track_id("Alpha Song");
     let users_dir = dir.path().join("subsonic").join("users");
     std::fs::create_dir_all(&users_dir).expect("users dir");
-    let write_public_playlist = |username: &str, playlist_id: &str| {
-        let stem = hex::encode(blake3::hash(username.as_bytes()).as_bytes());
+    let write_public_playlist = |key: &str, username: &str, playlist_id: &str| {
+        let stem = hex::encode(blake3::hash(key.as_bytes()).as_bytes());
         let data = crate::api::model::UserStateData {
             username: username.to_string(),
             version: 1,
@@ -3553,37 +3556,41 @@ async fn listings_show_only_configured_accounts() {
         std::fs::write(users_dir.join(format!("{stem}.json")), serde_json::to_vec(&data).expect("state json"))
             .expect("state file");
     };
-    write_public_playlist("alice", "pl-alice");
-    write_public_playlist("ghost", "pl-ghost");
+    write_public_playlist("music:alice-id", "alice", "pl-alice");
+    write_public_playlist("music:ghost-id", "ghost", "pl-ghost");
 
     // The ghost plays a track while configured; removing the account
     // must drop the entry and hide its public playlist.
-    state.subsonic_users.seed_accounts_for_test(&[("alice", None), ("bob", None), ("ghost", None)]);
+    state.subsonic_users.seed_accounts_for_test(&[
+        ("alice", Some("alice-id")),
+        ("bob", Some("bob-id")),
+        ("ghost", Some("ghost-id")),
+    ]);
     state.subsonic_users.set_now_playing(crate::api::model::NowPlayingEntry {
-        key: "ghost".to_string(),
+        key: "music:ghost-id".to_string(),
         username: "ghost".to_string(),
         track_id: alpha.clone(),
         client: "phone".to_string(),
         player_id: 0,
         started_ms: 1_000_000,
         expires_at_ms: 4_000_000_000_000,
-        epoch: state.subsonic_users.epoch("ghost"),
+        epoch: state.subsonic_users.epoch("music:ghost-id"),
     });
     assert_eq!(state.subsonic_users.now_playing_entries().len(), 1, "ghost entry lands while configured");
-    state.subsonic_users.seed_accounts_for_test(&[("alice", None), ("bob", None)]);
+    state.subsonic_users.seed_accounts_for_test(&[("alice", Some("alice-id")), ("bob", Some("bob-id"))]);
 
     let (_, body) = call(&state, Method::GET, &format!("/rest/getPlaylists?f=json&{bob}"), None).await;
     assert!(body.contains("pl-alice"), "configured owner playlist lists: {body}");
     assert!(!body.contains("pl-ghost"), "unconfigured owner playlist stays out: {body}");
-    let ghost_file = users_dir.join(format!("{}.json", hex::encode(blake3::hash(b"ghost").as_bytes())));
-    assert!(!ghost_file.exists(), "the removed legacy ghost file moved aside");
+    let ghost_file = users_dir.join(format!("{}.json", hex::encode(blake3::hash(b"music:ghost-id").as_bytes())));
+    assert!(ghost_file.exists(), "the removed ghost file stays on disk");
     let retired: Vec<std::path::PathBuf> = std::fs::read_dir(&users_dir)
         .expect("users dir")
         .filter_map(Result::ok)
         .map(|entry| entry.path())
         .filter(|path| path.to_string_lossy().contains(".retired-"))
         .collect();
-    assert_eq!(retired.len(), 1, "the ghost state remains on disk under its retired name: {retired:?}");
+    assert!(retired.is_empty(), "no ghost state was moved aside: {retired:?}");
     let alice = auth_query("alice", "musicpass");
     let (_, body) = call(&state, Method::GET, &format!("/rest/getNowPlaying?f=json&{alice}"), None).await;
     assert!(payload_of(&body)["nowPlaying"].get("entry").is_none(), "unconfigured owner never shows: {body}");
@@ -3921,7 +3928,7 @@ async fn duplicate_music_id_blocks_music_auth_for_both_accounts_only() {
     state.subsonic_users.seed_accounts_for_test(&[
         ("alice", Some("shared-id")),
         ("mallory", Some("shared-id")),
-        ("bob", None),
+        ("bob", Some("bob-id")),
     ]);
 
     let (_, body) =
@@ -3933,6 +3940,39 @@ async fn duplicate_music_id_blocks_music_auth_for_both_accounts_only() {
     let (_, body) =
         call(&state, Method::GET, &format!("/rest/ping?f=json&{}", auth_query("bob", "bobpass")), None).await;
     assert_eq!(status_field(&body), "ok", "an unrelated account keeps its music access: {body}");
+}
+
+#[tokio::test]
+async fn account_without_music_id_has_no_music_access() {
+    let state = test_state(true, false);
+    let eve = ProxyUserCredentialsDto {
+        username: "eve".to_string(),
+        password: "evepass".to_string(),
+        player_features: Some(PlayerFeaturesDto { music: Some(true), ..Default::default() }),
+        ..Default::default()
+    };
+    let dto = ApiProxyConfigDto {
+        user: vec![TargetUserDto {
+            target: "main".to_string(),
+            credentials: vec![user("alice", "alicepass", Some("musicpass"), true), eve],
+        }],
+        ..Default::default()
+    };
+    let mut api_proxy = ApiProxyConfig::from(&dto);
+    for target_user in &mut api_proxy.user {
+        for credentials in &mut target_user.credentials {
+            Arc::make_mut(credentials).resolve_plan(&std::collections::HashMap::new());
+        }
+    }
+    state.app_config.set_api_proxy(api_proxy).expect("an account without a music id publishes");
+    state.subsonic_users.seed_accounts_for_test(&[("alice", Some("alice-id")), ("eve", None)]);
+    assert!(state.app_config.get_user_credentials("eve").is_some(), "the account stays configured for the proxy APIs");
+    let (_, body) =
+        call(&state, Method::GET, &format!("/rest/ping?f=json&{}", auth_query("eve", "evepass")), None).await;
+    assert_eq!(error_code(&body), 50, "an account without a music id has no music access: {body}");
+    let (_, body) =
+        call(&state, Method::GET, &format!("/rest/ping?f=json&{}", auth_query("alice", "musicpass")), None).await;
+    assert_eq!(status_field(&body), "ok", "an account with a music id keeps its music access: {body}");
 }
 
 #[tokio::test]
@@ -4226,7 +4266,7 @@ async fn empty_playlist_name_keeps_the_old_name_and_empty_comment_clears() {
 }
 
 fn broken_user_state(storage_dir: &std::path::Path) {
-    let stem = hex::encode(blake3::hash(b"alice").as_bytes());
+    let stem = hex::encode(blake3::hash(b"music:alice-id").as_bytes());
     let path = storage_dir.join("subsonic").join("users").join(format!("{stem}.json"));
     std::fs::create_dir_all(&path).expect("state path blocks as a directory");
 }
@@ -4501,7 +4541,11 @@ fn view_test_state(storage: &std::path::Path) -> (Arc<crate::api::model::AppStat
         }
     }
     state.app_config.set_api_proxy(api_proxy).expect("api proxy stays valid");
-    state.subsonic_users.seed_accounts_for_test(&[("genreuser", None), ("urluser", None), ("emptyuser", None)]);
+    state.subsonic_users.seed_accounts_for_test(&[
+        ("genreuser", Some("genreuser-id")),
+        ("urluser", Some("urluser-id")),
+        ("emptyuser", Some("emptyuser-id")),
+    ]);
 
     let entries = vec![
         view_track("/one/Artist A/Alpha/01 - One.mp3", "One", "Artist A", "Alpha", "Rock", 100, 1),
@@ -4953,7 +4997,7 @@ async fn guessed_ids_write_nothing_on_user_endpoints() {
 
     // Nothing was written: the stored state still holds only the
     // visible starting state built above.
-    let data = state.subsonic_users.snapshot("alice").await.expect("snapshot");
+    let data = state.subsonic_users.snapshot("music:alice-id").await.expect("snapshot");
     assert!(data.starred.is_empty(), "starred: {:?}", data.starred);
     assert!(data.ratings.is_empty(), "ratings: {:?}", data.ratings);
     assert!(data.plays.is_empty(), "plays: {:?}", data.plays);
@@ -5069,7 +5113,7 @@ async fn hidden_entries_stay_stored_and_return() {
     assert_eq!(payload_of(&body)["nowPlaying"], json!({}), "hidden entry filtered: {body}");
 
     // The stored state still holds every hidden entry.
-    let data = state.subsonic_users.snapshot("alice").await.expect("snapshot");
+    let data = state.subsonic_users.snapshot("music:alice-id").await.expect("snapshot");
     assert_eq!(data.starred.len(), 3);
     assert!(data.starred.contains_key(beta.as_str()));
     assert!(data.starred.contains_key(zoo_album.as_str()));
@@ -5084,7 +5128,7 @@ async fn hidden_entries_stay_stored_and_return() {
     // Deleting a hidden bookmark answers ok and keeps it stored.
     let (_, body) = call(&state, Method::GET, &format!("/rest/deleteBookmark?f=json&id={beta}&{auth}"), None).await;
     assert_eq!(status_field(&body), "ok", "{body}");
-    let data = state.subsonic_users.snapshot("alice").await.expect("snapshot");
+    let data = state.subsonic_users.snapshot("music:alice-id").await.expect("snapshot");
     assert!(data.bookmarks.contains_key(beta.as_str()), "hidden bookmark kept");
 
     // When the target carries the tracks again, everything returns.
@@ -5150,7 +5194,7 @@ async fn update_playlist_index_addresses_shown_entries() {
     )
     .await;
     assert_eq!(status_field(&body), "ok", "{body}");
-    let data = state.subsonic_users.snapshot("alice").await.expect("snapshot");
+    let data = state.subsonic_users.snapshot("music:alice-id").await.expect("snapshot");
     assert_eq!(data.playlists[0].entries, vec![alpha.clone(), beta.clone()]);
 
     write_visible_tracks(&state, &fixture.index);

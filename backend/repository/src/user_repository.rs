@@ -205,7 +205,17 @@ fn add_target_user_to_user_tree(
 ) {
     for target_user in target_users {
         for user in &target_user.credentials {
-            let store_user: StoredProxyUserCredentials = StoredProxyUserCredentials::from(user, &target_user.target);
+            let mut store_user: StoredProxyUserCredentials =
+                StoredProxyUserCredentials::from(user, &target_user.target);
+            // A row without a music id never overwrites a stored id:
+            // the startup merge keeps the identity already in the tree.
+            if normalize_music_id(store_user.music_id.as_ref()).is_none() {
+                let existing_id =
+                    user_tree.query(&user.username).and_then(|stored| normalize_music_id(stored.music_id.as_ref()));
+                if let Some(music_id) = existing_id {
+                    store_user.music_id = Some(music_id);
+                }
+            }
             user_tree.insert(user.username.clone(), store_user);
         }
     }
@@ -284,6 +294,49 @@ pub async fn store_api_user(cfg: &AppConfig, target_users: &[TargetUser]) -> Res
     })
     .await
     .map_err(|err| Error::other(format!("Failed to store user db: {err}")))?;
+    drop(write_lock);
+    result
+}
+
+/// Sets `music_id` only on stored rows that have none, matched by
+/// target and username. Every other field and row stays untouched,
+/// and a row that already carries an id keeps it. Returns the final
+/// `(target, username, music_id)` for each assignment whose row
+/// exists; assignments without a stored row come back missing.
+pub async fn set_missing_music_ids(
+    cfg: &AppConfig,
+    assignments: &[(String, String, String)],
+) -> Result<Vec<(String, String, String)>, Error> {
+    let path = get_api_user_db_path(cfg);
+    let write_lock = cfg.file_locks.write_lock(&path).await;
+    let cfg_for_open = cfg.clone();
+    let assignments = assignments.to_vec();
+    let result = task::spawn_blocking(move || -> Result<Vec<(String, String, String)>, Error> {
+        let mut repository = open_api_user_repository(&cfg_for_open)?;
+        let mut entries = repository.load()?;
+        let wanted: HashMap<(&str, &str), &str> = assignments
+            .iter()
+            .map(|(target, username, music_id)| ((target.as_str(), username.as_str()), music_id.as_str()))
+            .collect();
+        let mut applied: Vec<(String, String, String)> = Vec::new();
+        let mut changed = false;
+        for (username, stored) in &mut entries {
+            let Some(music_id) = wanted.get(&(stored.target.as_str(), username.as_str())) else { continue };
+            if let Some(existing) = normalize_music_id(stored.music_id.as_ref()) {
+                applied.push((stored.target.clone(), username.clone(), existing));
+            } else {
+                stored.music_id = Some((*music_id).to_string());
+                applied.push((stored.target.clone(), username.clone(), (*music_id).to_string()));
+                changed = true;
+            }
+        }
+        if changed {
+            repository.commit(entries)?;
+        }
+        Ok(applied)
+    })
+    .await
+    .map_err(|err| Error::other(format!("Failed to set music ids: {err}")))?;
     drop(write_lock);
     result
 }
@@ -818,6 +871,53 @@ mod tests {
         let restored = StoredProxyUserCredentials::to(&decoded);
         assert_eq!(restored.music_id, None);
         assert_eq!(restored.subsonic_password.as_deref(), Some("pass-123"));
+    }
+
+    #[tokio::test]
+    async fn set_missing_music_ids_fills_only_blank_rows_and_keeps_other_fields() {
+        let dir = tempdir().expect("tempdir");
+        let paths = ConfigPaths { config_path: dir.path().to_string_lossy().into_owned(), ..empty_paths() };
+        let cfg = app_config_from(Config::default(), paths, None);
+        let mut alice = make_test_credential("alice", ProxyUserStatus::Active);
+        alice.password = "alicepass".to_string();
+        let mut bob = make_test_credential("bob", ProxyUserStatus::Active);
+        bob.password = "bobpass".to_string();
+        bob.music_id = Some("bob-id".to_string());
+        let users = vec![TargetUser { target: "main".to_string(), credentials: vec![Arc::new(alice), Arc::new(bob)] }];
+        store_api_user(&cfg, &users).await.expect("seed user db");
+
+        let assignments = vec![
+            ("main".to_string(), "alice".to_string(), "alice-new-id".to_string()),
+            ("main".to_string(), "bob".to_string(), "bob-other-id".to_string()),
+            ("main".to_string(), "missing".to_string(), "missing-id".to_string()),
+        ];
+        let mut applied = set_missing_music_ids(&cfg, &assignments).await.expect("set missing music ids");
+        applied.sort();
+        assert_eq!(
+            applied,
+            vec![
+                ("main".to_string(), "alice".to_string(), "alice-new-id".to_string()),
+                ("main".to_string(), "bob".to_string(), "bob-id".to_string()),
+            ],
+            "only existing rows come back, and a stored id wins over the assignment"
+        );
+
+        let stored = load_api_user(&cfg).await.expect("user db loads");
+        let stored_alice = stored
+            .iter()
+            .flat_map(|target| target.credentials.iter())
+            .find(|cred| cred.username == "alice")
+            .expect("alice in db");
+        assert_eq!(stored_alice.music_id.as_deref(), Some("alice-new-id"));
+        assert_eq!(stored_alice.password, "alicepass", "every other field stays untouched");
+        assert_eq!(stored_alice.token.as_deref(), Some("Test"), "every other field stays untouched");
+        let stored_bob = stored
+            .iter()
+            .flat_map(|target| target.credentials.iter())
+            .find(|cred| cred.username == "bob")
+            .expect("bob in db");
+        assert_eq!(stored_bob.music_id.as_deref(), Some("bob-id"), "a stored id is never overwritten");
+        assert_eq!(stored_bob.password, "bobpass");
     }
 
     #[test]

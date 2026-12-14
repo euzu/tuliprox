@@ -68,8 +68,8 @@ pub struct ProxyUserCredentialsDto {
     #[serde(default, skip_serializing_if = "is_blank_optional_string")]
     pub subsonic_password: Option<String>,
     /// Stable per-account id that keys the music user state. Accounts
-    /// created through the API get a generated id; hand-written config
-    /// without one keeps the legacy username-derived state key.
+    /// get a generated id at startup or on save; without one they have
+    /// no music state access.
     #[serde(default, skip_serializing_if = "is_blank_optional_string")]
     pub music_id: Option<String>,
 }
@@ -440,9 +440,9 @@ mod tests {
         };
         let bare_json = serde_json::to_string(&bare).expect("serialize bare");
         assert!(!bare_json.contains("music_id"));
-        let legacy: ProxyUserCredentialsDto =
-            serde_json::from_str(r#"{"username":"carol","password":"secret"}"#).expect("legacy deserialize");
-        assert_eq!(legacy.music_id, None);
+        let bare: ProxyUserCredentialsDto =
+            serde_json::from_str(r#"{"username":"carol","password":"secret"}"#).expect("row without music id");
+        assert_eq!(bare.music_id, None);
     }
 
     #[test]

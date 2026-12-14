@@ -92,7 +92,7 @@ impl AppConfig {
     /// state. Writers call this before they persist anything, so a
     /// rejected candidate leaves files, the user DB and the live config
     /// untouched. The checks are the duplicate music passwords (with
-    /// the repair rule below), duplicate effective music state keys,
+    /// the repair rule below), duplicate music ids,
     /// and the target user references of the `STRM` and `HDHomeRun`
     /// outputs.
     pub fn validate_api_proxy_candidate(&self, candidate: &ApiProxyConfig) -> Result<(), TuliproxError> {
@@ -101,11 +101,9 @@ impl AppConfig {
         self.check_target_user_references(candidate)
     }
 
-    /// Two accounts with the same effective music state key would
-    /// share one music state, so a candidate that carries one is a
-    /// config error. The key is the namespaced music id when set
-    /// and the username otherwise, so a legacy username equal to
-    /// another account's `music:<id>` key collides here too.
+    /// Two accounts with the same music id would share one music
+    /// state, so a candidate that carries one is a config error.
+    /// Accounts without a music id have no key and cannot collide.
     fn check_no_duplicate_music_keys(candidate: &ApiProxyConfig) -> Result<(), TuliproxError> {
         let duplicates = crate::model::duplicate_music_state_keys(&candidate.user);
         // Name the second account of the first colliding key in
@@ -114,12 +112,14 @@ impl AppConfig {
         // that the duplicate map carries with this account second.
         for target_user in &candidate.user {
             for user in &target_user.credentials {
-                if let Some(usernames) = duplicates.get(&user.music_state_key()) {
-                    if usernames.len() > 1 && usernames[1] == user.username {
-                        return Err(TuliproxError::Config(format!(
-                            "music_id values should be unique: duplicate value for user '{}'",
-                            user.username
-                        )));
+                if let Some(key) = user.music_state_key() {
+                    if let Some(usernames) = duplicates.get(&key) {
+                        if usernames.len() > 1 && usernames[1] == user.username {
+                            return Err(TuliproxError::Config(format!(
+                                "music_id values should be unique: duplicate value for user '{}'",
+                                user.username
+                            )));
+                        }
                     }
                 }
             }
@@ -138,7 +138,7 @@ impl AppConfig {
     /// logged and stored instead of failing the start. The apiKey lookup
     /// rejects a value that matches more than one user, so apiKey auth
     /// stays off for the duplicated value while token auth keeps working.
-    /// Accounts that share one effective music state key also publish,
+    /// Accounts that share one music id also publish,
     /// but the music state store blocks their music access until the
     /// collision is fixed. Saves use the strict `set_api_proxy` above.
     /// Target user references are still checked before anything goes live.
@@ -1243,16 +1243,17 @@ mod tests {
     }
 
     #[test]
-    fn colliding_effective_music_key_is_rejected_on_save_but_tolerated_at_startup() {
-        // The legacy username `music:shared` keys its state exactly
-        // like the account whose music id is `shared`.
+    fn music_prefix_username_without_id_does_not_collide_with_matching_id() {
+        // A `music:` username is just a username. Without a music id
+        // the account has no music state key, so it cannot collide
+        // with the account whose music id is `shared`.
         let dto = shared::model::ApiProxyConfigDto {
             user: vec![shared::model::TargetUserDto {
                 target: "main".to_string(),
                 credentials: vec![
                     shared::model::ProxyUserCredentialsDto {
                         username: "music:shared".to_string(),
-                        password: "legacypass".to_string(),
+                        password: "sharedpass".to_string(),
                         ..Default::default()
                     },
                     shared::model::ProxyUserCredentialsDto {
@@ -1267,12 +1268,14 @@ mod tests {
         };
         let candidate = ApiProxyConfig::from(&dto);
         let app_config = test_app_config_with_target(target_with_mapping_id("map1"));
-        let err =
-            app_config.set_api_proxy(candidate.clone()).expect_err("a save must reject the colliding effective key");
-        assert!(err.to_string().contains("music_id"), "{err}");
-        assert!(app_config.api_proxy.load_full().is_none(), "a rejected publish must not go live");
-        app_config.set_api_proxy_at_startup(candidate).expect("startup tolerates the collision instead of exiting");
-        assert!(app_config.api_proxy.load_full().is_some(), "the startup publish stores the config");
+        app_config
+            .validate_api_proxy_candidate(&candidate)
+            .expect("a music: username without an id stays valid on save");
+        app_config.set_api_proxy(candidate.clone()).expect("the candidate publishes on save");
+        assert!(app_config.api_proxy.load_full().is_some(), "the publish went live");
+        let startup_config = test_app_config_with_target(target_with_mapping_id("map1"));
+        startup_config.set_api_proxy_at_startup(candidate).expect("startup publishes the same candidate");
+        assert!(startup_config.api_proxy.load_full().is_some(), "the startup publish stores the config");
     }
 
     fn strm_target_for_alice() -> Arc<ConfigTarget> {
