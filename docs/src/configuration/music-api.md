@@ -326,7 +326,8 @@ Media:
 | `getLyricsBySongId` | Structured (synced) lyrics by track id.               |
 
 Advertised OpenSubsonic extensions (`getOpenSubsonicExtensions`, version 1 each): `formPost`,
-`apiKeyAuthentication`, `songLyrics`, `transcodeOffset`, `indexBasedQueue`.
+`apiKeyAuthentication`, `songLyrics`, `transcodeOffset`, `indexBasedQueue`. `transcodeOffset` is included
+only when `transcoding` is enabled.
 
 Endpoints answered with HTTP 501 (after sign-in, plain text, no envelope): the podcast endpoints
 (`getPodcasts`, `getNewestPodcasts`, `refreshPodcasts`, `createPodcastChannel`, `deletePodcastChannel`,
@@ -428,9 +429,10 @@ Per user, in the Web UI user list under "Music scrobbling":
 
 * ListenBrainz: paste the user's token and save. The token is validated against the service before it is stored;
   an empty value clears it.
-* Last.fm: "Connect" fetches a token, opens the Last.fm authorization page in a new tab, and after approval there
-  you return and press "Refresh" to store the session. The pending authorization stays valid for 10 minutes.
-  "Disconnect" deletes the stored session.
+* Last.fm: "Connect" fetches a token and opens the Last.fm authorization page in a new tab. Approving there
+  redirects to Tuliprox's callback, which stores the session. Returning and pressing "Refresh" reloads the
+  updated status in the dialog. The pending authorization stays valid for 10 minutes. "Disconnect" deletes
+  the stored session.
 
 The same settings are available over the admin API (with web authentication on, reads need `user.read` and changes
 need `user.write`; with web authentication off there is no layer):
@@ -448,10 +450,11 @@ Last.fm username), and whether each service is enabled in the server config. The
 are never returned by any API and never written to the log; they exist only in the per-user state file described
 above.
 
-Retries: the worker queue holds 1000 jobs and drops further scrobbles when full. Each submission is sent with a
-10-second timeout and up to 5 attempts in total, with exponential backoff (capped at 60 seconds per step) that
-honors a server `Retry-After`. Now-playing notes are sent once, without retry. Last.fm skips tracks shorter than
-30 seconds, and an invalid-session answer clears the stored Last.fm session instead of retrying.
+Retries: each service queue holds 1000 jobs and drops further scrobbles for that service when full. Each
+submission is sent with a 10-second timeout and up to 5 attempts in total, with exponential backoff (capped at
+60 seconds per step) that honors a server `Retry-After`. Now-playing notes are sent once, without retry.
+Last.fm skips tracks of 30 seconds or shorter, and an invalid-session answer clears the stored Last.fm
+session instead of retrying.
 
 ## Limitations
 

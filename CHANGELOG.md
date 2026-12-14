@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- **Last.fm connect popups and ListenBrainz token clearing keep per-click ownership exact.** A second connect
+  click now closes the first popup instead of orphaning it, and a stale connect completion closes only its own
+  popup, so the active popup still hands off to Last.fm. The handed-off popup drops its opener link before it
+  navigates to Last.fm. A ListenBrainz token typed after a save or clear click is no longer cleared by that
+  request's completion. The music docs now state that the Last.fm callback stores the session, that each
+  scrobble queue holds 1000 jobs, that Last.fm skips tracks of 30 seconds or shorter, and that
+  `transcodeOffset` appears only when transcoding is enabled.
+
 - **Music account recreation, api-proxy reloads and scrobble retries keep per-user state exact.** A disk listing scan that races deleting and
   recreating a music account no longer lands in the listing cache or serves the earlier account's playlists under the recreated name. An api-proxy
   hot reload now clears the state of an added user before publishing the config and retires removed users after it, so a newly added account cannot

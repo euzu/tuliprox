@@ -26,12 +26,35 @@ fn is_latest_request(current: u64, token: u64) -> bool { current == token }
 /// or navigate a popup after the dialog is gone.
 fn invalidate_pending_requests(current: &mut u64) -> u64 { next_request_token(current) }
 
+/// Stores the popup that waits for its hand-off and returns the
+/// popup it replaces, so the caller closes the replaced one.
+fn replace_pending<T>(pending: &mut Option<(u64, T)>, token: u64, value: Option<T>) -> Option<T> {
+    let next = value.map(|window| (token, window));
+    std::mem::replace(pending, next).map(|(_, window)| window)
+}
+
+/// Takes the pending popup only when it belongs to `token`. A stale
+/// completion must never touch the popup of a newer request.
+fn take_pending_for_token<T>(pending: &mut Option<(u64, T)>, token: u64) -> Option<T> {
+    if pending.as_ref().is_some_and(|(stored, _)| *stored == token) {
+        pending.take().map(|(_, window)| window)
+    } else {
+        None
+    }
+}
+
+fn close_popup(popup: &Option<web_sys::Window>) {
+    if let Some(window) = popup {
+        let _ = window.close();
+    }
+}
+
 /// Takes and closes the popup that still waits for its hand-off to
 /// Last.fm. A popup already handed off is no longer pending, so the
 /// unmount cleanup leaves it open.
-fn close_pending_popup(pending: &mut Option<web_sys::Window>) -> bool {
+fn close_pending_popup(pending: &mut Option<(u64, web_sys::Window)>) -> bool {
     match pending.take() {
-        Some(window) => {
+        Some((_, window)) => {
             let _ = window.close();
             true
         }
@@ -39,11 +62,28 @@ fn close_pending_popup(pending: &mut Option<web_sys::Window>) -> bool {
     }
 }
 
+/// Drops the opener link before the popup navigates to Last.fm, so
+/// the external page cannot reach this admin tab.
+fn clear_opener(window: &web_sys::Window) {
+    let _ = js_sys::Reflect::set(window, &"opener".into(), &wasm_bindgen::JsValue::NULL);
+}
+
 fn show_load_retry(has_status: bool, loading: bool) -> bool { !has_status && !loading }
 
 /// The input clears after a successful save only when it still holds the
 /// submitted value; text typed during the request stays untouched.
 fn should_clear_token_input(current: &str, submitted: &str) -> bool { current.trim() == submitted }
+
+/// Clears `latest` in place when it still holds the submitted value
+/// and reports whether the rendered input must clear with it.
+fn clear_token_if_unchanged(latest: &mut String, submitted: &str) -> bool {
+    if should_clear_token_input(latest, submitted) {
+        latest.clear();
+        true
+    } else {
+        false
+    }
+}
 
 #[component]
 pub fn ScrobblingDialog(props: &ScrobblingDialogProps) -> Html {
@@ -54,7 +94,10 @@ pub fn ScrobblingDialog(props: &ScrobblingDialogProps) -> Html {
     let token_input = use_state(String::new);
     let busy = use_state(|| false);
     let request_seq = use_mut_ref(|| 0u64);
-    let pending_popup = use_mut_ref(|| None::<web_sys::Window>);
+    let pending_popup = use_mut_ref(|| None::<(u64, web_sys::Window)>);
+    // The state handle holds the value of its render, so the latest
+    // typed token lives in this mirror for the async completions.
+    let latest_token_input = use_mut_ref(String::new);
 
     let load_status = {
         let services = services.clone();
@@ -118,12 +161,13 @@ pub fn ScrobblingDialog(props: &ScrobblingDialogProps) -> Html {
         let services = services.clone();
         let status = status.clone();
         let token_input = token_input.clone();
+        let latest_token_input = latest_token_input.clone();
         let busy = busy.clone();
         let request_seq = request_seq.clone();
         let translate = translate.clone();
         let username = props.username.clone();
         Callback::from(move |_: String| {
-            let token = (*token_input).trim().to_string();
+            let token = latest_token_input.borrow().trim().to_string();
             if token.is_empty() {
                 services.toastr.error(translate.t("MESSAGES.SCROBBLING_TOKEN_REQUIRED"));
                 return;
@@ -131,6 +175,7 @@ pub fn ScrobblingDialog(props: &ScrobblingDialogProps) -> Html {
             let services = services.clone();
             let status = status.clone();
             let token_input = token_input.clone();
+            let latest_token_input = latest_token_input.clone();
             let busy = busy.clone();
             let request_seq = request_seq.clone();
             let translate = translate.clone();
@@ -144,7 +189,7 @@ pub fn ScrobblingDialog(props: &ScrobblingDialogProps) -> Html {
                     match outcome {
                         Ok(Some(value)) => {
                             status.set(Some(value));
-                            if should_clear_token_input(&token_input, &submitted) {
+                            if clear_token_if_unchanged(&mut latest_token_input.borrow_mut(), &submitted) {
                                 token_input.set(String::new());
                             }
                             services.toastr.success(translate.t("MESSAGES.SCROBBLING_SAVED"));
@@ -165,14 +210,17 @@ pub fn ScrobblingDialog(props: &ScrobblingDialogProps) -> Html {
         let services = services.clone();
         let status = status.clone();
         let token_input = token_input.clone();
+        let latest_token_input = latest_token_input.clone();
         let busy = busy.clone();
         let request_seq = request_seq.clone();
         let translate = translate.clone();
         let username = props.username.clone();
         Callback::from(move |_: String| {
+            let submitted = latest_token_input.borrow().trim().to_string();
             let services = services.clone();
             let status = status.clone();
             let token_input = token_input.clone();
+            let latest_token_input = latest_token_input.clone();
             let busy = busy.clone();
             let request_seq = request_seq.clone();
             let translate = translate.clone();
@@ -180,13 +228,12 @@ pub fn ScrobblingDialog(props: &ScrobblingDialogProps) -> Html {
             let request_token = next_request_token(&mut request_seq.borrow_mut());
             busy.set(true);
             spawn_local(async move {
-                let submitted = (*token_input).trim().to_string();
                 let outcome = services.user.put_listenbrainz_token(&username, None).await;
                 if is_latest_request(*request_seq.borrow(), request_token) {
                     match outcome {
                         Ok(Some(value)) => {
                             status.set(Some(value));
-                            if should_clear_token_input(&token_input, &submitted) {
+                            if clear_token_if_unchanged(&mut latest_token_input.borrow_mut(), &submitted) {
                                 token_input.set(String::new());
                             }
                             services.toastr.success(translate.t("MESSAGES.SCROBBLING_CLEARED"));
@@ -211,23 +258,28 @@ pub fn ScrobblingDialog(props: &ScrobblingDialogProps) -> Html {
         let translate = translate.clone();
         let username = props.username.clone();
         Callback::from(move |_: String| {
+            let request_token = next_request_token(&mut request_seq.borrow_mut());
             // Open the blank window inside the click gesture. Browsers
             // block a popup that opens after an awaited request ends.
             let popup =
                 web_sys::window().and_then(|window| window.open_with_url_and_target("", "_blank").ok().flatten());
-            *pending_popup.borrow_mut() = popup.clone();
+            if let Some(replaced) = replace_pending(&mut pending_popup.borrow_mut(), request_token, popup.clone()) {
+                let _ = replaced.close();
+            }
             let services = services.clone();
             let busy = busy.clone();
             let request_seq = request_seq.clone();
             let pending_popup = pending_popup.clone();
             let translate = translate.clone();
             let username = username.clone();
-            let request_token = next_request_token(&mut request_seq.borrow_mut());
             busy.set(true);
             spawn_local(async move {
                 let outcome = services.user.connect_lastfm(&username).await;
                 if !is_latest_request(*request_seq.borrow(), request_token) {
-                    close_pending_popup(&mut pending_popup.borrow_mut());
+                    // Close only this request's popup; a newer request
+                    // owns the pending entry and its popup.
+                    let _ = take_pending_for_token(&mut pending_popup.borrow_mut(), request_token);
+                    close_popup(&popup);
                     return;
                 }
                 match outcome {
@@ -235,11 +287,12 @@ pub fn ScrobblingDialog(props: &ScrobblingDialogProps) -> Html {
                         Some(window) if !window.closed().unwrap_or(true) => {
                             // Hand-off done: the unmount cleanup must
                             // leave this popup open.
-                            *pending_popup.borrow_mut() = None;
+                            let _ = take_pending_for_token(&mut pending_popup.borrow_mut(), request_token);
+                            clear_opener(window);
                             let _ = window.location().set_href(&value.auth_url);
                         }
                         _ => {
-                            let _ = pending_popup.borrow_mut().take();
+                            let _ = take_pending_for_token(&mut pending_popup.borrow_mut(), request_token);
                             services.toastr.error(format!(
                                 "{}: {}",
                                 translate.t("MESSAGES.SCROBBLING_CONNECT_FAILED"),
@@ -248,10 +301,12 @@ pub fn ScrobblingDialog(props: &ScrobblingDialogProps) -> Html {
                         }
                     },
                     Ok(None) => {
-                        close_pending_popup(&mut pending_popup.borrow_mut());
+                        let _ = take_pending_for_token(&mut pending_popup.borrow_mut(), request_token);
+                        close_popup(&popup);
                     }
                     Err(err) => {
-                        close_pending_popup(&mut pending_popup.borrow_mut());
+                        let _ = take_pending_for_token(&mut pending_popup.borrow_mut(), request_token);
+                        close_popup(&popup);
                         error!("Starting the Last.fm connection failed: {err}");
                         services.toastr.error(translate.t("MESSAGES.SCROBBLING_CONNECT_FAILED"));
                     }
@@ -308,7 +363,11 @@ pub fn ScrobblingDialog(props: &ScrobblingDialogProps) -> Html {
 
     let token_on_change = {
         let token_input = token_input.clone();
-        Callback::from(move |value: String| token_input.set(value))
+        let latest_token_input = latest_token_input.clone();
+        Callback::from(move |value: String| {
+            *latest_token_input.borrow_mut() = value.clone();
+            token_input.set(value);
+        })
     };
 
     let is_busy = *busy;
@@ -507,8 +566,8 @@ pub fn ScrobblingDialog(props: &ScrobblingDialogProps) -> Html {
 #[cfg(test)]
 mod tests {
     use super::{
-        close_pending_popup, invalidate_pending_requests, is_latest_request, next_request_token,
-        should_clear_token_input, show_load_retry,
+        clear_token_if_unchanged, close_pending_popup, invalidate_pending_requests, is_latest_request,
+        next_request_token, replace_pending, should_clear_token_input, show_load_retry, take_pending_for_token,
     };
 
     #[test]
@@ -541,7 +600,7 @@ mod tests {
 
     #[test]
     fn unmount_closes_no_popup_when_none_is_pending() {
-        let mut pending: Option<web_sys::Window> = None;
+        let mut pending: Option<(u64, web_sys::Window)> = None;
         assert!(!close_pending_popup(&mut pending));
         assert!(pending.is_none());
     }
@@ -552,5 +611,42 @@ mod tests {
         assert!(!show_load_retry(true, false));
         assert!(!show_load_retry(false, true));
         assert!(!show_load_retry(true, true));
+    }
+
+    #[test]
+    fn replacing_pending_popup_returns_the_replaced_popup() {
+        let mut pending: Option<(u64, &str)> = None;
+        assert_eq!(replace_pending(&mut pending, 1, Some("popup1")), None);
+        assert_eq!(pending, Some((1, "popup1")));
+        assert_eq!(replace_pending(&mut pending, 2, Some("popup2")), Some("popup1"));
+        assert_eq!(pending, Some((2, "popup2")));
+        assert_eq!(replace_pending(&mut pending, 3, None), Some("popup2"));
+        assert_eq!(pending, None);
+    }
+
+    #[test]
+    fn stale_connect_completion_keeps_the_newer_pending_popup() {
+        let mut pending: Option<(u64, &str)> = None;
+        let mut current = 0u64;
+        let first_token = next_request_token(&mut current);
+        assert_eq!(replace_pending(&mut pending, first_token, Some("popup1")), None);
+        let second_token = next_request_token(&mut current);
+        assert_eq!(replace_pending(&mut pending, second_token, Some("popup2")), Some("popup1"));
+        assert!(!is_latest_request(current, first_token));
+        assert_eq!(take_pending_for_token(&mut pending, first_token), None);
+        assert_eq!(pending, Some((2, "popup2")));
+        assert!(is_latest_request(current, second_token));
+        assert_eq!(take_pending_for_token(&mut pending, second_token), Some("popup2"));
+        assert_eq!(pending, None);
+    }
+
+    #[test]
+    fn token_mirror_edited_during_request_stays_untouched() {
+        let mut latest = "token-b".to_string();
+        assert!(!clear_token_if_unchanged(&mut latest, "token-a"));
+        assert_eq!(latest, "token-b");
+        let mut latest = "  token-a  ".to_string();
+        assert!(clear_token_if_unchanged(&mut latest, "token-a"));
+        assert_eq!(latest, "");
     }
 }
