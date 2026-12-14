@@ -170,8 +170,10 @@ impl<'a> PathOwnerIndex<'a> {
 /// its path: the row of the kind the scan builds for the path wins,
 /// so a track row beside a retained series row is continued instead
 /// of replaced by a fresh row on every scan. Without a row of that
-/// kind, a per-file row of another kind continues in place
-/// (reclassification), and a series row is the last resort.
+/// kind, a per-file row of another kind is the candidate for
+/// continuing in place (reclassification); the caller decides by
+/// consumption whether it continues or a replacement row writes
+/// beside it. A series row is the last resort.
 fn preferred_existing(rows: &[MetadataCacheEntry], want_music: bool) -> Option<&MetadataCacheEntry> {
     let kind_matches = rows.iter().find(|entry| {
         matches!((&entry.metadata, want_music), (MediaMetadata::Music(_), true) | (MediaMetadata::Movie(_), false))
@@ -245,6 +247,18 @@ fn path_under_any_root(path: &str, roots: &[PathBuf]) -> bool {
     roots.iter().any(|root| path.starts_with(root))
 }
 
+/// Whether a scan of `root` reaches `path`: a recursive root covers
+/// every descendant, a non-recursive root only the files directly
+/// inside it, matching the scanner walk.
+fn root_reaches_path(root: &LibraryScanDirectory, path: &Path) -> bool {
+    let root_path = Path::new(&root.path);
+    if root.recursive {
+        path.starts_with(root_path)
+    } else {
+        path.parent() == Some(root_path)
+    }
+}
+
 /// The file paths of one scanned group: the movie or track file, or
 /// every series episode file.
 fn group_file_paths(group: &MediaGroup) -> Vec<&str> {
@@ -266,13 +280,13 @@ fn entry_file_paths(entry: &MetadataCacheEntry) -> Vec<&str> {
     paths
 }
 
-/// Marks every configured scan root that holds one of `paths` as
-/// scanned incompletely in this run. Such a root keeps its stored
-/// fingerprint, so the next scan retries its reclassification.
+/// Marks every configured scan root that reaches one of `paths`
+/// as scanned incompletely in this run. Such a root keeps its
+/// stored fingerprint, so the next scan retries its
+/// reclassification.
 fn mark_incomplete_roots(incomplete_roots: &mut HashSet<String>, directories: &[LibraryScanDirectory], paths: &[&str]) {
     for directory in directories {
-        let root = Path::new(&directory.path);
-        if paths.iter().any(|path| Path::new(path).starts_with(root)) {
+        if paths.iter().any(|path| root_reaches_path(directory, Path::new(path))) {
             incomplete_roots.insert(directory.path.clone());
         }
     }
@@ -702,7 +716,20 @@ impl LibraryProcessor {
             // rescan): while video stays unconsumed, the row keeps
             // its stored state like every other unconsumed row.
             let series_replaced_prune = series_replaced && (force_rescan || self.video_consumed_for_entry(entry));
+            // A per-file row whose path this scan processed into a
+            // row of the other kind leaves once the old kind is
+            // consumed again; while it stays unconsumed the row
+            // keeps its stored state beside its replacement.
+            let per_file_replaced = matches!(entry.metadata, MediaMetadata::Movie(_) | MediaMetadata::Music(_))
+                && !uuid_claims.superseded_attempted.contains(&entry.uuid)
+                && processed_paths.contains(entry.file_path.as_str())
+                && (force_rescan
+                    || !self.path_unconsumed(
+                        Path::new(&entry.file_path),
+                        matches!(entry.metadata, MediaMetadata::Music(_)),
+                    ));
             let prune = series_replaced_prune
+                || per_file_replaced
                 || (series_absent.unwrap_or_else(|| !scanned_paths.contains(entry.file_path.as_str()))
                     && !self.keep_unscanned_entry(entry, force_rescan));
             if prune {
@@ -779,20 +806,22 @@ impl LibraryProcessor {
         !paths.is_empty() && paths.iter().all(|path| self.video_consumed(Path::new(path)))
     }
 
-    /// Whether a path sits under an enabled configured directory
-    /// whose video kind this scan consumes.
+    /// Whether an enabled configured directory that reaches the
+    /// path consumes its video kind in this scan.
     fn video_consumed(&self, path: &Path) -> bool {
         self.config.scan_directories.iter().enumerate().any(|(index, dir)| {
-            dir.enabled && self.scanner.consumption_for(index).video && path.starts_with(Path::new(&dir.path))
+            dir.enabled && self.scanner.consumption_for(index).video && root_reaches_path(dir, path)
         })
     }
 
-    /// Whether a path sits under a configured directory that no
-    /// enabled input consumes for this kind in this scan.
+    /// Whether a configured directory that reaches the path exists
+    /// but no enabled input consumes this kind for it in this scan.
+    /// Coverage follows reachability, not the path prefix: a
+    /// non-recursive root does not cover files in subdirectories.
     fn path_unconsumed(&self, path: &Path, music: bool) -> bool {
         let mut contained = false;
         for (index, dir) in self.config.scan_directories.iter().enumerate() {
-            if !path.starts_with(Path::new(&dir.path)) {
+            if !root_reaches_path(dir, path) {
                 continue;
             }
             contained = true;
@@ -801,6 +830,16 @@ impl LibraryProcessor {
             }
         }
         contained
+    }
+
+    /// Whether a stored row of the other kind may continue in place
+    /// under its uuid when this scan reclassifies its file: only
+    /// when both kinds are consumed for the path in this scan (or
+    /// on a force rescan, which prunes unconsumed rows anyway).
+    /// Otherwise the replacement writes under a fresh uuid and the
+    /// old row stays intact beside it.
+    fn kind_change_reuses_uuid(&self, path: &Path, old_music: bool, force_rescan: bool) -> bool {
+        force_rescan || (!self.path_unconsumed(path, old_music) && !self.path_unconsumed(path, !old_music))
     }
 
     /// Whether this scan consumed every media kind the root at
@@ -818,9 +857,8 @@ impl LibraryProcessor {
             LibraryContentType::Music => (false, true),
             LibraryContentType::Movie | LibraryContentType::Series | LibraryContentType::Recording => (true, false),
         };
-        let root = Path::new(&directory.path);
         for entry in existing_entries {
-            if !entry_file_paths(entry).iter().any(|path| Path::new(path).starts_with(root)) {
+            if !entry_file_paths(entry).iter().any(|path| root_reaches_path(directory, Path::new(path))) {
                 continue;
             }
             match &entry.metadata {
@@ -907,6 +945,12 @@ impl LibraryProcessor {
             // until its own group rewrites it or the orphan cleanup
             // drops it after every replacement row stands written.
             let (uuid, reused) = if matches!(existing_entry.metadata, MediaMetadata::Series(_)) {
+                (allocate_scan_uuid(claims, &file.file_path), false)
+            } else if matches!(existing_entry.metadata, MediaMetadata::Movie(_))
+                && !self.kind_change_reuses_uuid(Path::new(&file.file_path), false, force_rescan)
+            {
+                // The movie row's kind stays unconsumed in this
+                // scan: it keeps its uuid beside the track row.
                 (allocate_scan_uuid(claims, &file.file_path), false)
             } else {
                 claim_scan_uuid(claims, &existing_entry.uuid, &file.file_path)
@@ -1307,6 +1351,12 @@ impl LibraryProcessor {
             // series row is never reused for a single movie.
             let kind_matches = matches!(existing_entry.metadata, MediaMetadata::Movie(_));
             let (uuid, reused) = if matches!(existing_entry.metadata, MediaMetadata::Series(_)) && !kind_matches {
+                (allocate_scan_uuid(claims, &file.file_path), false)
+            } else if matches!(existing_entry.metadata, MediaMetadata::Music(_))
+                && !self.kind_change_reuses_uuid(Path::new(&file.file_path), true, force_rescan)
+            {
+                // The music row's kind stays unconsumed in this
+                // scan: it keeps its uuid beside the movie row.
                 (allocate_scan_uuid(claims, &file.file_path), false)
             } else {
                 claim_scan_uuid(claims, &existing_entry.uuid, &file.file_path)
@@ -3440,6 +3490,253 @@ mod tests {
         let result = again.scan(false).await.expect("unchanged-config scan");
         assert_eq!((result.files_added, result.files_updated, result.files_removed), (0, usize::from(can_probe), 0));
         assert_eq!(catalog_kinds_of(&again.get_all_entries().await.unwrap()), vec!["music"]);
+    }
+
+    #[tokio::test]
+    async fn kind_change_to_music_with_video_unconsumed_keeps_movie_row() {
+        use super::super::scanner::DirectoryConsumption;
+
+        let storage = tempfile::tempdir().unwrap();
+        let media_root = tempfile::tempdir().unwrap();
+        tokio::fs::write(media_root.path().join("Song.mkv"), b"fake song").await.unwrap();
+        let root_key = media_root.path().to_string_lossy().into_owned();
+        let make = |vod: &[&str], audio: &[&str], consumption: Option<DirectoryConsumption>| {
+            let processor = LibraryProcessor::new(
+                extension_config(media_root.path(), vod, audio),
+                None,
+                reqwest::Client::new(),
+                storage.path().to_str().unwrap(),
+            );
+            match consumption {
+                Some(plan) => processor.with_directory_consumption(vec![plan]),
+                None => processor,
+            }
+        };
+
+        // mkv starts in the video list: the file catalogs as a movie.
+        let video_first = make(&["mkv"], &["mp3"], None);
+        video_first.scan(false).await.expect("video-first scan");
+        let initial = video_first.get_all_entries().await.unwrap();
+        assert_eq!(catalog_kinds_of(&initial), vec!["movie"]);
+        let movie_uuid = initial[0].uuid.clone();
+        let old_fingerprints = video_first.storage.load_scan_fingerprints().await;
+        assert!(old_fingerprints.contains_key(&root_key));
+
+        // mkv moves to the audio list, but only music is consumed in
+        // this scan: the replacement track writes under a new uuid
+        // and the movie row and the old fingerprint stay intact.
+        let music_only = make(&["mp4"], &["mkv"], Some(DirectoryConsumption { video: false, music: true }));
+        let result = music_only.scan(false).await.expect("music-only scan");
+        assert_eq!(result.errors, 0);
+        let entries = music_only.get_all_entries().await.unwrap();
+        assert_eq!(catalog_kinds_of(&entries), vec!["movie", "music"]);
+        let movie = entries.iter().find(|entry| matches!(entry.metadata, MediaMetadata::Movie(_))).expect("movie row");
+        assert_eq!(movie.uuid, movie_uuid);
+        let track_uuid = entries
+            .iter()
+            .find(|entry| matches!(entry.metadata, MediaMetadata::Music(_)))
+            .expect("track row")
+            .uuid
+            .clone();
+        assert_ne!(track_uuid, movie_uuid);
+        assert_eq!(music_only.storage.load_scan_fingerprints().await, old_fingerprints);
+
+        // With both kinds consumed the stale movie row leaves, the
+        // track row continues under its uuid, and the new
+        // fingerprint is stored.
+        let both = make(&["mp4"], &["mkv"], None);
+        let result = both.scan(false).await.expect("both-kinds scan");
+        assert_eq!(result.errors, 0);
+        let entries = both.get_all_entries().await.unwrap();
+        assert_eq!(catalog_kinds_of(&entries), vec!["music"]);
+        assert_eq!(entries[0].uuid, track_uuid);
+        assert_eq!(
+            both.storage.load_scan_fingerprints().await.get(&root_key),
+            Some(&classification_fingerprint(&both.config, &both.config.scan_directories[0]))
+        );
+    }
+
+    #[tokio::test]
+    async fn kind_change_to_movie_with_music_unconsumed_keeps_music_row() {
+        use super::super::scanner::DirectoryConsumption;
+
+        let storage = tempfile::tempdir().unwrap();
+        let media_root = tempfile::tempdir().unwrap();
+        tokio::fs::write(media_root.path().join("Clip.mp4"), b"fake clip").await.unwrap();
+        let root_key = media_root.path().to_string_lossy().into_owned();
+        let make = |vod: &[&str], audio: &[&str], consumption: Option<DirectoryConsumption>| {
+            let processor = LibraryProcessor::new(
+                extension_config(media_root.path(), vod, audio),
+                None,
+                reqwest::Client::new(),
+                storage.path().to_str().unwrap(),
+            );
+            match consumption {
+                Some(plan) => processor.with_directory_consumption(vec![plan]),
+                None => processor,
+            }
+        };
+
+        // mp4 starts in the audio list: the file catalogs as music.
+        let audio_first = make(&["mkv"], &["mp4"], None);
+        audio_first.scan(false).await.expect("audio-first scan");
+        let initial = audio_first.get_all_entries().await.unwrap();
+        assert_eq!(catalog_kinds_of(&initial), vec!["music"]);
+        let music_uuid = initial[0].uuid.clone();
+        let old_fingerprints = audio_first.storage.load_scan_fingerprints().await;
+        assert!(old_fingerprints.contains_key(&root_key));
+
+        // mp4 moves to the video list, but only video is consumed in
+        // this scan: the replacement movie writes under a new uuid
+        // and the music row and the old fingerprint stay intact.
+        let video_only = make(&["mp4", "mkv"], &["mp3"], Some(DirectoryConsumption { video: true, music: false }));
+        let result = video_only.scan(false).await.expect("video-only scan");
+        assert_eq!(result.errors, 0);
+        let entries = video_only.get_all_entries().await.unwrap();
+        assert_eq!(catalog_kinds_of(&entries), vec!["movie", "music"]);
+        let music = entries.iter().find(|entry| matches!(entry.metadata, MediaMetadata::Music(_))).expect("music row");
+        assert_eq!(music.uuid, music_uuid);
+        let movie_uuid = entries
+            .iter()
+            .find(|entry| matches!(entry.metadata, MediaMetadata::Movie(_)))
+            .expect("movie row")
+            .uuid
+            .clone();
+        assert_ne!(movie_uuid, music_uuid);
+        assert_eq!(video_only.storage.load_scan_fingerprints().await, old_fingerprints);
+
+        // With both kinds consumed the stale music row leaves, the
+        // movie row continues under its uuid, and the new
+        // fingerprint is stored.
+        let both = make(&["mp4", "mkv"], &["mp3"], None);
+        let result = both.scan(false).await.expect("both-kinds scan");
+        assert_eq!(result.errors, 0);
+        let entries = both.get_all_entries().await.unwrap();
+        assert_eq!(catalog_kinds_of(&entries), vec!["movie"]);
+        assert_eq!(entries[0].uuid, movie_uuid);
+        assert_eq!(
+            both.storage.load_scan_fingerprints().await.get(&root_key),
+            Some(&classification_fingerprint(&both.config, &both.config.scan_directories[0]))
+        );
+    }
+
+    #[tokio::test]
+    async fn non_recursive_root_does_not_cover_subdirectory_for_video_consumption() {
+        use super::super::scanner::DirectoryConsumption;
+
+        let storage = tempfile::tempdir().unwrap();
+        let media_root = tempfile::tempdir().unwrap();
+        let shows_root = media_root.path().join("shows");
+        tokio::fs::create_dir_all(&shows_root).await.unwrap();
+        tokio::fs::write(shows_root.join("Show.S01E01.mkv"), b"fake episode one").await.unwrap();
+        tokio::fs::write(shows_root.join("Show.S01E02.mkv"), b"fake episode two").await.unwrap();
+        let shows_key = shows_root.to_string_lossy().into_owned();
+        let make = |vod: &[&str], audio: &[&str], consumption: Option<Vec<DirectoryConsumption>>| {
+            let config = LibraryConfig::from(&LibraryConfigDto {
+                enabled: true,
+                supported_vod_extensions: vod.iter().map(std::string::ToString::to_string).collect(),
+                supported_audio_extensions: audio.iter().map(std::string::ToString::to_string).collect(),
+                scan_directories: vec![
+                    LibraryScanDirectoryDto {
+                        path: media_root.path().to_string_lossy().into_owned(),
+                        name: "media".to_string(),
+                        recursive: false,
+                        ..LibraryScanDirectoryDto::default()
+                    },
+                    LibraryScanDirectoryDto {
+                        path: shows_root.to_string_lossy().into_owned(),
+                        name: "shows".to_string(),
+                        ..LibraryScanDirectoryDto::default()
+                    },
+                ],
+                metadata: shared::model::LibraryMetadataConfigDto { fallback_to_filename: true, ..Default::default() },
+                ..LibraryConfigDto::default()
+            });
+            let processor =
+                LibraryProcessor::new(config, None, reqwest::Client::new(), storage.path().to_str().unwrap());
+            match consumption {
+                Some(plan) => processor.with_directory_consumption(plan),
+                None => processor,
+            }
+        };
+
+        let video_first = make(&["mkv"], &["mp3"], None);
+        video_first.scan(false).await.expect("initial series scan");
+        let initial = video_first.get_all_entries().await.unwrap();
+        assert_eq!(catalog_kinds_of(&initial), vec!["series"]);
+        let series_uuid = initial[0].uuid.clone();
+        let old_fingerprints = video_first.storage.load_scan_fingerprints().await;
+        assert!(old_fingerprints.contains_key(&shows_key));
+
+        // Both episodes move to the audio list. The parent root is
+        // non-recursive, so its video consumption never reaches the
+        // episodes: the track rows are written and the series row
+        // stays intact, with the old fingerprints.
+        let parent_video = make(
+            &["mp4"],
+            &["mkv"],
+            Some(vec![
+                DirectoryConsumption { video: true, music: false },
+                DirectoryConsumption { video: false, music: true },
+            ]),
+        );
+        let result = parent_video.scan(false).await.expect("parent-video scan");
+        assert_eq!(result.errors, 0);
+        let entries = parent_video.get_all_entries().await.unwrap();
+        assert_eq!(catalog_kinds_of(&entries), vec!["music", "music", "series"]);
+        let series =
+            entries.iter().find(|entry| matches!(entry.metadata, MediaMetadata::Series(_))).expect("series row");
+        assert_eq!(series.uuid, series_uuid);
+        assert_eq!(parent_video.storage.load_scan_fingerprints().await, old_fingerprints);
+    }
+
+    #[tokio::test]
+    async fn overlapping_roots_catalog_one_row_from_the_deepest_root() {
+        let storage = tempfile::tempdir().unwrap();
+        let media_root = tempfile::tempdir().unwrap();
+        let artist_root = media_root.path().join("Artist");
+        let album_dir = artist_root.join("Album (2001)");
+        tokio::fs::create_dir_all(&album_dir).await.unwrap();
+        tokio::fs::write(album_dir.join("01 - Song.mp3"), b"fake audio").await.unwrap();
+        let make = || {
+            let config = LibraryConfig::from(&LibraryConfigDto {
+                enabled: true,
+                scan_directories: vec![
+                    LibraryScanDirectoryDto {
+                        path: media_root.path().to_string_lossy().into_owned(),
+                        name: "media".to_string(),
+                        ..LibraryScanDirectoryDto::default()
+                    },
+                    LibraryScanDirectoryDto {
+                        path: artist_root.to_string_lossy().into_owned(),
+                        name: "artist".to_string(),
+                        ..LibraryScanDirectoryDto::default()
+                    },
+                ],
+                metadata: shared::model::LibraryMetadataConfigDto { fallback_to_filename: true, ..Default::default() },
+                ..LibraryConfigDto::default()
+            });
+            LibraryProcessor::new(config, None, reqwest::Client::new(), storage.path().to_str().unwrap())
+        };
+
+        // The track lies under both recursive roots: one discovery
+        // wins, from the deepest root, on the first and every later
+        // scan.
+        let first = make();
+        let result = first.scan(false).await.expect("first overlapping scan");
+        assert_eq!((result.files_scanned, result.files_added, result.errors), (1, 1, 0));
+        let entries = first.get_all_entries().await.unwrap();
+        assert_eq!(catalog_kinds_of(&entries), vec!["music"]);
+        let MediaMetadata::Music(music) = &entries[0].metadata else { panic!("expected music entry") };
+        assert_eq!(music.artist, "Unknown Artist");
+        assert_eq!(music.album, "Album");
+        assert_eq!(music.title, "Song");
+
+        let second = make();
+        let result = second.scan(false).await.expect("second overlapping scan");
+        assert_eq!(result.files_scanned, 1);
+        let entries = second.get_all_entries().await.unwrap();
+        assert_eq!(catalog_kinds_of(&entries), vec!["music"]);
     }
 
     #[tokio::test]

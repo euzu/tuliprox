@@ -235,6 +235,42 @@ fn relative_folders(path: &Path, scan_root: &Path) -> Vec<String> {
     folder_components(relative)
 }
 
+/// Overlapping roots can find the same file twice. Discoveries of
+/// one canonical file path that come from several roots collapse
+/// to the discoveries of the deepest root, so its content type
+/// and folder names decide, matching the longest-root assignment
+/// of the music index. Discoveries of one root stay separate: a
+/// symlinked file and its target are two catalog entries under
+/// their link and target paths. A file that no longer resolves
+/// falls back to its lexical path as the key.
+async fn deduplicate_discoveries(
+    files: Vec<(usize, ScannedMediaFile)>,
+    directories: &[LibraryScanDirectory],
+) -> Vec<ScannedMediaFile> {
+    let mut order: Vec<PathBuf> = Vec::new();
+    let mut groups: HashMap<PathBuf, Vec<(usize, usize, ScannedMediaFile)>> = HashMap::new();
+    for (index, file) in files {
+        let key = fs::canonicalize(&file.path).await.unwrap_or_else(|_| file.path.clone());
+        let depth = directories.get(index).map_or(0, |directory| Path::new(&directory.path).components().count());
+        if !groups.contains_key(&key) {
+            order.push(key.clone());
+        }
+        groups.entry(key).or_default().push((depth, index, file));
+    }
+    let mut result = Vec::new();
+    for key in order {
+        let Some(group) = groups.remove(&key) else { continue };
+        let deepest = group.iter().map(|(depth, _, _)| *depth).max().unwrap_or(0);
+        let roots: HashSet<usize> = group.iter().map(|(_, index, _)| *index).collect();
+        for (depth, _, file) in group {
+            if roots.len() == 1 || depth == deepest {
+                result.push(file);
+            }
+        }
+    }
+    result
+}
+
 /// Which kinds a scan directory feeds: video files for `library`
 /// inputs, audio files for `music_library` inputs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -339,7 +375,7 @@ impl LibraryScanner {
             return Ok(ScanOutcome::default());
         }
 
-        let mut all_files = Vec::new();
+        let mut tagged_files: Vec<(usize, ScannedMediaFile)> = Vec::new();
         let mut failed_paths: Vec<PathBuf> = Vec::new();
 
         // A directory without a consuming input is not scanned; the
@@ -391,7 +427,7 @@ impl LibraryScanner {
             match self.scan_directory(scan_dir, completeness, consumption).await {
                 Ok(outcome) => {
                     info!("Found {} media files in {}", outcome.files.len(), scan_dir.path);
-                    all_files.extend(outcome.files);
+                    tagged_files.extend(outcome.files.into_iter().map(|file| (index, file)));
                     failed_paths.extend(outcome.failed_paths);
                 }
                 Err(err) => {
@@ -404,6 +440,7 @@ impl LibraryScanner {
             }
         }
 
+        let all_files = deduplicate_discoveries(tagged_files, &self.config.scan_directories).await;
         info!("Total media files found: {}", all_files.len());
         Ok(ScanOutcome { files: all_files, failed_paths })
     }

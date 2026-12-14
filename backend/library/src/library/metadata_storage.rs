@@ -195,10 +195,12 @@ impl MetadataStorage {
         // only decides which thumbnails leave with the row: a row
         // without references needs no listing, and a listing that
         // fails keeps the thumbnails instead of failing the delete.
+        // The complete load keeps an unreadable remaining row from
+        // losing a thumbnail it still references.
         if let Some(entry) = entry {
             let thumbnail_ids = referenced_thumbnail_ids_for_entry(&entry);
             if !thumbnail_ids.is_empty() {
-                match self.load_all().await {
+                match self.load_all_complete().await {
                     Ok(cached_entries) => {
                         for thumbnail_id in &thumbnail_ids {
                             self.delete_unreferenced_thumbnail(thumbnail_id.as_str(), Some(&cached_entries)).await;
@@ -222,7 +224,7 @@ impl MetadataStorage {
         let entries = if let Some(entries) = cached_entries {
             entries
         } else {
-            match self.load_all().await {
+            match self.load_all_complete().await {
                 Ok(entries) => {
                     loaded_entries = entries;
                     &loaded_entries
@@ -251,7 +253,14 @@ impl MetadataStorage {
     // Cleans up metadata for files that no longer exist
     pub async fn cleanup_orphaned(&self) -> std::io::Result<usize> {
         let _guard = self.mutation_guard.lock().await;
-        let entries = self.load_all().await?;
+        // A row that cannot be read keeps its thumbnails: the
+        // complete load reports it instead of skipping it. A
+        // missing catalog directory still reads as no entries.
+        let entries = match self.load_all_complete().await {
+            Ok(entries) => entries,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+            Err(err) => return Err(err),
+        };
 
         // Partition into orphaned (source file missing) and surviving entries in a
         // single pass so we read the library exactly once for the whole cleanup.
@@ -384,7 +393,7 @@ impl MetadataStorage {
 
         // Collect all referenced hashes. A failed load keeps every
         // thumbnail instead of sweeping against an empty reference set.
-        let entries = match self.load_all().await {
+        let entries = match self.load_all_complete().await {
             Ok(entries) => entries,
             Err(err) => {
                 error!("Failed to load catalog entries before the thumbnail sweep: {err}");
@@ -719,6 +728,34 @@ mod tests {
         storage.delete_by_uuid(&entry_a.uuid).await.unwrap();
 
         assert!(storage.has_thumbnail("shared-thumb").await);
+    }
+
+    #[tokio::test]
+    async fn test_delete_by_uuid_keeps_thumbnail_when_remaining_row_is_unreadable() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = MetadataStorage::new(dir.path().to_path_buf());
+        storage.initialize().await.unwrap();
+
+        let mut entry_a =
+            MetadataCacheEntry::new("/test/a.mp4".to_string(), 100, 1, MediaMetadata::Movie(MovieMetadata::default()));
+        entry_a.thumbnail_hash = Some("shared-thumb".to_string());
+        let mut entry_b =
+            MetadataCacheEntry::new("/test/b.mp4".to_string(), 200, 2, MediaMetadata::Movie(MovieMetadata::default()));
+        entry_b.thumbnail_hash = Some("shared-thumb".to_string());
+        storage.store(&entry_a).await.unwrap();
+        storage.store(&entry_b).await.unwrap();
+        storage.store_thumbnail("shared-thumb", b"jpeg").await.unwrap();
+
+        // The remaining row still references the thumbnail but can
+        // no longer be read: the delete keeps the thumbnail and
+        // still reports success for the completed unlink.
+        let broken_path = storage.get_library_metadata_file_path(&entry_b.uuid);
+        tokio::fs::write(&broken_path, "not json").await.unwrap();
+
+        let result = storage.delete_by_uuid(&entry_a.uuid).await;
+        assert!(result.is_ok(), "the unlink reports success: {result:?}");
+        assert!(storage.load_by_uuid(&entry_a.uuid).await.is_none());
+        assert!(storage.has_thumbnail("shared-thumb").await, "an unreadable remaining row keeps its thumbnail");
     }
 
     #[tokio::test]

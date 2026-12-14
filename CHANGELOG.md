@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- **Library scan coverage and thumbnail cleanup follow the scanned files exactly.** A thumbnail stays when any
+  remaining catalog row cannot be read after a row delete. When a file changes kind between the video and audio
+  lists while the old kind stays unconsumed, the replacement row writes under a new id and the old row stays
+  until a scan consumes both kinds again. Scan consumption coverage follows reachability, so a non-recursive
+  directory no longer counts as covering files in its subdirectories. Overlapping scan directories discover each
+  file once, from the deepest directory. The local library docs state that a sources save keeps an `${env:...}`
+  directory placeholder only when the request contains it, and that the Web UI source editor currently sends
+  resolved names.
+
 - **Library scans and config saves stay exact after a reclassification.** A sources save now resolves `${env:...}`
   references in the incoming `directories` selection before validating it (the saved file keeps the placeholder), so
   a selection that names a configured directory through an env variable is accepted. In a library scan, a file path

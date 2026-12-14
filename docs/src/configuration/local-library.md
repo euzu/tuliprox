@@ -224,8 +224,9 @@ Both input types can limit themselves to named scan directories with `directorie
 empty one) the input emits the files of every enabled directory, as before. With a list it emits only the catalog
 entries whose files lie under one of the named directories. The names must exist under
 `library.scan_directories`; an unknown name fails the config with an error naming the input and the directory.
-A name may carry a `${env:...}` reference; the config saves resolve it for the check and keep the placeholder in
-the saved file.
+A name may carry a `${env:...}` reference; the config saves resolve it for the check. A source save keeps the
+placeholder only when the request itself contains it; the Web UI source editor currently sends the resolved
+directory names, so saving a source through the Web UI writes the resolved name.
 `directories` on any other input type is a config error too. An input whose selected directories are all disabled
 (or, without a list, when no directory is enabled) emits nothing; catalog entries stay untouched, so re-enabling
 a directory restores them on the next update. The `content_type` of a directory gates the input kind on top of
