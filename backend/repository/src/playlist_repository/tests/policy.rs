@@ -1398,6 +1398,65 @@ async fn music_catalog_write_failure_fails_the_persist_and_serves_no_stale_set()
     );
 }
 
+#[tokio::test]
+async fn replacement_clears_music_failure_mark_only_on_commit_with_a_catalog() {
+    let directory = tempdir().unwrap();
+    let app = app_config_in(directory.path());
+    let target = m3u_test_target("selected", "catalog.m3u");
+    let target_path = directory.path().join("selected");
+    let catalog_file = crate::get_target_music_tracks_file_path(&target_path);
+    let with_ids = |ids: &[&str]| TargetPlaylistPersistOptions {
+        music_track_ids: Some(ids.iter().map(std::string::ToString::to_string).collect()),
+        ..Default::default()
+    };
+    let one_group = || vec![target_group(XtreamCluster::Live, 1, "one")];
+
+    // Publish an initial catalog, then poison the target with a
+    // failed ordinary publication (write and stale removal both fail
+    // against the directory at the catalog path).
+    persist_playlist(&app, &mut one_group(), None, &target, None, with_ids(&["old"])).await.unwrap();
+    let committed_bytes = fs::read(&catalog_file).unwrap();
+    assert!(!crate::target_music_catalog_publication_failed(&target_path));
+    fs::remove_file(&catalog_file).unwrap();
+    fs::create_dir(&catalog_file).unwrap();
+    persist_playlist(&app, &mut one_group(), None, &target, None, with_ids(&["blocked"])).await.unwrap_err();
+    assert!(crate::target_music_catalog_publication_failed(&target_path), "both writes failed: target poisoned");
+    fs::remove_dir(&catalog_file).unwrap();
+    fs::write(&catalog_file, &committed_bytes).unwrap();
+    assert_eq!(crate::load_target_music_tracks(&target_path).await.unwrap(), None, "poisoned: stale set not served");
+
+    // A failed replacement with a staged catalog rolls back: the
+    // mark stays and the committed catalog bytes stay untouched.
+    let replacing = TargetPlaylistPersistOptions { replace_target_contents: true, ..with_ids(&["new"]) };
+    let errors = persist_playlist_with_mode(
+        &app,
+        &mut one_group(),
+        None,
+        &target,
+        None,
+        replacing,
+        TargetPersistenceMode::FailEmptyReplacementAt(crate::TargetEmptyReplacementFailure::Publication),
+    )
+    .await
+    .unwrap_err();
+    assert!(errors[0].message().contains("injected"), "{errors:?}");
+    assert!(crate::target_music_catalog_publication_failed(&target_path), "a rollback clears nothing");
+    assert_eq!(fs::read(&catalog_file).unwrap(), committed_bytes);
+
+    // A successful replacement without a music catalog also keeps
+    // the mark: only a committed catalog clears it.
+    let without_music = TargetPlaylistPersistOptions { replace_target_contents: true, ..Default::default() };
+    persist_playlist(&app, &mut one_group(), None, &target, None, without_music).await.unwrap();
+    assert!(crate::target_music_catalog_publication_failed(&target_path), "no catalog staged: mark stays");
+
+    // A successful replacement with a catalog clears the mark inside
+    // the commit and serves the new set.
+    let replacing = TargetPlaylistPersistOptions { replace_target_contents: true, ..with_ids(&["final"]) };
+    persist_playlist(&app, &mut one_group(), None, &target, None, replacing).await.unwrap();
+    assert!(!crate::target_music_catalog_publication_failed(&target_path), "committed catalog clears the mark");
+    assert_eq!(crate::load_target_music_tracks(&target_path).await.unwrap(), Some(vec!["final".to_string()]));
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn failed_music_publication_in_a_read_only_directory_serves_no_stale_set() {

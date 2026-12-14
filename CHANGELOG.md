@@ -2,6 +2,25 @@
 
 ## Unreleased
 
+- **Library scans rebuild a directory once after a classification change and freeze it after a failed listing.**
+  Each scan directory stores a fingerprint of the extension lists and its `content_type`; when the fingerprint
+  changes, the next scan drops that directory's catalog entries and catalogs it fresh with new ids, and later
+  scans are incremental again. A directory with any failed listing in a scan reports an error and stays
+  completely unchanged for that scan (new files and changed movie or track files still write); the next clean
+  scan applies the removals. A failed-publication mark of a music catalog now clears inside the replacement
+  commit that publishes the catalog, while the publication guards are held, instead of after it.
+
+- **Config saves, the music catalog and library scans stay exact under failures.** A main config save no longer
+  fails because a persisted target filter uses a template from `template.yml`: the directory check reads the
+  persisted sources with env resolution but without preparing them. Both config saves now fall back to the
+  running config only when the counterpart file is confirmed missing; an unreadable counterpart (for example
+  behind an untraversable directory) rejects the save. A music catalog read that finishes after a failed
+  publication of its target is refused instead of serving the stale ids. A failed removal of a superseded
+  catalog row after a series write counts as a scan error, so a manual library update no longer rebuilds
+  targets from an incompletely reconciled catalog; the next scan retries the removal. The local library docs
+  now state that disabling a nested scan directory does not stop serving its files through an enabled parent
+  directory.
+
 - **Series scans reconcile each series in one step.** When the first episode of a series is deleted or moves
   to the audio list, the series keeps its id with the remaining episodes and the moved file gets its own id,
   instead of the two sharing one catalog entry. Episodes below a failed directory listing stay in the series

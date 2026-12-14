@@ -105,9 +105,11 @@ With `follow_symlinks: true` (default):
 
 With `follow_symlinks: false`, the scanner skips symlinks. Streaming serves only files whose resolved path lies inside
 the resolved scan directory. The scan directory itself may be a symlink in both modes.
-When scan directories are nested, the innermost directory that contains a file decides which rule applies.
-Only enabled scan directories take part in that choice and in serving: a file under a disabled directory is not
-served, and a disabled nested directory does not change the rule of the enabled directory around it.
+When scan directories are nested, the innermost enabled directory that contains a file decides which rule
+applies. Only enabled scan directories take part in that choice and in serving: a file under a disabled
+directory is not served unless an enabled parent directory also contains it. Disabling a nested scan directory
+does not stop serving its files while an enabled parent directory contains them; the parent rule applies to
+them instead. To stop serving a subtree, disable every enabled directory that contains it.
 
 > **Security:** with `follow_symlinks: true`, anyone who can create files in a scan directory can make Tuliprox serve
 > any file it can read that has a supported extension. Keep scan directories writable only by trusted users, or set
@@ -259,14 +261,21 @@ catalog entries of an unscanned directory or kind stay untouched, scanned and en
 the next scan with a consumer again is the normal incremental scan, not a full rescan. Only a force rescan or
 a directory removed from `library.scan_directories` removes catalog entries like a deleted directory. With no
 `library` or `music_library` input enabled there is no scan. In the music API, a music folder carries the name
-of its scan directory. When discovery of a directory or subdirectory fails (for example it is unreadable or
-missing), the scan logs the failed path once and keeps the catalog entries below it; only files a successful
-listing shows as absent are removed. A series keeps its episodes below a failed path through a rebuild,
-and from every earlier series row when a classification change merges rows; once a successful listing
-shows such an episode absent, the series drops it even when the remaining episodes are unchanged.
+of its scan directory. Two rules keep scans simple when something changes or fails midway:
+
+* **Classification changes rebuild the directory once.** Each scan directory stores a fingerprint of everything
+  that decides a file's kind there: the two extension lists and the directory `content_type`. When the next scan
+  finds a different fingerprint, it drops the catalog entries of that directory and catalogs it fresh, with new
+  ids; later scans are incremental again. Moving an extension between the video and audio lists, or changing
+  a `content_type`, therefore reclassifies unchanged files on the next scan, and a file that leaves a series
+  gets its own id. The first scan on an existing catalog only stores the fingerprints, without a rebuild.
+* **A failed listing freezes the directory for removals.** When discovery of a directory or subdirectory below
+  a scan directory fails (for example it is unreadable or missing), the scan logs each failed path once,
+  reports an error, and keeps every entry of that directory as stored: nothing is removed, merged or renamed,
+  and series rows stay unchanged. New files are still added, and movie and track files the scan read
+  successfully still update. The next scan with complete listings applies all removals.
+
 Deleting the first episode of a series keeps the series with its remaining episodes under the same id.
-Moving an extension between the video and audio lists reclassifies unchanged files on the next scan; a
-file that leaves a series gets its own id and does not share the series id.
 
 ---
 

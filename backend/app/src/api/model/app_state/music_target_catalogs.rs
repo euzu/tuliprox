@@ -135,14 +135,22 @@ impl MusicTargetCatalogs {
     /// Installs one loaded set under its captured generation.
     /// Returns the set when the generation stood, `None` for a stale
     /// load after an invalidation, so the caller can retry under the
-    /// current generation instead of serving the stale ids.
+    /// current generation instead of serving the stale ids. A
+    /// failed-publication marker that landed while the read was in
+    /// flight also refuses the set: the ids just read may come from
+    /// the stale file the failed publication left behind.
     fn accept_load(
         &self,
         target_name: &str,
         generation: u64,
         key: Option<CatalogKey>,
         set: Arc<TargetMusicSet>,
+        target_path: &std::path::Path,
     ) -> Option<Arc<TargetMusicSet>> {
+        if tuliprox_repository::target_music_catalog_publication_failed(target_path) {
+            self.remove(target_name);
+            return None;
+        }
         self.store_if_current(target_name, generation, key, Arc::clone(&set)).then_some(set)
     }
 
@@ -214,7 +222,7 @@ impl MusicTargetCatalogs {
                     return Arc::new(TargetMusicSet::empty_stamped(self.next_stamp()));
                 }
             };
-            match self.accept_load(target_name, generation, key, set) {
+            match self.accept_load(target_name, generation, key, set, &target_path) {
                 Some(set) => return set,
                 // Stale on the first attempt: loop retries once
                 // under the current generation.
@@ -520,7 +528,8 @@ mod tests {
         catalogs.invalidate(Some("music-target"));
 
         let stale = Arc::new(TargetMusicSet::new(["tr-old".to_string()]));
-        let accepted = catalogs.accept_load("music-target", generation, tracks_key(dir.path()), stale);
+        let accepted =
+            catalogs.accept_load("music-target", generation, tracks_key(dir.path()), stale, &target_dir(dir.path()));
         assert!(accepted.is_none(), "the rejected read must not serve its ids to the current request");
         assert_eq!(catalogs.cached_targets(), 0);
 
@@ -561,6 +570,61 @@ mod tests {
             .expect("the next write succeeds");
         let set = catalogs.get(&config, "music-target").await;
         assert_eq!(set.len(), 1, "a successful write clears the failure marker");
+        assert!(set.contains("tr-new"));
+        assert!(!set.contains("tr-old"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_read_finished_after_a_failed_publication_is_not_served() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let config = test_config(dir.path());
+        let catalogs = MusicTargetCatalogs::new();
+        save_ids(dir.path(), &["tr-old"]).await;
+        let target_path = target_dir(dir.path());
+
+        // Without a failure marker the finished read is accepted
+        // and served unchanged.
+        let (generation, _) = catalogs.capture_generation("music-target", tracks_key(dir.path()).as_ref());
+        let read_set = Arc::new(TargetMusicSet::new(["tr-old".to_string()]));
+        let accepted = catalogs.accept_load("music-target", generation, tracks_key(dir.path()), read_set, &target_path);
+        assert!(accepted.as_ref().is_some_and(|set| set.contains("tr-old")), "a clean read is served");
+        assert_eq!(catalogs.cached_targets(), 1);
+
+        catalogs.invalidate(Some("music-target"));
+        let (generation, _) = catalogs.capture_generation("music-target", tracks_key(dir.path()).as_ref());
+
+        // The publication fails after the read captured its
+        // generation: the stale file stays on disk and the target
+        // is poisoned.
+        std::fs::set_permissions(&target_path, std::fs::Permissions::from_mode(0o500)).expect("block writes");
+        if std::fs::write(target_path.join("probe"), b"x").is_ok() {
+            // Writes still succeed (for example as root): nothing to prove.
+            let _ = std::fs::remove_file(target_path.join("probe"));
+            std::fs::set_permissions(&target_path, std::fs::Permissions::from_mode(0o700)).expect("restore writes");
+            return;
+        }
+        let failed = tuliprox_repository::publish_target_music_tracks(&target_path, &["tr-new".to_string()]).await;
+        assert!(failed.is_err(), "the publication fails and poisons the target");
+
+        // The read that started before the failure now finishes
+        // with the stale ids. Acceptance must refuse them instead
+        // of serving or caching them.
+        let stale_read = Arc::new(TargetMusicSet::new(["tr-old".to_string()]));
+        let accepted =
+            catalogs.accept_load("music-target", generation, tracks_key(dir.path()), stale_read, &target_path);
+        assert!(accepted.is_none(), "a read finished after the failed publication is not served");
+        assert_eq!(catalogs.cached_targets(), 0, "the refused read installs nothing");
+        let set = catalogs.get(&config, "music-target").await;
+        assert_eq!(set.len(), 0, "the poisoned target serves empty");
+
+        std::fs::set_permissions(&target_path, std::fs::Permissions::from_mode(0o700)).expect("restore writes");
+        tuliprox_repository::publish_target_music_tracks(&target_path, &["tr-new".to_string()])
+            .await
+            .expect("the next write succeeds");
+        let set = catalogs.get(&config, "music-target").await;
+        assert_eq!(set.len(), 1);
         assert!(set.contains("tr-new"));
         assert!(!set.contains("tr-old"));
     }

@@ -486,7 +486,9 @@ async fn persist_locked_playlist_views(
         }
         // Staging hasn't touched the published guide. Readers can use it until the replacement starts.
         let publication_locks = (file_lock, app_config.file_locks.write_lock(&guide_path).await);
-        let published = replacement
+        // A staged music catalog clears its failed-publication mark
+        // inside the commit in `publish`, while the guards are held.
+        return replacement
             .publish(
                 app_config,
                 target,
@@ -500,13 +502,6 @@ async fn persist_locked_playlist_views(
             )
             .await
             .map_err(|err| vec![err]);
-        if published.is_ok() && options.music_track_ids.is_some() {
-            // The staged catalog went out with the transaction, so an
-            // earlier failed ordinary publication no longer poisons
-            // this target.
-            crate::clear_target_music_catalog_failure(&target_path);
-        }
-        return published;
     }
 
     // Ordinary outputs change one at a time. Invalidate guide readers before the first

@@ -13,6 +13,7 @@ use tuliprox_core::utils::atomic_json_store::write_file_atomic;
 
 const THUMBNAILS_PATH: &str = "thumbnails";
 const LIBRARY_PATH: &str = "library";
+const SCAN_FINGERPRINTS_FILE: &str = "scan_fingerprints.json";
 const THUMBNAIL_CLEANUP_GRACE_PERIOD: Duration = Duration::from_secs(30);
 
 // Metadata storage for local VOD files
@@ -21,6 +22,14 @@ const THUMBNAIL_CLEANUP_GRACE_PERIOD: Duration = Duration::from_secs(30);
 pub struct MetadataStorage {
     storage_dir: PathBuf,
     mutation_guard: Arc<Mutex<()>>,
+    delete_failure: Arc<std::sync::Mutex<Option<DeleteFailure>>>,
+}
+
+/// One-shot test hook state: the next delete of `uuid` fails and
+/// bumps `attempts` instead of removing the row.
+struct DeleteFailure {
+    uuid: String,
+    attempts: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl MetadataStorage {
@@ -46,7 +55,32 @@ impl MetadataStorage {
     }
 
     // Creates a new metadata storage instance
-    pub fn new(storage_dir: PathBuf) -> Self { Self { storage_dir, mutation_guard: Arc::new(Mutex::new(())) } }
+    pub fn new(storage_dir: PathBuf) -> Self {
+        Self {
+            storage_dir,
+            mutation_guard: Arc::new(Mutex::new(())),
+            delete_failure: Arc::new(std::sync::Mutex::new(None)),
+        }
+    }
+
+    /// Arms a one-shot failure for the next delete of `uuid` and
+    /// returns the counter the failed attempt bumps. Test seam for
+    /// scans whose reconcile delete must run after the row loaded.
+    #[cfg(test)]
+    pub(crate) fn fail_next_delete(&self, uuid: &str) -> Arc<std::sync::atomic::AtomicUsize> {
+        let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut slot = self.delete_failure.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        *slot = Some(DeleteFailure { uuid: uuid.to_string(), attempts: Arc::clone(&attempts) });
+        attempts
+    }
+
+    fn take_delete_failure(&self, uuid: &str) -> Option<Arc<std::sync::atomic::AtomicUsize>> {
+        let mut slot = self.delete_failure.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        match slot.as_ref() {
+            Some(failure) if failure.uuid == uuid => slot.take().map(|failure| failure.attempts),
+            _ => None,
+        }
+    }
 
     // Initializes the storage directory
     pub async fn initialize(&self) -> std::io::Result<()> {
@@ -134,6 +168,10 @@ impl MetadataStorage {
 
     // Deletes metadata for a specific UUID
     pub async fn delete_by_uuid(&self, uuid: &str) -> std::io::Result<()> {
+        if let Some(attempts) = self.take_delete_failure(uuid) {
+            attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            return Err(std::io::Error::other("injected delete failure"));
+        }
         let _guard = self.mutation_guard.lock().await;
         let entry = self.load_by_uuid(uuid).await;
         let file_path = self.get_library_metadata_file_path(uuid);
@@ -248,6 +286,35 @@ impl MetadataStorage {
     pub async fn build_path_index(&self) -> HashMap<String, String> {
         let entries = self.load_all().await;
         entries.into_iter().map(|entry| (entry.file_path.clone(), entry.uuid.clone())).collect()
+    }
+
+    /// Loads the per-root classification fingerprints of the last
+    /// completed scan, keyed by scan directory path. A missing or
+    /// unreadable file reads as no fingerprints stored yet.
+    pub async fn load_scan_fingerprints(&self) -> HashMap<String, String> {
+        let file_path = self.storage_dir.join(SCAN_FINGERPRINTS_FILE);
+        match fs::read_to_string(&file_path).await {
+            Ok(content) => match serde_json::from_str::<HashMap<String, String>>(&content) {
+                Ok(fingerprints) => fingerprints,
+                Err(err) => {
+                    warn!("Failed to parse scan fingerprints {}: {err}; treating as first scan", file_path.display());
+                    HashMap::new()
+                }
+            },
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => HashMap::new(),
+            Err(err) => {
+                warn!("Failed to read scan fingerprints {}: {err}; treating as first scan", file_path.display());
+                HashMap::new()
+            }
+        }
+    }
+
+    /// Stores the per-root classification fingerprints atomically.
+    pub async fn store_scan_fingerprints(&self, fingerprints: &HashMap<String, String>) -> std::io::Result<()> {
+        let file_path = self.storage_dir.join(SCAN_FINGERPRINTS_FILE);
+        let json = serde_json::to_string_pretty(fingerprints)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        write_file_atomic(&file_path, json.as_bytes()).await
     }
 
     // Gets the metadata file path for a Local library

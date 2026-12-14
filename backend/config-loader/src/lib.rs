@@ -228,7 +228,12 @@ async fn read_api_proxy_config_inner(
     }
 }
 
-async fn parse_sources_file_from_path(
+/// Parses the sources file with optional `${env:...}` resolution,
+/// without preparing it. Callers that only need raw fields, such as
+/// input directory selections, use this so unrelated prepare rules
+/// (for example templates that live in `template.yml`) do not reject
+/// an otherwise valid read.
+pub async fn parse_sources_file_from_path(
     sources_file: &Path,
     resolve_env: bool,
 ) -> Result<SourcesConfigDto, TuliproxError> {

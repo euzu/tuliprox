@@ -26,7 +26,7 @@ use std::{
     sync::Arc,
 };
 use tuliprox_core::{
-    model::{LibraryConfig, MetadataUpdateConfig},
+    model::{LibraryConfig, LibraryScanDirectory, MetadataUpdateConfig},
     utils::{
         ffmpeg::{FfmpegExecutor, ProbeUrlOutcome},
         network::request::content_type_from_ext,
@@ -66,11 +66,14 @@ use uuid::Uuid;
 /// `claimed` when a group takes it for its row, `confirmed` once the
 /// row is stored or found unchanged, and `deleted` after a reconcile
 /// delete succeeds. No two groups in one scan claim the same uuid.
+/// A failed superseded delete adds to `superseded_delete_errors`,
+/// which the scan drains into its error count per group.
 #[derive(Debug, Default)]
 struct ScanUuidClaims {
     claimed: HashSet<String>,
     confirmed: HashSet<String>,
     deleted: HashSet<String>,
+    superseded_delete_errors: usize,
 }
 
 /// Derives a stable uuid from a key. Only the allocation fallback
@@ -112,6 +115,96 @@ fn claim_scan_uuid(claims: &mut ScanUuidClaims, preferred: &str, stable_key: &st
         return (preferred.to_string(), true);
     }
     (allocate_scan_uuid(claims, stable_key), false)
+}
+
+/// Path -> snapshot positions, built once per scan. A series row
+/// registers under its own file path and every stored episode path;
+/// a per-file row registers under its file path. Every owner of a
+/// path stays registered, so a series group reads its owner rows
+/// and per-file rows from here instead of walking the snapshot.
+struct PathOwnerIndex<'a> {
+    entries: &'a [MetadataCacheEntry],
+    by_path: HashMap<&'a str, Vec<usize>>,
+}
+
+impl<'a> PathOwnerIndex<'a> {
+    fn build(entries: &'a [MetadataCacheEntry]) -> Self {
+        let mut by_path: HashMap<&str, Vec<usize>> = HashMap::new();
+        for (index, entry) in entries.iter().enumerate() {
+            by_path.entry(entry.file_path.as_str()).or_default().push(index);
+            if let MediaMetadata::Series(series) = &entry.metadata {
+                if let Some(episodes) = &series.episodes {
+                    for episode in episodes {
+                        by_path.entry(episode.file_path.as_str()).or_default().push(index);
+                    }
+                }
+            }
+        }
+        Self { entries, by_path }
+    }
+
+    /// The entries registered under any of `keys`, each once, in
+    /// snapshot order.
+    fn entries_for(&self, keys: &[&str]) -> Vec<&'a MetadataCacheEntry> {
+        let mut seen: HashSet<usize> = HashSet::new();
+        let mut positions: Vec<usize> = Vec::new();
+        for key in keys {
+            if let Some(found) = self.by_path.get(key) {
+                for position in found {
+                    if seen.insert(*position) {
+                        positions.push(*position);
+                    }
+                }
+            }
+        }
+        positions.sort_unstable();
+        positions.into_iter().map(|position| &self.entries[position]).collect()
+    }
+}
+
+/// Normalizes an extension list for fingerprinting: trimmed,
+/// dot-stripped, lowercased, sorted, deduplicated.
+fn normalized_extensions(extensions: &[String]) -> Vec<String> {
+    let mut normalized: Vec<String> = extensions
+        .iter()
+        .map(|extension| extension.trim().trim_start_matches('.').to_lowercase())
+        .filter(|extension| !extension.is_empty())
+        .collect();
+    normalized.sort();
+    normalized.dedup();
+    normalized
+}
+
+/// The classification fingerprint of one scan root: everything that
+/// decides a file's kind below the root. The scanner routes files by
+/// the two extension lists and the root `content_type`; the classifier
+/// routes by the resulting audio flag and the same `content_type`.
+fn classification_fingerprint(config: &LibraryConfig, directory: &LibraryScanDirectory) -> String {
+    let vod = normalized_extensions(&config.supported_vod_extensions).join(",");
+    let audio = normalized_extensions(&config.supported_audio_extensions).join(",");
+    let input = format!("vod={vod}\naudio={audio}\ncontent_type={:?}", directory.content_type);
+    blake3::hash(input.as_bytes()).to_hex().to_string()
+}
+
+/// Whether `path` lies at or below any of `roots`.
+fn path_under_any_root(path: &str, roots: &[PathBuf]) -> bool {
+    let path = Path::new(path);
+    roots.iter().any(|root| path.starts_with(root))
+}
+
+/// Whether a stored entry belongs to a frozen root: its own path, or
+/// for a series row any stored episode path, lies below the root.
+fn entry_under_any_root(entry: &MetadataCacheEntry, roots: &[PathBuf]) -> bool {
+    if path_under_any_root(&entry.file_path, roots) {
+        return true;
+    }
+    match &entry.metadata {
+        MediaMetadata::Series(series) => series
+            .episodes
+            .as_ref()
+            .is_some_and(|episodes| episodes.iter().any(|episode| path_under_any_root(&episode.file_path, roots))),
+        MediaMetadata::Movie(_) | MediaMetadata::Music(_) => false,
+    }
 }
 
 // Action taken when processing a file
@@ -288,11 +381,11 @@ impl LibraryProcessor {
         self.storage.initialize().await?;
 
         // Load existing metadata cache
-        let existing_entries = match completeness {
+        let mut existing_entries = match completeness {
             super::scanner::ScanCompleteness::Complete => self.storage.load_all_complete().await?,
             super::scanner::ScanCompleteness::BestEffort => self.storage.load_all().await,
         };
-        let existing_map: HashMap<_, _> = existing_entries.iter().map(|e| (e.file_path.clone(), e.clone())).collect();
+        let stored_fingerprints = self.storage.load_scan_fingerprints().await;
 
         // Scan for media files
         let outcome = self.scanner.scan_all_with_completeness(completeness).await?;
@@ -311,6 +404,80 @@ impl LibraryProcessor {
             files_removed: 0,
             errors: 0,
         };
+
+        // A root with any failed listing below it is frozen for this
+        // scan: no removals, merges, rekeys or series rewrites below
+        // it. The failure counts as a scan error and is logged once
+        // per failed path below.
+        let frozen_roots: Vec<PathBuf> = self
+            .config
+            .scan_directories
+            .iter()
+            .map(|directory| PathBuf::from(&directory.path))
+            .filter(|root| failed_paths.iter().any(|failed| failed == root || failed.starts_with(root)))
+            .collect();
+        let mut seen_failed: std::collections::HashSet<&Path> = std::collections::HashSet::new();
+        for failed in &failed_paths {
+            if seen_failed.insert(failed.as_path()) {
+                warn!("Library discovery failed for {}; catalog entries below it are kept", failed.display());
+            }
+        }
+        result.errors += frozen_roots.len();
+
+        // Classification fingerprints per root. A changed fingerprint
+        // rebuilds the root once: its stored entries drop and the scan
+        // catalogs the root fresh. A frozen root keeps its entries and
+        // its old fingerprint, so the rebuild happens on the next
+        // clean scan. A root without a stored fingerprint (first scan
+        // of an existing catalog) only stores it, without a rebuild.
+        let current_fingerprints: HashMap<String, String> = self
+            .config
+            .scan_directories
+            .iter()
+            .map(|directory| (directory.path.clone(), classification_fingerprint(&self.config, directory)))
+            .collect();
+        let root_is_frozen = |path: &str| frozen_roots.iter().any(|root| root.as_os_str() == path);
+        let mut held_fingerprints: HashSet<String> = current_fingerprints
+            .iter()
+            .filter(|(path, fingerprint)| {
+                root_is_frozen(path) && stored_fingerprints.get(*path).is_some_and(|stored| stored != *fingerprint)
+            })
+            .map(|(path, _)| path.clone())
+            .collect();
+        let rebuild_roots: Vec<PathBuf> = current_fingerprints
+            .iter()
+            .filter(|(path, fingerprint)| {
+                !root_is_frozen(path) && stored_fingerprints.get(*path).is_some_and(|stored| stored != *fingerprint)
+            })
+            .map(|(path, _)| PathBuf::from(path))
+            .collect();
+        if !rebuild_roots.is_empty() {
+            for root in &rebuild_roots {
+                info!("Classification changed below {}; rebuilding the directory", root.display());
+            }
+            let mut retained_entries = Vec::with_capacity(existing_entries.len());
+            for entry in existing_entries {
+                if path_under_any_root(&entry.file_path, &rebuild_roots) {
+                    match self.storage.delete_by_uuid(&entry.uuid).await {
+                        Ok(()) => result.files_removed += 1,
+                        Err(err) => {
+                            error!("Failed to drop catalog entry {} for classification rebuild: {err}", entry.uuid);
+                            result.errors += 1;
+                            if let Some(root) =
+                                rebuild_roots.iter().find(|root| Path::new(&entry.file_path).starts_with(root))
+                            {
+                                held_fingerprints.insert(root.to_string_lossy().into_owned());
+                            }
+                        }
+                    }
+                } else {
+                    retained_entries.push(entry);
+                }
+            }
+            existing_entries = retained_entries;
+        }
+        let existing_map: HashMap<_, _> = existing_entries.iter().map(|e| (e.file_path.clone(), e.clone())).collect();
+        let path_owners = PathOwnerIndex::build(&existing_entries);
 
         // Check global ffprobe config
         let ffprobe_enabled = self.is_local_ffprobe_enabled().await;
@@ -353,9 +520,9 @@ impl LibraryProcessor {
                     ffprobe_enabled,
                     ffmpeg_available,
                     &mut music_state,
-                    &failed_paths,
+                    &frozen_roots,
                     &mut uuid_claims,
-                    &existing_entries,
+                    &path_owners,
                 )
                 .await
             {
@@ -369,12 +536,14 @@ impl LibraryProcessor {
                     result.errors += 1;
                 }
             }
+            result.errors += uuid_claims.superseded_delete_errors;
+            uuid_claims.superseded_delete_errors = 0;
         }
 
         // Cleanup orphaned entries (files that no longer exist).
-        // A failed discovery lists nothing below its path, so absence
-        // there is unknown: log each failed path once and keep its rows.
-        // Files a successful listing shows as absent still prune.
+        // Entries of frozen roots stay as stored; the next clean scan
+        // applies their removals. Files a successful listing shows
+        // as absent still prune.
         let scanned_paths: std::collections::HashSet<_> = media_groups
             .iter()
             .flat_map(|group| match group {
@@ -382,20 +551,17 @@ impl LibraryProcessor {
                 MediaGroup::Series { episodes, .. } => episodes.iter().map(|ep| ep.file.file_path.as_str()).collect(),
             })
             .collect();
-        let mut seen_failed: std::collections::HashSet<&Path> = std::collections::HashSet::new();
-        for failed in &failed_paths {
-            if seen_failed.insert(failed.as_path()) {
-                warn!("Library discovery failed for {}; catalog entries below it are kept", failed.display());
-            }
-        }
 
         for entry in existing_entries {
             // Rows written or confirmed unchanged in this scan stay,
-            // as do rows a reconcile already deleted.
+            // as do rows a reconcile already deleted, as does every
+            // row of a frozen root.
             if uuid_claims.confirmed.contains(&entry.uuid) || uuid_claims.deleted.contains(&entry.uuid) {
                 continue;
             }
-            let under_failed = failed_paths.iter().any(|failed| Path::new(&entry.file_path).starts_with(failed));
+            if entry_under_any_root(&entry, &frozen_roots) {
+                continue;
+            }
             // A series row prunes only when every file-backed episode
             // is confirmed absent by a successful listing.
             let series_absent = match &entry.metadata {
@@ -410,17 +576,14 @@ impl LibraryProcessor {
                     } else {
                         Some(episodes.iter().all(|episode| {
                             !scanned_paths.contains(episode.file_path.as_str())
-                                && !self.episode_path_retained(&episode.file_path, &failed_paths, force_rescan)
+                                && (force_rescan || !self.path_unconsumed(Path::new(&episode.file_path), false))
                         }))
                     }
                 }
                 MediaMetadata::Movie(_) | MediaMetadata::Music(_) => None,
             };
-            let prune = series_absent.unwrap_or_else(|| {
-                !scanned_paths.contains(entry.file_path.as_str())
-                    && !under_failed
-                    && !self.keep_unscanned_entry(&entry, force_rescan)
-            });
+            let prune = series_absent.unwrap_or_else(|| !scanned_paths.contains(entry.file_path.as_str()))
+                && !self.keep_unscanned_entry(&entry, force_rescan);
             if prune {
                 debug!("Removing orphaned entry for: {}", entry.file_path);
                 if let Err(e) = self.storage.delete_by_uuid(&entry.uuid).await {
@@ -436,6 +599,29 @@ impl LibraryProcessor {
 
         if orphan_thumbnail_sweep_needed(ffmpeg_available, music_state.cover_extracted) {
             self.storage.cleanup_orphaned_thumbnails().await;
+        }
+
+        // Persist the fingerprints of this scan. Held roots (a deferred
+        // rebuild below a frozen root, or a failed rebuild drop) keep
+        // their stored fingerprint so the next scan retries. Roots no
+        // longer configured drop out of the map.
+        if self.config.enabled {
+            let mut fingerprints_to_store: HashMap<String, String> = HashMap::new();
+            for (path, fingerprint) in &current_fingerprints {
+                if held_fingerprints.contains(path) {
+                    if let Some(stored) = stored_fingerprints.get(path) {
+                        fingerprints_to_store.insert(path.clone(), stored.clone());
+                    }
+                } else {
+                    fingerprints_to_store.insert(path.clone(), fingerprint.clone());
+                }
+            }
+            if fingerprints_to_store != stored_fingerprints {
+                if let Err(err) = self.storage.store_scan_fingerprints(&fingerprints_to_store).await {
+                    error!("Failed to store scan fingerprints: {err}");
+                    result.errors += 1;
+                }
+            }
         }
 
         info!("Library scan completed: {result:?}");
@@ -472,16 +658,6 @@ impl LibraryProcessor {
         contained
     }
 
-    /// Whether a stored episode path stays unknown in this scan: it
-    /// lies below a failed discovery path, or in a directory no
-    /// enabled input consumes for video. A force rescan still keeps
-    /// episodes below a failed path, as their absence is unknown.
-    fn episode_path_retained(&self, path: &str, failed_paths: &[PathBuf], force_rescan: bool) -> bool {
-        let path = Path::new(path);
-        failed_paths.iter().any(|failed| path.starts_with(failed))
-            || (!force_rescan && self.path_unconsumed(path, false))
-    }
-
     #[allow(clippy::too_many_arguments)]
     async fn process_group(
         &self,
@@ -491,22 +667,28 @@ impl LibraryProcessor {
         can_probe: bool,
         can_extract_thumbnails: bool,
         music_state: &mut MusicScanState,
-        failed_paths: &[PathBuf],
+        frozen_roots: &[PathBuf],
         claims: &mut ScanUuidClaims,
-        existing_entries: &[MetadataCacheEntry],
+        path_owners: &PathOwnerIndex<'_>,
     ) -> Result<ProcessAction, LibraryProcessError> {
         match group {
             MediaGroup::Movie { .. } => {
                 self.process_movie(group, existing_map, force_rescan, can_probe, can_extract_thumbnails, claims).await
             }
-            MediaGroup::Series { show_key: _, episodes: _ } => {
+            MediaGroup::Series { episodes, .. } => {
+                // A series below a frozen root stays as stored: no
+                // rebuild, merge or rekey in this scan. Single movie
+                // and track files below the root still add or update.
+                if episodes.iter().any(|episode| path_under_any_root(&episode.file.file_path, frozen_roots)) {
+                    return Ok(ProcessAction::Unchanged);
+                }
                 self.process_series_group(
                     group,
-                    existing_entries,
+                    path_owners,
                     force_rescan,
                     can_probe,
                     can_extract_thumbnails,
-                    failed_paths,
+                    frozen_roots,
                     claims,
                 )
                 .await
@@ -534,8 +716,14 @@ impl LibraryProcessor {
         let (entry, status) = if let Some(existing_entry) = existing_map.get(&file.file_path) {
             // A uuid another group already claimed in this scan (for
             // example a series row that reused it) is not reused: the
-            // track writes under a fresh uuid instead.
-            let (uuid, reused) = claim_scan_uuid(claims, &existing_entry.uuid, &file.file_path);
+            // track writes under a fresh uuid instead. A series row is
+            // never reused for a single track either; it stays stored
+            // until its own group or the next clean rebuild handles it.
+            let (uuid, reused) = if matches!(existing_entry.metadata, MediaMetadata::Series(_)) {
+                (allocate_scan_uuid(claims, &file.file_path), false)
+            } else {
+                claim_scan_uuid(claims, &existing_entry.uuid, &file.file_path)
+            };
             // The sidecar shortcut only serves music entries whose probe completed.
             let sidecar_shortcut = reused
                 && matches!(&existing_entry.metadata, MediaMetadata::Music(music) if !music.probe_incomplete || !music_state.can_probe);
@@ -917,13 +1105,19 @@ impl LibraryProcessor {
         };
         // Check if file already exists in cache
         let (mut cache_entry, status) = if let Some(existing_entry) = existing_map.get(&file.file_path) {
-            // A uuid another group already claimed in this scan is
-            // not reused: the movie writes under a fresh uuid instead.
-            let (uuid, reused) = claim_scan_uuid(claims, &existing_entry.uuid, &file.file_path);
             // The unchanged shortcut only serves the kind this path
-            // builds: an entry cached under another kind (the extension
-            // lists moved this file) must rebuild even when unchanged.
+            // builds: an entry cached under another kind must rebuild
+            // even when unchanged. The fingerprint rebuild normally
+            // drops such a row first; this check still covers a root
+            // whose rebuild is deferred below a failed listing and a
+            // catalog that predates stored fingerprints. A series row
+            // is never reused for a single movie.
             let kind_matches = matches!(existing_entry.metadata, MediaMetadata::Movie(_));
+            let (uuid, reused) = if matches!(existing_entry.metadata, MediaMetadata::Series(_)) && !kind_matches {
+                (allocate_scan_uuid(claims, &file.file_path), false)
+            } else {
+                claim_scan_uuid(claims, &existing_entry.uuid, &file.file_path)
+            };
             if !force_rescan && kind_matches && reused && !existing_entry.is_file_modified(file, 0, 0) {
                 debug!("File unchanged, skipping: {}", file.file_path);
                 claims.confirmed.insert(uuid);
@@ -974,11 +1168,11 @@ impl LibraryProcessor {
     async fn process_series_group(
         &self,
         group: &MediaGroup,
-        existing_entries: &[MetadataCacheEntry],
+        path_owners: &PathOwnerIndex<'_>,
         force_rescan: bool,
         can_probe: bool,
         can_extract_thumbnails: bool,
-        failed_paths: &[PathBuf],
+        frozen_roots: &[PathBuf],
         claims: &mut ScanUuidClaims,
     ) -> Result<ProcessAction, LibraryProcessError> {
         let MediaGroup::Series { show_key, episodes } = group else {
@@ -1000,35 +1194,37 @@ impl LibraryProcessor {
         // One reconcile step per scanned series group. Owners are
         // the stored series rows whose episode paths intersect the
         // scanned paths (the row keyed by the first scanned path
-        // included), plus per-file rows for the scanned paths.
+        // included), plus per-file rows for the scanned paths. The
+        // per-scan owner index registers every owner per path, so a
+        // series row and a per-file row that share the first episode
+        // path both come back from one lookup.
         let scanned_paths: HashSet<&str> = episodes.iter().map(|episode| episode.file.file_path.as_str()).collect();
-        // Owners come from the entry list, not the by-path map: a
-        // series row and a per-file row can share the first episode
-        // path, and the map would keep only one of them.
-        let mut owner_rows: Vec<&MetadataCacheEntry> = existing_entries
-            .iter()
-            .filter(|entry| {
-                matches!(&entry.metadata, MediaMetadata::Series(series)
-                if entry.file_path == series_file_path
-                    || series.episodes.as_ref().is_some_and(|stored_episodes| {
-                        stored_episodes
-                            .iter()
-                            .any(|stored| scanned_paths.contains(stored.file_path.as_str()))
-                    }))
-            })
+        let scanned_keys: Vec<&str> = scanned_paths.iter().copied().collect();
+        let mut owner_keys = scanned_keys.clone();
+        owner_keys.push(series_file_path.as_str());
+        let mut owner_rows: Vec<&MetadataCacheEntry> = path_owners
+            .entries_for(&owner_keys)
+            .into_iter()
+            .filter(|entry| matches!(entry.metadata, MediaMetadata::Series(_)))
             .collect();
         owner_rows.sort_by(|left, right| left.uuid.cmp(&right.uuid));
-        let per_file_rows: Vec<&MetadataCacheEntry> = existing_entries
-            .iter()
-            .filter(|entry| {
-                !matches!(entry.metadata, MediaMetadata::Series(_)) && scanned_paths.contains(entry.file_path.as_str())
-            })
+        let per_file_rows: Vec<&MetadataCacheEntry> = path_owners
+            .entries_for(&scanned_keys)
+            .into_iter()
+            .filter(|entry| !matches!(entry.metadata, MediaMetadata::Series(_)))
             .collect();
 
-        // Stored episodes the scan did not see stay only while their
-        // absence is unknown: below a failed discovery path, or in a
+        // An owner row with episodes below a frozen root stays as
+        // stored, so this group does not rebuild, merge or rekey it.
+        if owner_rows.iter().any(|owner| entry_under_any_root(owner, frozen_roots)) {
+            return Ok(ProcessAction::Unchanged);
+        }
+
+        // Stored episodes the scan did not see stay only in a
         // directory no input consumes this scan. A successful listing
-        // that shows them absent drops them.
+        // that shows them absent drops them. Episodes below a frozen
+        // root never reach this rebuild: the checks above keep the
+        // stored row untouched instead.
         let mut retained_episodes: Vec<EpisodeMetadata> = Vec::new();
         for owner in &owner_rows {
             if let MediaMetadata::Series(series) = &owner.metadata {
@@ -1037,7 +1233,8 @@ impl LibraryProcessor {
                         if !stored.file_path.is_empty()
                             && !scanned_paths.contains(stored.file_path.as_str())
                             && !retained_episodes.iter().any(|retained| retained.file_path == stored.file_path)
-                            && self.episode_path_retained(&stored.file_path, failed_paths, force_rescan)
+                            && !force_rescan
+                            && self.path_unconsumed(Path::new(&stored.file_path), false)
                         {
                             retained_episodes.push(stored.clone());
                         }
@@ -1222,7 +1419,7 @@ impl LibraryProcessor {
                     series_episodes.sort_by_key(|episode| (episode.season, episode.episode));
                 }
                 // File-backed episodes the scan did not see and no
-                // failed listing protects are absent: drop them.
+                // unconsumed directory retains are absent: drop them.
                 // Fileless resolver episodes stay.
                 series_episodes.retain(|episode| {
                     episode.file_path.is_empty()
@@ -1261,7 +1458,8 @@ impl LibraryProcessor {
         // deletes nothing and no row goes while its retained
         // episodes are unaccounted for. A row another group already
         // confirmed in this scan stays. A failed delete leaves the
-        // row in place; the next scan sees the same owners (the
+        // row in place and counts as a scan error, so the scan does
+        // not look complete; the next scan sees the same owners (the
         // unchanged shortcut needs no other owner) and retries.
         let mut superseded: Vec<String> = owner_rows
             .iter()
@@ -1284,6 +1482,7 @@ impl LibraryProcessor {
                 }
                 Err(err) => {
                     error!("Failed to delete superseded catalog entry {uuid}: {err}");
+                    claims.superseded_delete_errors += 1;
                 }
             }
         }
@@ -2682,32 +2881,36 @@ mod tests {
         assert_eq!((result.files_added, result.files_removed), (2, 0));
         assert_eq!(catalog_kinds_of(&first.get_all_entries().await), vec!["movie", "music"]);
 
-        // The whole scan root is gone: discovery fails, so an ordinary
-        // scan must not read the absence as deleted files.
+        // The whole scan root is gone: discovery fails, so the root is
+        // frozen in this scan and the absence is not read as deleted
+        // files. The scan reports the failure as an error.
         tokio::fs::remove_dir_all(media_root.path()).await.unwrap();
         let missing = processor(media_root.path());
         let result = missing.scan(false).await.expect("missing-root scan");
-        assert_eq!((result.files_scanned, result.files_removed), (0, 0));
+        assert_eq!((result.files_scanned, result.files_removed, result.errors), (0, 0, 1));
         assert_eq!(catalog_kinds_of(&missing.get_all_entries().await), vec!["movie", "music"]);
 
         // A successful empty listing still prunes the absent files.
         tokio::fs::create_dir_all(media_root.path()).await.unwrap();
         let empty = processor(media_root.path());
         let result = empty.scan(false).await.expect("empty-root scan");
-        assert_eq!((result.files_scanned, result.files_removed), (0, 2));
+        assert_eq!((result.files_scanned, result.files_removed, result.errors), (0, 2, 0));
         assert!(empty.get_all_entries().await.is_empty());
     }
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn failed_subdirectory_discovery_keeps_only_its_entries() {
+    async fn failed_listing_freezes_root_removals_until_next_clean_scan() {
         use std::os::unix::fs::PermissionsExt;
 
         let storage = tempfile::tempdir().unwrap();
         let media_root = tempfile::tempdir().unwrap();
+        let good = media_root.path().join("good");
         let bad = media_root.path().join("bad");
+        tokio::fs::create_dir_all(&good).await.unwrap();
         tokio::fs::create_dir_all(&bad).await.unwrap();
-        tokio::fs::write(media_root.path().join("Some Movie.mkv"), b"fake video").await.unwrap();
+        let movie_a = good.join("A Movie.mkv");
+        tokio::fs::write(&movie_a, b"fake video").await.unwrap();
         tokio::fs::write(bad.join("Some Song.mp3"), b"fake audio").await.unwrap();
         let make = || {
             LibraryProcessor::new(
@@ -2720,19 +2923,50 @@ mod tests {
 
         let first = make();
         assert_eq!(first.scan(false).await.expect("initial scan").files_added, 2);
+        let initial = first.get_all_entries().await;
+        let uuid_a = initial
+            .iter()
+            .find(|entry| entry.file_path == movie_a.to_string_lossy().into_owned())
+            .expect("movie A row")
+            .uuid
+            .clone();
 
+        // A is deleted in a listable subdirectory and C is new there,
+        // while the bad subdirectory cannot be listed. The failed
+        // listing freezes the whole root: A stays, C is added, the
+        // scan reports an error.
+        tokio::fs::remove_file(&movie_a).await.unwrap();
+        tokio::fs::write(good.join("C Song.mp3"), b"fake audio c").await.unwrap();
         tokio::fs::set_permissions(&bad, std::fs::Permissions::from_mode(0o000)).await.unwrap();
         if std::fs::read_dir(&bad).is_ok() {
             // Permitted to read anyway (for example as root): nothing to prove.
             tokio::fs::set_permissions(&bad, std::fs::Permissions::from_mode(0o755)).await.unwrap();
             return;
         }
-        let result = make().scan(false).await.expect("unreadable-subdir scan");
+        let frozen = make();
+        let result = frozen.scan(false).await.expect("scan with failed listing");
         tokio::fs::set_permissions(&bad, std::fs::Permissions::from_mode(0o755)).await.unwrap();
-        assert_eq!(result.files_removed, 0);
-        let entries = make().get_all_entries().await;
-        assert_eq!(catalog_kinds_of(&entries), vec!["movie", "music"]);
-        assert_eq!(entries.iter().filter(|entry| entry.file_path.contains("Some Song")).count(), 1);
+        assert_eq!((result.files_added, result.files_removed), (1, 0));
+        assert!(result.errors >= 1, "a failed listing is a scan error: {result:?}");
+        let entries = frozen.get_all_entries().await;
+        assert_eq!(catalog_kinds_of(&entries), vec!["movie", "music", "music"]);
+        assert_eq!(
+            entries
+                .iter()
+                .find(|entry| entry.file_path == movie_a.to_string_lossy().into_owned())
+                .map(|e| e.uuid.clone()),
+            Some(uuid_a.clone()),
+            "the deleted file row stays untouched under the freeze"
+        );
+        assert_eq!(entries.iter().filter(|entry| entry.file_path.contains("C Song")).count(), 1);
+
+        // The next clean scan applies the removal of A.
+        let clean = make();
+        let result = clean.scan(false).await.expect("clean scan");
+        assert_eq!((result.files_added, result.files_removed, result.errors), (0, 1, 0));
+        let entries = clean.get_all_entries().await;
+        assert_eq!(catalog_kinds_of(&entries), vec!["music", "music"]);
+        assert!(entries.iter().all(|entry| entry.uuid != uuid_a));
     }
 
     #[tokio::test]
@@ -2752,17 +2986,31 @@ mod tests {
         // mp4 starts in the audio list: the file catalogs as music.
         let audio_first = make(&["mkv"], &["mp4"]);
         audio_first.scan(false).await.expect("audio-first scan");
-        assert_eq!(catalog_kinds_of(&audio_first.get_all_entries().await), vec!["music"]);
+        let initial = audio_first.get_all_entries().await;
+        assert_eq!(catalog_kinds_of(&initial), vec!["music"]);
+        let music_uuid = initial[0].uuid.clone();
 
-        // mp4 moves to the VOD list. The file is unchanged, so only a
-        // kind-aware shortcut may rebuild it.
+        // mp4 moves to the VOD list. The fingerprint change rebuilds
+        // the root once: the music row drops and the unchanged file
+        // catalogs fresh as a movie.
         let video_now = make(&["mp4", "mkv"], &["mp3"]);
         let result = video_now.scan(false).await.expect("reclassified scan");
-        assert_eq!(result.files_updated, 1);
+        assert_eq!((result.files_added, result.files_updated, result.files_removed, result.errors), (1, 0, 1, 0));
         let entries = video_now.get_all_entries().await;
         assert_eq!(catalog_kinds_of(&entries), vec!["movie"]);
+        assert_ne!(entries[0].uuid, music_uuid);
         let MediaMetadata::Movie(movie) = &entries[0].metadata else { panic!("expected movie entry") };
         assert_eq!(movie.title, "Clip");
+        let movie_uuid = entries[0].uuid.clone();
+
+        // A second scan with unchanged config takes the fast path: no
+        // rebuild, no rewrite, same uuid.
+        let again = make(&["mp4", "mkv"], &["mp3"]);
+        let result = again.scan(false).await.expect("unchanged-config scan");
+        assert_eq!((result.files_added, result.files_updated, result.files_removed, result.errors), (0, 0, 0, 0));
+        let entries = again.get_all_entries().await;
+        assert_eq!(catalog_kinds_of(&entries), vec!["movie"]);
+        assert_eq!(entries[0].uuid, movie_uuid);
     }
 
     #[tokio::test]
@@ -2786,13 +3034,19 @@ mod tests {
 
         let video_now = make(&["mkv"], &["mp3"]);
         let result = video_now.scan(false).await.expect("reclassified scan");
-        assert_eq!(result.files_updated, 1);
+        assert_eq!((result.files_added, result.files_updated, result.files_removed, result.errors), (1, 0, 1, 0));
         let entries = video_now.get_all_entries().await;
         assert_eq!(catalog_kinds_of(&entries), vec!["series"]);
         let MediaMetadata::Series(series) = &entries[0].metadata else { panic!("expected series entry") };
         let episodes = series.episodes.as_ref().expect("series episodes");
         assert_eq!(episodes.len(), 1);
         assert_eq!(episodes[0].file_path, episode_path.to_string_lossy().into_owned());
+
+        // Unchanged config again: the fast path, no rebuild.
+        let again = make(&["mkv"], &["mp3"]);
+        let result = again.scan(false).await.expect("unchanged-config scan");
+        assert_eq!((result.files_added, result.files_updated, result.files_removed), (0, 0, 0));
+        assert_eq!(catalog_kinds_of(&again.get_all_entries().await), vec!["series"]);
     }
 
     #[tokio::test]
@@ -2817,11 +3071,11 @@ mod tests {
         audio_first.scan(false).await.expect("audio-first scan");
         assert_eq!(catalog_kinds_of(&audio_first.get_all_entries().await), vec!["music", "music"]);
 
-        // The series rebuild writes the series row; the superseded
-        // per-file music rows of all episodes must go with it.
+        // The fingerprint rebuild drops both per-file music rows and
+        // catalogs the episodes fresh as one series row.
         let video_now = make(&["mkv"], &["mp3"]);
         let result = video_now.scan(false).await.expect("reclassified scan");
-        assert_eq!(result.files_updated, 1);
+        assert_eq!((result.files_added, result.files_updated, result.files_removed, result.errors), (1, 0, 2, 0));
         let entries = video_now.get_all_entries().await;
         assert_eq!(catalog_kinds_of(&entries), vec!["series"]);
         let MediaMetadata::Series(series) = &entries[0].metadata else { panic!("expected series entry") };
@@ -2836,7 +3090,7 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn series_rebuild_keeps_episodes_below_a_failed_listing() {
+    async fn failed_listing_freezes_series_row_until_clean_scan() {
         use std::os::unix::fs::PermissionsExt;
         let storage = tempfile::tempdir().unwrap();
         let root_a = tempfile::tempdir().unwrap();
@@ -2869,10 +3123,20 @@ mod tests {
         assert_eq!(first.scan(false).await.expect("initial scan").files_added, 1);
         let initial = first.get_all_entries().await;
         assert_eq!(catalog_kinds_of(&initial), vec!["series"]);
+        let series_uuid = initial[0].uuid.clone();
         let MediaMetadata::Series(initial_series) = &initial[0].metadata else { panic!("expected series") };
-        assert_eq!(initial_series.episodes.as_ref().expect("initial episodes").len(), 2);
+        let initial_episodes = initial_series.episodes.as_ref().expect("initial episodes");
+        assert_eq!(initial_episodes.len(), 2);
+        let initial_size_a = initial_episodes
+            .iter()
+            .find(|episode| episode.file_path == episode_a.to_string_lossy().into_owned())
+            .expect("episode A row")
+            .file_size;
+        assert_eq!(initial_size_a, 16);
 
-        // A change in A rebuilds the series while B cannot be listed.
+        // A changes while B cannot be listed. Root B is frozen, so
+        // the series row stays exactly as stored: no rebuild with the
+        // new A size, no retained-episode merge.
         tokio::fs::write(&episode_a, b"fake episode one, changed and longer").await.unwrap();
         tokio::fs::set_permissions(root_b.path(), std::fs::Permissions::from_mode(0o000)).await.unwrap();
         if std::fs::read_dir(root_b.path()).is_ok() {
@@ -2880,20 +3144,43 @@ mod tests {
             tokio::fs::set_permissions(root_b.path(), std::fs::Permissions::from_mode(0o755)).await.unwrap();
             return;
         }
-        let rebuilt = make();
-        rebuilt.scan(false).await.expect("scan with failed B listing");
+        let frozen = make();
+        let result = frozen.scan(false).await.expect("scan with failed B listing");
         tokio::fs::set_permissions(root_b.path(), std::fs::Permissions::from_mode(0o755)).await.unwrap();
+        assert!(result.errors >= 1, "a failed listing is a scan error: {result:?}");
+        assert_eq!((result.files_added, result.files_updated, result.files_removed), (0, 0, 0));
 
-        let entries = rebuilt.get_all_entries().await;
+        let entries = frozen.get_all_entries().await;
         assert_eq!(catalog_kinds_of(&entries), vec!["series"]);
+        assert_eq!(entries[0].uuid, series_uuid);
         let MediaMetadata::Series(series) = &entries[0].metadata else { panic!("expected series entry") };
         let episodes = series.episodes.as_ref().expect("series episodes");
-        assert_eq!(episodes.len(), 2, "the episode below the failed listing stays in the series");
-        let mut episode_paths: Vec<&str> = episodes.iter().map(|episode| episode.file_path.as_str()).collect();
-        episode_paths.sort_unstable();
-        let mut expected = [episode_a.to_string_lossy().into_owned(), episode_b.to_string_lossy().into_owned()];
-        expected.sort();
-        assert_eq!(episode_paths, expected.iter().map(String::as_str).collect::<Vec<_>>());
+        assert_eq!(episodes.len(), 2, "both episodes stay as stored under the freeze");
+        assert_eq!(
+            episodes
+                .iter()
+                .find(|episode| episode.file_path == episode_a.to_string_lossy().into_owned())
+                .map(|e| e.file_size),
+            Some(initial_size_a),
+            "the changed episode is not written while the series is frozen"
+        );
+
+        // The next clean scan applies the change to A.
+        let clean = make();
+        let result = clean.scan(false).await.expect("clean scan");
+        assert_eq!((result.files_updated, result.errors), (1, 0));
+        let entries = clean.get_all_entries().await;
+        assert_eq!(entries[0].uuid, series_uuid);
+        let MediaMetadata::Series(series) = &entries[0].metadata else { panic!("expected series entry") };
+        let episodes = series.episodes.as_ref().expect("series episodes");
+        assert_eq!(episodes.len(), 2);
+        assert_eq!(
+            episodes
+                .iter()
+                .find(|episode| episode.file_path == episode_a.to_string_lossy().into_owned())
+                .map(|e| e.file_size),
+            Some(36)
+        );
     }
 
     #[tokio::test]
@@ -2916,8 +3203,120 @@ mod tests {
 
         let audio_now = make(&["mp4"], &["mkv"]);
         let result = audio_now.scan(false).await.expect("reclassified scan");
-        assert_eq!(result.files_updated, 1);
+        assert_eq!((result.files_added, result.files_updated, result.files_removed, result.errors), (1, 0, 1, 0));
         assert_eq!(catalog_kinds_of(&audio_now.get_all_entries().await), vec!["music"]);
+
+        // Unchanged config again: no rebuild. The fake track only
+        // rebuilds when its probe stays incomplete (ffprobe present).
+        let can_probe = FfmpegExecutor::new().check_ffprobe_availability().await;
+        let again = make(&["mp4"], &["mkv"]);
+        let result = again.scan(false).await.expect("unchanged-config scan");
+        assert_eq!((result.files_added, result.files_updated, result.files_removed), (0, usize::from(can_probe), 0));
+        assert_eq!(catalog_kinds_of(&again.get_all_entries().await), vec!["music"]);
+    }
+
+    #[tokio::test]
+    async fn content_type_change_rebuilds_the_root_once() {
+        let storage = tempfile::tempdir().unwrap();
+        let media_root = tempfile::tempdir().unwrap();
+        let episode_path = media_root.path().join("Show.S01E01.mkv");
+        tokio::fs::write(&episode_path, b"fake episode").await.unwrap();
+        let make = |content_type: LibraryContentType| {
+            let config = LibraryConfig::from(&LibraryConfigDto {
+                enabled: true,
+                supported_vod_extensions: vec!["mkv".to_string()],
+                supported_audio_extensions: vec!["mp3".to_string()],
+                scan_directories: vec![LibraryScanDirectoryDto {
+                    path: media_root.path().to_string_lossy().into_owned(),
+                    name: "media".to_string(),
+                    content_type,
+                    ..LibraryScanDirectoryDto::default()
+                }],
+                metadata: shared::model::LibraryMetadataConfigDto { fallback_to_filename: true, ..Default::default() },
+                ..LibraryConfigDto::default()
+            });
+            LibraryProcessor::new(config, None, reqwest::Client::new(), storage.path().to_str().unwrap())
+        };
+
+        // A movie directory forces the episode-named file to a movie.
+        let movie_first = make(LibraryContentType::Movie);
+        movie_first.scan(false).await.expect("movie-first scan");
+        let initial = movie_first.get_all_entries().await;
+        assert_eq!(catalog_kinds_of(&initial), vec!["movie"]);
+        let movie_uuid = initial[0].uuid.clone();
+
+        // The content_type change alters the fingerprint: the root
+        // rebuilds once and the file catalogs as a series episode.
+        let auto_now = make(LibraryContentType::Auto);
+        let result = auto_now.scan(false).await.expect("content-type scan");
+        assert_eq!((result.files_added, result.files_updated, result.files_removed, result.errors), (1, 0, 1, 0));
+        let entries = auto_now.get_all_entries().await;
+        assert_eq!(catalog_kinds_of(&entries), vec!["series"]);
+        assert_ne!(entries[0].uuid, movie_uuid);
+        let series_uuid = entries[0].uuid.clone();
+
+        // Unchanged config again: the fast path, no rebuild.
+        let again = make(LibraryContentType::Auto);
+        let result = again.scan(false).await.expect("unchanged-config scan");
+        assert_eq!((result.files_added, result.files_updated, result.files_removed), (0, 0, 0));
+        let entries = again.get_all_entries().await;
+        assert_eq!(catalog_kinds_of(&entries), vec!["series"]);
+        assert_eq!(entries[0].uuid, series_uuid);
+    }
+
+    #[tokio::test]
+    async fn first_fingerprint_on_existing_catalog_stores_without_rebuild() {
+        let storage = tempfile::tempdir().unwrap();
+        let media_root = tempfile::tempdir().unwrap();
+        let clip_path = media_root.path().join("Clip.mkv");
+        tokio::fs::write(&clip_path, b"fake clip!").await.unwrap();
+        let make = |vod: &[&str], audio: &[&str]| {
+            LibraryProcessor::new(
+                extension_config(media_root.path(), vod, audio),
+                None,
+                reqwest::Client::new(),
+                storage.path().to_str().unwrap(),
+            )
+        };
+
+        // Seed a catalog row directly, as a catalog from before
+        // stored fingerprints looks: no fingerprint file exists.
+        let processor = make(&["mkv"], &["mp3"]);
+        processor.storage.initialize().await.unwrap();
+        assert!(processor.storage.load_scan_fingerprints().await.is_empty());
+        let metadata = tokio::fs::metadata(&clip_path).await.unwrap();
+        let modified = metadata
+            .modified()
+            .ok()
+            .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+            .map_or(0, |duration| i64::try_from(duration.as_secs()).unwrap_or(0));
+        let seeded = MetadataCacheEntry::new(
+            clip_path.to_string_lossy().into_owned(),
+            metadata.len(),
+            modified,
+            MediaMetadata::Movie(crate::library::MovieMetadata::default()),
+        );
+        let seeded_uuid = seeded.uuid.clone();
+        processor.storage.store(&seeded).await.unwrap();
+
+        // The first scan only stores the fingerprint: the row stays
+        // untouched (no rebuild, same uuid, no rewrite).
+        let result = processor.scan(false).await.expect("first fingerprint scan");
+        assert_eq!((result.files_added, result.files_updated, result.files_removed, result.errors), (0, 0, 0, 0));
+        let entries = processor.get_all_entries().await;
+        assert_eq!(catalog_kinds_of(&entries), vec!["movie"]);
+        assert_eq!(entries[0].uuid, seeded_uuid);
+        let stored = processor.storage.load_scan_fingerprints().await;
+        assert_eq!(stored.len(), 1);
+        assert!(stored.contains_key(&media_root.path().to_string_lossy().into_owned()));
+
+        // From now on a list change rebuilds the root as usual.
+        let audio_now = make(&["mp4"], &["mkv"]);
+        let result = audio_now.scan(false).await.expect("reclassified scan");
+        assert_eq!((result.files_added, result.files_removed, result.errors), (1, 1, 0));
+        let entries = audio_now.get_all_entries().await;
+        assert_eq!(catalog_kinds_of(&entries), vec!["music"]);
+        assert_ne!(entries[0].uuid, seeded_uuid);
     }
 
     fn series_episode_paths(entry: &MetadataCacheEntry) -> Vec<String> {
@@ -2973,16 +3372,19 @@ mod tests {
         );
 
         // Only the first episode file changes kind (mp4 moves to the
-        // audio list). The series keeps the remaining episodes under
-        // its uuid; the track must not write that same uuid.
+        // audio list). The fingerprint change rebuilds the root: the
+        // old series row drops, the remaining episodes catalog fresh
+        // as a series and the moved file as its own track, with
+        // distinct uuids.
         let split = make(&["mkv"], &["mp3", "mp4"]);
-        split.scan(false).await.expect("split scan");
+        let result = split.scan(false).await.expect("split scan");
+        assert_eq!((result.files_added, result.files_removed, result.errors), (2, 1, 0));
         let entries = split.get_all_entries().await;
         assert_eq!(catalog_kinds_of(&entries), vec!["music", "series"]);
         let series =
             entries.iter().find(|entry| matches!(entry.metadata, MediaMetadata::Series(_))).expect("series row");
         let track = entries.iter().find(|entry| matches!(entry.metadata, MediaMetadata::Music(_))).expect("music row");
-        assert_eq!(series.uuid, series_uuid);
+        assert_ne!(series.uuid, series_uuid, "the rebuild catalogs the series fresh");
         assert_eq!(
             series_episode_paths(series),
             vec![second.to_string_lossy().into_owned(), third.to_string_lossy().into_owned()]
@@ -3027,7 +3429,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn series_reconcile_drops_failed_path_episode_once_listing_succeeds() {
+    async fn frozen_series_row_drops_absent_episode_once_listing_succeeds() {
         let storage = tempfile::tempdir().unwrap();
         let root_a = tempfile::tempdir().unwrap();
         let root_b = tempfile::tempdir().unwrap();
@@ -3059,25 +3461,30 @@ mod tests {
         first.scan(false).await.expect("initial scan");
         let initial = first.get_all_entries().await;
         assert_eq!(catalog_kinds_of(&initial), vec!["series"]);
+        let series_uuid = initial[0].uuid.clone();
         let mut both = vec![episode_a.to_string_lossy().into_owned(), episode_b.to_string_lossy().into_owned()];
         both.sort();
         assert_eq!(series_episode_paths(&initial[0]), both);
 
-        // A change in A rebuilds the series while root B is missing
-        // (failed discovery): B stays in the row.
+        // A change in A while root B is missing (failed discovery):
+        // root B is frozen and the series row stays exactly as stored.
         tokio::fs::write(&episode_a, b"fake episode one, changed and longer").await.unwrap();
         tokio::fs::remove_dir_all(root_b.path()).await.unwrap();
         let degraded = make();
-        degraded.scan(false).await.expect("scan with missing root B");
+        let result = degraded.scan(false).await.expect("scan with missing root B");
+        assert!(result.errors >= 1, "a failed listing is a scan error: {result:?}");
+        assert_eq!((result.files_added, result.files_updated, result.files_removed), (0, 0, 0));
         let kept = degraded.get_all_entries().await;
         assert_eq!(catalog_kinds_of(&kept), vec!["series"]);
+        assert_eq!(kept[0].uuid, series_uuid);
         assert_eq!(series_episode_paths(&kept[0]), both);
 
-        // The listing of B succeeds again and B is gone. A itself is
-        // unchanged, but the row must drop B and the status counts too.
+        // The listing of B succeeds again and B is gone. The clean
+        // scan drops B, applies the A change and the counts follow.
         tokio::fs::create_dir_all(root_b.path()).await.unwrap();
         let recovered = make();
-        recovered.scan(false).await.expect("scan with empty root B");
+        let result = recovered.scan(false).await.expect("scan with empty root B");
+        assert_eq!((result.files_updated, result.errors), (1, 0));
         let entries = recovered.get_all_entries().await;
         assert_eq!(catalog_kinds_of(&entries), vec!["series"]);
         assert_eq!(series_episode_paths(&entries[0]), vec![episode_a.to_string_lossy().into_owned()]);
@@ -3086,7 +3493,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn series_reconcile_merges_two_rows_and_keeps_failed_path_episodes_from_both() {
+    async fn series_reconcile_merges_two_rows_on_a_clean_scan() {
         let storage = tempfile::tempdir().unwrap();
         let main_root = tempfile::tempdir().unwrap();
         let failed_root_a = tempfile::tempdir().unwrap();
@@ -3097,8 +3504,8 @@ mod tests {
         let second_failed = failed_root_b.path().join("Show.S01E04.mkv");
         tokio::fs::write(&first_scanned, b"fake episode one").await.unwrap();
         tokio::fs::write(&second_scanned, b"fake episode two").await.unwrap();
-        tokio::fs::remove_dir_all(failed_root_a.path()).await.unwrap();
-        tokio::fs::remove_dir_all(failed_root_b.path()).await.unwrap();
+        tokio::fs::write(&first_failed, b"fake episode three").await.unwrap();
+        tokio::fs::write(&second_failed, b"fake episode four").await.unwrap();
 
         let config = LibraryConfig::from(&LibraryConfigDto {
             enabled: true,
@@ -3156,7 +3563,8 @@ mod tests {
         processor.storage.store(&row_a).await.unwrap();
         processor.storage.store(&row_b).await.unwrap();
 
-        processor.scan(false).await.expect("merging scan");
+        let result = processor.scan(false).await.expect("merging scan");
+        assert_eq!(result.errors, 0);
         let entries = processor.get_all_entries().await;
         assert_eq!(catalog_kinds_of(&entries), vec!["series"]);
         assert_ne!(entries[0].uuid, uuid_a);
@@ -3203,13 +3611,14 @@ mod tests {
         let blocked_file = catalog_dir.join(format!("{blocked_uuid}.json"));
         let blocked_content = tokio::fs::read_to_string(&blocked_file).await.unwrap();
 
-        // Block the delete of the first music row for one scan by
-        // replacing its storage file with a directory of the same
-        // name. The row is unreadable that scan, so only the retry
-        // scan below can see and remove it.
+        // Block the first music row for one scan by replacing its
+        // storage file with a directory of the same name. The row is
+        // unreadable that scan, so the rebuild cannot drop it; only
+        // the retry scan below can see and remove it.
         tokio::fs::remove_file(&blocked_file).await.unwrap();
         tokio::fs::create_dir(&blocked_file).await.unwrap();
-        make(&["mkv"], &["mp3"]).scan(false).await.expect("scan with blocked delete");
+        let blocked_result = make(&["mkv"], &["mp3"]).scan(false).await.expect("scan with blocked delete");
+        assert_eq!((blocked_result.files_added, blocked_result.files_removed, blocked_result.errors), (1, 1, 0));
         let after_blocked = make(&["mkv"], &["mp3"]);
         let entries = after_blocked.get_all_entries().await;
         assert_eq!(catalog_kinds_of(&entries), vec!["series"]);
@@ -3217,6 +3626,8 @@ mod tests {
 
         tokio::fs::remove_dir(&blocked_file).await.unwrap();
         tokio::fs::write(&blocked_file, blocked_content).await.unwrap();
+        // The retry scan sees the hidden music row as a per-file row
+        // of the series group and removes it as superseded.
         let retry = make(&["mkv"], &["mp3"]);
         let result = retry.scan(false).await.expect("retry scan");
         assert_eq!(result.files_updated, 1);
@@ -3224,6 +3635,124 @@ mod tests {
         assert_eq!(catalog_kinds_of(&entries), vec!["series"]);
         assert_eq!(entries.iter().filter(|entry| entry.uuid == blocked_uuid).count(), 0);
         assert_eq!(series_episode_paths(&entries[0]).len(), 2);
+    }
+
+    #[tokio::test]
+    async fn fingerprint_rebuild_failed_drop_counts_as_scan_error_and_retries() {
+        let storage = tempfile::tempdir().unwrap();
+        let media_root = tempfile::tempdir().unwrap();
+        let first = media_root.path().join("Show.S01E01.mkv");
+        let second = media_root.path().join("Show.S01E02.mkv");
+        tokio::fs::write(&first, b"fake episode one").await.unwrap();
+        tokio::fs::write(&second, b"fake episode two is longer").await.unwrap();
+        let make = |vod: &[&str], audio: &[&str]| {
+            LibraryProcessor::new(
+                extension_config(media_root.path(), vod, audio),
+                None,
+                reqwest::Client::new(),
+                storage.path().to_str().unwrap(),
+            )
+        };
+
+        let audio_first = make(&["mp4"], &["mkv"]);
+        audio_first.scan(false).await.expect("audio-first scan");
+        let music_rows = audio_first.get_all_entries().await;
+        assert_eq!(catalog_kinds_of(&music_rows), vec!["music", "music"]);
+        let blocked_uuid = music_rows
+            .iter()
+            .find(|entry| entry.file_path == first.to_string_lossy().into_owned())
+            .expect("first music row")
+            .uuid
+            .clone();
+
+        // Fail the rebuild drop of one music row once, after the
+        // scan loaded it: the delete runs, the row stays, the scan
+        // reports the failure instead of looking complete, and the
+        // fingerprint stays held so the next scan rebuilds again.
+        let processor = make(&["mkv"], &["mp3"]);
+        let attempts = processor.storage.fail_next_delete(&blocked_uuid);
+        let result = processor.scan(false).await.expect("scan with a failed rebuild drop");
+        assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 1, "the rebuild drop was attempted");
+        assert_eq!(result.errors, 1, "a failed rebuild drop is a scan error");
+        assert_eq!(result.files_removed, 1, "the other music row dropped");
+        let entries = processor.get_all_entries().await;
+        let mut kinds = catalog_kinds_of(&entries);
+        kinds.sort_unstable();
+        assert_eq!(kinds, vec!["music", "series"]);
+        assert_eq!(
+            entries.iter().filter(|entry| entry.uuid == blocked_uuid).count(),
+            1,
+            "the row whose delete failed remains in the catalog"
+        );
+        let series_row =
+            entries.iter().find(|entry| matches!(entry.metadata, MediaMetadata::Series(_))).expect("series row");
+        assert_eq!(series_episode_paths(series_row).len(), 2);
+
+        // The fingerprint stayed held, so the next scan rebuilds the
+        // root again and removes the row.
+        let retry = make(&["mkv"], &["mp3"]);
+        let result = retry.scan(false).await.expect("retry scan");
+        assert_eq!((result.files_added, result.errors), (1, 0));
+        let entries = retry.get_all_entries().await;
+        assert_eq!(catalog_kinds_of(&entries), vec!["series"]);
+        assert_eq!(entries.iter().filter(|entry| entry.uuid == blocked_uuid).count(), 0);
+        assert_eq!(series_episode_paths(&entries[0]).len(), 2);
+    }
+
+    #[test]
+    fn path_owner_index_registers_every_owner_per_path_once() {
+        let episode = |season: u32, number: u32, path: &str| EpisodeMetadata {
+            season,
+            episode: number,
+            file_path: path.to_string(),
+            ..EpisodeMetadata::default()
+        };
+        let series_row = MetadataCacheEntry::new(
+            "show/ep1.mkv".to_string(),
+            0,
+            0,
+            MediaMetadata::Series(SeriesMetadata {
+                episodes: Some(vec![episode(1, 1, "show/ep1.mkv"), episode(1, 2, "show/ep2.mkv")]),
+                ..SeriesMetadata::default()
+            }),
+        );
+        let music_row =
+            MetadataCacheEntry::new("show/ep1.mkv".to_string(), 0, 0, MediaMetadata::Music(MusicMetadata::default()));
+        let movie_row = MetadataCacheEntry::new(
+            "other/movie.mkv".to_string(),
+            0,
+            0,
+            MediaMetadata::Movie(crate::library::metadata::MovieMetadata::default()),
+        );
+        let second_series_row = MetadataCacheEntry::new(
+            "show/ep1.mkv".to_string(),
+            0,
+            0,
+            MediaMetadata::Series(SeriesMetadata { episodes: Some(Vec::new()), ..SeriesMetadata::default() }),
+        );
+        let entries = vec![series_row, music_row, movie_row, second_series_row];
+        let index = PathOwnerIndex::build(&entries);
+        let uuids_for =
+            |keys: &[&str]| index.entries_for(keys).iter().map(|entry| entry.uuid.clone()).collect::<Vec<String>>();
+
+        // The first episode path has three owners: the series row
+        // keyed by it, a per-file row, and a second series row.
+        assert_eq!(
+            uuids_for(&["show/ep1.mkv"]),
+            vec![entries[0].uuid.clone(), entries[1].uuid.clone(), entries[3].uuid.clone()]
+        );
+        // The second episode path reaches only the series row, via
+        // its stored episode path.
+        assert_eq!(uuids_for(&["show/ep2.mkv"]), vec![entries[0].uuid.clone()]);
+        // Repeated and overlapping keys return each owner once, in
+        // snapshot order.
+        assert_eq!(
+            uuids_for(&["show/ep2.mkv", "show/ep1.mkv", "show/ep2.mkv"]),
+            vec![entries[0].uuid.clone(), entries[1].uuid.clone(), entries[3].uuid.clone()]
+        );
+        assert_eq!(uuids_for(&["other/movie.mkv"]), vec![entries[2].uuid.clone()]);
+        assert!(index.entries_for(&["missing.mkv"]).is_empty());
+        assert!(index.entries_for(&[]).is_empty());
     }
 
     #[test]
