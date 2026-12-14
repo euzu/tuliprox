@@ -676,6 +676,28 @@ impl MusicViewCache {
         }
     }
 
+    /// Caches one built view unless a strictly newer pair already
+    /// sits in the cache. A late build for an older index or
+    /// catalog must not replace the newer view, and must not stamp
+    /// stale data with the newest revision either. Returns the
+    /// view the caller serves.
+    fn insert_view(
+        &self,
+        target: &str,
+        index: Arc<MusicIndex>,
+        set: Arc<TargetMusicSet>,
+        view: Arc<MusicView>,
+    ) -> Arc<MusicView> {
+        let mut entries = self.entries.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(existing) = entries.get(target) {
+            if existing.index.built_at_ms() > index.built_at_ms() || existing.set.stamp_ms() > set.stamp_ms() {
+                return Arc::clone(&existing.view);
+            }
+        }
+        entries.insert(target.to_string(), CachedView { index, set, view: Arc::clone(&view) });
+        view
+    }
+
     /// The next revision for a changed (index, catalog) pair:
     /// strictly above every revision assigned so far and covering
     /// both input stamps, so neither side can mask the other.
@@ -703,11 +725,7 @@ impl MusicViewCache {
         }
         let revision = self.next_revision(&index, &set);
         let view = MusicView::build_with_revision(Arc::clone(&index), Arc::clone(&set), revision);
-        self.entries
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(target.to_string(), CachedView { index, set, view: Arc::clone(&view) });
-        view
+        self.insert_view(target, index, set, view)
     }
 
     /// The view for one target without blocking an async worker:
@@ -744,11 +762,7 @@ impl MusicViewCache {
                 MusicView::build_with_revision(Arc::clone(&stored_index), Arc::clone(&stored_set), revision)
             }
         };
-        self.entries
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(target.to_string(), CachedView { index: stored_index, set: stored_set, view: Arc::clone(&view) });
-        view
+        self.insert_view(target, stored_index, stored_set, view)
     }
 
     /// The view of a request without a user: every catalog list and
@@ -1275,6 +1289,33 @@ mod tests {
         );
         let again = cache.get_or_build("t", Arc::clone(&second_index), Arc::clone(&set));
         assert_eq!(again.last_modified_ms(), second.last_modified_ms(), "the same pair keeps its stamp");
+    }
+
+    #[tokio::test]
+    async fn async_cache_keeps_the_newer_view_when_an_older_pair_arrives_late() {
+        let index_old = fixture_index();
+        let index_new = fixture_index();
+        let set_old = Arc::new(TargetMusicSet::new_stamped([track_id(&index_old, "One")], 1000));
+        let set_new =
+            Arc::new(TargetMusicSet::new_stamped([track_id(&index_new, "One"), track_id(&index_new, "Four")], 2000));
+        let cache = MusicViewCache::new();
+        let view_new = cache.get_or_build_async("t", Arc::clone(&index_new), Arc::clone(&set_new)).await;
+        assert_eq!(view_new.visible_track_count(), 2);
+        let late = cache.get_or_build_async("t", index_old, set_old).await;
+        assert!(Arc::ptr_eq(&late, &view_new), "an older pair must not replace the newer cached view");
+        assert_eq!(late.visible_track_count(), 2, "the late caller sees the newer catalog");
+        let again = cache.get_or_build_async("t", Arc::clone(&index_new), Arc::clone(&set_new)).await;
+        assert!(Arc::ptr_eq(&again, &view_new), "the newer view stays cached");
+        assert_eq!(again.last_modified_ms(), view_new.last_modified_ms(), "the newer revision stands");
+
+        let sync_cache = MusicViewCache::new();
+        let sync_new = sync_cache.get_or_build("t", Arc::clone(&index_new), Arc::clone(&set_new));
+        let sync_late = sync_cache.get_or_build(
+            "t",
+            fixture_index(),
+            Arc::new(TargetMusicSet::new_stamped([track_id(&index_new, "One")], 1000)),
+        );
+        assert!(Arc::ptr_eq(&sync_late, &sync_new), "the synchronous cache keeps the newer view too");
     }
 
     #[test]

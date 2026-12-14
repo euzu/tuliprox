@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+- **Music account recreation, api-proxy reloads and scrobble retries keep per-user state exact.** A disk listing scan that races deleting and
+  recreating a music account no longer lands in the listing cache or serves the earlier account's playlists under the recreated name. An api-proxy
+  hot reload now clears the state of an added user before publishing the config and retires removed users after it, so a newly added account cannot
+  read a same-named earlier account's stars, playlists or tokens, and a write made right after publication cannot be wiped by the reload. Reads and
+  updates that race a retirement now fail as retired instead of landing on the retired entry, calls for a retired name no longer leave an unloaded
+  entry behind, and a pending-delete retry finishes only the delete generation it started, never a newer failed retirement or creation. A late music
+  view build for an older index or catalog no longer replaces the newer cached view or stamps stale data as the newest revision. `POST
+  /api/v1/config/main` now resolves `${env:...}` references in an incoming scan directory name and path before it checks the persisted inputs, and
+  `GET /api/v1/config` returns `library_directories` with web auth disabled as well as with `SourceRead`. Each scrobble provider now caps its retry
+  queue at the channel capacity and drops further retries with a rate-limited warning, so a failing provider can no longer grow the retry heap
+  without bound.
+
 - **Last.fm credentials, duplicate music passwords, sequential config saves and music catalog caching stay exact.**
   `GET /api/v1/config` now masks a literal `subsonic.scrobbling.lastfm` key and secret and keeps `${env:...}`
   references visible as written, so a config save can no longer copy a resolved secret into `config.yml` or

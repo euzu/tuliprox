@@ -360,6 +360,40 @@ struct CachedDiskSnapshot {
 /// deletion for a removed account keeps the tombstone.
 struct PendingDelete {
     lift_tombstone: bool,
+    generation: u64,
+}
+
+/// One point where a test parks one user's call until it releases
+/// the hold. Test builds only.
+#[cfg(test)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum TestGatePoint {
+    /// Inside the first state load of one user.
+    Load,
+    /// In `read` and `update`, after loading and before the data lock.
+    BeforeDataLock,
+    /// In the pending-delete retry, after the files went away and
+    /// before the delete finishes.
+    BeforeRetryFinish,
+}
+
+/// A test hold on one user at one gate point. The call that reaches
+/// the gate counts itself in `entered` and waits for `release`.
+#[cfg(test)]
+pub struct TestLoadHold {
+    username: String,
+    point: TestGatePoint,
+    entered: AtomicU64,
+    released: tokio::sync::watch::Sender<bool>,
+}
+
+#[cfg(test)]
+impl TestLoadHold {
+    /// How many calls reached the gate so far.
+    pub fn entered_count(&self) -> u64 { self.entered.load(Ordering::SeqCst) }
+
+    /// Lets every parked call continue.
+    pub fn release(&self) { let _ = self.released.send(true); }
 }
 
 /// The per-user state store behind `AppState`. The store is bound to
@@ -375,11 +409,15 @@ pub struct SubsonicUserState {
     shutdown: Option<CancellationToken>,
     disk_cache: Mutex<HashMap<PathBuf, CachedDiskSnapshot>>,
     disk_listing_cache: DiskListingCache,
+    disk_listing_generation: AtomicU64,
     disk_reads: AtomicU64,
     epochs: Mutex<HashMap<String, u64>>,
     tombstones: Mutex<HashSet<String>>,
     pending_deletes: Mutex<HashMap<String, PendingDelete>>,
+    pending_delete_generation: AtomicU64,
     lastfm_attempts: AtomicU64,
+    #[cfg(test)]
+    test_load_hold: Mutex<Option<Arc<TestLoadHold>>>,
 }
 
 impl SubsonicUserState {
@@ -395,11 +433,15 @@ impl SubsonicUserState {
             shutdown: None,
             disk_cache: Mutex::new(HashMap::new()),
             disk_listing_cache: Mutex::new(None),
+            disk_listing_generation: AtomicU64::new(0),
             disk_reads: AtomicU64::new(0),
             epochs: Mutex::new(HashMap::new()),
             tombstones: Mutex::new(HashSet::new()),
             pending_deletes: Mutex::new(HashMap::new()),
+            pending_delete_generation: AtomicU64::new(0),
             lastfm_attempts: AtomicU64::new(u64::try_from(now_ms()).unwrap_or(0)),
+            #[cfg(test)]
+            test_load_hold: Mutex::new(None),
         }
     }
 
@@ -415,11 +457,15 @@ impl SubsonicUserState {
             shutdown,
             disk_cache: Mutex::new(HashMap::new()),
             disk_listing_cache: Mutex::new(None),
+            disk_listing_generation: AtomicU64::new(0),
             disk_reads: AtomicU64::new(0),
             epochs: Mutex::new(HashMap::new()),
             tombstones: Mutex::new(HashSet::new()),
             pending_deletes: Mutex::new(HashMap::new()),
+            pending_delete_generation: AtomicU64::new(0),
             lastfm_attempts: AtomicU64::new(u64::try_from(now_ms()).unwrap_or(0)),
+            #[cfg(test)]
+            test_load_hold: Mutex::new(None),
         };
         Arc::new(store)
     }
@@ -466,17 +512,42 @@ impl SubsonicUserState {
         }
     }
 
+    /// Clears the cached disk listing and fences every scan that
+    /// started before the clear. The generation bump and the clear
+    /// share the cache lock with the store of a finished scan, so a
+    /// stale scan never lands in the cache.
+    fn invalidate_disk_listing(&self) {
+        let mut cache = lock(&self.disk_listing_cache);
+        *cache = None;
+        self.disk_listing_generation.fetch_add(1, Ordering::SeqCst);
+    }
+
     /// Finishes one successful delete: the entry and the pending
     /// marker go, the caches clear, and a new user's tombstone
-    /// lifts. A removed account keeps its tombstone.
-    fn finish_pending_delete(&self, username: &str, lift_tombstone: bool, entry: Option<&Arc<UserEntry>>) {
+    /// lifts. A removed account keeps its tombstone. Only the
+    /// delete that owns the current marker finishes it; a newer
+    /// pending delete from a later retirement or creation stays
+    /// untouched for its own finish.
+    fn finish_pending_delete(
+        &self,
+        username: &str,
+        lift_tombstone: bool,
+        entry: Option<&Arc<UserEntry>>,
+        generation: u64,
+    ) {
+        {
+            let mut pending = lock(&self.pending_deletes);
+            if pending.get(username).is_none_or(|delete| delete.generation != generation) {
+                return;
+            }
+            pending.remove(username);
+        }
         self.drop_deleted_entry(username, entry);
-        lock(&self.pending_deletes).remove(username);
         if lift_tombstone {
             lock(&self.tombstones).remove(username);
         }
         lock(&self.disk_cache).remove(&self.user_path(username));
-        *lock(&self.disk_listing_cache) = None;
+        self.invalidate_disk_listing();
     }
 
     /// Deletes the state files of one user. No std lock is held
@@ -494,25 +565,23 @@ impl SubsonicUserState {
     /// Retries every pending delete once, in name order. A failure
     /// logs a warning and keeps the pending marker for the next scan.
     async fn retry_pending_deletes(&self) {
-        let pending: Vec<(String, bool)> = {
+        let pending: Vec<(String, bool, u64)> = {
             let pending = lock(&self.pending_deletes);
-            let mut pending: Vec<(String, bool)> =
-                pending.iter().map(|(name, delete)| (name.clone(), delete.lift_tombstone)).collect();
+            let mut pending: Vec<(String, bool, u64)> =
+                pending.iter().map(|(name, delete)| (name.clone(), delete.lift_tombstone, delete.generation)).collect();
             pending.sort();
             pending
         };
-        for (username, lift_tombstone) in pending {
+        for (username, lift_tombstone, generation) in pending {
             let entry = lock(&self.users).get(&username).cloned();
             match self.delete_state_files(&username, entry.as_ref()).await {
                 Ok(()) => {
-                    // A later prepare or retire owns the marker when
-                    // its intent differs; leave that delete to run.
-                    let still_pending = lock(&self.pending_deletes)
-                        .get(&username)
-                        .is_some_and(|delete| delete.lift_tombstone == lift_tombstone);
-                    if still_pending {
-                        self.finish_pending_delete(&username, lift_tombstone, entry.as_ref());
-                    }
+                    #[cfg(test)]
+                    self.test_gate(&username, TestGatePoint::BeforeRetryFinish).await;
+                    // The finish rechecks the generation under the
+                    // marker lock. A later prepare or retire owns a
+                    // newer marker and completes its own delete.
+                    self.finish_pending_delete(&username, lift_tombstone, entry.as_ref(), generation);
                 }
                 Err(err) => log::warn!("could not delete music state of user {username}: {err}"),
             }
@@ -526,7 +595,8 @@ impl SubsonicUserState {
     /// the tombstone once the files are gone.
     pub async fn prepare_new_user(&self, username: &str) -> Result<(), UserStateError> {
         lock(&self.tombstones).insert(username.to_string());
-        lock(&self.pending_deletes).insert(username.to_string(), PendingDelete { lift_tombstone: true });
+        let generation = self.next_pending_generation();
+        lock(&self.pending_deletes).insert(username.to_string(), PendingDelete { lift_tombstone: true, generation });
         let entry = lock(&self.users).get(username).cloned();
         if let Some(entry) = &entry {
             entry.retired.store(true, Ordering::SeqCst);
@@ -534,9 +604,9 @@ impl SubsonicUserState {
         }
         let path = self.user_path(username);
         lock(&self.disk_cache).remove(&path);
-        *lock(&self.disk_listing_cache) = None;
+        self.invalidate_disk_listing();
         self.delete_state_files(username, entry.as_ref()).await?;
-        self.finish_pending_delete(username, true, entry.as_ref());
+        self.finish_pending_delete(username, true, entry.as_ref(), generation);
         Ok(())
     }
 
@@ -552,17 +622,59 @@ impl SubsonicUserState {
         }
     }
 
+    /// The generation of one new pending delete. A finish may only
+    /// complete the delete whose generation it captured, never a
+    /// newer delete of a later retirement or creation.
+    fn next_pending_generation(&self) -> u64 {
+        loop {
+            let generation = self.pending_delete_generation.fetch_add(1, Ordering::SeqCst).wrapping_add(1);
+            if generation != 0 {
+                return generation;
+            }
+        }
+    }
+
+    /// Arms one test hold: from now on, calls of `username` park at
+    /// `point` until the returned hold releases them. Test builds only.
+    #[cfg(test)]
+    pub fn arm_test_hold(&self, username: &str, point: TestGatePoint) -> Arc<TestLoadHold> {
+        let (released, _) = tokio::sync::watch::channel(false);
+        let hold =
+            Arc::new(TestLoadHold { username: username.to_string(), point, entered: AtomicU64::new(0), released });
+        *lock(&self.test_load_hold) = Some(Arc::clone(&hold));
+        hold
+    }
+
+    /// Parks the caller at an armed test gate for this user and
+    /// point. Without an armed hold this returns at once.
+    #[cfg(test)]
+    async fn test_gate(&self, username: &str, point: TestGatePoint) {
+        let hold = {
+            let armed = lock(&self.test_load_hold);
+            armed.as_ref().filter(|hold| hold.username == username && hold.point == point).map(Arc::clone)
+        };
+        let Some(hold) = hold else { return };
+        hold.entered.fetch_add(1, Ordering::SeqCst);
+        let mut released = hold.released.subscribe();
+        let _ = released.wait_for(|value| *value).await;
+    }
+
     /// Starts a new `Last.fm` authorization attempt of one user and
     /// returns its number. Any token bound to an older attempt stops
     /// committing from here on.
     pub async fn begin_lastfm_auth(&self, username: &str) -> Result<(u64, u64), UserStateError> {
-        self.update(username, |data| {
-            let attempt = self.next_lastfm_attempt();
-            let epoch = self.epoch(username);
-            data.lastfm_auth_attempt = attempt;
-            Ok((attempt, epoch))
-        })
-        .await
+        // The epoch captured here fences the commit: a retirement
+        // and recreation in between answers Stale instead of
+        // binding the attempt to the new incarnation.
+        let epoch = self.epoch(username);
+        let attempt = self
+            .update_if_epoch(username, epoch, |data| {
+                let attempt = self.next_lastfm_attempt();
+                data.lastfm_auth_attempt = attempt;
+                Ok(attempt)
+            })
+            .await?;
+        Ok((attempt, epoch))
     }
 
     /// Stores one pending `Last.fm` authorization under its token,
@@ -585,6 +697,27 @@ impl SubsonicUserState {
     fn entry_for(&self, username: &str) -> Arc<UserEntry> {
         let mut users = lock(&self.users);
         users.entry(username.to_string()).or_insert_with(|| Arc::new(UserEntry::new())).clone()
+    }
+
+    /// The entry of one user, unless the user is retired. The
+    /// tombstone check runs before the entry lookup, so querying a
+    /// retired name never inserts an unloaded entry that no later
+    /// retirement removes again.
+    fn entry_for_active(&self, username: &str) -> Result<Arc<UserEntry>, UserStateError> {
+        if self.is_tombstoned(username) {
+            return Err(UserStateError::Retired);
+        }
+        let entry = self.entry_for(username);
+        if self.is_tombstoned(username) {
+            // Retired while the entry was looked up. Drop a fresh
+            // entry that never loaded; a loaded or retired entry
+            // stays for the pending delete that owns it.
+            if !entry.loaded.load(Ordering::SeqCst) && !entry.retired.load(Ordering::SeqCst) {
+                self.drop_deleted_entry(username, Some(&entry));
+            }
+            return Err(UserStateError::Retired);
+        }
+        Ok(entry)
     }
 
     /// The usernames with state loaded or created so far, sorted.
@@ -620,15 +753,16 @@ impl SubsonicUserState {
         lock(&self.now_playing).retain(|entry| entry.username != username);
         let path = self.user_path(username);
         lock(&self.disk_cache).remove(&path);
-        *lock(&self.disk_listing_cache) = None;
-        lock(&self.pending_deletes).insert(username.to_string(), PendingDelete { lift_tombstone: false });
+        self.invalidate_disk_listing();
+        let generation = self.next_pending_generation();
+        lock(&self.pending_deletes).insert(username.to_string(), PendingDelete { lift_tombstone: false, generation });
         let entry = lock(&self.users).get(username).cloned();
         if let Some(entry) = &entry {
             entry.retired.store(true, Ordering::SeqCst);
             entry.flush_generation.fetch_add(1, Ordering::SeqCst);
         }
         self.delete_state_files(username, entry.as_ref()).await?;
-        self.finish_pending_delete(username, false, entry.as_ref());
+        self.finish_pending_delete(username, false, entry.as_ref(), generation);
         Ok(())
     }
 
@@ -641,6 +775,8 @@ impl SubsonicUserState {
         if entry.loaded.load(Ordering::SeqCst) {
             return Ok(());
         }
+        #[cfg(test)]
+        self.test_gate(username, TestGatePoint::Load).await;
         let _guard = entry.write_lock.lock().await;
         if entry.loaded.load(Ordering::SeqCst) {
             return Ok(());
@@ -691,15 +827,14 @@ impl SubsonicUserState {
     /// Reads the state of one user through a synchronous closure. The
     /// closure runs under the per-user lock and must not await.
     pub async fn read<T>(&self, username: &str, apply: impl FnOnce(&UserStateData) -> T) -> Result<T, UserStateError> {
-        let entry = self.entry_for(username);
-        if self.is_tombstoned(username) {
-            return Err(UserStateError::Retired);
-        }
+        let entry = self.entry_for_active(username)?;
         self.ensure_loaded(&entry, username).await?;
+        #[cfg(test)]
+        self.test_gate(username, TestGatePoint::BeforeDataLock).await;
+        let data = lock(&entry.data);
         if entry.retired.load(Ordering::SeqCst) || self.is_tombstoned(username) {
             return Err(UserStateError::Retired);
         }
-        let data = lock(&entry.data);
         Ok(apply(&data))
     }
 
@@ -713,10 +848,7 @@ impl SubsonicUserState {
         epoch: u64,
         apply: impl FnOnce(&UserStateData) -> T,
     ) -> Result<Option<T>, UserStateError> {
-        let entry = self.entry_for(username);
-        if self.is_tombstoned(username) {
-            return Err(UserStateError::Retired);
-        }
+        let entry = self.entry_for_active(username)?;
         self.ensure_loaded(&entry, username).await?;
         let data = lock(&entry.data);
         if entry.retired.load(Ordering::SeqCst) || self.is_tombstoned(username) || self.epoch(username) != epoch {
@@ -746,21 +878,21 @@ impl SubsonicUserState {
         username: &str,
         apply: impl FnOnce(&mut UserStateData) -> Result<T, UserStateError>,
     ) -> Result<T, UserStateError> {
-        let entry = self.entry_for(username);
-        if self.is_tombstoned(username) {
-            return Err(UserStateError::Retired);
-        }
+        let entry = self.entry_for_active(username)?;
         self.ensure_loaded(&entry, username).await?;
-        if entry.retired.load(Ordering::SeqCst) || self.is_tombstoned(username) {
-            return Err(UserStateError::Retired);
-        }
+        #[cfg(test)]
+        self.test_gate(username, TestGatePoint::BeforeDataLock).await;
         let result = {
             let mut data = lock(&entry.data);
-            let result = apply(&mut data);
-            if result.is_ok() {
-                commit_version(&mut data, &entry);
+            if entry.retired.load(Ordering::SeqCst) || self.is_tombstoned(username) {
+                Err(UserStateError::Retired)
+            } else {
+                let result = apply(&mut data);
+                if result.is_ok() {
+                    commit_version(&mut data, &entry);
+                }
+                result
             }
-            result
         };
         if result.is_ok() {
             self.schedule_flush(&entry, username);
@@ -778,10 +910,7 @@ impl SubsonicUserState {
         epoch: u64,
         apply: impl FnOnce(&mut UserStateData) -> Result<T, UserStateError>,
     ) -> Result<T, UserStateError> {
-        let entry = self.entry_for(username);
-        if self.is_tombstoned(username) {
-            return Err(UserStateError::Retired);
-        }
+        let entry = self.entry_for_active(username)?;
         self.ensure_loaded(&entry, username).await?;
         let result = {
             let mut data = lock(&entry.data);
@@ -812,7 +941,7 @@ impl SubsonicUserState {
     /// the write lock is recaptured and retried, up to three
     /// attempts, unless a newer snapshot is already persisted.
     pub async fn flush_user(&self, username: &str) -> Result<(), UserStateError> {
-        let entry = self.entry_for(username);
+        let entry = self.entry_for_active(username)?;
         for _ in 0..3 {
             if self.is_tombstoned(username) {
                 return Err(UserStateError::Retired);
@@ -988,19 +1117,31 @@ impl SubsonicUserState {
 
     /// The disk listing, reused while it is younger than the listing
     /// TTL. A lookup for an unknown playlist id must not rescan the
-    /// state directory on every request.
+    /// state directory on every request. A retirement or recreation
+    /// during a scan fences the scan result: it neither lands in
+    /// the cache nor goes back to this caller; the call scans again.
     pub async fn disk_snapshots_cached(&self) -> Vec<(String, UserStateData)> {
-        {
-            let cache = lock(&self.disk_listing_cache);
-            if let Some((cached_at, listing)) = cache.as_ref() {
-                if cached_at.elapsed() < DISK_LISTING_TTL {
-                    return listing.clone();
+        loop {
+            {
+                let cache = lock(&self.disk_listing_cache);
+                if let Some((cached_at, listing)) = cache.as_ref() {
+                    if cached_at.elapsed() < DISK_LISTING_TTL {
+                        return listing.clone();
+                    }
                 }
             }
+            let generation = self.disk_listing_generation.load(Ordering::SeqCst);
+            let listing = self.disk_snapshots().await;
+            // The generation check and the store share the cache
+            // lock with the clear in `invalidate_disk_listing`, so
+            // a scan from before a retirement or recreation can
+            // never slip its stale listing into the cache.
+            let mut cache = lock(&self.disk_listing_cache);
+            if self.disk_listing_generation.load(Ordering::SeqCst) == generation {
+                *cache = Some((tokio::time::Instant::now(), listing.clone()));
+                return listing;
+            }
         }
-        let listing = self.disk_snapshots().await;
-        *lock(&self.disk_listing_cache) = Some((tokio::time::Instant::now(), listing.clone()));
-        listing
     }
 
     /// The owner and playlist of one id, searched in the loaded
@@ -1684,6 +1825,245 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn disk_listing_scan_racing_retire_and_recreate_serves_no_stale_owner() {
+        use std::future::Future as _;
+        let dir = TempDir::new().expect("temp dir");
+        let store = test_store(dir.path());
+        let users_dir = dir.path().join("subsonic").join("users");
+        std::fs::create_dir_all(&users_dir).expect("users dir");
+        let write_state = |username: &str, data: UserStateData| {
+            let stem = hex::encode(blake3::hash(username.as_bytes()).as_bytes());
+            std::fs::write(users_dir.join(format!("{stem}.json")), serde_json::to_vec(&data).expect("state json"))
+                .expect("state file");
+        };
+        for index in 0..31 {
+            let name = format!("ghost{index}");
+            write_state(
+                &name,
+                UserStateData {
+                    username: name.clone(),
+                    version: 1,
+                    playlists: vec![super::PlaylistData {
+                        id: format!("pl-{name}"),
+                        name: "Ghost Mix".to_string(),
+                        comment: None,
+                        public: true,
+                        created_ms: 1,
+                        changed_ms: 2,
+                        entries: Vec::new(),
+                    }],
+                    ..Default::default()
+                },
+            );
+        }
+        write_state("dummy", UserStateData { username: "dummy".to_string(), version: 1, ..Default::default() });
+        // Start the listing scan and pause it while it reads, then
+        // retire and recreate every ghost owner. The scan resumes
+        // with reads from before the recreation.
+        let mut scan = std::pin::pin!(store.disk_snapshots_cached());
+        let waker = std::task::Waker::noop();
+        let mut context = std::task::Context::from_waker(waker);
+        let mut finished = None;
+        for _ in 0..100_000 {
+            if let std::task::Poll::Ready(listing) = scan.as_mut().poll(&mut context) {
+                finished = Some(listing);
+                break;
+            }
+            if store.disk_read_count() >= 31 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        for index in 0..31 {
+            let name = format!("ghost{index}");
+            store.retire_user(&name).await.expect("retire ghost");
+            store.prepare_new_user(&name).await.expect("recreate ghost");
+        }
+        if finished.is_none() {
+            for _ in 0..100_000 {
+                if let std::task::Poll::Ready(listing) = scan.as_mut().poll(&mut context) {
+                    finished = Some(listing);
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        }
+        let listing = finished.expect("scan finishes");
+        let names: Vec<&str> = listing.iter().map(|(name, _)| name.as_str()).collect();
+        assert_eq!(names, ["dummy"], "scan result serves no recreated owner");
+        let cached = store.disk_snapshots_cached().await;
+        let names: Vec<&str> = cached.iter().map(|(name, _)| name.as_str()).collect();
+        assert_eq!(names, ["dummy"], "cached listing serves no recreated owner");
+    }
+
+    #[tokio::test]
+    async fn retired_user_calls_leave_no_entry_behind() {
+        let dir = TempDir::new().expect("temp dir");
+        let store = test_store(dir.path());
+        store
+            .update("alice", |data| {
+                data.starred.insert("song-1".to_string(), 100);
+                Ok(())
+            })
+            .await
+            .expect("commit");
+        store.flush_user("alice").await.expect("flush");
+        store.retire_user("alice").await.expect("retire");
+        let has_entry = |store: &SubsonicUserState| store.users.lock().expect("users lock").contains_key("alice");
+        assert!(!has_entry(&store), "retire drops the entry");
+        assert!(matches!(store.snapshot("alice").await, Err(UserStateError::Retired)), "snapshot retired");
+        assert!(!has_entry(&store), "snapshot leaves no zombie entry");
+        assert!(matches!(store.read("alice", |_| ()).await, Err(UserStateError::Retired)), "read retired");
+        assert!(!has_entry(&store), "read leaves no zombie entry");
+        assert!(matches!(store.update("alice", |_| Ok(())).await, Err(UserStateError::Retired)), "update retired");
+        assert!(!has_entry(&store), "update leaves no zombie entry");
+        assert!(matches!(store.flush_user("alice").await, Err(UserStateError::Retired)), "flush retired");
+        assert!(!has_entry(&store), "flush leaves no zombie entry");
+        assert!(
+            matches!(store.read_if_epoch("alice", 0, |_| ()).await, Err(UserStateError::Retired)),
+            "read_if_epoch retired"
+        );
+        assert!(!has_entry(&store), "read_if_epoch leaves no zombie entry");
+        assert!(
+            matches!(store.update_if_epoch("alice", 0, |_| Ok(())).await, Err(UserStateError::Retired)),
+            "update_if_epoch retired"
+        );
+        assert!(!has_entry(&store), "update_if_epoch leaves no zombie entry");
+    }
+
+    #[tokio::test]
+    async fn update_that_races_retirement_is_rejected() {
+        use std::future::Future as _;
+        let dir = TempDir::new().expect("temp dir");
+        let store = test_store(dir.path());
+        store
+            .update("alice", |data| {
+                data.starred.insert("song-1".to_string(), 100);
+                Ok(())
+            })
+            .await
+            .expect("commit");
+        store.flush_user("alice").await.expect("flush");
+        let hold = store.arm_test_hold("alice", super::TestGatePoint::BeforeDataLock);
+        let mut pending = std::pin::pin!(store.update("alice", |data| {
+            data.starred.insert("song-2".to_string(), 200);
+            Ok(())
+        }));
+        let waker = std::task::Waker::noop();
+        let mut context = std::task::Context::from_waker(waker);
+        for _ in 0..1000 {
+            if hold.entered_count() >= 1 {
+                break;
+            }
+            let _ = pending.as_mut().poll(&mut context);
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(hold.entered_count(), 1, "update parks before the data lock");
+        store.retire_user("alice").await.expect("retire");
+        hold.release();
+        let mut result = None;
+        for _ in 0..1000 {
+            if let std::task::Poll::Ready(outcome) = pending.as_mut().poll(&mut context) {
+                result = Some(outcome);
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        let result = result.expect("update finishes");
+        assert!(matches!(result, Err(UserStateError::Retired)), "racing update is rejected: {result:?}");
+    }
+
+    #[tokio::test]
+    async fn read_that_races_retirement_is_rejected() {
+        use std::future::Future as _;
+        let dir = TempDir::new().expect("temp dir");
+        let store = test_store(dir.path());
+        store
+            .update("alice", |data| {
+                data.starred.insert("song-1".to_string(), 100);
+                Ok(())
+            })
+            .await
+            .expect("commit");
+        store.flush_user("alice").await.expect("flush");
+        let hold = store.arm_test_hold("alice", super::TestGatePoint::BeforeDataLock);
+        let mut pending = std::pin::pin!(store.read("alice", |data| data.starred.clone()));
+        let waker = std::task::Waker::noop();
+        let mut context = std::task::Context::from_waker(waker);
+        for _ in 0..1000 {
+            if hold.entered_count() >= 1 {
+                break;
+            }
+            let _ = pending.as_mut().poll(&mut context);
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(hold.entered_count(), 1, "read parks before the data lock");
+        store.retire_user("alice").await.expect("retire");
+        hold.release();
+        let mut result = None;
+        for _ in 0..1000 {
+            if let std::task::Poll::Ready(outcome) = pending.as_mut().poll(&mut context) {
+                result = Some(outcome);
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        let result = result.expect("read finishes");
+        assert!(matches!(result, Err(UserStateError::Retired)), "racing read is rejected: {result:?}");
+    }
+
+    #[tokio::test]
+    async fn retry_finish_does_not_complete_a_newer_pending_delete() {
+        use std::future::Future as _;
+        let dir = TempDir::new().expect("temp dir");
+        let store = test_store(dir.path());
+        store
+            .update("alice", |data| {
+                data.starred.insert("song-1".to_string(), 100);
+                Ok(())
+            })
+            .await
+            .expect("commit");
+        store.flush_user("alice").await.expect("flush");
+        let path = user_file(dir.path(), "alice");
+        std::fs::remove_file(&path).expect("remove state file");
+        std::fs::create_dir(&path).expect("blocking directory");
+        let failed = store.prepare_new_user("alice").await;
+        assert!(matches!(failed, Err(UserStateError::Io(_))), "blocked prepare fails: {failed:?}");
+        assert!(store.is_pending_delete("alice"), "failed prepare records the pending delete");
+        std::fs::remove_dir(&path).expect("remove blocking directory");
+        let hold = store.arm_test_hold("alice", super::TestGatePoint::BeforeRetryFinish);
+        let mut scan = std::pin::pin!(store.disk_snapshots());
+        let waker = std::task::Waker::noop();
+        let mut context = std::task::Context::from_waker(waker);
+        for _ in 0..100_000 {
+            if hold.entered_count() >= 1 {
+                break;
+            }
+            let _ = scan.as_mut().poll(&mut context);
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(hold.entered_count(), 1, "retry parks before finishing its delete");
+        store.retire_user("alice").await.expect("retire succeeds");
+        std::fs::create_dir(&path).expect("new blocking directory");
+        let failed = store.prepare_new_user("alice").await;
+        assert!(matches!(failed, Err(UserStateError::Io(_))), "second blocked prepare fails: {failed:?}");
+        hold.release();
+        let mut finished = false;
+        for _ in 0..100_000 {
+            if matches!(scan.as_mut().poll(&mut context), std::task::Poll::Ready(_)) {
+                finished = true;
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(finished, "scan finishes after the hold releases");
+        assert!(store.is_tombstoned("alice"), "newer failed prepare keeps its tombstone");
+        assert!(store.is_pending_delete("alice"), "newer pending delete stays pending");
+        let _ = std::fs::remove_dir(&path);
+    }
+
+    #[tokio::test]
     async fn find_playlist_owner_uses_loaded_state_without_a_disk_scan() {
         let dir = TempDir::new().expect("temp dir");
         let store = test_store(dir.path());
@@ -2083,11 +2463,15 @@ mod tests {
             shutdown: Some(token.clone()),
             disk_cache: std::sync::Mutex::new(std::collections::HashMap::new()),
             disk_listing_cache: std::sync::Mutex::new(None),
+            disk_listing_generation: std::sync::atomic::AtomicU64::new(0),
             disk_reads: std::sync::atomic::AtomicU64::new(0),
             epochs: std::sync::Mutex::new(std::collections::HashMap::new()),
             tombstones: std::sync::Mutex::new(std::collections::HashSet::new()),
             pending_deletes: std::sync::Mutex::new(std::collections::HashMap::new()),
+            pending_delete_generation: std::sync::atomic::AtomicU64::new(0),
             lastfm_attempts: std::sync::atomic::AtomicU64::new(0),
+            #[cfg(test)]
+            test_load_hold: std::sync::Mutex::new(None),
         };
         store
             .update("alice", |data| {

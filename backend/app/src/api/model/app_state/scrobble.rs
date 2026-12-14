@@ -709,6 +709,33 @@ async fn process_attempt(
     }
 }
 
+/// Pushes one retry onto the heap unless the heap already holds a
+/// channel-full of retries. The bounded channel drains into the
+/// heap, so without the cap a provider that keeps failing fast
+/// grows the heap without bound and backpressure never engages.
+/// Returns false when the job dropped; the warning repeats at most
+/// once a minute.
+fn push_delayed(
+    heap: &mut BinaryHeap<std::cmp::Reverse<DelayedJob>>,
+    provider: ScrobbleProvider,
+    job: ScrobbleJob,
+    due: tokio::time::Instant,
+    seq: u64,
+    attempt: u32,
+    last_drop_warn: &mut Option<tokio::time::Instant>,
+) -> bool {
+    if heap.len() >= SCROBBLE_CHANNEL_CAPACITY {
+        let now = tokio::time::Instant::now();
+        if last_drop_warn.is_none_or(|warned| now.duration_since(warned) >= Duration::from_secs(60)) {
+            log::warn!("Scrobble retry queue for {provider:?} is full; dropping a retry");
+            *last_drop_warn = Some(now);
+        }
+        return false;
+    }
+    heap.push(std::cmp::Reverse(DelayedJob { due, seq, attempt, job }));
+    true
+}
+
 /// Drains one provider channel until `cancel` fires or the sender
 /// side closes. Retries wait in a delay heap, so a failing service
 /// never sleeps in front of fresh jobs of this provider.
@@ -723,6 +750,7 @@ async fn run_provider_worker(
 ) {
     let mut heap: BinaryHeap<std::cmp::Reverse<DelayedJob>> = BinaryHeap::new();
     let mut seq: u64 = 0;
+    let mut last_drop_warn: Option<tokio::time::Instant> = None;
     loop {
         let next_due = heap.peek().map(|entry| entry.0.due);
         tokio::select! {
@@ -732,12 +760,15 @@ async fn run_provider_worker(
                     seq += 1;
                     let retry = process_attempt(&job, 0, provider, &app_config, &http_clients, &users, &config).await;
                     if let Some(delay) = retry {
-                        heap.push(std::cmp::Reverse(DelayedJob {
-                            due: tokio::time::Instant::now() + delay,
-                            seq,
-                            attempt: 1,
+                        let _ = push_delayed(
+                            &mut heap,
+                            provider,
                             job,
-                        }));
+                            tokio::time::Instant::now() + delay,
+                            seq,
+                            1,
+                            &mut last_drop_warn,
+                        );
                     }
                 } else {
                     let mut cancelled = false;
@@ -763,12 +794,15 @@ async fn run_provider_worker(
                         )
                         .await;
                         if let Some(delay) = retry {
-                            heap.push(std::cmp::Reverse(DelayedJob {
-                                due: tokio::time::Instant::now() + delay,
-                                seq: delayed.seq,
-                                attempt: delayed.attempt + 1,
-                                job: delayed.job,
-                            }));
+                            let _ = push_delayed(
+                                &mut heap,
+                                provider,
+                                delayed.job,
+                                tokio::time::Instant::now() + delay,
+                                delayed.seq,
+                                delayed.attempt + 1,
+                                &mut last_drop_warn,
+                            );
                         }
                     }
                     break;
@@ -778,12 +812,15 @@ async fn run_provider_worker(
                 if let Some(std::cmp::Reverse(delayed)) = heap.pop() {
                     let retry = process_attempt(&delayed.job, delayed.attempt, provider, &app_config, &http_clients, &users, &config).await;
                     if let Some(delay) = retry {
-                        heap.push(std::cmp::Reverse(DelayedJob {
-                            due: tokio::time::Instant::now() + delay,
-                            seq: delayed.seq,
-                            attempt: delayed.attempt + 1,
-                            job: delayed.job,
-                        }));
+                        let _ = push_delayed(
+                            &mut heap,
+                            provider,
+                            delayed.job,
+                            tokio::time::Instant::now() + delay,
+                            delayed.seq,
+                            delayed.attempt + 1,
+                            &mut last_drop_warn,
+                        );
                     }
                 }
             }
@@ -1779,6 +1816,68 @@ mod tests {
         assert!(wait_for_requests(&mock, 1).await, "fresh job sends");
         let requests = mock.requests();
         assert_eq!(requests[0].header("authorization"), Some("Token new-token"));
+        cancel.cancel();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn worker_retry_heap_drops_jobs_beyond_the_capacity() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let sent = super::SCROBBLE_CHANNEL_CAPACITY + 100;
+        let responses: Vec<MockResponse> =
+            (0..sent * super::MAX_ATTEMPTS as usize).map(|_| MockResponse::new(503, "{}")).collect();
+        let mock = MockServer::start(responses).await;
+        let (_holder, _track_id) = fixture_holder(Some(200));
+        let state = worker_state(dir.path(), Some(mock.url().to_string()), false);
+        set_credentials(&state, Some("lb-token"), None).await;
+        let (tx, rx) = tokio::sync::mpsc::channel::<ScrobbleJob>(sent + 16);
+        let cancel = CancellationToken::new();
+        tokio::spawn(super::run_provider_worker(
+            rx,
+            super::ScrobbleProvider::ListenBrainz,
+            Arc::clone(&state.app_config),
+            Arc::clone(&state.http_clients),
+            Arc::clone(&state.subsonic_users),
+            ScrobbleWorkerConfig { lastfm_base_url: String::new(), backoff_base: Duration::from_secs(60) },
+            cancel.clone(),
+        ));
+        for _ in 0..sent {
+            tx.send(full_job(true)).await.expect("job fits the channel");
+        }
+        // Phase one drains every first attempt without moving the
+        // paused clock, so no retry comes due and frees a heap slot
+        // while the channel still feeds first attempts. The spin
+        // keeps this task runnable, so the paused clock cannot jump
+        // on an idle runtime either.
+        for _ in 0..200_000 {
+            if mock.request_count() >= sent {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(mock.request_count(), sent, "every first attempt happened before any retry");
+        // Phase two exhausts the retries wave by wave. Each wave
+        // waits until the request count settles before the clock
+        // moves to the next due time.
+        for _ in 0..(super::MAX_ATTEMPTS - 1) {
+            tokio::time::advance(Duration::from_secs(61)).await;
+            let mut stable = 0_usize;
+            let mut last = mock.request_count();
+            for _ in 0..200_000 {
+                tokio::task::yield_now().await;
+                let count = mock.request_count();
+                if count == last {
+                    stable += 1;
+                    if stable >= 1000 {
+                        break;
+                    }
+                } else {
+                    stable = 0;
+                    last = count;
+                }
+            }
+        }
+        let expected = sent + super::SCROBBLE_CHANNEL_CAPACITY * (super::MAX_ATTEMPTS as usize - 1);
+        assert_eq!(mock.request_count(), expected, "retries beyond the heap capacity are dropped");
         cancel.cancel();
     }
 }

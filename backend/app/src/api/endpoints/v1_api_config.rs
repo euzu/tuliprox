@@ -297,24 +297,30 @@ fn filter_app_config_by_permissions(
     if let Some(subsonic) = app_config.config.subsonic.as_mut() {
         subsonic.scrobbling.lastfm.redact_secrets();
     }
-    if let Some(permissions) = permissions {
-        // The source editor selects scan directories by name, so a
-        // `SourceRead` holder gets the names (and content types) even
-        // when the config itself stays masked. Paths never ride along.
-        if permissions.contains(Permission::SourceRead) {
-            app_config.library_directories = app_config.config.library.as_ref().map_or_else(Vec::new, |library| {
-                let names = resolve_scan_directory_names_lenient(&library.scan_directories);
-                library
-                    .scan_directories
-                    .iter()
-                    .zip(names)
-                    .map(|(dir, name)| LibraryDirectoryInfoDto { name, content_type: dir.content_type })
-                    .collect()
-            });
-        } else {
-            app_config.library_directories.clear();
-        }
+    // The source editor selects scan directories by name, so a
+    // `SourceRead` holder gets the names (and content types) even
+    // when the config itself stays masked. Paths never ride along.
+    // Without web auth every caller may read the config, so the
+    // names ride along like with `SourceRead`.
+    let can_read_directories = match &permissions {
+        None => true,
+        Some(permissions) => permissions.contains(Permission::SourceRead),
+    };
+    if can_read_directories {
+        app_config.library_directories = app_config.config.library.as_ref().map_or_else(Vec::new, |library| {
+            let names = resolve_scan_directory_names_lenient(&library.scan_directories);
+            library
+                .scan_directories
+                .iter()
+                .zip(names)
+                .map(|(dir, name)| LibraryDirectoryInfoDto { name, content_type: dir.content_type })
+                .collect()
+        });
+    } else {
+        app_config.library_directories.clear();
+    }
 
+    if let Some(permissions) = permissions {
         if !permissions.contains(Permission::ConfigRead) {
             app_config.config = ConfigDto::default();
         }
@@ -381,7 +387,18 @@ async fn validate_library_input_directories(app_state: &Arc<AppState>, cfg: &Con
     let proposed = cfg
         .library
         .as_ref()
-        .map(|dto| tuliprox_core::model::LibraryConfig::from(dto).scan_directories)
+        .map(|dto| {
+            // Resolve env references like the file readers do, so an
+            // incoming placeholder name or path matches the resolved
+            // selection of a persisted input. The dto that gets
+            // saved keeps the placeholder.
+            let mut dto = dto.clone();
+            for dir in &mut dto.scan_directories {
+                dir.name.clone_from(&tuliprox_core::utils::resolve_env_var(&dir.name));
+                dir.path.clone_from(&tuliprox_core::utils::resolve_env_var(&dir.path));
+            }
+            tuliprox_core::model::LibraryConfig::from(&dto).scan_directories
+        })
         .unwrap_or_default();
     let inputs = persisted_source_inputs(app_state).await?;
     tuliprox_core::model::validate_input_directories(&inputs, &proposed)
@@ -3013,6 +3030,65 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn validate_library_directories_resolves_env_in_the_incoming_config() {
+        use shared::model::{
+            ConfigInputDto, InputType, LibraryConfigDto, LibraryContentType, LibraryScanDirectoryDto, SourcesConfigDto,
+        };
+
+        std::env::set_var("TULIPROX_TEST_NC2_NAME", "music");
+        let temp = tempfile::tempdir().unwrap();
+        let media = temp.path().join("media");
+        tokio::fs::create_dir_all(&media).await.unwrap();
+        std::env::set_var("TULIPROX_TEST_NC2_PATH", media.to_string_lossy().into_owned());
+        let sources_file = temp.path().join("source.yml");
+        let config = crate::model::Config {
+            backup_dir: Some(temp.path().join("backup").to_string_lossy().into_owned()),
+            ..Default::default()
+        };
+        let app = crate::api::model::create_test_app_state(config);
+        let mut paths = app.app_config.paths.load_full().as_ref().clone();
+        paths.sources_file_path = sources_file.to_string_lossy().into_owned();
+        app.app_config.paths.store(Arc::new(paths));
+        let persisted_sources = SourcesConfigDto {
+            inputs: vec![ConfigInputDto {
+                name: Arc::from("musicin"),
+                input_type: InputType::MusicLibrary,
+                directories: vec!["music".to_string(), "media".to_string()],
+                ..ConfigInputDto::default()
+            }],
+            ..SourcesConfigDto::default()
+        };
+        tokio::fs::write(&sources_file, serde_saphyr::to_string(&persisted_sources).unwrap()).await.unwrap();
+
+        let cfg = ConfigDto {
+            library: Some(LibraryConfigDto {
+                enabled: true,
+                scan_directories: vec![
+                    LibraryScanDirectoryDto {
+                        path: media.to_string_lossy().into_owned(),
+                        name: "${env:TULIPROX_TEST_NC2_NAME}".to_string(),
+                        content_type: LibraryContentType::Music,
+                        ..LibraryScanDirectoryDto::default()
+                    },
+                    LibraryScanDirectoryDto {
+                        path: "${env:TULIPROX_TEST_NC2_PATH}".to_string(),
+                        name: String::new(),
+                        content_type: LibraryContentType::Music,
+                        ..LibraryScanDirectoryDto::default()
+                    },
+                ],
+                ..LibraryConfigDto::default()
+            }),
+            ..ConfigDto::default()
+        };
+        super::validate_library_input_directories(&app, &cfg)
+            .await
+            .expect("env references in the incoming directories resolve before validation");
+        std::env::remove_var("TULIPROX_TEST_NC2_NAME");
+        std::env::remove_var("TULIPROX_TEST_NC2_PATH");
+    }
+
+    #[tokio::test]
     async fn persisted_sources_directory_selection_is_trimmed_before_validation() {
         use shared::model::{
             ConfigInputDto, InputType, LibraryConfigDto, LibraryContentType, LibraryScanDirectoryDto, SourcesConfigDto,
@@ -3133,6 +3209,42 @@ mod tests {
         };
         filter_app_config_by_permissions(&mut unauthorized, Some(Permission::UserRead.into()), false);
         assert!(unauthorized.library_directories.is_empty(), "names need SourceRead");
+    }
+
+    #[test]
+    fn library_directory_names_are_listed_without_web_auth() {
+        use shared::model::{LibraryConfigDto, LibraryContentType, LibraryDirectoryInfoDto, LibraryScanDirectoryDto};
+
+        let dto = |path: &str, name: &str, content_type: LibraryContentType| LibraryScanDirectoryDto {
+            path: path.to_string(),
+            name: name.to_string(),
+            content_type,
+            ..LibraryScanDirectoryDto::default()
+        };
+        let mut app_config = AppConfigDto {
+            config: ConfigDto {
+                library: Some(LibraryConfigDto {
+                    scan_directories: vec![
+                        dto("/secret/media", "", LibraryContentType::Music),
+                        dto("/films", "films", LibraryContentType::Movie),
+                    ],
+                    ..LibraryConfigDto::default()
+                }),
+                ..ConfigDto::default()
+            },
+            ..AppConfigDto::default()
+        };
+
+        filter_app_config_by_permissions(&mut app_config, None, false);
+
+        assert_eq!(
+            app_config.library_directories,
+            [
+                LibraryDirectoryInfoDto { name: "media".to_string(), content_type: LibraryContentType::Music },
+                LibraryDirectoryInfoDto { name: "films".to_string(), content_type: LibraryContentType::Movie },
+            ]
+        );
+        assert!(app_config.config.library.is_some(), "the no-auth listing keeps the config itself");
     }
 
     async fn assert_origin_timeout_config_contract(
