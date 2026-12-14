@@ -128,6 +128,9 @@ impl MusicTargetCatalogs {
             .entries
             .get(target_name)
             .filter(|cached| cached.key.as_ref() == key)
+            // A present set under a missing key is a raced install: the
+            // file it came from no longer matches the missing stamp.
+            .filter(|cached| cached.key.is_some() || cached.set.is_empty())
             .map(|cached| Arc::clone(&cached.set));
         (generation, hit)
     }
@@ -215,18 +218,19 @@ impl MusicTargetCatalogs {
             if let Some(set) = hit {
                 return set;
             }
-            let (set, clean) = match tuliprox_repository::load_target_music_tracks_detailed(&target_path).await {
+            let (set, clean, present) = match tuliprox_repository::load_target_music_tracks_detailed(&target_path).await
+            {
                 Ok(tuliprox_repository::LoadedTargetMusicTracks::Present(track_ids)) => {
-                    (Arc::new(TargetMusicSet::new_stamped(track_ids, self.next_stamp())), true)
+                    (Arc::new(TargetMusicSet::new_stamped(track_ids, self.next_stamp())), true, true)
                 }
                 Ok(tuliprox_repository::LoadedTargetMusicTracks::Missing) => {
-                    (Arc::new(TargetMusicSet::empty_stamped(self.next_stamp())), true)
+                    (Arc::new(TargetMusicSet::empty_stamped(self.next_stamp())), true, false)
                 }
                 // A read done while the failure mark stood served
                 // no file at all. It stays uncached, so the retry
                 // below reads the file a later write published.
                 Ok(tuliprox_repository::LoadedTargetMusicTracks::Marked) => {
-                    (Arc::new(TargetMusicSet::empty_stamped(self.next_stamp())), false)
+                    (Arc::new(TargetMusicSet::empty_stamped(self.next_stamp())), false, false)
                 }
                 Err(err) => {
                     // A failed read serves empty for this request only.
@@ -236,6 +240,12 @@ impl MusicTargetCatalogs {
                     return Arc::new(TargetMusicSet::empty_stamped(self.next_stamp()));
                 }
             };
+            // The stamp sampled before the read must still describe
+            // the file just read. A moved stamp retries under the
+            // new stamp instead of caching the ids under the old one.
+            let key_after = catalog_key(&file_path);
+            let consistent = key_after == key && present == key_after.is_some();
+            let clean = clean && consistent;
             match self.accept_load(target_name, generation, key, set, &target_path, clean) {
                 Some(set) => return set,
                 // Stale on the first attempt: loop retries once
@@ -341,6 +351,32 @@ mod tests {
         let set = catalogs.get(&config, "music-target").await;
         assert!(set.contains("tr-a"), "the next read retries instead of serving the cached failure");
         assert_eq!(catalogs.cached_targets(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_present_set_cached_under_a_missing_key_never_serves_stale_ids() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let config = test_config(dir.path());
+        let catalogs = MusicTargetCatalogs::new();
+        // A load sampled the key while the file was missing, then
+        // read the file after a target run created it. The raced
+        // install stores the present ids under the missing key.
+        let (generation, hit) = catalogs.capture_generation("music-target", None);
+        assert!(hit.is_none());
+        let raced = Arc::new(TargetMusicSet::new(["tr-1".to_string()]));
+        assert!(catalogs.store_if_current("music-target", generation, None, raced));
+
+        // The file is gone again (fail-closed removal). The stale
+        // ids must not serve from the missing-key entry.
+        let set = catalogs.get(&config, "music-target").await;
+        assert_eq!(set.len(), 0, "a present set under a missing key serves empty once the file is gone");
+        assert!(!set.contains("tr-1"));
+
+        save_ids(dir.path(), &["tr-2"]).await;
+        let set = catalogs.get(&config, "music-target").await;
+        assert_eq!(set.len(), 1);
+        assert!(set.contains("tr-2"));
+        assert!(!set.contains("tr-1"));
     }
 
     #[tokio::test]

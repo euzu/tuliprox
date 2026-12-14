@@ -53,6 +53,34 @@ pub struct LastFmConfigDto {
 impl LastFmConfigDto {
     #[must_use]
     pub fn is_empty(&self) -> bool { !self.enabled && self.api_key.is_none() && self.api_secret.is_none() }
+
+    /// Replace literal credentials with [`super::REDACTED_SECRET`].
+    /// An `${env:VAR}` reference stays visible: it holds no secret.
+    pub fn redact_secrets(&mut self) {
+        for value in [&mut self.api_key, &mut self.api_secret] {
+            if let Some(secret) = value.as_mut() {
+                let trimmed = secret.trim();
+                if !trimmed.is_empty() && !is_env_reference(trimmed) {
+                    *secret = super::REDACTED_SECRET.to_string();
+                }
+            }
+        }
+    }
+
+    /// Put back any credential the client returned still redacted.
+    pub fn restore_redacted_secrets(&mut self, current: &Self) {
+        for (incoming, stored) in [(&mut self.api_key, &current.api_key), (&mut self.api_secret, &current.api_secret)] {
+            if incoming.as_deref().is_some_and(|value| value.trim() == super::REDACTED_SECRET) {
+                if let Some(stored) = stored {
+                    *incoming = Some(stored.clone());
+                }
+            }
+        }
+    }
+}
+
+fn is_env_reference(text: &str) -> bool {
+    crate::utils::CONSTANTS.re_env_var.find(text).is_some_and(|found| found.start() == 0 && found.end() == text.len())
 }
 
 /// External scrobbling services the Subsonic API forwards to.
@@ -210,6 +238,36 @@ mod tests {
         let parsed: SubsonicConfigDto = serde_json::from_str("{\"enabled\":true}").expect("deserialize");
         assert!(parsed.transcoding);
         assert_eq!(parsed.max_transcodes, 4);
+    }
+
+    #[test]
+    fn lastfm_redact_and_restore_round_trip() {
+        use super::LastFmConfigDto;
+        let stored = LastFmConfigDto {
+            enabled: true,
+            api_key: Some("key-123".to_string()),
+            api_secret: Some("s3cr3t".to_string()),
+        };
+        let mut shown = stored.clone();
+        shown.redact_secrets();
+        assert_eq!(shown.api_key.as_deref(), Some(super::super::REDACTED_SECRET));
+        assert_eq!(shown.api_secret.as_deref(), Some(super::super::REDACTED_SECRET));
+        shown.restore_redacted_secrets(&stored);
+        assert_eq!(shown, stored);
+
+        let mut referenced = LastFmConfigDto {
+            enabled: true,
+            api_key: Some("${env:NC1_LFM_KEY}".to_string()),
+            api_secret: Some("${env:NC1_LFM_SECRET}".to_string()),
+        };
+        referenced.redact_secrets();
+        assert_eq!(referenced.api_key.as_deref(), Some("${env:NC1_LFM_KEY}"));
+        assert_eq!(referenced.api_secret.as_deref(), Some("${env:NC1_LFM_SECRET}"));
+
+        let mut blank = LastFmConfigDto { enabled: true, api_key: Some("  ".to_string()), api_secret: None };
+        blank.redact_secrets();
+        assert_eq!(blank.api_key.as_deref(), Some("  "));
+        assert_eq!(blank.api_secret, None);
     }
 
     #[test]

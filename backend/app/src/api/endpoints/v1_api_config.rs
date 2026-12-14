@@ -292,6 +292,11 @@ fn filter_app_config_by_permissions(
     if let Some(messaging) = app_config.config.messaging.as_mut() {
         messaging.redact_secrets();
     }
+    // Same unconditional rule for the Last.fm credentials: a literal
+    // value is masked, an `${env:VAR}` reference stays visible.
+    if let Some(subsonic) = app_config.config.subsonic.as_mut() {
+        subsonic.scrobbling.lastfm.redact_secrets();
+    }
     if let Some(permissions) = permissions {
         // The source editor selects scan directories by name, so a
         // `SourceRead` holder gets the names (and content types) even
@@ -492,6 +497,33 @@ async fn persisted_library_scan_directories(
     Ok(config.library.as_ref().map_or_else(Vec::new, |library| library.scan_directories.clone()))
 }
 
+/// Points the live scan directories at the persisted ones when the
+/// persisted main config is ahead of the live snapshot (hot reload
+/// off). The sources reload validates against the live snapshot, so
+/// without this a sources save that selects a just-added directory
+/// passes the persisted check above and then rolls back anyway.
+async fn sync_live_scan_directories_from_persisted(app_state: &Arc<AppState>) -> Result<(), TuliproxError> {
+    let persisted = persisted_library_scan_directories(app_state).await?;
+    let live = app_state.app_config.config.load();
+    let live_directories: &[tuliprox_core::model::LibraryScanDirectory] =
+        live.library.as_ref().map_or(&[], |library| library.scan_directories.as_slice());
+    if live_directories == persisted.as_slice() {
+        return Ok(());
+    }
+    app_state.app_config.config.rcu(|current| {
+        let mut next = (**current).clone();
+        if let Some(library) = next.library.as_mut() {
+            library.scan_directories.clone_from(&persisted);
+        } else {
+            let mut library = tuliprox_core::model::LibraryConfig::from(&shared::model::LibraryConfigDto::default());
+            library.scan_directories.clone_from(&persisted);
+            next.library = Some(library);
+        }
+        Arc::new(next)
+    });
+    Ok(())
+}
+
 /// Decide what an incoming config does to the recording block.
 ///
 /// Counting the queue is the root check: an entry only exists while a
@@ -530,6 +562,60 @@ fn restore_written_plugin_lists(incoming: &mut ConfigDto, written: &ConfigDto) {
     let plugins = incoming.plugins.get_or_insert_with(Default::default);
     plugins.repositories.clone_from(&written.repositories);
     plugins.plugins.clone_from(&written.plugins);
+}
+
+/// Put the written scrobbling values over the env-resolved copy for
+/// reading: an `${env:VAR}` reference stays a reference on the page,
+/// so a later save cannot write the resolved value into `config.yml`.
+/// Literal credentials arrive resolved and the permission filter
+/// masks them right after.
+fn restore_written_scrobbling(incoming: &mut ConfigDto, written: &ConfigDto) {
+    let (Some(incoming), Some(written)) = (incoming.subsonic.as_mut(), written.subsonic.as_ref()) else {
+        return;
+    };
+    if is_env_reference(written.scrobbling.listenbrainz.api_url.trim()) {
+        incoming.scrobbling.listenbrainz.api_url.clone_from(&written.scrobbling.listenbrainz.api_url);
+    }
+    for (incoming_value, written_value) in [
+        (&mut incoming.scrobbling.lastfm.api_key, &written.scrobbling.lastfm.api_key),
+        (&mut incoming.scrobbling.lastfm.api_secret, &written.scrobbling.lastfm.api_secret),
+    ] {
+        if let Some(written_secret) = written_value {
+            if is_env_reference(written_secret.trim()) {
+                *incoming_value = Some(written_secret.clone());
+            }
+        }
+    }
+}
+
+/// Restores stored scrobbling secrets on a save where the page sends
+/// them back masked, and keeps a written `${env:VAR}` reference when
+/// a client echoes its resolved value back. A genuinely edited value
+/// passes through untouched.
+fn restore_subsonic_secrets_from_written(incoming: &mut ConfigDto, written: &ConfigDto) {
+    let (Some(incoming), Some(written)) = (incoming.subsonic.as_mut(), written.subsonic.as_ref()) else {
+        return;
+    };
+    let url = &mut incoming.scrobbling.listenbrainz.api_url;
+    if is_env_reference(written.scrobbling.listenbrainz.api_url.trim())
+        && *url == tuliprox_core::utils::resolve_env_var(&written.scrobbling.listenbrainz.api_url)
+    {
+        url.clone_from(&written.scrobbling.listenbrainz.api_url);
+    }
+    for (incoming_value, written_value) in [
+        (&mut incoming.scrobbling.lastfm.api_key, &written.scrobbling.lastfm.api_key),
+        (&mut incoming.scrobbling.lastfm.api_secret, &written.scrobbling.lastfm.api_secret),
+    ] {
+        let Some(written_secret) = written_value else {
+            continue;
+        };
+        let echoes_resolved = is_env_reference(written_secret.trim())
+            && incoming_value.as_deref() == Some(tuliprox_core::utils::resolve_env_var(written_secret).as_str());
+        let sends_mask = incoming_value.as_deref().is_some_and(|value| value.trim() == shared::model::REDACTED_SECRET);
+        if echoes_resolved || sends_mask {
+            *incoming_value = Some(written_secret.clone());
+        }
+    }
 }
 
 fn is_env_reference(text: &str) -> bool {
@@ -714,7 +800,10 @@ async fn save_config_main(
         match tokio::task::spawn_blocking(move || crate::config_loader::read_config_file(&read_path, false, false))
             .await
         {
-            Ok(Ok(written)) => restore_written_plugin_lists(&mut cfg, &written),
+            Ok(Ok(written)) => {
+                restore_written_plugin_lists(&mut cfg, &written);
+                restore_subsonic_secrets_from_written(&mut cfg, &written);
+            }
             Ok(Err(err)) => {
                 error!("Failed to read config.yml '{file_path}': {err}");
                 return internal_server_error!();
@@ -726,6 +815,21 @@ async fn save_config_main(
         }
     }
 
+    // A mask with no stored value to restore from must not be
+    // written over the file as if it were the credential.
+    let lastfm_masked_without_stored = cfg.subsonic.as_ref().is_some_and(|subsonic| {
+        let lastfm = &subsonic.scrobbling.lastfm;
+        [&lastfm.api_key, &lastfm.api_secret]
+            .iter()
+            .any(|value| value.as_deref().is_some_and(|secret| secret.trim() == shared::model::REDACTED_SECRET))
+    });
+    if lastfm_masked_without_stored {
+        return (axum::http::StatusCode::BAD_REQUEST, axum::Json(json!({
+            "error": "subsonic.scrobbling.lastfm secret was sent redacted without a stored value; please re-enter the secret"
+        })))
+        .into_response();
+    }
+
     if let Err(err) = cfg.prepare(false) {
         return (axum::http::StatusCode::BAD_REQUEST, axum::Json(json!({"error": err.to_string()}))).into_response();
     }
@@ -733,7 +837,20 @@ async fn save_config_main(
         return (axum::http::StatusCode::BAD_REQUEST, axum::Json(json!({"error": "Invalid content"}))).into_response();
     }
     {
-        let next_config = crate::model::Config::from(&cfg);
+        // Validate a copy with `${env:VAR}` references resolved, the
+        // same way the file reader resolves them. The saved copy
+        // keeps the references as written.
+        let mut validation_cfg = cfg.clone();
+        if let Some(subsonic) = validation_cfg.subsonic.as_mut() {
+            let api_url = tuliprox_core::utils::resolve_env_var(&subsonic.scrobbling.listenbrainz.api_url);
+            subsonic.scrobbling.listenbrainz.api_url = api_url;
+            for secret in [&mut subsonic.scrobbling.lastfm.api_key, &mut subsonic.scrobbling.lastfm.api_secret] {
+                if let Some(value) = secret.as_mut() {
+                    *value = tuliprox_core::utils::resolve_env_var(value);
+                }
+            }
+        }
+        let next_config = crate::model::Config::from(&validation_cfg);
         if let Some(subsonic) = next_config.subsonic.as_ref() {
             if let Err(err) = subsonic.prepare() {
                 return (axum::http::StatusCode::BAD_REQUEST, axum::Json(json!({"error": err.to_string()})))
@@ -907,6 +1024,20 @@ async fn save_config_sources(
             return (axum::http::StatusCode::INTERNAL_SERVER_ERROR, axum::Json(json!({"error": err.to_string()})))
                 .into_response();
         }
+    }
+
+    // The reload validates against the live snapshot: bring its scan
+    // directories to the persisted state first, or a directory the
+    // persisted check just accepted would fail here and roll back.
+    if let Err(sync_err) = sync_live_scan_directories_from_persisted(&app_state).await {
+        return roll_back_sources_after_update_failure(
+            &app_state,
+            Path::new(&sources_file_path),
+            original_sources_file.as_deref(),
+            template_snapshot.as_ref().map(|(path, content)| (Path::new(path), content.as_deref())),
+            &sync_err,
+        )
+        .await;
     }
 
     // Reload before deleting bouquets so a failed reload can restore the persisted
@@ -1163,6 +1294,7 @@ async fn get_config_common(app_state: &Arc<AppState>, permissions: Option<Permis
     match read_result {
         Ok(mut app_config) => {
             restore_written_plugin_lists(&mut app_config.config, &written);
+            restore_written_scrobbling(&mut app_config.config, &written);
             if let Ok(written_sources) =
                 crate::config_loader::read_sources_file_from_path(Path::new(&sources_file_path), false, false, None)
                     .await
@@ -2387,6 +2519,226 @@ mod tests {
             "selecting a directory the persisted config does not have is rejected"
         );
         assert_eq!(tokio::fs::read(&sources_file).await.unwrap(), before, "a rejected sources save writes nothing");
+    }
+
+    #[test]
+    fn config_filter_redacts_lastfm_secrets_and_keeps_env_references() {
+        use shared::model::{
+            LastFmConfigDto, ListenBrainzConfigDto, ScrobblingConfigDto, SubsonicConfigDto, REDACTED_SECRET,
+        };
+
+        let with_secrets = |api_key: Option<String>, api_secret: Option<String>| AppConfigDto {
+            config: ConfigDto {
+                subsonic: Some(SubsonicConfigDto {
+                    enabled: true,
+                    scrobbling: ScrobblingConfigDto {
+                        listenbrainz: ListenBrainzConfigDto::default(),
+                        lastfm: LastFmConfigDto { enabled: true, api_key, api_secret },
+                    },
+                    ..SubsonicConfigDto::default()
+                }),
+                ..ConfigDto::default()
+            },
+            ..AppConfigDto::default()
+        };
+
+        let mut literal = with_secrets(Some("key-123".to_string()), Some("secret-456".to_string()));
+        filter_app_config_by_permissions(&mut literal, None, true);
+        let lastfm = &literal.config.subsonic.as_ref().expect("subsonic block").scrobbling.lastfm;
+        assert_eq!(lastfm.api_key.as_deref(), Some(REDACTED_SECRET));
+        assert_eq!(lastfm.api_secret.as_deref(), Some(REDACTED_SECRET));
+
+        let mut referenced =
+            with_secrets(Some("${env:NC1_LFM_KEY}".to_string()), Some("${env:NC1_LFM_SECRET}".to_string()));
+        filter_app_config_by_permissions(&mut referenced, None, true);
+        let lastfm = &referenced.config.subsonic.as_ref().expect("subsonic block").scrobbling.lastfm;
+        assert_eq!(lastfm.api_key.as_deref(), Some("${env:NC1_LFM_KEY}"));
+        assert_eq!(lastfm.api_secret.as_deref(), Some("${env:NC1_LFM_SECRET}"));
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn save_config_main_accepts_lastfm_env_references_and_restores_a_redacted_secret() {
+        use axum::{
+            body::{to_bytes, Body},
+            http::Request,
+        };
+        use shared::model::{
+            LastFmConfigDto, ListenBrainzConfigDto, ScrobblingConfigDto, SubsonicConfigDto, REDACTED_SECRET,
+        };
+        use tower::ServiceExt;
+
+        std::env::set_var("NC1_LFM_KEY", "env-key-value");
+        std::env::set_var("NC1_LFM_SECRET", "env-secret-value");
+        std::env::set_var("NC1_LB_URL", "https://lb.example.test");
+        let temp = tempfile::tempdir().unwrap();
+        let file = temp.path().join("config.yml");
+        let config = crate::model::Config {
+            backup_dir: Some(temp.path().join("backup").to_string_lossy().into_owned()),
+            ..Default::default()
+        };
+        let app = crate::api::model::create_test_app_state(config);
+        let mut paths = app.app_config.paths.load_full().as_ref().clone();
+        paths.home_path = temp.path().to_string_lossy().into_owned();
+        paths.config_path.clone_from(&paths.home_path);
+        paths.storage_path.clone_from(&paths.home_path);
+        paths.config_file_path = file.to_string_lossy().into_owned();
+        app.app_config.paths.store(Arc::new(paths));
+        let subsonic = |api_key: &str, api_secret: &str| SubsonicConfigDto {
+            enabled: true,
+            scrobbling: ScrobblingConfigDto {
+                listenbrainz: ListenBrainzConfigDto { enabled: true, api_url: "${env:NC1_LB_URL}".to_string() },
+                lastfm: LastFmConfigDto {
+                    enabled: true,
+                    api_key: Some(api_key.to_string()),
+                    api_secret: Some(api_secret.to_string()),
+                },
+            },
+            ..SubsonicConfigDto::default()
+        };
+        let dto_with = |subsonic: SubsonicConfigDto| {
+            let mut dto = ConfigDto::default();
+            dto.api.host = "127.0.0.1".to_string();
+            dto.api.port = 18946;
+            dto.storage_dir = Some(temp.path().to_string_lossy().into_owned());
+            dto.backup_dir = Some(temp.path().join("backup").to_string_lossy().into_owned());
+            dto.subsonic = Some(subsonic);
+            dto
+        };
+        let router = axum::Router::new()
+            .route("/config/main", axum::routing::post(super::save_config_main))
+            .with_state(Arc::clone(&app));
+        let post = |body: serde_json::Value| {
+            let router = router.clone();
+            let file = file.clone();
+            async move {
+                let revision = super::read_file_revision(file.to_str().unwrap()).await.unwrap();
+                let response = router
+                    .oneshot(
+                        Request::builder()
+                            .method("POST")
+                            .uri("/config/main")
+                            .header("content-type", "application/json")
+                            .header(HEADER_IF_MATCH, revision)
+                            .body(Body::from(serde_json::to_vec(&body).unwrap()))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                let status = response.status();
+                let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+                (status, String::from_utf8_lossy(&bytes).into_owned())
+            }
+        };
+
+        // The documented env references validate once resolved on a
+        // copy and stay unresolved in the written file.
+        let referenced = dto_with(subsonic("${env:NC1_LFM_KEY}", "${env:NC1_LFM_SECRET}"));
+        tokio::fs::write(&file, serde_saphyr::to_string(&referenced).unwrap()).await.unwrap();
+        let (status, text) = post(serde_json::to_value(&referenced).unwrap()).await;
+        let saved_referenced = tokio::fs::read_to_string(&file).await.unwrap();
+
+        // A mask echoed back by the page restores the stored literal
+        // instead of writing the mask over it.
+        let literal = dto_with(subsonic("literal-key", "literal-secret"));
+        tokio::fs::write(&file, serde_saphyr::to_string(&literal).unwrap()).await.unwrap();
+        let masked = dto_with(subsonic(REDACTED_SECRET, REDACTED_SECRET));
+        let (masked_status, masked_text) = post(serde_json::to_value(&masked).unwrap()).await;
+        let saved_literal = tokio::fs::read_to_string(&file).await.unwrap();
+
+        std::env::remove_var("NC1_LFM_KEY");
+        std::env::remove_var("NC1_LFM_SECRET");
+        std::env::remove_var("NC1_LB_URL");
+
+        assert_eq!(status, StatusCode::OK, "env references must validate: {text}");
+        assert!(
+            saved_referenced.contains("${env:NC1_LFM_SECRET}"),
+            "the placeholder stays written: {saved_referenced}"
+        );
+        assert!(!saved_referenced.contains("env-secret-value"), "the resolved secret stays out: {saved_referenced}");
+        assert!(!saved_referenced.contains("env-key-value"), "the resolved key stays out: {saved_referenced}");
+        assert_eq!(masked_status, StatusCode::OK, "a redacted echo must save: {masked_text}");
+        assert!(saved_literal.contains("literal-secret"), "the stored secret is restored: {saved_literal}");
+        assert!(!saved_literal.contains(REDACTED_SECRET), "the mask is never written: {saved_literal}");
+    }
+
+    #[tokio::test]
+    async fn save_config_sources_succeeds_when_the_persisted_config_adds_a_directory() {
+        use axum::response::IntoResponse;
+        use shared::model::{
+            ConfigInputDto, InputType, LibraryConfigDto, LibraryContentType, LibraryScanDirectoryDto, SourcesConfigDto,
+        };
+
+        let temp = tempfile::tempdir().unwrap();
+        let media = temp.path().join("media");
+        tokio::fs::create_dir_all(&media).await.unwrap();
+        let config_file = temp.path().join("config.yml");
+        let sources_file = temp.path().join("source.yml");
+        let directory = |name: &str| LibraryScanDirectoryDto {
+            path: media.to_string_lossy().into_owned(),
+            name: name.to_string(),
+            content_type: LibraryContentType::Music,
+            ..LibraryScanDirectoryDto::default()
+        };
+        // The live snapshot lags the persisted config (hot reload
+        // off): live knows only music, the file also knows jazz.
+        let live_library = crate::model::LibraryConfig::from(&LibraryConfigDto {
+            enabled: true,
+            scan_directories: vec![directory("music")],
+            ..LibraryConfigDto::default()
+        });
+        let config = crate::model::Config {
+            backup_dir: Some(temp.path().join("backup").to_string_lossy().into_owned()),
+            library: Some(live_library),
+            ..Default::default()
+        };
+        let app = crate::api::model::create_test_app_state(config);
+        let mut paths = app.app_config.paths.load_full().as_ref().clone();
+        paths.home_path = temp.path().to_string_lossy().into_owned();
+        paths.config_path.clone_from(&paths.home_path);
+        paths.storage_path.clone_from(&paths.home_path);
+        paths.config_file_path = config_file.to_string_lossy().into_owned();
+        paths.sources_file_path = sources_file.to_string_lossy().into_owned();
+        app.app_config.paths.store(Arc::new(paths));
+
+        let persisted_dto = ConfigDto {
+            backup_dir: Some(temp.path().join("backup").to_string_lossy().into_owned()),
+            library: Some(LibraryConfigDto {
+                enabled: true,
+                scan_directories: vec![directory("music"), directory("jazz")],
+                ..LibraryConfigDto::default()
+            }),
+            ..ConfigDto::default()
+        };
+        tokio::fs::write(&config_file, serde_saphyr::to_string(&persisted_dto).unwrap()).await.unwrap();
+
+        let initial_sources = SourcesConfigDto {
+            inputs: vec![ConfigInputDto {
+                name: Arc::from("musicin"),
+                input_type: InputType::MusicLibrary,
+                ..ConfigInputDto::default()
+            }],
+            ..SourcesConfigDto::default()
+        };
+        tokio::fs::write(&sources_file, serde_saphyr::to_string(&initial_sources).unwrap()).await.unwrap();
+        super::ConfigFile::load_sources(&app).await.unwrap();
+
+        let mut updated_sources = initial_sources;
+        updated_sources.inputs[0].directories = vec!["jazz".to_string()];
+        let rev = super::read_file_revision(sources_file.to_str().unwrap()).await.unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert(HEADER_IF_MATCH, HeaderValue::from_str(&rev).unwrap());
+        let response =
+            super::save_config_sources(axum::extract::State(Arc::clone(&app)), headers, axum::Json(updated_sources))
+                .await;
+        let status = response.into_response().status();
+        let saved = tokio::fs::read_to_string(&sources_file).await.unwrap();
+        assert_eq!(status, StatusCode::OK, "a directory from the persisted config saves: {saved}");
+        assert!(saved.contains("jazz"), "the saved sources keep the new input: {saved}");
+        let live_inputs = app.app_config.sources.load();
+        assert_eq!(live_inputs.inputs.len(), 1);
+        let live_directories: Vec<&str> = live_inputs.inputs[0].directories.iter().map(AsRef::as_ref).collect();
+        assert_eq!(live_directories, vec!["jazz"], "the new sources go live instead of rolling back");
     }
 
     #[tokio::test]

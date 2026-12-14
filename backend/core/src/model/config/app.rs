@@ -158,11 +158,11 @@ impl AppConfig {
         groups
     }
 
-    /// A duplicate pair that the live config already carries stays
+    /// A duplicate group that the live config already carries stays
     /// editable, so an admin can fix the accounts around it or remove
-    /// it. Only a collision the live config does not already have
-    /// fails. The apiKey lookup stays fail-closed for a value that
-    /// remains duplicated.
+    /// it: shrinking the group (moving or deleting a member) passes,
+    /// only a username that newly joins a group fails. The apiKey
+    /// lookup stays fail-closed for a value that remains duplicated.
     fn check_no_new_duplicate_subsonic_passwords(&self, candidate: &ApiProxyConfig) -> Result<(), TuliproxError> {
         let candidate_groups = Self::duplicate_subsonic_password_groups(candidate);
         if candidate_groups.is_empty() {
@@ -175,11 +175,9 @@ impl AppConfig {
             .map_or_else(HashMap::new, |live| Self::duplicate_subsonic_password_groups(live));
         for (password, usernames) in &candidate_groups {
             if let Some(live_usernames) = live_groups.get(password) {
-                let mut candidate_sorted = usernames.clone();
-                candidate_sorted.sort();
                 let mut live_sorted = live_usernames.clone();
                 live_sorted.sort();
-                if candidate_sorted == live_sorted {
+                if usernames.iter().all(|name| live_sorted.binary_search(name).is_ok()) {
                     continue;
                 }
             }
@@ -1222,5 +1220,36 @@ mod tests {
         let repaired = api_proxy_with_users(&[("alice", Some("musicpass")), ("mallory", Some("otherpass"))]);
         app_config.set_api_proxy(repaired).expect("removing the duplicate publishes");
         assert_eq!(live_usernames(&app_config), vec!["alice", "mallory"]);
+    }
+
+    #[test]
+    fn repairing_one_member_of_a_three_way_duplicate_publishes() {
+        let app_config = test_app_config_with_target(target_with_mapping_id("map1"));
+        let duplicate = api_proxy_with_users(&[
+            ("alice", Some("sharedpass")),
+            ("bob", Some("sharedpass")),
+            ("carol", Some("sharedpass")),
+        ]);
+        app_config.set_api_proxy_at_startup(duplicate).expect("startup tolerates the three-way duplicate");
+
+        let repaired = api_proxy_with_users(&[
+            ("alice", Some("sharedpass")),
+            ("bob", Some("sharedpass")),
+            ("carol", Some("ownpass")),
+        ]);
+        app_config.set_api_proxy(repaired).expect("moving one member out of the duplicate group publishes");
+        assert_eq!(live_usernames(&app_config), vec!["alice", "bob", "carol"]);
+
+        let shrunk = api_proxy_with_users(&[("alice", Some("sharedpass")), ("bob", Some("sharedpass"))]);
+        app_config.set_api_proxy(shrunk).expect("deleting the repaired member publishes");
+
+        let joined = api_proxy_with_users(&[
+            ("alice", Some("sharedpass")),
+            ("bob", Some("sharedpass")),
+            ("dave", Some("sharedpass")),
+        ]);
+        let err = app_config.set_api_proxy(joined).expect_err("a new member joining the group must fail");
+        assert!(err.to_string().contains("subsonic_password"), "{err}");
+        assert_eq!(live_usernames(&app_config), vec!["alice", "bob"]);
     }
 }

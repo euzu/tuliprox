@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+- **Last.fm credentials, duplicate music passwords, sequential config saves and music catalog caching stay exact.**
+  `GET /api/v1/config` now masks a literal `subsonic.scrobbling.lastfm` key and secret and keeps `${env:...}`
+  references visible as written, so a config save can no longer copy a resolved secret into `config.yml` or
+  overwrite the stored credential with the mask; `POST /api/v1/config/main` accepts the documented env
+  references (it validates a resolved copy and writes the references unchanged). Repairing a duplicate music
+  password group of three or more users works again: moving or deleting one member publishes, while a user who
+  newly joins a duplicate group is still rejected. Saving `source.yml` after a scan directory was added to
+  `config.yml` with hot reload off no longer rolls the sources save back: the live scan directories first
+  take the persisted state. A music catalog read that races a target run no longer caches the new ids under
+  the missing-file stamp, so a later fail-closed removal serves an empty catalog instead of stale tracks.
+
 - **Subsonic album lists, starred lists, callbacks and stream telemetry keep visible-track values exact.**
   The `frequent`, `recent`, `starred` and `highest` album lists now break score ties with the sort name of the
   album as rebuilt from the visible tracks, so a hidden track sort tag no longer orders a restricted album.

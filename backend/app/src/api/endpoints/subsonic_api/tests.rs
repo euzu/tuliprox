@@ -2820,6 +2820,33 @@ async fn get_playlists_propagates_own_state_io_error() {
     assert_eq!(error_code(&body), 0, "own state io error code: {body}");
 }
 
+/// Creates the FIFO that keeps every `aaa` state load parked inside
+/// its read until [`release_aaa_load`] runs.
+#[cfg(unix)]
+fn aaa_fifo_path(dir: &std::path::Path) -> std::path::PathBuf {
+    let stem = hex::encode(blake3::hash(b"aaa").as_bytes());
+    let path = dir.join("subsonic").join("users").join(format!("{stem}.json"));
+    std::fs::create_dir_all(path.parent().expect("user state dir")).expect("user state dir");
+    let made = std::process::Command::new("mkfifo").arg(&path).status().expect("mkfifo runs");
+    assert!(made.success(), "mkfifo succeeds");
+    path
+}
+
+/// Releases parked `aaa` loads by writing to the FIFO until the
+/// entry reports loaded, so a load task that opens the FIFO late
+/// still finds a writer instead of blocking forever.
+#[cfg(unix)]
+fn release_aaa_load(path: &std::path::Path, store: &Arc<crate::api::model::SubsonicUserState>) {
+    let path = path.to_path_buf();
+    let store = Arc::clone(store);
+    std::thread::spawn(move || {
+        while !store.is_loaded("aaa") {
+            let _ = std::fs::write(&path, b"");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    });
+}
+
 #[tokio::test]
 async fn get_playlists_disk_pass_skips_owner_loaded_mid_call() {
     use std::{
@@ -2857,13 +2884,19 @@ async fn get_playlists_disk_pass_skips_owner_loaded_mid_call() {
         "primed listing holds bob public copy: {primed:?}"
     );
     assert!(!state.subsonic_users.is_loaded("bob"), "bob is not loaded in the fixture store");
+    // A FIFO at the `aaa` state path keeps every load of that entry
+    // parked inside the read until the test releases it below, so
+    // the parking asserts do not race a fast missing-file read.
+    #[cfg(unix)]
+    let aaa_path = aaa_fifo_path(dir.path());
     // Pre-create an unloaded entry so the handler parks on its load
     // after it captured the username list.
     let waker = std::task::Waker::noop();
     let mut cx = Context::from_waker(waker);
     {
         let mut pending = std::pin::pin!(state.subsonic_users.snapshot("aaa"));
-        assert!(matches!(pending.as_mut().poll(&mut cx), Poll::Pending), "aaa load parks");
+        let polled = pending.as_mut().poll(&mut cx);
+        assert!(matches!(polled, Poll::Pending), "aaa load parks, got {polled:?}");
     }
     let config = state.app_config.config.load().subsonic.clone().expect("subsonic config");
     let query = format!("u=alice&t={}&s={SALT}&v=1.16.1&c=tester", token("musicpass", SALT));
@@ -2906,13 +2939,21 @@ async fn get_playlists_disk_pass_skips_owner_loaded_mid_call() {
         .await
         .expect("bob marks playlist private");
     assert!(state.subsonic_users.is_loaded("bob"), "bob is loaded now");
+    // Release the parked `aaa` load: an empty write reads as an
+    // unreadable state file and the entry loads empty.
+    #[cfg(unix)]
+    release_aaa_load(&aaa_path, &state.subsonic_users);
+    // The parked loads finish on blocking threads outside these
+    // polls, so wait on the clock instead of spinning: under full
+    // suite load a bare yield loop can exhaust its bound before a
+    // blocking thread gets scheduled.
     let mut completed = None;
     for _ in 0..1000 {
         if let Poll::Ready(result) = pending.as_mut().poll(&mut cx) {
             completed = Some(result);
             break;
         }
-        tokio::task::yield_now().await;
+        tokio::time::sleep(std::time::Duration::from_millis(2)).await;
     }
     let body = completed.expect("handler completes").expect("getPlaylists answers");
     let listed = body["playlists"]["playlist"].as_array().cloned().unwrap_or_default();

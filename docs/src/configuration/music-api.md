@@ -420,6 +420,10 @@ Enable each service under `subsonic.scrobbling` in `config.yml`:
 | `scrobbling.lastfm.api_key`       | String | unset                          | Your Last.fm API key. Keep it in the environment and reference it with `${env:...}`.    |
 | `scrobbling.lastfm.api_secret`    | String | unset                          | Your Last.fm API secret. Keep it in the environment and reference it with `${env:...}`. |
 
+The config API never returns a literal Last.fm key or secret: the Web UI shows a mask instead, and saving the
+mask back keeps the stored value. An `${env:...}` reference stays visible as written and can be saved through
+the Web UI or `POST /api/v1/config/main` unchanged.
+
 Per user, in the Web UI user list under "Music scrobbling":
 
 * ListenBrainz: paste the user's token and save. The token is validated against the service before it is stored;
