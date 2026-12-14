@@ -110,7 +110,9 @@ With `follow_symlinks: true` (default):
 With `follow_symlinks: false`, the scanner skips symlinks. Streaming serves only files whose resolved path lies inside
 the resolved scan directory. The scan directory itself may be a symlink in both modes. Folder-cover and lyrics
 sidecar files follow the same rule: only regular files count, and a symlinked sidecar counts only when the deciding
-scan directory follows symlinks.
+scan directory follows symlinks. When several enabled directories sit at the same depth, discovery and serving
+both take the last one in the config. A sidecar candidate whose target cannot be read keeps the stored sidecar
+metadata for that scan instead of clearing it.
 When scan directories are nested, the innermost enabled directory that contains a file decides which rule
 applies. Only enabled scan directories take part in that choice and in serving: a file under a disabled
 directory is not served unless an enabled parent directory also contains it. Disabling a nested scan directory
@@ -283,12 +285,13 @@ of its scan directory. Two rules keep scans simple when something changes or fai
   `content_type`. When the next scan finds a different fingerprint, every file of that directory skips the
   unchanged shortcut and is re-derived under the current lists, so a file that moved from the audio list to the
   video list becomes a movie or a series episode in place of its track row. Scan directories that share one path
-  store one combined fingerprint, so a change to any of them reclassifies the path, and the new fingerprint is
-  stored only when every ordinary directory on that path was covered completely. A stale row of the old kind is
+  store one applied fingerprint per directory name, so a change to one of them reclassifies only the media kinds
+  that directory routes, and a disabled or incomplete sibling keeps its pending fingerprint without blocking the
+  others. A stale row of the old kind is
   removed only after its replacement row was written, and a row whose re-derivation fails (for example without
-  metadata resolution) stays as it was. The new fingerprint is stored only when the scan covered the directory
+  metadata resolution) stays as it was. Each directory stores its new fingerprint only when the scan covered it
   completely for every media kind its `content_type` allows; a frozen directory, an allowed but unconsumed
-  kind, or a processing or storage error keeps the old fingerprint, so the next scan retries. Entries of a kind
+  kind, or a processing or storage error keeps its old fingerprint, so the next scan retries. Entries of a kind
   the `content_type` allows but no enabled input consumes in that scan always stay, also under a fingerprint
   change. A kind the `content_type` excludes loses protection from that directory, though an overlapping
   directory that reaches the path and allows the kind without consuming it (or is disabled) can still protect

@@ -694,19 +694,28 @@ fn dir_chain(root: &Path, file_path: &str) -> Vec<PathBuf> {
 
 fn ensure_dir(
     dirs: &mut Vec<MusicDir>,
-    by_path: &mut HashMap<PathBuf, usize>,
+    by_path: &mut HashMap<(u32, PathBuf), usize>,
     path: &Path,
     parent: Option<usize>,
     music_folder_id: u32,
+    shared_paths: &HashSet<PathBuf>,
 ) -> usize {
-    if let Some(existing) = by_path.get(path).copied() {
+    let key = (music_folder_id, path.to_path_buf());
+    if let Some(existing) = by_path.get(&key).copied() {
         return existing;
     }
     let index = dirs.len();
     let path_text = path.to_string_lossy().into_owned();
-    by_path.insert(path.to_path_buf(), index);
+    by_path.insert(key, index);
+    // A path inside several folder trees gets one node and one id
+    // per folder; every other path keeps the plain path hash.
+    let id = if shared_paths.contains(path) {
+        format!("dr-{}", hash16(&format!("{music_folder_id}:{path_text}")))
+    } else {
+        format!("dr-{}", hash16(&path_text))
+    };
     dirs.push(MusicDir {
-        id: Arc::from(format!("dr-{}", hash16(&path_text))),
+        id: Arc::from(id),
         name: Arc::from(folder_name(path)),
         path: Arc::from(path_text.as_str()),
         parent_id: parent,
@@ -721,12 +730,27 @@ fn ensure_dir(
 }
 
 fn build_dirs(tracks: &[MusicTrack], folders: &[MusicFolder]) -> (Vec<MusicDir>, Vec<usize>) {
+    // One reach rule can put files of one physical directory into
+    // different folders, so a path may appear in several folder
+    // trees. Those paths get a separate node per folder.
+    let mut folders_by_path: HashMap<PathBuf, HashSet<u32>> = HashMap::new();
+    for folder in folders {
+        let root_path = Path::new(folder.path.as_ref());
+        folders_by_path.entry(root_path.to_path_buf()).or_default().insert(folder.id);
+        for track in tracks.iter().filter(|track| track.music_folder_id == Some(folder.id)) {
+            for path in dir_chain(root_path, &track.path) {
+                folders_by_path.entry(path).or_default().insert(folder.id);
+            }
+        }
+    }
+    let shared_paths: HashSet<PathBuf> =
+        folders_by_path.iter().filter(|(_, ids)| ids.len() > 1).map(|(path, _)| path.clone()).collect();
     let mut dirs: Vec<MusicDir> = Vec::new();
-    let mut by_path: HashMap<PathBuf, usize> = HashMap::new();
+    let mut by_path: HashMap<(u32, PathBuf), usize> = HashMap::new();
     let mut folder_root_dirs: Vec<usize> = Vec::with_capacity(folders.len());
     for folder in folders {
         let root_path = Path::new(folder.path.as_ref());
-        let root_index = ensure_dir(&mut dirs, &mut by_path, root_path, None, folder.id);
+        let root_index = ensure_dir(&mut dirs, &mut by_path, root_path, None, folder.id, &shared_paths);
         dirs[root_index].name = Arc::clone(&folder.name);
         folder_root_dirs.push(root_index);
         for (track_index, track) in tracks.iter().enumerate() {
@@ -736,7 +760,8 @@ fn build_dirs(tracks: &[MusicTrack], folders: &[MusicFolder]) -> (Vec<MusicDir>,
             let chain = dir_chain(root_path, &track.path);
             let mut parent_index = root_index;
             for path in chain.iter().skip(1) {
-                parent_index = ensure_dir(&mut dirs, &mut by_path, path.as_path(), Some(parent_index), folder.id);
+                parent_index =
+                    ensure_dir(&mut dirs, &mut by_path, path.as_path(), Some(parent_index), folder.id, &shared_paths);
             }
             dirs[parent_index].track_ids.push(track_index);
         }

@@ -271,18 +271,27 @@ fn combined_fingerprint(fingerprints: &[String]) -> String {
     blake3::hash(input.as_bytes()).to_hex().to_string()
 }
 
-/// Current classification fingerprints keyed by scan path. Ordinary
-/// directories sharing a path contribute together (see
-/// [`combined_fingerprint`]); Recording roots stay out.
-fn fingerprints_by_path(config: &LibraryConfig) -> HashMap<String, String> {
-    let mut grouped: HashMap<String, Vec<String>> = HashMap::new();
-    for directory in &config.scan_directories {
-        if directory.content_type != LibraryContentType::Recording {
-            grouped.entry(directory.path.clone()).or_default().push(classification_fingerprint(config, directory));
+/// Ordinary scan directories grouped by path, in config order.
+/// Recording roots stay out: they feed the DVR projection, not the
+/// ordinary catalog.
+fn ordinary_directories_by_path(config: &LibraryConfig) -> Vec<(String, Vec<usize>)> {
+    let mut groups: Vec<(String, Vec<usize>)> = Vec::new();
+    for (index, directory) in config.scan_directories.iter().enumerate() {
+        if directory.content_type == LibraryContentType::Recording {
+            continue;
+        }
+        match groups.iter_mut().find(|(path, _)| path == &directory.path) {
+            Some((_, indexes)) => indexes.push(index),
+            None => groups.push((directory.path.clone(), vec![index])),
         }
     }
-    grouped.iter().map(|(path, fingerprints)| (path.clone(), combined_fingerprint(fingerprints))).collect()
+    groups
 }
+
+/// Storage key of the applied fingerprint of one named directory.
+/// Directories on a shared path track completion separately, so a
+/// disabled or incomplete sibling never blocks the others.
+fn fingerprint_key(path: &str, name: &str) -> String { format!("{path}\u{1f}{name}") }
 
 /// One scan root a scan froze or marked for reclassification, with
 /// the reach the scanner uses: a non-recursive root covers only the
@@ -291,11 +300,18 @@ fn fingerprints_by_path(config: &LibraryConfig) -> HashMap<String, String> {
 struct RootReach {
     path: PathBuf,
     recursive: bool,
+    video: bool,
+    music: bool,
 }
 
 impl RootReach {
     fn from_directory(directory: &LibraryScanDirectory) -> Self {
-        Self { path: PathBuf::from(&directory.path), recursive: directory.recursive }
+        Self {
+            path: PathBuf::from(&directory.path),
+            recursive: directory.recursive,
+            video: accepts_extension(directory.content_type, false),
+            music: accepts_extension(directory.content_type, true),
+        }
     }
 
     fn covers(&self, path: &Path) -> bool { super::scanner::root_covers_path(&self.path, self.recursive, path) }
@@ -303,6 +319,13 @@ impl RootReach {
 
 /// Whether any of `roots` reaches `path`.
 fn reaches_any_root(path: &Path, roots: &[RootReach]) -> bool { roots.iter().any(|root| root.covers(path)) }
+
+/// Whether any of `roots` reaches `path` for the given media kind:
+/// a pending music-only directory never reclassifies movie rows on
+/// a shared path, and the other way round.
+fn reaches_any_root_for_kind(path: &Path, roots: &[RootReach], music: bool) -> bool {
+    roots.iter().any(|root| root.covers(path) && if music { root.music } else { root.video })
+}
 
 /// Whether any of `roots` reaches the file at `path`.
 fn path_reaches_any_root(path: &str, roots: &[RootReach]) -> bool { reaches_any_root(Path::new(path), roots) }
@@ -671,45 +694,67 @@ impl LibraryProcessor {
         }
         result.errors += failed_root_indexes.len();
 
-        // Classification fingerprints per path (ordinary directories
-        // sharing a path contribute one combined fingerprint). A changed fingerprint
-        // marks the root for reclassification in this scan: every
-        // file below it skips the unchanged shortcut and goes
-        // through normal classification and processing, so its row
-        // is re-derived under the current lists. No row drops up
-        // front. A stale row of the old kind leaves through the
-        // reconcile step or the orphan cleanup, only after its
-        // replacement row was written; a row whose re-derivation
-        // fails stays. A frozen root is not reclassified in this
-        // scan and keeps its old fingerprint, so the reclassification
-        // happens on the next clean scan. A root without a stored
-        // fingerprint (first scan of an existing catalog) only
-        // stores it, without a reclassification.
-        // Recording roots stay out of the fingerprint map: they feed
-        // the DVR projection, not the ordinary catalog, so their
-        // consumption never completes or blocks an ordinary root that
-        // shares their path.
-        let current_fingerprints: HashMap<String, String> = fingerprints_by_path(&self.config);
-        let root_is_frozen = |path: &str| frozen_roots.iter().any(|root| root.path.as_path() == Path::new(path));
-        let reclassify_roots: HashSet<String> = current_fingerprints
-            .iter()
-            .filter(|(path, fingerprint)| {
-                !root_is_frozen(path) && stored_fingerprints.get(*path).is_some_and(|stored| stored != *fingerprint)
-            })
-            .map(|(path, _)| path.clone())
-            .collect();
-        for root in &reclassify_roots {
-            info!("Classification changed below {root}; reclassifying its entries in this scan");
+        // Classification fingerprints track completion per named
+        // directory. A changed fingerprint marks that directory for
+        // reclassification in this scan: files it reaches for its
+        // media kinds skip the unchanged shortcut and go through
+        // normal classification and processing, so their rows are
+        // re-derived under the current lists. No row drops up front.
+        // A stale row of the old kind leaves through the reconcile
+        // step or the orphan cleanup, only after its replacement row
+        // was written; a row whose re-derivation fails stays. A
+        // directory with a failed listing is not reclassified in
+        // this scan and keeps its applied fingerprint, so the
+        // reclassification happens on the next clean scan. A disabled
+        // directory reclassifies nothing and keeps its pending
+        // fingerprint, so re-enabling it still runs the work while
+        // its enabled siblings stay incremental. A directory without
+        // a stored fingerprint (first scan of an existing catalog)
+        // only stores it, without a reclassification. Recording
+        // roots stay out: they feed the DVR projection, not the
+        // ordinary catalog, so their consumption never completes or
+        // blocks an ordinary root that shares their path.
+        let fingerprint_groups = ordinary_directories_by_path(&self.config);
+        let directories = &self.config.scan_directories;
+        let current_by_index: Vec<String> =
+            directories.iter().map(|directory| classification_fingerprint(&self.config, directory)).collect();
+        // Applied fingerprint per directory index. A path that held
+        // one directory stores its fingerprint under the path key; a
+        // shared path stores one key per directory name. A legacy
+        // combined value that still matches the current directories
+        // decomposes into their current fingerprints; any other
+        // legacy value stays as a pending marker that no current
+        // fingerprint equals.
+        let mut applied_by_index: Vec<Option<String>> = vec![None; directories.len()];
+        for (path, indexes) in &fingerprint_groups {
+            let legacy = stored_fingerprints.get(path);
+            let combined_current = combined_fingerprint(
+                &indexes.iter().map(|index| current_by_index[*index].clone()).collect::<Vec<String>>(),
+            );
+            for index in indexes {
+                let directory = &directories[*index];
+                let per_directory = stored_fingerprints.get(&fingerprint_key(path, &directory.name)).cloned();
+                applied_by_index[*index] = match (per_directory, legacy) {
+                    (Some(applied), _) => Some(applied),
+                    (None, Some(stored)) if *stored == combined_current => Some(current_by_index[*index].clone()),
+                    (None, Some(stored)) => Some(stored.clone()),
+                    (None, None) => None,
+                };
+            }
         }
-        let reclassify_paths: Vec<RootReach> = self
-            .config
-            .scan_directories
+        let reclassify_paths: Vec<RootReach> = directories
             .iter()
-            .filter(|directory| {
-                directory.content_type != LibraryContentType::Recording && reclassify_roots.contains(&directory.path)
+            .enumerate()
+            .filter(|(index, directory)| {
+                directory.enabled
+                    && !failed_root_indexes.contains(index)
+                    && applied_by_index[*index].as_ref().is_some_and(|applied| applied != &current_by_index[*index])
             })
-            .map(RootReach::from_directory)
+            .map(|(_, directory)| RootReach::from_directory(directory))
             .collect();
+        for root in &reclassify_paths {
+            info!("Classification changed below {}; reclassifying its entries in this scan", root.path.display());
+        }
         let mut incomplete_roots: HashSet<String> = HashSet::new();
         let mut existing_map: HashMap<String, Vec<MetadataCacheEntry>> = HashMap::new();
         for entry in &existing_entries {
@@ -936,30 +981,47 @@ impl LibraryProcessor {
             self.storage.cleanup_orphaned_thumbnails().await;
         }
 
-        // Persist the fingerprints of this scan. A path stores its
-        // combined fingerprint only when the scan covered every
-        // ordinary directory on it completely: every media kind its
-        // rows and content types involve was consumed, no directory
-        // on it was frozen, and no processing or storage error
-        // touched it. Every other path keeps its stored fingerprint
-        // (or none), so the next scan retries its reclassification.
+        // Persist the fingerprints of this scan, per named
+        // directory. A directory advances to its current fingerprint
+        // only when this scan covered it completely: every media
+        // kind its rows and content type involve was consumed, its
+        // listing did not fail, and no processing or storage error
+        // touched its path. Every other directory keeps its applied
+        // fingerprint (or none), so the next scan retries its
+        // reclassification while completed siblings stay applied.
+        // The path key keeps the combined fingerprint of the applied
+        // values, ready once every directory on the path has one.
         // Paths no longer configured drop out of the map. Recording
         // roots store no fingerprint: only ordinary roots count
         // here, as in row retention.
         if self.config.enabled {
             let mut fingerprints_to_store: HashMap<String, String> = HashMap::new();
-            for (path, fingerprint) in &current_fingerprints {
-                let complete = !incomplete_roots.contains(path)
-                    && self.config.scan_directories.iter().enumerate().all(|(index, directory)| {
-                        directory.content_type == LibraryContentType::Recording
-                            || &directory.path != path
-                            || (!failed_root_indexes.contains(&index)
-                                && self.fingerprint_root_complete(index, &existing_entries))
-                    });
-                if complete {
-                    fingerprints_to_store.insert(path.clone(), fingerprint.clone());
-                } else if let Some(stored) = stored_fingerprints.get(path) {
-                    fingerprints_to_store.insert(path.clone(), stored.clone());
+            for (path, indexes) in &fingerprint_groups {
+                let shared_path = indexes.len() > 1;
+                let mut applied_fingerprints: Vec<String> = Vec::with_capacity(indexes.len());
+                let mut all_applied = true;
+                for index in indexes {
+                    let directory = &self.config.scan_directories[*index];
+                    let complete = !incomplete_roots.contains(path)
+                        && !failed_root_indexes.contains(index)
+                        && self.fingerprint_root_complete(*index, &existing_entries);
+                    let applied = if complete {
+                        Some(current_by_index[*index].clone())
+                    } else {
+                        applied_by_index[*index].clone()
+                    };
+                    match applied {
+                        Some(applied) => {
+                            if shared_path {
+                                fingerprints_to_store.insert(fingerprint_key(path, &directory.name), applied.clone());
+                            }
+                            applied_fingerprints.push(applied);
+                        }
+                        None => all_applied = false,
+                    }
+                }
+                if all_applied {
+                    fingerprints_to_store.insert(path.clone(), combined_fingerprint(&applied_fingerprints));
                 }
             }
             if fingerprints_to_store != stored_fingerprints {
@@ -1304,11 +1366,11 @@ impl LibraryProcessor {
                 claim_scan_uuid(claims, &existing_entry.uuid, &file.file_path)
             };
             // The sidecar shortcut only serves music entries whose probe completed.
-            // A reclassify root skips it: the file goes through normal
-            // processing and its row is re-derived in place.
+            // A reclassify root for music skips it: the file goes
+            // through normal processing and its row is re-derived.
             let sidecar_shortcut = reused
                 && matches!(&existing_entry.metadata, MediaMetadata::Music(music) if !music.probe_incomplete || !music_state.can_probe);
-            let reclassify = path_reaches_any_root(&file.file_path, reclassify_roots);
+            let reclassify = reaches_any_root_for_kind(Path::new(&file.file_path), reclassify_roots, true);
             if !force_rescan && !reclassify && sidecar_shortcut && !existing_entry.is_file_modified(file, 0, 0) {
                 let action = self.refresh_track_sidecars(file, existing_entry, music_state).await?;
                 claims.confirmed.insert(uuid);
@@ -1387,11 +1449,12 @@ impl LibraryProcessor {
         let (cover_path, thumbnail_hash) = if let Some(found) = &folder_cover {
             (Some(found.to_string_lossy().into_owned()), None)
         } else {
-            let album_dir = album_directory(&file.path, &file.relative_folders);
-            let folder_stored = stored.cover_path.as_deref().is_some_and(|stored_path| {
-                let parent = Path::new(stored_path).parent();
-                parent == file.path.parent() || parent == Some(album_dir.as_path())
-            });
+            // Stored folder covers carry no thumbnail hash; embedded
+            // covers pair their stored path with the hash of the
+            // extracted thumbnail. A clean lookup that finds no
+            // folder cover retires a stored folder cover wherever it
+            // pointed, and the embedded art gets its attempt instead.
+            let folder_stored = stored.cover_path.is_some() && existing_entry.thumbnail_hash.is_none();
             let nothing_stored = stored.cover_path.is_none() && existing_entry.thumbnail_hash.is_none();
             if folder_stored || nothing_stored {
                 self.embedded_cover_fallback(file, music_state).await
@@ -1711,7 +1774,7 @@ impl LibraryProcessor {
             } else {
                 claim_scan_uuid(claims, &existing_entry.uuid, &file.file_path)
             };
-            let reclassify = path_reaches_any_root(&file.file_path, reclassify_roots);
+            let reclassify = reaches_any_root_for_kind(Path::new(&file.file_path), reclassify_roots, false);
             if !force_rescan && !reclassify && kind_matches && reused && !existing_entry.is_file_modified(file, 0, 0) {
                 debug!("File unchanged, skipping: {}", file.file_path);
                 claims.confirmed.insert(uuid);
@@ -1907,8 +1970,9 @@ impl LibraryProcessor {
         // root below any scanned episode skips it, so the series
         // re-derives under the current classification; the stored
         // rows stay until the rewritten series row stands.
-        let reclassify =
-            episodes.iter().any(|episode| path_reaches_any_root(&episode.file.file_path, reclassify_roots));
+        let reclassify = episodes
+            .iter()
+            .any(|episode| reaches_any_root_for_kind(Path::new(&episode.file.file_path), reclassify_roots, false));
         if !force_rescan && !reclassify {
             if let Some(canonical) = canonical_row {
                 if owner_rows.len() == 1
@@ -2375,18 +2439,29 @@ impl LibraryProcessor {
 /// Whether a directory entry counts as a regular file for sidecar
 /// lookups: symlinks only when the deciding root follows them and
 /// the target is a file. Directories and other kinds never count.
-async fn entry_is_regular_file(entry: &tokio::fs::DirEntry, follow_symlinks: bool) -> bool {
-    let Ok(file_type) = entry.file_type().await else { return false };
+/// A missing symlink target is a plain non-match; any other error
+/// propagates, so the caller can tell an unreadable candidate from
+/// an absent one instead of dropping stored sidecar metadata.
+async fn entry_is_regular_file(entry: &tokio::fs::DirEntry, follow_symlinks: bool) -> Result<bool, io::Error> {
+    let file_type = entry.file_type().await?;
     if file_type.is_symlink() {
-        return follow_symlinks && tokio::fs::metadata(entry.path()).await.is_ok_and(|meta| meta.is_file());
+        if !follow_symlinks {
+            return Ok(false);
+        }
+        return match tokio::fs::metadata(entry.path()).await {
+            Ok(meta) => Ok(meta.is_file()),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(err) => Err(err),
+        };
     }
-    file_type.is_file()
+    Ok(file_type.is_file())
 }
 
 /// The symlink rule of the enabled scan directory that decides for
-/// `dir`: the deepest directory whose path prefixes `dir` (lowest
-/// index on a tie). No deciding directory reads as no follow, so
-/// sidecar lookups fail closed.
+/// `dir`: the deepest directory whose path prefixes `dir`. Equal
+/// depths keep the last directory, matching the serving path check,
+/// so discovery and serving read one root alike. No deciding
+/// directory reads as no follow, so sidecar lookups fail closed.
 fn follow_symlinks_for_directory(directories: &[LibraryScanDirectory], dir: &Path) -> bool {
     let mut best: Option<(usize, usize, bool)> = None;
     for (index, directory) in directories.iter().enumerate() {
@@ -2399,7 +2474,7 @@ fn follow_symlinks_for_directory(directories: &[LibraryScanDirectory], dir: &Pat
         }
         let depth = root.components().count();
         let better = best.is_none_or(|(known_depth, known_index, _)| {
-            depth > known_depth || (depth == known_depth && index < known_index)
+            depth > known_depth || (depth == known_depth && index > known_index)
         });
         if better {
             best = Some((depth, index, directory.follow_symlinks));
@@ -2419,9 +2494,13 @@ async fn find_track_lyrics_path(
     let Some(dir) = file.path.parent() else {
         return Ok(None);
     };
+    let Some(file_name) = file.path.file_name().and_then(|name| name.to_str()) else {
+        return Ok(None);
+    };
     let key = (dir.to_path_buf(), follow_symlinks_for_directory(directories, dir));
     if !music_state.folder_listings.contains_key(&key) {
-        match read_dir_names(dir, key.1).await {
+        let is_candidate = |name: &str| find_lyrics_file_name(&[name.to_string()], file_name).is_some();
+        match read_dir_names(dir, key.1, &is_candidate).await {
             Ok(names) => {
                 music_state.folder_listings.insert(key.clone(), Some(names));
             }
@@ -2436,22 +2515,33 @@ async fn find_track_lyrics_path(
     let Some(Some(names)) = music_state.folder_listings.get(&key) else {
         return Err(io::Error::other("cached folder listing failure"));
     };
-    let Some(file_name) = file.path.file_name().and_then(|name| name.to_str()) else {
-        return Ok(None);
-    };
     let Some(found) = find_lyrics_file_name(names, file_name) else {
         return Ok(None);
     };
     Ok(Some(dir.join(found).to_string_lossy().into_owned()))
 }
 
-async fn read_dir_names(dir: &Path, follow_symlinks: bool) -> Result<Vec<String>, io::Error> {
+/// Reads the regular file names of one directory. An unreadable
+/// candidate entry fails the listing, so stored sidecar metadata
+/// survives the scan; an unreadable other entry is skipped with a
+/// warning instead of failing the whole lookup.
+async fn read_dir_names(
+    dir: &Path,
+    follow_symlinks: bool,
+    is_candidate: &(dyn Fn(&str) -> bool + Send + Sync),
+) -> Result<Vec<String>, io::Error> {
     let mut read_dir = tokio::fs::read_dir(dir).await?;
     let mut names = Vec::new();
     while let Some(entry) = read_dir.next_entry().await? {
-        if entry_is_regular_file(&entry, follow_symlinks).await {
-            if let Some(name) = entry.file_name().to_str() {
-                names.push(name.to_string());
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        match entry_is_regular_file(&entry, follow_symlinks).await {
+            Ok(true) => names.push(name),
+            Ok(false) => {}
+            Err(err) if is_candidate(&name) => return Err(err),
+            Err(err) => {
+                warn!("Skipping unreadable entry {} during sidecar lookup: {err}", entry.path().display());
             }
         }
     }
@@ -2508,15 +2598,8 @@ async fn find_cover_in_dir_cached(
 }
 
 async fn find_cover_in_dir(dir: &Path, follow_symlinks: bool) -> Result<Option<PathBuf>, io::Error> {
-    let mut read_dir = tokio::fs::read_dir(dir).await?;
-    let mut names = Vec::new();
-    while let Some(entry) = read_dir.next_entry().await? {
-        if entry_is_regular_file(&entry, follow_symlinks).await {
-            if let Some(name) = entry.file_name().to_str() {
-                names.push(name.to_string());
-            }
-        }
-    }
+    let is_candidate = |name: &str| find_cover_image_name(&[name.to_string()]).is_some();
+    let names = read_dir_names(dir, follow_symlinks, &is_candidate).await?;
     Ok(find_cover_image_name(&names).map(|name| dir.join(name)))
 }
 
@@ -3355,6 +3438,112 @@ mod tests {
         let expected_path = processor.storage.get_thumbnail_path("embeddedhash").to_string_lossy().into_owned();
         assert_eq!(music.cover_path.as_deref(), Some(expected_path.as_str()));
         assert_eq!(entries[0].thumbnail_hash.as_deref(), Some("embeddedhash"));
+    }
+
+    #[tokio::test]
+    async fn folder_cover_above_new_root_is_retired_for_embedded_art() {
+        let storage = tempfile::tempdir().unwrap();
+        let media_root = tempfile::tempdir().unwrap();
+        let disk1 = media_root.path().join("library");
+        tokio::fs::create_dir_all(&disk1).await.unwrap();
+        let track_path = disk1.join("01 - Song.mp3");
+        tokio::fs::write(&track_path, b"fake audio").await.unwrap();
+        // The only scan root is now the library folder; the stored
+        // folder cover sits above it and a clean lookup finds none.
+        let processor = music_scan_processor(storage.path(), &disk1);
+        processor.storage.initialize().await.unwrap();
+        let file = track_file(track_path, 10, 42);
+        let stored = MusicMetadata {
+            cover_path: Some(media_root.path().join("cover.jpg").to_string_lossy().into_owned()),
+            ..MusicMetadata::default()
+        };
+        let existing = MetadataCacheEntry::new(file.file_path.clone(), 10, 42, MediaMetadata::Music(stored));
+        processor.storage.store(&existing).await.unwrap();
+        let mut state = music_state(false);
+        state.cover_hashes.insert(disk1.clone(), Some("embeddedhash".to_string()));
+        let action = processor.refresh_track_sidecars(&file, &existing, &mut state).await.unwrap();
+        assert_eq!(action, ProcessAction::Updated);
+        let entries = processor.get_all_entries().await.unwrap();
+        let music = match &entries[0].metadata {
+            MediaMetadata::Music(music) => music,
+            other => panic!("expected music entry, got {other:?}"),
+        };
+        let expected_path = processor.storage.get_thumbnail_path("embeddedhash").to_string_lossy().into_owned();
+        assert_eq!(music.cover_path.as_deref(), Some(expected_path.as_str()));
+        assert_eq!(entries[0].thumbnail_hash.as_deref(), Some("embeddedhash"));
+    }
+
+    #[tokio::test]
+    async fn embedded_cover_outside_root_is_kept_when_no_folder_cover_found() {
+        let storage = tempfile::tempdir().unwrap();
+        let media_root = tempfile::tempdir().unwrap();
+        let disk1 = media_root.path().join("library");
+        tokio::fs::create_dir_all(&disk1).await.unwrap();
+        let track_path = disk1.join("01 - Song.mp3");
+        tokio::fs::write(&track_path, b"fake audio").await.unwrap();
+        let processor = music_scan_processor(storage.path(), &disk1);
+        processor.storage.initialize().await.unwrap();
+        let file = track_file(track_path, 10, 42);
+        let thumbnail_path = processor.storage.get_thumbnail_path("storedhash").to_string_lossy().into_owned();
+        let stored = MusicMetadata { cover_path: Some(thumbnail_path.clone()), ..MusicMetadata::default() };
+        let mut existing = MetadataCacheEntry::new(file.file_path.clone(), 10, 42, MediaMetadata::Music(stored));
+        existing.thumbnail_hash = Some("storedhash".to_string());
+        processor.storage.store(&existing).await.unwrap();
+        let mut state = music_state(false);
+        let action = processor.refresh_track_sidecars(&file, &existing, &mut state).await.unwrap();
+        assert_eq!(action, ProcessAction::Unchanged);
+        let entries = processor.get_all_entries().await.unwrap();
+        let music = match &entries[0].metadata {
+            MediaMetadata::Music(music) => music,
+            other => panic!("expected music entry, got {other:?}"),
+        };
+        assert_eq!(music.cover_path.as_deref(), Some(thumbnail_path.as_str()));
+        assert_eq!(entries[0].thumbnail_hash.as_deref(), Some("storedhash"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn sidecar_candidate_with_unreadable_target_fails_the_listing() {
+        use std::os::unix::fs::PermissionsExt;
+        let storage = tempfile::tempdir().unwrap();
+        let music_root = tempfile::tempdir().unwrap();
+        let album_dir = music_root.path().join("Artist").join("Album");
+        let secret_dir = music_root.path().join("secret");
+        tokio::fs::create_dir_all(&album_dir).await.unwrap();
+        tokio::fs::create_dir_all(&secret_dir).await.unwrap();
+        tokio::fs::write(secret_dir.join("target.lrc"), b"lyrics").await.unwrap();
+        tokio::fs::write(secret_dir.join("cover-target.jpg"), b"image").await.unwrap();
+        let track_path = album_dir.join("01 - Song.mp3");
+        tokio::fs::write(&track_path, b"fake audio").await.unwrap();
+        std::os::unix::fs::symlink(secret_dir.join("target.lrc"), album_dir.join("01 - Song.lrc")).unwrap();
+        std::os::unix::fs::symlink(secret_dir.join("cover-target.jpg"), album_dir.join("cover.jpg")).unwrap();
+        let processor = music_scan_processor(storage.path(), music_root.path());
+        let file = track_file(track_path, 10, 42);
+        std::fs::set_permissions(&secret_dir, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let mut state = music_state(false);
+        let lyrics_result = find_track_lyrics_path(&file, &processor.config.scan_directories, &mut state).await;
+        let cover_result = find_folder_cover(&file, &processor.config.scan_directories, &mut state.folder_covers).await;
+        std::fs::set_permissions(&secret_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(lyrics_result.is_err(), "unreadable lyrics candidate must fail the listing: {lyrics_result:?}");
+        assert!(cover_result.is_err(), "unreadable cover candidate must fail the listing: {cover_result:?}");
+    }
+
+    #[test]
+    fn follow_symlinks_tie_uses_last_root_like_serving() {
+        let make = |follow_symlinks: bool| LibraryScanDirectory {
+            enabled: true,
+            path: "/media".to_string(),
+            name: "media".to_string(),
+            content_type: LibraryContentType::Music,
+            recursive: true,
+            follow_symlinks,
+        };
+        let dir = Path::new("/media/album");
+        assert!(
+            !follow_symlinks_for_directory(&[make(true), make(false)], dir),
+            "serving picks the last equally deep root, so discovery must too"
+        );
+        assert!(follow_symlinks_for_directory(&[make(false), make(true)], dir));
     }
 
     #[tokio::test]
@@ -4449,6 +4638,64 @@ mod tests {
         );
         let status = music_now.catalog_status().await.unwrap();
         assert_eq!((status.series, status.episodes, status.total_items), (0, 0, 2));
+    }
+
+    #[tokio::test]
+    async fn disabled_sibling_does_not_reclassify_enabled_directory_repeatedly() {
+        let storage = tempfile::tempdir().unwrap();
+        let media_root = tempfile::tempdir().unwrap();
+        tokio::fs::write(media_root.path().join("MovieOne.mkv"), b"fake movie one").await.unwrap();
+        tokio::fs::write(media_root.path().join("MovieTwo.mkv"), b"fake movie two").await.unwrap();
+        let root_key = media_root.path().to_string_lossy().into_owned();
+        let make = |music_enabled: bool, music_type: LibraryContentType| {
+            let config = LibraryConfig::from(&LibraryConfigDto {
+                enabled: true,
+                supported_vod_extensions: vec!["mkv".to_string()],
+                supported_audio_extensions: vec!["mp3".to_string()],
+                scan_directories: vec![
+                    LibraryScanDirectoryDto {
+                        path: root_key.clone(),
+                        name: "music".to_string(),
+                        content_type: music_type,
+                        enabled: music_enabled,
+                        ..LibraryScanDirectoryDto::default()
+                    },
+                    LibraryScanDirectoryDto {
+                        path: root_key.clone(),
+                        name: "movies".to_string(),
+                        content_type: LibraryContentType::Movie,
+                        ..LibraryScanDirectoryDto::default()
+                    },
+                ],
+                metadata: shared::model::LibraryMetadataConfigDto { fallback_to_filename: true, ..Default::default() },
+                ..LibraryConfigDto::default()
+            });
+            LibraryProcessor::new(config, None, reqwest::Client::new(), storage.path().to_str().unwrap())
+        };
+
+        let baseline = make(true, LibraryContentType::Music);
+        baseline.scan(false).await.expect("baseline scan");
+        let initial = baseline.get_all_entries().await.unwrap();
+        assert_eq!(catalog_kinds_of(&initial), vec!["movie", "movie"]);
+
+        // Music is disabled and its content type changed. The movie
+        // rows did not change, so they stay incremental in this scan
+        // and in the next one.
+        let changed_while_disabled = make(false, LibraryContentType::Auto);
+        let result = changed_while_disabled.scan(false).await.expect("disabled sibling scan");
+        assert_eq!((result.files_added, result.files_updated), (0, 0));
+        let again = make(false, LibraryContentType::Auto);
+        let result = again.scan(false).await.expect("second disabled sibling scan");
+        assert_eq!((result.files_added, result.files_updated), (0, 0));
+
+        // Re-enabling music still runs its pending reclassification
+        // once; the scan after that is incremental again.
+        let reenabled = make(true, LibraryContentType::Auto);
+        let result = reenabled.scan(false).await.expect("re-enabled scan");
+        assert_eq!((result.files_added, result.files_updated), (0, 2));
+        let settled = make(true, LibraryContentType::Auto);
+        let result = settled.scan(false).await.expect("settled scan");
+        assert_eq!((result.files_added, result.files_updated), (0, 0));
     }
 
     #[tokio::test]

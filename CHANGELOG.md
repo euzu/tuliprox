@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+- **Library scans keep shared-path directories, overlapping music folders and sidecars exact.** Two scan
+  directories on one path now track their classification fingerprints per directory name, so disabling one
+  directory and changing its `content_type` no longer reprocesses the unchanged files of its enabled sibling on
+  every scan, while the disabled directory keeps its pending reclassification for when it is enabled again.
+  Overlapping music folders keep separate directory nodes per folder tree, so a non-recursive folder inside a
+  recursive one no longer lists the nested subfolder, and paths used by one folder keep their existing ids. A
+  stored folder cover is retired when a clean lookup finds no folder cover, even when the scan root moved below
+  the folder the cover came from; embedded covers stay untouched. A folder-cover or lyrics candidate that
+  cannot be checked (for example a followed symlink whose target returns an error) now fails that listing and
+  keeps the stored sidecar metadata instead of clearing it, and sidecar discovery takes the same equally deep
+  scan directory as serving.
+
 - **Last.fm connect popups and ListenBrainz token clearing keep per-click ownership exact.** A second connect
   click now closes the first popup instead of orphaning it, and a stale connect completion closes only its own
   popup, so the active popup still hands off to Last.fm. The handed-off popup drops its opener link before it

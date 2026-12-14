@@ -939,11 +939,15 @@ impl MusicIndexHolder {
         Some(RebuildGuard { holder: self, generation, finished: false })
     }
 
-    /// Releases the flight slot after one rebuild run. Returns the
-    /// generation of one follow-up run when a trigger arrived while
-    /// the rebuild ran, and keeps the slot claimed for that run.
-    pub fn finish_rebuild(&self) -> Option<u64> {
+    /// Releases the flight slot after one rebuild run, but only for
+    /// the guard generation that owns it. Returns the generation of
+    /// one follow-up run when a trigger arrived while the rebuild
+    /// ran, and keeps the slot claimed for that run.
+    fn finish_rebuild(&self, generation: u64) -> Option<u64> {
         let mut state = self.rebuild_state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !state.active || state.generation != generation {
+            return None;
+        }
         if state.dirty {
             state.dirty = false;
             state.active = true;
@@ -1086,7 +1090,11 @@ impl RebuildGuard<'_> {
     /// the slot claimed for that run.
     pub fn finish(mut self) -> Option<Self> {
         self.finished = true;
-        self.holder.finish_rebuild().map(|generation| Self { holder: self.holder, generation, finished: false })
+        self.holder.finish_rebuild(self.generation).map(|generation| Self {
+            holder: self.holder,
+            generation,
+            finished: false,
+        })
     }
 }
 

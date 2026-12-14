@@ -478,6 +478,40 @@ fn folder_tree_links_parents_children_and_tracks() {
     assert_eq!(top_level.track_ids, root.track_ids);
 }
 
+#[test]
+fn overlapping_folders_keep_separate_directory_nodes() {
+    let entries = vec![
+        track("/music/archive/Top.mp3", "Top", "Artist", "Album"),
+        track("/music/archive/sub/Deep.mp3", "Deep", "Artist", "Album"),
+    ];
+    let dirs = vec![
+        scan_dir("/music"),
+        MusicScanDir {
+            path: "/music/archive".to_string(),
+            name: String::new(),
+            content_type: LibraryContentType::Music,
+            recursive: false,
+        },
+    ];
+    let index = build(&entries, &dirs);
+    assert_eq!(index.folders().len(), 2);
+    let music_root = index.root_dir(1).expect("music root dir");
+    let archive_root = index.root_dir(2).expect("archive root dir");
+    assert_eq!(archive_root.child_dir_ids.len(), 0, "non-recursive folder must not list sub");
+    assert_eq!(archive_root.track_ids.len(), 1);
+    assert_eq!(index.tracks()[archive_root.track_ids[0]].title.as_ref(), "Top");
+    assert_eq!(music_root.child_dir_ids.len(), 1);
+    let archive_in_music = &index.dirs()[music_root.child_dir_ids[0]];
+    assert_ne!(archive_in_music.id, archive_root.id, "shared path gets one node per folder");
+    assert_eq!(archive_in_music.child_dir_ids.len(), 1);
+    let sub = &index.dirs()[archive_in_music.child_dir_ids[0]];
+    assert_eq!(sub.name.as_ref(), "sub");
+    assert_eq!(sub.track_ids.len(), 1);
+    assert_eq!(index.tracks()[sub.track_ids[0]].title.as_ref(), "Deep");
+    let expected_music_id = format!("dr-{}", blake3::hash(b"/music").to_hex().chars().take(16).collect::<String>());
+    assert_eq!(music_root.id.as_ref(), expected_music_id, "unambiguous paths keep their existing id");
+}
+
 fn artist_dir_index(index: &MusicIndex, name: &str) -> usize {
     index.dirs().iter().position(|dir| dir.name.as_ref() == name).expect("dir fixture")
 }
@@ -1134,6 +1168,19 @@ fn rebuild_flight_coalesces_triggers_into_one_follow_up() {
     assert!(follow_up.generation() > first_generation);
     assert!(follow_up.finish().is_none(), "clean flight releases the slot");
     assert!(holder.try_begin_rebuild().is_some(), "slot is free for the next trigger");
+}
+
+#[test]
+fn finish_rebuild_cannot_release_a_held_flight() {
+    let holder = MusicIndexHolder::new();
+    let guard = holder.try_begin_rebuild().expect("first flight claims the slot");
+    // A finish with a foreign generation cannot release the slot: a
+    // second trigger must coalesce, not claim a second flight.
+    assert_eq!(holder.finish_rebuild(guard.generation() + 999), None);
+    assert!(holder.try_begin_rebuild().is_none(), "held flight stays claimed");
+    drop(guard);
+    let guard = holder.try_begin_rebuild().expect("slot frees once the owner drops");
+    assert!(guard.finish().is_none(), "clean flight releases the slot");
 }
 
 #[test]
