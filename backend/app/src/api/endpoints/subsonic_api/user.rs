@@ -584,26 +584,10 @@ pub async fn star(req: SubsonicRequest) -> SubsonicResult<Value> {
 
 pub async fn unstar(req: SubsonicRequest) -> SubsonicResult<Value> {
     let name = username(&req)?;
-    // Unknown ids stay unstarred without an error, like the reference.
-    // Invisible ids answer the same way and keep their stored star,
-    // so hiding a track never deletes it.
-    let ids = star_ids(&req);
-    if ids.is_empty() {
-        return Err(SubsonicError::missing_parameter("id"));
-    }
-    let known: Vec<String> = ids.into_iter().filter(|id| req.entity_visible(id.as_str())).collect();
-    let epoch = auth_epoch(&req)?;
-    req.state
-        .subsonic_users
-        .update_if_epoch(&name, epoch, |data| {
-            for id in &known {
-                data.starred.remove(id);
-            }
-            Ok(())
-        })
-        .await
-        .map_err(store_error)?;
-    Ok(empty_value())
+    // Unknown and invisible ids stay unstarred without an error,
+    // like the reference; invisible ids keep their stored star, so
+    // hiding a track never deletes it.
+    set_star(&req, &name, false).await
 }
 
 fn starred_sorted(data: &UserStateData) -> Vec<(String, i64)> {
@@ -613,6 +597,29 @@ fn starred_sorted(data: &UserStateData) -> Vec<(String, i64)> {
 }
 
 fn folder_matches(folder: Option<u32>, wanted: Option<u32>) -> bool { wanted.is_none_or(|id| folder == Some(id)) }
+
+/// Whether a starred artist belongs to the wanted folder: it owns
+/// a visible album in the folder, or a visible track in the folder
+/// credits it. Track-only artists own no album, so their track
+/// credits decide, like in search.
+fn starred_artist_in_folder(req: &SubsonicRequest, artist: &MusicArtist, wanted: u32) -> bool {
+    let own_album = artist.album_ids.iter().filter_map(|album_id| req.view.album_by_index(*album_id)).any(|album| {
+        album.in_music_folder(wanted)
+            || album.track_ids.iter().any(|track_id| {
+                req.index.tracks().get(*track_id).is_some_and(|track| track.music_folder_id == Some(wanted))
+            })
+    });
+    own_album
+        || req.view.visible_track_indices().iter().any(|idx| {
+            let track = &req.index.tracks()[*idx];
+            track.music_folder_id == Some(wanted)
+                && track
+                    .artist_ids
+                    .iter()
+                    .chain(track.album_artist_ids.iter())
+                    .any(|artist_id| req.index.artists()[*artist_id].id.as_ref() == artist.id.as_ref())
+        })
+}
 
 #[derive(Serialize)]
 struct StarredPayload {
@@ -645,14 +652,7 @@ pub async fn get_starred(req: SubsonicRequest) -> SubsonicResult<Value> {
                 albums.push(album_child(&req.index, album, Some(&album_annotations(&data, &req.index, album))));
             }
         } else if let Some(artist) = req.view.artist_by_id(&id) {
-            let in_folder = folder_id.is_none_or(|wanted| {
-                artist.album_ids.iter().filter_map(|album_id| req.view.album_by_index(*album_id)).any(|album| {
-                    album.in_music_folder(wanted)
-                        || album.track_ids.iter().any(|track_id| {
-                            req.index.tracks().get(*track_id).is_some_and(|track| track.music_folder_id == Some(wanted))
-                        })
-                })
-            });
+            let in_folder = folder_id.is_none_or(|wanted| starred_artist_in_folder(&req, artist, wanted));
             if in_folder {
                 artists.push(artist_entry(artist, Some(&artist_annotations(&data, artist))));
             }
@@ -692,14 +692,7 @@ pub async fn get_starred2(req: SubsonicRequest) -> SubsonicResult<Value> {
                 albums.push(album_id3(&req.index, album, Some(&album_annotations(&data, &req.index, album))));
             }
         } else if let Some(artist) = req.view.artist_by_id(&id) {
-            let in_folder = folder_id.is_none_or(|wanted| {
-                artist.album_ids.iter().filter_map(|album_id| req.view.album_by_index(*album_id)).any(|album| {
-                    album.in_music_folder(wanted)
-                        || album.track_ids.iter().any(|track_id| {
-                            req.index.tracks().get(*track_id).is_some_and(|track| track.music_folder_id == Some(wanted))
-                        })
-                })
-            });
+            let in_folder = folder_id.is_none_or(|wanted| starred_artist_in_folder(&req, artist, wanted));
             if in_folder {
                 artists.push(artist_id3(artist, Some(&artist_annotations(&data, artist))));
             }

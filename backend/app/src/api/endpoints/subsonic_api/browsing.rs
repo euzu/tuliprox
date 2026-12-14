@@ -459,7 +459,8 @@ fn album_list_request(req: &SubsonicRequest) -> SubsonicResult<AlbumListRequest<
 
 /// Album indices for a per-user list kind: frequent by summed play
 /// count, recent by latest play, starred by star date and highest by
-/// rating, each descending with the album name as tie-break.
+/// rating, each descending with the visible album sort name as
+/// tie-break.
 fn user_album_list(
     req: &SubsonicRequest,
     data: &UserStateData,
@@ -500,8 +501,10 @@ fn user_album_list(
         }
     }
     scored.sort_by(|a, b| {
-        b.1.cmp(&a.1)
-            .then_with(|| req.index.albums()[a.0].sort_name.as_ref().cmp(req.index.albums()[b.0].sort_name.as_ref()))
+        b.1.cmp(&a.1).then_with(|| {
+            let sort_name = |idx: usize| req.view.album_by_index(idx).map_or("", |album| album.sort_name.as_ref());
+            sort_name(a.0).cmp(sort_name(b.0))
+        })
     });
     scored.into_iter().map(|(album_index, _)| album_index).skip(offset).take(size).collect()
 }

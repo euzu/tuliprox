@@ -4985,3 +4985,105 @@ async fn guessed_ids_answer_like_unknown_on_media_endpoints() {
     let value = payload_of(&body)["lyrics"]["value"].as_str().expect("lyrics value").to_string();
     assert!(value.contains("embedded line one"), "{body}");
 }
+
+#[tokio::test]
+async fn album_list_highest_tie_break_uses_the_visible_sort_name() {
+    let mut hidden = fixture_track(
+        "/one/Artist A/Shared/01 - Hidden.mp3",
+        "Hidden Song",
+        "Artist A",
+        "Artist A",
+        "AAA Hidden Album",
+    );
+    hidden.mb_album_id = Some("mb-tie-break".to_string());
+    hidden.album_sort = Some("AAA Hidden".to_string());
+    hidden.track = Some(1);
+    let mut visible =
+        fixture_track("/two/Artist B/Shared/01 - Visible.mp3", "Visible Song", "Artist B", "Artist B", "ZZZ Visible");
+    visible.mb_album_id = Some("mb-tie-break".to_string());
+    visible.track = Some(1);
+    let mut middle =
+        fixture_track("/one/Artist C/MMM Album/01 - Middle.mp3", "Middle Song", "Artist C", "Artist C", "MMM Album");
+    middle.track = Some(1);
+    let index = MusicIndex::build(
+        &[
+            fixture_entry("/one/Artist A/Shared/01 - Hidden.mp3", hidden),
+            fixture_entry("/two/Artist B/Shared/01 - Visible.mp3", visible),
+            fixture_entry("/one/Artist C/MMM Album/01 - Middle.mp3", middle),
+        ],
+        &[music_dir("/one".to_string()), music_dir("/two".to_string())],
+        "The",
+    );
+    let (state, fixture) = state_with_index(index);
+    let visible_track = fixture.track_id("Visible Song");
+    let middle_track = fixture.track_id("Middle Song");
+    let shared_idx =
+        fixture.index.tracks().iter().find(|track| track.title.as_ref() == "Visible Song").expect("track").album_id;
+    let shared_album = fixture.index.albums()[shared_idx].id.to_string();
+    let mmm_idx =
+        fixture.index.tracks().iter().find(|track| track.title.as_ref() == "Middle Song").expect("track").album_id;
+    let mmm_album = fixture.index.albums()[mmm_idx].id.to_string();
+    // The global album sorts by the hidden track sort tag; the view
+    // album sorts by the visible track label.
+    assert_eq!(fixture.index.albums()[shared_idx].sort_name.as_ref(), "AAA Hidden");
+    let view = crate::api::model::MusicView::build(
+        Arc::clone(&fixture.index),
+        Arc::new(crate::api::model::TargetMusicSet::new(vec![visible_track.clone(), middle_track.clone()])),
+    );
+    assert_eq!(view.album_by_id(&shared_album).expect("view album").sort_name.as_ref(), "ZZZ Visible");
+    assert_eq!(view.album_by_id(&mmm_album).expect("view album").sort_name.as_ref(), "MMM Album");
+    write_target_tracks(&state, "main", &[visible_track, middle_track]);
+    let auth = auth_query("alice", "musicpass");
+    for album in [&shared_album, &mmm_album] {
+        let (_, body) =
+            call(&state, Method::GET, &format!("/rest/setRating?f=json&id={album}&rating=5&{auth}"), None).await;
+        assert_eq!(status_field(&body), "ok", "{body}");
+    }
+    let (_, body) = call(&state, Method::GET, &format!("/rest/getAlbumList2?f=json&type=highest&{auth}"), None).await;
+    assert_eq!(album_ids_of(&body, "albumList2"), vec![mmm_album, shared_album], "{body}");
+}
+
+#[tokio::test]
+async fn starred_track_only_artist_matches_its_music_folder() {
+    let dir = tempfile::TempDir::new().expect("temp dir");
+    let (state, fixture) = state_with_fixture_in(Some(dir.path()));
+    let auth = auth_query("alice", "musicpass");
+    let artist_a = fixture.artist_id("Artist A");
+    let global = fixture.index.artists().iter().find(|artist| artist.name.as_ref() == "Artist A").expect("artist");
+    assert!(global.album_ids.is_empty(), "Artist A only appears as a track credit: {:?}", global.album_ids);
+    let (_, body) = call(&state, Method::GET, &format!("/rest/star?f=json&artistId={artist_a}&{auth}"), None).await;
+    assert_eq!(status_field(&body), "ok", "{body}");
+    let (_, body) = call(&state, Method::GET, &format!("/rest/getStarred2?f=json&{auth}"), None).await;
+    assert_eq!(ids_at(&payload_of(&body)["starred2"]["artist"]), vec![artist_a.clone()], "{body}");
+    let (_, body) = call(&state, Method::GET, &format!("/rest/getStarred2?f=json&musicFolderId=1&{auth}"), None).await;
+    assert_eq!(
+        ids_at(&payload_of(&body)["starred2"]["artist"]),
+        vec![artist_a.clone()],
+        "the folder filter keeps the track-only artist: {body}"
+    );
+    let (_, body) = call(&state, Method::GET, &format!("/rest/getStarred?f=json&musicFolderId=1&{auth}"), None).await;
+    assert_eq!(
+        ids_at(&payload_of(&body)["starred"]["artist"]),
+        vec![artist_a.clone()],
+        "the folder filter keeps the track-only artist: {body}"
+    );
+}
+
+#[tokio::test]
+async fn subsonic_stream_registers_as_local_audio() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let (state, media) = media_state(temp.path());
+    let auth = auth_query("alice", "musicpass");
+    let id = media.fixture.track_id("Song One");
+    let request = Request::builder()
+        .method(Method::GET)
+        .uri(format!("/rest/stream?id={id}&{auth}"))
+        .body(Body::empty())
+        .expect("request builds");
+    let response = router(&state).oneshot(request).await.expect("router answers");
+    assert_eq!(response.status(), StatusCode::OK);
+    let streams = state.active_users.active_streams().await;
+    assert_eq!(streams.len(), 1, "the stream stays registered while its body lives");
+    assert_eq!(streams[0].channel.item_type, shared::model::PlaylistItemType::LocalAudio);
+    drop(response);
+}

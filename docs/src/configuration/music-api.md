@@ -250,8 +250,8 @@ regard to case and in this order: `cover.jpg`, `cover.png`, `folder.jpg`, `folde
 Embedded art is extracted once per album folder during the scan and stored with the library thumbnails. Without
 `size`, `getCoverArt` serves the source image as stored; with `size` (clamped to 16 to 2048) it serves a JPEG scaled
 to that size. Scaled covers are cached on disk next to the library thumbnails; the cache is capped at 512 MiB and
-evicts the oldest files first. Responses carry an ETag and `Cache-Control: public, max-age=86400`, so unchanged
-covers answer 304.
+evicts the oldest files first. Responses carry an ETag and `Cache-Control: private, no-cache`, so unchanged
+covers answer 304 after revalidation.
 
 Lyrics: `getLyrics` answers plain text from the embedded lyrics first, else from the `.lrc` sidecar (same file stem
 in the same folder, extension matched without regard to case). `getLyricsBySongId` answers structured lines: synced

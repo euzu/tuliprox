@@ -180,6 +180,13 @@ fn configured_public_base(state: &AppState, username: &str) -> Option<String> {
 /// because forwarded headers are only as trustworthy as the proxy
 /// that set them. The headers apply only when nothing is configured,
 /// and the listener address of this server is the last resort.
+/// First entry of a forwarded header value. Multi-hop proxies
+/// append their values with commas, so only the first entry names
+/// the client-facing host or scheme.
+fn first_header_value(value: &str) -> Option<&str> {
+    value.split(',').next().map(str::trim).filter(|segment| !segment.is_empty())
+}
+
 fn callback_url(state: &AppState, username: &str, headers: &HeaderMap) -> String {
     let loaded = state.app_config.config.load();
     let web_ui_path = loaded.web_ui.as_ref().and_then(|ui| ui.path.as_deref()).unwrap_or_default();
@@ -191,18 +198,14 @@ fn callback_url(state: &AppState, username: &str, headers: &HeaderMap) -> String
     let host = headers
         .get("x-forwarded-host")
         .and_then(|value| value.to_str().ok())
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .or_else(|| {
-            headers
-                .get(header::HOST)
-                .and_then(|value| value.to_str().ok())
-                .map(str::trim)
-                .filter(|value| !value.is_empty())
-        });
+        .and_then(first_header_value)
+        .or_else(|| headers.get(header::HOST).and_then(|value| value.to_str().ok()).and_then(first_header_value));
     if let Some(host) = host {
         let forwarded_proto = headers.get("x-forwarded-proto").and_then(|value| value.to_str().ok());
-        let scheme = if forwarded_proto.is_some_and(|value| value.trim().eq_ignore_ascii_case("https")) {
+        let scheme = if forwarded_proto
+            .and_then(|value| value.split(',').next())
+            .is_some_and(|value| value.trim().eq_ignore_ascii_case("https"))
+        {
             "https"
         } else {
             "http"
@@ -945,6 +948,19 @@ mod tests {
             "{auth_url}"
         );
         assert_eq!(auth_url.matches("%2Fadmin%2F").count(), 1, "{auth_url}");
+    }
+
+    #[tokio::test]
+    async fn callback_url_takes_the_first_forwarded_host_and_proto() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let state = test_state(dir.path(), "https://api.listenbrainz.org", false);
+        let mut headers = HeaderMap::new();
+        headers.insert("x-forwarded-host", "music.example, proxy.internal".parse().expect("forwarded host"));
+        headers.insert("x-forwarded-proto", "https, http".parse().expect("forwarded proto"));
+        assert_eq!(
+            super::callback_url(&state, "alice", &headers),
+            "https://music.example/api/v1/subsonic/lastfm/callback"
+        );
     }
 
     #[tokio::test]

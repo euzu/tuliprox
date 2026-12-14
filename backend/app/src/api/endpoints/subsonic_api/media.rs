@@ -394,7 +394,7 @@ async fn track_stream_setup(
     if admission.is_reentry_suppressed() {
         return Err(Box::new(super::response::respond(&req.params, Err(SubsonicError::not_authorized()))));
     }
-    let item_type = PlaylistItemType::LocalVideo;
+    let item_type = PlaylistItemType::LocalAudio;
     let channel = StreamChannel {
         target_id: user.target.id,
         virtual_id,

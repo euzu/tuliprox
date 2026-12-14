@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- **Subsonic album lists, starred lists, callbacks and stream telemetry keep visible-track values exact.**
+  The `frequent`, `recent`, `starred` and `highest` album lists now break score ties with the sort name of the
+  album as rebuilt from the visible tracks, so a hidden track sort tag no longer orders a restricted album.
+  `getStarred` and `getStarred2` with a `musicFolderId` now also keep starred track-only artists (for example a
+  guest artist on a compilation) whose visible tracks in that folder credit them, matching search. Behind
+  several proxies the Last.fm callback now takes the first `X-Forwarded-Host` and `X-Forwarded-Proto` entry
+  instead of the whole comma-joined value, so the redirect keeps the client-facing host and scheme. Subsonic
+  audio streams register as local audio in the active-stream telemetry and stream history. The music API docs
+  now state the cover art `Cache-Control: private, no-cache` the server sends.
+
 - **Subsonic read endpoints fence the authenticated account incarnation and keep private annotations private.**
   A request that authenticated before an account was deleted and recreated under the same username now answers
   not authorized (error 50) on the read endpoints as well, instead of serving the recreated account's playlists,
