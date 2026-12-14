@@ -67,6 +67,7 @@ const LASTFM_ERROR_TEMPORARY: i64 = 16;
 /// hook so the worker never touches the index.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ScrobbleJob {
+    pub key: String,
     pub username: String,
     pub epoch: u64,
     pub submission: bool,
@@ -101,6 +102,7 @@ fn resolve_job(index: &MusicIndex, event: &ScrobbleEvent) -> Option<ScrobbleJob>
         .map(ToString::to_string)
         .collect();
     Some(ScrobbleJob {
+        key: event.key.clone(),
         username: event.username.clone(),
         epoch: event.epoch,
         submission: event.submission,
@@ -616,12 +618,13 @@ fn retry_delay(job: &ScrobbleJob, attempt: u32, asked: Option<Duration>, base: D
 /// request failing with error 9.
 async fn clear_lastfm_session_if_matches(
     users: &SubsonicUserState,
+    key: &str,
     username: &str,
     epoch: u64,
     used_session_key: &str,
 ) {
     let result = users
-        .update_if_epoch(username, epoch, |data| {
+        .update_if_epoch(key, epoch, |data| {
             if data.lastfm.as_ref().is_some_and(|session| session.session_key == used_session_key) {
                 data.lastfm = None;
             }
@@ -658,15 +661,14 @@ async fn process_attempt(
             if !scrobbling.listenbrainz.enabled {
                 return None;
             }
-            let stored =
-                match users.read_if_epoch(&job.username, job.epoch, |data| data.listenbrainz_token.clone()).await {
-                    Ok(Some(stored)) => stored,
-                    Ok(None) => return None,
-                    Err(err) => {
-                        log::warn!("Scrobble forwarding for {} skipped: {err}", job.username);
-                        return None;
-                    }
-                };
+            let stored = match users.read_if_epoch(&job.key, job.epoch, |data| data.listenbrainz_token.clone()).await {
+                Ok(Some(stored)) => stored,
+                Ok(None) => return None,
+                Err(err) => {
+                    log::warn!("Scrobble forwarding for {} skipped: {err}", job.username);
+                    return None;
+                }
+            };
             let token = stored.as_deref()?;
             let client = http_clients.default.load_full();
             match send_listenbrainz(&client, &scrobbling.listenbrainz.api_url, token, job).await {
@@ -678,7 +680,7 @@ async fn process_attempt(
             if !scrobbling.lastfm.enabled {
                 return None;
             }
-            let stored = match users.read_if_epoch(&job.username, job.epoch, |data| data.lastfm.clone()).await {
+            let stored = match users.read_if_epoch(&job.key, job.epoch, |data| data.lastfm.clone()).await {
                 Ok(Some(stored)) => stored,
                 Ok(None) => return None,
                 Err(err) => {
@@ -700,7 +702,7 @@ async fn process_attempt(
                 SendOutcome::Retryable(asked) => retry_delay(job, attempt, asked, config.backoff_base),
                 SendOutcome::InvalidSession => {
                     log::warn!("Last.fm session of {} is invalid; disconnecting it", job.username);
-                    clear_lastfm_session_if_matches(users, &job.username, job.epoch, &used_session_key).await;
+                    clear_lastfm_session_if_matches(users, &job.key, &job.username, job.epoch, &used_session_key).await;
                     None
                 }
                 SendOutcome::Done | SendOutcome::Drop => None,
@@ -1079,8 +1081,11 @@ mod tests {
 
     fn full_job(submission: bool) -> ScrobbleJob {
         ScrobbleJob {
+            key: "alice".to_string(),
             username: "alice".to_string(),
-            epoch: 0,
+            // First incarnation id of a fresh store; the payload and
+            // signing tests never read state through the job.
+            epoch: 1,
             submission,
             played_at_ms: 1_700_000_000_000,
             artist: "Artist A".to_string(),
@@ -1270,7 +1275,7 @@ mod tests {
             ..Config::default()
         };
         let state = create_test_app_state(config);
-        state.subsonic_users.seed_accepted_for_test(&["alice"]);
+        state.subsonic_users.seed_accounts_for_test(&[("alice", None)]);
         state
     }
 
@@ -1315,11 +1320,12 @@ mod tests {
 
     fn fire(fixture: &WorkerFixture, submission: bool) {
         fixture.forwarder.on_scrobble(&ScrobbleEvent {
+            key: "alice".to_string(),
             username: "alice".to_string(),
             track_id: fixture.track_id.clone(),
             played_at_ms: 1_700_000_000_000,
             submission,
-            epoch: 0,
+            epoch: fixture.state.subsonic_users.epoch("alice"),
         });
     }
 
@@ -1347,6 +1353,7 @@ mod tests {
         let (holder, track_id) = fixture_holder(Some(200));
         let (forwarder, _channels) = ScrobbleForwarder::with_capacity(holder, 2);
         let event = ScrobbleEvent {
+            key: "alice".to_string(),
             username: "alice".to_string(),
             track_id,
             played_at_ms: 1_700_000_000_000,
@@ -1408,11 +1415,12 @@ mod tests {
         // A reload with the scheduler flag cancels this token.
         tokens.scheduler.cancel();
         forwarder.on_scrobble(&ScrobbleEvent {
+            key: "alice".to_string(),
             username: "alice".to_string(),
             track_id,
             played_at_ms: 1_700_000_000_000,
             submission: true,
-            epoch: 0,
+            epoch: state.subsonic_users.epoch("alice"),
         });
         assert!(wait_for_requests(&mock, 1).await, "scrobble forwarded after scheduler cancellation");
         assert_eq!(mock.request_count(), 1);
@@ -1503,12 +1511,24 @@ mod tests {
         set_credentials(&state, None, Some(("new-key".to_string(), "lfuser".to_string()))).await;
         // A failed request that used the old key must not clear the
         // reconnected session.
-        clear_lastfm_session_if_matches(&state.subsonic_users, "alice", state.subsonic_users.epoch("alice"), "old-key")
-            .await;
+        clear_lastfm_session_if_matches(
+            &state.subsonic_users,
+            "alice",
+            "alice",
+            state.subsonic_users.epoch("alice"),
+            "old-key",
+        )
+        .await;
         let stored = state.subsonic_users.snapshot("alice").await.expect("snapshot");
         assert_eq!(stored.lastfm.as_ref().map(|session| session.session_key.as_str()), Some("new-key"));
-        clear_lastfm_session_if_matches(&state.subsonic_users, "alice", state.subsonic_users.epoch("alice"), "new-key")
-            .await;
+        clear_lastfm_session_if_matches(
+            &state.subsonic_users,
+            "alice",
+            "alice",
+            state.subsonic_users.epoch("alice"),
+            "new-key",
+        )
+        .await;
         let stored = state.subsonic_users.snapshot("alice").await.expect("snapshot");
         assert!(stored.lastfm.is_none(), "matching session clears");
     }
@@ -1755,11 +1775,12 @@ mod tests {
             cancel.clone(),
         ));
         forwarder.on_scrobble(&ScrobbleEvent {
+            key: "alice".to_string(),
             username: "alice".to_string(),
             track_id,
             played_at_ms: 1_700_000_000_000,
             submission: true,
-            epoch: 0,
+            epoch: state.subsonic_users.epoch("alice"),
         });
         for _ in 0..100 {
             if mock.request_count() >= 1 {
@@ -1791,6 +1812,7 @@ mod tests {
         let hook: Arc<dyn ScrobbleHook> = forwarder.clone();
         state.subsonic_users.set_scrobble_hook(Some(hook));
         let event = ScrobbleEvent {
+            key: "alice".to_string(),
             username: "alice".to_string(),
             track_id: track_id.clone(),
             played_at_ms: 1_700_000_000_000,
@@ -1798,8 +1820,8 @@ mod tests {
             epoch: 0,
         };
         state.subsonic_users.fire_scrobble(&event);
-        state.subsonic_users.retire_user("alice").await.expect("retire");
-        state.subsonic_users.prepare_new_user("alice").await.expect("prepare recreated user");
+        state.subsonic_users.seed_accounts_for_test(&[]);
+        state.subsonic_users.seed_accounts_for_test(&[("alice", None)]);
         set_credentials(&state, Some("new-token"), None).await;
         let cancel = CancellationToken::new();
         tokio::spawn(run_scrobble_worker(

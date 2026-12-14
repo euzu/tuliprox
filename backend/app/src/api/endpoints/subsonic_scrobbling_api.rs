@@ -70,8 +70,21 @@ fn require_user(state: &AppState, username: &str) -> Option<Response> {
     }
 }
 
+/// The effective state key of the named configured account.
+fn user_key(state: &AppState, username: &str) -> Option<String> {
+    state
+        .app_config
+        .get_user_credentials(username)
+        .map(|credentials| credentials.music_state_key())
+        .or_else(|| state.subsonic_users.key_for_username(username))
+}
+
 async fn load_user(state: &AppState, username: &str) -> Result<UserStateData, StatusCode> {
-    state.subsonic_users.snapshot(username).await.map_err(|err| {
+    let Some(key) = user_key(state, username) else {
+        log::warn!("Loading Subsonic state of {username} failed: user not found");
+        return Err(StatusCode::INTERNAL_SERVER_ERROR);
+    };
+    state.subsonic_users.snapshot(&key).await.map_err(|err| {
         log::warn!("Loading Subsonic state of {username} failed: {err}");
         StatusCode::INTERNAL_SERVER_ERROR
     })
@@ -103,7 +116,10 @@ async fn put_listenbrainz(
     if let Some(response) = require_user(&state, &username) {
         return response;
     }
-    let epoch = state.subsonic_users.epoch(&username);
+    let Some(key) = user_key(&state, &username) else {
+        return error_response(StatusCode::NOT_FOUND, "User not found");
+    };
+    let epoch = state.subsonic_users.epoch(&key);
     let token = body.token.as_deref().map(str::trim).filter(|raw| !raw.is_empty()).map(str::to_string);
     if let Some(token) = token.as_deref() {
         let scrobbling = scrobbling_config(&state);
@@ -116,7 +132,7 @@ async fn put_listenbrainz(
     }
     let saved = state
         .subsonic_users
-        .update_if_epoch(&username, epoch, |data| {
+        .update_if_epoch(&key, epoch, |data| {
             data.listenbrainz_token.clone_from(&token);
             Ok(())
         })
@@ -245,14 +261,16 @@ async fn lastfm_connect_with_base(
     // newer connect bumps the counter while this request is in
     // flight; the callback then rejects the stale attempt instead of
     // installing its session.
-    let (attempt, epoch) =
-        state.subsonic_users.begin_lastfm_auth(username).await.map_err(|_err| ConnectError::Upstream)?;
+    let Some(key) = user_key(state, username) else {
+        return Err(ConnectError::Upstream);
+    };
+    let (attempt, epoch) = state.subsonic_users.begin_lastfm_auth(&key).await.map_err(|_err| ConnectError::Upstream)?;
     let client = state.http_clients.default.load_full();
     let token = crate::api::model::lastfm_fetch_token(&client, base, api_key, api_secret)
         .await
         .map_err(|_err| ConnectError::Upstream)?;
     let expires_at_ms = now_ms().saturating_add(LASTFM_PENDING_TTL_MS);
-    state.subsonic_users.store_lastfm_pending(token.clone(), username.to_string(), expires_at_ms, attempt, epoch);
+    state.subsonic_users.store_lastfm_pending(token.clone(), key, username.to_string(), expires_at_ms, attempt, epoch);
     let callback = callback_url(state, username, headers);
     let mut url = reqwest::Url::parse("https://www.last.fm/api/auth/").map_err(|_err| ConnectError::Upstream)?;
     url.query_pairs_mut().append_pair("api_key", api_key).append_pair("token", &token).append_pair("cb", &callback);
@@ -317,7 +335,7 @@ async fn lastfm_callback_with_base(state: &AppState, token: &str, base: &str) ->
     // bumped the counter, and this callback must not overwrite it.
     let committed = state
         .subsonic_users
-        .update_if_epoch(&pending.username, pending.epoch, |data| {
+        .update_if_epoch(&pending.key, pending.epoch, |data| {
             if data.lastfm_auth_attempt != pending.attempt {
                 return Err(crate::api::model::UserStateError::Stale);
             }
@@ -416,11 +434,14 @@ async fn delete_lastfm(
     // Disconnect also starts a new attempt number, so a callback of
     // an authorization that began before it cannot install a session
     // afterwards.
-    let epoch = state.subsonic_users.epoch(&username);
+    let Some(key) = user_key(&state, &username) else {
+        return error_response(StatusCode::NOT_FOUND, "User not found");
+    };
+    let epoch = state.subsonic_users.epoch(&key);
     let attempt = state.subsonic_users.next_lastfm_attempt();
     let cleared = state
         .subsonic_users
-        .update_if_epoch(&username, epoch, |data| {
+        .update_if_epoch(&key, epoch, |data| {
             data.lastfm = None;
             data.lastfm_auth_attempt = attempt;
             Ok(())
@@ -553,7 +574,7 @@ mod tests {
         };
         let api_proxy = ApiProxyConfig::from(&dto);
         state.app_config.set_api_proxy(api_proxy).expect("api proxy stays valid");
-        state.subsonic_users.seed_accepted_for_test(&["alice"]);
+        state.subsonic_users.seed_accounts_for_test(&[("alice", None)]);
     }
 
     fn open_router(state: &Arc<AppState>) -> Router {
@@ -767,6 +788,7 @@ mod tests {
         state.subsonic_users.store_lastfm_pending(
             "tok-old".to_string(),
             "alice".to_string(),
+            "alice".to_string(),
             0,
             0,
             state.subsonic_users.epoch("alice"),
@@ -828,7 +850,7 @@ mod tests {
     async fn unknown_user_answers_404_on_every_route_and_stores_nothing() {
         let dir = tempfile::TempDir::new().expect("temp dir");
         let state = test_state(dir.path(), "https://api.listenbrainz.org", false);
-        state.subsonic_users.seed_accepted_for_test(&["ghost"]);
+        state.subsonic_users.seed_accounts_for_test(&[("ghost", None)]);
 
         let (status, _) = call(open_router(&state), "GET", "/subsonic/users/ghost/scrobbling", None, None).await;
         assert_eq!(status, StatusCode::NOT_FOUND);
@@ -907,7 +929,7 @@ mod tests {
             ..Config::default()
         };
         let state = create_test_app_state(config);
-        state.subsonic_users.seed_accepted_for_test(&["alice"]);
+        state.subsonic_users.seed_accounts_for_test(&[("alice", None)]);
         let mut headers = HeaderMap::new();
         headers.insert("host", "evil.example".parse().expect("host"));
         let auth_url = lastfm_connect_with_base(&state, "alice", &headers, mock.url()).await.expect("connect");
@@ -1023,6 +1045,7 @@ mod tests {
         state.subsonic_users.store_lastfm_pending(
             "tok-head".to_string(),
             "alice".to_string(),
+            "alice".to_string(),
             i64::MAX / 4,
             0,
             state.subsonic_users.epoch("alice"),
@@ -1063,7 +1086,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn callback_bound_to_a_retired_epoch_is_rejected_even_when_the_attempt_matches() {
+    async fn callback_bound_to_a_stale_epoch_is_rejected_even_when_the_attempt_matches() {
         let dir = tempfile::TempDir::new().expect("temp dir");
         let mock = MockServer::start(vec![
             MockResponse::new(200, "{\"token\":\"tok-e0\"}"),
@@ -1076,13 +1099,14 @@ mod tests {
         headers.insert("host", "tuliprox.example".parse().expect("host"));
         let (_, old_epoch) = state.subsonic_users.begin_lastfm_auth("alice").await.expect("first begin");
         lastfm_connect_with_base(&state, "alice", &headers, mock.url()).await.expect("first connect");
-        state.subsonic_users.retire_user("alice").await.expect("retire");
-        state.subsonic_users.prepare_new_user("alice").await.expect("prepare recreated user");
+        state.subsonic_users.seed_accounts_for_test(&[]);
+        state.subsonic_users.seed_accounts_for_test(&[("alice", None)]);
         let (_, _) = state.subsonic_users.begin_lastfm_auth("alice").await.expect("second begin");
         lastfm_connect_with_base(&state, "alice", &headers, mock.url()).await.expect("second connect");
         let current_attempt = state.subsonic_users.snapshot("alice").await.expect("snapshot").lastfm_auth_attempt;
         state.subsonic_users.store_lastfm_pending(
             "tok-stale-epoch".to_string(),
+            "alice".to_string(),
             "alice".to_string(),
             i64::MAX / 4,
             current_attempt,

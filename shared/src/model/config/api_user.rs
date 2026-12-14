@@ -5,6 +5,12 @@ use crate::{
     utils::{deserialize_timestamp, is_blank_optional_string},
 };
 
+/// Reserved prefix of the music state keys of accounts that carry a
+/// music id. A username must not start with it: without a music id the
+/// username itself is the state key, so such a name would collide with
+/// the key of the account whose music id is the rest.
+pub const MUSIC_STATE_KEY_PREFIX: &str = "music:";
+
 #[derive(Debug, Copy, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
 pub enum UserConnectionPermission {
     Exhausted,
@@ -61,6 +67,11 @@ pub struct ProxyUserCredentialsDto {
     /// only it; it never grants IPTV access.
     #[serde(default, skip_serializing_if = "is_blank_optional_string")]
     pub subsonic_password: Option<String>,
+    /// Stable per-account id that keys the music user state. Accounts
+    /// created through the API get a generated id; hand-written config
+    /// without one keeps the legacy username-derived state key.
+    #[serde(default, skip_serializing_if = "is_blank_optional_string")]
+    pub music_id: Option<String>,
 }
 
 impl ProxyUserCredentialsDto {
@@ -71,6 +82,12 @@ impl ProxyUserCredentialsDto {
         templates: Option<&[crate::model::PatternTemplate]>,
     ) -> Result<(), TuliproxError> {
         self.trim();
+        if self.username.starts_with(MUSIC_STATE_KEY_PREFIX) {
+            return Err(TuliproxError::ProxyUser(format!(
+                "Username '{}' must not start with '{MUSIC_STATE_KEY_PREFIX}'",
+                self.username
+            )));
+        }
         if let Some(na) = &mut self.network_access {
             na.prepare()?;
             if na.is_empty() {
@@ -111,11 +128,21 @@ impl ProxyUserCredentialsDto {
             let trimmed = password.trim();
             self.subsonic_password = if trimmed.is_empty() { None } else { Some(trimmed.to_string()) };
         }
+        if let Some(music_id) = &self.music_id {
+            let trimmed = music_id.trim();
+            self.music_id = if trimmed.is_empty() { None } else { Some(trimmed.to_string()) };
+        }
     }
 
     pub fn validate(&self) -> Result<(), TuliproxError> {
         if self.username.is_empty() {
             return Err(TuliproxError::ProxyUser("Username required".to_string()));
+        }
+        let username = self.username.trim();
+        if username.starts_with(MUSIC_STATE_KEY_PREFIX) {
+            return Err(TuliproxError::ProxyUser(format!(
+                "Username '{username}' must not start with '{MUSIC_STATE_KEY_PREFIX}'"
+            )));
         }
         if self.password.is_empty() {
             return Err(TuliproxError::ProxyUser("Password required".to_string()));
@@ -181,6 +208,7 @@ impl Default for ProxyUserCredentialsDto {
             filter: None,
             player_features: None,
             subsonic_password: None,
+            music_id: None,
         }
     }
 }
@@ -394,5 +422,73 @@ mod tests {
         };
         let bare_json = serde_json::to_string(&bare).expect("serialize bare");
         assert!(!bare_json.contains("subsonic_password"));
+    }
+
+    #[test]
+    fn music_id_is_trimmed_blank_becomes_none_and_round_trips() {
+        let mut user = ProxyUserCredentialsDto {
+            username: "alice".to_string(),
+            password: "secret".to_string(),
+            music_id: Some("  abc123  ".to_string()),
+            ..Default::default()
+        };
+        user.prepare().expect("prepare");
+        assert_eq!(user.music_id.as_deref(), Some("abc123"));
+
+        user.music_id = Some("   ".to_string());
+        user.prepare().expect("prepare blank id");
+        assert_eq!(user.music_id, None);
+
+        user.music_id = Some("abc123".to_string());
+        let json = serde_json::to_string(&user).expect("serialize");
+        assert!(json.contains("\"music_id\":\"abc123\""));
+        let parsed: ProxyUserCredentialsDto = serde_json::from_str(&json).expect("deserialize");
+        assert_eq!(parsed.music_id.as_deref(), Some("abc123"));
+
+        let bare = ProxyUserCredentialsDto {
+            username: "bob".to_string(),
+            password: "secret".to_string(),
+            ..Default::default()
+        };
+        let bare_json = serde_json::to_string(&bare).expect("serialize bare");
+        assert!(!bare_json.contains("music_id"));
+        let legacy: ProxyUserCredentialsDto =
+            serde_json::from_str(r#"{"username":"carol","password":"secret"}"#).expect("legacy deserialize");
+        assert_eq!(legacy.music_id, None);
+    }
+
+    #[test]
+    fn prepare_rejects_username_with_music_prefix() {
+        let mut user = ProxyUserCredentialsDto {
+            username: "music:evil".to_string(),
+            password: "secret".to_string(),
+            ..Default::default()
+        };
+        let err = user.prepare().expect_err("a music: username must be rejected");
+        assert_eq!(err.message(), "Username 'music:evil' must not start with 'music:'");
+    }
+
+    #[test]
+    fn validate_rejects_username_with_music_prefix() {
+        let user = ProxyUserCredentialsDto {
+            username: "music:evil".to_string(),
+            password: "secret".to_string(),
+            ..Default::default()
+        };
+        let err = user.validate().expect_err("a music: username must be rejected");
+        assert_eq!(err.message(), "Username 'music:evil' must not start with 'music:'");
+    }
+
+    #[test]
+    fn prepare_accepts_music_without_colon() {
+        for username in ["music", "musician"] {
+            let mut user = ProxyUserCredentialsDto {
+                username: username.to_string(),
+                password: "secret".to_string(),
+                ..Default::default()
+            };
+            assert!(user.prepare().is_ok(), "{username} must stay allowed");
+            assert_eq!(user.username, username);
+        }
     }
 }

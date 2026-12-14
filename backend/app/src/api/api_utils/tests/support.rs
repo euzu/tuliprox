@@ -737,5 +737,6 @@ pub(in crate::api::api_utils::tests) fn user_with_network_access(
         player_features: tuliprox_core::model::PlayerFeatures::default(),
         raw_player_features: None,
         subsonic_password: None,
+        music_id: None,
     }
 }

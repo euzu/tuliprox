@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+- **Music user state is keyed by a stable per-account `music_id`.** Accounts created through the API or the Web UI
+  get a generated id and keep it across updates and renames, so a rename keeps stars, playlists, play counts and
+  scrobbling credentials, while delete plus recreate with the same username starts empty and the deleted
+  account's state file is removed by orphan cleanup. Two accounts with the same explicit `music_id` are a config
+  error. Hand-written accounts without a `music_id` keep the legacy username-derived state file, so existing
+  installs keep their data without migration; the strong empty-start guarantee needs the id. The former
+  `accepted_users.json` registry and its cleanup markers are gone: the store syncs the configured accounts at
+  startup and after every reload, create, update and delete, listings only show configured accounts under their
+  current username, and state files no account references are deleted best-effort (never while the account list
+  could not be loaded, and never blocking a startup, reload or delete). While the account list is incomplete
+  because the user database could not be read, cleanup deletes nothing and the server serves the file accounts.
+  A username starting with `music:` is rejected, because without a `music_id` it would share the state key of
+  the account whose id is the rest of the name.
+
 - **Failed sources saves and mixed-kind scans keep live and catalog state exact.** A config hot reload now takes
   the same save lock as a sources save, so a reload cannot publish a newer library between a save's scan-root
   sync and its rollback. A rollback restores the previous live scan roots before the file restore and rebuilds
@@ -9,15 +23,14 @@
   of directories whose `content_type` covers the failed kind pending, and an unreadable folder cover or lyrics
   candidate no longer blocks the other sidecar's update.
 
-- **Shared-path scans, music folder ids and the accepted users migration stay per directory and per user.** A
+- **Shared-path scans and music folder ids stay per directory and per user.** A
   music directory node inside overlapping folders keeps its id when another folder gains its first track, so a
   saved folder id keeps working. A scan directory that no enabled input selects keeps its pending classification
   fingerprint without sending a completed sibling's unchanged files through metadata resolution on every scan,
   and a processing failure only keeps the fingerprint of directories that reach the failed file pending, so a
   non-recursive sibling on the same path can still complete. An unreadable lyrics candidate keeps its stored
-  path for its own track even when a sibling track read the folder first. An install without an accepted-users
-  registry now migrates only the users configured at startup; the stale state file of a deleted account with an
-  unconfigured name stays blocked until the name is added again, which clears it first.
+  path for its own track even when a sibling track read the folder first. Existing installs keep their per-user
+  music state files under the legacy username key (see the `music_id` entry above).
 
 - **Music streams, catalog views and playlist reads keep the served snapshot exact.** A transcoded stream now
   hands the checked track file itself to ffmpeg on stdin, so a file swapped in during the admission waits can
@@ -27,14 +40,7 @@
   from one snapshot. `getPlaylists` answers not authorized when the account is deleted while the call runs,
   instead of returning the deleted account's playlists.
 
-- **Added music accounts are accepted durably before their state serves, and persisted scan roots stay prepared.**
-  The user-state store keeps an `accepted_users.json` registry next to the per-user state files. A username joins
-  it only after stale state of an earlier account with the same name is gone, and leaves it when the account is
-  deleted, before the cleanup starts. Startup and hot reload accept every published user the same way, so when
-  clearing one added user fails, that user and every later addition stay blocked with an error across a restart
-  instead of publishing with the earlier account's state, while the other users start normally; a successful
-  retry publishes them with empty state. An unreadable registry serves no music state until it is readable again.
-  Installs without a registry migrate from the users present at startup. A sources save that syncs scan
+- **Persisted scan roots stay prepared on a sources save with hot reload off.** A sources save that syncs scan
   directories from a persisted `config.yml` with hot reload off now prepares relative roots against the live
   storage directory like startup does, restores the previous live roots when the save rolls back (so a retry
   syncs and rebuilds again), and rebuilds the music index after the successful reload when the sync changed the

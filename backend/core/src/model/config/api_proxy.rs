@@ -126,7 +126,7 @@ impl From<&UserPlan> for UserPlanDto {
     }
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct ApiProxyConfig {
     pub server: Vec<ApiProxyServerInfo>,
     pub plans: Vec<Arc<UserPlan>>,
@@ -136,6 +136,26 @@ pub struct ApiProxyConfig {
     pub auth_error_status: u16,
     pub credential_generation: shared::model::CredentialGenerationDto,
     pub templates: Option<Arc<[shared::model::PatternTemplate]>>,
+    /// Whether `user` holds every configured account. False only when
+    /// the user DB was active and could not be read, so the list lacks
+    /// the DB accounts; music state cleanup then deletes nothing.
+    /// Runtime only, not serialized.
+    pub accounts_complete: bool,
+}
+
+impl Default for ApiProxyConfig {
+    fn default() -> Self {
+        Self {
+            server: Vec::new(),
+            plans: Vec::new(),
+            user: Vec::new(),
+            use_user_db: false,
+            auth_error_status: 0,
+            credential_generation: shared::model::CredentialGenerationDto::default(),
+            templates: None,
+            accounts_complete: true,
+        }
+    }
 }
 
 macros::from_impl!(ApiProxyConfig);
@@ -174,6 +194,9 @@ impl ApiProxyConfig {
             use_user_db: dto.use_user_db,
             auth_error_status: dto.auth_error_status,
             credential_generation: dto.credential_generation.clone(),
+            // The DTO carries no DB load outcome; the config loader
+            // clears this when the user DB could not be read.
+            accounts_complete: true,
         }
     }
 }

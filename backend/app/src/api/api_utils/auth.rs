@@ -92,6 +92,7 @@ pub fn create_api_proxy_user(app_state: &Arc<AppState>) -> ProxyUserCredentials 
         player_features: tuliprox_core::model::PlayerFeatures::default(),
         raw_player_features: None,
         subsonic_password: None,
+        music_id: None,
     }
 }
 

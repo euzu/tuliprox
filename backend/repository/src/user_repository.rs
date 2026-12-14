@@ -55,6 +55,10 @@ pub(crate) struct StoredProxyUserCredentials {
     // No skip attribute: a skipped field would shift the array length.
     #[serde(default)]
     pub subsonic_password: Option<String>,
+    // Appended last for the same reason: rows written before this
+    // field decode with a missing trailing slot as None.
+    #[serde(default)]
+    pub music_id: Option<String>,
 }
 
 /// Stores `player_features` as a keyed map instead of a positional `MessagePack` array.
@@ -85,6 +89,9 @@ fn normalize_subsonic_password(value: Option<&String>) -> Option<String> {
     value.map(|raw| raw.as_str().trim()).filter(|trimmed| !trimmed.is_empty()).map(str::to_string)
 }
 
+/// Trims a music id; a blank value counts as unset.
+fn normalize_music_id(value: Option<&String>) -> Option<String> { normalize_subsonic_password(value) }
+
 impl StoredProxyUserCredentials {
     fn from(proxy: &ProxyUserCredentials, target_name: &str) -> Self {
         Self {
@@ -112,6 +119,7 @@ impl StoredProxyUserCredentials {
             filter: proxy.filter.clone(),
             player_features: proxy.raw_player_features.clone(),
             subsonic_password: normalize_subsonic_password(proxy.subsonic_password.as_ref()),
+            music_id: normalize_music_id(proxy.music_id.as_ref()),
         }
     }
 
@@ -155,6 +163,7 @@ impl StoredProxyUserCredentials {
             player_features: tuliprox_core::model::PlayerFeatures::default(),
             raw_player_features: stored.player_features.clone(),
             subsonic_password: normalize_subsonic_password(stored.subsonic_password.as_ref()),
+            music_id: normalize_music_id(stored.music_id.as_ref()),
         }
     }
 }
@@ -715,6 +724,7 @@ mod tests {
             player_features: tuliprox_core::model::PlayerFeatures::default(),
             raw_player_features: None,
             subsonic_password: None,
+            music_id: None,
         }
     }
 
@@ -722,15 +732,91 @@ mod tests {
     fn stored_credentials_round_trip_subsonic_password_positionally() {
         let mut credential = make_test_credential("keyuser", ProxyUserStatus::Active);
         credential.subsonic_password = Some("pass-123".to_string());
+        credential.music_id = Some("id-123".to_string());
         let stored = StoredProxyUserCredentials::from(&credential, "target_a");
         assert_eq!(stored.subsonic_password.as_deref(), Some("pass-123"));
+        assert_eq!(stored.music_id.as_deref(), Some("id-123"));
 
         let encoded = rmp_serde::to_vec(&stored).expect("encode stored credentials");
         let decoded: StoredProxyUserCredentials = rmp_serde::from_slice(&encoded).expect("decode stored credentials");
         assert_eq!(decoded.username, "keyuser");
         assert_eq!(decoded.subsonic_password.as_deref(), Some("pass-123"));
+        assert_eq!(decoded.music_id.as_deref(), Some("id-123"));
 
         let restored = StoredProxyUserCredentials::to(&decoded);
+        assert_eq!(restored.subsonic_password.as_deref(), Some("pass-123"));
+        assert_eq!(restored.music_id.as_deref(), Some("id-123"));
+    }
+
+    #[test]
+    fn stored_credentials_decode_row_without_music_id() {
+        #[derive(serde::Serialize)]
+        struct LegacyStoredProxyUserCredentials {
+            target: String,
+            username: String,
+            password: String,
+            token: Option<String>,
+            proxy: ProxyType,
+            server: Option<String>,
+            epg_timeshift: Option<String>,
+            epg_request_timeshift: Option<String>,
+            created_at: Option<i64>,
+            exp_date: Option<i64>,
+            max_connections: Option<u32>,
+            status: Option<ProxyUserStatus>,
+            output_clusters: ClusterFlags,
+            ui_enabled: bool,
+            comment: Option<String>,
+            priority: Option<i8>,
+            soft_connections: Option<u16>,
+            soft_priority: Option<i8>,
+            #[serde(default)]
+            network_access: Option<shared::model::NetworkAccessDto>,
+            #[serde(default)]
+            plan: Option<String>,
+            #[serde(default)]
+            filter: Option<String>,
+            #[serde(default, with = "crate::user_repository::named_player_features")]
+            player_features: Option<shared::model::PlayerFeaturesDto>,
+            subsonic_password: Option<String>,
+        }
+
+        let legacy = LegacyStoredProxyUserCredentials {
+            target: "target_a".to_string(),
+            username: "alice".to_string(),
+            password: "secret".to_string(),
+            token: None,
+            proxy: ProxyType::Reverse(None),
+            server: None,
+            epg_timeshift: None,
+            epg_request_timeshift: None,
+            created_at: None,
+            exp_date: None,
+            max_connections: Some(3),
+            status: Some(ProxyUserStatus::Active),
+            output_clusters: ClusterFlags::all(),
+            ui_enabled: true,
+            comment: None,
+            priority: None,
+            soft_connections: None,
+            soft_priority: None,
+            network_access: None,
+            plan: Some("premium".to_string()),
+            filter: None,
+            player_features: None,
+            subsonic_password: Some("pass-123".to_string()),
+        };
+
+        let encoded = rmp_serde::to_vec(&legacy).expect("encode legacy row");
+        let decoded: StoredProxyUserCredentials =
+            rmp_serde::from_slice(&encoded).expect("decode legacy row without music_id");
+        assert_eq!(decoded.music_id, None, "missing trailing field decodes as None");
+        assert_eq!(decoded.subsonic_password.as_deref(), Some("pass-123"));
+        assert_eq!(decoded.username, "alice");
+        assert_eq!(decoded.plan.as_deref(), Some("premium"));
+
+        let restored = StoredProxyUserCredentials::to(&decoded);
+        assert_eq!(restored.music_id, None);
         assert_eq!(restored.subsonic_password.as_deref(), Some("pass-123"));
     }
 
@@ -813,6 +899,7 @@ mod tests {
         let decoded: StoredProxyUserCredentials =
             rmp_serde::from_slice(&encoded).expect("decode legacy row without subsonic_password");
         assert_eq!(decoded.subsonic_password, None);
+        assert_eq!(decoded.music_id, None);
         assert_eq!(decoded.target, "target_a");
         assert_eq!(decoded.username, "alice");
         assert_eq!(decoded.password, "secret");

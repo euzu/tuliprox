@@ -170,6 +170,22 @@ fn duplicate_music_password_username(users: &[TargetUser]) -> Option<String> {
     None
 }
 
+/// First username of a duplicated explicit music id in the candidate,
+/// in encounter order.
+fn duplicate_music_id_username(users: &[TargetUser]) -> Option<String> {
+    let mut ids: HashSet<&str> = HashSet::new();
+    for target_user in users {
+        for user in &target_user.credentials {
+            if let Some(music_id) = user.music_id.as_deref().map(str::trim).filter(|value| !value.is_empty()) {
+                if !ids.insert(music_id) {
+                    return Some(user.username.clone());
+                }
+            }
+        }
+    }
+    None
+}
+
 /// Startup load: an existing duplicate music password is kept (and logged
 /// by the publish step) instead of failing the start. Reloads and saves
 /// stay strict through `read_api_proxy_config`.
@@ -212,6 +228,9 @@ async fn read_api_proxy_config_inner(
                 return Err(TuliproxError::ConfigApiProxy(format!(
                     "Non unique subsonic_password found for user {username}"
                 )));
+            }
+            if let Some(username) = duplicate_music_id_username(&candidate) {
+                return Err(TuliproxError::ConfigApiProxy(format!("Non unique music_id found for user {username}")));
             }
         }
         apply_authoritative_plans(config, &mut api_proxy, resolve_env).await;
@@ -1517,6 +1536,9 @@ async fn backfill_output_clusters_to_file(api_proxy: &ApiProxyConfig, cfg: &AppC
 /// # Panics
 pub async fn migrate_api_user(api_proxy: &mut ApiProxyConfig, cfg: &AppConfig, errors: &mut Vec<String>) {
     let stored_users = read_stored_users(cfg).await;
+    // A failed DB load leaves the DB accounts out of the list, so
+    // music state cleanup must not treat the rest as every account.
+    api_proxy.accounts_complete = stored_users.load_error.is_none();
     if let Some(message) = &stored_users.load_error {
         errors.push(message.clone());
         return;
@@ -1537,6 +1559,9 @@ async fn migrate_api_user_loaded(
 ) {
     // A failed DB load was already logged. The file users stay in
     // memory and no store is rewritten on top of an unreadable DB.
+    // The published list is incomplete then, so music state cleanup
+    // keeps every state file while it is synced from this config.
+    api_proxy.accounts_complete = stored_users.load_error.is_none();
     if stored_users.load_error.is_some() {
         return;
     }
@@ -2218,7 +2243,10 @@ sources:
             custom_stream_response_path: None,
         };
         AppConfig {
-            config: Arc::new(ArcSwap::from_pointee(Config::default())),
+            config: Arc::new(ArcSwap::from_pointee(Config {
+                backup_dir: api_proxy_path.parent().map(|p| p.join("backup").to_string_lossy().into_owned()),
+                ..Config::default()
+            })),
             sources: Arc::new(ArcSwap::from_pointee(SourcesConfig::default())),
             hdhomerun: Arc::new(ArcSwapAny::default()),
             plugins: Arc::default(),
@@ -2413,6 +2441,29 @@ plans:
         assert_eq!(api_proxy.user.len(), 1);
         assert_eq!(api_proxy.user[0].credentials.len(), 1);
         assert_eq!(api_proxy.user[0].credentials[0].username, "alice");
+        assert!(!api_proxy.accounts_complete, "a failed user db load marks the account list incomplete");
+    }
+
+    #[tokio::test]
+    async fn startup_read_with_readable_user_db_marks_accounts_complete() {
+        let dir = tempdir().expect("temp dir");
+        let (_proxy_path, app_config) = seed_proxy_and_sources(dir.path(), ALICE_YAML).await;
+        let db_users = vec![tuliprox_core::model::TargetUser {
+            target: "default".to_string(),
+            credentials: vec![std::sync::Arc::new(db_credential("mallory", "mallorypass", "mallory-music"))],
+        }];
+        tuliprox_repository::store_api_user(&app_config, &db_users).await.expect("seed user db");
+
+        let result = super::read_api_proxy_config_at_startup(&app_config, true).await;
+
+        let api_proxy = result.expect("startup read").expect("api proxy found");
+        assert!(api_proxy.accounts_complete, "a readable user db keeps the account list complete");
+        let usernames: Vec<String> = api_proxy
+            .user
+            .iter()
+            .flat_map(|target| target.credentials.iter().map(|cred| cred.username.clone()))
+            .collect();
+        assert_eq!(usernames, vec!["alice".to_string(), "mallory".to_string()]);
     }
 
     #[tokio::test]

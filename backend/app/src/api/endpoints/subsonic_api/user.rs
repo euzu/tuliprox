@@ -66,6 +66,14 @@ fn auth_epoch(req: &SubsonicRequest) -> SubsonicResult<u64> {
     req.user.as_ref().map(|user| user.epoch).ok_or_else(SubsonicError::not_authorized)
 }
 
+/// The effective state key captured at authentication. Every store
+/// write of this request addresses this key, so a write that resumes
+/// after the account was deleted and recreated cannot land on the
+/// new account.
+fn auth_key(req: &SubsonicRequest) -> SubsonicResult<String> {
+    req.user.as_ref().map(|user| user.key.clone()).ok_or_else(SubsonicError::not_authorized)
+}
+
 fn required_param<'a>(req: &'a SubsonicRequest, name: &str) -> SubsonicResult<&'a str> {
     req.params.get(name).ok_or_else(|| SubsonicError::missing_parameter(name))
 }
@@ -75,7 +83,7 @@ fn required_param<'a>(req: &'a SubsonicRequest, name: &str) -> SubsonicResult<&'
 /// same name answers not authorized instead of its private state.
 pub(super) async fn own_snapshot(req: &SubsonicRequest) -> SubsonicResult<UserStateData> {
     let Some(user) = &req.user else { return Err(SubsonicError::not_authorized()) };
-    match req.state.subsonic_users.read_if_epoch(&user.username, user.epoch, Clone::clone).await {
+    match req.state.subsonic_users.read_if_epoch(&user.key, user.epoch, Clone::clone).await {
         Ok(Some(data)) => Ok(data),
         Ok(None) => Err(SubsonicError::not_authorized()),
         Err(err) => Err(store_error(err)),
@@ -184,17 +192,20 @@ async fn all_user_states(req: &SubsonicRequest) -> Vec<(String, UserStateData)> 
     for name in store.usernames() {
         // A user whose file cannot load stays out of this listing; the
         // disk pass below can still surface the state from its file.
-        if let Ok(data) = store.snapshot(&name).await {
+        let Some(key) = store.key_for_username(&name) else { continue };
+        if let Ok(data) = store.snapshot(&key).await {
             seen.insert(name.clone());
             result.push((name, data));
         }
     }
     for (name, data) in store.disk_snapshots_cached().await {
-        // The listing cache can hold an owner that retired after the
-        // scan. Drop it here, at use time. An owner loaded since the
-        // scan keeps its in-memory state authoritative over the
-        // cached disk copy, like in playlist_owner below.
-        if store.is_tombstoned_or_pending(&name) || store.is_loaded(&name) {
+        // The listing cache can hold an owner whose account left the
+        // config after the scan. Drop it here, at use time. An owner
+        // loaded since the scan keeps its in-memory state
+        // authoritative over the cached disk copy, like in
+        // playlist_owner below.
+        let Some(key) = store.key_for_username(&name) else { continue };
+        if store.is_loaded(&key) {
             continue;
         }
         if seen.insert(name.clone()) {
@@ -212,7 +223,8 @@ async fn playlist_owner(req: &SubsonicRequest, playlist_id: &str) -> Option<(Str
     // A loaded owner without the playlist is authoritative: its disk
     // copy can lag the in-memory state.
     for (owner, data) in req.state.subsonic_users.disk_snapshots_cached().await {
-        if req.state.subsonic_users.is_tombstoned_or_pending(&owner) || req.state.subsonic_users.is_loaded(&owner) {
+        let Some(key) = req.state.subsonic_users.key_for_username(&owner) else { continue };
+        if req.state.subsonic_users.is_loaded(&key) {
             continue;
         }
         if let Some(playlist) = data.playlists.iter().find(|playlist| playlist.id == playlist_id) {
@@ -330,7 +342,8 @@ pub async fn get_playlists(req: SubsonicRequest) -> SubsonicResult<Value> {
     // authorized instead of serving them. The recheck reads no
     // state out, so it clones nothing.
     let epoch = auth_epoch(&req)?;
-    match req.state.subsonic_users.read_if_epoch(&name, epoch, |_| ()).await {
+    let key = auth_key(&req)?;
+    match req.state.subsonic_users.read_if_epoch(&key, epoch, |_| ()).await {
         Ok(Some(())) => {}
         Ok(None) => return Err(SubsonicError::not_authorized()),
         Err(err) => return Err(store_error(err)),
@@ -356,6 +369,7 @@ pub async fn get_playlist(req: SubsonicRequest) -> SubsonicResult<Value> {
 pub async fn create_playlist(req: SubsonicRequest) -> SubsonicResult<Value> {
     let name = username(&req)?;
     let epoch = auth_epoch(&req)?;
+    let key = auth_key(&req)?;
     let song_ids: Vec<String> = req.params.get_all("songId").iter().copied().map(ToString::to_string).collect();
     ensure_playlist_entries(song_ids.len()).map_err(store_error)?;
     song_ids_exist(&req, &song_ids)?;
@@ -369,7 +383,7 @@ pub async fn create_playlist(req: SubsonicRequest) -> SubsonicResult<Value> {
         let replaced = req
             .state
             .subsonic_users
-            .update_if_epoch(&name, epoch, |data| {
+            .update_if_epoch(&key, epoch, |data| {
                 let playlist = data
                     .playlists
                     .iter_mut()
@@ -415,7 +429,7 @@ pub async fn create_playlist(req: SubsonicRequest) -> SubsonicResult<Value> {
     let (created, data) = req
         .state
         .subsonic_users
-        .update_if_epoch(&name, epoch, |data| {
+        .update_if_epoch(&key, epoch, |data| {
             ensure_playlist_room(data.playlists.len())?;
             ensure_playlist_entries(playlist.entries.len())?;
             data.playlists.push(playlist.clone());
@@ -439,8 +453,8 @@ fn parse_bool(value: &str, name: &str) -> SubsonicResult<bool> {
 }
 
 pub async fn update_playlist(req: SubsonicRequest) -> SubsonicResult<Value> {
-    let name = username(&req)?;
     let epoch = auth_epoch(&req)?;
+    let key = auth_key(&req)?;
     let playlist_id = required_param(&req, "playlistId")?.to_string();
     let rename = req.params.get("name").filter(|value| !value.is_empty()).map(str::to_string);
     if let Some(rename) = &rename {
@@ -470,7 +484,7 @@ pub async fn update_playlist(req: SubsonicRequest) -> SubsonicResult<Value> {
     let result = req
         .state
         .subsonic_users
-        .update_if_epoch(&name, epoch, |data| {
+        .update_if_epoch(&key, epoch, |data| {
             let playlist = data
                 .playlists
                 .iter_mut()
@@ -523,13 +537,13 @@ pub async fn update_playlist(req: SubsonicRequest) -> SubsonicResult<Value> {
 }
 
 pub async fn delete_playlist(req: SubsonicRequest) -> SubsonicResult<Value> {
-    let name = username(&req)?;
     let epoch = auth_epoch(&req)?;
+    let key = auth_key(&req)?;
     let id = required_param(&req, "id")?.to_string();
     let removed = req
         .state
         .subsonic_users
-        .update_if_epoch(&name, epoch, |data| {
+        .update_if_epoch(&key, epoch, |data| {
             let before = data.playlists.len();
             data.playlists.retain(|playlist| playlist.id != id);
             Ok(data.playlists.len() != before)
@@ -556,7 +570,7 @@ fn star_ids(req: &SubsonicRequest) -> Vec<String> {
 /// Starred lists only ever show tracks, albums and artists, so a
 /// directory id can never be starred. Ratings keep the directory
 /// case, because directory answers carry them.
-async fn set_star(req: &SubsonicRequest, name: &str, star: bool) -> SubsonicResult<Value> {
+async fn set_star(req: &SubsonicRequest, star: bool) -> SubsonicResult<Value> {
     let ids = star_ids(req);
     if ids.is_empty() {
         return Err(SubsonicError::missing_parameter("id"));
@@ -568,10 +582,11 @@ async fn set_star(req: &SubsonicRequest, name: &str, star: bool) -> SubsonicResu
     }
     let known: Vec<String> = ids.into_iter().filter(|id| req.entity_visible(id.as_str())).collect();
     let epoch = auth_epoch(req)?;
+    let key = auth_key(req)?;
     let now = now_ms();
     req.state
         .subsonic_users
-        .update_if_epoch(name, epoch, |data| {
+        .update_if_epoch(&key, epoch, |data| {
             if star {
                 for id in &known {
                     data.starred.insert(id.clone(), now);
@@ -588,17 +603,13 @@ async fn set_star(req: &SubsonicRequest, name: &str, star: bool) -> SubsonicResu
     Ok(empty_value())
 }
 
-pub async fn star(req: SubsonicRequest) -> SubsonicResult<Value> {
-    let name = username(&req)?;
-    set_star(&req, &name, true).await
-}
+pub async fn star(req: SubsonicRequest) -> SubsonicResult<Value> { set_star(&req, true).await }
 
 pub async fn unstar(req: SubsonicRequest) -> SubsonicResult<Value> {
-    let name = username(&req)?;
     // Unknown and invisible ids stay unstarred without an error,
     // like the reference; invisible ids keep their stored star, so
     // hiding a track never deletes it.
-    set_star(&req, &name, false).await
+    set_star(&req, false).await
 }
 
 fn starred_sorted(data: &UserStateData) -> Vec<(String, i64)> {
@@ -713,7 +724,6 @@ pub async fn get_starred2(req: SubsonicRequest) -> SubsonicResult<Value> {
 }
 
 pub async fn set_rating(req: SubsonicRequest) -> SubsonicResult<Value> {
-    let name = username(&req)?;
     let id = required_param(&req, "id")?.to_string();
     let raw = required_param(&req, "rating")?;
     // The parameter is present here (required_param above); a value
@@ -729,9 +739,10 @@ pub async fn set_rating(req: SubsonicRequest) -> SubsonicResult<Value> {
     // lands before the commit cannot leave an orphaned rating.
     let is_catalog_entity = req.entity_visible(&id) || req.view.dir_visible(&id);
     let epoch = auth_epoch(&req)?;
+    let key = auth_key(&req)?;
     req.state
         .subsonic_users
-        .update_if_epoch(&name, epoch, |data| {
+        .update_if_epoch(&key, epoch, |data| {
             if !is_catalog_entity && !data.playlists.iter().any(|playlist| playlist.id == id) {
                 return Err(UserStateError::NotFound);
             }
@@ -755,6 +766,7 @@ fn parse_scrobble_time(raw: &str) -> SubsonicResult<i64> {
 pub async fn scrobble(req: SubsonicRequest) -> SubsonicResult<Value> {
     let name = username(&req)?;
     let auth_epoch = auth_epoch(&req)?;
+    let key = auth_key(&req)?;
     let ids: Vec<String> = req.params.get_all("id").iter().copied().map(ToString::to_string).collect();
     if ids.is_empty() {
         return Err(SubsonicError::missing_parameter("id"));
@@ -796,7 +808,7 @@ pub async fn scrobble(req: SubsonicRequest) -> SubsonicResult<Value> {
         // The commit runs only for the incarnation that authenticated.
         req.state
             .subsonic_users
-            .update_if_epoch(&name, auth_epoch, |data| {
+            .update_if_epoch(&key, auth_epoch, |data| {
                 for (id, at) in &known {
                     let stat = data.plays.entry(id.clone()).or_default();
                     stat.count = stat.count.saturating_add(1);
@@ -811,6 +823,7 @@ pub async fn scrobble(req: SubsonicRequest) -> SubsonicResult<Value> {
         // below updates the now playing list.
         for (id, at) in &known {
             req.state.subsonic_users.fire_scrobble(&ScrobbleEvent {
+                key: key.clone(),
                 username: name.clone(),
                 track_id: id.clone(),
                 played_at_ms: *at,
@@ -824,6 +837,7 @@ pub async fn scrobble(req: SubsonicRequest) -> SubsonicResult<Value> {
             // insertion drops it when the user was retired meanwhile.
             let expires_at_ms = now_playing_expiry(now, track.duration_secs);
             req.state.subsonic_users.set_now_playing(NowPlayingEntry {
+                key: key.clone(),
                 username: name.clone(),
                 track_id: first.clone(),
                 client: client.clone(),
@@ -833,6 +847,7 @@ pub async fn scrobble(req: SubsonicRequest) -> SubsonicResult<Value> {
                 epoch: auth_epoch,
             });
             req.state.subsonic_users.fire_scrobble(&ScrobbleEvent {
+                key: key.clone(),
                 username: name.clone(),
                 track_id: first.clone(),
                 played_at_ms: played_at(0),
@@ -875,9 +890,10 @@ pub async fn get_now_playing(req: SubsonicRequest) -> SubsonicResult<Value> {
     let now = now_ms();
     let mut entries = Vec::new();
     for entry in req.state.subsonic_users.now_playing_entries() {
-        if entry.epoch != req.state.subsonic_users.epoch(&entry.username)
-            || req.state.subsonic_users.is_tombstoned_or_pending(&entry.username)
-        {
+        // Only entries of configured accounts in their captured
+        // incarnation show, under the account current username.
+        let Some(username) = req.state.subsonic_users.username_for_key(&entry.key) else { continue };
+        if entry.epoch != req.state.subsonic_users.epoch(&entry.key) {
             continue;
         }
         let Some(track) = req.view.track_by_id(&entry.track_id) else { continue };
@@ -887,7 +903,7 @@ pub async fn get_now_playing(req: SubsonicRequest) -> SubsonicResult<Value> {
         let minutes_ago = (now - entry.started_ms).div_euclid(60_000).max(0);
         entries.push(NowPlayingWire {
             child: track_child_view(&req.view, track, Some(&track_annotations(&viewer, track))),
-            username: entry.username.clone(),
+            username,
             minutes_ago,
             player_id: entry.player_id,
             player_name: entry.client.clone(),
@@ -927,7 +943,7 @@ fn cleared_queue(client: &str, now: i64) -> crate::api::model::QueueData {
     }
 }
 
-async fn save_queue(req: &SubsonicRequest, name: &str, by_index: bool) -> SubsonicResult<Value> {
+async fn save_queue(req: &SubsonicRequest, by_index: bool) -> SubsonicResult<Value> {
     let entries = queue_entries(req);
     ensure_queue_entries(entries.len()).map_err(store_error)?;
     // One unknown or invisible id rejects the whole save before
@@ -979,9 +995,10 @@ async fn save_queue(req: &SubsonicRequest, name: &str, by_index: bool) -> Subson
         }
     };
     let epoch = auth_epoch(req)?;
+    let key = auth_key(req)?;
     req.state
         .subsonic_users
-        .update_if_epoch(name, epoch, |data| {
+        .update_if_epoch(&key, epoch, |data| {
             data.play_queue = queue.clone();
             Ok(())
         })
@@ -1066,15 +1083,9 @@ struct PlayQueueByIndexPayload {
     play_queue: PlayQueueByIndexWire,
 }
 
-pub async fn save_play_queue(req: SubsonicRequest) -> SubsonicResult<Value> {
-    let name = username(&req)?;
-    save_queue(&req, &name, false).await
-}
+pub async fn save_play_queue(req: SubsonicRequest) -> SubsonicResult<Value> { save_queue(&req, false).await }
 
-pub async fn save_play_queue_by_index(req: SubsonicRequest) -> SubsonicResult<Value> {
-    let name = username(&req)?;
-    save_queue(&req, &name, true).await
-}
+pub async fn save_play_queue_by_index(req: SubsonicRequest) -> SubsonicResult<Value> { save_queue(&req, true).await }
 
 pub async fn get_play_queue(req: SubsonicRequest) -> SubsonicResult<Value> {
     let name = username(&req)?;
@@ -1161,7 +1172,6 @@ pub async fn get_bookmarks(req: SubsonicRequest) -> SubsonicResult<Value> {
 }
 
 pub async fn create_bookmark(req: SubsonicRequest) -> SubsonicResult<Value> {
-    let name = username(&req)?;
     let id = required_param(&req, "id")?.to_string();
     let raw = required_param(&req, "position")?;
     let position_ms: i64 = raw
@@ -1176,10 +1186,11 @@ pub async fn create_bookmark(req: SubsonicRequest) -> SubsonicResult<Value> {
         return Err(SubsonicError::not_found());
     }
     let epoch = auth_epoch(&req)?;
+    let key = auth_key(&req)?;
     let now = now_ms();
     req.state
         .subsonic_users
-        .update_if_epoch(&name, epoch, |data| {
+        .update_if_epoch(&key, epoch, |data| {
             if !data.bookmarks.contains_key(&id) {
                 ensure_bookmark_room(data.bookmarks.len())?;
             }
@@ -1200,7 +1211,6 @@ pub async fn create_bookmark(req: SubsonicRequest) -> SubsonicResult<Value> {
 }
 
 pub async fn delete_bookmark(req: SubsonicRequest) -> SubsonicResult<Value> {
-    let name = username(&req)?;
     let id = required_param(&req, "id")?.to_string();
     // Unknown and invisible ids answer the same way. Only a visible
     // track loses its bookmark, so hiding never deletes one.
@@ -1208,9 +1218,10 @@ pub async fn delete_bookmark(req: SubsonicRequest) -> SubsonicResult<Value> {
         return Ok(empty_value());
     }
     let epoch = auth_epoch(&req)?;
+    let key = auth_key(&req)?;
     req.state
         .subsonic_users
-        .update_if_epoch(&name, epoch, |data| {
+        .update_if_epoch(&key, epoch, |data| {
             data.bookmarks.remove(&id);
             Ok(())
         })

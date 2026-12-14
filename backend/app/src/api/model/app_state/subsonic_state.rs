@@ -1,12 +1,16 @@
 //! Per-user Subsonic state: stars, ratings, play stats, playlists, the
 //! play queue and bookmarks, plus the in-memory now playing list.
 //!
-//! One JSON file per user under `<storage_dir>/subsonic/users/`, named by
-//! the hex blake3 hash of the username and written through the atomic
-//! file store. The watch progress store follows the same one-file-per
-//! user pattern, but it reloads the file on every operation; this store
-//! keeps the state in memory instead, because browsing reads annotations
-//! on every request and scrobble bursts must not rewrite a file each time.
+//! One JSON file per account under `<storage_dir>/subsonic/users/`,
+//! named by the hex blake3 hash of the account effective state key
+//! and written through the atomic file store. The effective key is
+//! the stable per-account music id when the account carries one, and
+//! the username otherwise (the legacy key, which keeps the file name
+//! existing installs already use). The watch progress store follows
+//! the same one-file-per-user pattern, but it reloads the file on
+//! every operation; this store keeps the state in memory instead,
+//! because browsing reads annotations on every request and scrobble
+//! bursts must not rewrite a file each time.
 //!
 //! Invariant: every read-modify-write runs as one synchronous closure
 //! under the per-user lock, so no std lock is held across an await.
@@ -176,6 +180,7 @@ impl fmt::Debug for UserStateData {
 /// token `Last.fm` redirects back with.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PendingLastFmAuth {
+    pub key: String,
     pub username: String,
     pub expires_at_ms: i64,
     pub attempt: u64,
@@ -185,6 +190,7 @@ pub struct PendingLastFmAuth {
 /// One scrobble, handed to the registered hook after the state commit.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScrobbleEvent {
+    pub key: String,
     pub username: String,
     pub track_id: String,
     pub played_at_ms: i64,
@@ -201,6 +207,7 @@ pub trait ScrobbleHook: Send + Sync {
 /// One now playing entry. In memory only, never persisted.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NowPlayingEntry {
+    pub key: String,
     pub username: String,
     pub track_id: String,
     pub client: String,
@@ -209,7 +216,7 @@ pub struct NowPlayingEntry {
     /// Moment after which this entry counts as expired and the next
     /// update prunes it.
     pub expires_at_ms: i64,
-    /// Incarnation epoch of the user when the entry was accepted.
+    /// Incarnation epoch of the account when the entry was accepted.
     /// Entries of an older incarnation never show as now playing.
     pub epoch: u64,
 }
@@ -223,8 +230,8 @@ pub enum UserStateError {
     /// A `Last.fm` callback whose authorization attempt a later
     /// connect or disconnect superseded.
     Stale,
-    /// The user was deleted. State work for a tombstoned name fails
-    /// until the user is created again.
+    /// The state key belongs to no configured account. State work
+    /// for such a key fails closed.
     Retired,
 }
 
@@ -238,7 +245,7 @@ impl fmt::Display for UserStateError {
             Self::Limit(message) | Self::Io(message) => write!(f, "{message}"),
             Self::NotFound => write!(f, "not found"),
             Self::Stale => write!(f, "stale authorization attempt"),
-            Self::Retired => write!(f, "user state was retired"),
+            Self::Retired => write!(f, "user state key is not configured"),
         }
     }
 }
@@ -303,8 +310,8 @@ struct UserEntry {
     /// from before the wrap must never mark the new version persisted.
     rollover_generation: AtomicU64,
     flush_generation: AtomicU64,
-    /// Set when the user was deleted. A delayed flush of a retired
-    /// entry must never recreate its file.
+    /// Set when the key left the configured accounts. A delayed
+    /// flush of such an entry must never recreate its file.
     retired: AtomicBool,
     write_lock: tokio::sync::Mutex<()>,
 }
@@ -355,36 +362,37 @@ struct CachedDiskSnapshot {
     data: UserStateData,
 }
 
-/// One scheduled music state deletion. A deletion for a newly
-/// added user lifts the tombstone again once it succeeds; a
-/// deletion for a removed account keeps the tombstone.
-struct PendingDelete {
-    lift_tombstone: bool,
-    generation: u64,
+/// The configured accounts of this store, by effective state key and
+/// by username. `loaded` stays false until the first authoritative
+/// account list arrives; orphan cleanup and the disk listings fail
+/// closed while it is false. `complete` stays false while the synced
+/// list lacks accounts (the user DB could not be read); orphan
+/// cleanup then deletes nothing, but the known accounts still serve.
+#[derive(Default)]
+struct MusicAccounts {
+    loaded: bool,
+    complete: bool,
+    incomplete_warned: bool,
+    by_key: HashMap<String, String>,
+    by_username: HashMap<String, String>,
 }
 
-/// One point where a test parks one user's call until it releases
-/// the hold. Test builds only.
+/// One point where a test parks one account key call until it
+/// releases the hold. Test builds only.
 #[cfg(test)]
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum TestGatePoint {
-    /// Inside the first state load of one user.
+    /// Inside the first state load of one key.
     Load,
     /// In `read` and `update`, after loading and before the data lock.
     BeforeDataLock,
-    /// In the pending-delete retry, after the files went away and
-    /// before the delete finishes.
-    BeforeRetryFinish,
-    /// In the api-proxy reload, after the added users are prepared
-    /// and before the new config is published.
-    BeforePublish,
 }
 
-/// A test hold on one user at one gate point. The call that reaches
+/// A test hold on one key at one gate point. The call that reaches
 /// the gate counts itself in `entered` and waits for `release`.
 #[cfg(test)]
 pub struct TestLoadHold {
-    username: String,
+    key: String,
     point: TestGatePoint,
     entered: AtomicU64,
     released: tokio::sync::watch::Sender<bool>,
@@ -405,7 +413,11 @@ impl TestLoadHold {
 /// new one. Cached state moving to the new directory needs a restart.
 pub struct SubsonicUserState {
     storage_dir: PathBuf,
+    /// State entries by effective state key.
     users: Mutex<HashMap<String, Arc<UserEntry>>>,
+    /// The configured accounts, synced from the published api-proxy
+    /// config at startup and after every accounts reload or change.
+    accounts: Mutex<MusicAccounts>,
     now_playing: Mutex<Vec<NowPlayingEntry>>,
     scrobble_hook: Mutex<Option<Arc<dyn ScrobbleHook>>>,
     lastfm_pending: Mutex<HashMap<String, PendingLastFmAuth>>,
@@ -414,13 +426,12 @@ pub struct SubsonicUserState {
     disk_listing_cache: DiskListingCache,
     disk_listing_generation: AtomicU64,
     disk_reads: AtomicU64,
+    /// Incarnation id per effective key. Ids come from one store-wide
+    /// counter, so a recreated account never reuses an older id, not
+    /// even under a different key.
     epochs: Mutex<HashMap<String, u64>>,
-    tombstones: Mutex<HashSet<String>>,
-    pending_deletes: Mutex<HashMap<String, PendingDelete>>,
-    pending_delete_generation: AtomicU64,
+    incarnations: AtomicU64,
     lastfm_attempts: AtomicU64,
-    accepted_users: Mutex<Option<HashSet<String>>>,
-    accepted_write_lock: tokio::sync::Mutex<()>,
     #[cfg(test)]
     test_load_hold: Mutex<Option<Arc<TestLoadHold>>>,
     #[cfg(test)]
@@ -430,24 +441,24 @@ pub struct SubsonicUserState {
 impl SubsonicUserState {
     /// A store over files below the directory the provider returns at
     /// creation time. Later answers of the provider do not move it.
-    pub fn new(storage_dir: impl Fn() -> PathBuf + Send + Sync + 'static) -> Self {
-        Self::open(storage_dir(), None, HashSet::new())
-    }
+    pub fn new(storage_dir: impl Fn() -> PathBuf + Send + Sync + 'static) -> Self { Self::open(storage_dir(), None) }
 
     /// A store bound to the storage directory of the config at
     /// creation time. It flushes pending writes when `shutdown` cancels.
+    /// When the config already carries published accounts, the store
+    /// syncs them at once; otherwise the first sync marks the account
+    /// list as loaded.
     pub fn for_app_config(app_config: &Arc<crate::model::AppConfig>, shutdown: Option<CancellationToken>) -> Arc<Self> {
-        let config_users: HashSet<String> = app_config.api_proxy.load().as_ref().map_or_else(HashSet::new, |proxy| {
-            proxy.user.iter().flat_map(|target| target.credentials.iter().map(|user| user.username.clone())).collect()
-        });
-        Arc::new(Self::open(app_config.resolve_storage_dir(), shutdown, config_users))
+        let store = Self::open(app_config.resolve_storage_dir(), shutdown);
+        store.sync_from_config(app_config);
+        Arc::new(store)
     }
 
-    fn open(storage_dir: PathBuf, shutdown: Option<CancellationToken>, config_users: HashSet<String>) -> Self {
-        let accepted_users = load_accepted_registry(&storage_dir, config_users);
+    fn open(storage_dir: PathBuf, shutdown: Option<CancellationToken>) -> Self {
         Self {
             storage_dir,
             users: Mutex::new(HashMap::new()),
+            accounts: Mutex::new(MusicAccounts::default()),
             now_playing: Mutex::new(Vec::new()),
             scrobble_hook: Mutex::new(None),
             lastfm_pending: Mutex::new(HashMap::new()),
@@ -457,12 +468,8 @@ impl SubsonicUserState {
             disk_listing_generation: AtomicU64::new(0),
             disk_reads: AtomicU64::new(0),
             epochs: Mutex::new(HashMap::new()),
-            tombstones: Mutex::new(HashSet::new()),
-            pending_deletes: Mutex::new(HashMap::new()),
-            pending_delete_generation: AtomicU64::new(0),
+            incarnations: AtomicU64::new(0),
             lastfm_attempts: AtomicU64::new(u64::try_from(now_ms()).unwrap_or(0)),
-            accepted_users: Mutex::new(accepted_users),
-            accepted_write_lock: tokio::sync::Mutex::new(()),
             #[cfg(test)]
             test_load_hold: Mutex::new(None),
             #[cfg(test)]
@@ -470,102 +477,196 @@ impl SubsonicUserState {
         }
     }
 
-    /// The path of the accepted-users registry of this store.
-    fn accepted_path(&self) -> PathBuf { accepted_registry_path(&self.storage_dir) }
-
-    /// Whether the incarnation of `username` was accepted for state
-    /// access. An unaccepted name answers like a tombstone. An
-    /// install without a registry file starts with exactly the
-    /// configured users accepted; state files of other names stay
-    /// unaccepted until they are prepared as new users.
-    pub fn is_accepted_user(&self, username: &str) -> bool {
-        match &*lock(&self.accepted_users) {
-            Some(users) => users.contains(username),
-            None => false,
+    /// Syncs the configured accounts from the published api-proxy
+    /// config of `app_config`. Without a published config the account
+    /// list stays unloaded and nothing is treated as configured.
+    pub fn sync_from_config(&self, app_config: &crate::model::AppConfig) {
+        if let Some(proxy) = app_config.api_proxy.load().as_ref() {
+            self.sync_accounts(proxy);
         }
     }
 
-    /// Rewrites the accepted-users registry from the current set
-    /// with `apply` applied, then swaps the in-memory set. The
-    /// in-memory set changes only after the write succeeded, so a
-    /// failed write keeps the previous acceptance decision.
-    async fn update_accepted_users(&self, apply: impl FnOnce(&mut HashSet<String>)) -> Result<(), UserStateError> {
-        let _guard = self.accepted_write_lock.lock().await;
-        let mut next = lock(&self.accepted_users).clone().unwrap_or_default();
-        apply(&mut next);
-        let mut sorted: Vec<String> = next.iter().cloned().collect();
-        sorted.sort();
-        let body = serde_json::to_vec(&AcceptedUsersFile { users: sorted })
-            .map_err(|err| UserStateError::Io(format!("could not encode music user registry: {err}")))?;
-        let path = self.accepted_path();
-        if let Some(parent) = path.parent() {
-            tokio::fs::create_dir_all(parent)
-                .await
-                .map_err(|err| UserStateError::Io(format!("could not create {}: {err}", parent.display())))?;
+    /// Replaces the configured accounts with the accounts of `proxy`.
+    /// A key that leaves the set loses its in-memory entry, pending
+    /// authorizations and now playing entries, and its incarnation:
+    /// later work for that key fails closed, and a later account
+    /// under a new key can never see its state. A kept key under a
+    /// new username keeps its state; only the displayed name moves.
+    pub fn sync_accounts(&self, proxy: &crate::model::ApiProxyConfig) {
+        let mut by_key: HashMap<String, String> = HashMap::new();
+        let mut by_username: HashMap<String, String> = HashMap::new();
+        for target_user in &proxy.user {
+            for user in &target_user.credentials {
+                let key = user.music_state_key();
+                by_username.insert(user.username.clone(), key.clone());
+                by_key.insert(key, user.username.clone());
+            }
         }
-        write_file_atomic_owner_only(&path, &body).await.map_err(|err| {
-            UserStateError::Io(format!("could not write music user registry {}: {err}", path.display()))
-        })?;
-        *lock(&self.accepted_users) = Some(next);
-        Ok(())
+        self.apply_accounts(by_key, by_username, proxy.accounts_complete);
     }
 
-    /// Test helper: marks the given names accepted in memory, like
-    /// a startup above a registry that holds them, so later
-    /// registry writes build on this set.
-    #[cfg(test)]
-    pub fn seed_accepted_for_test(&self, names: &[&str]) {
-        let mut accepted = lock(&self.accepted_users).clone().unwrap_or_default();
-        accepted.extend(names.iter().copied().map(str::to_string));
-        *lock(&self.accepted_users) = Some(accepted);
+    fn apply_accounts(&self, by_key: HashMap<String, String>, by_username: HashMap<String, String>, complete: bool) {
+        let (was_loaded, removed, renamed, carry_warned) = {
+            let accounts = lock(&self.accounts);
+            let mut removed = Vec::new();
+            let mut renamed = Vec::new();
+            if accounts.loaded {
+                for (key, old_name) in &accounts.by_key {
+                    match by_key.get(key) {
+                        None => removed.push(key.clone()),
+                        Some(new_name) if new_name != old_name => renamed.push((key.clone(), new_name.clone())),
+                        Some(_) => {}
+                    }
+                }
+            }
+            let carry_warned = accounts.loaded && !accounts.complete && accounts.incomplete_warned;
+            (accounts.loaded, removed, renamed, carry_warned)
+        };
+        {
+            let mut accounts = lock(&self.accounts);
+            *accounts = MusicAccounts {
+                loaded: true,
+                complete,
+                incomplete_warned: !complete && carry_warned,
+                by_key,
+                by_username,
+            };
+        }
+        for key in &removed {
+            lock(&self.epochs).remove(key);
+            let entry = lock(&self.users).remove(key);
+            if let Some(entry) = entry {
+                entry.retired.store(true, Ordering::SeqCst);
+                entry.flush_generation.fetch_add(1, Ordering::SeqCst);
+            }
+            lock(&self.disk_cache).remove(&self.user_path(key));
+            lock(&self.lastfm_pending).retain(|_, pending| &pending.key != key);
+            lock(&self.now_playing).retain(|entry| &entry.key != key);
+        }
+        for (key, name) in &renamed {
+            if let Some(entry) = lock(&self.users).get(key).cloned() {
+                lock(&entry.data).username.clone_from(name);
+            }
+        }
+        if !was_loaded || !removed.is_empty() || !renamed.is_empty() {
+            self.invalidate_disk_listing();
+        }
     }
 
-    /// Drops every accepted name that is not a candidate and accepts
-    /// the candidates. Callers run this after every candidate was
-    /// prepared, so a failed preparation never reaches this point.
-    pub async fn retain_accepted_users(&self, candidates: &[String]) -> Result<(), UserStateError> {
-        let keep: HashSet<String> = candidates.iter().cloned().collect();
-        self.update_accepted_users(|users| {
-            users.retain(|name| keep.contains(name));
-            users.extend(keep);
-        })
-        .await
+    /// Whether `key` belongs to a configured account.
+    pub fn is_configured(&self, key: &str) -> bool {
+        let accounts = lock(&self.accounts);
+        accounts.loaded && accounts.by_key.contains_key(key)
     }
 
-    /// Brings the acceptance of the startup candidates in line with
-    /// the published config: an unaccepted candidate gets its stale
-    /// state cleared and accepted, a failure keeps that name blocked
-    /// and logs, and accepted names outside the candidates leave the
-    /// registry. Other candidates start normally either way.
-    pub async fn reconcile_startup_users(&self, candidates: &[String]) {
-        let mut names: Vec<String> = candidates.to_vec();
-        names.sort();
-        names.dedup();
-        let mut accepted_now: HashSet<String> =
-            names.iter().filter(|name| self.is_accepted_user(name)).cloned().collect();
-        for name in &names {
-            if accepted_now.contains(name) {
+    /// The current username of the account behind `key`, when configured.
+    pub fn username_for_key(&self, key: &str) -> Option<String> {
+        let accounts = lock(&self.accounts);
+        accounts.loaded.then(|| accounts.by_key.get(key).cloned()).flatten()
+    }
+
+    /// The effective state key of the configured account `username`.
+    pub fn key_for_username(&self, username: &str) -> Option<String> {
+        let accounts = lock(&self.accounts);
+        accounts.loaded.then(|| accounts.by_username.get(username).cloned()).flatten()
+    }
+
+    /// Deletes the state files whose key belongs to no configured
+    /// account, plus their corrupt and retired sidecars. Best effort:
+    /// every failure only logs, so a cleanup problem never blocks a
+    /// startup, reload or delete. Nothing is deleted while the
+    /// configured account list has not loaded or is incomplete (the
+    /// user DB could not be read, so DB users look like orphans), and
+    /// a configured account file is never touched.
+    pub async fn cleanup_orphans(&self) {
+        let stems: HashSet<String> = {
+            let mut accounts = lock(&self.accounts);
+            if !accounts.loaded {
+                return;
+            }
+            if !accounts.complete {
+                let first = !accounts.incomplete_warned;
+                accounts.incomplete_warned = true;
+                drop(accounts);
+                if first {
+                    log::warn!(
+                        "music state orphan cleanup skipped: the configured account list is incomplete (user db could not be read)"
+                    );
+                }
+                return;
+            }
+            accounts.by_key.keys().map(|key| state_stem(key)).collect()
+        };
+        let dir = self.storage_dir.join("subsonic").join("users");
+        let Ok(mut entries) = tokio::fs::read_dir(&dir).await else { return };
+        let mut paths: Vec<PathBuf> = Vec::new();
+        loop {
+            match entries.next_entry().await {
+                Ok(Some(entry)) => paths.push(entry.path()),
+                Ok(None) => break,
+                Err(err) => {
+                    log::warn!("could not list user state dir {}: {err}", dir.display());
+                    break;
+                }
+            }
+        }
+        let mut deleted_any = false;
+        for path in paths {
+            let Some(name) = path.file_name().map(|name| name.to_string_lossy().into_owned()) else { continue };
+            let is_state = path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("json"));
+            let is_sidecar = name.contains(".json.corrupt-")
+                || name.contains(".json.retired-")
+                || name.contains(".json.pending-cleanup");
+            if !is_state && !is_sidecar {
                 continue;
             }
-            match self.prepare_new_user(name).await {
-                Ok(()) => {
-                    accepted_now.insert(name.clone());
-                }
-                Err(err) => log::error!(
-                    "music state of startup user {name} stays blocked until its stale state can be cleared: {err}"
-                ),
+            let Some(base) = name.split(".json").next() else { continue };
+            if stems.contains(base) {
+                continue;
+            }
+            match tokio::fs::metadata(&path).await {
+                Ok(metadata) if metadata.is_file() => match tokio::fs::remove_file(&path).await {
+                    Ok(()) => {
+                        deleted_any = true;
+                        lock(&self.disk_cache).remove(&path);
+                    }
+                    Err(err) if err.kind() != std::io::ErrorKind::NotFound => {
+                        log::warn!("could not delete orphaned music state {}: {err}", path.display());
+                    }
+                    Err(_) => {}
+                },
+                Ok(metadata) if metadata.is_dir() => match tokio::fs::remove_dir(&path).await {
+                    Ok(()) => {
+                        deleted_any = true;
+                        lock(&self.disk_cache).remove(&path);
+                    }
+                    Err(err) if err.kind() != std::io::ErrorKind::NotFound => {
+                        log::warn!("could not delete orphaned music state dir {}: {err}", path.display());
+                    }
+                    Err(_) => {}
+                },
+                Ok(_) => log::warn!("orphaned music state {} is not a file; leaving it", path.display()),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => log::warn!("could not stat orphaned music state {}: {err}", path.display()),
             }
         }
-        let keep: HashSet<String> = names.iter().cloned().collect();
-        if let Err(err) = self
-            .update_accepted_users(|users| {
-                users.retain(|name| keep.contains(name));
-                users.extend(accepted_now.iter().cloned());
-            })
-            .await
-        {
-            log::error!("music user registry could not be updated at startup: {err}");
+        if deleted_any {
+            self.invalidate_disk_listing();
         }
+    }
+
+    /// Test helper: syncs the given (username, music id) accounts in
+    /// memory, like a startup above a published config that holds them.
+    #[cfg(test)]
+    pub fn seed_accounts_for_test(&self, accounts: &[(&str, Option<&str>)]) {
+        let mut by_key: HashMap<String, String> = HashMap::new();
+        let mut by_username: HashMap<String, String> = HashMap::new();
+        for (username, music_id) in accounts {
+            let key = tuliprox_core::model::music_state_key_for(username, *music_id);
+            by_username.insert((*username).to_string(), key.clone());
+            by_key.insert(key, (*username).to_string());
+        }
+        self.apply_accounts(by_key, by_username, true);
     }
 
     /// Registers the scrobble hook. There is at most one hook; registering
@@ -582,31 +683,37 @@ impl SubsonicUserState {
         }
     }
 
-    /// The incarnation epoch of one user. Retiring a user increments
-    /// it; recreation never resets it.
-    pub fn epoch(&self, username: &str) -> u64 {
+    /// The incarnation epoch of one state key. The first sight of a
+    /// key assigns the next store-wide incarnation id; a key that
+    /// leaves the configured accounts loses its id in
+    /// `apply_accounts`, so a recreated account never matches an
+    /// older captured epoch, not even under a different key.
+    pub fn epoch(&self, key: &str) -> u64 {
         let mut epochs = lock(&self.epochs);
-        *epochs.entry(username.to_string()).or_insert(0)
+        if let Some(epoch) = epochs.get(key) {
+            return *epoch;
+        }
+        let epoch = self.next_incarnation();
+        epochs.insert(key.to_string(), epoch);
+        epoch
     }
 
-    fn is_tombstoned(&self, username: &str) -> bool { lock(&self.tombstones).contains(username) }
-
-    fn is_pending_delete(&self, username: &str) -> bool { lock(&self.pending_deletes).contains_key(username) }
-
-    /// Whether the user is tombstoned or has a delete pending. Disk
-    /// listings check this at use time, because a listing can land in
-    /// the cache after the owner retired.
-    pub fn is_tombstoned_or_pending(&self, username: &str) -> bool {
-        self.is_tombstoned(username) || self.is_pending_delete(username)
+    fn next_incarnation(&self) -> u64 {
+        loop {
+            let incarnation = self.incarnations.fetch_add(1, Ordering::SeqCst).wrapping_add(1);
+            if incarnation != 0 {
+                return incarnation;
+            }
+        }
     }
 
-    /// Drops the mapped entry when it is still the entry a delete
+    /// Drops the mapped entry when it is still the entry a removal
     /// ran on. A successor entry stays untouched.
-    fn drop_deleted_entry(&self, username: &str, entry: Option<&Arc<UserEntry>>) {
+    fn drop_deleted_entry(&self, key: &str, entry: Option<&Arc<UserEntry>>) {
         let Some(entry) = entry else { return };
         let mut users = lock(&self.users);
-        if users.get(username).is_some_and(|current| Arc::ptr_eq(current, entry)) {
-            users.remove(username);
+        if users.get(key).is_some_and(|current| Arc::ptr_eq(current, entry)) {
+            users.remove(key);
         }
     }
 
@@ -618,123 +725,6 @@ impl SubsonicUserState {
         let mut cache = lock(&self.disk_listing_cache);
         *cache = None;
         self.disk_listing_generation.fetch_add(1, Ordering::SeqCst);
-    }
-
-    /// Finishes one successful delete: the entry and the pending
-    /// marker go, the caches clear, and a new user's tombstone
-    /// lifts. A removed account keeps its tombstone. Only the
-    /// delete that owns the current marker finishes it; a newer
-    /// pending delete from a later retirement or creation stays
-    /// untouched for its own finish.
-    fn finish_pending_delete(
-        &self,
-        username: &str,
-        lift_tombstone: bool,
-        entry: Option<&Arc<UserEntry>>,
-        generation: u64,
-    ) {
-        {
-            let mut pending = lock(&self.pending_deletes);
-            if pending.get(username).is_none_or(|delete| delete.generation != generation) {
-                return;
-            }
-            pending.remove(username);
-        }
-        self.drop_deleted_entry(username, entry);
-        if lift_tombstone {
-            lock(&self.tombstones).remove(username);
-        }
-        lock(&self.disk_cache).remove(&self.user_path(username));
-        self.invalidate_disk_listing();
-    }
-
-    /// Deletes the state files of one user. No std lock is held
-    /// across the await; an existing entry serializes the delete
-    /// against its writes through the write lock.
-    async fn delete_state_files(&self, username: &str, entry: Option<&Arc<UserEntry>>) -> Result<(), UserStateError> {
-        let path = self.user_path(username);
-        let _guard = match entry {
-            Some(entry) => Some(entry.write_lock.lock().await),
-            None => None,
-        };
-        delete_user_state_files(&path).await
-    }
-
-    /// Retries every pending delete once, in name order. A creation
-    /// retry accepts the name in the registry after its files are
-    /// gone; a removal retry drops the name from the registry before
-    /// it deletes. A failure logs a warning and keeps the pending
-    /// marker for the next scan.
-    async fn retry_pending_deletes(&self) {
-        let pending: Vec<(String, bool, u64)> = {
-            let pending = lock(&self.pending_deletes);
-            let mut pending: Vec<(String, bool, u64)> =
-                pending.iter().map(|(name, delete)| (name.clone(), delete.lift_tombstone, delete.generation)).collect();
-            pending.sort();
-            pending
-        };
-        for (username, lift_tombstone, generation) in pending {
-            let entry = lock(&self.users).get(&username).cloned();
-            let result = if lift_tombstone {
-                match self.delete_state_files(&username, entry.as_ref()).await {
-                    Ok(()) => {
-                        self.update_accepted_users(|users| {
-                            users.insert(username.clone());
-                        })
-                        .await
-                    }
-                    Err(err) => Err(err),
-                }
-            } else {
-                match self
-                    .update_accepted_users(|users| {
-                        users.remove(&username);
-                    })
-                    .await
-                {
-                    Ok(()) => self.delete_state_files(&username, entry.as_ref()).await,
-                    Err(err) => Err(err),
-                }
-            };
-            match result {
-                Ok(()) => {
-                    #[cfg(test)]
-                    self.test_gate(&username, TestGatePoint::BeforeRetryFinish).await;
-                    // The finish rechecks the generation under the
-                    // marker lock. A later prepare or retire owns a
-                    // newer marker and completes its own delete.
-                    self.finish_pending_delete(&username, lift_tombstone, entry.as_ref(), generation);
-                }
-                Err(err) => log::warn!("music state cleanup of user {username} is still blocked: {err}"),
-            }
-        }
-    }
-
-    /// Starts one user with empty music state. Any state files of an
-    /// earlier account with the same name go first; only then does
-    /// the registry accept the name and do the pending delete and
-    /// the tombstone clear. A failure at any step keeps the name
-    /// unaccepted and blocked across a restart as well; the pending
-    /// delete retries on the next disk scan.
-    pub async fn prepare_new_user(&self, username: &str) -> Result<(), UserStateError> {
-        lock(&self.tombstones).insert(username.to_string());
-        let generation = self.next_pending_generation();
-        lock(&self.pending_deletes).insert(username.to_string(), PendingDelete { lift_tombstone: true, generation });
-        let entry = lock(&self.users).get(username).cloned();
-        if let Some(entry) = &entry {
-            entry.retired.store(true, Ordering::SeqCst);
-            entry.flush_generation.fetch_add(1, Ordering::SeqCst);
-        }
-        let path = self.user_path(username);
-        lock(&self.disk_cache).remove(&path);
-        self.invalidate_disk_listing();
-        self.delete_state_files(username, entry.as_ref()).await?;
-        self.update_accepted_users(|users| {
-            users.insert(username.to_string());
-        })
-        .await?;
-        self.finish_pending_delete(username, true, entry.as_ref(), generation);
-        Ok(())
     }
 
     /// The next `Last.fm` authorization attempt number. One store-wide
@@ -749,36 +739,23 @@ impl SubsonicUserState {
         }
     }
 
-    /// The generation of one new pending delete. A finish may only
-    /// complete the delete whose generation it captured, never a
-    /// newer delete of a later retirement or creation.
-    fn next_pending_generation(&self) -> u64 {
-        loop {
-            let generation = self.pending_delete_generation.fetch_add(1, Ordering::SeqCst).wrapping_add(1);
-            if generation != 0 {
-                return generation;
-            }
-        }
-    }
-
-    /// Arms one test hold: from now on, calls of `username` park at
+    /// Arms one test hold: from now on, calls of `key` park at
     /// `point` until the returned hold releases them. Test builds only.
     #[cfg(test)]
-    pub fn arm_test_hold(&self, username: &str, point: TestGatePoint) -> Arc<TestLoadHold> {
+    pub fn arm_test_hold(&self, key: &str, point: TestGatePoint) -> Arc<TestLoadHold> {
         let (released, _) = tokio::sync::watch::channel(false);
-        let hold =
-            Arc::new(TestLoadHold { username: username.to_string(), point, entered: AtomicU64::new(0), released });
+        let hold = Arc::new(TestLoadHold { key: key.to_string(), point, entered: AtomicU64::new(0), released });
         *lock(&self.test_load_hold) = Some(Arc::clone(&hold));
         hold
     }
 
-    /// Parks the caller at an armed test gate for this user and
+    /// Parks the caller at an armed test gate for this key and
     /// point. Without an armed hold this returns at once.
     #[cfg(test)]
-    pub(crate) async fn test_gate(&self, username: &str, point: TestGatePoint) {
+    pub(crate) async fn test_gate(&self, key: &str, point: TestGatePoint) {
         let hold = {
             let armed = lock(&self.test_load_hold);
-            armed.as_ref().filter(|hold| hold.username == username && hold.point == point).map(Arc::clone)
+            armed.as_ref().filter(|hold| hold.key == key && hold.point == point).map(Arc::clone)
         };
         let Some(hold) = hold else { return };
         hold.entered.fetch_add(1, Ordering::SeqCst);
@@ -786,16 +763,16 @@ impl SubsonicUserState {
         let _ = released.wait_for(|value| *value).await;
     }
 
-    /// Starts a new `Last.fm` authorization attempt of one user and
+    /// Starts a new `Last.fm` authorization attempt of one key and
     /// returns its number. Any token bound to an older attempt stops
     /// committing from here on.
-    pub async fn begin_lastfm_auth(&self, username: &str) -> Result<(u64, u64), UserStateError> {
-        // The epoch captured here fences the commit: a retirement
-        // and recreation in between answers Stale instead of
-        // binding the attempt to the new incarnation.
-        let epoch = self.epoch(username);
+    pub async fn begin_lastfm_auth(&self, key: &str) -> Result<(u64, u64), UserStateError> {
+        // The epoch captured here fences the commit: a removal and
+        // recreation in between answers Stale instead of binding the
+        // attempt to the new incarnation.
+        let epoch = self.epoch(key);
         let attempt = self
-            .update_if_epoch(username, epoch, |data| {
+            .update_if_epoch(key, epoch, |data| {
                 let attempt = self.next_lastfm_attempt();
                 data.lastfm_auth_attempt = attempt;
                 Ok(attempt)
@@ -807,11 +784,19 @@ impl SubsonicUserState {
     /// Stores one pending `Last.fm` authorization under its token,
     /// bound to the attempt that started it, and drops the entries
     /// that already expired.
-    pub fn store_lastfm_pending(&self, token: String, username: String, expires_at_ms: i64, attempt: u64, epoch: u64) {
+    pub fn store_lastfm_pending(
+        &self,
+        token: String,
+        key: String,
+        username: String,
+        expires_at_ms: i64,
+        attempt: u64,
+        epoch: u64,
+    ) {
         let now_ms = now_ms();
         let mut pending = lock(&self.lastfm_pending);
         pending.retain(|_, entry| entry.expires_at_ms > now_ms);
-        pending.insert(token, PendingLastFmAuth { username, expires_at_ms, attempt, epoch });
+        pending.insert(token, PendingLastFmAuth { key, username, expires_at_ms, attempt, epoch });
     }
 
     /// Removes and returns the pending authorization of `token`, if any.
@@ -821,85 +806,43 @@ impl SubsonicUserState {
         lock(&self.lastfm_pending).remove(token)
     }
 
-    fn entry_for(&self, username: &str) -> Arc<UserEntry> {
+    fn entry_for(&self, key: &str) -> Arc<UserEntry> {
         let mut users = lock(&self.users);
-        users.entry(username.to_string()).or_insert_with(|| Arc::new(UserEntry::new())).clone()
+        users.entry(key.to_string()).or_insert_with(|| Arc::new(UserEntry::new())).clone()
     }
 
-    /// The entry of one user, unless the user is retired. The
-    /// tombstone check runs before the entry lookup, so querying a
-    /// retired name never inserts an unloaded entry that no later
-    /// retirement removes again.
-    fn entry_for_active(&self, username: &str) -> Result<Arc<UserEntry>, UserStateError> {
-        if self.is_tombstoned(username) || !self.is_accepted_user(username) {
+    /// The entry of one key, unless the key belongs to no configured
+    /// account. The configured check runs before the entry lookup,
+    /// so querying an unconfigured key never inserts an unloaded
+    /// entry that no later sync removes again.
+    fn entry_for_active(&self, key: &str) -> Result<Arc<UserEntry>, UserStateError> {
+        if !self.is_configured(key) {
             return Err(UserStateError::Retired);
         }
-        let entry = self.entry_for(username);
-        if self.is_tombstoned(username) {
-            // Retired while the entry was looked up. Drop a fresh
+        let entry = self.entry_for(key);
+        if entry.retired.load(Ordering::SeqCst) || !self.is_configured(key) {
+            // Removed while the entry was looked up. Drop a fresh
             // entry that never loaded; a loaded or retired entry
-            // stays for the pending delete that owns it.
+            // stays for the sync that owns its removal.
             if !entry.loaded.load(Ordering::SeqCst) && !entry.retired.load(Ordering::SeqCst) {
-                self.drop_deleted_entry(username, Some(&entry));
+                self.drop_deleted_entry(key, Some(&entry));
             }
             return Err(UserStateError::Retired);
         }
         Ok(entry)
     }
 
-    /// The usernames with state loaded or created so far, sorted.
+    /// The current usernames of the configured keys with state
+    /// loaded or created so far, sorted.
     pub fn usernames(&self) -> Vec<String> {
-        let tombstones = lock(&self.tombstones);
-        let mut names: Vec<String> = lock(&self.users)
-            .keys()
-            .filter(|name| !tombstones.contains(*name) && self.is_accepted_user(name))
-            .cloned()
-            .collect();
+        let by_key: HashMap<String, String> = lock(&self.accounts).by_key.clone();
+        let mut names: Vec<String> = lock(&self.users).keys().filter_map(|key| by_key.get(key).cloned()).collect();
         names.sort();
         names
     }
 
-    fn user_path(&self, username: &str) -> PathBuf {
-        let stem = hex::encode(blake3::hash(username.as_bytes()).as_bytes());
-        self.storage_dir.join("subsonic").join("users").join(format!("{stem}.json"))
-    }
-
-    /// Deletes the music state of one removed user. The epoch
-    /// increment, the tombstone, the dropped pending authorizations
-    /// and now-playing entries, and the pending delete land before
-    /// the first await, so late work fails closed from here on and
-    /// no pending write recreates the state file. The registry drops
-    /// the name before the state cleanup starts, so a crash in
-    /// between leaves the name unaccepted. Then the state file and
-    /// its sidecars go away under the write lock, which waits for
-    /// in-flight writes. A failure keeps the tombstone, the entry
-    /// and the pending delete for the next disk scan.
-    pub async fn retire_user(&self, username: &str) -> Result<(), UserStateError> {
-        {
-            let mut epochs = lock(&self.epochs);
-            let epoch = epochs.entry(username.to_string()).or_insert(0);
-            *epoch = epoch.checked_add(1).unwrap_or(1);
-        }
-        lock(&self.tombstones).insert(username.to_string());
-        lock(&self.lastfm_pending).retain(|_, pending| pending.username != username);
-        lock(&self.now_playing).retain(|entry| entry.username != username);
-        let path = self.user_path(username);
-        lock(&self.disk_cache).remove(&path);
-        self.invalidate_disk_listing();
-        let generation = self.next_pending_generation();
-        lock(&self.pending_deletes).insert(username.to_string(), PendingDelete { lift_tombstone: false, generation });
-        let entry = lock(&self.users).get(username).cloned();
-        if let Some(entry) = &entry {
-            entry.retired.store(true, Ordering::SeqCst);
-            entry.flush_generation.fetch_add(1, Ordering::SeqCst);
-        }
-        self.update_accepted_users(|users| {
-            users.remove(username);
-        })
-        .await?;
-        self.delete_state_files(username, entry.as_ref()).await?;
-        self.finish_pending_delete(username, false, entry.as_ref(), generation);
-        Ok(())
+    fn user_path(&self, key: &str) -> PathBuf {
+        self.storage_dir.join("subsonic").join("users").join(format!("{}.json", state_stem(key)))
     }
 
     /// Loads the state file of one user once. A missing file loads as
@@ -907,25 +850,28 @@ impl SubsonicUserState {
     /// flush cannot overwrite it with an empty state. Any other read
     /// error keeps the entry not loaded and fails the caller instead,
     /// so nothing overwrites the file either.
-    async fn ensure_loaded(&self, entry: &Arc<UserEntry>, username: &str) -> Result<(), UserStateError> {
+    async fn ensure_loaded(&self, entry: &Arc<UserEntry>, key: &str) -> Result<(), UserStateError> {
         if entry.loaded.load(Ordering::SeqCst) {
             return Ok(());
         }
         #[cfg(test)]
-        self.test_gate(username, TestGatePoint::Load).await;
+        self.test_gate(key, TestGatePoint::Load).await;
         let _guard = entry.write_lock.lock().await;
         if entry.loaded.load(Ordering::SeqCst) {
             return Ok(());
         }
-        if entry.retired.load(Ordering::SeqCst) || self.is_tombstoned(username) || !self.is_accepted_user(username) {
+        if entry.retired.load(Ordering::SeqCst) || !self.is_configured(key) {
             return Err(UserStateError::Retired);
         }
-        let path = self.user_path(username);
+        let path = self.user_path(key);
         match tokio::fs::read(&path).await {
             Ok(bytes) => match serde_json::from_slice::<UserStateData>(&bytes) {
-                Ok(data) => {
+                Ok(mut data) => {
                     let generation = entry.rollover_generation.load(Ordering::SeqCst);
                     entry.mark_persisted(generation, data.version);
+                    if let Some(username) = self.username_for_key(key) {
+                        data.username = username;
+                    }
                     *lock(&entry.data) = data;
                 }
                 Err(err) => {
@@ -960,46 +906,45 @@ impl SubsonicUserState {
         Ok(())
     }
 
-    /// Reads the state of one user through a synchronous closure. The
-    /// closure runs under the per-user lock and must not await.
-    pub async fn read<T>(&self, username: &str, apply: impl FnOnce(&UserStateData) -> T) -> Result<T, UserStateError> {
-        let entry = self.entry_for_active(username)?;
-        self.ensure_loaded(&entry, username).await?;
+    /// Reads the state of one key through a synchronous closure. The
+    /// closure runs under the per-key lock and must not await.
+    pub async fn read<T>(&self, key: &str, apply: impl FnOnce(&UserStateData) -> T) -> Result<T, UserStateError> {
+        let entry = self.entry_for_active(key)?;
+        self.ensure_loaded(&entry, key).await?;
         #[cfg(test)]
-        self.test_gate(username, TestGatePoint::BeforeDataLock).await;
+        self.test_gate(key, TestGatePoint::BeforeDataLock).await;
         let data = lock(&entry.data);
-        if entry.retired.load(Ordering::SeqCst) || self.is_tombstoned(username) {
+        if entry.retired.load(Ordering::SeqCst) || !self.is_configured(key) {
             return Err(UserStateError::Retired);
         }
         Ok(apply(&data))
     }
 
-    /// Reads the state of one user only when its incarnation epoch
+    /// Reads the state of one key only when its incarnation epoch
     /// still equals `epoch`. The check runs inside the same critical
     /// section as the read, so credentials never cross a recreation.
     /// A mismatched epoch answers `Ok(None)`.
     pub async fn read_if_epoch<T>(
         &self,
-        username: &str,
+        key: &str,
         epoch: u64,
         apply: impl FnOnce(&UserStateData) -> T,
     ) -> Result<Option<T>, UserStateError> {
-        let entry = self.entry_for_active(username)?;
-        self.ensure_loaded(&entry, username).await?;
+        let entry = self.entry_for_active(key)?;
+        self.ensure_loaded(&entry, key).await?;
         let data = lock(&entry.data);
-        if entry.retired.load(Ordering::SeqCst) || self.is_tombstoned(username) || self.epoch(username) != epoch {
+        if entry.retired.load(Ordering::SeqCst) || !self.is_configured(key) || self.epoch(key) != epoch {
             return Ok(None);
         }
         Ok(Some(apply(&data)))
     }
 
-    /// Whether the state of one user is loaded in memory. Callers
+    /// Whether the state of one key is loaded in memory. Callers
     /// treat a loaded state as authoritative over any disk copy.
-    pub fn is_loaded(&self, username: &str) -> bool {
-        let entry = lock(&self.users).get(username).cloned();
+    pub fn is_loaded(&self, key: &str) -> bool {
+        let entry = lock(&self.users).get(key).cloned();
         entry.is_some_and(|entry| entry.loaded.load(Ordering::SeqCst) && !entry.retired.load(Ordering::SeqCst))
-            && !self.is_tombstoned(username)
-            && self.is_accepted_user(username)
+            && self.is_configured(key)
     }
 
     /// Commits one read-modify-write of a user state. The closure runs
@@ -1012,16 +957,16 @@ impl SubsonicUserState {
     /// Returns the error the closure returned, unchanged.
     pub async fn update<T>(
         &self,
-        username: &str,
+        key: &str,
         apply: impl FnOnce(&mut UserStateData) -> Result<T, UserStateError>,
     ) -> Result<T, UserStateError> {
-        let entry = self.entry_for_active(username)?;
-        self.ensure_loaded(&entry, username).await?;
+        let entry = self.entry_for_active(key)?;
+        self.ensure_loaded(&entry, key).await?;
         #[cfg(test)]
-        self.test_gate(username, TestGatePoint::BeforeDataLock).await;
+        self.test_gate(key, TestGatePoint::BeforeDataLock).await;
         let result = {
             let mut data = lock(&entry.data);
-            if entry.retired.load(Ordering::SeqCst) || self.is_tombstoned(username) {
+            if entry.retired.load(Ordering::SeqCst) || !self.is_configured(key) {
                 Err(UserStateError::Retired)
             } else {
                 let result = apply(&mut data);
@@ -1032,7 +977,7 @@ impl SubsonicUserState {
             }
         };
         if result.is_ok() {
-            self.schedule_flush(&entry, username);
+            self.schedule_flush(&entry, key);
         }
         result
     }
@@ -1043,15 +988,15 @@ impl SubsonicUserState {
     /// before a delete cannot land on a recreated user.
     pub async fn update_if_epoch<T>(
         &self,
-        username: &str,
+        key: &str,
         epoch: u64,
         apply: impl FnOnce(&mut UserStateData) -> Result<T, UserStateError>,
     ) -> Result<T, UserStateError> {
-        let entry = self.entry_for_active(username)?;
-        self.ensure_loaded(&entry, username).await?;
+        let entry = self.entry_for_active(key)?;
+        self.ensure_loaded(&entry, key).await?;
         let result = {
             let mut data = lock(&entry.data);
-            if entry.retired.load(Ordering::SeqCst) || self.is_tombstoned(username) || self.epoch(username) != epoch {
+            if entry.retired.load(Ordering::SeqCst) || !self.is_configured(key) || self.epoch(key) != epoch {
                 Err(UserStateError::Stale)
             } else {
                 let result = apply(&mut data);
@@ -1062,14 +1007,14 @@ impl SubsonicUserState {
             }
         };
         if result.is_ok() {
-            self.schedule_flush(&entry, username);
+            self.schedule_flush(&entry, key);
         }
         result
     }
 
-    /// A clone of the state of one user, empty when nothing is stored.
-    pub async fn snapshot(&self, username: &str) -> Result<UserStateData, UserStateError> {
-        self.read(username, Clone::clone).await
+    /// A clone of the state of one key, empty when nothing is stored.
+    pub async fn snapshot(&self, key: &str) -> Result<UserStateData, UserStateError> {
+        self.read(key, Clone::clone).await
     }
 
     /// Writes the current state of one user to its file at once,
@@ -1077,18 +1022,19 @@ impl SubsonicUserState {
     /// A snapshot that goes stale from a rollover while waiting for
     /// the write lock is recaptured and retried, up to three
     /// attempts, unless a newer snapshot is already persisted.
-    pub async fn flush_user(&self, username: &str) -> Result<(), UserStateError> {
-        let entry = self.entry_for_active(username)?;
+    pub async fn flush_user(&self, key: &str) -> Result<(), UserStateError> {
+        let entry = self.entry_for_active(key)?;
         for _ in 0..3 {
-            if self.is_tombstoned(username) {
+            if !self.is_configured(key) {
                 return Err(UserStateError::Retired);
             }
-            self.ensure_loaded(&entry, username).await?;
+            self.ensure_loaded(&entry, key).await?;
             if entry.retired.load(Ordering::SeqCst) {
                 return Err(UserStateError::Retired);
             }
+            let username = self.username_for_key(key).ok_or(UserStateError::Retired)?;
             let snapshot = entry.capture();
-            match persist_snapshot(&self.storage_dir, &entry, username, &snapshot).await? {
+            match persist_snapshot(&self.storage_dir, &entry, key, &username, &snapshot).await? {
                 PersistOutcome::Written | PersistOutcome::AlreadyPersisted => return Ok(()),
                 PersistOutcome::Retired => return Err(UserStateError::Retired),
                 PersistOutcome::Stale => {}
@@ -1100,26 +1046,30 @@ impl SubsonicUserState {
                 return Ok(());
             }
         }
-        Err(UserStateError::Io(format!("could not persist user state of {username}: snapshot stayed stale")))
+        Err(UserStateError::Io(format!("could not persist user state of {key}: snapshot stayed stale")))
     }
 
-    /// Writes every user whose committed version is not persisted yet.
-    /// A user that fails to load or flush logs a warning and stays
-    /// dirty, so one bad file cannot block the others on shutdown.
+    /// Writes every configured key whose committed version is not
+    /// persisted yet. A key that fails to load or flush logs a warning
+    /// and stays dirty, so one bad file cannot block the others on
+    /// shutdown.
     pub async fn flush_all(&self) {
-        for username in self.usernames() {
-            if let Err(err) = self.flush_user(&username).await {
+        let keys: Vec<String> = lock(&self.users).keys().filter(|key| self.is_configured(key)).cloned().collect();
+        for key in keys {
+            if let Err(err) = self.flush_user(&key).await {
+                let username = self.username_for_key(&key).unwrap_or_else(|| key.clone());
                 log::warn!("Subsonic user state flush for {username} failed: {err}");
             }
         }
     }
 
-    fn schedule_flush(&self, entry: &Arc<UserEntry>, username: &str) {
+    fn schedule_flush(&self, entry: &Arc<UserEntry>, key: &str) {
         let generation = entry.flush_generation.fetch_add(1, Ordering::SeqCst) + 1;
         let Ok(handle) = tokio::runtime::Handle::try_current() else { return };
+        let Some(username) = self.username_for_key(key) else { return };
         let storage_dir = self.storage_dir.clone();
         let entry = Arc::clone(entry);
-        let username = username.to_string();
+        let key = key.to_string();
         let shutdown = self.shutdown.clone();
         handle.spawn(async move {
             if let Some(token) = &shutdown {
@@ -1134,33 +1084,30 @@ impl SubsonicUserState {
                 return;
             }
             let snapshot = entry.capture();
-            if let Err(err) = persist_snapshot(&storage_dir, &entry, &username, &snapshot).await {
+            if let Err(err) = persist_snapshot(&storage_dir, &entry, &key, &username, &snapshot).await {
                 log::warn!("Subsonic user state flush for {username} failed: {err}");
             }
         });
     }
 
     /// Prunes the expired now playing entries, replaces the entry of
-    /// the same user and client, then appends the new one. This keeps
+    /// the same key and client, then appends the new one. This keeps
     /// the list bounded when clients use unique names forever.
     pub fn set_now_playing(&self, entry: NowPlayingEntry) {
         let now = now_ms();
         let mut entries = lock(&self.now_playing);
-        // The epoch and tombstone check runs under the same lock the
-        // retire path clears entries with, so an update authenticated
-        // before a retirement cannot land on the recreated user.
-        if entry.epoch != self.epoch(&entry.username)
-            || self.is_tombstoned(&entry.username)
-            || !self.is_accepted_user(&entry.username)
-        {
+        // The epoch and configured check runs under the same lock the
+        // account sync clears entries with, so an update authenticated
+        // before a removal cannot land on the recreated account.
+        if entry.epoch != self.epoch(&entry.key) || !self.is_configured(&entry.key) {
             return;
         }
         entries.retain(|existing| existing.expires_at_ms > now);
-        entries.retain(|existing| !(existing.username == entry.username && existing.client == entry.client));
-        let username = entry.username.clone();
+        entries.retain(|existing| !(existing.key == entry.key && existing.client == entry.client));
+        let key = entry.key.clone();
         entries.push(entry);
-        while entries.iter().filter(|existing| existing.username == username).count() > MAX_NOW_PLAYING_PER_USER {
-            let Some(index) = entries.iter().position(|existing| existing.username == username) else { break };
+        while entries.iter().filter(|existing| existing.key == key).count() > MAX_NOW_PLAYING_PER_USER {
+            let Some(index) = entries.iter().position(|existing| existing.key == key) else { break };
             entries.remove(index);
         }
         while entries.len() > MAX_NOW_PLAYING_TOTAL {
@@ -1174,22 +1121,28 @@ impl SubsonicUserState {
     /// How many user state files this store read from disk.
     pub fn disk_read_count(&self) -> u64 { self.disk_reads.load(Ordering::SeqCst) }
 
-    /// The states found on disk, by the username stored in each file.
-    /// Users that never touched this process still show up here, so
-    /// public playlists survive a restart. Users already loaded in
-    /// memory skip the disk pass, and other files reuse their cached
-    /// parse while mtime and length stay unchanged. The scan first
-    /// retries every pending delete, drops renamed-aside leftovers
-    /// of older builds, and never returns state of a tombstoned or
-    /// pending-delete user.
+    /// The states found on disk, by the current username of the
+    /// configured account behind each file key. Accounts that never
+    /// touched this process still show up here, so public playlists
+    /// survive a restart. Files whose key belongs to no configured
+    /// account stay out (orphan cleanup deletes them), and while the
+    /// account list has not loaded nothing shows up at all. Users
+    /// already loaded in memory skip the disk pass, and other files
+    /// reuse their cached parse while mtime and length stay unchanged.
     pub async fn disk_snapshots(&self) -> Vec<(String, UserStateData)> {
-        self.retry_pending_deletes().await;
+        let usernames_by_stem: HashMap<String, String> = {
+            let accounts = lock(&self.accounts);
+            if !accounts.loaded {
+                return Vec::new();
+            }
+            accounts.by_key.iter().map(|(key, username)| (state_stem(key), username.clone())).collect()
+        };
         let loaded_paths: std::collections::HashSet<PathBuf> = {
             let users = lock(&self.users);
             users
                 .iter()
                 .filter(|(_, entry)| entry.loaded.load(Ordering::SeqCst))
-                .map(|(name, _)| self.user_path(name))
+                .map(|(key, _)| self.user_path(key))
                 .collect()
         };
         let dir = self.storage_dir.join("subsonic").join("users");
@@ -1206,18 +1159,11 @@ impl SubsonicUserState {
                 }
             };
             let path = entry.path();
-            let entry_name = entry.file_name().to_string_lossy().into_owned();
-            if entry_name.contains(".retired-") {
-                if let Err(err) = tokio::fs::remove_file(&path).await {
-                    if err.kind() != std::io::ErrorKind::NotFound {
-                        log::warn!("could not delete stale retired user state {}: {err}", path.display());
-                    }
-                }
-                continue;
-            }
             if path.extension().is_none_or(|ext| ext != "json") || loaded_paths.contains(&path) {
                 continue;
             }
+            let Some(stem) = path.file_stem().map(|stem| stem.to_string_lossy().into_owned()) else { continue };
+            let Some(username) = usernames_by_stem.get(&stem) else { continue };
             let Ok(metadata) = entry.metadata().await else { continue };
             let modified = metadata.modified().unwrap_or(SystemTime::UNIX_EPOCH);
             let len = metadata.len();
@@ -1228,28 +1174,20 @@ impl SubsonicUserState {
                     .filter(|cached| cached.modified == modified && cached.len == len)
                     .map(|cached| cached.data.clone())
             };
-            if let Some(data) = cached_hit {
-                if !self.is_tombstoned(&data.username)
-                    && !self.is_pending_delete(&data.username)
-                    && self.is_accepted_user(&data.username)
-                {
-                    seen_paths.insert(path.clone());
-                    result.push((data.username.clone(), data));
-                }
+            if let Some(mut data) = cached_hit {
+                seen_paths.insert(path.clone());
+                data.username.clone_from(username);
+                result.push((username.clone(), data));
                 continue;
             }
             self.disk_reads.fetch_add(1, Ordering::SeqCst);
             let Ok(bytes) = tokio::fs::read(&path).await else { continue };
             match serde_json::from_slice::<UserStateData>(&bytes) {
-                Ok(data)
-                    if !data.username.is_empty()
-                        && (self.is_tombstoned(&data.username)
-                            || self.is_pending_delete(&data.username)
-                            || !self.is_accepted_user(&data.username)) => {}
-                Ok(data) if !data.username.is_empty() => {
+                Ok(mut data) if !data.username.is_empty() => {
                     seen_paths.insert(path.clone());
+                    data.username.clone_from(username);
                     lock(&self.disk_cache).insert(path, CachedDiskSnapshot { modified, len, data: data.clone() });
-                    result.push((data.username.clone(), data));
+                    result.push((username.clone(), data));
                 }
                 Ok(_) => log::warn!("Subsonic user state {} has no username. Skipping.", path.display()),
                 Err(err) => log::warn!("Subsonic user state {} is unreadable: {err}. Skipping.", path.display()),
@@ -1262,9 +1200,9 @@ impl SubsonicUserState {
 
     /// The disk listing, reused while it is younger than the listing
     /// TTL. A lookup for an unknown playlist id must not rescan the
-    /// state directory on every request. A retirement or recreation
-    /// during a scan fences the scan result: it neither lands in
-    /// the cache nor goes back to this caller; the call scans again.
+    /// state directory on every request. An accounts sync during a
+    /// scan fences the scan result: it neither lands in the cache nor
+    /// goes back to this caller; the call scans again.
     pub async fn disk_snapshots_cached(&self) -> Vec<(String, UserStateData)> {
         loop {
             #[cfg(test)]
@@ -1283,8 +1221,8 @@ impl SubsonicUserState {
             let listing = self.disk_snapshots().await;
             // The generation check and the store share the cache
             // lock with the clear in `invalidate_disk_listing`, so
-            // a scan from before a retirement or recreation can
-            // never slip its stale listing into the cache.
+            // a scan from before an accounts sync can never slip
+            // its stale listing into the cache.
             let mut cache = lock(&self.disk_listing_cache);
             if self.disk_listing_generation.load(Ordering::SeqCst) == generation {
                 *cache = Some((tokio::time::Instant::now(), listing.clone()));
@@ -1307,19 +1245,16 @@ impl SubsonicUserState {
     pub fn find_playlist_owner(&self, playlist_id: &str) -> Option<(String, PlaylistData)> {
         let entries: Vec<(String, Arc<UserEntry>)> = {
             let users = lock(&self.users);
-            users.iter().map(|(name, entry)| (name.clone(), Arc::clone(entry))).collect()
+            users.iter().map(|(key, entry)| (key.clone(), Arc::clone(entry))).collect()
         };
-        for (name, entry) in entries {
-            if !entry.loaded.load(Ordering::SeqCst)
-                || entry.retired.load(Ordering::SeqCst)
-                || self.is_tombstoned_or_pending(&name)
-                || !self.is_accepted_user(&name)
-            {
+        for (key, entry) in entries {
+            if !entry.loaded.load(Ordering::SeqCst) || entry.retired.load(Ordering::SeqCst) {
                 continue;
             }
+            let Some(username) = self.username_for_key(&key) else { continue };
             let data = lock(&entry.data);
             if let Some(playlist) = data.playlists.iter().find(|playlist| playlist.id == playlist_id) {
-                return Some((name, playlist.clone()));
+                return Some((username, playlist.clone()));
             }
         }
         None
@@ -1340,131 +1275,6 @@ fn commit_version(data: &mut UserStateData, entry: &UserEntry) {
     }
 }
 
-/// The on-disk shape of the accepted-users registry.
-#[derive(Debug, Serialize, Deserialize)]
-struct AcceptedUsersFile {
-    users: Vec<String>,
-}
-
-/// The registry path for one storage directory.
-fn accepted_registry_path(storage_dir: &std::path::Path) -> PathBuf {
-    storage_dir.join("subsonic").join("accepted_users.json")
-}
-
-/// Loads the accepted-users registry at store creation. A readable
-/// file wins. A missing file starts a migrated install with
-/// exactly the config users accepted, so their stored state
-/// survives while stale files of unconfigured names stay blocked.
-/// An unreadable or corrupt file fails closed: no user is accepted
-/// until a later write replaces it with a readable one.
-fn load_accepted_registry(storage_dir: &std::path::Path, config_users: HashSet<String>) -> Option<HashSet<String>> {
-    let path = accepted_registry_path(storage_dir);
-    match std::fs::read(&path) {
-        Ok(bytes) => match serde_json::from_slice::<AcceptedUsersFile>(&bytes) {
-            Ok(file) => Some(file.users.into_iter().collect()),
-            Err(err) => {
-                log::error!(
-                    "music user registry {} is unreadable: {err}; no user state is served until it is readable again",
-                    path.display()
-                );
-                None
-            }
-        },
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Some(config_users),
-        Err(err) => {
-            log::error!(
-                "music user registry {} could not be read: {err}; no user state is served until it is readable again",
-                path.display()
-            );
-            None
-        }
-    }
-}
-
-/// Deletes the state file of one user and every sidecar entry in
-/// the same directory: corrupt sidecars and renamed-aside leftovers
-/// of older builds. A missing file counts as deleted. A
-/// non-regular file at a matching name fails, so a blocked path
-/// stays pending instead of looking deleted. Every match is
-/// attempted; the first failure comes back as the error.
-async fn delete_user_state_files(path: &std::path::Path) -> Result<(), UserStateError> {
-    let mut first_error: Option<UserStateError> = None;
-    match tokio::fs::metadata(path).await {
-        Ok(metadata) if metadata.is_file() => {
-            if let Err(err) = tokio::fs::remove_file(path).await {
-                if err.kind() != std::io::ErrorKind::NotFound {
-                    first_error =
-                        Some(UserStateError::Io(format!("could not delete user state {}: {err}", path.display())));
-                }
-            }
-        }
-        Ok(_) => {
-            first_error = Some(UserStateError::Io(format!("user state {} is not a file", path.display())));
-        }
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-        Err(err) => {
-            first_error = Some(UserStateError::Io(format!("could not stat user state {}: {err}", path.display())));
-        }
-    }
-    match list_state_sidecars(path).await {
-        Ok(sidecars) => {
-            for sidecar in sidecars {
-                if let Err(err) = tokio::fs::remove_file(&sidecar).await {
-                    if err.kind() != std::io::ErrorKind::NotFound && first_error.is_none() {
-                        first_error = Some(UserStateError::Io(format!(
-                            "could not delete user state {}: {err}",
-                            sidecar.display()
-                        )));
-                    }
-                }
-            }
-        }
-        Err(err) => {
-            if first_error.is_none() {
-                first_error = Some(err);
-            }
-        }
-    }
-    match first_error {
-        Some(err) => Err(err),
-        None => Ok(()),
-    }
-}
-
-/// Entries in the user state dir whose name starts with the state
-/// file name and carries a corrupt or retired marker. Regular and
-/// non-regular entries list alike, so a blocking directory counts
-/// as a sidecar. A missing dir lists as empty.
-async fn list_state_sidecars(path: &std::path::Path) -> Result<Vec<PathBuf>, UserStateError> {
-    let Some(parent) = path.parent() else { return Ok(Vec::new()) };
-    let Some(file_name) = path.file_name() else { return Ok(Vec::new()) };
-    let prefix = file_name.to_string_lossy().into_owned();
-    let mut entries = match tokio::fs::read_dir(parent).await {
-        Ok(entries) => entries,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(err) => {
-            return Err(UserStateError::Io(format!("could not list user state dir {}: {err}", parent.display())));
-        }
-    };
-    let mut targets = Vec::new();
-    loop {
-        let entry = match entries.next_entry().await {
-            Ok(Some(entry)) => entry,
-            Ok(None) => break,
-            Err(err) => {
-                return Err(UserStateError::Io(format!("could not list user state dir {}: {err}", parent.display())));
-            }
-        };
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if name.starts_with(&prefix)
-            && (name.contains(".corrupt-") || name.contains(".retired-") || name.ends_with(".pending-cleanup"))
-        {
-            targets.push(entry.path());
-        }
-    }
-    Ok(targets)
-}
-
 /// The outcome of one snapshot write attempt. Only `Written` and
 /// `AlreadyPersisted` tell an explicit flush that its version is
 /// on disk; `Stale` asks it to recapture, and the debounced flush
@@ -1483,9 +1293,15 @@ enum PersistOutcome {
 /// a version rollover writes nothing. A retired entry writes nothing.
 /// Failures come back as errors; callers that flush in the background
 /// log them at their task boundary.
+/// The file stem of one effective state key: the hex blake3 hash of
+/// the key. For a legacy key (the username) this is exactly the file
+/// name existing installs already use.
+fn state_stem(key: &str) -> String { hex::encode(blake3::hash(key.as_bytes()).as_bytes()) }
+
 async fn persist_snapshot(
     storage_dir: &std::path::Path,
     entry: &Arc<UserEntry>,
+    key: &str,
     username: &str,
     snapshot: &FlushSnapshot,
 ) -> Result<PersistOutcome, UserStateError> {
@@ -1509,8 +1325,7 @@ async fn persist_snapshot(
     }
     let bytes = serde_json::to_vec(&encoded)
         .map_err(|err| UserStateError::Io(format!("could not encode user state: {err}")))?;
-    let stem = hex::encode(blake3::hash(username.as_bytes()).as_bytes());
-    let path = storage_dir.join("subsonic").join("users").join(format!("{stem}.json"));
+    let path = storage_dir.join("subsonic").join("users").join(format!("{}.json", state_stem(key)));
     if let Some(parent) = path.parent() {
         tokio::fs::create_dir_all(parent)
             .await
@@ -1536,12 +1351,16 @@ mod tests {
     fn test_store(root: &std::path::Path) -> SubsonicUserState { test_store_with_config_users(root, &["alice", "bob"]) }
 
     fn test_store_with_config_users(root: &std::path::Path, config_users: &[&str]) -> SubsonicUserState {
-        SubsonicUserState::open(root.to_path_buf(), None, config_users.iter().map(|name| (*name).to_string()).collect())
+        let store = SubsonicUserState::open(root.to_path_buf(), None);
+        let accounts: Vec<(&str, Option<&str>)> = config_users.iter().map(|name| (*name, None)).collect();
+        store.seed_accounts_for_test(&accounts);
+        store
     }
 
-    fn user_file(root: &std::path::Path, username: &str) -> PathBuf {
-        let stem = hex::encode(blake3::hash(username.as_bytes()).as_bytes());
-        root.join("subsonic").join("users").join(format!("{stem}.json"))
+    fn user_file(root: &std::path::Path, username: &str) -> PathBuf { user_file_for_key(root, username) }
+
+    fn user_file_for_key(root: &std::path::Path, key: &str) -> PathBuf {
+        root.join("subsonic").join("users").join(format!("{}.json", super::state_stem(key)))
     }
 
     #[tokio::test]
@@ -1562,7 +1381,7 @@ mod tests {
             version: 1,
             data: UserStateData { version: 1, ..UserStateData::default() },
         };
-        persist_snapshot(&store.storage_dir, &entry, "alice", &stale).await.expect("stale write stays ok");
+        persist_snapshot(&store.storage_dir, &entry, "alice", "alice", &stale).await.expect("stale write stays ok");
         let on_disk: UserStateData =
             serde_json::from_slice(&std::fs::read(user_file(dir.path(), "alice")).expect("state file"))
                 .expect("state json");
@@ -1790,7 +1609,7 @@ mod tests {
         let current = Arc::new(std::sync::Mutex::new(dir_a.path().to_path_buf()));
         let provider = Arc::clone(&current);
         let store = SubsonicUserState::new(move || provider.lock().expect("provider lock").clone());
-        store.seed_accepted_for_test(&["alice"]);
+        store.seed_accounts_for_test(&[("alice", None)]);
         // A reload that changes storage_dir: the provider now answers
         // the new directory, but this store keeps the old one.
         *current.lock().expect("provider lock") = dir_b.path().to_path_buf();
@@ -1864,7 +1683,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn retired_user_file_is_not_recreated_by_a_delayed_flush() {
+    async fn removed_key_file_is_not_recreated_by_a_delayed_flush() {
         let dir = TempDir::new().expect("temp dir");
         let store = test_store(dir.path());
         store
@@ -1876,9 +1695,16 @@ mod tests {
             .await
             .expect("commit");
         store.flush_user("alice").await.expect("flush");
-        store.store_lastfm_pending("tok-1".to_string(), "alice".to_string(), i64::MAX / 4, 1, store.epoch("alice"));
-        // A second commit schedules a debounced flush; retiring the
-        // user before it fires must cancel that write for good.
+        store.store_lastfm_pending(
+            "tok-1".to_string(),
+            "alice".to_string(),
+            "alice".to_string(),
+            i64::MAX / 4,
+            1,
+            store.epoch("alice"),
+        );
+        // A second commit schedules a debounced flush; removing the
+        // account before it fires must cancel that write for good.
         store
             .update("alice", |data| {
                 data.starred.insert("song-2".to_string(), 200);
@@ -1886,7 +1712,8 @@ mod tests {
             })
             .await
             .expect("second commit");
-        store.retire_user("alice").await.expect("retire");
+        store.seed_accounts_for_test(&[("bob", None)]);
+        store.cleanup_orphans().await;
         assert!(!user_file(dir.path(), "alice").exists(), "state file deleted");
         assert!(!store.usernames().iter().any(|name| name == "alice"), "cached entry dropped");
         assert!(store.take_lastfm_pending("tok-1").is_none(), "pending authorizations invalidated");
@@ -1895,11 +1722,169 @@ mod tests {
             tokio::task::yield_now().await;
         }
         assert!(!user_file(dir.path(), "alice").exists(), "delayed flush did not recreate the file");
-        assert!(store.snapshot("alice").await.is_err(), "tombstoned user loads nothing");
-        store.prepare_new_user("alice").await.expect("prepare recreated user");
-        let fresh = store.snapshot("alice").await.expect("recreated user loads");
+        assert!(store.snapshot("alice").await.is_err(), "removed key loads nothing");
+        store.seed_accounts_for_test(&[("alice", Some("fresh-id")), ("bob", None)]);
+        let fresh = store.snapshot("music:fresh-id").await.expect("recreated user loads");
         assert!(fresh.starred.is_empty(), "recreated user inherits no stars");
         assert_eq!(fresh.listenbrainz_token, None);
+    }
+
+    /// One startup-like pass over a temp config: the api-proxy file
+    /// carries the file user alice with the user DB active, and the
+    /// storage dir holds the state files of alice and of the DB user
+    /// bob. With `readable_db` the DB loads and holds alice only, so
+    /// bob is a true orphan; without it the DB file is garbage and the
+    /// startup read keeps the file users only. Returns which state
+    /// files survive the startup sync plus orphan cleanup, and the
+    /// published usernames.
+    async fn startup_cleanup_scenario(readable_db: bool) -> (bool, bool, Vec<String>) {
+        use arc_swap::{ArcSwap, ArcSwapAny};
+        use std::sync::Arc as StdArc;
+        use tuliprox_core::{
+            model::{AppConfig, Config, MediaToolCapabilities, SourcesConfig},
+            utils::FileLockManager,
+        };
+
+        let dir = TempDir::new().expect("temp dir");
+        let config_dir = dir.path().join("config");
+        let storage_dir = dir.path().join("storage");
+        let users_dir = storage_dir.join("subsonic").join("users");
+        tokio::fs::create_dir_all(&users_dir).await.expect("users dir");
+        tokio::fs::create_dir_all(&config_dir).await.expect("config dir");
+        let alice_file = user_file_for_key(&storage_dir, "alice");
+        let bob_file = user_file_for_key(&storage_dir, "bob");
+        tokio::fs::write(&alice_file, "{}").await.expect("alice state file");
+        tokio::fs::write(&bob_file, "{}").await.expect("bob state file");
+
+        let proxy_path = config_dir.join("api-proxy.yml");
+        let yaml = "server:\n  - name: default\n    protocol: http\n    host: localhost\n    port: 8901\n    timezone: UTC\n    message: ''\n    path: /\nuse_user_db: true\nuser:\n  - target: default\n    credentials:\n      - username: alice\n        password: alicepass\n";
+        tokio::fs::write(&proxy_path, yaml).await.expect("write api-proxy.yml");
+        tokio::fs::write(config_dir.join("source.yml"), "inputs: []\nsources: []\n").await.expect("write source.yml");
+
+        let paths = shared::model::ConfigPaths {
+            home_path: String::new(),
+            config_path: config_dir.to_string_lossy().into_owned(),
+            storage_path: storage_dir.to_string_lossy().into_owned(),
+            config_file_path: config_dir.join("config.yml").to_string_lossy().into_owned(),
+            sources_file_path: config_dir.join("source.yml").to_string_lossy().into_owned(),
+            mapping_file_path: None,
+            mapping_files_used: None,
+            template_file_path: None,
+            template_files_used: None,
+            failover_file_path: None,
+            api_proxy_file_path: proxy_path.to_string_lossy().into_owned(),
+            custom_stream_response_path: None,
+        };
+        let app_config = StdArc::new(AppConfig {
+            config: StdArc::new(ArcSwap::from_pointee(Config {
+                backup_dir: Some(config_dir.join("backup").to_string_lossy().into_owned()),
+                ..Config::default()
+            })),
+            sources: StdArc::new(ArcSwap::from_pointee(SourcesConfig::default())),
+            hdhomerun: StdArc::new(ArcSwapAny::default()),
+            plugins: StdArc::default(),
+            api_proxy: StdArc::new(ArcSwapAny::default()),
+            paths: StdArc::new(ArcSwap::from_pointee(paths)),
+            file_locks: StdArc::new(FileLockManager::default()),
+            custom_stream_response: StdArc::new(ArcSwapAny::default()),
+            access_token_secret: [0; 32],
+            encrypt_secret: [0; 16],
+            media_tools: StdArc::new(MediaToolCapabilities::new()),
+            failover: StdArc::default(),
+        });
+
+        if readable_db {
+            let alice_dto = shared::model::ProxyUserCredentialsDto {
+                username: "alice".to_string(),
+                password: "alicepass".to_string(),
+                ..Default::default()
+            };
+            let db_users = vec![crate::model::TargetUser {
+                target: "default".to_string(),
+                credentials: vec![StdArc::new(crate::model::ProxyUserCredentials::from(&alice_dto))],
+            }];
+            crate::repository::store_api_user(&app_config, &db_users).await.expect("seed user db");
+        } else {
+            let db_path = crate::repository::get_api_user_db_path(&app_config);
+            tokio::fs::write(&db_path, b"garbage bytes that are not a user database".repeat(64))
+                .await
+                .expect("write corrupt user db");
+        }
+
+        let proxy = crate::config_loader::read_api_proxy_config_at_startup(&app_config, true)
+            .await
+            .expect("startup read stays tolerant")
+            .expect("api proxy found");
+        app_config.set_api_proxy_at_startup(proxy).expect("startup publish");
+        let usernames: Vec<String> = app_config
+            .api_proxy
+            .load()
+            .as_ref()
+            .map(|live| {
+                live.user
+                    .iter()
+                    .flat_map(|target| target.credentials.iter().map(|cred| cred.username.clone()))
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let store = SubsonicUserState::open(storage_dir.clone(), None);
+        store.sync_from_config(&app_config);
+        store.cleanup_orphans().await;
+        (bob_file.exists(), alice_file.exists(), usernames)
+    }
+
+    #[tokio::test]
+    async fn startup_with_unreadable_user_db_keeps_every_state_file() {
+        let (bob_survives, alice_survives, usernames) = startup_cleanup_scenario(false).await;
+        assert_eq!(usernames, vec!["alice".to_string()], "the file accounts stay published");
+        assert!(alice_survives, "the configured account keeps its state file");
+        assert!(bob_survives, "a DB user state file survives while the user DB could not be read");
+    }
+
+    #[tokio::test]
+    async fn startup_with_readable_user_db_cleans_orphan_state_files() {
+        let (bob_survives, alice_survives, usernames) = startup_cleanup_scenario(true).await;
+        assert_eq!(usernames, vec!["alice".to_string()], "the merged accounts stay published");
+        assert!(alice_survives, "the configured account keeps its state file");
+        assert!(!bob_survives, "a true orphan state file is still deleted");
+    }
+
+    #[tokio::test]
+    async fn incomplete_account_list_blocks_orphan_cleanup() {
+        let dir = TempDir::new().expect("temp dir");
+        let store = SubsonicUserState::open(dir.path().to_path_buf(), None);
+        let alice_file = user_file_for_key(dir.path(), "alice");
+        let bob_file = user_file_for_key(dir.path(), "bob");
+        if let Some(parent) = alice_file.parent() {
+            tokio::fs::create_dir_all(parent).await.expect("users dir");
+        }
+        tokio::fs::write(&alice_file, "{}").await.expect("alice state file");
+        tokio::fs::write(&bob_file, "{}").await.expect("bob state file");
+
+        let mut alice = crate::model::ProxyUserCredentials::default();
+        alice.username = "alice".to_string();
+        alice.password = "alicepass".to_string();
+        let proxy_with = |accounts_complete: bool| crate::model::ApiProxyConfig {
+            user: vec![crate::model::TargetUser {
+                target: "default".to_string(),
+                credentials: vec![Arc::new(alice.clone())],
+            }],
+            accounts_complete,
+            ..Default::default()
+        };
+
+        store.sync_accounts(&proxy_with(false));
+        assert_eq!(store.key_for_username("alice"), Some("alice".to_string()));
+        assert!(store.is_configured("alice"), "known accounts stay configured");
+        store.cleanup_orphans().await;
+        assert!(alice_file.exists(), "the known account keeps its state file");
+        assert!(bob_file.exists(), "an incomplete list deletes nothing");
+
+        store.sync_accounts(&proxy_with(true));
+        store.cleanup_orphans().await;
+        assert!(alice_file.exists(), "the configured account keeps its state file");
+        assert!(!bob_file.exists(), "a complete list cleans true orphans");
     }
 
     #[test]
@@ -1907,13 +1892,14 @@ mod tests {
         let dir = TempDir::new().expect("temp dir");
         let store = test_store(dir.path());
         let entry = |client: &str, expires_at_ms: i64| NowPlayingEntry {
+            key: "alice".to_string(),
             username: "alice".to_string(),
             track_id: "song-1".to_string(),
             client: client.to_string(),
             player_id: 0,
             started_ms: 1000,
             expires_at_ms,
-            epoch: 0,
+            epoch: store.epoch("alice"),
         };
         store.set_now_playing(entry("phone", 1));
         store.set_now_playing(entry("desktop", 4_000_000_000_000));
@@ -1951,13 +1937,14 @@ mod tests {
         let dir = TempDir::new().expect("temp dir");
         let store = test_store(dir.path());
         let entry = |track: &str, client: &str| NowPlayingEntry {
+            key: "alice".to_string(),
             username: "alice".to_string(),
             track_id: track.to_string(),
             client: client.to_string(),
             player_id: 0,
             started_ms: 1000,
             expires_at_ms: 4_000_000_000_000,
-            epoch: 0,
+            epoch: store.epoch("alice"),
         };
         store.set_now_playing(entry("song-1", "phone"));
         store.set_now_playing(entry("song-2", "phone"));
@@ -1970,6 +1957,7 @@ mod tests {
         let events = Arc::new(std::sync::Mutex::new(Vec::new()));
         store.set_scrobble_hook(Some(Arc::new(RecordingHook { events: Arc::clone(&events) })));
         store.fire_scrobble(&ScrobbleEvent {
+            key: "alice".to_string(),
             username: "alice".to_string(),
             track_id: "song-2".to_string(),
             played_at_ms: 42,
@@ -1989,6 +1977,7 @@ mod tests {
         let events = Arc::new(std::sync::Mutex::new(Vec::new()));
         store.set_scrobble_hook(Some(Arc::new(RecordingHook { events: Arc::clone(&events) })));
         store.fire_scrobble(&ScrobbleEvent {
+            key: "alice".to_string(),
             username: "alice".to_string(),
             track_id: "song-2".to_string(),
             played_at_ms: 42,
@@ -2029,80 +2018,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn disk_listing_scan_racing_retire_and_recreate_serves_no_stale_owner() {
-        use std::future::Future as _;
-        let dir = TempDir::new().expect("temp dir");
-        let store = test_store(dir.path());
-        store.seed_accepted_for_test(&["dummy"]);
-        let users_dir = dir.path().join("subsonic").join("users");
-        std::fs::create_dir_all(&users_dir).expect("users dir");
-        let write_state = |username: &str, data: UserStateData| {
-            let stem = hex::encode(blake3::hash(username.as_bytes()).as_bytes());
-            std::fs::write(users_dir.join(format!("{stem}.json")), serde_json::to_vec(&data).expect("state json"))
-                .expect("state file");
-        };
-        for index in 0..31 {
-            let name = format!("ghost{index}");
-            write_state(
-                &name,
-                UserStateData {
-                    username: name.clone(),
-                    version: 1,
-                    playlists: vec![super::PlaylistData {
-                        id: format!("pl-{name}"),
-                        name: "Ghost Mix".to_string(),
-                        comment: None,
-                        public: true,
-                        created_ms: 1,
-                        changed_ms: 2,
-                        entries: Vec::new(),
-                    }],
-                    ..Default::default()
-                },
-            );
-        }
-        write_state("dummy", UserStateData { username: "dummy".to_string(), version: 1, ..Default::default() });
-        // Start the listing scan and pause it while it reads, then
-        // retire and recreate every ghost owner. The scan resumes
-        // with reads from before the recreation.
-        let mut scan = std::pin::pin!(store.disk_snapshots_cached());
-        let waker = std::task::Waker::noop();
-        let mut context = std::task::Context::from_waker(waker);
-        let mut finished = None;
-        for _ in 0..100_000 {
-            if let std::task::Poll::Ready(listing) = scan.as_mut().poll(&mut context) {
-                finished = Some(listing);
-                break;
-            }
-            if store.disk_read_count() >= 31 {
-                break;
-            }
-            tokio::task::yield_now().await;
-        }
-        for index in 0..31 {
-            let name = format!("ghost{index}");
-            store.retire_user(&name).await.expect("retire ghost");
-            store.prepare_new_user(&name).await.expect("recreate ghost");
-        }
-        if finished.is_none() {
-            for _ in 0..100_000 {
-                if let std::task::Poll::Ready(listing) = scan.as_mut().poll(&mut context) {
-                    finished = Some(listing);
-                    break;
-                }
-                tokio::task::yield_now().await;
-            }
-        }
-        let listing = finished.expect("scan finishes");
-        let names: Vec<&str> = listing.iter().map(|(name, _)| name.as_str()).collect();
-        assert_eq!(names, ["dummy"], "scan result serves no recreated owner");
-        let cached = store.disk_snapshots_cached().await;
-        let names: Vec<&str> = cached.iter().map(|(name, _)| name.as_str()).collect();
-        assert_eq!(names, ["dummy"], "cached listing serves no recreated owner");
-    }
-
-    #[tokio::test]
-    async fn retired_user_calls_leave_no_entry_behind() {
+    async fn unconfigured_key_calls_leave_no_entry_behind() {
         let dir = TempDir::new().expect("temp dir");
         let store = test_store(dir.path());
         store
@@ -2113,9 +2029,9 @@ mod tests {
             .await
             .expect("commit");
         store.flush_user("alice").await.expect("flush");
-        store.retire_user("alice").await.expect("retire");
+        store.seed_accounts_for_test(&[("bob", None)]);
         let has_entry = |store: &SubsonicUserState| store.users.lock().expect("users lock").contains_key("alice");
-        assert!(!has_entry(&store), "retire drops the entry");
+        assert!(!has_entry(&store), "removal drops the entry");
         assert!(matches!(store.snapshot("alice").await, Err(UserStateError::Retired)), "snapshot retired");
         assert!(!has_entry(&store), "snapshot leaves no zombie entry");
         assert!(matches!(store.read("alice", |_| ()).await, Err(UserStateError::Retired)), "read retired");
@@ -2137,7 +2053,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn update_that_races_retirement_is_rejected() {
+    async fn update_that_races_removal_is_rejected() {
         use std::future::Future as _;
         let dir = TempDir::new().expect("temp dir");
         let store = test_store(dir.path());
@@ -2164,7 +2080,7 @@ mod tests {
             tokio::task::yield_now().await;
         }
         assert_eq!(hold.entered_count(), 1, "update parks before the data lock");
-        store.retire_user("alice").await.expect("retire");
+        store.seed_accounts_for_test(&[("bob", None)]);
         hold.release();
         let mut result = None;
         for _ in 0..1000 {
@@ -2179,7 +2095,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn read_that_races_retirement_is_rejected() {
+    async fn read_that_races_removal_is_rejected() {
         use std::future::Future as _;
         let dir = TempDir::new().expect("temp dir");
         let store = test_store(dir.path());
@@ -2203,7 +2119,7 @@ mod tests {
             tokio::task::yield_now().await;
         }
         assert_eq!(hold.entered_count(), 1, "read parks before the data lock");
-        store.retire_user("alice").await.expect("retire");
+        store.seed_accounts_for_test(&[("bob", None)]);
         hold.release();
         let mut result = None;
         for _ in 0..1000 {
@@ -2215,57 +2131,6 @@ mod tests {
         }
         let result = result.expect("read finishes");
         assert!(matches!(result, Err(UserStateError::Retired)), "racing read is rejected: {result:?}");
-    }
-
-    #[tokio::test]
-    async fn retry_finish_does_not_complete_a_newer_pending_delete() {
-        use std::future::Future as _;
-        let dir = TempDir::new().expect("temp dir");
-        let store = test_store(dir.path());
-        store
-            .update("alice", |data| {
-                data.starred.insert("song-1".to_string(), 100);
-                Ok(())
-            })
-            .await
-            .expect("commit");
-        store.flush_user("alice").await.expect("flush");
-        let path = user_file(dir.path(), "alice");
-        std::fs::remove_file(&path).expect("remove state file");
-        std::fs::create_dir(&path).expect("blocking directory");
-        let failed = store.prepare_new_user("alice").await;
-        assert!(matches!(failed, Err(UserStateError::Io(_))), "blocked prepare fails: {failed:?}");
-        assert!(store.is_pending_delete("alice"), "failed prepare records the pending delete");
-        std::fs::remove_dir(&path).expect("remove blocking directory");
-        let hold = store.arm_test_hold("alice", super::TestGatePoint::BeforeRetryFinish);
-        let mut scan = std::pin::pin!(store.disk_snapshots());
-        let waker = std::task::Waker::noop();
-        let mut context = std::task::Context::from_waker(waker);
-        for _ in 0..100_000 {
-            if hold.entered_count() >= 1 {
-                break;
-            }
-            let _ = scan.as_mut().poll(&mut context);
-            tokio::task::yield_now().await;
-        }
-        assert_eq!(hold.entered_count(), 1, "retry parks before finishing its delete");
-        store.retire_user("alice").await.expect("retire succeeds");
-        std::fs::create_dir(&path).expect("new blocking directory");
-        let failed = store.prepare_new_user("alice").await;
-        assert!(matches!(failed, Err(UserStateError::Io(_))), "second blocked prepare fails: {failed:?}");
-        hold.release();
-        let mut finished = false;
-        for _ in 0..100_000 {
-            if matches!(scan.as_mut().poll(&mut context), std::task::Poll::Ready(_)) {
-                finished = true;
-                break;
-            }
-            tokio::task::yield_now().await;
-        }
-        assert!(finished, "scan finishes after the hold releases");
-        assert!(store.is_tombstoned("alice"), "newer failed prepare keeps its tombstone");
-        assert!(store.is_pending_delete("alice"), "newer pending delete stays pending");
-        let _ = std::fs::remove_dir(&path);
     }
 
     #[tokio::test]
@@ -2295,7 +2160,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn retired_user_state_fails_closed_until_recreated() {
+    async fn removed_key_state_fails_closed() {
         let dir = TempDir::new().expect("temp dir");
         let store = test_store(dir.path());
         store
@@ -2306,8 +2171,9 @@ mod tests {
             .await
             .expect("commit");
         store.flush_user("alice").await.expect("flush");
-        store.retire_user("alice").await.expect("retire");
-        assert!(store.snapshot("alice").await.is_err(), "tombstoned snapshot must fail");
+        store.seed_accounts_for_test(&[("bob", None)]);
+        store.cleanup_orphans().await;
+        assert!(store.snapshot("alice").await.is_err(), "unconfigured snapshot must fail");
         assert!(
             store
                 .update("alice", |data| {
@@ -2316,18 +2182,17 @@ mod tests {
                 })
                 .await
                 .is_err(),
-            "tombstoned update must fail"
+            "unconfigured update must fail"
         );
-        assert!(store.flush_user("alice").await.is_err(), "tombstoned flush must fail");
+        assert!(store.flush_user("alice").await.is_err(), "unconfigured flush must fail");
         assert!(!user_file(dir.path(), "alice").exists(), "no file recreated");
     }
 
     #[tokio::test]
-    async fn retire_of_never_loaded_user_blocks_later_loads() {
+    async fn unconfigured_never_loaded_key_fails_closed() {
         let dir = TempDir::new().expect("temp dir");
         let store = test_store(dir.path());
-        store.retire_user("ghost").await.expect("retire never-loaded user");
-        assert!(store.snapshot("ghost").await.is_err(), "retired ghost snapshot must fail");
+        assert!(store.snapshot("ghost").await.is_err(), "unconfigured ghost snapshot must fail");
         assert!(
             store
                 .update("ghost", |data| {
@@ -2336,7 +2201,7 @@ mod tests {
                 })
                 .await
                 .is_err(),
-            "retired ghost update must fail"
+            "unconfigured ghost update must fail"
         );
     }
 
@@ -2407,7 +2272,7 @@ mod tests {
             })
             .await
             .expect("second commit");
-        persist_snapshot(&store.storage_dir, &entry, "alice", &stale).await.expect("stale persist");
+        persist_snapshot(&store.storage_dir, &entry, "alice", "alice", &stale).await.expect("stale persist");
         assert_eq!(entry.persisted_marker(), (1, 0), "pre-rollover snapshot must not mark the new version persisted");
         store.flush_user("alice").await.expect("flush current state");
         let on_disk: UserStateData =
@@ -2415,346 +2280,6 @@ mod tests {
         assert_eq!(on_disk.version, 2);
         assert_eq!(on_disk.starred.get("song-1"), Some(&100));
         assert_eq!(on_disk.starred.get("song-2"), Some(&200));
-    }
-
-    #[tokio::test]
-    async fn retire_removes_corrupt_sidecars() {
-        let dir = TempDir::new().expect("temp dir");
-        let store = test_store(dir.path());
-        store
-            .update("alice", |data| {
-                data.listenbrainz_token = Some("lb-secret".to_string());
-                Ok(())
-            })
-            .await
-            .expect("commit");
-        store.flush_user("alice").await.expect("flush");
-        let path = user_file(dir.path(), "alice");
-        let sidecar = {
-            let mut name = path.clone().into_os_string();
-            name.push(".corrupt-123");
-            PathBuf::from(name)
-        };
-        std::fs::write(&sidecar, b"secret-copy").expect("sidecar file");
-        store.retire_user("alice").await.expect("retire");
-        assert!(!path.exists(), "state file deleted");
-        assert!(!sidecar.exists(), "corrupt sidecar deleted");
-    }
-
-    #[tokio::test]
-    async fn failed_retire_keeps_the_tombstone_and_retries() {
-        let dir = TempDir::new().expect("temp dir");
-        let store = test_store(dir.path());
-        store
-            .update("alice", |data| {
-                data.starred.insert("song-1".to_string(), 100);
-                Ok(())
-            })
-            .await
-            .expect("commit");
-        store.flush_user("alice").await.expect("flush");
-        let path = user_file(dir.path(), "alice");
-        std::fs::remove_file(&path).expect("remove state file");
-        std::fs::create_dir(&path).expect("blocking directory");
-        let failed = store.retire_user("alice").await;
-        assert!(matches!(failed, Err(UserStateError::Io(_))), "blocked retire fails: {failed:?}");
-        assert!(!store.usernames().iter().any(|name| name == "alice"), "failed retire keeps the user tombstoned");
-        assert!(store.snapshot("alice").await.is_err(), "failed retire keeps the user unreadable");
-        assert!(store.is_pending_delete("alice"), "failed retire records the pending delete");
-        std::fs::remove_dir(&path).expect("remove blocking directory");
-        assert!(store.snapshot("alice").await.is_err(), "unblocking alone does not lift the tombstone");
-        store.retire_user("alice").await.expect("retire retry succeeds");
-        assert!(!store.is_pending_delete("alice"), "successful retry clears the pending delete");
-        assert!(store.snapshot("alice").await.is_err(), "successful retire tombstones the user");
-    }
-
-    #[tokio::test]
-    async fn blocked_retire_stays_tombstoned_and_a_scan_completes_the_delete() {
-        let dir = TempDir::new().expect("temp dir");
-        let store = test_store(dir.path());
-        store
-            .update("alice", |data| {
-                data.starred.insert("song-1".to_string(), 100);
-                Ok(())
-            })
-            .await
-            .expect("commit");
-        store.flush_user("alice").await.expect("flush");
-        let path = user_file(dir.path(), "alice");
-        std::fs::remove_file(&path).expect("remove state file");
-        std::fs::create_dir(&path).expect("blocking directory");
-        let failed = store.retire_user("alice").await;
-        assert!(matches!(failed, Err(UserStateError::Io(_))), "blocked retire fails: {failed:?}");
-        assert!(store.snapshot("alice").await.is_err(), "failed retire keeps the tombstone");
-        assert!(!store.usernames().iter().any(|name| name == "alice"), "tombstoned user stays unlisted");
-        assert!(store.is_tombstoned("alice"), "tombstone kept after failed retire");
-        assert!(store.is_pending_delete("alice"), "failed retire records the pending delete");
-        std::fs::remove_dir(&path).expect("remove blocking directory");
-        let snapshots = store.disk_snapshots().await;
-        assert!(
-            snapshots.iter().all(|(name, _)| name != "alice"),
-            "scan completes the pending delete and returns no alice state"
-        );
-        assert!(store.snapshot("alice").await.is_err(), "scan completion keeps the tombstone");
-        assert!(!store.is_pending_delete("alice"), "scan completion clears the pending delete");
-        assert!(!store.usernames().iter().any(|name| name == "alice"), "completed delete drops the entry");
-    }
-
-    #[tokio::test]
-    async fn prepare_new_user_removes_stale_state_of_an_earlier_account() {
-        let dir = TempDir::new().expect("temp dir");
-        let path = user_file(dir.path(), "alice");
-        std::fs::create_dir_all(path.parent().expect("parent")).expect("users dir");
-        let stale = UserStateData {
-            username: "alice".to_string(),
-            version: 9,
-            starred: std::collections::HashMap::from([("song-old".to_string(), 100)]),
-            listenbrainz_token: Some("lb-old".to_string()),
-            lastfm: Some(super::LastFmSessionData {
-                session_key: "lf-old".to_string(),
-                username: "lfalice".to_string(),
-            }),
-            ..UserStateData::default()
-        };
-        std::fs::write(&path, serde_json::to_vec(&stale).expect("stale json")).expect("stale file");
-        let store = test_store(dir.path());
-        store.prepare_new_user("alice").await.expect("prepare new user");
-        assert!(!path.exists(), "stale state file deleted");
-        assert!(!store.is_tombstoned("alice"), "tombstone lifted");
-        assert!(!store.is_pending_delete("alice"), "no pending delete left");
-        let fresh = store.snapshot("alice").await.expect("new user loads");
-        assert!(fresh.starred.is_empty(), "new user inherits no stars");
-        assert_eq!(fresh.listenbrainz_token, None, "new user inherits no ListenBrainz token");
-        assert!(fresh.lastfm.is_none(), "new user inherits no Last.fm session");
-    }
-
-    #[tokio::test]
-    async fn prepare_failure_keeps_the_tombstone_until_a_scan_succeeds() {
-        let dir = TempDir::new().expect("temp dir");
-        let store = test_store(dir.path());
-        store
-            .update("alice", |data| {
-                data.starred.insert("song-1".to_string(), 100);
-                Ok(())
-            })
-            .await
-            .expect("commit");
-        store.flush_user("alice").await.expect("flush");
-        store.retire_user("alice").await.expect("retire");
-        let path = user_file(dir.path(), "alice");
-        std::fs::create_dir_all(&path).expect("blocking directory");
-        let failed = store.prepare_new_user("alice").await;
-        assert!(matches!(failed, Err(UserStateError::Io(_))), "blocked prepare fails: {failed:?}");
-        assert!(store.is_tombstoned("alice"), "failed prepare keeps the tombstone");
-        assert!(store.is_pending_delete("alice"), "failed prepare records the pending delete");
-        assert!(store.snapshot("alice").await.is_err(), "music API refuses the user while pending");
-        std::fs::remove_dir(&path).expect("remove blocking directory");
-        store.disk_snapshots().await;
-        assert!(!store.is_tombstoned("alice"), "scan success lifts the tombstone");
-        assert!(!store.is_pending_delete("alice"), "scan success clears the pending delete");
-        let fresh = store.snapshot("alice").await.expect("prepared user loads after scan");
-        assert!(fresh.starred.is_empty(), "prepared user starts empty");
-    }
-
-    fn registry_file(root: &std::path::Path) -> PathBuf { root.join("subsonic").join("accepted_users.json") }
-
-    fn write_registry(root: &std::path::Path, users: &[&str]) {
-        let path = registry_file(root);
-        std::fs::create_dir_all(path.parent().expect("registry parent")).expect("subsonic dir");
-        let body = serde_json::json!({ "users": users }).to_string();
-        std::fs::write(&path, body).expect("registry file");
-    }
-
-    fn registry_users(root: &std::path::Path) -> Vec<String> {
-        let body = std::fs::read_to_string(registry_file(root)).expect("registry file reads");
-        let value: serde_json::Value = serde_json::from_str(&body).expect("registry json");
-        value["users"]
-            .as_array()
-            .expect("registry users")
-            .iter()
-            .filter_map(|user| user.as_str().map(str::to_string))
-            .collect()
-    }
-
-    fn write_stale_state(root: &std::path::Path, username: &str) -> PathBuf {
-        let path = user_file(root, username);
-        std::fs::create_dir_all(path.parent().expect("users dir")).expect("users dir");
-        let stale = UserStateData {
-            username: username.to_string(),
-            version: 9,
-            starred: std::collections::HashMap::from([("song-old".to_string(), 100)]),
-            ..UserStateData::default()
-        };
-        std::fs::write(&path, serde_json::to_vec(&stale).expect("stale json")).expect("stale file");
-        path
-    }
-
-    #[tokio::test]
-    async fn prepare_failure_keeps_the_user_blocked_across_a_restart() {
-        let dir = TempDir::new().expect("temp dir");
-        write_registry(dir.path(), &["bob"]);
-        let path = user_file(dir.path(), "alice");
-        std::fs::create_dir_all(&path).expect("blocking directory");
-        let store = test_store(dir.path());
-        let failed = store.prepare_new_user("alice").await;
-        assert!(matches!(failed, Err(UserStateError::Io(_))), "blocked prepare fails: {failed:?}");
-        assert!(
-            matches!(store.snapshot("alice").await, Err(UserStateError::Retired)),
-            "failed prepare keeps the user retired"
-        );
-        drop(store);
-
-        // A restarted store keeps the unaccepted name retired while
-        // the cleanup is blocked and after it unblocks, until a
-        // prepare accepts the name.
-        let restarted = test_store(dir.path());
-        assert!(
-            matches!(restarted.snapshot("alice").await, Err(UserStateError::Retired)),
-            "restarted store answers Retired for the blocked user"
-        );
-        drop(restarted);
-        std::fs::remove_dir(&path).expect("remove blocking directory");
-        write_stale_state(dir.path(), "alice");
-        let restarted = test_store(dir.path());
-        assert!(
-            matches!(restarted.snapshot("alice").await, Err(UserStateError::Retired)),
-            "unaccepted user stays retired until prepared"
-        );
-        restarted.prepare_new_user("alice").await.expect("prepare after unblock");
-        assert!(!path.exists(), "prepare removes the stale file");
-        let fresh = restarted.snapshot("alice").await.expect("prepared user loads");
-        assert!(fresh.starred.is_empty(), "prepared user inherits no stale stars");
-    }
-
-    #[tokio::test]
-    async fn corrupt_registry_blocks_every_user_state() {
-        let dir = TempDir::new().expect("temp dir");
-        write_stale_state(dir.path(), "alice");
-        std::fs::write(registry_file(dir.path()), b"not json").expect("corrupt registry");
-        let store = test_store(dir.path());
-        assert!(
-            matches!(store.snapshot("alice").await, Err(UserStateError::Retired)),
-            "corrupt registry fails closed for a stored user"
-        );
-        assert!(
-            matches!(store.snapshot("bob").await, Err(UserStateError::Retired)),
-            "corrupt registry fails closed for a user without a file"
-        );
-        assert!(store.disk_snapshots().await.is_empty(), "corrupt registry lists no state");
-    }
-
-    #[tokio::test]
-    async fn unaccepted_user_is_blocked_until_prepared() {
-        let dir = TempDir::new().expect("temp dir");
-        write_registry(dir.path(), &["bob"]);
-        write_stale_state(dir.path(), "alice");
-        let store = test_store(dir.path());
-        assert!(
-            matches!(store.snapshot("alice").await, Err(UserStateError::Retired)),
-            "unaccepted user cannot load stale state"
-        );
-        let bob = store.snapshot("bob").await.expect("accepted user loads");
-        assert!(bob.starred.is_empty(), "accepted user without a file starts empty");
-        store.prepare_new_user("alice").await.expect("prepare accepts alice");
-        let fresh = store.snapshot("alice").await.expect("prepared user loads");
-        assert!(fresh.starred.is_empty(), "prepared user inherits no stale stars");
-        assert_eq!(
-            registry_users(dir.path()),
-            vec!["alice".to_string(), "bob".to_string()],
-            "registry holds bob and the prepared alice"
-        );
-    }
-
-    #[tokio::test]
-    async fn prepare_fails_when_the_registry_write_fails_and_the_user_stays_blocked() {
-        let dir = TempDir::new().expect("temp dir");
-        let path = write_stale_state(dir.path(), "alice");
-        std::fs::create_dir_all(registry_file(dir.path())).expect("registry path is a directory");
-        let store = test_store(dir.path());
-        let failed = store.prepare_new_user("alice").await;
-        assert!(matches!(failed, Err(UserStateError::Io(_))), "blocked registry write fails prepare: {failed:?}");
-        assert!(!path.exists(), "stale file is gone before the registry write");
-        assert!(
-            matches!(store.snapshot("alice").await, Err(UserStateError::Retired)),
-            "user stays retired while the registry write fails"
-        );
-        std::fs::remove_dir(registry_file(dir.path())).expect("remove registry directory");
-        store.prepare_new_user("alice").await.expect("prepare succeeds once the registry writes");
-        let fresh = store.snapshot("alice").await.expect("prepared user loads");
-        assert!(fresh.starred.is_empty(), "prepared user starts empty");
-    }
-
-    #[tokio::test]
-    async fn missing_registry_migrates_existing_state_and_tracks_delete_and_readd() {
-        let dir = TempDir::new().expect("temp dir");
-        write_stale_state(dir.path(), "alice");
-        // Only alice is configured at startup, so only her state
-        // migrates; bob joins through prepare below.
-        let store = test_store_with_config_users(dir.path(), &["alice"]);
-        let migrated = store.snapshot("alice").await.expect("existing state loads without a registry");
-        assert_eq!(migrated.starred.get("song-old"), Some(&100), "migration keeps the stored state");
-        store.prepare_new_user("bob").await.expect("prepare bob");
-        assert_eq!(
-            registry_users(dir.path()),
-            vec!["alice".to_string(), "bob".to_string()],
-            "first registry write keeps the migrated alice and adds bob"
-        );
-        store.retire_user("bob").await.expect("retire bob");
-        assert_eq!(registry_users(dir.path()), vec!["alice".to_string()], "delete removes bob from the registry");
-        assert!(matches!(store.snapshot("bob").await, Err(UserStateError::Retired)), "deleted user stays retired");
-        store.prepare_new_user("bob").await.expect("re-add bob");
-        let fresh = store.snapshot("bob").await.expect("re-added user loads");
-        assert!(fresh.starred.is_empty(), "re-added user starts empty");
-    }
-
-    #[tokio::test]
-    async fn missing_registry_does_not_migrate_an_unconfigured_users_stale_state() {
-        let dir = TempDir::new().expect("temp dir");
-        let stale_path = write_stale_state(dir.path(), "mallory");
-        // No registry file and no configured users: the stale file
-        // of a deleted account must not migrate into acceptance.
-        let root = dir.path().to_path_buf();
-        let store = SubsonicUserState::new(move || root.clone());
-        assert!(
-            matches!(store.snapshot("mallory").await, Err(UserStateError::Retired)),
-            "unconfigured stale state stays retired without a registry"
-        );
-        store.prepare_new_user("mallory").await.expect("adding mallory clears the stale state first");
-        assert!(!stale_path.exists(), "prepare removed the stale file");
-        let fresh = store.snapshot("mallory").await.expect("added user loads");
-        assert!(fresh.starred.is_empty(), "added user starts empty, not with the stale stars");
-    }
-
-    #[tokio::test]
-    async fn scan_keeps_state_of_a_configured_user_who_is_not_loaded() {
-        let dir = TempDir::new().expect("temp dir");
-        let store = test_store(dir.path());
-        let bob_path = user_file(dir.path(), "bob");
-        std::fs::create_dir_all(bob_path.parent().expect("parent")).expect("users dir");
-        let mut bob = UserStateData { username: "bob".to_string(), version: 3, ..UserStateData::default() };
-        bob.starred.insert("song-b".to_string(), 300);
-        std::fs::write(&bob_path, serde_json::to_vec(&bob).expect("bob json")).expect("bob file");
-        store
-            .update("alice", |data| {
-                data.starred.insert("song-1".to_string(), 100);
-                Ok(())
-            })
-            .await
-            .expect("alice commit");
-        store.flush_user("alice").await.expect("alice flush");
-        let alice_path = user_file(dir.path(), "alice");
-        std::fs::remove_file(&alice_path).expect("remove alice file");
-        std::fs::create_dir(&alice_path).expect("blocking directory");
-        assert!(store.retire_user("alice").await.is_err(), "blocked retire fails");
-        std::fs::remove_dir(&alice_path).expect("remove blocking directory");
-
-        let snapshots = store.disk_snapshots().await;
-        assert!(bob_path.exists(), "configured user file survives the scan");
-        let bob_snapshot = snapshots.iter().find(|(name, _)| name == "bob").expect("bob returned by scan");
-        assert_eq!(bob_snapshot.1.version, 3);
-        assert_eq!(bob_snapshot.1.starred.get("song-b"), Some(&300));
-        assert!(snapshots.iter().all(|(name, _)| name != "alice"), "pending delete returns no alice state");
-        assert!(store.snapshot("alice").await.is_err(), "scan completion keeps alice tombstoned");
     }
 
     #[tokio::test]
@@ -2794,16 +2319,18 @@ mod tests {
         let dir = TempDir::new().expect("temp dir");
         let store = test_store(dir.path());
         let extra_users: Vec<String> = (0..10).map(|index| format!("user-{index}")).collect();
-        let extra_refs: Vec<&str> = extra_users.iter().map(String::as_str).collect();
-        store.seed_accepted_for_test(&extra_refs);
+        let mut accounts: Vec<(&str, Option<&str>)> = vec![("alice", None), ("bob", None)];
+        accounts.extend(extra_users.iter().map(|name| (name.as_str(), None)));
+        store.seed_accounts_for_test(&accounts);
         let entry = |username: &str, client: &str| NowPlayingEntry {
+            key: username.to_string(),
             username: username.to_string(),
             track_id: "song-1".to_string(),
             client: client.to_string(),
             player_id: 0,
             started_ms: 1000,
             expires_at_ms: 4_000_000_000_000,
-            epoch: 0,
+            epoch: store.epoch(username),
         };
         for index in 0..150 {
             store.set_now_playing(entry("alice", &format!("client-{index}")));
@@ -2834,6 +2361,7 @@ mod tests {
         let store = SubsonicUserState {
             storage_dir: dir.path().to_path_buf(),
             users: std::sync::Mutex::new(std::collections::HashMap::new()),
+            accounts: std::sync::Mutex::new(super::MusicAccounts::default()),
             now_playing: std::sync::Mutex::new(Vec::new()),
             scrobble_hook: std::sync::Mutex::new(None),
             lastfm_pending: std::sync::Mutex::new(std::collections::HashMap::new()),
@@ -2843,17 +2371,14 @@ mod tests {
             disk_listing_generation: std::sync::atomic::AtomicU64::new(0),
             disk_reads: std::sync::atomic::AtomicU64::new(0),
             epochs: std::sync::Mutex::new(std::collections::HashMap::new()),
-            tombstones: std::sync::Mutex::new(std::collections::HashSet::new()),
-            pending_deletes: std::sync::Mutex::new(std::collections::HashMap::new()),
-            pending_delete_generation: std::sync::atomic::AtomicU64::new(0),
+            incarnations: std::sync::atomic::AtomicU64::new(0),
             lastfm_attempts: std::sync::atomic::AtomicU64::new(0),
-            accepted_users: std::sync::Mutex::new(Some(std::collections::HashSet::from(["alice".to_string()]))),
-            accepted_write_lock: tokio::sync::Mutex::new(()),
             #[cfg(test)]
             test_load_hold: std::sync::Mutex::new(None),
             #[cfg(test)]
             test_disk_listing: std::sync::Mutex::new(None),
         };
+        store.seed_accounts_for_test(&[("alice", None)]);
         store
             .update("alice", |data| {
                 data.starred.insert("song-1".to_string(), 100);
@@ -2881,7 +2406,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn epoch_bumps_on_retire_and_stale_commits_are_rejected() {
+    async fn epoch_changes_on_removal_and_stale_commits_are_rejected() {
         let dir = TempDir::new().expect("temp dir");
         let store = test_store(dir.path());
         let first_epoch = store.epoch("alice");
@@ -2892,10 +2417,12 @@ mod tests {
             })
             .await
             .expect("commit at current epoch");
-        store.retire_user("alice").await.expect("retire");
-        store.prepare_new_user("alice").await.expect("prepare recreated user");
+        store.seed_accounts_for_test(&[("bob", None)]);
+        store.cleanup_orphans().await;
+        store.seed_accounts_for_test(&[("alice", None), ("bob", None)]);
         let second_epoch = store.epoch("alice");
-        assert_eq!(second_epoch, first_epoch + 1, "retire increments the epoch exactly once");
+        assert_ne!(second_epoch, first_epoch, "removal and re-add assigns a fresh incarnation");
+        assert!(second_epoch > first_epoch, "incarnation ids only grow");
         let stale = store
             .update_if_epoch("alice", first_epoch, |data| {
                 data.starred.insert("song-2".to_string(), 200);
@@ -2921,6 +2448,7 @@ mod tests {
         let dir = TempDir::new().expect("temp dir");
         let store = test_store(dir.path());
         let entry = |epoch: u64| NowPlayingEntry {
+            key: "alice".to_string(),
             username: "alice".to_string(),
             track_id: "song-1".to_string(),
             client: "phone".to_string(),
@@ -2931,9 +2459,9 @@ mod tests {
         };
         store.set_now_playing(entry(store.epoch("alice")));
         assert_eq!(store.now_playing_entries().len(), 1, "entry of the current epoch lands");
-        store.retire_user("alice").await.expect("retire");
-        store.prepare_new_user("alice").await.expect("prepare recreated user");
-        assert!(store.now_playing_entries().is_empty(), "retire drops the entries");
+        store.seed_accounts_for_test(&[("bob", None)]);
+        store.seed_accounts_for_test(&[("alice", None), ("bob", None)]);
+        assert!(store.now_playing_entries().is_empty(), "removal drops the entries");
         store.set_now_playing(entry(0));
         assert!(store.now_playing_entries().is_empty(), "insert of the old incarnation is dropped");
         store.set_now_playing(entry(store.epoch("alice")));
@@ -2947,12 +2475,184 @@ mod tests {
         let (first_attempt, first_epoch) = store.begin_lastfm_auth("alice").await.expect("first begin");
         let (bob_attempt, _) = store.begin_lastfm_auth("bob").await.expect("bob begin");
         assert_eq!(bob_attempt, first_attempt + 1, "attempts come from one store-wide counter");
-        store.retire_user("alice").await.expect("retire");
-        store.prepare_new_user("alice").await.expect("prepare recreated user");
+        store.seed_accounts_for_test(&[("bob", None)]);
+        store.seed_accounts_for_test(&[("alice", None), ("bob", None)]);
         let (second_attempt, second_epoch) = store.begin_lastfm_auth("alice").await.expect("second begin");
         assert_eq!(second_attempt, bob_attempt + 1, "recreated user never reuses an attempt number");
-        assert_eq!(second_epoch, first_epoch + 1);
+        assert_ne!(second_epoch, first_epoch);
         let pending_epoch = store.epoch("alice");
         assert_eq!(pending_epoch, second_epoch);
+    }
+
+    #[tokio::test]
+    async fn legacy_account_reads_existing_username_keyed_file() {
+        let dir = TempDir::new().expect("temp dir");
+        let path = user_file(dir.path(), "alice");
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("users dir");
+        let stored = UserStateData {
+            username: "alice".to_string(),
+            version: 3,
+            starred: std::collections::HashMap::from([("song-old".to_string(), 100)]),
+            listenbrainz_token: Some("lb-old".to_string()),
+            ..UserStateData::default()
+        };
+        std::fs::write(&path, serde_json::to_vec(&stored).expect("stored json")).expect("state file");
+        let store = test_store(dir.path());
+        let loaded = store.snapshot("alice").await.expect("legacy file loads");
+        assert_eq!(loaded.version, 3);
+        assert_eq!(loaded.starred.get("song-old"), Some(&100));
+        assert_eq!(loaded.listenbrainz_token.as_deref(), Some("lb-old"));
+        store
+            .update("alice", |data| {
+                data.starred.insert("song-new".to_string(), 200);
+                Ok(())
+            })
+            .await
+            .expect("commit");
+        store.flush_user("alice").await.expect("flush");
+        let on_disk: UserStateData =
+            serde_json::from_slice(&std::fs::read(&path).expect("legacy file")).expect("state json");
+        assert_eq!(on_disk.version, 4, "legacy account keeps writing the same file");
+        assert_eq!(on_disk.starred.len(), 2);
+        let files: Vec<PathBuf> = std::fs::read_dir(path.parent().expect("parent"))
+            .expect("users dir")
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .collect();
+        assert_eq!(files, vec![path.clone()], "no migration file appears beside the legacy file");
+    }
+
+    #[tokio::test]
+    async fn music_id_rename_keeps_state_and_shows_current_name() {
+        let dir = TempDir::new().expect("temp dir");
+        let store = SubsonicUserState::open(dir.path().to_path_buf(), None);
+        store.seed_accounts_for_test(&[("alice", Some("id-1")), ("bob", None)]);
+        store
+            .update("music:id-1", |data| {
+                data.starred.insert("song-1".to_string(), 100);
+                data.listenbrainz_token = Some("lb-secret".to_string());
+                Ok(())
+            })
+            .await
+            .expect("commit");
+        store.flush_user("music:id-1").await.expect("flush");
+        let music_path = user_file_for_key(dir.path(), "music:id-1");
+        assert!(music_path.exists(), "music id account writes its own file");
+        assert!(!user_file(dir.path(), "alice").exists(), "no legacy file for a music id account");
+
+        store.seed_accounts_for_test(&[("alice2", Some("id-1")), ("bob", None)]);
+        let renamed = store.snapshot("music:id-1").await.expect("renamed account loads");
+        assert_eq!(renamed.username, "alice2");
+        assert_eq!(renamed.starred.get("song-1"), Some(&100), "rename keeps the stars");
+        assert_eq!(renamed.listenbrainz_token.as_deref(), Some("lb-secret"), "rename keeps scrobbling");
+        assert_eq!(store.usernames(), vec!["alice2".to_string()], "listing shows only the new name");
+
+        let fresh = SubsonicUserState::open(dir.path().to_path_buf(), None);
+        fresh.seed_accounts_for_test(&[("alice2", Some("id-1")), ("bob", None)]);
+        let listing = fresh.disk_snapshots().await;
+        assert_eq!(listing.len(), 1);
+        assert_eq!(listing[0].0, "alice2", "disk listing shows the current username");
+        assert_eq!(listing[0].1.username, "alice2");
+    }
+
+    #[tokio::test]
+    async fn recreated_music_id_starts_empty_and_cleanup_removes_old_file() {
+        let dir = TempDir::new().expect("temp dir");
+        let store = SubsonicUserState::open(dir.path().to_path_buf(), None);
+        store.seed_accounts_for_test(&[("alice", Some("id-1")), ("bob", None)]);
+        store
+            .update("music:id-1", |data| {
+                data.starred.insert("song-1".to_string(), 100);
+                data.listenbrainz_token = Some("lb-secret".to_string());
+                data.lastfm = Some(super::LastFmSessionData {
+                    session_key: "lf-secret".to_string(),
+                    username: "lfalice".to_string(),
+                });
+                Ok(())
+            })
+            .await
+            .expect("commit");
+        store.flush_user("music:id-1").await.expect("flush");
+        let old_path = user_file_for_key(dir.path(), "music:id-1");
+        assert!(old_path.exists());
+
+        store.seed_accounts_for_test(&[("bob", None)]);
+        assert!(matches!(store.snapshot("music:id-1").await, Err(UserStateError::Retired)), "old key fails closed");
+        store.cleanup_orphans().await;
+        assert!(!old_path.exists(), "orphan cleanup deletes the old account file");
+
+        store.seed_accounts_for_test(&[("alice", Some("id-2")), ("bob", None)]);
+        let fresh = store.snapshot("music:id-2").await.expect("recreated account loads");
+        assert!(fresh.starred.is_empty(), "recreated account inherits no stars");
+        assert_eq!(fresh.listenbrainz_token, None, "recreated account inherits no ListenBrainz token");
+        assert!(fresh.lastfm.is_none(), "recreated account inherits no Last.fm session");
+    }
+
+    #[tokio::test]
+    async fn orphan_cleanup_deletes_only_unreferenced_files() {
+        let dir = TempDir::new().expect("temp dir");
+        let alice_path = user_file(dir.path(), "alice");
+        let bob_path = user_file(dir.path(), "bob");
+        std::fs::create_dir_all(alice_path.parent().expect("parent")).expect("users dir");
+        std::fs::write(&alice_path, b"{}").expect("alice file");
+        std::fs::write(&bob_path, b"{}").expect("bob file");
+        let sidecar = |path: &PathBuf, suffix: &str| {
+            let mut name = path.clone().into_os_string();
+            name.push(suffix);
+            PathBuf::from(name)
+        };
+        let alice_sidecar = sidecar(&alice_path, ".corrupt-1");
+        let bob_sidecar = sidecar(&bob_path, ".corrupt-1");
+        std::fs::write(&alice_sidecar, b"evidence").expect("alice sidecar");
+        std::fs::write(&bob_sidecar, b"evidence").expect("bob sidecar");
+
+        let store = SubsonicUserState::open(dir.path().to_path_buf(), None);
+        store.cleanup_orphans().await;
+        assert!(alice_path.exists() && bob_path.exists(), "nothing is deleted before accounts load");
+
+        store.seed_accounts_for_test(&[("alice", None)]);
+        store.cleanup_orphans().await;
+        assert!(alice_path.exists(), "configured account file survives");
+        assert!(alice_sidecar.exists(), "configured account sidecar survives");
+        assert!(!bob_path.exists(), "unreferenced file is deleted");
+        assert!(!bob_sidecar.exists(), "unreferenced sidecar is deleted");
+
+        store.seed_accounts_for_test(&[]);
+        store.cleanup_orphans().await;
+        assert!(!alice_path.exists(), "with no accounts every state file is an orphan");
+    }
+
+    #[tokio::test]
+    async fn disk_listing_shows_only_configured_accounts() {
+        let dir = TempDir::new().expect("temp dir");
+        let write_file = |username: &str| {
+            let path = user_file(dir.path(), username);
+            std::fs::create_dir_all(path.parent().expect("parent")).expect("users dir");
+            let data = UserStateData {
+                username: username.to_string(),
+                version: 1,
+                playlists: vec![super::PlaylistData {
+                    id: format!("pl-{username}"),
+                    name: "Mix".to_string(),
+                    comment: None,
+                    public: true,
+                    created_ms: 1,
+                    changed_ms: 2,
+                    entries: Vec::new(),
+                }],
+                ..UserStateData::default()
+            };
+            std::fs::write(&path, serde_json::to_vec(&data).expect("state json")).expect("state file");
+            path
+        };
+        write_file("alice");
+        let ghost_path = write_file("ghost");
+        let store = SubsonicUserState::open(dir.path().to_path_buf(), None);
+        store.seed_accounts_for_test(&[("alice", None)]);
+        let listing = store.disk_snapshots().await;
+        assert_eq!(listing.len(), 1, "only the configured account lists");
+        assert_eq!(listing[0].0, "alice");
+        assert_eq!(listing[0].1.playlists[0].id, "pl-alice");
+        assert!(ghost_path.exists(), "listing alone deletes nothing");
     }
 }

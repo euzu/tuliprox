@@ -80,7 +80,7 @@ fn seed() -> u64 { fastrand::u64(..) }
 /// an empty state and never leaks the server file path.
 async fn user_data(req: &SubsonicRequest) -> SubsonicResult<UserStateData> {
     match &req.user {
-        Some(user) => match req.state.subsonic_users.read_if_epoch(&user.username, user.epoch, Clone::clone).await {
+        Some(user) => match req.state.subsonic_users.read_if_epoch(&user.key, user.epoch, Clone::clone).await {
             Ok(Some(data)) => Ok(data),
             Ok(None) | Err(UserStateError::Stale | UserStateError::Retired) => Err(SubsonicError::not_authorized()),
             Err(err) => {

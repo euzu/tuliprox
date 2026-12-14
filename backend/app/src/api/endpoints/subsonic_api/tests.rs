@@ -130,10 +130,43 @@ fn test_state_with_storage(
         }
     }
     state.app_config.set_api_proxy(api_proxy).expect("api proxy stays valid");
+    state.subsonic_users.seed_accounts_for_test(&[
+        ("alice", None),
+        ("bob", None),
+        ("carol", None),
+        ("dave", None),
+        ("erin", None),
+        ("frank", None),
+        ("grace", None),
+        ("mallory", None),
+    ]);
     state
-        .subsonic_users
-        .seed_accepted_for_test(&["alice", "bob", "carol", "dave", "erin", "frank", "grace", "mallory"]);
-    state
+}
+
+/// Removes alice from the configured accounts, runs the orphan
+/// cleanup, and adds her back as a legacy account with a fresh
+/// incarnation. Stands in for a delete plus recreate of the account.
+async fn recreate_alice(state: &Arc<crate::api::model::AppState>) {
+    state.subsonic_users.seed_accounts_for_test(&[
+        ("bob", None),
+        ("carol", None),
+        ("dave", None),
+        ("erin", None),
+        ("frank", None),
+        ("grace", None),
+        ("mallory", None),
+    ]);
+    state.subsonic_users.cleanup_orphans().await;
+    state.subsonic_users.seed_accounts_for_test(&[
+        ("alice", None),
+        ("bob", None),
+        ("carol", None),
+        ("dave", None),
+        ("erin", None),
+        ("frank", None),
+        ("grace", None),
+        ("mallory", None),
+    ]);
 }
 
 fn router(state: &Arc<crate::api::model::AppState>) -> Router {
@@ -2521,8 +2554,7 @@ async fn scrobble_keeps_the_epoch_captured_at_authentication() {
         super::auth::authenticate(&state, &params, "127.0.0.1", &config, super::auth::AuthKind::Authenticated)
             .expect("alice authenticates");
     let epoch_at_auth = state.subsonic_users.epoch("alice");
-    state.subsonic_users.retire_user("alice").await.expect("retire alice");
-    state.subsonic_users.prepare_new_user("alice").await.expect("recreate alice");
+    recreate_alice(&state).await;
     let addr: std::net::SocketAddr = "127.0.0.1:12345".parse().expect("socket addr");
     let make_request = |params: super::params::SubsonicParams| {
         let index = state.music_index.load();
@@ -2576,8 +2608,7 @@ async fn user_state_writes_keep_the_epoch_captured_at_authentication() {
     let auth_user =
         super::auth::authenticate(&state, &params, "127.0.0.1", &config, super::auth::AuthKind::Authenticated)
             .expect("alice authenticates");
-    state.subsonic_users.retire_user("alice").await.expect("retire alice");
-    state.subsonic_users.prepare_new_user("alice").await.expect("recreate alice");
+    recreate_alice(&state).await;
     let addr: std::net::SocketAddr = "127.0.0.1:12345".parse().expect("socket addr");
     let make_request = |extra: &str| {
         let index = state.music_index.load();
@@ -2742,8 +2773,7 @@ async fn now_playing_annotations_stay_with_the_entry_incarnation() {
     assert_eq!(entry["userRating"], 5, "alice sees her own rating on her entry: {entry}");
     assert_eq!(entry["playCount"], 1, "alice sees her play count on her entry: {entry}");
 
-    state.subsonic_users.retire_user("alice").await.expect("retire alice");
-    state.subsonic_users.prepare_new_user("alice").await.expect("recreate alice");
+    recreate_alice(&state).await;
     let (_, body) =
         call(&state, Method::GET, &format!("/rest/scrobble?f=json&id={beta}&submission=false&c=PhoneApp&{auth}"), None)
             .await;
@@ -2767,8 +2797,7 @@ async fn stale_epoch_reads_do_not_leak_recreated_user_state() {
     let auth_user =
         super::auth::authenticate(&state, &params, "127.0.0.1", &config, super::auth::AuthKind::Authenticated)
             .expect("alice authenticates");
-    state.subsonic_users.retire_user("alice").await.expect("retire alice");
-    state.subsonic_users.prepare_new_user("alice").await.expect("recreate alice");
+    recreate_alice(&state).await;
     // The recreated alice stores private state through fresh sign-ins.
     for uri in [
         format!("/rest/setRating?f=json&id={alpha}&rating=5&{auth}"),
@@ -2845,7 +2874,17 @@ async fn get_playlists_fails_when_the_account_is_deleted_mid_call() {
             .expect("alice authenticates");
     // A test hold parks every `aaa` load at the gate. One poll of
     // the load parks on every scheduler, as in the disk-pass test.
-    state.subsonic_users.seed_accepted_for_test(&["aaa"]);
+    state.subsonic_users.seed_accounts_for_test(&[
+        ("aaa", None),
+        ("alice", None),
+        ("bob", None),
+        ("carol", None),
+        ("dave", None),
+        ("erin", None),
+        ("frank", None),
+        ("grace", None),
+        ("mallory", None),
+    ]);
     let hold = state.subsonic_users.arm_test_hold("aaa", crate::api::model::TestGatePoint::Load);
     let waker = std::task::Waker::noop();
     let mut cx = Context::from_waker(waker);
@@ -2884,8 +2923,7 @@ async fn get_playlists_fails_when_the_account_is_deleted_mid_call() {
         tokio::time::sleep(std::time::Duration::from_millis(2)).await;
     }
     assert_eq!(hold.entered_count(), 2, "the handler reached the gate after the own-state read");
-    state.subsonic_users.retire_user("alice").await.expect("retire alice");
-    state.subsonic_users.prepare_new_user("alice").await.expect("recreate alice");
+    recreate_alice(&state).await;
     hold.release();
     let mut completed = None;
     for _ in 0..1000 {
@@ -2923,7 +2961,7 @@ async fn get_playlists_disk_pass_skips_owner_loaded_mid_call() {
     // separate store, so the fixture store has no entry for them.
     let seed_dir = dir.path().to_path_buf();
     let seed_store = crate::api::model::SubsonicUserState::new(move || seed_dir.clone());
-    seed_store.seed_accepted_for_test(&["bob", "carol"]);
+    seed_store.seed_accounts_for_test(&[("bob", None), ("carol", None)]);
     for (owner, id, name) in [("bob", "pl-bob", "BobPublic"), ("carol", "pl-carol", "CarolPublic")] {
         seed_store
             .update(owner, |data| {
@@ -2955,7 +2993,17 @@ async fn get_playlists_disk_pass_skips_owner_loaded_mid_call() {
     // A test hold parks every `aaa` load at the gate inside the
     // first load, before any file read starts. One poll of the load
     // therefore always parks, on every scheduler and platform.
-    state.subsonic_users.seed_accepted_for_test(&["aaa"]);
+    state.subsonic_users.seed_accounts_for_test(&[
+        ("aaa", None),
+        ("alice", None),
+        ("bob", None),
+        ("carol", None),
+        ("dave", None),
+        ("erin", None),
+        ("frank", None),
+        ("grace", None),
+        ("mallory", None),
+    ]);
     let hold = state.subsonic_users.arm_test_hold("aaa", crate::api::model::TestGatePoint::Load);
     // Pre-create an unloaded entry so the handler parks on its load
     // after it captured the username list. Bob and carol have no
@@ -3170,6 +3218,7 @@ async fn play_queue_by_index_without_a_visible_current_omits_index_and_position(
 fn now_playing_expiry_boundaries() {
     use crate::api::model::NowPlayingEntry;
     let entry = NowPlayingEntry {
+        key: "alice".to_string(),
         username: "alice".to_string(),
         track_id: "song".to_string(),
         client: "phone".to_string(),
@@ -3460,9 +3509,7 @@ async fn deleted_owner_playlist_stays_out_of_the_stale_disk_listing_cache() {
         }
         tokio::task::yield_now().await;
     }
-    for index in 0..31 {
-        state.subsonic_users.retire_user(&format!("ghost{index}")).await.expect("retire ghost");
-    }
+    // The ghost owners are not configured accounts, so no listing ever serves them.
     if !finished {
         for _ in 0..100_000 {
             if matches!(scan.as_mut().poll(&mut context), std::task::Poll::Ready(_)) {
@@ -3477,6 +3524,63 @@ async fn deleted_owner_playlist_stays_out_of_the_stale_disk_listing_cache() {
     assert_eq!(payload_of(&body)["playlists"], json!({}), "retired owner playlist must not be served: {body}");
     let (_, body) = call(&state, Method::GET, &format!("/rest/getPlaylist?f=json&id=pl-ghost0&{bob}"), None).await;
     assert_eq!(error_code(&body), 70, "retired owner playlist must answer not found: {body}");
+}
+
+#[tokio::test]
+async fn listings_show_only_configured_accounts() {
+    let dir = tempfile::TempDir::new().expect("temp dir");
+    let (state, fixture) = state_with_fixture_in(Some(dir.path()));
+    let bob = auth_query("bob", "bobpass");
+    let alpha = fixture.track_id("Alpha Song");
+    let users_dir = dir.path().join("subsonic").join("users");
+    std::fs::create_dir_all(&users_dir).expect("users dir");
+    let write_public_playlist = |username: &str, playlist_id: &str| {
+        let stem = hex::encode(blake3::hash(username.as_bytes()).as_bytes());
+        let data = crate::api::model::UserStateData {
+            username: username.to_string(),
+            version: 1,
+            playlists: vec![crate::api::model::PlaylistData {
+                id: playlist_id.to_string(),
+                name: "Mix".to_string(),
+                comment: None,
+                public: true,
+                created_ms: 1,
+                changed_ms: 2,
+                entries: Vec::new(),
+            }],
+            ..Default::default()
+        };
+        std::fs::write(users_dir.join(format!("{stem}.json")), serde_json::to_vec(&data).expect("state json"))
+            .expect("state file");
+    };
+    write_public_playlist("alice", "pl-alice");
+    write_public_playlist("ghost", "pl-ghost");
+
+    // The ghost plays a track while configured; removing the account
+    // must drop the entry and hide its public playlist.
+    state.subsonic_users.seed_accounts_for_test(&[("alice", None), ("bob", None), ("ghost", None)]);
+    state.subsonic_users.set_now_playing(crate::api::model::NowPlayingEntry {
+        key: "ghost".to_string(),
+        username: "ghost".to_string(),
+        track_id: alpha.clone(),
+        client: "phone".to_string(),
+        player_id: 0,
+        started_ms: 1_000_000,
+        expires_at_ms: 4_000_000_000_000,
+        epoch: state.subsonic_users.epoch("ghost"),
+    });
+    assert_eq!(state.subsonic_users.now_playing_entries().len(), 1, "ghost entry lands while configured");
+    state.subsonic_users.seed_accounts_for_test(&[("alice", None), ("bob", None)]);
+
+    let (_, body) = call(&state, Method::GET, &format!("/rest/getPlaylists?f=json&{bob}"), None).await;
+    assert!(body.contains("pl-alice"), "configured owner playlist lists: {body}");
+    assert!(!body.contains("pl-ghost"), "unconfigured owner playlist stays out: {body}");
+    let ghost_file = users_dir.join(format!("{}.json", hex::encode(blake3::hash(b"ghost").as_bytes())));
+    assert!(ghost_file.exists(), "the ghost file stays on disk until orphan cleanup runs");
+    let alice = auth_query("alice", "musicpass");
+    let (_, body) = call(&state, Method::GET, &format!("/rest/getNowPlaying?f=json&{alice}"), None).await;
+    assert!(payload_of(&body)["nowPlaying"].get("entry").is_none(), "unconfigured owner never shows: {body}");
+    assert!(state.subsonic_users.now_playing_entries().is_empty(), "removal dropped the ghost entry");
 }
 
 #[tokio::test]
@@ -4352,7 +4456,7 @@ fn view_test_state(storage: &std::path::Path) -> (Arc<crate::api::model::AppStat
         }
     }
     state.app_config.set_api_proxy(api_proxy).expect("api proxy stays valid");
-    state.subsonic_users.seed_accepted_for_test(&["genreuser", "urluser", "emptyuser"]);
+    state.subsonic_users.seed_accounts_for_test(&[("genreuser", None), ("urluser", None), ("emptyuser", None)]);
 
     let entries = vec![
         view_track("/one/Artist A/Alpha/01 - One.mp3", "One", "Artist A", "Alpha", "Rock", 100, 1),

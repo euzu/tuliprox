@@ -39,6 +39,9 @@ pub struct SubsonicUser {
     pub username: String,
     pub credentials: Arc<ProxyUserCredentials>,
     pub target: Arc<ConfigTarget>,
+    /// Effective music state key of the account, from its music id
+    /// or its username for a legacy account.
+    pub key: String,
     /// Incarnation epoch sampled when the credentials validated.
     /// Handlers commit against this epoch, so work authenticated
     /// before a delete cannot land on a recreated user.
@@ -200,8 +203,9 @@ fn authorize(
         warn!("Subsonic access denied, no target for '{}'", sanitize_sensitive_info(&user.username));
         return Err(SubsonicError::not_authorized());
     };
-    let epoch = state.subsonic_users.epoch(&user.username);
-    Ok(SubsonicUser { username: user.username.clone(), credentials: user, target, epoch })
+    let key = user.music_state_key();
+    let epoch = state.subsonic_users.epoch(&key);
+    Ok(SubsonicUser { username: user.username.clone(), credentials: user, target, key, epoch })
 }
 
 /// The hex token for one secret and salt: md5 of secret followed by salt.

@@ -534,16 +534,11 @@ async fn create_shared_data(
         subsonic_shutdown.clone(),
     )));
 
-    // Startup runs the same acceptance check as a hot reload for
-    // every published user before anyone can authenticate.
-    if let Some(api_proxy) = app_config.api_proxy.load().as_ref() {
-        let candidates: Vec<String> = api_proxy
-            .user
-            .iter()
-            .flat_map(|target| target.credentials.iter().map(|user| user.username.clone()))
-            .collect();
-        app_state.subsonic_users.reconcile_startup_users(&candidates).await;
-    }
+    // Startup syncs the published accounts into the music state
+    // store before anyone can authenticate, then deletes state files
+    // no configured account references.
+    app_state.subsonic_users.sync_from_config(app_config);
+    app_state.subsonic_users.cleanup_orphans().await;
 
     Ok((app_state, lanes.system_binding))
 }

@@ -1265,6 +1265,10 @@ async fn save_config_api_proxy_config(
     // Plans live in plans.yml, so re-inject them (the DTO round-trip drops them).
     let mut stored_api_proxy =
         ApiProxyConfig::from_dto_with_templates(&updated_api_proxy_dto, updated_api_proxy.templates.clone());
+    // The DTO round-trip drops the runtime completeness of the live
+    // list this save was built from; keep it so orphan cleanup stays
+    // off while the user DB users are not part of the published list.
+    stored_api_proxy.accounts_complete = updated_api_proxy.accounts_complete;
     stored_api_proxy.set_plans(stored_plans);
 
     // Validate before persistence: a rejected candidate leaves the
@@ -1282,6 +1286,8 @@ async fn save_config_api_proxy_config(
         return (axum::http::StatusCode::INTERNAL_SERVER_ERROR, axum::Json(json!({"error": err.to_string()})))
             .into_response();
     }
+    app_state.subsonic_users.sync_from_config(&app_state.app_config);
+    app_state.subsonic_users.cleanup_orphans().await;
 
     let updated_revision = match read_file_revision(&api_proxy_file_path).await {
         Ok(revision) => revision,
@@ -4397,7 +4403,7 @@ mod tests {
             ..Default::default()
         };
         app_state.app_config.set_api_proxy(crate::model::ApiProxyConfig::from(&published_dto))?;
-        app_state.subsonic_users.seed_accepted_for_test(&["alice", "bob"]);
+        app_state.subsonic_users.seed_accounts_for_test(&[("alice", None), ("bob", None)]);
         app_state
             .subsonic_users
             .update("bob", |data| {

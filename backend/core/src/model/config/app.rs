@@ -18,7 +18,7 @@ use shared::{
         PROVIDER_CONNECTIONS_EXHAUSTED, USER_ACCOUNT_EXPIRED, USER_CONNECTIONS_EXHAUSTED,
     },
     error::TuliproxError,
-    model::{ClusterFlags, ConfigPaths, GeoIpUnavailablePolicy},
+    model::{ClusterFlags, ConfigPaths, GeoIpUnavailablePolicy, MUSIC_STATE_KEY_PREFIX},
 };
 use std::{
     borrow::Cow,
@@ -91,12 +91,52 @@ impl AppConfig {
     /// Check a candidate without publishing it or changing any runtime
     /// state. Writers call this before they persist anything, so a
     /// rejected candidate leaves files, the user DB and the live config
-    /// untouched. The checks are the duplicate music passwords (with
-    /// the repair rule below) and the target user references of the
-    /// `STRM` and `HDHomeRun` outputs.
+    /// untouched. The checks are usernames with the reserved music
+    /// prefix, the duplicate music passwords (with the repair rule
+    /// below), duplicate music ids, and the target user references
+    /// of the `STRM` and `HDHomeRun` outputs.
     pub fn validate_api_proxy_candidate(&self, candidate: &ApiProxyConfig) -> Result<(), TuliproxError> {
+        Self::check_no_music_prefix_usernames(candidate)?;
         self.check_no_new_duplicate_subsonic_passwords(candidate)?;
+        Self::check_no_duplicate_music_ids(candidate)?;
         self.check_target_user_references(candidate)
+    }
+
+    /// A username with the reserved music prefix would, without a
+    /// music id, key its music state like the account whose music id
+    /// is the rest of the name, so two accounts could share one state.
+    fn check_no_music_prefix_usernames(candidate: &ApiProxyConfig) -> Result<(), TuliproxError> {
+        for target_user in &candidate.user {
+            for user in &target_user.credentials {
+                if user.username.starts_with(MUSIC_STATE_KEY_PREFIX) {
+                    return Err(TuliproxError::Config(format!(
+                        "username '{}' must not start with '{MUSIC_STATE_KEY_PREFIX}'",
+                        user.username
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Two accounts with the same explicit music id would share one
+    /// music state, so a candidate that carries one is a config error.
+    fn check_no_duplicate_music_ids(candidate: &ApiProxyConfig) -> Result<(), TuliproxError> {
+        let mut seen: HashSet<&str> = HashSet::new();
+        for target_user in &candidate.user {
+            for user in &target_user.credentials {
+                let Some(music_id) = user.music_id.as_deref().map(str::trim).filter(|value| !value.is_empty()) else {
+                    continue;
+                };
+                if !seen.insert(music_id) {
+                    return Err(TuliproxError::Config(format!(
+                        "music_id values should be unique: duplicate value for user '{}'",
+                        user.username
+                    )));
+                }
+            }
+        }
+        Ok(())
     }
 
     pub fn set_api_proxy(&self, api_proxy: ApiProxyConfig) -> Result<(), TuliproxError> {
@@ -119,10 +159,32 @@ impl AppConfig {
                  apiKey auth is disabled for the duplicated value until it is fixed"
             );
         }
+        for username in Self::duplicate_music_id_usernames(&api_proxy) {
+            error!(
+                "music_id values should be unique: duplicate value for user '{username}'; \
+                 the accounts share one music state until it is fixed"
+            );
+        }
         self.check_target_user_references(&api_proxy)?;
         self.api_proxy.store(Some(Arc::new(api_proxy)));
         self.apply_target_user_effects();
         Ok(())
+    }
+
+    fn duplicate_music_id_usernames(api_proxy: &ApiProxyConfig) -> Vec<String> {
+        let mut seen: HashSet<&str> = HashSet::new();
+        let mut duplicates = Vec::new();
+        for target_user in &api_proxy.user {
+            for user in &target_user.credentials {
+                let Some(music_id) = user.music_id.as_deref().map(str::trim).filter(|value| !value.is_empty()) else {
+                    continue;
+                };
+                if !seen.insert(music_id) {
+                    duplicates.push(user.username.clone());
+                }
+            }
+        }
+        duplicates
     }
 
     fn duplicate_subsonic_password_usernames(api_proxy: &ApiProxyConfig) -> Vec<String> {
@@ -1137,6 +1199,70 @@ mod tests {
             .expect("startup must tolerate an existing duplicate instead of exiting");
         let published = app_config.api_proxy.load_full().expect("startup publish stores the config");
         assert_eq!(published.user[0].credentials.len(), 2);
+    }
+
+    #[test]
+    fn duplicate_music_id_is_rejected_on_save_but_tolerated_at_startup() {
+        let dto = shared::model::ApiProxyConfigDto {
+            user: vec![shared::model::TargetUserDto {
+                target: "main".to_string(),
+                credentials: vec![
+                    shared::model::ProxyUserCredentialsDto {
+                        username: "alice".to_string(),
+                        password: "alicepass".to_string(),
+                        music_id: Some("shared-id".to_string()),
+                        ..Default::default()
+                    },
+                    shared::model::ProxyUserCredentialsDto {
+                        username: "mallory".to_string(),
+                        password: "mallorypass".to_string(),
+                        music_id: Some(" shared-id ".to_string()),
+                        ..Default::default()
+                    },
+                ],
+            }],
+            ..Default::default()
+        };
+        let duplicate = ApiProxyConfig::from(&dto);
+        let app_config = test_app_config_with_target(target_with_mapping_id("map1"));
+        let err = app_config.set_api_proxy(duplicate.clone()).expect_err("a save must reject the duplicate music id");
+        assert!(err.to_string().contains("music_id"), "{err}");
+        assert!(app_config.api_proxy.load_full().is_none(), "a rejected publish must not go live");
+
+        app_config
+            .set_api_proxy_at_startup(duplicate)
+            .expect("startup tolerates an existing duplicate instead of exiting");
+    }
+
+    #[test]
+    fn music_prefix_username_is_rejected_on_save() {
+        let dto = shared::model::ApiProxyConfigDto {
+            user: vec![shared::model::TargetUserDto {
+                target: "main".to_string(),
+                credentials: vec![
+                    shared::model::ProxyUserCredentialsDto {
+                        username: "alice".to_string(),
+                        password: "alicepass".to_string(),
+                        ..Default::default()
+                    },
+                    shared::model::ProxyUserCredentialsDto {
+                        username: "music:evil".to_string(),
+                        password: "evilpass".to_string(),
+                        ..Default::default()
+                    },
+                ],
+            }],
+            ..Default::default()
+        };
+        let candidate = ApiProxyConfig::from(&dto);
+        let app_config = test_app_config_with_target(target_with_mapping_id("map1"));
+        let err = app_config
+            .validate_api_proxy_candidate(&candidate)
+            .expect_err("candidate validation must reject a music: username");
+        assert_eq!(err.message(), "username 'music:evil' must not start with 'music:'");
+        let err = app_config.set_api_proxy(candidate).expect_err("a save must reject a music: username");
+        assert_eq!(err.message(), "username 'music:evil' must not start with 'music:'");
+        assert!(app_config.api_proxy.load_full().is_none(), "a rejected publish must not go live");
     }
 
     fn strm_target_for_alice() -> Arc<ConfigTarget> {

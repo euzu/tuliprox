@@ -8,7 +8,7 @@ use shared::{
         permission::{Permission, PermissionSet},
         Claims, ClusterFlags, NetworkAccessDto, PlayerFeaturesDto, PlayerRecordingLevel, ProxyType,
         ProxyUserCredentialsDto, ProxyUserStatus, RoleSet, SignInDenyReason, TargetUserDto, UserId, XtreamCluster,
-        CURRENT_PERMISSION_SCHEMA_VERSION,
+        CURRENT_PERMISSION_SCHEMA_VERSION, MUSIC_STATE_KEY_PREFIX,
     },
 };
 use std::{collections::HashMap, sync::Arc};
@@ -243,12 +243,28 @@ pub struct ProxyUserCredentials {
     /// Optional music-only password. When set, the music API accepts
     /// only it; it never grants IPTV access.
     pub subsonic_password: Option<String>,
+    /// Stable per-account id that keys the music user state. None
+    /// keeps the legacy username-derived key.
+    pub music_id: Option<String>,
 }
 
 /// Trims a music password; a blank value counts as unset everywhere,
 /// including values that arrive below the DTO prepare step.
 fn normalize_subsonic_password(value: Option<&String>) -> Option<String> {
     value.map(|raw| raw.as_str().trim()).filter(|trimmed| !trimmed.is_empty()).map(str::to_string)
+}
+
+/// Trims a music id; a blank value counts as unset.
+fn normalize_music_id(value: Option<&String>) -> Option<String> { normalize_subsonic_password(value) }
+
+/// The effective music state key for one username and optional music id:
+/// the namespaced id when set, otherwise the username itself, which
+/// keeps the legacy state file name for existing installs.
+pub fn music_state_key_for(username: &str, music_id: Option<&str>) -> String {
+    match music_id.map(str::trim).filter(|trimmed| !trimmed.is_empty()) {
+        Some(id) => format!("{MUSIC_STATE_KEY_PREFIX}{id}"),
+        None => username.to_string(),
+    }
 }
 
 macros::from_impl!(ProxyUserCredentials);
@@ -290,6 +306,7 @@ impl From<&ProxyUserCredentialsDto> for ProxyUserCredentials {
             player_features: PlayerFeatures::default(),
             raw_player_features: dto.player_features.clone(),
             subsonic_password: normalize_subsonic_password(dto.subsonic_password.as_ref()),
+            music_id: normalize_music_id(dto.music_id.as_ref()),
         }
     }
 }
@@ -320,6 +337,7 @@ impl From<&ProxyUserCredentials> for ProxyUserCredentialsDto {
             filter: instance.filter.clone(),
             player_features: instance.raw_player_features.clone(),
             subsonic_password: normalize_subsonic_password(instance.subsonic_password.as_ref()),
+            music_id: normalize_music_id(instance.music_id.as_ref()),
         }
     }
 }
@@ -483,6 +501,14 @@ impl ProxyUserCredentials {
         self.username.eq(username) && crate::utils::constant_time_eq(self.password.as_bytes(), password.as_bytes())
     }
 
+    /// The trimmed music id, when this account carries one. A blank
+    /// stored value counts as unset.
+    pub fn normalized_music_id(&self) -> Option<String> { normalize_music_id(self.music_id.as_ref()) }
+
+    /// The effective key of this account's music state: the namespaced
+    /// music id when set, otherwise the username (the legacy key).
+    pub fn music_state_key(&self) -> String { music_state_key_for(&self.username, self.music_id.as_deref()) }
+
     #[inline]
     pub fn has_permissions(&self, app_config: &AppConfig) -> bool {
         self.permission_denied_reason(app_config).is_none()
@@ -613,6 +639,39 @@ mod tests {
         ] {
             assert_eq!(SignInDenyReason::from(&deny), expected, "{deny:?}");
         }
+    }
+
+    #[test]
+    fn music_state_key_uses_id_when_set_and_username_otherwise() {
+        let legacy_dto = ProxyUserCredentialsDto { username: "alice".to_string(), ..Default::default() };
+        let legacy = ProxyUserCredentials::from(&legacy_dto);
+        assert_eq!(legacy.music_state_key(), "alice");
+        assert_eq!(legacy.normalized_music_id(), None);
+
+        let with_id_dto = ProxyUserCredentialsDto {
+            username: "alice".to_string(),
+            music_id: Some("  abc123  ".to_string()),
+            ..Default::default()
+        };
+        let with_id = ProxyUserCredentials::from(&with_id_dto);
+        assert_eq!(with_id.normalized_music_id().as_deref(), Some("abc123"));
+        assert_eq!(with_id.music_state_key(), "music:abc123");
+
+        let blank_dto = ProxyUserCredentialsDto {
+            username: "bob".to_string(),
+            music_id: Some("   ".to_string()),
+            ..Default::default()
+        };
+        let blank = ProxyUserCredentials::from(&blank_dto);
+        assert_eq!(blank.music_state_key(), "bob");
+
+        assert_eq!(music_state_key_for("carol", Some("id-1")), "music:id-1");
+        assert_eq!(music_state_key_for("carol", None), "carol");
+
+        let dto = ProxyUserCredentialsDto::from(&with_id);
+        assert_eq!(dto.music_id.as_deref(), Some("abc123"));
+        let back = ProxyUserCredentials::from(&dto);
+        assert_eq!(back.music_state_key(), "music:abc123");
     }
 
     #[test]
