@@ -70,9 +70,16 @@ fn required_param<'a>(req: &'a SubsonicRequest, name: &str) -> SubsonicResult<&'
     req.params.get(name).ok_or_else(|| SubsonicError::missing_parameter(name))
 }
 
-/// The stored state of the requesting user.
-pub(super) async fn own_snapshot(req: &SubsonicRequest, name: &str) -> SubsonicResult<UserStateData> {
-    req.state.subsonic_users.snapshot(name).await.map_err(store_error)
+/// The stored state of the requesting user, only for the
+/// incarnation that authenticated. A recreated account under the
+/// same name answers not authorized instead of its private state.
+pub(super) async fn own_snapshot(req: &SubsonicRequest) -> SubsonicResult<UserStateData> {
+    let Some(user) = &req.user else { return Err(SubsonicError::not_authorized()) };
+    match req.state.subsonic_users.read_if_epoch(&user.username, user.epoch, Clone::clone).await {
+        Ok(Some(data)) => Ok(data),
+        Ok(None) => Err(SubsonicError::not_authorized()),
+        Err(err) => Err(store_error(err)),
+    }
 }
 
 fn iso_ms(ms: i64) -> Option<String> { iso_utc(ms.div_euclid(1000)) }
@@ -184,8 +191,10 @@ async fn all_user_states(req: &SubsonicRequest) -> Vec<(String, UserStateData)> 
     }
     for (name, data) in store.disk_snapshots_cached().await {
         // The listing cache can hold an owner that retired after the
-        // scan. Drop it here, at use time.
-        if store.is_tombstoned_or_pending(&name) {
+        // scan. Drop it here, at use time. An owner loaded since the
+        // scan keeps its in-memory state authoritative over the
+        // cached disk copy, like in playlist_owner below.
+        if store.is_tombstoned_or_pending(&name) || store.is_loaded(&name) {
             continue;
         }
         if seen.insert(name.clone()) {
@@ -299,11 +308,18 @@ pub async fn get_playlists(req: SubsonicRequest) -> SubsonicResult<Value> {
             return Err(SubsonicError::not_authorized());
         }
     }
-    let mut playlists = Vec::new();
+    // The own state loads epoch-checked first, so a state read
+    // error fails this call instead of silently dropping the own
+    // playlists. Other owners contribute public playlists only.
+    let own = own_snapshot(&req).await?;
+    let mut playlists: Vec<PlaylistWire> =
+        own.playlists.iter().map(|playlist| playlist_wire(&req.view, playlist, &name)).collect();
     for (owner, data) in all_user_states(&req).await {
-        let own = owner == name;
+        if owner == name {
+            continue;
+        }
         for playlist in &data.playlists {
-            if own || playlist.public {
+            if playlist.public {
                 playlists.push(playlist_wire(&req.view, playlist, &owner));
             }
         }
@@ -314,7 +330,7 @@ pub async fn get_playlists(req: SubsonicRequest) -> SubsonicResult<Value> {
 pub async fn get_playlist(req: SubsonicRequest) -> SubsonicResult<Value> {
     let name = username(&req)?;
     let id = required_param(&req, "id")?;
-    let ann_data = own_snapshot(&req, &name).await?;
+    let ann_data = own_snapshot(&req).await?;
     if let Some(playlist) = ann_data.playlists.iter().find(|playlist| playlist.id == id) {
         return payload(PlaylistPayload { playlist: playlist_with_songs(&req.view, playlist, &name, &ann_data) });
     }
@@ -353,20 +369,22 @@ pub async fn create_playlist(req: SubsonicRequest) -> SubsonicResult<Value> {
                 }
                 playlist.entries.clone_from(&song_ids);
                 playlist.changed_ms = now;
-                Ok(())
+                // The answer snapshot comes from inside the commit,
+                // so no second read can miss or cross incarnations.
+                Ok((playlist.clone(), data.clone()))
             })
             .await;
-        if let Err(UserStateError::NotFound) = replaced {
-            if playlist_owner(&req, &playlist_id).await.is_some() {
-                return Err(SubsonicError::not_authorized());
+        let (playlist, data) = match replaced {
+            Ok(pair) => pair,
+            Err(UserStateError::NotFound) => {
+                if playlist_owner(&req, &playlist_id).await.is_some() {
+                    return Err(SubsonicError::not_authorized());
+                }
+                return Err(SubsonicError::not_found());
             }
-            return Err(SubsonicError::not_found());
-        }
-        replaced.map_err(store_error)?;
-        let data = own_snapshot(&req, &name).await?;
-        let playlist =
-            data.playlists.iter().find(|playlist| playlist.id == playlist_id).ok_or_else(SubsonicError::not_found)?;
-        return payload(PlaylistPayload { playlist: playlist_with_songs(&req.view, playlist, &name, &data) });
+            Err(err) => return Err(store_error(err)),
+        };
+        return payload(PlaylistPayload { playlist: playlist_with_songs(&req.view, &playlist, &name, &data) });
     }
     let playlist_name = req
         .params
@@ -383,20 +401,20 @@ pub async fn create_playlist(req: SubsonicRequest) -> SubsonicResult<Value> {
         changed_ms: now,
         entries: song_ids,
     };
-    let playlist_id = playlist.id.clone();
-    req.state
+    let (created, data) = req
+        .state
         .subsonic_users
         .update_if_epoch(&name, epoch, |data| {
             ensure_playlist_room(data.playlists.len())?;
             ensure_playlist_entries(playlist.entries.len())?;
             data.playlists.push(playlist.clone());
-            Ok(())
+            // The answer snapshot comes from inside the commit, so
+            // no second read can miss or cross incarnations.
+            Ok((playlist.clone(), data.clone()))
         })
         .await
         .map_err(store_error)?;
-    let data = own_snapshot(&req, &name).await?;
-    let created = data.playlists.iter().find(|item| item.id == playlist_id).ok_or_else(SubsonicError::not_found)?;
-    payload(PlaylistPayload { playlist: playlist_with_songs(&req.view, created, &name, &data) })
+    payload(PlaylistPayload { playlist: playlist_with_songs(&req.view, &created, &name, &data) })
 }
 
 fn parse_bool(value: &str, name: &str) -> SubsonicResult<bool> {
@@ -612,9 +630,8 @@ struct StarredBody {
 }
 
 pub async fn get_starred(req: SubsonicRequest) -> SubsonicResult<Value> {
-    let name = username(&req)?;
     let folder_id = folder_filter(&req)?;
-    let data = own_snapshot(&req, &name).await?;
+    let data = own_snapshot(&req).await?;
     let mut artists = Vec::new();
     let mut albums = Vec::new();
     let mut songs = Vec::new();
@@ -660,9 +677,8 @@ struct Starred2Body {
 }
 
 pub async fn get_starred2(req: SubsonicRequest) -> SubsonicResult<Value> {
-    let name = username(&req)?;
     let folder_id = folder_filter(&req)?;
-    let data = own_snapshot(&req, &name).await?;
+    let data = own_snapshot(&req).await?;
     let mut artists = Vec::new();
     let mut albums = Vec::new();
     let mut songs = Vec::new();
@@ -705,16 +721,16 @@ pub async fn set_rating(req: SubsonicRequest) -> SubsonicResult<Value> {
     if !(0..=5).contains(&rating) {
         return Err(SubsonicError::generic("invalid parameter 'rating': expected integer between 0 and 5"));
     }
-    if !req.entity_visible(&id) && !req.view.dir_visible(&id) {
-        let data = own_snapshot(&req, &name).await?;
-        if !data.playlists.iter().any(|playlist| playlist.id == id) {
-            return Err(SubsonicError::not_found());
-        }
-    }
+    // The playlist check runs inside the commit, so a delete that
+    // lands before the commit cannot leave an orphaned rating.
+    let is_catalog_entity = req.entity_visible(&id) || req.view.dir_visible(&id);
     let epoch = auth_epoch(&req)?;
     req.state
         .subsonic_users
         .update_if_epoch(&name, epoch, |data| {
+            if !is_catalog_entity && !data.playlists.iter().any(|playlist| playlist.id == id) {
+                return Err(UserStateError::NotFound);
+            }
             if rating == 0 {
                 data.ratings.remove(&id);
             } else {
@@ -848,30 +864,25 @@ struct NowPlayingWire {
 }
 
 pub async fn get_now_playing(req: SubsonicRequest) -> SubsonicResult<Value> {
+    // Annotations are the requesting user own state, never the
+    // playing user state. Entries still show only for the current
+    // incarnation of the playing user.
+    let viewer = own_snapshot(&req).await?;
     let now = now_ms();
-    let mut snapshots: std::collections::HashMap<(String, u64), Option<UserStateData>> =
-        std::collections::HashMap::new();
     let mut entries = Vec::new();
     for entry in req.state.subsonic_users.now_playing_entries() {
-        if entry.epoch != req.state.subsonic_users.epoch(&entry.username) {
+        if entry.epoch != req.state.subsonic_users.epoch(&entry.username)
+            || req.state.subsonic_users.is_tombstoned_or_pending(&entry.username)
+        {
             continue;
         }
         let Some(track) = req.view.track_by_id(&entry.track_id) else { continue };
         if !now_playing_live(&entry, track.duration_secs, now) {
             continue;
         }
-        let key = (entry.username.clone(), entry.epoch);
-        if !snapshots.contains_key(&key) {
-            // Annotations load only for the entry incarnation. A
-            // mismatch or an unloadable state drops the entry.
-            let loaded = req.state.subsonic_users.read_if_epoch(&entry.username, entry.epoch, Clone::clone).await;
-            let data = loaded.unwrap_or_default();
-            snapshots.insert(key.clone(), data);
-        }
-        let Some(Some(data)) = snapshots.get(&key) else { continue };
         let minutes_ago = (now - entry.started_ms).div_euclid(60_000).max(0);
         entries.push(NowPlayingWire {
-            child: track_child_view(&req.view, track, Some(&track_annotations(data, track))),
+            child: track_child_view(&req.view, track, Some(&track_annotations(&viewer, track))),
             username: entry.username.clone(),
             minutes_ago,
             player_id: entry.player_id,
@@ -1063,7 +1074,7 @@ pub async fn save_play_queue_by_index(req: SubsonicRequest) -> SubsonicResult<Va
 
 pub async fn get_play_queue(req: SubsonicRequest) -> SubsonicResult<Value> {
     let name = username(&req)?;
-    let data = own_snapshot(&req, &name).await?;
+    let data = own_snapshot(&req).await?;
     let queue = &data.play_queue;
     let entries = queue_children(&req.view, queue, &data);
     let current = queue.current.clone().filter(|current| entries.iter().any(|entry| &entry.id == current));
@@ -1084,7 +1095,7 @@ pub async fn get_play_queue(req: SubsonicRequest) -> SubsonicResult<Value> {
 
 pub async fn get_play_queue_by_index(req: SubsonicRequest) -> SubsonicResult<Value> {
     let name = username(&req)?;
-    let data = own_snapshot(&req, &name).await?;
+    let data = own_snapshot(&req).await?;
     let queue = &data.play_queue;
     let current_index = visible_current_index(&req.view, queue);
     payload(PlayQueueByIndexPayload {
@@ -1125,7 +1136,7 @@ struct BookmarksBody {
 
 pub async fn get_bookmarks(req: SubsonicRequest) -> SubsonicResult<Value> {
     let name = username(&req)?;
-    let data = own_snapshot(&req, &name).await?;
+    let data = own_snapshot(&req).await?;
     let mut bookmarks: Vec<(&String, &BookmarkData)> = data.bookmarks.iter().collect();
     bookmarks.sort_by(|a, b| a.1.created_ms.cmp(&b.1.created_ms).then_with(|| a.0.cmp(b.0)));
     let mut wires = Vec::new();

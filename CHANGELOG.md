@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+- **Subsonic read endpoints fence the authenticated account incarnation and keep private annotations private.**
+  A request that authenticated before an account was deleted and recreated under the same username now answers
+  not authorized (error 50) on the read endpoints as well, instead of serving the recreated account's playlists,
+  bookmarks, play queue, stars or ratings; `getPlaylists` also fails when the caller's own state file cannot be
+  read instead of silently omitting the caller's playlists. `getNowPlaying` entries now carry the requesting
+  user's own stars, ratings and play counts, never the playing user's. A playlist listing never serves a cached
+  disk copy of an owner whose state loaded in memory since that copy was scanned, so a playlist made private or
+  deleted in memory stays hidden. A custom rejection video served because a user's connections are exhausted
+  keeps its video content type, cache control and body on `stream` and `download`, instead of being saved as the
+  requested audio file. `setRating` for a playlist id checks the playlist inside the same write as the rating.
+  A track file replaced by a directory or a fifo now answers like an unknown id on `stream` and `download` and
+  never blocks or reaches ffmpeg, matching `HEAD`.
+
 - **Library scans keep disc-named roots, shared paths, and sidecar rules exact.** A scan directory named like
   a disc folder (for example `disk1`) no longer resolves album folders and folder covers above the directory,
   so two such directories no longer share one embedded-cover entry. A movie rebuilt from a stored music or

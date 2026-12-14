@@ -477,8 +477,18 @@ async fn local_stream_response_inner(
 
     let path = PathBuf::from(pli.url.strip_prefix("file://").unwrap_or(&pli.url));
 
-    let Ok(mut file) = tokio::fs::File::open(&path).await else { return StatusCode::NOT_FOUND.into_response() };
+    // O_NONBLOCK keeps a fifo that replaced the file from blocking
+    // the open; the kind check on the opened handle rejects it and
+    // directories before any byte streams.
+    let mut open_options = tokio::fs::OpenOptions::new();
+    open_options.read(true);
+    #[cfg(unix)]
+    open_options.custom_flags(libc::O_NONBLOCK);
+    let Ok(mut file) = open_options.open(&path).await else { return StatusCode::NOT_FOUND.into_response() };
     let Ok(opened_metadata) = file.metadata().await else { return internal_server_error!() };
+    if !opened_metadata.is_file() {
+        return StatusCode::NOT_FOUND.into_response();
+    }
 
     // Canonicalize and validate the path
     let canonical = match tokio::fs::canonicalize(&path).await {

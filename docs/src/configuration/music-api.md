@@ -68,7 +68,8 @@ status as an unknown id on the binary routes. Write endpoints store nothing for 
 invisible entries on output without deleting them: the starred lists, `getPlaylists` (song counts and durations count
 visible tracks only), `getPlaylist`, the play queues (the current entry and its index follow the shown entries) and
 `getBookmarks`. A public playlist of another user is filtered by the viewer's target, and `getNowPlaying` shows only
-entries whose track is visible to the viewer. Hidden entries stay stored and reappear unchanged when the target
+entries whose track is visible to the viewer; the stars, ratings and play counts on those entries are always the
+viewer's own, never the playing user's. Hidden entries stay stored and reappear unchanged when the target
 carries the tracks again, for example after a filter change and the next target run.
 
 One protocol limit applies to `updatePlaylist`: its `songIndexToRemove` values count the entries as currently
@@ -398,7 +399,10 @@ user starts with empty state; the next flush then writes a fresh file instead of
 read errors fail the request and leave the file untouched.
 
 When an account is deleted, its state file is deleted too, and a later account with the same username starts with
-empty state. A password change or a move to another target keeps the state.
+empty state. A password change or a move to another target keeps the state. A request that authenticated before
+the deletion answers not authorized (error 50) when it resumes afterwards, on reads and writes alike, and never
+sees the recreated account's state. A track file replaced on disk by a directory or a fifo answers like an
+unknown id on `stream` and `download`, as it already did on `HEAD`.
 
 ## Scrobbling
 

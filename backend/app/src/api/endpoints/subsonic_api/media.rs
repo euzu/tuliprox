@@ -39,7 +39,7 @@ use bytes::Bytes;
 use futures::StreamExt;
 use log::warn;
 use shared::{
-    model::{InputType, PlaylistItemType, StreamChannel, UserConnectionPermission},
+    model::{InputType, PlaylistItemType, StreamChannel, UserConnectionPermission, HEADER_TULIPROX_FALLBACK},
     utils::sanitize_sensitive_info,
 };
 use std::{
@@ -210,7 +210,12 @@ async fn stream_file(req: SubsonicRequest, download: bool) -> SubsonicResult<Res
             // process runs ffmpeg -version.
             let available = req.state.app_config.is_ffmpeg_available().await;
             match stream_plan_with_availability(&track, &stream_params(&req), transcoding_enabled, available) {
-                StreamPlan::Transcode(plan) => Ok(serve_transcoded(&req, &track, &user, &plan, &checked_path).await),
+                StreamPlan::Transcode(plan) => {
+                    // ffmpeg must never open a fifo or a directory
+                    // that replaced the track file.
+                    checked_track_file(&req.state, &track.path).await.ok_or_else(SubsonicError::not_found)?;
+                    Ok(serve_transcoded(&req, &track, &user, &plan, &checked_path).await)
+                }
                 StreamPlan::Raw => Ok(serve_track_file(&req, &track, &user, false, &serve_path).await),
             }
         }
@@ -455,7 +460,11 @@ async fn serve_track_file(
     )
     .await
     .into_response();
-    if matches!(response.status(), StatusCode::OK | StatusCode::PARTIAL_CONTENT) {
+    // A custom rejection video answers 200 as well; its headers
+    // stay untouched so clients never save it as the track file.
+    if matches!(response.status(), StatusCode::OK | StatusCode::PARTIAL_CONTENT)
+        && !response.headers().contains_key(HEADER_TULIPROX_FALLBACK)
+    {
         response.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static(COVER_CACHE_CONTROL));
         if !track.content_type.is_empty() {
             if let Ok(value) = HeaderValue::from_str(&track.content_type) {

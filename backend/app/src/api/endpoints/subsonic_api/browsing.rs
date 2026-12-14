@@ -15,7 +15,7 @@ use super::{
     user::{album_annotations, artist_annotations, id_annotations, track_annotations},
     SubsonicRequest,
 };
-use crate::api::model::UserStateData;
+use crate::api::model::{UserStateData, UserStateError};
 use serde::Serialize;
 use serde_json::Value;
 use tuliprox_library::library::music_index::{AlbumListQuery, AlbumListType, SearchQuery};
@@ -73,15 +73,21 @@ pub(super) fn folder_filter(req: &SubsonicRequest) -> SubsonicResult<Option<u32>
 fn seed() -> u64 { fastrand::u64(..) }
 
 /// The requesting user state, empty for a request without a user.
+/// Only the incarnation that authenticated reads its state, so a
+/// recreated account under the same name answers not authorized.
 /// A state file that cannot load answers with a fixed generic
 /// message, so a browsing call never treats an unreadable file as
 /// an empty state and never leaks the server file path.
 async fn user_data(req: &SubsonicRequest) -> SubsonicResult<UserStateData> {
     match &req.user {
-        Some(user) => req.state.subsonic_users.snapshot(&user.username).await.map_err(|err| {
-            log::warn!("Subsonic user state load failed for '{}': {err}", user.username);
-            SubsonicError::generic("Internal server error")
-        }),
+        Some(user) => match req.state.subsonic_users.read_if_epoch(&user.username, user.epoch, Clone::clone).await {
+            Ok(Some(data)) => Ok(data),
+            Ok(None) | Err(UserStateError::Stale | UserStateError::Retired) => Err(SubsonicError::not_authorized()),
+            Err(err) => {
+                log::warn!("Subsonic user state load failed for '{}': {err}", user.username);
+                Err(SubsonicError::generic("Internal server error"))
+            }
+        },
         None => Ok(UserStateData::default()),
     }
 }

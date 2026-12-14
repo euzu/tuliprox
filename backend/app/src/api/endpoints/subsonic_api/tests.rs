@@ -2714,7 +2714,16 @@ async fn now_playing_annotations_stay_with_the_entry_incarnation() {
     let (_, body) = call(&state, Method::GET, &format!("/rest/getNowPlaying?f=json&{bob}"), None).await;
     let entry = payload_of(&body)["nowPlaying"]["entry"][0].clone();
     assert_eq!(entry["id"], alpha);
-    assert_eq!(entry["userRating"], 5);
+    assert!(entry.get("userRating").is_none(), "bob must not see alice rating: {entry}");
+    assert!(entry.get("playCount").is_none(), "bob must not see alice play count: {entry}");
+    let (_, body) = call(&state, Method::GET, &format!("/rest/setRating?f=json&id={alpha}&rating=3&{bob}"), None).await;
+    assert_eq!(status_field(&body), "ok", "{body}");
+    let (_, body) = call(&state, Method::GET, &format!("/rest/getNowPlaying?f=json&{bob}"), None).await;
+    let entry = payload_of(&body)["nowPlaying"]["entry"][0].clone();
+    assert_eq!(entry["userRating"], 3, "bob sees his own rating on the entry: {entry}");
+    let (_, body) = call(&state, Method::GET, &format!("/rest/getNowPlaying?f=json&{auth}"), None).await;
+    let entry = payload_of(&body)["nowPlaying"]["entry"][0].clone();
+    assert_eq!(entry["userRating"], 5, "alice sees her own rating on her entry: {entry}");
 
     state.subsonic_users.retire_user("alice").await.expect("retire alice");
     state.subsonic_users.prepare_new_user("alice").await.expect("recreate alice");
@@ -2727,6 +2736,211 @@ async fn now_playing_annotations_stay_with_the_entry_incarnation() {
     assert_eq!(entries.as_array().expect("entries array").len(), 1);
     assert_eq!(entries[0]["id"], beta);
     assert!(entries[0].get("userRating").is_none(), "recreated annotations must not leak: {entries}");
+}
+
+#[tokio::test]
+async fn stale_epoch_reads_do_not_leak_recreated_user_state() {
+    let dir = tempfile::TempDir::new().expect("temp dir");
+    let (state, fixture) = state_with_fixture_in(Some(dir.path()));
+    let auth = auth_query("alice", "musicpass");
+    let alpha = fixture.track_id("Alpha Song");
+    let config = state.app_config.config.load().subsonic.clone().expect("subsonic config");
+    let query = format!("u=alice&t={}&s={SALT}&v=1.16.1&c=tester", token("musicpass", SALT));
+    let params = super::params::SubsonicParams::from_query_and_body(Some(&query), None);
+    let auth_user =
+        super::auth::authenticate(&state, &params, "127.0.0.1", &config, super::auth::AuthKind::Authenticated)
+            .expect("alice authenticates");
+    state.subsonic_users.retire_user("alice").await.expect("retire alice");
+    state.subsonic_users.prepare_new_user("alice").await.expect("recreate alice");
+    // The recreated alice stores private state through fresh sign-ins.
+    for uri in [
+        format!("/rest/setRating?f=json&id={alpha}&rating=5&{auth}"),
+        format!("/rest/star?f=json&id={alpha}&{auth}"),
+        format!("/rest/createBookmark?f=json&id={alpha}&position=10&{auth}"),
+        format!("/rest/savePlayQueue?f=json&id={alpha}&current={alpha}&{auth}"),
+    ] {
+        let (_, body) = call(&state, Method::GET, &uri, None).await;
+        assert_eq!(status_field(&body), "ok", "{body}");
+    }
+    let (_, body) =
+        call(&state, Method::GET, &format!("/rest/createPlaylist?f=json&name=NewPrivate&songId={alpha}&{auth}"), None)
+            .await;
+    assert_eq!(status_field(&body), "ok", "{body}");
+    let new_playlist = payload_of(&body)["playlist"]["id"].as_str().expect("new playlist id").to_string();
+    let addr: std::net::SocketAddr = "127.0.0.1:12345".parse().expect("socket addr");
+    let make_request = |extra: &str| {
+        let index = state.music_index.load();
+        let view = crate::api::model::MusicView::build(
+            Arc::clone(&index),
+            Arc::new(crate::api::model::TargetMusicSet::new([alpha.clone()])),
+        );
+        let full = format!("{query}&{extra}");
+        super::SubsonicRequest {
+            index,
+            view,
+            state: Arc::clone(&state),
+            params: super::params::SubsonicParams::from_query_and_body(Some(&full), None),
+            user: Some(auth_user.clone()),
+            headers: HeaderMap::new(),
+            fingerprint: crate::auth::Fingerprint::from_headers_and_addr(&HeaderMap::new(), addr),
+            method: Method::GET,
+        }
+    };
+    // Reads authenticated before the recreation must not serve the
+    // recreated user state.
+    let err = super::user::get_playlists(make_request("")).await.expect_err("stale getPlaylists must fail");
+    assert_eq!(err.code, 50, "stale getPlaylists code");
+    let err = super::user::get_playlist(make_request(&format!("id={new_playlist}")))
+        .await
+        .expect_err("stale getPlaylist must fail");
+    assert_eq!(err.code, 50, "stale getPlaylist code");
+    let err = super::user::get_bookmarks(make_request("")).await.expect_err("stale getBookmarks must fail");
+    assert_eq!(err.code, 50, "stale getBookmarks code");
+    let err = super::user::get_play_queue(make_request("")).await.expect_err("stale getPlayQueue must fail");
+    assert_eq!(err.code, 50, "stale getPlayQueue code");
+    let err = super::user::get_starred(make_request("")).await.expect_err("stale getStarred must fail");
+    assert_eq!(err.code, 50, "stale getStarred code");
+    let err = super::user::get_starred2(make_request("")).await.expect_err("stale getStarred2 must fail");
+    assert_eq!(err.code, 50, "stale getStarred2 code");
+    let err =
+        super::browsing::get_song(make_request(&format!("id={alpha}"))).await.expect_err("stale getSong must fail");
+    assert_eq!(err.code, 50, "stale getSong code");
+}
+
+#[tokio::test]
+async fn get_playlists_propagates_own_state_io_error() {
+    let dir = tempfile::TempDir::new().expect("temp dir");
+    let (state, _fixture) = state_with_fixture_in(Some(dir.path()));
+    let stem = hex::encode(blake3::hash(b"alice").as_bytes());
+    let path = dir.path().join("subsonic").join("users").join(format!("{stem}.json"));
+    std::fs::create_dir_all(&path).expect("state path is a directory");
+    let auth = auth_query("alice", "musicpass");
+    let (_, body) = call(&state, Method::GET, &format!("/rest/getPlaylists?f=json&{auth}"), None).await;
+    assert_eq!(status_field(&body), "failed", "own state io error must fail the call: {body}");
+    assert_eq!(error_code(&body), 0, "own state io error code: {body}");
+}
+
+#[tokio::test]
+async fn get_playlists_disk_pass_skips_owner_loaded_mid_call() {
+    use std::{
+        future::Future,
+        task::{Context, Poll},
+    };
+    let dir = tempfile::TempDir::new().expect("temp dir");
+    let (state, fixture) = state_with_fixture_in(Some(dir.path()));
+    let alpha = fixture.track_id("Alpha Song");
+    // Seed bob with one public playlist through a separate store, so
+    // the fixture store has no bob entry yet.
+    let seed_dir = dir.path().to_path_buf();
+    let seed_store = crate::api::model::SubsonicUserState::new(move || seed_dir.clone());
+    seed_store
+        .update("bob", |data| {
+            data.username = "bob".to_string();
+            data.playlists.push(crate::api::model::PlaylistData {
+                id: "pl-bob".to_string(),
+                name: "BobPublic".to_string(),
+                comment: None,
+                public: true,
+                created_ms: 1,
+                changed_ms: 1,
+                entries: vec![alpha.clone()],
+            });
+            Ok(())
+        })
+        .await
+        .expect("seed bob");
+    seed_store.flush_user("bob").await.expect("flush bob");
+    drop(seed_store);
+    let primed = state.subsonic_users.disk_snapshots_cached().await;
+    assert!(
+        primed.iter().any(|(name, data)| name == "bob" && data.playlists.iter().any(|playlist| playlist.public)),
+        "primed listing holds bob public copy: {primed:?}"
+    );
+    assert!(!state.subsonic_users.is_loaded("bob"), "bob is not loaded in the fixture store");
+    // Pre-create an unloaded entry so the handler parks on its load
+    // after it captured the username list.
+    let waker = std::task::Waker::noop();
+    let mut cx = Context::from_waker(waker);
+    {
+        let mut pending = std::pin::pin!(state.subsonic_users.snapshot("aaa"));
+        assert!(matches!(pending.as_mut().poll(&mut cx), Poll::Pending), "aaa load parks");
+    }
+    let config = state.app_config.config.load().subsonic.clone().expect("subsonic config");
+    let query = format!("u=alice&t={}&s={SALT}&v=1.16.1&c=tester", token("musicpass", SALT));
+    let params = super::params::SubsonicParams::from_query_and_body(Some(&query), None);
+    let auth_user =
+        super::auth::authenticate(&state, &params, "127.0.0.1", &config, super::auth::AuthKind::Authenticated)
+            .expect("alice authenticates");
+    let index = state.music_index.load();
+    let view = crate::api::model::MusicView::build(
+        Arc::clone(&index),
+        Arc::new(crate::api::model::TargetMusicSet::new([alpha.clone()])),
+    );
+    let addr: std::net::SocketAddr = "127.0.0.1:12345".parse().expect("socket addr");
+    let request = super::SubsonicRequest {
+        index,
+        view,
+        state: Arc::clone(&state),
+        params: super::params::SubsonicParams::from_query_and_body(Some(&query), None),
+        user: Some(auth_user),
+        headers: HeaderMap::new(),
+        fingerprint: crate::auth::Fingerprint::from_headers_and_addr(&HeaderMap::new(), addr),
+        method: Method::GET,
+    };
+    let mut pending = std::pin::pin!(super::user::get_playlists(request));
+    assert!(matches!(pending.as_mut().poll(&mut cx), Poll::Pending), "handler parks on the first load");
+    // Bob loads and marks the playlist private in memory. The disk
+    // listing cache still holds the public copy and the flush is
+    // debounced, so the disk copy stays public meanwhile.
+    state
+        .subsonic_users
+        .update("bob", |data| {
+            assert!(data.playlists.iter().any(|playlist| playlist.id == "pl-bob" && playlist.public));
+            for playlist in &mut data.playlists {
+                if playlist.id == "pl-bob" {
+                    playlist.public = false;
+                }
+            }
+            Ok(())
+        })
+        .await
+        .expect("bob marks playlist private");
+    assert!(state.subsonic_users.is_loaded("bob"), "bob is loaded now");
+    let mut completed = None;
+    for _ in 0..1000 {
+        if let Poll::Ready(result) = pending.as_mut().poll(&mut cx) {
+            completed = Some(result);
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    let body = completed.expect("handler completes").expect("getPlaylists answers");
+    let listed = body["playlists"]["playlist"].as_array().cloned().unwrap_or_default();
+    assert!(
+        !listed.iter().any(|playlist| playlist["id"] == "pl-bob"),
+        "stale disk copy must not list the now private playlist: {body}"
+    );
+}
+
+#[tokio::test]
+async fn set_rating_rejects_playlist_deleted_before_the_call() {
+    let dir = tempfile::TempDir::new().expect("temp dir");
+    let (state, fixture) = state_with_fixture_in(Some(dir.path()));
+    let auth = auth_query("alice", "musicpass");
+    let alpha = fixture.track_id("Alpha Song");
+    let (_, body) =
+        call(&state, Method::GET, &format!("/rest/createPlaylist?f=json&name=Temp&songId={alpha}&{auth}"), None).await;
+    assert_eq!(status_field(&body), "ok", "{body}");
+    let playlist_id = payload_of(&body)["playlist"]["id"].as_str().expect("playlist id").to_string();
+    let (_, body) =
+        call(&state, Method::GET, &format!("/rest/deletePlaylist?f=json&id={playlist_id}&{auth}"), None).await;
+    assert_eq!(status_field(&body), "ok", "{body}");
+    let (_, body) =
+        call(&state, Method::GET, &format!("/rest/setRating?f=json&id={playlist_id}&rating=5&{auth}"), None).await;
+    assert_eq!(status_field(&body), "failed", "rating a deleted playlist must fail: {body}");
+    assert_eq!(error_code(&body), 70, "rating a deleted playlist code: {body}");
+    let data = state.subsonic_users.snapshot("alice").await.expect("snapshot");
+    assert!(!data.ratings.contains_key(playlist_id.as_str()), "no orphan rating stored: {data:?}");
 }
 
 #[tokio::test]
@@ -3252,6 +3466,162 @@ async fn head_stream_does_not_evict_at_connection_limit() {
     assert_eq!(connections_after, connections_before);
     let bytes = axum::body::to_bytes(held.into_body(), 1_000_000).await.expect("held body reads");
     assert_eq!(bytes.as_ref(), SONG_BYTES);
+}
+
+#[tokio::test]
+async fn download_exhausted_fallback_keeps_video_headers() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let (state, media) = media_state(temp.path());
+    let mut alice = user("alice", "alicepass", Some("musicpass"), true);
+    alice.max_connections = 1;
+    let dto = ApiProxyConfigDto {
+        user: vec![TargetUserDto { target: "main".to_string(), credentials: vec![alice] }],
+        ..Default::default()
+    };
+    let mut api_proxy = ApiProxyConfig::from(&dto);
+    for target_user in &mut api_proxy.user {
+        for credentials in &mut target_user.credentials {
+            Arc::make_mut(credentials).resolve_plan(&std::collections::HashMap::new());
+        }
+    }
+    state.app_config.api_proxy.store(Some(Arc::new(api_proxy)));
+    {
+        let mut config = (*state.app_config.config.load_full()).clone();
+        config.custom_stream_response_enabled = true;
+        state.app_config.config.store(Arc::new(config));
+    }
+    let mut ts_packet = vec![0_u8; 188];
+    ts_packet[0] = 0x47;
+    let buffer = crate::api::model::TransportStreamBuffer::new(ts_packet.clone());
+    state.app_config.custom_stream_response.store(Some(Arc::new(crate::model::CustomStreamResponse {
+        channel_unavailable: None,
+        user_connections_exhausted: Some(buffer),
+        provider_connections_exhausted: None,
+        low_priority_preempted: None,
+        user_account_expired: None,
+        panel_api_provisioning: None,
+        hls_session_or_lease_expired: None,
+        maintenance: None,
+        panel_api_provisioning_hls_segments: Vec::new(),
+    })));
+    let auth = auth_query("alice", "musicpass");
+    let first = media.fixture.track_id("Song One");
+    let second = media.fixture.track_id("Second Song");
+    let held = router(&state)
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!("/rest/stream?id={first}&{auth}"))
+                .body(Body::empty())
+                .expect("request builds"),
+        )
+        .await
+        .expect("router answers");
+    assert_eq!(held.status(), StatusCode::OK);
+    let (_, connections_before) = state.active_users.active_users_and_connections().await;
+    assert_eq!(connections_before, 1);
+    let fallback = router(&state)
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!("/rest/download?id={second}&{auth}"))
+                .body(Body::empty())
+                .expect("request builds"),
+        )
+        .await
+        .expect("router answers");
+    assert_eq!(fallback.status(), StatusCode::OK);
+    let headers = fallback.headers().clone();
+    assert_eq!(
+        header_text(&headers, shared::model::HEADER_TULIPROX_FALLBACK).as_deref(),
+        Some("user_connections_exhausted"),
+        "fallback marker stays: {headers:?}"
+    );
+    assert_eq!(
+        header_text(&headers, "content-type").as_deref(),
+        Some("video/mp2t"),
+        "fallback video type stays: {headers:?}"
+    );
+    assert_eq!(
+        header_text(&headers, "cache-control").as_deref(),
+        Some("no-store"),
+        "fallback cache stays: {headers:?}"
+    );
+    assert!(
+        header_text(&headers, "content-disposition").is_none(),
+        "no attachment disposition on fallback: {headers:?}"
+    );
+    drop(fallback);
+    let bytes = axum::body::to_bytes(held.into_body(), 1_000_000).await.expect("held body reads");
+    assert_eq!(bytes.as_ref(), SONG_BYTES);
+}
+
+#[tokio::test]
+async fn raw_stream_on_directory_answers_not_found() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let (state, media) = media_state(temp.path());
+    let second_path = media.album_dir.join("02 - Second.mp3");
+    std::fs::remove_file(&second_path).expect("remove second file");
+    std::fs::create_dir(&second_path).expect("second path is a directory");
+    let auth = auth_query("alice", "musicpass");
+    let second = media.fixture.track_id("Second Song");
+    let response = router(&state)
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!("/rest/stream?f=json&id={second}&{auth}"))
+                .body(Body::empty())
+                .expect("request builds"),
+        )
+        .await
+        .expect("router answers");
+    assert_eq!(response.status(), StatusCode::NOT_FOUND, "a directory is not a track file");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn raw_stream_on_fifo_answers_not_found_without_blocking() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let (state, media) = media_state(temp.path());
+    let second_path = media.album_dir.join("02 - Second.mp3");
+    std::fs::remove_file(&second_path).expect("remove second file");
+    let made = std::process::Command::new("mkfifo").arg(&second_path).status().expect("mkfifo runs");
+    assert!(made.success(), "mkfifo succeeds");
+    let auth = auth_query("alice", "musicpass");
+    let second = media.fixture.track_id("Second Song");
+    let request = Request::builder()
+        .method(Method::GET)
+        .uri(format!("/rest/stream?f=json&id={second}&{auth}"))
+        .body(Body::empty())
+        .expect("request builds");
+    let response = tokio::time::timeout(std::time::Duration::from_secs(5), router(&state).oneshot(request))
+        .await
+        .expect("fifo stream answers within 5s instead of blocking")
+        .expect("router answers");
+    assert_eq!(response.status(), StatusCode::NOT_FOUND, "a fifo is not a track file");
+}
+
+#[tokio::test]
+async fn transcoded_stream_on_directory_answers_not_found() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let (state, media) = media_state(temp.path());
+    if !media.ffmpeg {
+        return;
+    }
+    let second_path = media.album_dir.join("02 - Second.mp3");
+    std::fs::remove_file(&second_path).expect("remove second file");
+    std::fs::create_dir(&second_path).expect("second path is a directory");
+    let auth = auth_query("alice", "musicpass");
+    let second = media.fixture.track_id("Second Song");
+    let (status, headers, body) =
+        call_parts(&state, Method::GET, &format!("/rest/stream?f=json&id={second}&format=opus&{auth}"), &[]).await;
+    let text = String::from_utf8_lossy(&body).into_owned();
+    assert_ne!(
+        header_text(&headers, "content-type").as_deref(),
+        Some("audio/ogg"),
+        "a directory never transcodes: status {status} headers {headers:?} body {text}"
+    );
+    assert_eq!(error_code(&text), 70, "transcoded directory code: {text}");
 }
 
 fn duplicate_music_password_proxy() -> ApiProxyConfig {
