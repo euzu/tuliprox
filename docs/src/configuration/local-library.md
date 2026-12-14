@@ -301,7 +301,7 @@ of its scan directory. Two rules keep scans simple when something changes or fai
   are still added, a readable file whose kind changed writes under a new id beside the stored row (the next
   clean scan retires the old row when the old kind is no longer protected; allowed but unconsumed kinds stay
   protected), and movie and track files of the same kind that the scan read successfully
-  still update. The next scan with complete listings applies all removals.
+  still update. The next scan with complete listings applies removals for rows that are no longer protected.
 
 Deleting the first episode of a series keeps the series with its remaining episodes under the same id.
 

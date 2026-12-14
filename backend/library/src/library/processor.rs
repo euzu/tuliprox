@@ -75,8 +75,10 @@ use uuid::Uuid;
 /// count and the incomplete-root set per group. Every superseded delete
 /// attempt lands in `superseded_attempted`, so the orphan cleanup does
 /// not retry it in the same scan. A deferred series group that holds
-/// a new or changed episode adds one to `deferred_incomplete_groups`,
-/// which the scan drains into its error count per group.
+/// a new or changed episode, or a stored episode the scan did not
+/// discover in a consumed, unfrozen root, adds one to
+/// `deferred_incomplete_groups`, which the scan drains into its error
+/// count per group.
 #[derive(Debug, Default)]
 struct ScanUuidClaims {
     claimed: HashSet<String>,
@@ -602,21 +604,27 @@ impl LibraryProcessor {
         // A root with any failed listing below it is frozen for this
         // scan: no removals, merges, rekeys or series rewrites below
         // it. The failure counts as a scan error and is logged once
-        // per failed path below.
+        // per failed path below. Only a failure of an ordinary root
+        // freezes ordinary rows: a failed Recording root reports an
+        // error but leaves an ordinary root on a shared path unfrozen.
+        let failed_root_indexes: HashSet<usize> = failed_paths.iter().map(|(index, _)| *index).collect();
         let frozen_roots: Vec<PathBuf> = self
             .config
             .scan_directories
             .iter()
-            .map(|directory| PathBuf::from(&directory.path))
-            .filter(|root| failed_paths.iter().any(|failed| failed == root || failed.starts_with(root)))
+            .enumerate()
+            .filter(|(index, directory)| {
+                directory.content_type != LibraryContentType::Recording && failed_root_indexes.contains(index)
+            })
+            .map(|(_, directory)| PathBuf::from(&directory.path))
             .collect();
         let mut seen_failed: std::collections::HashSet<&Path> = std::collections::HashSet::new();
-        for failed in &failed_paths {
+        for (_, failed) in &failed_paths {
             if seen_failed.insert(failed.as_path()) {
                 warn!("Library discovery failed for {}; catalog entries below it are kept", failed.display());
             }
         }
-        result.errors += frozen_roots.len();
+        result.errors += failed_root_indexes.len();
 
         // Classification fingerprints per root. A changed fingerprint
         // marks the root for reclassification in this scan: every
@@ -707,6 +715,8 @@ impl LibraryProcessor {
         };
         let mut processed_paths: HashSet<String> = HashSet::new();
         let shared_series_owners = shared_series_owner_uuids(&media_groups, &path_owners);
+        let discovery_paths: HashSet<String> =
+            media_groups.iter().flat_map(|group| group_file_paths(group)).map(std::borrow::ToOwned::to_owned).collect();
         for group in &media_groups {
             let paths = group_file_paths(group);
             let confirmed_before = uuid_claims.confirmed.len();
@@ -723,6 +733,7 @@ impl LibraryProcessor {
                     &path_owners,
                     &shared_series_owners,
                     &reclassify_paths,
+                    &discovery_paths,
                 )
                 .await
             {
@@ -914,6 +925,32 @@ impl LibraryProcessor {
         }
         let music = matches!(&entry.metadata, MediaMetadata::Music(_));
         self.path_unconsumed(Path::new(&entry.file_path), music)
+    }
+
+    /// Whether a deferred series group holds a stored file-backed
+    /// episode that no group in this scan discovered, below a root
+    /// this scan consumes and did not freeze. The deferred row keeps
+    /// the episode as stored, so the scan reads incomplete.
+    fn deferred_group_has_missing_episode(
+        &self,
+        owner_rows: &[&MetadataCacheEntry],
+        discovery_paths: &HashSet<String>,
+        frozen_roots: &[PathBuf],
+        force_rescan: bool,
+    ) -> bool {
+        owner_rows
+            .iter()
+            .filter_map(|owner| match &owner.metadata {
+                MediaMetadata::Series(series) => series.episodes.as_ref(),
+                MediaMetadata::Movie(_) | MediaMetadata::Music(_) => None,
+            })
+            .flatten()
+            .filter(|episode| !episode.file_path.is_empty())
+            .any(|episode| {
+                !discovery_paths.contains(&episode.file_path)
+                    && !path_under_any_root(&episode.file_path, frozen_roots)
+                    && (force_rescan || !self.path_unconsumed(Path::new(&episode.file_path), false))
+            })
     }
 
     /// Whether a stored row's kind is consumed for its path in
@@ -1117,6 +1154,7 @@ impl LibraryProcessor {
         path_owners: &PathOwnerIndex<'_>,
         shared_series_owners: &HashSet<String>,
         reclassify_roots: &[PathBuf],
+        discovery_paths: &HashSet<String>,
     ) -> Result<ProcessAction, LibraryProcessError> {
         match group {
             MediaGroup::Movie { .. } => {
@@ -1149,6 +1187,7 @@ impl LibraryProcessor {
                     frozen_roots,
                     claims,
                     reclassify_roots,
+                    discovery_paths,
                 )
                 .await
             }
@@ -1668,6 +1707,7 @@ impl LibraryProcessor {
         frozen_roots: &[PathBuf],
         claims: &mut ScanUuidClaims,
         reclassify_roots: &[PathBuf],
+        discovery_paths: &HashSet<String>,
     ) -> Result<ProcessAction, LibraryProcessError> {
         let MediaGroup::Series { show_key, episodes } = group else {
             return Err(LibraryProcessError::Resolve(format!("Expected series to resolve but got {group}")));
@@ -1721,7 +1761,9 @@ impl LibraryProcessor {
             for owner in &owner_rows {
                 claims.deferred.insert(owner.uuid.clone());
             }
-            if deferred_group_has_new_or_changed_episode(episodes, &owner_rows) {
+            if deferred_group_has_new_or_changed_episode(episodes, &owner_rows)
+                || self.deferred_group_has_missing_episode(&owner_rows, discovery_paths, frozen_roots, force_rescan)
+            {
                 claims.deferred_incomplete_groups += 1;
             }
             return Ok(ProcessAction::Unchanged);
@@ -3491,6 +3533,60 @@ mod tests {
         let result = empty.scan(false).await.expect("empty-root scan");
         assert_eq!((result.files_scanned, result.files_removed, result.errors), (0, 2, 0));
         assert!(empty.get_all_entries().await.unwrap().is_empty());
+    }
+
+    /// A failed Recording root below an ordinary root reports an error
+    /// but does not freeze the ordinary root, so a deleted ordinary
+    /// file still prunes in the same scan.
+    #[tokio::test]
+    async fn failed_recording_root_does_not_freeze_ordinary_root() {
+        let storage = tempfile::tempdir().unwrap();
+        let base = tempfile::tempdir().unwrap();
+        let media = base.path().join("media");
+        let dvr = media.join("dvr");
+        tokio::fs::create_dir_all(&dvr).await.unwrap();
+        let movie = media.join("Some Movie.mkv");
+        tokio::fs::write(&movie, b"fake video").await.unwrap();
+        let make = || {
+            LibraryProcessor::new(
+                LibraryConfig::from(&LibraryConfigDto {
+                    enabled: true,
+                    supported_vod_extensions: vec!["mkv".to_string()],
+                    supported_audio_extensions: vec!["mp3".to_string()],
+                    scan_directories: vec![
+                        LibraryScanDirectoryDto {
+                            path: media.to_string_lossy().into_owned(),
+                            name: "media".to_string(),
+                            content_type: LibraryContentType::Auto,
+                            ..LibraryScanDirectoryDto::default()
+                        },
+                        LibraryScanDirectoryDto {
+                            path: dvr.to_string_lossy().into_owned(),
+                            name: "dvr".to_string(),
+                            content_type: LibraryContentType::Recording,
+                            ..LibraryScanDirectoryDto::default()
+                        },
+                    ],
+                    metadata: shared::model::LibraryMetadataConfigDto {
+                        fallback_to_filename: true,
+                        ..Default::default()
+                    },
+                    ..LibraryConfigDto::default()
+                }),
+                None,
+                reqwest::Client::new(),
+                storage.path().to_str().unwrap(),
+            )
+        };
+
+        let first = make();
+        assert_eq!(first.scan(false).await.expect("initial scan").files_added, 1);
+
+        tokio::fs::remove_file(&movie).await.unwrap();
+        tokio::fs::remove_dir_all(&dvr).await.unwrap();
+        let result = make().scan(false).await.expect("scan with failed recording root");
+        assert_eq!((result.files_removed, result.errors), (1, 1));
+        assert!(make().get_all_entries().await.unwrap().is_empty());
     }
 
     #[cfg(unix)]

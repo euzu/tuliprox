@@ -357,14 +357,16 @@ pub(super) enum ScanCompleteness {
 }
 
 /// Discovery result of one scan. `failed_paths` holds every path whose
-/// listing or entry read failed in best-effort mode: absence below
-/// such a path is unknown, not deleted files, so the processor keeps
-/// the catalog rows below them. `files_skipped` counts media files
-/// whose path is not valid UTF-8; they get no catalog row.
+/// listing or entry read failed in best-effort mode, tagged with the
+/// index of the scan directory that discovered it: absence below such
+/// a path is unknown, not deleted files, so the processor keeps the
+/// catalog rows below a failed ordinary directory. `files_skipped`
+/// counts media files whose path is not valid UTF-8; they get no
+/// catalog row.
 #[derive(Default)]
 pub(super) struct ScanOutcome {
     pub(super) files: Vec<ScannedMediaFile>,
-    pub(super) failed_paths: Vec<PathBuf>,
+    pub(super) failed_paths: Vec<(usize, PathBuf)>,
     pub(super) files_skipped: usize,
 }
 
@@ -414,9 +416,8 @@ impl LibraryScanner {
         }
 
         let mut tagged_files: Vec<(usize, ScannedMediaFile)> = Vec::new();
-        let mut failed_paths: Vec<PathBuf> = Vec::new();
+        let mut failed_paths: Vec<(usize, PathBuf)> = Vec::new();
         let mut skipped_paths: HashSet<PathBuf> = HashSet::new();
-        let mut files_skipped: usize = 0;
 
         // A directory without a consuming input is not scanned; the
         // processor keeps its catalog entries untouched. The skipped
@@ -462,10 +463,9 @@ impl LibraryScanner {
             }
 
             info!("Scanning directory: {}", scan_dir.path);
-            match self.scan_directory(scan_dir, completeness, consumption, &mut skipped_paths).await {
+            match self.scan_directory(index, scan_dir, completeness, consumption, &mut skipped_paths).await {
                 Ok(outcome) => {
                     info!("Found {} media files in {}", outcome.files.len(), scan_dir.path);
-                    files_skipped += outcome.files_skipped;
                     tagged_files.extend(outcome.files.into_iter().map(|file| (index, file)));
                     failed_paths.extend(outcome.failed_paths);
                 }
@@ -474,19 +474,23 @@ impl LibraryScanner {
                     if completeness == ScanCompleteness::Complete {
                         return Err(err);
                     }
-                    failed_paths.push(PathBuf::from(&scan_dir.path));
+                    failed_paths.push((index, PathBuf::from(&scan_dir.path)));
                 }
             }
         }
 
         let all_files = deduplicate_discoveries(tagged_files, &self.config.scan_directories);
         info!("Total media files found: {}", all_files.len());
-        Ok(ScanOutcome { files: all_files, failed_paths, files_skipped })
+        // The shared skipped set holds the final count, including paths
+        // a root counted before its listing failed. Root errors stay
+        // separate in failed_paths.
+        Ok(ScanOutcome { files: all_files, failed_paths, files_skipped: skipped_paths.len() })
     }
 
     // Recursively scans a single directory for media files
     async fn scan_directory(
         &self,
+        index: usize,
         scan_directory: &LibraryScanDirectory,
         completeness: ScanCompleteness,
         consumption: DirectoryConsumption,
@@ -497,8 +501,11 @@ impl LibraryScanner {
 
         if completeness == ScanCompleteness::BestEffort && !fs::try_exists(path).await.unwrap_or(false) {
             warn!("Directory does not exist or is not readable: {}", scan_directory.path);
-            failed_paths.push(path.to_path_buf());
-            return Ok(ScanOutcome { files: Vec::new(), failed_paths, files_skipped: 0 });
+            return Ok(ScanOutcome {
+                files: Vec::new(),
+                failed_paths: vec![(index, path.to_path_buf())],
+                files_skipped: 0,
+            });
         }
 
         let dir_metadata = fs::metadata(path).await?;
@@ -507,8 +514,11 @@ impl LibraryScanner {
                 return Err(io::Error::other("Library scan root is not a directory"));
             }
             warn!("Path is not a directory: {}", scan_directory.path);
-            failed_paths.push(path.to_path_buf());
-            return Ok(ScanOutcome { files: Vec::new(), failed_paths, files_skipped: 0 });
+            return Ok(ScanOutcome {
+                files: Vec::new(),
+                failed_paths: vec![(index, path.to_path_buf())],
+                files_skipped: 0,
+            });
         }
 
         // Directory cycles are only possible through symlinks.
@@ -519,8 +529,11 @@ impl LibraryScanner {
             {
                 visited_dirs.insert(canonical_root);
             } else {
-                failed_paths.push(path.to_path_buf());
-                return Ok(ScanOutcome { files: Vec::new(), failed_paths, files_skipped: 0 });
+                return Ok(ScanOutcome {
+                    files: Vec::new(),
+                    failed_paths: vec![(index, path.to_path_buf())],
+                    files_skipped: 0,
+                });
             }
         }
 
@@ -537,6 +550,7 @@ impl LibraryScanner {
             completeness,
         )
         .await?;
+        let failed_paths = failed_paths.into_iter().map(|failed| (index, failed)).collect();
         Ok(ScanOutcome { files, failed_paths, files_skipped: skipped_paths.len() - skipped_before })
     }
 
@@ -595,6 +609,17 @@ impl LibraryScanner {
                 if metadata.is_dir() {
                     if scan_directory.recursive {
                         if scan_directory.follow_symlinks {
+                            // A non-UTF-8 directory path gets no catalog
+                            // rows below it, so it must not claim its
+                            // canonical target as visited either: a
+                            // representable path to the same directory
+                            // still scans.
+                            if entry_path.to_str().is_none() {
+                                if skipped_paths.insert(entry_path.clone()) {
+                                    warn!("Skipping directory with non-UTF-8 path: {}", entry_path.display());
+                                }
+                                continue;
+                            }
                             let Some(canonical_dir) = tolerate(
                                 fs::canonicalize(&entry_path).await,
                                 "canonicalize directory",
@@ -1294,7 +1319,7 @@ mod tests {
                 scanner.scan_all_with_completeness(ScanCompleteness::BestEffort).await.expect("best effort");
             assert_eq!(best_effort.files.len(), 1);
             assert_eq!(best_effort.files[0].file_path, real_file.to_string_lossy().to_string());
-            assert_eq!(best_effort.failed_paths, vec![dangling]);
+            assert_eq!(best_effort.failed_paths, vec![(0, dangling)]);
 
             // Complete fails on dangling symlink
             let complete_result = scanner.scan_all_with_completeness(ScanCompleteness::Complete).await;
@@ -1378,6 +1403,78 @@ mod tests {
                 1,
                 "expected one lossy warning for {lossy_path}, got {matching_warnings:?}"
             );
+        }
+
+        /// A scan root whose listing fails does not lose the skipped
+        /// count from the other roots, and the root error stays
+        /// separate from the skipped paths.
+        #[tokio::test]
+        async fn test_failed_root_listing_keeps_skipped_count() {
+            use std::{
+                ffi::OsStr,
+                os::unix::{ffi::OsStrExt, fs::PermissionsExt},
+            };
+
+            let temp = tempdir().expect("tempdir");
+            let good_root = temp.path().join("good");
+            let bad_root = temp.path().join("bad");
+            tokio::fs::create_dir_all(&good_root).await.expect("create good root");
+            tokio::fs::create_dir_all(&bad_root).await.expect("create bad root");
+            let valid_file = good_root.join("good.mp4");
+            tokio::fs::write(&valid_file, b"good").await.expect("write valid");
+            tokio::fs::write(good_root.join(OsStr::from_bytes(b"bad-\xff-name.mp4")), b"bad")
+                .await
+                .expect("write invalid");
+            tokio::fs::set_permissions(&bad_root, std::fs::Permissions::from_mode(0o000))
+                .await
+                .expect("chmod bad root");
+            if std::fs::read_dir(&bad_root).is_ok() {
+                // Permitted to read anyway (for example as root): nothing to prove.
+                tokio::fs::set_permissions(&bad_root, std::fs::Permissions::from_mode(0o755))
+                    .await
+                    .expect("restore bad root");
+                return;
+            }
+
+            let scanner = LibraryScanner::new(test_library_config(vec![
+                scan_dir(&good_root, false, false),
+                scan_dir(&bad_root, false, false),
+            ]));
+            let outcome =
+                scanner.scan_all_with_completeness(ScanCompleteness::BestEffort).await.expect("best effort scan");
+            tokio::fs::set_permissions(&bad_root, std::fs::Permissions::from_mode(0o755))
+                .await
+                .expect("restore bad root");
+
+            assert_eq!(outcome.files_skipped, 1);
+            assert_eq!(outcome.failed_paths, vec![(1, bad_root.clone())]);
+            assert_eq!(outcome.files.len(), 1);
+            assert_eq!(outcome.files[0].file_path, valid_file.to_str().unwrap());
+        }
+
+        /// A non-UTF-8 directory alias sorted first does not claim the
+        /// canonical directory: the representable path is still scanned.
+        #[tokio::test]
+        async fn test_non_utf8_symlink_alias_does_not_claim_canonical_dir() {
+            use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+
+            let temp = tempdir().expect("tempdir");
+            let root_dir = temp.path().join("root");
+            let real_dir = root_dir.join("z_real");
+            tokio::fs::create_dir_all(&real_dir).await.expect("create real dir");
+            let movie = real_dir.join("movie.mp4");
+            tokio::fs::write(&movie, b"content").await.expect("write movie");
+            let alias = root_dir.join(OsStr::from_bytes(b"a-\xff"));
+            symlink(&real_dir, &alias).expect("create alias");
+
+            let scanner = LibraryScanner::new(test_library_config(vec![scan_dir(&root_dir, true, true)]));
+            let outcome =
+                scanner.scan_all_with_completeness(ScanCompleteness::BestEffort).await.expect("best effort scan");
+
+            assert_eq!(outcome.files_skipped, 1);
+            assert_eq!(outcome.failed_paths.len(), 0);
+            assert_eq!(outcome.files.len(), 1);
+            assert_eq!(outcome.files[0].path, movie);
         }
     }
 }
