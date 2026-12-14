@@ -375,6 +375,9 @@ pub enum TestGatePoint {
     /// In the pending-delete retry, after the files went away and
     /// before the delete finishes.
     BeforeRetryFinish,
+    /// In the api-proxy reload, after the added users are prepared
+    /// and before the new config is published.
+    BeforePublish,
 }
 
 /// A test hold on one user at one gate point. The call that reaches
@@ -424,7 +427,7 @@ impl SubsonicUserState {
     /// A store over files below the directory the provider returns at
     /// creation time. Later answers of the provider do not move it.
     pub fn new(storage_dir: impl Fn() -> PathBuf + Send + Sync + 'static) -> Self {
-        Self {
+        let store = Self {
             storage_dir: storage_dir(),
             users: Mutex::new(HashMap::new()),
             now_playing: Mutex::new(Vec::new()),
@@ -442,7 +445,9 @@ impl SubsonicUserState {
             lastfm_attempts: AtomicU64::new(u64::try_from(now_ms()).unwrap_or(0)),
             #[cfg(test)]
             test_load_hold: Mutex::new(None),
-        }
+        };
+        store.seed_pending_cleanups();
+        store
     }
 
     /// A store bound to the storage directory of the config at
@@ -467,6 +472,7 @@ impl SubsonicUserState {
             #[cfg(test)]
             test_load_hold: Mutex::new(None),
         };
+        store.seed_pending_cleanups();
         Arc::new(store)
     }
 
@@ -588,11 +594,73 @@ impl SubsonicUserState {
         }
     }
 
+    /// Writes the durable pending-cleanup marker of one user. The
+    /// marker holds the username next to the state file, so a
+    /// restarted store can keep blocking the name until the cleanup
+    /// succeeds. The in-memory tombstone and pending delete land
+    /// before this write, so a failed marker write still blocks
+    /// reads in this process.
+    async fn write_pending_cleanup_marker(&self, username: &str) -> Result<(), UserStateError> {
+        let marker = pending_cleanup_path_for(&self.user_path(username));
+        if let Some(parent) = marker.parent() {
+            tokio::fs::create_dir_all(parent).await.map_err(|err| {
+                UserStateError::Io(format!("could not create user state dir {}: {err}", parent.display()))
+            })?;
+        }
+        write_file_atomic_owner_only(&marker, username.as_bytes()).await.map_err(|err| {
+            UserStateError::Io(format!("could not write pending cleanup marker {}: {err}", marker.display()))
+        })?;
+        Ok(())
+    }
+
+    /// Finishes or re-blocks every pending cleanup whose marker
+    /// survived a restart. Runs at store creation, before the store
+    /// serves anyone: a cleanup that succeeds now removes the stale
+    /// files and the marker, a still-blocked one seeds the tombstone
+    /// and pending delete that keep the username unreadable until a
+    /// later disk scan retries it.
+    fn seed_pending_cleanups(&self) {
+        let dir = self.storage_dir.join("subsonic").join("users");
+        let Ok(entries) = std::fs::read_dir(&dir) else { return };
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let Some(state_name) = name.strip_suffix(".pending-cleanup") else { continue };
+            let marker_path = entry.path();
+            let username = std::fs::read_to_string(&marker_path)
+                .map_or_else(|_| String::new(), |content| content.trim().to_string());
+            if username.is_empty() {
+                log::warn!(
+                    "pending cleanup marker {} without a username; its state file stays untouched",
+                    marker_path.display()
+                );
+                continue;
+            }
+            let state_path = dir.join(state_name);
+            if cleanup_state_files_sync(&state_path) {
+                match std::fs::remove_file(&marker_path) {
+                    Err(err) if err.kind() != std::io::ErrorKind::NotFound => {
+                        log::warn!("could not delete pending cleanup marker {}: {err}", marker_path.display());
+                    }
+                    _ => {}
+                }
+            } else {
+                log::warn!(
+                    "music state cleanup of added user {username} is still blocked; the user stays blocked until it succeeds"
+                );
+                lock(&self.tombstones).insert(username.clone());
+                let generation = self.next_pending_generation();
+                lock(&self.pending_deletes).insert(username, PendingDelete { lift_tombstone: true, generation });
+            }
+        }
+    }
+
     /// Starts one user with empty music state. Any state files of an
     /// earlier account with the same name go first; only then do the
-    /// pending delete and the tombstone clear. A failure keeps both
-    /// and records the delete for the next disk scan, which lifts
-    /// the tombstone once the files are gone.
+    /// pending delete and the tombstone clear. A durable marker
+    /// lands before the deletion, so a failure keeps the name
+    /// blocked across a restart as well. A failure keeps the
+    /// tombstone, the marker and the pending delete for the next
+    /// disk scan, which lifts the tombstone once the files are gone.
     pub async fn prepare_new_user(&self, username: &str) -> Result<(), UserStateError> {
         lock(&self.tombstones).insert(username.to_string());
         let generation = self.next_pending_generation();
@@ -605,6 +673,7 @@ impl SubsonicUserState {
         let path = self.user_path(username);
         lock(&self.disk_cache).remove(&path);
         self.invalidate_disk_listing();
+        self.write_pending_cleanup_marker(username).await?;
         self.delete_state_files(username, entry.as_ref()).await?;
         self.finish_pending_delete(username, true, entry.as_ref(), generation);
         Ok(())
@@ -648,7 +717,7 @@ impl SubsonicUserState {
     /// Parks the caller at an armed test gate for this user and
     /// point. Without an armed hold this returns at once.
     #[cfg(test)]
-    async fn test_gate(&self, username: &str, point: TestGatePoint) {
+    pub(crate) async fn test_gate(&self, username: &str, point: TestGatePoint) {
         let hold = {
             let armed = lock(&self.test_load_hold);
             armed.as_ref().filter(|hold| hold.username == username && hold.point == point).map(Arc::clone)
@@ -1181,12 +1250,55 @@ fn commit_version(data: &mut UserStateData, entry: &UserEntry) {
     }
 }
 
+/// The pending-cleanup marker path of one state file. The marker
+/// sits next to the state file, named after it plus the suffix.
+fn pending_cleanup_path_for(state_path: &std::path::Path) -> PathBuf {
+    let mut marker = state_path.as_os_str().to_owned();
+    marker.push(".pending-cleanup");
+    PathBuf::from(marker)
+}
+
+/// The synchronous variant used at store creation for one seeded
+/// marker: removes the state file and its sidecars.
+/// A missing file counts as deleted; a non-regular file or a
+/// failed removal reports false, so the user stays blocked.
+fn cleanup_state_files_sync(path: &std::path::Path) -> bool {
+    let mut removed = true;
+    match std::fs::metadata(path) {
+        Ok(metadata) if metadata.is_file() => {
+            if std::fs::remove_file(path).is_err() {
+                removed = false;
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Ok(_) | Err(_) => removed = false,
+    }
+    if let (Some(parent), Some(file_name)) = (path.parent(), path.file_name()) {
+        let prefix = file_name.to_string_lossy().into_owned();
+        if let Ok(entries) = std::fs::read_dir(parent) {
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if name.starts_with(&prefix)
+                    && (name.contains(".corrupt-") || name.contains(".retired-"))
+                    && std::fs::remove_file(entry.path()).is_err()
+                {
+                    removed = false;
+                }
+            }
+        }
+    }
+    removed
+}
+
 /// Deletes the state file of one user and every sidecar entry in
 /// the same directory: corrupt sidecars and renamed-aside leftovers
 /// of older builds. A missing file counts as deleted. A
 /// non-regular file at a matching name fails, so a blocked path
 /// stays pending instead of looking deleted. Every match is
-/// attempted; the first failure comes back as the error.
+/// attempted; the first failure comes back as the error. The
+/// pending-cleanup marker goes last and only after every file
+/// deletion succeeded, so a crash in between keeps the marker and
+/// the next startup retries instead of losing the block.
 async fn delete_user_state_files(path: &std::path::Path) -> Result<(), UserStateError> {
     let mut first_error: Option<UserStateError> = None;
     match tokio::fs::metadata(path).await {
@@ -1222,6 +1334,17 @@ async fn delete_user_state_files(path: &std::path::Path) -> Result<(), UserState
         Err(err) => {
             if first_error.is_none() {
                 first_error = Some(err);
+            }
+        }
+    }
+    if first_error.is_none() {
+        let marker = pending_cleanup_path_for(path);
+        if let Err(err) = tokio::fs::remove_file(&marker).await {
+            if err.kind() != std::io::ErrorKind::NotFound {
+                first_error = Some(UserStateError::Io(format!(
+                    "could not delete pending cleanup marker {}: {err}",
+                    marker.display()
+                )));
             }
         }
     }
@@ -2349,6 +2472,39 @@ mod tests {
         assert!(!store.is_pending_delete("alice"), "scan success clears the pending delete");
         let fresh = store.snapshot("alice").await.expect("prepared user loads after scan");
         assert!(fresh.starred.is_empty(), "prepared user starts empty");
+    }
+
+    #[tokio::test]
+    async fn prepare_failure_keeps_the_user_blocked_across_a_restart() {
+        let dir = TempDir::new().expect("temp dir");
+        let path = user_file(dir.path(), "alice");
+        std::fs::create_dir_all(&path).expect("blocking directory");
+        let store = test_store(dir.path());
+        let failed = store.prepare_new_user("alice").await;
+        assert!(matches!(failed, Err(UserStateError::Io(_))), "blocked prepare fails: {failed:?}");
+        let marker = super::pending_cleanup_path_for(&path);
+        assert!(marker.exists(), "failed prepare leaves a durable marker");
+        drop(store);
+
+        // A restarted store blocks the name while cleanup is blocked.
+        let restarted = test_store(dir.path());
+        assert!(restarted.snapshot("alice").await.is_err(), "restarted store refuses the stale state");
+        drop(restarted);
+
+        // Once unblocked, the next store finishes the cleanup at creation.
+        std::fs::remove_dir(&path).expect("remove blocking directory");
+        let stale = UserStateData {
+            username: "alice".to_string(),
+            version: 9,
+            starred: std::collections::HashMap::from([("song-old".to_string(), 100)]),
+            ..UserStateData::default()
+        };
+        std::fs::write(&path, serde_json::to_vec(&stale).expect("stale json")).expect("stale file");
+        let restarted = test_store(dir.path());
+        assert!(!marker.exists(), "startup cleanup removes the marker");
+        assert!(!path.exists(), "startup cleanup removes the stale file");
+        let fresh = restarted.snapshot("alice").await.expect("prepared user loads");
+        assert!(fresh.starred.is_empty(), "prepared user inherits no stale stars");
     }
 
     #[tokio::test]

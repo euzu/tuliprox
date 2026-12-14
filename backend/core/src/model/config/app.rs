@@ -174,16 +174,22 @@ impl AppConfig {
             .as_ref()
             .map_or_else(HashMap::new, |live| Self::duplicate_subsonic_password_groups(live));
         for (password, usernames) in &candidate_groups {
-            if let Some(live_usernames) = live_groups.get(password) {
-                let mut live_sorted = live_usernames.clone();
-                live_sorted.sort();
-                if usernames.iter().all(|name| live_sorted.binary_search(name).is_ok()) {
-                    continue;
+            let offender = match live_groups.get(password) {
+                Some(live_usernames) => {
+                    let mut live_sorted = live_usernames.clone();
+                    live_sorted.sort();
+                    // Name the member that newly joins the live group.
+                    // No such member means the edit only retains or
+                    // shrinks the group, which stays allowed.
+                    match usernames.iter().find(|name| live_sorted.binary_search(name).is_err()) {
+                        Some(joiner) => joiner,
+                        None => continue,
+                    }
                 }
-            }
+                None => &usernames[1],
+            };
             return Err(TuliproxError::Config(format!(
-                "subsonic_password values should be unique: duplicate value for user '{}'",
-                usernames[1]
+                "subsonic_password values should be unique: duplicate value for user '{offender}'"
             )));
         }
         Ok(())
@@ -1214,7 +1220,7 @@ mod tests {
             ("bob", Some("musicpass")),
         ]);
         let err = app_config.set_api_proxy(new_collision).expect_err("a new collision must fail");
-        assert!(err.to_string().contains("subsonic_password"), "{err}");
+        assert!(err.to_string().contains("duplicate value for user 'bob'"), "the joining user is named, got: {err}");
         assert_eq!(live_usernames(&app_config).len(), 2, "rejected candidate must not go live");
 
         let repaired = api_proxy_with_users(&[("alice", Some("musicpass")), ("mallory", Some("otherpass"))]);
@@ -1249,7 +1255,7 @@ mod tests {
             ("dave", Some("sharedpass")),
         ]);
         let err = app_config.set_api_proxy(joined).expect_err("a new member joining the group must fail");
-        assert!(err.to_string().contains("subsonic_password"), "{err}");
+        assert!(err.to_string().contains("duplicate value for user 'dave'"), "the joining user is named, got: {err}");
         assert_eq!(live_usernames(&app_config), vec!["alice", "bob"]);
     }
 }

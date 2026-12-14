@@ -405,6 +405,11 @@ the deletion answers not authorized (error 50) when it resumes afterwards, on re
 sees the recreated account's state. A track file replaced on disk by a directory or a fifo answers like an
 unknown id on `stream` and `download`, as it already did on `HEAD`.
 
+If clearing the stale state of an added account fails, the api-proxy reload (and a new-account save) fails
+before the account is published: the previous config stays live and the new account cannot authenticate yet. A
+small `<state file>.pending-cleanup` marker next to the state file keeps the username blocked across a restart
+until a later reload completes the cleanup; the account then starts with empty state as usual.
+
 ## Scrobbling
 
 A scrobble submission also records the play count and, when forwarding is enabled, hands the play to a background

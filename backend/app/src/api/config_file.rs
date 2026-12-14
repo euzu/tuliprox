@@ -364,10 +364,20 @@ impl ConfigFile {
                 // them already fails.
                 let mut added: Vec<&String> = incoming_usernames.difference(&previous_usernames).collect();
                 added.sort();
-                for username in added {
-                    if let Err(err) = app_state.subsonic_users.prepare_new_user(username).await {
-                        error!("Failed to clear stale music state of added user {username}: {err}");
-                    }
+                // A failed cleanup fails the whole reload before the
+                // publish: the previous config stays live, and the
+                // durable marker keeps the name blocked across a
+                // restart until a later reload completes the cleanup.
+                for username in &added {
+                    app_state.subsonic_users.prepare_new_user(username).await.map_err(|err| {
+                        TuliproxError::Config(format!(
+                            "Failed to clear stale music state of added user {username}: {err}"
+                        ))
+                    })?;
+                }
+                #[cfg(test)]
+                for username in &added {
+                    app_state.subsonic_users.test_gate(username, crate::api::model::TestGatePoint::BeforePublish).await;
                 }
                 app_state.app_config.set_api_proxy(api_proxy)?;
                 let mut removed: Vec<&String> = previous_usernames.difference(&incoming_usernames).collect();
@@ -1213,30 +1223,29 @@ mod tests {
                 "{server_yaml}user:\n  - target: Main\n    credentials:\n      - username: bob\n        password: p2\n      - username: carol\n        password: p3\n"
             ),
         )?;
+        let hold = app_state.subsonic_users.arm_test_hold("carol", crate::api::model::TestGatePoint::BeforePublish);
         let reload_state = Arc::clone(&app_state);
         let reload_path = api_proxy_yml.clone();
         let reload = tokio::spawn(async move { ConfigFile::ApiProxy.reload(&reload_path, &reload_state).await });
-        // The moment Carol shows up in the published config, her
-        // cleared state must already hold.
-        let mut published = false;
-        for _ in 0..100_000 {
-            {
-                let loaded = app_state.app_config.api_proxy.load();
-                if let Some(proxy) = loaded.as_ref() {
-                    if published_usernames(proxy).iter().any(|name| name == "carol") {
-                        published = true;
-                    }
-                }
+        // The gate parks the reload after Carol's cleanup and
+        // before the publication, so the state check below cannot
+        // miss the ordering and cannot run out of yields while the
+        // reload waits for filesystem work.
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while hold.entered_count() == 0 {
+                tokio::task::yield_now().await;
             }
-            if published {
-                break;
-            }
-            tokio::task::yield_now().await;
+        })
+        .await
+        .expect("reload reaches the publication gate");
+        {
+            let loaded = app_state.app_config.api_proxy.load();
+            let names = loaded.as_ref().map_or_else(Vec::new, |proxy| published_usernames(proxy));
+            assert!(!names.iter().any(|name| name == "carol"), "carol is not published at the gate: {names:?}");
         }
-        assert!(published, "reload publishes carol");
         let carol = app_state.subsonic_users.snapshot("carol").await?;
-        assert!(carol.starred.is_empty(), "published carol must not see stale state: {:?}", carol.starred);
-        assert_eq!(carol.listenbrainz_token, None, "published carol must not see a stale token");
+        assert!(carol.starred.is_empty(), "cleaned carol must not see stale state: {:?}", carol.starred);
+        assert_eq!(carol.listenbrainz_token, None, "cleaned carol must not see a stale token");
         app_state
             .subsonic_users
             .update("carol", |data| {
@@ -1244,6 +1253,7 @@ mod tests {
                 Ok(())
             })
             .await?;
+        hold.release();
         reload.await.expect("reload task")?;
         let carol = app_state.subsonic_users.snapshot("carol").await?;
         assert_eq!(
@@ -1251,6 +1261,70 @@ mod tests {
             std::collections::HashMap::from([("song-new".to_string(), 100)]),
             "a write right after publication survives the reload"
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn api_proxy_reload_fails_without_publishing_when_added_user_cleanup_fails(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let storage = dir.path().join("storage");
+        std::fs::create_dir_all(&storage)?;
+        let api_proxy_yml = dir.path().join("api-proxy.yml");
+        let sources_yml = dir.path().join("source.yml");
+        std::fs::write(&sources_yml, "inputs: []\nsources: []\n")?;
+        let server_yaml =
+            "server:\n  - name: default\n    protocol: http\n    host: localhost\n    port: 8901\n    timezone: UTC\n    message: ''\n    path: /\n";
+        std::fs::write(
+            &api_proxy_yml,
+            format!(
+                "{server_yaml}user:\n  - target: Main\n    credentials:\n      - username: alice\n        password: p1\n      - username: bob\n        password: p2\n"
+            ),
+        )?;
+        let app_state = create_test_app_state(Config {
+            storage_dir: storage.to_string_lossy().into_owned(),
+            backup_dir: Some(dir.path().join("backup").to_string_lossy().into_owned()),
+            ..Default::default()
+        });
+        {
+            let mut paths = (*app_state.app_config.paths.load_full()).clone();
+            paths.config_path = dir.path().to_string_lossy().into_owned();
+            paths.config_file_path = dir.path().join("config.yml").to_string_lossy().into_owned();
+            paths.sources_file_path = sources_yml.to_string_lossy().into_owned();
+            paths.api_proxy_file_path = api_proxy_yml.to_string_lossy().into_owned();
+            app_state.app_config.paths.store(Arc::new(paths));
+        }
+        ConfigFile::ApiProxy.reload(&api_proxy_yml, &app_state).await?;
+
+        // A directory at Carol's state path blocks its deletion, as a
+        // failing filesystem would.
+        let carol_file = storage
+            .join("subsonic")
+            .join("users")
+            .join(format!("{}.json", hex::encode(blake3::hash(b"carol").as_bytes())));
+        std::fs::create_dir_all(&carol_file)?;
+        std::fs::write(
+            &api_proxy_yml,
+            format!(
+                "{server_yaml}user:\n  - target: Main\n    credentials:\n      - username: alice\n        password: p1\n      - username: bob\n        password: p2\n      - username: carol\n        password: p3\n"
+            ),
+        )?;
+        let err = ConfigFile::ApiProxy
+            .reload(&api_proxy_yml, &app_state)
+            .await
+            .expect_err("cleanup failure must fail the reload");
+        assert!(err.to_string().contains("carol"), "the error names the added user: {err}");
+        let published = app_state.app_config.api_proxy.load();
+        let names = published.as_ref().map_or_else(Vec::new, |proxy| published_usernames(proxy));
+        assert_eq!(names, vec!["alice".to_string(), "bob".to_string()], "the previous config stays live");
+        assert!(app_state.subsonic_users.snapshot("carol").await.is_err(), "the tombstone blocks the stale state");
+
+        // Once the block clears, the same reload publishes Carol with
+        // empty state.
+        std::fs::remove_dir_all(&carol_file)?;
+        ConfigFile::ApiProxy.reload(&api_proxy_yml, &app_state).await?;
+        let carol = app_state.subsonic_users.snapshot("carol").await?;
+        assert!(carol.starred.is_empty(), "added user starts with empty state: {:?}", carol.starred);
         Ok(())
     }
 }

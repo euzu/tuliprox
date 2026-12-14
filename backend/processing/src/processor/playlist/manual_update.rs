@@ -62,6 +62,32 @@ fn scan_still_current(
     scan_snapshots_unchanged(scan_sources, scan_config, &app_config.sources.load_full(), &app_config.config.load_full())
 }
 
+/// Captures the library settings the scan runs with together with the
+/// config snapshot they came from. The final identity check retains
+/// that snapshot, so both must come from one load: a reload between
+/// two loads would let a scan of the old roots authorize a rebuild
+/// from the new catalog.
+fn capture_scan_snapshot(
+    config: &arc_swap::ArcSwap<tuliprox_core::model::Config>,
+) -> Result<
+    (
+        tuliprox_core::model::LibraryConfig,
+        Option<tuliprox_core::model::MetadataUpdateConfig>,
+        String,
+        Arc<tuliprox_core::model::Config>,
+    ),
+    io::Error,
+> {
+    let scan_config = config.load_full();
+    let library = scan_config
+        .library
+        .as_ref()
+        .filter(|library| library.enabled)
+        .ok_or_else(|| io::Error::other("Library is not enabled"))?
+        .clone();
+    Ok((library, scan_config.metadata_update.clone(), scan_config.storage_dir.clone(), scan_config))
+}
+
 pub(super) async fn process_manual_update<E: EventSink + Clone + 'static, M: MetadataUpdateSink, P: PluginHost>(
     ctx: &PlaylistProcessingContext<E, M, P>,
     update_guard: Option<&UpdateGuard>,
@@ -91,18 +117,8 @@ pub(super) async fn process_manual_update<E: EventSink + Clone + 'static, M: Met
         let _library_permit = update_guard
             .and_then(UpdateGuard::try_library)
             .ok_or_else(|| io::Error::other("Library scan is already running or its guard is unavailable"))?;
-        let (library, metadata, storage_dir) = {
-            let config = ctx.config.config.load();
-            let library = config
-                .library
-                .as_ref()
-                .filter(|library| library.enabled)
-                .ok_or_else(|| io::Error::other("Library is not enabled"))?
-                .clone();
-            (library, config.metadata_update.clone(), config.storage_dir.clone())
-        };
+        let (library, metadata, storage_dir, scan_config) = capture_scan_snapshot(&ctx.config.config)?;
         let scan_sources = ctx.config.sources.load_full();
-        let scan_config = ctx.config.config.load_full();
         let processor = LibraryProcessor::new(library, metadata.as_ref(), ctx.client.clone(), &storage_dir)
             .with_scan_inputs(&scan_sources.inputs);
         let rebuild = rebuild_after_scan(
@@ -500,6 +516,59 @@ mod tests {
             !scan_snapshots_unchanged(&scan_sources, &scan_config2, &sources.load_full(), &configs.load_full()),
             "a sources reload during the scan must block the rebuild"
         );
+    }
+
+    #[test]
+    fn manual_update_capture_reads_library_and_snapshot_from_one_config() {
+        use shared::model::{LibraryConfigDto, LibraryScanDirectoryDto};
+        use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+        use tuliprox_core::model::{Config, LibraryConfig};
+
+        fn config_with_root(root: &str) -> Arc<Config> {
+            Arc::new(Config {
+                storage_dir: root.to_string(),
+                library: Some(LibraryConfig::from(&LibraryConfigDto {
+                    enabled: true,
+                    scan_directories: vec![LibraryScanDirectoryDto {
+                        path: root.to_string(),
+                        name: root.to_string(),
+                        ..LibraryScanDirectoryDto::default()
+                    }],
+                    ..LibraryConfigDto::default()
+                })),
+                ..Config::default()
+            })
+        }
+
+        let config_a = config_with_root("root-a");
+        let config_b = config_with_root("root-b");
+        let swap = Arc::new(arc_swap::ArcSwap::from(config_a.clone()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let flipper = {
+            let swap = Arc::clone(&swap);
+            let stop = Arc::clone(&stop);
+            let (config_a, config_b) = (config_a.clone(), config_b.clone());
+            std::thread::spawn(move || {
+                let mut use_a = false;
+                while !stop.load(AtomicOrdering::SeqCst) {
+                    use_a = !use_a;
+                    swap.store(Arc::clone(if use_a { &config_a } else { &config_b }));
+                }
+            })
+        };
+        let mut mismatches = 0u32;
+        for _ in 0..3000 {
+            let (library, _metadata, storage_dir, scan_config) = capture_scan_snapshot(&swap).expect("capture");
+            let snapshot_root = scan_config.library.as_ref().and_then(|library| library.scan_directories.first());
+            let matches = storage_dir == scan_config.storage_dir
+                && snapshot_root.is_some_and(|dir| dir.path == library.scan_directories[0].path);
+            if !matches {
+                mismatches += 1;
+            }
+        }
+        stop.store(true, AtomicOrdering::SeqCst);
+        flipper.join().expect("flipper thread");
+        assert_eq!(mismatches, 0, "library settings and the retained snapshot must come from one config load");
     }
 
     #[test]

@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- **A failed stale-state cleanup now blocks the added music account, and persisted scan roots stay prepared.**
+  When clearing the earlier account's music state of a newly added user fails, the api-proxy reload fails before
+  publishing the new config (the previous config stays live), and a durable pending-cleanup marker keeps the
+  username blocked across a restart until a later reload completes the cleanup; the account then starts with
+  empty state. A sources save that syncs scan directories from a persisted `config.yml` with hot reload off now
+  prepares relative roots against the live storage directory like startup does, and rebuilds the music index
+  after the successful reload when the sync changed the roots, so newly enabled roots serve their tracks
+  without waiting for another rebuild. The duplicate music password error now names the user that newly joins
+  the group instead of an existing member.
+
 - **Library scans keep shared-path directories, overlapping music folders and sidecars exact.** Two scan
   directories on one path now track their classification fingerprints per directory name, so disabling one
   directory and changing its `content_type` no longer reprocesses the unchanged files of its enabled sibling on
