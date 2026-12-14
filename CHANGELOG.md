@@ -24,7 +24,8 @@
   sync and its rollback. A rollback restores the previous live scan roots before the file restore and rebuilds
   the music index over them, also when the file restore fails. A processing or delete failure keeps the
   fingerprint pending of every directory covering the failed path that either catalogs the failed kind or
-  still holds the unresolved old row, and an unreadable folder cover or lyrics
+  still holds the unresolved old row (for a series row, every directory covering any of its stored episode
+  paths), and an unreadable folder cover or lyrics
   candidate no longer blocks the other sidecar's update.
 
 - **Shared-path scans and music folder ids stay per directory and per user.** A

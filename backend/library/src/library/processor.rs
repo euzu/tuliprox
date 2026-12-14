@@ -357,16 +357,30 @@ fn entry_file_paths(entry: &MetadataCacheEntry) -> Vec<&str> {
     paths
 }
 
-/// The paths of `paths` where a stored row of the other media
-/// kind than `music` still waits: a failed replacement leaves
-/// that row unresolved, so every directory covering the path has
-/// reconciliation left.
-fn reconcile_paths_for(snapshot_rows: &HashSet<(String, bool)>, paths: &[&str], music: bool) -> HashSet<String> {
-    paths
-        .iter()
-        .filter(|path| snapshot_rows.iter().any(|(row_path, row_music)| row_path == *path && *row_music != music))
-        .map(|path| (*path).to_string())
-        .collect()
+/// The media kind of a scanned group or a stored row. Kept
+/// three-way: a movie and a series differ even though neither
+/// is music.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MediaKind {
+    Movie,
+    Series,
+    Music,
+}
+
+fn group_kind(group: &MediaGroup) -> MediaKind {
+    match group {
+        MediaGroup::Movie { .. } => MediaKind::Movie,
+        MediaGroup::Series { .. } => MediaKind::Series,
+        MediaGroup::Track { .. } => MediaKind::Music,
+    }
+}
+
+fn metadata_kind(metadata: &MediaMetadata) -> MediaKind {
+    match metadata {
+        MediaMetadata::Movie(_) => MediaKind::Movie,
+        MediaMetadata::Series(_) => MediaKind::Series,
+        MediaMetadata::Music(_) => MediaKind::Music,
+    }
 }
 
 /// Marks every configured scan directory that reaches one of
@@ -398,6 +412,47 @@ fn mark_incomplete_roots(
         });
         if marked {
             incomplete_roots.insert(index);
+        }
+    }
+}
+
+/// Marks every directory covering a stored row incomplete. The
+/// row stays unresolved, so every directory covering one of its
+/// paths has reconciliation left, even one whose content type
+/// no longer accepts the row kind.
+fn mark_entry_roots_incomplete(
+    incomplete_roots: &mut HashSet<usize>,
+    directories: &[LibraryScanDirectory],
+    entry: &MetadataCacheEntry,
+    music: Option<bool>,
+) {
+    let entry_paths = entry_file_paths(entry);
+    let reconcile: HashSet<String> = entry_paths.iter().map(|path| (*path).to_string()).collect();
+    mark_incomplete_roots(incomplete_roots, directories, &entry_paths, music, &reconcile);
+}
+
+/// Marks the roots of one group that failed or stayed
+/// unconfirmed. Roots covering a failed path for the group
+/// kind stay incomplete. A stored row of another kind at a
+/// failed path, and any series row at a failed path, also
+/// stays unresolved, so every root covering any of its stored
+/// paths stays incomplete too; a series row lists episode
+/// paths in several roots. With no such row, only roots
+/// accepting the group kind at the failed path stay
+/// incomplete, so unrelated roots still advance.
+fn mark_failed_group_roots(
+    incomplete_roots: &mut HashSet<usize>,
+    directories: &[LibraryScanDirectory],
+    paths: &[&str],
+    kind: MediaKind,
+    path_owners: &PathOwnerIndex<'_>,
+) {
+    let music = kind == MediaKind::Music;
+    mark_incomplete_roots(incomplete_roots, directories, paths, Some(music), &HashSet::new());
+    for owner in path_owners.entries_for(paths) {
+        let stays_unresolved = metadata_kind(&owner.metadata) != kind || owner.metadata.is_series();
+        if stays_unresolved {
+            mark_entry_roots_incomplete(incomplete_roots, directories, owner, Some(music));
         }
     }
 }
@@ -809,17 +864,6 @@ impl LibraryProcessor {
             existing_map.entry(entry.file_path.clone()).or_default().push(entry.clone());
         }
         let path_owners = PathOwnerIndex::build(&existing_entries);
-        // Stored rows by (file path, is music) for the scan snapshot:
-        // a failed group leaves a row of the other kind at its path
-        // unresolved, and every directory covering that path then
-        // keeps its fingerprint pending (see `mark_incomplete_roots`).
-        let snapshot_rows: HashSet<(String, bool)> = existing_entries
-            .iter()
-            .flat_map(|entry| {
-                let entry_music = matches!(entry.metadata, MediaMetadata::Music(_));
-                entry_file_paths(entry).into_iter().map(move |path| (path.to_string(), entry_music))
-            })
-            .collect();
 
         // Check global ffprobe config
         let ffprobe_enabled = self.is_local_ffprobe_enabled().await;
@@ -907,48 +951,38 @@ impl LibraryProcessor {
                     if action != ProcessAction::Unchanged || uuid_claims.confirmed.len() > confirmed_before {
                         processed_paths.extend(paths.iter().map(|path| (*path).to_string()));
                     } else {
-                        let music = matches!(group, MediaGroup::Track { .. });
-                        let reconcile = reconcile_paths_for(&snapshot_rows, &paths, music);
-                        mark_incomplete_roots(
+                        mark_failed_group_roots(
                             &mut incomplete_roots,
                             &self.config.scan_directories,
                             &paths,
-                            Some(music),
-                            &reconcile,
+                            group_kind(group),
+                            &path_owners,
                         );
                     }
                 }
                 Err(e) => {
                     error!("Error processing {group}: {e}");
                     result.errors += 1;
-                    let music = matches!(group, MediaGroup::Track { .. });
-                    let reconcile = reconcile_paths_for(&snapshot_rows, &paths, music);
-                    mark_incomplete_roots(
+                    mark_failed_group_roots(
                         &mut incomplete_roots,
                         &self.config.scan_directories,
                         &paths,
-                        Some(music),
-                        &reconcile,
+                        group_kind(group),
+                        &path_owners,
                     );
                 }
             }
             for failed_uuid in uuid_claims.superseded_delete_failures.drain(..) {
                 result.errors += 1;
                 if let Some(entry) = existing_entries.iter().find(|entry| entry.uuid == failed_uuid) {
-                    // The old row stays unresolved, so every
-                    // directory covering its paths stays incomplete,
-                    // even one whose content type no longer accepts
-                    // the old kind; the replacement row itself was
-                    // already written or confirmed.
-                    let entry_paths = entry_file_paths(entry);
-                    let reconcile: HashSet<String> = entry_paths.iter().map(|path| (*path).to_string()).collect();
-                    let music = matches!(group, MediaGroup::Track { .. });
-                    mark_incomplete_roots(
+                    // The old row stays unresolved; the replacement
+                    // row itself was already written or confirmed.
+                    let music = group_kind(group) == MediaKind::Music;
+                    mark_entry_roots_incomplete(
                         &mut incomplete_roots,
                         &self.config.scan_directories,
-                        &entry_paths,
+                        entry,
                         Some(music),
-                        &reconcile,
                     );
                 }
             }
@@ -1054,19 +1088,8 @@ impl LibraryProcessor {
                 debug!("Removing orphaned entry for: {}", entry.file_path);
                 if let Err(e) = self.storage.delete_by_uuid(&entry.uuid).await {
                     error!("Failed to delete orphaned entry: {e}");
-                    // The failed row itself waits at its paths, so
-                    // every directory covering them stays incomplete,
-                    // even one whose content type no longer accepts
-                    // the row's kind.
-                    let entry_paths = entry_file_paths(entry);
-                    let reconcile: HashSet<String> = entry_paths.iter().map(|path| (*path).to_string()).collect();
-                    mark_incomplete_roots(
-                        &mut incomplete_roots,
-                        &self.config.scan_directories,
-                        &entry_paths,
-                        None,
-                        &reconcile,
-                    );
+                    // The failed row itself waits at its paths.
+                    mark_entry_roots_incomplete(&mut incomplete_roots, &self.config.scan_directories, entry, None);
                     // Counted in every mode: the standalone scan
                     // task runs best-effort and must see the failure.
                     result.errors += 1;
@@ -4671,6 +4694,143 @@ mod tests {
         );
         assert_ne!(after.get(&music_key), before.get(&music_key));
         assert_eq!(after.get(&movie_key), before.get(&movie_key), "the movie root fingerprint stays");
+    }
+
+    #[tokio::test]
+    async fn failed_movie_over_series_keeps_every_series_root_fingerprint() {
+        let storage = tempfile::tempdir().unwrap();
+        let root_a = tempfile::tempdir().unwrap();
+        let root_b = tempfile::tempdir().unwrap();
+        let episode_a = root_a.path().join("Show.S01E01.mkv");
+        let episode_b = root_b.path().join("Show.S01E02.mkv");
+        tokio::fs::write(&episode_a, b"fake episode one").await.unwrap();
+        tokio::fs::write(&episode_b, b"fake episode two").await.unwrap();
+        let key_a = root_a.path().to_string_lossy().into_owned();
+        let key_b = root_b.path().to_string_lossy().into_owned();
+        let make = |audio: &[&str], a_type: LibraryContentType, fallback: bool| {
+            let config = LibraryConfig::from(&LibraryConfigDto {
+                enabled: true,
+                supported_vod_extensions: vec!["mkv".to_string()],
+                supported_audio_extensions: audio.iter().map(std::string::ToString::to_string).collect(),
+                scan_directories: vec![
+                    LibraryScanDirectoryDto {
+                        path: key_a.clone(),
+                        name: "a".to_string(),
+                        content_type: a_type,
+                        ..LibraryScanDirectoryDto::default()
+                    },
+                    LibraryScanDirectoryDto {
+                        path: key_b.clone(),
+                        name: "b".to_string(),
+                        content_type: LibraryContentType::Auto,
+                        ..LibraryScanDirectoryDto::default()
+                    },
+                ],
+                metadata: shared::model::LibraryMetadataConfigDto {
+                    fallback_to_filename: fallback,
+                    ..Default::default()
+                },
+                ..LibraryConfigDto::default()
+            });
+            LibraryProcessor::new(config, None, reqwest::Client::new(), storage.path().to_str().unwrap())
+        };
+
+        let first = make(&["mp3"], LibraryContentType::Auto, true);
+        assert_eq!(first.scan(false).await.expect("initial scan").errors, 0);
+        let initial = first.get_all_entries().await.unwrap();
+        assert_eq!(catalog_kinds_of(&initial), vec!["series"]);
+        let mut both = vec![episode_a.to_string_lossy().into_owned(), episode_b.to_string_lossy().into_owned()];
+        both.sort();
+        assert_eq!(series_episode_paths(&initial[0]), both);
+        let before_a = classification_fingerprint(&first.config, &first.config.scan_directories[0]);
+        let before_b = classification_fingerprint(&first.config, &first.config.scan_directories[1]);
+        let before = first.storage.load_scan_fingerprints().await;
+        assert_eq!(before.get(&key_a), Some(&before_a));
+        assert_eq!(before.get(&key_b), Some(&before_b));
+
+        // Episode B leaves the disk and root A becomes a movie root.
+        // The audio list change moves every fingerprint, and movie
+        // resolution fails without the filename fallback, so the
+        // series row stays unresolved in both roots.
+        tokio::fs::remove_file(&episode_b).await.unwrap();
+        let second = make(&["mp3", "flac"], LibraryContentType::Movie, false);
+        let result = second.scan(false).await.expect("failed movie scan");
+        assert!(result.errors >= 1, "movie resolution fails: {result:?}");
+        let entries = second.get_all_entries().await.unwrap();
+        assert_eq!(catalog_kinds_of(&entries), vec!["series"]);
+        assert_eq!(series_episode_paths(&entries[0]), both);
+        let after = second.storage.load_scan_fingerprints().await;
+        assert_eq!(after.get(&key_a), Some(&before_a), "root A keeps its old fingerprint");
+        assert_eq!(after.get(&key_b), Some(&before_b), "root B keeps its old fingerprint");
+        assert_ne!(
+            after.get(&key_b),
+            Some(&classification_fingerprint(&second.config, &second.config.scan_directories[1])),
+            "root B does not advance to the new fingerprint"
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_new_movie_lets_unrelated_root_advance() {
+        let storage = tempfile::tempdir().unwrap();
+        let movie_root = tempfile::tempdir().unwrap();
+        let other_root = tempfile::tempdir().unwrap();
+        tokio::fs::write(movie_root.path().join("Clip.mkv"), b"fake clip").await.unwrap();
+        tokio::fs::write(other_root.path().join("Song.mp3"), b"fake audio").await.unwrap();
+        let movie_key = movie_root.path().to_string_lossy().into_owned();
+        let other_key = other_root.path().to_string_lossy().into_owned();
+        let make = |audio: &[&str], fallback: bool| {
+            let config = LibraryConfig::from(&LibraryConfigDto {
+                enabled: true,
+                supported_vod_extensions: vec!["mkv".to_string()],
+                supported_audio_extensions: audio.iter().map(std::string::ToString::to_string).collect(),
+                scan_directories: vec![
+                    LibraryScanDirectoryDto {
+                        path: movie_key.clone(),
+                        name: "movie".to_string(),
+                        content_type: LibraryContentType::Movie,
+                        ..LibraryScanDirectoryDto::default()
+                    },
+                    LibraryScanDirectoryDto {
+                        path: other_key.clone(),
+                        name: "other".to_string(),
+                        content_type: LibraryContentType::Auto,
+                        ..LibraryScanDirectoryDto::default()
+                    },
+                ],
+                metadata: shared::model::LibraryMetadataConfigDto {
+                    fallback_to_filename: fallback,
+                    ..Default::default()
+                },
+                ..LibraryConfigDto::default()
+            });
+            LibraryProcessor::new(config, None, reqwest::Client::new(), storage.path().to_str().unwrap())
+        };
+
+        let first = make(&["mp3"], true);
+        assert_eq!(first.scan(false).await.expect("initial scan").errors, 0);
+        assert_eq!(catalog_kinds_of(&first.get_all_entries().await.unwrap()), vec!["movie", "music"]);
+        let before_movie = classification_fingerprint(&first.config, &first.config.scan_directories[0]);
+        let before_other = classification_fingerprint(&first.config, &first.config.scan_directories[1]);
+        let before = first.storage.load_scan_fingerprints().await;
+        assert_eq!(before.get(&movie_key), Some(&before_movie));
+        assert_eq!(before.get(&other_key), Some(&before_other));
+
+        // The audio list changes and a new video with no stored
+        // owner fails resolution. Only the movie root stays
+        // incomplete, so the unrelated root advances.
+        tokio::fs::write(movie_root.path().join("New Clip.mkv"), b"fake new clip").await.unwrap();
+        let second = make(&["mp3", "flac"], false);
+        let result = second.scan(false).await.expect("failed movie scan");
+        assert!(result.errors >= 1, "movie resolution fails: {result:?}");
+        assert_eq!(catalog_kinds_of(&second.get_all_entries().await.unwrap()), vec!["movie", "music"]);
+        let after = second.storage.load_scan_fingerprints().await;
+        assert_eq!(after.get(&movie_key), Some(&before_movie), "the movie root fingerprint stays");
+        assert_eq!(
+            after.get(&other_key),
+            Some(&classification_fingerprint(&second.config, &second.config.scan_directories[1])),
+            "the unrelated root fingerprint advances"
+        );
+        assert_ne!(after.get(&other_key), Some(&before_other));
     }
 
     #[tokio::test]
