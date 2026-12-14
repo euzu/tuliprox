@@ -114,6 +114,7 @@ mod tests {
             files_added: 3,
             files_updated: 2,
             files_removed: 1,
+            files_skipped: 0,
             errors: 4,
         });
         let rendered = format!("{:?}", library_details(&view, translate));

@@ -179,6 +179,7 @@ mod tests {
             files_added: 0,
             files_updated: 0,
             files_removed: 0,
+            files_skipped: 0,
             errors,
         }
     }

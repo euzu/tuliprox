@@ -268,7 +268,9 @@ catalog entries of an unscanned directory, or of a kind the directory `content_t
 input consumes, stay untouched, scanned and enriched metadata included, and
 the next scan with a consumer again is the normal incremental scan, not a full rescan. Only a force rescan or
 a directory removed from `library.scan_directories` removes catalog entries like a deleted directory. With no
-`library` or `music_library` input enabled there is no scan. In the music API, a music folder carries the name
+`library` or `music_library` input enabled there is no scan. Media files whose path is not valid UTF-8 are
+skipped during discovery with one warning per file and counted as skipped in the scan result without creating a
+catalog entry. In the music API, a music folder carries the name
 of its scan directory. Two rules keep scans simple when something changes or fails midway:
 
 * **Classification changes reclassify the directory once, without dropping entries first.** Each scan directory
@@ -297,7 +299,8 @@ of its scan directory. Two rules keep scans simple when something changes or fai
   reports an error, and keeps every entry of that directory as stored: nothing is removed, merged or renamed,
   series rows stay unchanged, and a stored row of another kind is never reused or replaced in place. New files
   are still added, a readable file whose kind changed writes under a new id beside the stored row (the next
-  clean scan retires the old row), and movie and track files of the same kind that the scan read successfully
+  clean scan retires the old row when the old kind is no longer protected; allowed but unconsumed kinds stay
+  protected), and movie and track files of the same kind that the scan read successfully
   still update. The next scan with complete listings applies all removals.
 
 Deleting the first episode of a series keeps the series with its remaining episodes under the same id.

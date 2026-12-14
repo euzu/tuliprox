@@ -74,7 +74,9 @@ use uuid::Uuid;
 /// `superseded_delete_failures`, which the scan drains into its error
 /// count and the incomplete-root set per group. Every superseded delete
 /// attempt lands in `superseded_attempted`, so the orphan cleanup does
-/// not retry it in the same scan.
+/// not retry it in the same scan. A deferred series group that holds
+/// a new or changed episode adds one to `deferred_incomplete_groups`,
+/// which the scan drains into its error count per group.
 #[derive(Debug, Default)]
 struct ScanUuidClaims {
     claimed: HashSet<String>,
@@ -83,6 +85,7 @@ struct ScanUuidClaims {
     deleted: HashSet<String>,
     superseded_attempted: HashSet<String>,
     superseded_delete_failures: Vec<String>,
+    deferred_incomplete_groups: usize,
 }
 
 /// Derives a stable uuid from a key. Only the allocation fallback
@@ -313,17 +316,53 @@ fn primary_series_file_path(show_key: &super::scanner::SeriesKey, episodes: &[Se
 fn shared_series_owner_uuids(media_groups: &[MediaGroup], path_owners: &PathOwnerIndex<'_>) -> HashSet<String> {
     let mut counts: HashMap<&str, usize> = HashMap::new();
     for group in media_groups {
-        let MediaGroup::Series { show_key, episodes } = group else { continue };
-        let series_file_path = primary_series_file_path(show_key, episodes);
-        let mut owner_keys: Vec<&str> = episodes.iter().map(|episode| episode.file.file_path.as_str()).collect();
-        owner_keys.push(series_file_path.as_str());
-        for entry in path_owners.entries_for(&owner_keys) {
-            if matches!(entry.metadata, MediaMetadata::Series(_)) {
-                *counts.entry(entry.uuid.as_str()).or_insert(0) += 1;
-            }
+        for entry in series_owner_rows(group, path_owners) {
+            *counts.entry(entry.uuid.as_str()).or_insert(0) += 1;
         }
     }
     counts.into_iter().filter(|&(_, count)| count > 1).map(|(uuid, _)| uuid.to_string()).collect()
+}
+
+/// The stored series owner rows one scanned series group touches:
+/// the rows registered under its episode paths and its primary path.
+fn series_owner_rows<'a>(group: &MediaGroup, path_owners: &PathOwnerIndex<'a>) -> Vec<&'a MetadataCacheEntry> {
+    let MediaGroup::Series { show_key, episodes } = group else {
+        return Vec::new();
+    };
+    let series_file_path = primary_series_file_path(show_key, episodes);
+    let mut owner_keys: Vec<&str> = episodes.iter().map(|episode| episode.file.file_path.as_str()).collect();
+    owner_keys.push(series_file_path.as_str());
+    path_owners
+        .entries_for(&owner_keys)
+        .into_iter()
+        .filter(|entry| matches!(entry.metadata, MediaMetadata::Series(_)))
+        .collect()
+}
+
+/// Whether a deferred series group holds an episode the stored
+/// owner rows do not hold yet, or hold under a different file
+/// identity (path, size and modification time). Such a group did
+/// not store everything it scanned, so the scan reads incomplete.
+fn deferred_group_has_new_or_changed_episode(
+    episodes: &[SeriesEpisodeFile],
+    owner_rows: &[&MetadataCacheEntry],
+) -> bool {
+    episodes.iter().any(|episode| {
+        let stored = owner_rows
+            .iter()
+            .filter_map(|owner| match &owner.metadata {
+                MediaMetadata::Series(series) => series.episodes.as_ref(),
+                MediaMetadata::Movie(_) | MediaMetadata::Music(_) => None,
+            })
+            .flatten()
+            .find(|stored| stored.file_path == episode.file.file_path);
+        match stored {
+            None => true,
+            Some(stored) => {
+                stored.file_size != episode.file.size_bytes || stored.file_modified != episode.file.modified_timestamp
+            }
+        }
+    })
 }
 
 /// Whether a stored entry belongs to a frozen root: its own path, or
@@ -495,12 +534,17 @@ impl LibraryProcessor {
 
     // Performs a full Library scan with the existing standalone best-effort behavior.
     pub async fn scan(&self, force_rescan: bool) -> Result<LibraryScanResult, std::io::Error> {
-        self.scan_with_completeness(force_rescan, super::scanner::ScanCompleteness::BestEffort).await
+        self.scan_with_completeness(force_rescan, super::scanner::ScanCompleteness::BestEffort, None).await
     }
 
     /// Uses the same scanner and writer, but refuses incomplete discovery before a target rebuild.
     pub async fn scan_for_target_rebuild(&self) -> Result<LibraryScanResult, std::io::Error> {
-        self.scan_with_completeness(false, super::scanner::ScanCompleteness::Complete).await
+        self.scan_with_completeness(false, super::scanner::ScanCompleteness::Complete, None).await
+    }
+
+    #[cfg(test)]
+    async fn scan_with_series_order(&self, reverse_series: bool) -> Result<LibraryScanResult, std::io::Error> {
+        self.scan_with_completeness(false, super::scanner::ScanCompleteness::BestEffort, Some(reverse_series)).await
     }
 
     #[allow(clippy::too_many_lines)]
@@ -508,6 +552,7 @@ impl LibraryProcessor {
         &self,
         force_rescan: bool,
         completeness: super::scanner::ScanCompleteness,
+        series_reverse_order: Option<bool>,
     ) -> Result<LibraryScanResult, std::io::Error> {
         info!("Starting Library scan (force_rescan: {force_rescan})");
 
@@ -525,9 +570,23 @@ impl LibraryProcessor {
         let outcome = self.scanner.scan_all_with_completeness(completeness).await?;
         let scanned_files = outcome.files;
         let failed_paths = outcome.failed_paths;
+        let files_skipped = outcome.files_skipped;
         let scanned_files_count = scanned_files.len();
         info!("Scanned {scanned_files_count} media files");
-        let media_groups = MediaGrouper::group(scanned_files);
+        let mut media_groups = MediaGrouper::group(scanned_files);
+        if let Some(reverse) = series_reverse_order {
+            media_groups.sort_by(|left, right| match (left, right) {
+                (MediaGroup::Series { show_key: a, .. }, MediaGroup::Series { show_key: b, .. }) => {
+                    let ord = a.to_string().cmp(&b.to_string());
+                    if reverse {
+                        ord.reverse()
+                    } else {
+                        ord
+                    }
+                }
+                _ => std::cmp::Ordering::Equal,
+            });
+        }
         info!("Scanned {} file groups", media_groups.len());
 
         let mut result = LibraryScanResult {
@@ -537,6 +596,7 @@ impl LibraryProcessor {
             files_updated: 0,
             files_removed: 0,
             errors: 0,
+            files_skipped,
         };
 
         // A root with any failed listing below it is frozen for this
@@ -571,10 +631,15 @@ impl LibraryProcessor {
         // happens on the next clean scan. A root without a stored
         // fingerprint (first scan of an existing catalog) only
         // stores it, without a reclassification.
+        // Recording roots stay out of the fingerprint map: they feed
+        // the DVR projection, not the ordinary catalog, so their
+        // consumption never completes or blocks an ordinary root that
+        // shares their path.
         let current_fingerprints: HashMap<String, String> = self
             .config
             .scan_directories
             .iter()
+            .filter(|directory| directory.content_type != LibraryContentType::Recording)
             .map(|directory| (directory.path.clone(), classification_fingerprint(&self.config, directory)))
             .collect();
         let root_is_frozen = |path: &str| frozen_roots.iter().any(|root| root.as_os_str() == path);
@@ -633,7 +698,13 @@ impl LibraryProcessor {
         // unchanged without confirming any row (a series below a
         // frozen root), leaves its roots incomplete, so they keep
         // their stored fingerprint for the next scan.
-        let mut uuid_claims = ScanUuidClaims::default();
+        // The series component pre-pass runs before any series
+        // write, so a protected component defers in every group
+        // order instead of depending on which group writes first.
+        let mut uuid_claims = ScanUuidClaims {
+            deferred: self.deferred_series_component_owners(&media_groups, &path_owners, &frozen_roots, force_rescan),
+            ..Default::default()
+        };
         let mut processed_paths: HashSet<String> = HashSet::new();
         let shared_series_owners = shared_series_owner_uuids(&media_groups, &path_owners);
         for group in &media_groups {
@@ -680,6 +751,7 @@ impl LibraryProcessor {
                     mark_incomplete_roots(&mut incomplete_roots, &self.config.scan_directories, &entry_paths);
                 }
             }
+            result.errors += std::mem::take(&mut uuid_claims.deferred_incomplete_groups);
         }
 
         // Cleanup orphaned entries (files that no longer exist).
@@ -799,10 +871,14 @@ impl LibraryProcessor {
         // storage error touched it. Every other root keeps its
         // stored fingerprint (or none), so the next scan retries its
         // reclassification. Roots no longer configured drop out of
-        // the map.
+        // the map. Recording roots store no fingerprint: only
+        // ordinary roots count here, as in row retention.
         if self.config.enabled {
             let mut fingerprints_to_store: HashMap<String, String> = HashMap::new();
             for (index, directory) in self.config.scan_directories.iter().enumerate() {
+                if directory.content_type == LibraryContentType::Recording {
+                    continue;
+                }
                 let complete = !root_is_frozen(&directory.path)
                     && !incomplete_roots.contains(&directory.path)
                     && self.fingerprint_root_complete(index, &existing_entries);
@@ -867,9 +943,15 @@ impl LibraryProcessor {
     /// follows reachability, not the path prefix: a non-recursive
     /// root does not cover files in subdirectories. Any enabled
     /// directory that consumes the kind wins over protection.
+    /// Recording roots never count here: ordinary row retention
+    /// follows only ordinary roots, while Recording discoveries
+    /// stay available to the DVR projection on their own.
     fn path_unconsumed(&self, path: &Path, music: bool) -> bool {
         let mut protected = false;
         for (index, dir) in self.config.scan_directories.iter().enumerate() {
+            if dir.content_type == LibraryContentType::Recording {
+                continue;
+            }
             if !root_reaches_path(dir, path) {
                 continue;
             }
@@ -936,6 +1018,89 @@ impl LibraryProcessor {
         }
         let consumption = self.scanner.consumption_for(index);
         (!video || consumption.video) && (!music || consumption.music)
+    }
+
+    /// The owner uuids of every protected series component in this
+    /// scan, computed before any series group writes. Scanned series
+    /// groups and their stored owner rows form connected components
+    /// (groups linked when they touch a common owner row). A
+    /// component defers as a whole when any of its owners is
+    /// protected: the owner lies below a frozen root, a group of the
+    /// component scans an episode below a frozen root, or - when the
+    /// component would write a new row over its owners (several
+    /// groups, or one group with several owners) - an owner kind
+    /// stays unconsumed. A single group with a single owner keeps
+    /// the retained-episode reconcile, protected episodes included.
+    /// Seeding these uuids into the deferred set makes the result
+    /// independent of group order: no group of a protected component
+    /// overwrites a shared owner before another group defers.
+    fn deferred_series_component_owners(
+        &self,
+        media_groups: &[MediaGroup],
+        path_owners: &PathOwnerIndex<'_>,
+        frozen_roots: &[PathBuf],
+        force_rescan: bool,
+    ) -> HashSet<String> {
+        let mut group_owners: Vec<Vec<String>> = Vec::new();
+        let mut group_frozen: Vec<bool> = Vec::new();
+        let mut owner_groups: HashMap<String, Vec<usize>> = HashMap::new();
+        let mut owner_entry: HashMap<String, &MetadataCacheEntry> = HashMap::new();
+        for group in media_groups {
+            let MediaGroup::Series { episodes, .. } = group else { continue };
+            let group_index = group_owners.len();
+            let owners = series_owner_rows(group, path_owners);
+            let mut uuids: Vec<String> = Vec::new();
+            for owner in owners {
+                if !uuids.contains(&owner.uuid) {
+                    uuids.push(owner.uuid.clone());
+                }
+                owner_groups.entry(owner.uuid.clone()).or_default().push(group_index);
+                owner_entry.entry(owner.uuid.clone()).or_insert(owner);
+            }
+            group_frozen
+                .push(episodes.iter().any(|episode| path_under_any_root(&episode.file.file_path, frozen_roots)));
+            group_owners.push(uuids);
+        }
+
+        let mut deferred: HashSet<String> = HashSet::new();
+        let mut visited = vec![false; group_owners.len()];
+        for start in 0..group_owners.len() {
+            if visited[start] {
+                continue;
+            }
+            let mut component_groups: Vec<usize> = Vec::new();
+            let mut component_owners: HashSet<String> = HashSet::new();
+            let mut stack = vec![start];
+            visited[start] = true;
+            while let Some(group_index) = stack.pop() {
+                component_groups.push(group_index);
+                for uuid in &group_owners[group_index] {
+                    component_owners.insert(uuid.clone());
+                    if let Some(others) = owner_groups.get(uuid) {
+                        for other in others {
+                            if !visited[*other] {
+                                visited[*other] = true;
+                                stack.push(*other);
+                            }
+                        }
+                    }
+                }
+            }
+            let merge_like = component_groups.len() > 1
+                || component_groups.iter().any(|group_index| group_owners[*group_index].len() > 1);
+            let component_frozen = component_groups.iter().any(|group_index| group_frozen[*group_index]);
+            let protected = component_frozen
+                || component_owners.iter().any(|uuid| {
+                    owner_entry.get(uuid).is_some_and(|owner| {
+                        entry_under_any_root(owner, frozen_roots)
+                            || (merge_like && !force_rescan && !self.video_not_protected_for_entry(owner))
+                    })
+                });
+            if protected {
+                deferred.extend(component_owners);
+            }
+        }
+        deferred
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1533,9 +1698,11 @@ impl LibraryProcessor {
             .collect();
 
         // An owner row with episodes below a frozen root, or an owner
-        // row already kept by a deferred merge in this scan, stays as
-        // stored. A merge (or split across several scanned groups)
-        // that touches any protected owner row also defers: writing a
+        // row already kept by a deferred merge in this scan (the
+        // component pre-pass seeds the deferred set before any
+        // write), stays as stored. A merge (or split across several
+        // scanned groups) that touches any protected owner row also
+        // defers: writing a
         // new series row while keeping the protected owner would leave
         // two series rows for the same consumed episode. The next scan
         // that consumes all involved kinds merges them and retires
@@ -1553,6 +1720,9 @@ impl LibraryProcessor {
         if frozen_or_deferred || protected_merge {
             for owner in &owner_rows {
                 claims.deferred.insert(owner.uuid.clone());
+            }
+            if deferred_group_has_new_or_changed_episode(episodes, &owner_rows) {
+                claims.deferred_incomplete_groups += 1;
             }
             return Ok(ProcessAction::Unchanged);
         }
@@ -2300,6 +2470,7 @@ mod tests {
             files_added: 50,
             files_updated: 20,
             files_removed: 5,
+            files_skipped: 0,
             errors: 2,
         };
 
@@ -5468,14 +5639,25 @@ mod tests {
     fn seeded_series_owner(primary: &Path, episodes: &[(&Path, u32)]) -> MetadataCacheEntry {
         let items: Vec<EpisodeMetadata> = episodes
             .iter()
-            .map(|(path, number)| EpisodeMetadata {
-                title: format!("Episode {number}"),
-                season: 1,
-                episode: *number,
-                file_path: path.to_string_lossy().into_owned(),
-                file_size: 9,
-                file_modified: 1,
-                ..EpisodeMetadata::default()
+            .map(|(path, number)| {
+                let (file_size, file_modified) = std::fs::metadata(path).map_or((0, 0), |meta| {
+                    let modified = meta
+                        .modified()
+                        .ok()
+                        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+                        .and_then(|duration| i64::try_from(duration.as_secs()).ok())
+                        .unwrap_or(0);
+                    (meta.len(), modified)
+                });
+                EpisodeMetadata {
+                    title: format!("Episode {number}"),
+                    season: 1,
+                    episode: *number,
+                    file_path: path.to_string_lossy().into_owned(),
+                    file_size,
+                    file_modified,
+                    ..EpisodeMetadata::default()
+                }
             })
             .collect();
         MetadataCacheEntry::new(
@@ -5641,5 +5823,227 @@ mod tests {
         assert_eq!(entries[0].file_path, movie.to_string_lossy().into_owned());
         let status = processor.catalog_status().await.unwrap();
         assert_eq!((status.movies, status.total_items), (1, 1));
+    }
+
+    #[tokio::test]
+    async fn recording_root_video_consumption_keeps_disabled_movie_row_and_exposes_dvr_discovery() {
+        use shared::model::InputType;
+        use tuliprox_core::model::ConfigInput;
+
+        let storage = tempfile::tempdir().unwrap();
+        let media_root = tempfile::tempdir().unwrap();
+        let movie = media_root.path().join("Feature.Film.2024.mkv");
+        tokio::fs::write(&movie, b"fake movie").await.unwrap();
+
+        let make_config = |movie_enabled: bool| {
+            LibraryConfig::from(&LibraryConfigDto {
+                enabled: true,
+                supported_vod_extensions: vec!["mkv".to_string()],
+                supported_audio_extensions: vec!["mp3".to_string()],
+                scan_directories: vec![
+                    LibraryScanDirectoryDto {
+                        enabled: movie_enabled,
+                        path: media_root.path().to_string_lossy().into_owned(),
+                        name: "movies".to_string(),
+                        content_type: LibraryContentType::Movie,
+                        ..LibraryScanDirectoryDto::default()
+                    },
+                    LibraryScanDirectoryDto {
+                        enabled: true,
+                        path: media_root.path().to_string_lossy().into_owned(),
+                        name: "dvr".to_string(),
+                        content_type: LibraryContentType::Recording,
+                        ..LibraryScanDirectoryDto::default()
+                    },
+                ],
+                metadata: shared::model::LibraryMetadataConfigDto { fallback_to_filename: true, ..Default::default() },
+                ..LibraryConfigDto::default()
+            })
+        };
+        let dvr_video_input = vec![Arc::new(ConfigInput {
+            name: Arc::from("dvr_video"),
+            input_type: InputType::Library,
+            enabled: true,
+            directories: vec![Arc::from("dvr")],
+            ..ConfigInput::default()
+        })];
+        let all_video_input = vec![Arc::new(ConfigInput {
+            name: Arc::from("all_video"),
+            input_type: InputType::Library,
+            enabled: true,
+            ..ConfigInput::default()
+        })];
+
+        let initial_processor =
+            LibraryProcessor::new(make_config(true), None, reqwest::Client::new(), storage.path().to_str().unwrap())
+                .with_scan_inputs(&all_video_input);
+        let initial_scan = initial_processor.scan(false).await.expect("initial movie scan");
+        assert_eq!((initial_scan.files_added, initial_scan.errors), (1, 0));
+        let initial_entries = initial_processor.get_all_entries().await.unwrap();
+        assert_eq!(initial_entries.len(), 1);
+        let movie_uuid = initial_entries[0].uuid.clone();
+
+        // Disable the Movie root while the Recording root stays enabled and selected by a video input.
+        let disabled_cfg = make_config(false);
+        let dvr_scanner = LibraryScanner::new(disabled_cfg.clone())
+            .with_consumption(consumption_from_inputs(&dvr_video_input, &disabled_cfg.scan_directories));
+        let dvr_files = dvr_scanner.scan_all().await.expect("dvr discovery");
+        assert_eq!(dvr_files.len(), 1, "Recording discoveries stay available to the DVR projection");
+        assert_eq!(dvr_files[0].content_type, LibraryContentType::Recording);
+
+        let disabled_processor =
+            LibraryProcessor::new(disabled_cfg, None, reqwest::Client::new(), storage.path().to_str().unwrap())
+                .with_scan_inputs(&dvr_video_input);
+        let disabled_scan = disabled_processor.scan(false).await.expect("scan with disabled movie root");
+        assert_eq!((disabled_scan.files_removed, disabled_scan.errors), (0, 0));
+        let kept_entries = disabled_processor.get_all_entries().await.unwrap();
+        assert_eq!(kept_entries.len(), 1, "cached Movie row must stay for re-enable");
+        assert_eq!(kept_entries[0].uuid, movie_uuid);
+
+        // Also when Movie root is enabled, selecting only the Recording root keeps the unconsumed Movie row.
+        let unconsumed_movie_cfg = make_config(true);
+        let unconsumed_processor =
+            LibraryProcessor::new(unconsumed_movie_cfg, None, reqwest::Client::new(), storage.path().to_str().unwrap())
+                .with_scan_inputs(&dvr_video_input);
+        let unconsumed_scan = unconsumed_processor.scan(false).await.expect("scan with only dvr selected");
+        assert_eq!((unconsumed_scan.files_removed, unconsumed_scan.errors), (0, 0));
+        let still_kept = unconsumed_processor.get_all_entries().await.unwrap();
+        assert_eq!(still_kept.len(), 1);
+        assert_eq!(still_kept[0].uuid, movie_uuid);
+    }
+
+    #[tokio::test]
+    async fn series_reconcile_defers_whole_connected_component_in_both_group_orders() {
+        for reverse in [false, true] {
+            let storage = tempfile::tempdir().unwrap();
+            let dir_a = tempfile::tempdir().unwrap();
+            let dir_b = tempfile::tempdir().unwrap();
+            let alpha_episode = dir_a.path().join("ShowA.S01E01.mkv");
+            let bravo_first = dir_a.path().join("ShowB.S01E01.mkv");
+            let bravo_second = dir_a.path().join("ShowB.S01E02.mkv");
+            let bravo_protected = dir_b.path().join("ShowB.S01E03.mkv");
+            tokio::fs::write(&alpha_episode, b"episode 1").await.unwrap();
+            tokio::fs::write(&bravo_first, b"episode 1").await.unwrap();
+            tokio::fs::write(&bravo_second, b"episode 2").await.unwrap();
+            tokio::fs::write(&bravo_protected, b"episode 3").await.unwrap();
+
+            let seed = two_dir_series_processor(storage.path(), dir_a.path(), dir_b.path(), None);
+            seed.storage.initialize().await.unwrap();
+            // Shared owner is entirely in consumed dir_a (not protected on its own),
+            // while ShowB also touches protected_owner (which has bravo_protected in unconsumed dir_b).
+            let shared_owner = seeded_series_owner(&alpha_episode, &[(&alpha_episode, 1), (&bravo_first, 1)]);
+            let protected_owner = seeded_series_owner(&bravo_protected, &[(&bravo_protected, 3), (&bravo_second, 2)]);
+            let shared_uuid = shared_owner.uuid.clone();
+            let protected_uuid = protected_owner.uuid.clone();
+            let expected_shared_paths = series_episode_paths(&shared_owner);
+            let expected_protected_paths = series_episode_paths(&protected_owner);
+            seed.storage.store(&shared_owner).await.unwrap();
+            seed.storage.store(&protected_owner).await.unwrap();
+
+            let partial = two_dir_series_processor(
+                storage.path(),
+                dir_a.path(),
+                dir_b.path(),
+                Some(vec![DirectoryConsumption { video: true, music: false }, DirectoryConsumption::default()]),
+            );
+            let result = partial.scan_with_series_order(reverse).await.expect("ordered partial scan");
+            assert_eq!(
+                (result.files_added, result.files_updated, result.files_removed, result.errors),
+                (0, 0, 0, 0),
+                "reverse={reverse}: component deferral must write nothing when all scanned episodes already exist"
+            );
+            let entries = partial.get_all_entries().await.unwrap();
+            assert_eq!(entries.len(), 2, "reverse={reverse}: both owners must stay untouched");
+            let kept_shared = entries.iter().find(|entry| entry.uuid == shared_uuid).expect("shared owner kept");
+            let kept_protected =
+                entries.iter().find(|entry| entry.uuid == protected_uuid).expect("protected owner kept");
+            assert_eq!(series_episode_paths(kept_shared), expected_shared_paths, "reverse={reverse}");
+            assert_eq!(series_episode_paths(kept_protected), expected_protected_paths, "reverse={reverse}");
+        }
+    }
+
+    #[tokio::test]
+    async fn deferred_series_group_with_new_or_changed_episode_reports_incomplete_scan() {
+        let storage = tempfile::tempdir().unwrap();
+        let dir_a = tempfile::tempdir().unwrap();
+        let dir_b = tempfile::tempdir().unwrap();
+        let ep1 = dir_b.path().join("Show.S01E01.mkv");
+        let ep2 = dir_a.path().join("Show.S01E02.mkv");
+        let ep3 = dir_a.path().join("Show.S01E03.mkv");
+        tokio::fs::write(&ep1, b"episode 1").await.unwrap();
+        tokio::fs::write(&ep2, b"episode 2").await.unwrap();
+        tokio::fs::write(&ep3, b"episode 3").await.unwrap();
+
+        let seed = two_dir_series_processor(storage.path(), dir_a.path(), dir_b.path(), None);
+        seed.storage.initialize().await.unwrap();
+        let protected_owner = seeded_series_owner(&ep1, &[(&ep1, 1), (&ep2, 2)]);
+        let consumed_owner = seeded_series_owner(&ep3, &[(&ep3, 3)]);
+        seed.storage.store(&protected_owner).await.unwrap();
+        seed.storage.store(&consumed_owner).await.unwrap();
+
+        // Add a brand-new episode in consumed dir_a while protected_owner blocks the merge.
+        let ep4 = dir_a.path().join("Show.S01E04.mkv");
+        tokio::fs::write(&ep4, b"episode 4").await.unwrap();
+
+        let partial = two_dir_series_processor(
+            storage.path(),
+            dir_a.path(),
+            dir_b.path(),
+            Some(vec![DirectoryConsumption { video: true, music: false }, DirectoryConsumption::default()]),
+        );
+        let result = partial.scan_for_target_rebuild().await.expect("scan_for_target_rebuild");
+        assert_eq!(
+            (result.files_added, result.files_updated, result.files_removed, result.errors),
+            (0, 0, 0, 1),
+            "deferred series group with an unsaved new episode must report an error so callers see an incomplete scan"
+        );
+        let entries = partial.get_all_entries().await.unwrap();
+        let ep4_str = ep4.to_string_lossy().into_owned();
+        assert!(entries.iter().all(|entry| !series_episode_paths(entry).contains(&ep4_str)));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn non_utf8_media_file_is_counted_as_skipped_without_catalog_row() {
+        use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+
+        let storage = tempfile::tempdir().unwrap();
+        let media_root = tempfile::tempdir().unwrap();
+        let valid_movie = media_root.path().join("Valid.Movie.2024.mkv");
+        let bad_name = OsStr::from_bytes(b"Broken.\xff.Movie.2024.mkv");
+        let bad_movie = media_root.path().join(bad_name);
+        tokio::fs::write(&valid_movie, b"valid video").await.unwrap();
+        tokio::fs::write(&bad_movie, b"non-utf8 video").await.unwrap();
+
+        let config = LibraryConfig::from(&LibraryConfigDto {
+            enabled: true,
+            supported_vod_extensions: vec!["mkv".to_string()],
+            supported_audio_extensions: vec!["mp3".to_string()],
+            scan_directories: vec![LibraryScanDirectoryDto {
+                path: media_root.path().to_string_lossy().into_owned(),
+                name: "movies".to_string(),
+                content_type: LibraryContentType::Movie,
+                ..LibraryScanDirectoryDto::default()
+            }],
+            metadata: shared::model::LibraryMetadataConfigDto { fallback_to_filename: true, ..Default::default() },
+            ..LibraryConfigDto::default()
+        });
+        let processor = LibraryProcessor::new(config, None, reqwest::Client::new(), storage.path().to_str().unwrap());
+        let result = processor.scan(false).await.expect("scan with non-utf8 file");
+        assert_eq!(
+            result,
+            LibraryScanResult {
+                files_scanned: 1,
+                groups_scanned: 1,
+                files_added: 1,
+                files_updated: 0,
+                files_removed: 0,
+                files_skipped: 1,
+                errors: 0,
+            }
+        );
+        let entries = processor.get_all_entries().await.unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].file_path, valid_movie.to_string_lossy().into_owned());
     }
 }

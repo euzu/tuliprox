@@ -9,7 +9,7 @@ pub struct LibraryScanRequest {
 }
 
 // Scan result with statistics
-#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Default, Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
 pub struct LibraryScanResult {
     pub files_scanned: usize,
     pub groups_scanned: usize,
@@ -17,6 +17,8 @@ pub struct LibraryScanResult {
     pub files_updated: usize,
     pub files_removed: usize,
     pub errors: usize,
+    #[serde(default)]
+    pub files_skipped: usize,
 }
 
 #[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]

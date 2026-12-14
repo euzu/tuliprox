@@ -665,6 +665,7 @@ async fn manual_update_library_empty_rescan_persists_zero_to_zero_and_nonzero_to
                         files_added: 0,
                         files_updated: 0,
                         files_removed: usize::from(previous_population),
+                        files_skipped: 0,
                         errors: 0,
                     }]
                 );
@@ -772,6 +773,7 @@ async fn manual_update_library_scan_errors_keep_real_result_and_block_rebuild() 
             files_added: 0,
             files_updated: 0,
             files_removed: 0,
+            files_skipped: 0,
             errors: 1,
         }]
     );
@@ -976,6 +978,7 @@ async fn assert_library_filtered_empty_publication(boundary: LibraryFilterBounda
                 files_added: 0,
                 files_updated: 0,
                 files_removed: 1,
+                files_skipped: 0,
                 errors: 0
             }]
         );

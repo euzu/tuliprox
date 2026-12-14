@@ -147,8 +147,116 @@ mod tests {
             files_added: 0,
             files_updated: 0,
             files_removed: 0,
+            files_skipped: 0,
             errors,
         }
+    }
+
+    #[tokio::test]
+    async fn manual_update_library_deferred_series_with_new_episode_blocks_target_rebuild() {
+        use shared::model::{LibraryConfigDto, LibraryContentType, LibraryMetadataConfigDto, LibraryScanDirectoryDto};
+        use tuliprox_core::model::LibraryConfig;
+        use tuliprox_library::library::{
+            DirectoryConsumption, EpisodeMetadata, MediaMetadata, MetadataCacheEntry, MetadataStorage, SeriesMetadata,
+        };
+
+        let storage_dir = tempfile::tempdir().unwrap();
+        let dir_a = tempfile::tempdir().unwrap();
+        let dir_b = tempfile::tempdir().unwrap();
+        let ep1 = dir_b.path().join("Show.S01E01.mkv");
+        let ep2 = dir_a.path().join("Show.S01E02.mkv");
+        let ep3 = dir_a.path().join("Show.S01E03.mkv");
+        tokio::fs::write(&ep1, b"episode 1").await.unwrap();
+        tokio::fs::write(&ep2, b"episode 2").await.unwrap();
+        tokio::fs::write(&ep3, b"episode 3").await.unwrap();
+
+        let stamp = |path: &std::path::Path| {
+            let meta = std::fs::metadata(path).unwrap();
+            let modified = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .and_then(|d| i64::try_from(d.as_secs()).ok())
+                .unwrap_or(0);
+            (meta.len(), modified)
+        };
+        let seed_owner = |primary: &std::path::Path, episodes: &[(&std::path::Path, u32)]| {
+            let items: Vec<EpisodeMetadata> = episodes
+                .iter()
+                .map(|(path, number)| {
+                    let (file_size, file_modified) = stamp(path);
+                    EpisodeMetadata {
+                        title: format!("Episode {number}"),
+                        season: 1,
+                        episode: *number,
+                        file_path: path.to_string_lossy().into_owned(),
+                        file_size,
+                        file_modified,
+                        ..EpisodeMetadata::default()
+                    }
+                })
+                .collect();
+            MetadataCacheEntry::new(
+                primary.to_string_lossy().into_owned(),
+                0,
+                0,
+                MediaMetadata::Series(SeriesMetadata {
+                    title: "Show".to_string(),
+                    episodes: Some(items),
+                    ..SeriesMetadata::default()
+                }),
+            )
+        };
+
+        let storage_path =
+            tuliprox_library::library::resolve_metadata_storage_path(None, storage_dir.path().to_str().unwrap());
+        let storage = MetadataStorage::new(storage_path);
+        storage.initialize().await.unwrap();
+        storage.store(&seed_owner(&ep1, &[(&ep1, 1), (&ep2, 2)])).await.unwrap();
+        storage.store(&seed_owner(&ep3, &[(&ep3, 3)])).await.unwrap();
+
+        let ep4 = dir_a.path().join("Show.S01E04.mkv");
+        tokio::fs::write(&ep4, b"episode 4").await.unwrap();
+
+        let config = LibraryConfig::from(&LibraryConfigDto {
+            enabled: true,
+            supported_vod_extensions: vec!["mkv".to_string()],
+            supported_audio_extensions: vec!["mp3".to_string()],
+            scan_directories: vec![
+                LibraryScanDirectoryDto {
+                    path: dir_a.path().to_string_lossy().into_owned(),
+                    name: "a".to_string(),
+                    content_type: LibraryContentType::Auto,
+                    ..LibraryScanDirectoryDto::default()
+                },
+                LibraryScanDirectoryDto {
+                    path: dir_b.path().to_string_lossy().into_owned(),
+                    name: "b".to_string(),
+                    content_type: LibraryContentType::Auto,
+                    ..LibraryScanDirectoryDto::default()
+                },
+            ],
+            metadata: LibraryMetadataConfigDto { fallback_to_filename: true, ..LibraryMetadataConfigDto::default() },
+            ..LibraryConfigDto::default()
+        });
+        let processor =
+            LibraryProcessor::new(config, None, reqwest::Client::new(), storage_dir.path().to_str().unwrap())
+                .with_directory_consumption(vec![
+                    DirectoryConsumption { video: true, music: false },
+                    DirectoryConsumption::default(),
+                ]);
+
+        let rebuilt = Cell::new(false);
+        let reported = std::cell::RefCell::new(None);
+        let outcome = rebuild_after_scan(
+            processor.scan_for_target_rebuild(),
+            |scan| *reported.borrow_mut() = Some(scan),
+            || rebuilt.set(true),
+        )
+        .await;
+        assert!(outcome.is_err(), "manual rebuild must fail when a deferred series dropped a new episode");
+        assert!(!rebuilt.get(), "target rebuild must not start");
+        assert_eq!(reported.borrow().as_ref().map(|r| r.errors), Some(1));
     }
 
     #[tokio::test]

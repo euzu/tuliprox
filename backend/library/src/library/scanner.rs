@@ -187,6 +187,9 @@ impl ScannedMediaFile {
         scan_root: &Path,
         is_audio: bool,
     ) -> io::Result<Self> {
+        let Some(file_path) = path.to_str().map(str::to_string) else {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "Media file path is not valid UTF-8"));
+        };
         let metadata = fs::metadata(path).await?;
         let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default().to_string();
         let extension = path.extension().and_then(|e| e.to_str()).unwrap_or_default().to_lowercase();
@@ -199,7 +202,7 @@ impl ScannedMediaFile {
             .unwrap_or(0);
 
         Ok(Self {
-            file_path: path.display().to_string(),
+            file_path,
             path: path.to_path_buf(),
             file_name,
             extension,
@@ -356,11 +359,13 @@ pub(super) enum ScanCompleteness {
 /// Discovery result of one scan. `failed_paths` holds every path whose
 /// listing or entry read failed in best-effort mode: absence below
 /// such a path is unknown, not deleted files, so the processor keeps
-/// the catalog rows below them.
+/// the catalog rows below them. `files_skipped` counts media files
+/// whose path is not valid UTF-8; they get no catalog row.
 #[derive(Default)]
 pub(super) struct ScanOutcome {
     pub(super) files: Vec<ScannedMediaFile>,
     pub(super) failed_paths: Vec<PathBuf>,
+    pub(super) files_skipped: usize,
 }
 
 impl LibraryScanner {
@@ -410,6 +415,8 @@ impl LibraryScanner {
 
         let mut tagged_files: Vec<(usize, ScannedMediaFile)> = Vec::new();
         let mut failed_paths: Vec<PathBuf> = Vec::new();
+        let mut skipped_paths: HashSet<PathBuf> = HashSet::new();
+        let mut files_skipped: usize = 0;
 
         // A directory without a consuming input is not scanned; the
         // processor keeps its catalog entries untouched. The skipped
@@ -455,9 +462,10 @@ impl LibraryScanner {
             }
 
             info!("Scanning directory: {}", scan_dir.path);
-            match self.scan_directory(scan_dir, completeness, consumption).await {
+            match self.scan_directory(scan_dir, completeness, consumption, &mut skipped_paths).await {
                 Ok(outcome) => {
                     info!("Found {} media files in {}", outcome.files.len(), scan_dir.path);
+                    files_skipped += outcome.files_skipped;
                     tagged_files.extend(outcome.files.into_iter().map(|file| (index, file)));
                     failed_paths.extend(outcome.failed_paths);
                 }
@@ -473,7 +481,7 @@ impl LibraryScanner {
 
         let all_files = deduplicate_discoveries(tagged_files, &self.config.scan_directories);
         info!("Total media files found: {}", all_files.len());
-        Ok(ScanOutcome { files: all_files, failed_paths })
+        Ok(ScanOutcome { files: all_files, failed_paths, files_skipped })
     }
 
     // Recursively scans a single directory for media files
@@ -482,6 +490,7 @@ impl LibraryScanner {
         scan_directory: &LibraryScanDirectory,
         completeness: ScanCompleteness,
         consumption: DirectoryConsumption,
+        skipped_paths: &mut HashSet<PathBuf>,
     ) -> io::Result<ScanOutcome> {
         let path = Path::new(&scan_directory.path);
         let mut failed_paths = Vec::new();
@@ -489,7 +498,7 @@ impl LibraryScanner {
         if completeness == ScanCompleteness::BestEffort && !fs::try_exists(path).await.unwrap_or(false) {
             warn!("Directory does not exist or is not readable: {}", scan_directory.path);
             failed_paths.push(path.to_path_buf());
-            return Ok(ScanOutcome { files: Vec::new(), failed_paths });
+            return Ok(ScanOutcome { files: Vec::new(), failed_paths, files_skipped: 0 });
         }
 
         let dir_metadata = fs::metadata(path).await?;
@@ -499,7 +508,7 @@ impl LibraryScanner {
             }
             warn!("Path is not a directory: {}", scan_directory.path);
             failed_paths.push(path.to_path_buf());
-            return Ok(ScanOutcome { files: Vec::new(), failed_paths });
+            return Ok(ScanOutcome { files: Vec::new(), failed_paths, files_skipped: 0 });
         }
 
         // Directory cycles are only possible through symlinks.
@@ -511,11 +520,12 @@ impl LibraryScanner {
                 visited_dirs.insert(canonical_root);
             } else {
                 failed_paths.push(path.to_path_buf());
-                return Ok(ScanOutcome { files: Vec::new(), failed_paths });
+                return Ok(ScanOutcome { files: Vec::new(), failed_paths, files_skipped: 0 });
             }
         }
 
         let mut files = Vec::new();
+        let skipped_before = skipped_paths.len();
         self.scan_directory_recursive(
             path,
             scan_directory,
@@ -523,10 +533,11 @@ impl LibraryScanner {
             &mut files,
             &mut visited_dirs,
             &mut failed_paths,
+            skipped_paths,
             completeness,
         )
         .await?;
-        Ok(ScanOutcome { files, failed_paths })
+        Ok(ScanOutcome { files, failed_paths, files_skipped: skipped_paths.len() - skipped_before })
     }
 
     /// Scans `path` and, when `recursive`, its subdirectories; collects supported media files into `files`.
@@ -540,6 +551,7 @@ impl LibraryScanner {
         files: &'a mut Vec<ScannedMediaFile>,
         visited_dirs: &'a mut HashSet<PathBuf>,
         failed_paths: &'a mut Vec<PathBuf>,
+        skipped_paths: &'a mut HashSet<PathBuf>,
         completeness: ScanCompleteness,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = io::Result<()>> + Send + 'a>> {
         Box::pin(async move {
@@ -608,6 +620,7 @@ impl LibraryScanner {
                                 files,
                                 visited_dirs,
                                 failed_paths,
+                                skipped_paths,
                                 completeness,
                             )
                             .await
@@ -633,6 +646,12 @@ impl LibraryScanner {
                             && accepts_extension(scan_directory.content_type, is_audio)
                             && consumption.allows(is_audio)
                         {
+                            if entry_path.to_str().is_none() {
+                                if skipped_paths.insert(entry_path.clone()) {
+                                    warn!("Skipping media file with non-UTF-8 path: {}", entry_path.display());
+                                }
+                                continue;
+                            }
                             match tolerate(
                                 ScannedMediaFile::from_path(
                                     &entry_path,
@@ -1306,6 +1325,59 @@ mod tests {
             let scanner_no_follow = LibraryScanner::new(config_no_follow);
             let files_no_follow = scanner_no_follow.scan_all().await.expect("scan_all no follow");
             assert_eq!(files_no_follow.len(), 1);
+        }
+
+        #[tokio::test]
+        async fn test_non_utf8_file_is_skipped_with_one_lossy_warning() {
+            use std::{
+                ffi::OsStr,
+                os::unix::ffi::OsStrExt,
+                sync::{Mutex, Once},
+            };
+
+            struct WarnCapture(Mutex<Vec<String>>);
+            impl log::Log for WarnCapture {
+                fn enabled(&self, metadata: &log::Metadata<'_>) -> bool { metadata.level() <= log::Level::Warn }
+                fn log(&self, record: &log::Record<'_>) {
+                    if record.level() == log::Level::Warn {
+                        self.0.lock().unwrap().push(record.args().to_string());
+                    }
+                }
+                fn flush(&self) {}
+            }
+            static CAPTURE: WarnCapture = WarnCapture(Mutex::new(Vec::new()));
+            static INIT_LOG: Once = Once::new();
+            INIT_LOG.call_once(|| {
+                if log::set_logger(&CAPTURE).is_ok() {
+                    log::set_max_level(log::LevelFilter::Warn);
+                }
+            });
+
+            let temp = tempdir().expect("tempdir");
+            let root_dir = temp.path().join("media");
+            tokio::fs::create_dir_all(&root_dir).await.expect("create root");
+            let valid_file = root_dir.join("good.mp4");
+            let invalid_file = root_dir.join(OsStr::from_bytes(b"bad-\xff-name.mp4"));
+            tokio::fs::write(&valid_file, b"good").await.expect("write valid");
+            tokio::fs::write(&invalid_file, b"bad").await.expect("write invalid");
+
+            // Two overlapping roots reach the same directory; the non-UTF-8 file still warns once.
+            let scanner = LibraryScanner::new(test_library_config(vec![
+                scan_dir(temp.path(), true, false),
+                scan_dir(&root_dir, false, false),
+            ]));
+            let files = scanner.scan_all().await.expect("scan_all");
+            assert_eq!(files.len(), 1);
+            assert_eq!(files[0].file_path, valid_file.to_str().unwrap());
+
+            let lossy_path = invalid_file.display().to_string();
+            let matching_warnings: Vec<String> =
+                CAPTURE.0.lock().unwrap().iter().filter(|msg| msg.contains(&lossy_path)).cloned().collect();
+            assert_eq!(
+                matching_warnings.len(),
+                1,
+                "expected one lossy warning for {lossy_path}, got {matching_warnings:?}"
+            );
         }
     }
 }

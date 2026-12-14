@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+- **Library scan retention, series deferral, and non-UTF-8 file handling stay deterministic.** Ordinary catalog
+  retention and classification fingerprints now count only `auto`, `movie`, `series`, and `music` scan
+  directories, so an enabled `recording` (DVR) directory on a shared path keeps DVR discovery active without
+  deleting cached rows from a disabled or unconsumed ordinary directory. Series reconciliation plans connected
+  components of scanned series groups and their stored owner rows before any write, deferring the entire
+  component regardless of group order whenever any involved owner or group is protected, and counts deferred
+  series groups holding new or changed episodes as scan errors so manual target rebuilds do not run on an
+  incomplete catalog. Media files whose path is not valid UTF-8 are skipped during discovery with one lossy
+  warning per file and counted in `files_skipped` instead of storing lossy paths, and the local library docs
+  clarify that a clean scan after a frozen-directory kind change retires the old row only once the old kind is
+  no longer protected.
+
 - **Library scans preserve protected rows across frozen roots, series merges, and DVR directories.** Below a
   frozen scan directory (failed listing), a readable file that changed kind now writes under a fresh id and
   keeps the stored row of the old kind until the next clean scan retires it, while same-kind updates still
