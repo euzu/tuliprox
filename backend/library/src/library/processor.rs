@@ -715,8 +715,17 @@ impl LibraryProcessor {
         };
         let mut processed_paths: HashSet<String> = HashSet::new();
         let shared_series_owners = shared_series_owner_uuids(&media_groups, &path_owners);
-        let discovery_paths: HashSet<String> =
-            media_groups.iter().flat_map(|group| group_file_paths(group)).map(std::borrow::ToOwned::to_owned).collect();
+        // Series discoveries only: an episode now discovered as a
+        // track or movie is absent from every series group, so a
+        // deferred row that keeps it reads incomplete. Episodes of
+        // every series group belong to the set, so an episode that
+        // only moved to another series group stays exempt.
+        let series_discovery_paths: HashSet<String> = media_groups
+            .iter()
+            .filter(|group| matches!(group, MediaGroup::Series { .. }))
+            .flat_map(|group| group_file_paths(group))
+            .map(std::borrow::ToOwned::to_owned)
+            .collect();
         for group in &media_groups {
             let paths = group_file_paths(group);
             let confirmed_before = uuid_claims.confirmed.len();
@@ -733,7 +742,7 @@ impl LibraryProcessor {
                     &path_owners,
                     &shared_series_owners,
                     &reclassify_paths,
-                    &discovery_paths,
+                    &series_discovery_paths,
                 )
                 .await
             {
@@ -928,13 +937,14 @@ impl LibraryProcessor {
     }
 
     /// Whether a deferred series group holds a stored file-backed
-    /// episode that no group in this scan discovered, below a root
-    /// this scan consumes and did not freeze. The deferred row keeps
-    /// the episode as stored, so the scan reads incomplete.
+    /// episode that no series group in this scan discovered, below a
+    /// root this scan consumes and did not freeze. A track or movie
+    /// discovery of the same path does not count: the deferred row
+    /// keeps the episode as stored, so the scan reads incomplete.
     fn deferred_group_has_missing_episode(
         &self,
         owner_rows: &[&MetadataCacheEntry],
-        discovery_paths: &HashSet<String>,
+        series_discovery_paths: &HashSet<String>,
         frozen_roots: &[PathBuf],
         force_rescan: bool,
     ) -> bool {
@@ -947,7 +957,7 @@ impl LibraryProcessor {
             .flatten()
             .filter(|episode| !episode.file_path.is_empty())
             .any(|episode| {
-                !discovery_paths.contains(&episode.file_path)
+                !series_discovery_paths.contains(&episode.file_path)
                     && !path_under_any_root(&episode.file_path, frozen_roots)
                     && (force_rescan || !self.path_unconsumed(Path::new(&episode.file_path), false))
             })
@@ -1154,7 +1164,7 @@ impl LibraryProcessor {
         path_owners: &PathOwnerIndex<'_>,
         shared_series_owners: &HashSet<String>,
         reclassify_roots: &[PathBuf],
-        discovery_paths: &HashSet<String>,
+        series_discovery_paths: &HashSet<String>,
     ) -> Result<ProcessAction, LibraryProcessError> {
         match group {
             MediaGroup::Movie { .. } => {
@@ -1187,7 +1197,7 @@ impl LibraryProcessor {
                     frozen_roots,
                     claims,
                     reclassify_roots,
-                    discovery_paths,
+                    series_discovery_paths,
                 )
                 .await
             }
@@ -1707,7 +1717,7 @@ impl LibraryProcessor {
         frozen_roots: &[PathBuf],
         claims: &mut ScanUuidClaims,
         reclassify_roots: &[PathBuf],
-        discovery_paths: &HashSet<String>,
+        series_discovery_paths: &HashSet<String>,
     ) -> Result<ProcessAction, LibraryProcessError> {
         let MediaGroup::Series { show_key, episodes } = group else {
             return Err(LibraryProcessError::Resolve(format!("Expected series to resolve but got {group}")));
@@ -1762,7 +1772,12 @@ impl LibraryProcessor {
                 claims.deferred.insert(owner.uuid.clone());
             }
             if deferred_group_has_new_or_changed_episode(episodes, &owner_rows)
-                || self.deferred_group_has_missing_episode(&owner_rows, discovery_paths, frozen_roots, force_rescan)
+                || self.deferred_group_has_missing_episode(
+                    &owner_rows,
+                    series_discovery_paths,
+                    frozen_roots,
+                    force_rescan,
+                )
             {
                 claims.deferred_incomplete_groups += 1;
             }
@@ -5707,7 +5722,7 @@ mod tests {
         let config = LibraryConfig::from(&LibraryConfigDto {
             enabled: true,
             supported_vod_extensions: vec!["mkv".to_string()],
-            supported_audio_extensions: vec!["mp3".to_string()],
+            supported_audio_extensions: vec!["mp3".to_string(), "mp4".to_string()],
             scan_directories: vec![
                 LibraryScanDirectoryDto {
                     path: dir_a.to_string_lossy().into_owned(),
@@ -6096,6 +6111,64 @@ mod tests {
         let entries = partial.get_all_entries().await.unwrap();
         let ep4_str = ep4.to_string_lossy().into_owned();
         assert!(entries.iter().all(|entry| !series_episode_paths(entry).contains(&ep4_str)));
+    }
+
+    #[tokio::test]
+    async fn deferred_series_with_episode_now_discovered_as_track_reports_incomplete_scan() {
+        use super::super::scanner::DirectoryConsumption;
+
+        let storage = tempfile::tempdir().unwrap();
+        let dir_a = tempfile::tempdir().unwrap();
+        let dir_b = tempfile::tempdir().unwrap();
+        let ep1 = dir_b.path().join("Show.S01E01.mkv");
+        let ep2 = dir_a.path().join("Show.S01E02.mkv");
+        let ep3 = dir_a.path().join("Show.S01E03.mkv");
+        // The stored S01E04 episode uses an extension the audio list now
+        // claims, so this scan discovers it as a music track, not as a
+        // series episode of any series group.
+        let stale = dir_a.path().join("Show.S01E04.mp4");
+        tokio::fs::write(&ep1, b"episode 1").await.unwrap();
+        tokio::fs::write(&ep2, b"episode 2").await.unwrap();
+        tokio::fs::write(&ep3, b"episode 3").await.unwrap();
+        tokio::fs::write(&stale, b"episode 4").await.unwrap();
+
+        let seed = two_dir_series_processor(storage.path(), dir_a.path(), dir_b.path(), None);
+        seed.storage.initialize().await.unwrap();
+        let protected_owner = seeded_series_owner(&ep1, &[(&ep1, 1), (&ep2, 2), (&stale, 4)]);
+        let consumed_owner = seeded_series_owner(&ep3, &[(&ep3, 3)]);
+        let protected_uuid = protected_owner.uuid.clone();
+        seed.storage.store(&protected_owner).await.unwrap();
+        seed.storage.store(&consumed_owner).await.unwrap();
+
+        // dir_b stays unconsumed, so the merge of the two owners defers.
+        // The stale episode lies in consumed dir_a and no series group
+        // discovers it in this scan, so the deferred group is incomplete
+        // even though a track group discovers the same file path.
+        let partial = two_dir_series_processor(
+            storage.path(),
+            dir_a.path(),
+            dir_b.path(),
+            Some(vec![DirectoryConsumption { video: true, music: true }, DirectoryConsumption::default()]),
+        );
+        let result = partial.scan(false).await.expect("partial scan");
+        assert_eq!(
+            (result.files_added, result.files_updated, result.files_removed, result.errors),
+            (1, 0, 0, 1),
+            "track row is written, and the deferred series group holding the stale episode must report an error"
+        );
+        let entries = partial.get_all_entries().await.unwrap();
+        assert_eq!(entries.len(), 3, "both series owners stay, plus the new track row");
+        let stale_str = stale.to_string_lossy().into_owned();
+        let kept_protected = entries.iter().find(|entry| entry.uuid == protected_uuid).expect("protected owner kept");
+        assert!(
+            series_episode_paths(kept_protected).contains(&stale_str),
+            "deferred series row keeps the stale episode as stored"
+        );
+        let track_rows: Vec<&MetadataCacheEntry> = entries
+            .iter()
+            .filter(|entry| entry.file_path == stale_str && matches!(entry.metadata, MediaMetadata::Music(_)))
+            .collect();
+        assert_eq!(track_rows.len(), 1, "the stale episode file is cataloged as a track in this scan");
     }
 
     #[cfg(unix)]

@@ -5,9 +5,11 @@
 - **Library scans keep removals exact after failed listings, deferred series, and non-UTF-8 aliases.** A failed
   `recording` scan directory no longer freezes an ordinary directory on the same path, so deleted ordinary
   files still prune while the recording failure still counts as a scan error. A deferred series group whose
-  stored episode vanished from a consumed, unfrozen directory now counts as a scan error, so a manual rescan
+  stored episode vanished from a consumed, unfrozen directory, or is now discovered only as a track or movie
+  instead of a series episode, now counts as a scan error, so a manual rescan
   does not rebuild targets from a stale episode. The non-UTF-8 skipped count survives a failed root listing,
-  a non-UTF-8 directory symlink no longer blocks its representable target directory, and a manual library
+  a non-UTF-8 directory symlink no longer blocks its representable target directory and no longer counts as a
+  skipped file, and a manual library
   rescan aborts the target rebuild when the sources changed during the scan. The local library docs state
   that a clean scan after a freeze applies removals only for rows that are no longer protected.
 

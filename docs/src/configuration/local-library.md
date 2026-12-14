@@ -270,7 +270,8 @@ the next scan with a consumer again is the normal incremental scan, not a full r
 a directory removed from `library.scan_directories` removes catalog entries like a deleted directory. With no
 `library` or `music_library` input enabled there is no scan. Media files whose path is not valid UTF-8 are
 skipped during discovery with one warning per file and counted as skipped in the scan result without creating a
-catalog entry. In the music API, a music folder carries the name
+catalog entry. A directory alias with a path that is not valid UTF-8 is skipped with one warning and does not
+count as a skipped file. In the music API, a music folder carries the name
 of its scan directory. Two rules keep scans simple when something changes or fails midway:
 
 * **Classification changes reclassify the directory once, without dropping entries first.** Each scan directory

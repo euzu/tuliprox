@@ -418,6 +418,7 @@ impl LibraryScanner {
         let mut tagged_files: Vec<(usize, ScannedMediaFile)> = Vec::new();
         let mut failed_paths: Vec<(usize, PathBuf)> = Vec::new();
         let mut skipped_paths: HashSet<PathBuf> = HashSet::new();
+        let mut warned_non_utf8_dirs: HashSet<PathBuf> = HashSet::new();
 
         // A directory without a consuming input is not scanned; the
         // processor keeps its catalog entries untouched. The skipped
@@ -463,7 +464,17 @@ impl LibraryScanner {
             }
 
             info!("Scanning directory: {}", scan_dir.path);
-            match self.scan_directory(index, scan_dir, completeness, consumption, &mut skipped_paths).await {
+            match self
+                .scan_directory(
+                    index,
+                    scan_dir,
+                    completeness,
+                    consumption,
+                    &mut skipped_paths,
+                    &mut warned_non_utf8_dirs,
+                )
+                .await
+            {
                 Ok(outcome) => {
                     info!("Found {} media files in {}", outcome.files.len(), scan_dir.path);
                     tagged_files.extend(outcome.files.into_iter().map(|file| (index, file)));
@@ -495,6 +506,7 @@ impl LibraryScanner {
         completeness: ScanCompleteness,
         consumption: DirectoryConsumption,
         skipped_paths: &mut HashSet<PathBuf>,
+        warned_non_utf8_dirs: &mut HashSet<PathBuf>,
     ) -> io::Result<ScanOutcome> {
         let path = Path::new(&scan_directory.path);
         let mut failed_paths = Vec::new();
@@ -547,6 +559,7 @@ impl LibraryScanner {
             &mut visited_dirs,
             &mut failed_paths,
             skipped_paths,
+            warned_non_utf8_dirs,
             completeness,
         )
         .await?;
@@ -566,6 +579,7 @@ impl LibraryScanner {
         visited_dirs: &'a mut HashSet<PathBuf>,
         failed_paths: &'a mut Vec<PathBuf>,
         skipped_paths: &'a mut HashSet<PathBuf>,
+        warned_non_utf8_dirs: &'a mut HashSet<PathBuf>,
         completeness: ScanCompleteness,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = io::Result<()>> + Send + 'a>> {
         Box::pin(async move {
@@ -613,9 +627,11 @@ impl LibraryScanner {
                             // rows below it, so it must not claim its
                             // canonical target as visited either: a
                             // representable path to the same directory
-                            // still scans.
+                            // still scans. The directory itself counts
+                            // no skipped file: `files_skipped` holds
+                            // media files only.
                             if entry_path.to_str().is_none() {
-                                if skipped_paths.insert(entry_path.clone()) {
+                                if warned_non_utf8_dirs.insert(entry_path.clone()) {
                                     warn!("Skipping directory with non-UTF-8 path: {}", entry_path.display());
                                 }
                                 continue;
@@ -646,6 +662,7 @@ impl LibraryScanner {
                                 visited_dirs,
                                 failed_paths,
                                 skipped_paths,
+                                warned_non_utf8_dirs,
                                 completeness,
                             )
                             .await
@@ -1454,6 +1471,8 @@ mod tests {
 
         /// A non-UTF-8 directory alias sorted first does not claim the
         /// canonical directory: the representable path is still scanned.
+        /// The alias is a directory, not a media file, so it never
+        /// counts in `files_skipped`, whatever the directory holds.
         #[tokio::test]
         async fn test_non_utf8_symlink_alias_does_not_claim_canonical_dir() {
             use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
@@ -1462,8 +1481,11 @@ mod tests {
             let root_dir = temp.path().join("root");
             let real_dir = root_dir.join("z_real");
             tokio::fs::create_dir_all(&real_dir).await.expect("create real dir");
-            let movie = real_dir.join("movie.mp4");
-            tokio::fs::write(&movie, b"content").await.expect("write movie");
+            let movies: Vec<PathBuf> =
+                ["movie1.mp4", "movie2.mp4", "movie3.mp4"].iter().map(|name| real_dir.join(name)).collect();
+            for movie in &movies {
+                tokio::fs::write(movie, b"content").await.expect("write movie");
+            }
             let alias = root_dir.join(OsStr::from_bytes(b"a-\xff"));
             symlink(&real_dir, &alias).expect("create alias");
 
@@ -1471,10 +1493,35 @@ mod tests {
             let outcome =
                 scanner.scan_all_with_completeness(ScanCompleteness::BestEffort).await.expect("best effort scan");
 
-            assert_eq!(outcome.files_skipped, 1);
+            assert_eq!(outcome.files_skipped, 0, "a skipped directory alias is not a skipped media file");
             assert_eq!(outcome.failed_paths.len(), 0);
-            assert_eq!(outcome.files.len(), 1);
-            assert_eq!(outcome.files[0].path, movie);
+            let mut found: Vec<PathBuf> = outcome.files.iter().map(|file| file.path.clone()).collect();
+            found.sort();
+            let mut expected = movies;
+            expected.sort();
+            assert_eq!(found, expected, "every file below the alias target is found via the representable path");
+        }
+
+        /// An empty directory behind a non-UTF-8 alias counts no
+        /// skipped media file either.
+        #[tokio::test]
+        async fn test_non_utf8_empty_dir_alias_is_not_counted_as_skipped_file() {
+            use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+
+            let temp = tempdir().expect("tempdir");
+            let root_dir = temp.path().join("root");
+            let real_dir = root_dir.join("z_real");
+            tokio::fs::create_dir_all(&real_dir).await.expect("create real dir");
+            let alias = root_dir.join(OsStr::from_bytes(b"a-\xff"));
+            symlink(&real_dir, &alias).expect("create alias");
+
+            let scanner = LibraryScanner::new(test_library_config(vec![scan_dir(&root_dir, true, true)]));
+            let outcome =
+                scanner.scan_all_with_completeness(ScanCompleteness::BestEffort).await.expect("best effort scan");
+
+            assert_eq!(outcome.files_skipped, 0, "an empty skipped directory holds no skipped media file");
+            assert_eq!(outcome.failed_paths.len(), 0);
+            assert_eq!(outcome.files.len(), 0);
         }
     }
 }
