@@ -380,6 +380,7 @@ mod tests {
                 path: "/lib".to_string(),
                 name: String::new(),
                 content_type: shared::model::LibraryContentType::Music,
+                recursive: true,
             }],
             "The",
         );

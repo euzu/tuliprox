@@ -268,23 +268,23 @@ fn build_movie_playlist_item(
 /// roots and omits it only when none remain; movies and music keep
 /// the row-level check on the file path. Series identity does not
 /// ride on this filter; it follows the input selection alone.
-fn entry_emits(entry: &mut MetadataCacheEntry, kind: CatalogKind, roots: &[PathBuf]) -> Option<()> {
+fn entry_emits(entry: &mut MetadataCacheEntry, kind: CatalogKind, roots: &[DirectoryRoot]) -> Option<()> {
     if kind == CatalogKind::Video && matches!(entry.metadata, MediaMetadata::Series(_)) {
         return filter_series_to_roots(entry, roots);
     }
-    roots.iter().any(|root| Path::new(&entry.file_path).starts_with(root)).then_some(())
+    roots.iter().any(|root| root_reaches_path(root, Path::new(&entry.file_path))).then_some(())
 }
 
 /// Keeps only the episodes under one of the roots and rebuilds the
 /// counts from them. Returns None when no episode remains: the
 /// series is omitted from the input.
-fn filter_series_to_roots(entry: &mut MetadataCacheEntry, roots: &[PathBuf]) -> Option<()> {
+fn filter_series_to_roots(entry: &mut MetadataCacheEntry, roots: &[DirectoryRoot]) -> Option<()> {
     let MediaMetadata::Series(series) = &mut entry.metadata else {
         return Some(());
     };
     let episodes = series.episodes.as_mut()?;
     episodes.retain(|episode| {
-        !episode.file_path.is_empty() && roots.iter().any(|root| Path::new(&episode.file_path).starts_with(root))
+        !episode.file_path.is_empty() && roots.iter().any(|root| root_reaches_path(root, Path::new(&episode.file_path)))
     });
     if episodes.is_empty() {
         return None;
@@ -298,14 +298,32 @@ fn filter_series_to_roots(entry: &mut MetadataCacheEntry, roots: &[PathBuf]) -> 
     Some(())
 }
 
+/// One scan directory an input reads, with the reach the scanner
+/// uses: a recursive root covers every descendant, a non-recursive
+/// root only the files directly inside it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DirectoryRoot {
+    path: PathBuf,
+    recursive: bool,
+}
+
+fn root_reaches_path(root: &DirectoryRoot, path: &Path) -> bool {
+    if root.recursive {
+        path.starts_with(&root.path)
+    } else {
+        path.parent() == Some(root.path.as_path())
+    }
+}
+
 /// Roots an input reads: its `directories` selection, or every enabled
-/// scan directory when the selection is empty. Matching uses
-/// `Path::starts_with`, so `/music` never matches `/music2`. No enabled
+/// scan directory when the selection is empty. Matching follows the
+/// scanner reach rule, so `/music` never matches `/music2` and a
+/// non-recursive root never matches a subdirectory. No enabled
 /// matching directory means no roots, and the caller emits nothing.
 /// The root content type gates the input kind like the music index:
 /// `music_library` reads Music and Auto roots only, the video input
-/// never reads Music-only roots.
-fn directory_roots(library_config: &LibraryConfig, input: &ConfigInput) -> Vec<PathBuf> {
+/// never reads Music-only or Recording roots.
+fn directory_roots(library_config: &LibraryConfig, input: &ConfigInput) -> Vec<DirectoryRoot> {
     let selected = &input.directories;
     let music_input = input.input_type == InputType::MusicLibrary;
     library_config
@@ -317,10 +335,10 @@ fn directory_roots(library_config: &LibraryConfig, input: &ConfigInput) -> Vec<P
                 && if music_input {
                     matches!(dir.content_type, LibraryContentType::Music | LibraryContentType::Auto)
                 } else {
-                    dir.content_type != LibraryContentType::Music
+                    !matches!(dir.content_type, LibraryContentType::Music | LibraryContentType::Recording)
                 }
         })
-        .map(|dir| PathBuf::from(&dir.path))
+        .map(|dir| DirectoryRoot { path: PathBuf::from(&dir.path), recursive: dir.recursive })
         .collect()
 }
 
@@ -1303,12 +1321,14 @@ mod tests {
                 enabled: true,
                 path: "/movies".to_string(),
                 name: "movies".to_string(),
+                recursive: true,
                 ..Default::default()
             },
             tuliprox_core::model::LibraryScanDirectory {
                 enabled: true,
                 path: "/music".to_string(),
                 name: "music".to_string(),
+                recursive: true,
                 ..Default::default()
             },
         ];
@@ -1735,6 +1755,7 @@ mod tests {
                 enabled: true,
                 path: (*path).to_string(),
                 name: (*name).to_string(),
+                recursive: true,
                 ..Default::default()
             })
             .collect();
@@ -1919,5 +1940,145 @@ mod tests {
         let (groups, errors) = download_library_playlist(&client, &app_config, &video_input).await;
         assert!(errors.is_empty());
         assert_eq!(titles(&groups), ["Film In Auto", "Film In Movies"]);
+    }
+
+    #[tokio::test]
+    async fn non_recursive_input_root_does_not_emit_subdirectory_entries() {
+        use shared::model::LibraryContentType;
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let mut library = enabled_library_config();
+        library.scan_directories = vec![
+            tuliprox_core::model::LibraryScanDirectory {
+                enabled: true,
+                path: "/media".to_string(),
+                name: "top".to_string(),
+                content_type: LibraryContentType::Auto,
+                recursive: false,
+                ..Default::default()
+            },
+            tuliprox_core::model::LibraryScanDirectory {
+                enabled: true,
+                path: "/media/private".to_string(),
+                name: "private".to_string(),
+                content_type: LibraryContentType::Auto,
+                recursive: true,
+                ..Default::default()
+            },
+        ];
+        let track = |path: &str, title: &str| {
+            music_entry(
+                path,
+                &format!("uuid-{title}"),
+                MusicMetadata { title: title.to_string(), ..Default::default() },
+            )
+        };
+        let film = |path: &str, title: &str| {
+            MetadataCacheEntry::new(
+                path.to_string(),
+                123,
+                456,
+                MediaMetadata::Movie(MovieMetadata { title: title.to_string(), ..MovieMetadata::default() }),
+            )
+        };
+        let show = series_entry(
+            "/media/Show.S01E01.mkv",
+            "series-uuid-nr",
+            "Show",
+            &[1],
+            vec![
+                episode("/media/Show.S01E01.mkv", 1, 1, "Top Episode"),
+                episode("/media/private/Show.S01E02.mkv", 1, 2, "Private Episode"),
+            ],
+        );
+        write_catalog(
+            &temp,
+            &[
+                track("/media/Top Song.flac", "Top Song"),
+                track("/media/private/Private Song.flac", "Private Song"),
+                film("/media/Top Film.mkv", "Top Film"),
+                film("/media/private/Private Film.mkv", "Private Film"),
+                show,
+            ],
+        );
+        let app_config = catalog_app_config(temp.path(), Some(library));
+        let client = reqwest::Client::new();
+        let titles = |groups: &[PlaylistGroup]| -> Vec<String> {
+            let mut names: Vec<String> =
+                groups.iter().flat_map(|g| g.channels.iter().map(|i| i.header.title.to_string())).collect();
+            names.sort();
+            names
+        };
+
+        let music_input = ConfigInput {
+            name: Arc::from("music"),
+            input_type: InputType::MusicLibrary,
+            directories: vec![Arc::from("top")],
+            ..ConfigInput::default()
+        };
+        let (groups, errors) = download_music_library_playlist(&client, &app_config, &music_input).await;
+        assert!(errors.is_empty());
+        assert_eq!(
+            titles(&groups),
+            ["Top Song"],
+            "non-recursive top root must not emit the private subdirectory track"
+        );
+
+        let video_input = ConfigInput {
+            name: Arc::from("video"),
+            input_type: InputType::Library,
+            directories: vec![Arc::from("top")],
+            ..ConfigInput::default()
+        };
+        let (groups, errors) = download_library_playlist(&client, &app_config, &video_input).await;
+        assert!(errors.is_empty());
+        assert_eq!(
+            titles(&groups),
+            ["S01E01 - Top Episode", "Show", "Top Film"],
+            "non-recursive top root must not emit private subdirectory movie or episode"
+        );
+    }
+
+    #[tokio::test]
+    async fn video_input_without_selection_ignores_recording_directories() {
+        use shared::model::LibraryContentType;
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let mut library = enabled_library_config();
+        library.scan_directories = vec![
+            tuliprox_core::model::LibraryScanDirectory {
+                enabled: false,
+                path: "/media".to_string(),
+                name: "movies".to_string(),
+                content_type: LibraryContentType::Movie,
+                recursive: true,
+                ..Default::default()
+            },
+            tuliprox_core::model::LibraryScanDirectory {
+                enabled: true,
+                path: "/media".to_string(),
+                name: "dvr".to_string(),
+                content_type: LibraryContentType::Recording,
+                recursive: true,
+                ..Default::default()
+            },
+        ];
+        let film = MetadataCacheEntry::new(
+            "/media/Cached Film.mkv".to_string(),
+            123,
+            456,
+            MediaMetadata::Movie(MovieMetadata { title: "Cached Film".to_string(), ..MovieMetadata::default() }),
+        );
+        write_catalog(&temp, &[film]);
+        let app_config = catalog_app_config(temp.path(), Some(library));
+        let client = reqwest::Client::new();
+        let video_input =
+            ConfigInput { name: Arc::from("video"), input_type: InputType::Library, ..ConfigInput::default() };
+        let (groups, errors) = download_library_playlist(&client, &app_config, &video_input).await;
+        assert!(errors.is_empty());
+        assert!(
+            groups.is_empty(),
+            "a Recording directory alone must not expose the disabled directory catalog: {groups:?}"
+        );
     }
 }

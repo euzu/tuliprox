@@ -118,6 +118,7 @@ fn track_cover(m: &MusicMetadata, thumbnail_hash: Option<&str>) -> Option<MusicC
 struct Root {
     path: PathBuf,
     name: String,
+    recursive: bool,
 }
 
 fn normalize_root(path: &str) -> PathBuf {
@@ -133,7 +134,17 @@ fn normalize_root(path: &str) -> PathBuf {
     normalized
 }
 
-fn root_matches(root: &Path, path: &str) -> bool { Path::new(path).strip_prefix(root).is_ok() }
+/// Whether a root reaches a track path, with the scanner rule: a
+/// recursive root covers every descendant, a non-recursive root
+/// only the files directly inside it.
+fn root_matches(root: &Root, path: &str) -> bool {
+    let path = Path::new(path);
+    if root.recursive {
+        path.starts_with(&root.path)
+    } else {
+        path.parent() == Some(root.path.as_path())
+    }
+}
 
 /// The longest matching root wins; ties keep scan order.
 fn assign_root(roots: &[Root], path: &str) -> Option<usize> {
@@ -141,7 +152,7 @@ fn assign_root(roots: &[Root], path: &str) -> Option<usize> {
     for (position, root) in roots.iter().enumerate() {
         let depth = root.path.components().count();
         let deeper = best.is_none_or(|current| depth > roots[current].path.components().count());
-        if root_matches(&root.path, path) && deeper {
+        if root_matches(root, path) && deeper {
             best = Some(position);
         }
     }
@@ -262,7 +273,7 @@ pub(super) fn build_index(
     let roots: Vec<Root> = scan_dirs
         .iter()
         .filter(|dir| matches!(dir.content_type, LibraryContentType::Music | LibraryContentType::Auto))
-        .map(|dir| Root { path: normalize_root(&dir.path), name: dir.name.clone() })
+        .map(|dir| Root { path: normalize_root(&dir.path), name: dir.name.clone(), recursive: dir.recursive })
         .collect();
     let root_of: Vec<Option<usize>> = sorted.iter().map(|(_, entry)| assign_root(&roots, &entry.file_path)).collect();
     let (folders, folder_id_of_root) = build_folders(&roots, &root_of);

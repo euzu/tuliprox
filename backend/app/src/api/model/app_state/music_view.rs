@@ -827,11 +827,13 @@ mod tests {
                 path: "/one".to_string(),
                 name: "one".to_string(),
                 content_type: shared::model::LibraryContentType::Music,
+                recursive: true,
             },
             MusicScanDir {
                 path: "/two".to_string(),
                 name: "two".to_string(),
                 content_type: shared::model::LibraryContentType::Music,
+                recursive: true,
             },
         ];
         Arc::new(MusicIndex::build(&entries, &dirs, ""))
@@ -1111,11 +1113,13 @@ mod tests {
                 path: "/one".to_string(),
                 name: "one".to_string(),
                 content_type: shared::model::LibraryContentType::Music,
+                recursive: true,
             },
             MusicScanDir {
                 path: "/two".to_string(),
                 name: "two".to_string(),
                 content_type: shared::model::LibraryContentType::Music,
+                recursive: true,
             },
         ];
         Arc::new(MusicIndex::build(&entries, &dirs, ""))

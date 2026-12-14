@@ -6,7 +6,7 @@ use shared::{
         PlaylistUpdateState, PluginHost, SourceStats,
     },
 };
-use std::{future::Future, io};
+use std::{future::Future, io, sync::Arc};
 use tuliprox_core::model::UpdateGuard;
 use tuliprox_library::library::LibraryProcessor;
 
@@ -40,6 +40,26 @@ async fn rebuild_after_scan<T>(
     }
     before_rebuild()?;
     Ok(rebuild())
+}
+
+/// Whether both snapshots the scan ran with are still current. The
+/// scan reads the library config, so a config reload during the scan
+/// blocks the rebuild just like a sources reload does.
+fn scan_snapshots_unchanged(
+    scan_sources: &Arc<tuliprox_core::model::SourcesConfig>,
+    scan_config: &Arc<tuliprox_core::model::Config>,
+    current_sources: &Arc<tuliprox_core::model::SourcesConfig>,
+    current_config: &Arc<tuliprox_core::model::Config>,
+) -> bool {
+    Arc::ptr_eq(scan_sources, current_sources) && Arc::ptr_eq(scan_config, current_config)
+}
+
+fn scan_still_current(
+    scan_sources: &Arc<tuliprox_core::model::SourcesConfig>,
+    scan_config: &Arc<tuliprox_core::model::Config>,
+    app_config: &tuliprox_core::model::AppConfig,
+) -> bool {
+    scan_snapshots_unchanged(scan_sources, scan_config, &app_config.sources.load_full(), &app_config.config.load_full())
 }
 
 pub(super) async fn process_manual_update<E: EventSink + Clone + 'static, M: MetadataUpdateSink, P: PluginHost>(
@@ -82,6 +102,7 @@ pub(super) async fn process_manual_update<E: EventSink + Clone + 'static, M: Met
             (library, config.metadata_update.clone(), config.storage_dir.clone())
         };
         let scan_sources = ctx.config.sources.load_full();
+        let scan_config = ctx.config.config.load_full();
         let processor = LibraryProcessor::new(library, metadata.as_ref(), ctx.client.clone(), &storage_dir)
             .with_scan_inputs(&scan_sources.inputs);
         let rebuild = rebuild_after_scan(
@@ -103,12 +124,11 @@ pub(super) async fn process_manual_update<E: EventSink + Clone + 'static, M: Met
                 ));
             },
             || {
-                let current_sources = ctx.config.sources.load_full();
-                if std::sync::Arc::ptr_eq(&scan_sources, &current_sources) {
+                if scan_still_current(&scan_sources, &scan_config, &ctx.config) {
                     Ok(())
                 } else {
                     Err(io::Error::other(
-                        "Library sources changed during the rescan; selected targets were not rebuilt",
+                        "Library config or sources changed during the rescan; selected targets were not rebuilt",
                     ))
                 }
             },
@@ -453,6 +473,33 @@ mod tests {
         assert_eq!(outcome.unwrap_err().to_string(), "Library sources changed during the rescan");
         assert!(!rebuilt.get(), "target rebuild must not start on changed sources");
         assert_eq!(reported.borrow().as_ref().map(|r| r.errors), Some(0));
+    }
+
+    #[test]
+    fn manual_update_library_config_change_during_scan_blocks_rebuild() {
+        use tuliprox_core::model::{Config, SourcesConfig};
+
+        let sources = std::sync::Arc::new(arc_swap::ArcSwap::from_pointee(SourcesConfig::default()));
+        let configs = std::sync::Arc::new(arc_swap::ArcSwap::from_pointee(Config::default()));
+        let scan_sources = sources.load_full();
+        let scan_config = configs.load_full();
+        assert!(scan_snapshots_unchanged(&scan_sources, &scan_config, &sources.load_full(), &configs.load_full()));
+
+        // Only the config reloads (sources unchanged): the scan ran
+        // with the old library config, so the rebuild must not start.
+        configs.store(std::sync::Arc::new(Config::default()));
+        assert!(
+            !scan_snapshots_unchanged(&scan_sources, &scan_config, &sources.load_full(), &configs.load_full()),
+            "a config reload during the scan must block the rebuild even when sources are unchanged"
+        );
+
+        // Only the sources reload: also blocks.
+        let scan_config2 = configs.load_full();
+        sources.store(std::sync::Arc::new(SourcesConfig::default()));
+        assert!(
+            !scan_snapshots_unchanged(&scan_sources, &scan_config2, &sources.load_full(), &configs.load_full()),
+            "a sources reload during the scan must block the rebuild"
+        );
     }
 
     #[test]

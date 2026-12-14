@@ -1197,6 +1197,7 @@ mod tests {
             path: "/lib".to_string(),
             name: String::new(),
             content_type: shared::model::LibraryContentType::Music,
+            recursive: true,
         }];
         let index = MusicIndex::build(&[entry], &dirs, "");
         let track_id = index.tracks()[0].id.to_string();

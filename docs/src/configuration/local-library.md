@@ -235,7 +235,9 @@ directory names, so saving a source through the Web UI writes the resolved name.
 (or, without a list, when no directory is enabled) emits nothing; catalog entries stay untouched, so re-enabling
 a directory restores them on the next update. The `content_type` of a directory gates the input kind on top of
 the selection: a `music_library` input reads only `music` and `auto` directories, a `library` input never reads
-a `music`-only directory. A series can hold episodes from several directories: the input keeps the episodes
+a `music`-only or `recording` directory. A directory with `recursive: false` reaches only the files directly
+inside it, so an input does not emit subdirectory files through it (a nested directory the input also selects
+still emits its own files). A series can hold episodes from several directories: the input keeps the episodes
 under its directories and drops the series only when none remain. An input with a directory selection always
 carries its own copy of a series, with only its episodes, under an id derived from the series and the input name,
 so two inputs on different directories of one series publish two series entries instead of overwriting each other,

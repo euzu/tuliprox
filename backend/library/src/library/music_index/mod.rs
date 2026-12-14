@@ -30,6 +30,7 @@ pub struct MusicScanDir {
     /// falls back to the last path component.
     pub name: String,
     pub content_type: LibraryContentType,
+    pub recursive: bool,
 }
 
 /// Cover art source for a track, album or artist.
@@ -829,7 +830,17 @@ pub struct MusicIndexHolder {
     active_scans: AtomicU64,
     listener_active_scans: AtomicU64,
     listener_scan_keys: std::sync::Mutex<HashSet<String>>,
-    rebuild_state: std::sync::Mutex<(bool, bool)>,
+    rebuild_state: std::sync::Mutex<RebuildFlightState>,
+}
+
+/// Flight slot of the single-flight rebuild: whether a worker runs,
+/// whether a trigger arrived during that run, and the generation
+/// the current worker publishes under.
+#[derive(Debug, Default)]
+struct RebuildFlightState {
+    active: bool,
+    dirty: bool,
+    generation: u64,
 }
 
 impl Default for MusicIndexHolder {
@@ -848,7 +859,7 @@ impl MusicIndexHolder {
             active_scans: AtomicU64::new(0),
             listener_active_scans: AtomicU64::new(0),
             listener_scan_keys: std::sync::Mutex::new(HashSet::new()),
-            rebuild_state: std::sync::Mutex::new((false, false)),
+            rebuild_state: std::sync::Mutex::new(RebuildFlightState::default()),
         }
     }
 
@@ -861,42 +872,54 @@ impl MusicIndexHolder {
 
     /// Claims the single rebuild flight slot. A trigger while a
     /// rebuild runs marks the flight dirty instead of starting a
-    /// second load; [`Self::finish_rebuild`] then hands out one more
+    /// second load; [`RebuildGuard::finish`] then hands out one more
     /// generation for the follow-up run. Claim and dirty marking
     /// happen under one lock, so a trigger never leaves dirty work
-    /// without a worker.
-    pub fn try_begin_rebuild(&self) -> Option<u64> {
-        {
+    /// without a worker. The returned guard releases the slot when
+    /// it is dropped without finishing, so a cancelled or panicked
+    /// worker never wedges later rebuilds.
+    pub fn try_begin_rebuild(&self) -> Option<RebuildGuard<'_>> {
+        let generation = {
             let mut state = self.rebuild_state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            if state.0 {
-                state.1 = true;
+            if state.active {
+                state.dirty = true;
                 return None;
             }
-            state.0 = true;
-            state.1 = false;
-        }
-        Some(self.begin_rebuild())
+            state.active = true;
+            state.dirty = false;
+            let generation = self.begin_rebuild();
+            state.generation = generation;
+            generation
+        };
+        Some(RebuildGuard { holder: self, generation, finished: false })
     }
 
     /// Releases the flight slot after one rebuild run. Returns the
     /// generation of one follow-up run when a trigger arrived while
     /// the rebuild ran, and keeps the slot claimed for that run.
     pub fn finish_rebuild(&self) -> Option<u64> {
-        let follow_up = {
-            let mut state = self.rebuild_state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            if state.1 {
-                state.1 = false;
-                state.0 = true;
-                true
-            } else {
-                state.0 = false;
-                false
-            }
-        };
-        if follow_up {
-            Some(self.begin_rebuild())
+        let mut state = self.rebuild_state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.dirty {
+            state.dirty = false;
+            state.active = true;
+            let generation = self.begin_rebuild();
+            state.generation = generation;
+            Some(generation)
         } else {
+            state.active = false;
+            state.generation = 0;
             None
+        }
+    }
+
+    /// Releases the flight slot of a guard dropped without a finish,
+    /// but only while that guard generation still owns the slot.
+    fn abandon_rebuild(&self, generation: u64) {
+        let mut state = self.rebuild_state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.active && state.generation == generation {
+            state.active = false;
+            state.dirty = false;
+            state.generation = 0;
         }
     }
 
@@ -996,6 +1019,38 @@ impl MusicIndexHolder {
 /// the update call makes a single attempt per call.
 fn decrement_counter(counter: &AtomicU64) {
     while counter.try_update(Ordering::SeqCst, Ordering::SeqCst, |count| Some(count.saturating_sub(1))).is_err() {}
+}
+
+/// Claim of the single rebuild flight slot. Finishing through
+/// [`Self::finish`] hands the slot to a dirty follow-up run or
+/// releases it; dropping the guard without finishing also releases
+/// it, so a cancelled or panicked worker never wedges rebuilds.
+pub struct RebuildGuard<'a> {
+    holder: &'a MusicIndexHolder,
+    generation: u64,
+    finished: bool,
+}
+
+impl RebuildGuard<'_> {
+    /// The generation this flight publishes under.
+    #[must_use]
+    pub fn generation(&self) -> u64 { self.generation }
+
+    /// Ends this flight. Returns the guard of one follow-up run
+    /// when a trigger arrived while this run executed, and keeps
+    /// the slot claimed for that run.
+    pub fn finish(mut self) -> Option<Self> {
+        self.finished = true;
+        self.holder.finish_rebuild().map(|generation| Self { holder: self.holder, generation, finished: false })
+    }
+}
+
+impl Drop for RebuildGuard<'_> {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.holder.abandon_rebuild(self.generation);
+        }
+    }
 }
 
 /// Drop guard of one counted scan. Dropping it counts the scan finished.

@@ -801,13 +801,14 @@ impl LibraryProcessor {
             }
             // A series row whose file-backed episodes all ran through
             // processing into other rows in this scan (as tracks or
-            // movies) is superseded: every replacement row stands
-            // written or confirmed, so the stale series row leaves
-            // now. A row the reconcile step already tried to delete
-            // in this scan keeps its failure for the next scan
-            // instead of a second attempt here. An episode that
-            // failed processing is not processed, so its series row
-            // stays.
+            // movies), or are absent from discovery because the file
+            // left the disk, is superseded: every replacement row
+            // stands written or confirmed, so the stale series row
+            // leaves now. A row the reconcile step already tried to
+            // delete in this scan keeps its failure for the next scan
+            // instead of a second attempt here. An episode that was
+            // discovered but failed processing is neither processed
+            // nor absent, so its series row stays.
             let series_replaced = match &entry.metadata {
                 MediaMetadata::Series(series) => {
                     !uuid_claims.superseded_attempted.contains(&entry.uuid)
@@ -817,7 +818,10 @@ impl LibraryProcessor {
                                 .map(|episode| episode.file_path.as_str())
                                 .filter(|path| !path.is_empty())
                                 .collect();
-                            !backed.is_empty() && backed.iter().all(|path| processed_paths.contains(*path))
+                            !backed.is_empty()
+                                && backed
+                                    .iter()
+                                    .all(|path| processed_paths.contains(*path) || !scanned_paths.contains(*path))
                         })
                 }
                 MediaMetadata::Movie(_) | MediaMetadata::Music(_) => false,
@@ -4883,6 +4887,42 @@ mod tests {
         expected.sort();
         assert_eq!(track_paths, expected);
         assert_ne!(entries[0].uuid, entries[1].uuid);
+    }
+
+    #[tokio::test]
+    async fn reclassify_remaining_episode_with_deleted_sibling_removes_stale_series_row() {
+        let storage = tempfile::tempdir().unwrap();
+        let media_root = tempfile::tempdir().unwrap();
+        let first = media_root.path().join("Show.S01E01.mkv");
+        let second = media_root.path().join("Show.S01E02.mkv");
+        tokio::fs::write(&first, b"fake episode one").await.unwrap();
+        tokio::fs::write(&second, b"fake episode two").await.unwrap();
+        let make = |vod: &[&str], audio: &[&str]| {
+            LibraryProcessor::new(
+                extension_config(media_root.path(), vod, audio),
+                None,
+                reqwest::Client::new(),
+                storage.path().to_str().unwrap(),
+            )
+        };
+
+        let video_first = make(&["mkv"], &["mp3"]);
+        video_first.scan(false).await.expect("initial series scan");
+        let initial = video_first.get_all_entries().await.unwrap();
+        assert_eq!(catalog_kinds_of(&initial), vec!["series"]);
+        let series_uuid = initial[0].uuid.clone();
+
+        // Episode 1 is deleted and episode 2 moves to the audio list.
+        // No series group runs, one episode is processed as a track
+        // and the other is absent: the stale series row must leave.
+        tokio::fs::remove_file(&first).await.unwrap();
+        let audio_now = make(&["mp4"], &["mkv"]);
+        let result = audio_now.scan(false).await.expect("reclassified scan");
+        assert_eq!(result.errors, 0);
+        let entries = audio_now.get_all_entries().await.unwrap();
+        assert_eq!(catalog_kinds_of(&entries), vec!["music"]);
+        assert!(entries.iter().all(|entry| entry.uuid != series_uuid), "no zombie series row remains");
+        assert_eq!(entries[0].file_path, second.to_string_lossy().into_owned());
     }
 
     #[tokio::test]

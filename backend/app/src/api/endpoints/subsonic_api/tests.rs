@@ -492,7 +492,7 @@ fn fixture_track(_path: &str, title: &str, artist: &str, album_artist: &str, alb
 }
 
 fn music_dir(path: String) -> MusicScanDir {
-    MusicScanDir { path, name: String::new(), content_type: shared::model::LibraryContentType::Music }
+    MusicScanDir { path, name: String::new(), content_type: shared::model::LibraryContentType::Music, recursive: true }
 }
 
 fn build_fixture_index() -> MusicIndex {
@@ -1369,11 +1369,13 @@ fn media_state(temp_root: &std::path::Path) -> (Arc<crate::api::model::AppState>
             path: path_text(&lib),
             name: String::new(),
             content_type: shared::model::LibraryContentType::Music,
+            recursive: true,
         },
         MusicScanDir {
             path: path_text(&foreign),
             name: String::new(),
             content_type: shared::model::LibraryContentType::Music,
+            recursive: true,
         },
     ];
     let index = MusicIndex::build(&entries, &dirs, "The");
@@ -1592,6 +1594,7 @@ fn linked_state(temp_root: &std::path::Path, follow_symlinks: bool) -> (Arc<crat
         path: path_text(&lib),
         name: String::new(),
         content_type: shared::model::LibraryContentType::Music,
+        recursive: true,
     }];
     let index = MusicIndex::build(&entries, &dirs, "The");
     let fixture = Fixture { index: Arc::new(index.clone()), _storage_dir: None };
@@ -1654,6 +1657,7 @@ fn nested_disabled_state(temp_root: &std::path::Path) -> (Arc<crate::api::model:
         path: path_text(&lib),
         name: String::new(),
         content_type: shared::model::LibraryContentType::Music,
+        recursive: true,
     }];
     let index = MusicIndex::build(&entries, &dirs, "The");
     let fixture = Fixture { index: Arc::new(index.clone()), _storage_dir: None };
@@ -1811,6 +1815,7 @@ fn transcode_state(temp_root: &std::path::Path) -> Option<(Arc<crate::api::model
         path: path_text(&lib),
         name: String::new(),
         content_type: shared::model::LibraryContentType::Music,
+        recursive: true,
     }];
     let index = MusicIndex::build(&entries, &dirs, "The");
     let fixture = Fixture { index: Arc::new(index.clone()), _storage_dir: None };
@@ -2118,6 +2123,7 @@ async fn indexes_and_artists_report_the_index_snapshot_articles() {
         path: "/lib".to_string(),
         name: String::new(),
         content_type: shared::model::LibraryContentType::Music,
+        recursive: true,
     }];
     let (state, _fixture) = state_with_index(MusicIndex::build(&entries, &dirs, "El"));
     let auth = auth_query("alice", "musicpass");
@@ -2150,11 +2156,13 @@ async fn search_folder_filter_pages_without_shrinking() {
             path: "/one".to_string(),
             name: String::new(),
             content_type: shared::model::LibraryContentType::Music,
+            recursive: true,
         },
         MusicScanDir {
             path: "/two".to_string(),
             name: String::new(),
             content_type: shared::model::LibraryContentType::Music,
+            recursive: true,
         },
     ];
     let (state, fixture) = state_with_index(MusicIndex::build(&entries, &dirs, "The"));
@@ -2191,6 +2199,7 @@ async fn disc_titles_carry_their_disc_numbers() {
         path: "/lib".to_string(),
         name: String::new(),
         content_type: shared::model::LibraryContentType::Music,
+        recursive: true,
     }];
     let (state, fixture) = state_with_index(MusicIndex::build(&entries, &dirs, "The"));
     let auth = auth_query("alice", "musicpass");
@@ -3857,11 +3866,13 @@ fn view_test_state(storage: &std::path::Path) -> (Arc<crate::api::model::AppStat
             path: "/one".to_string(),
             name: "one".to_string(),
             content_type: shared::model::LibraryContentType::Music,
+            recursive: true,
         },
         MusicScanDir {
             path: "/two".to_string(),
             name: "two".to_string(),
             content_type: shared::model::LibraryContentType::Music,
+            recursive: true,
         },
     ];
     let index = MusicIndex::build(&entries, &dirs, "The");

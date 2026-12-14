@@ -20,13 +20,13 @@ impl AppState {
         // Single-flight in the holder: a trigger during a running
         // rebuild marks it dirty and this loop runs one follow-up
         // rebuild after it, instead of loading the catalog in parallel.
-        let Some(mut generation) = self.music_index.try_begin_rebuild() else {
+        let Some(mut guard) = self.music_index.try_begin_rebuild() else {
             return;
         };
         loop {
-            self.rebuild_music_index_once(generation).await;
-            match self.music_index.finish_rebuild() {
-                Some(next) => generation = next,
+            self.rebuild_music_index_once(guard.generation()).await;
+            match guard.finish() {
+                Some(next) => guard = next,
                 None => break,
             }
         }
@@ -48,6 +48,7 @@ impl AppState {
                         path: dir.path.clone(),
                         name: dir.name.clone(),
                         content_type: dir.content_type,
+                        recursive: dir.recursive,
                     })
                     .collect()
             });
@@ -214,6 +215,7 @@ mod tests {
                     enabled: true,
                     path: music_root.to_string_lossy().into_owned(),
                     content_type: shared::model::LibraryContentType::Music,
+                    recursive: true,
                     ..Default::default()
                 }],
                 supported_vod_extensions: Vec::new(),
@@ -279,6 +281,7 @@ mod tests {
                     enabled: true,
                     path: music_root.to_string_lossy().into_owned(),
                     content_type: shared::model::LibraryContentType::Music,
+                    recursive: true,
                     ..Default::default()
                 }],
                 supported_vod_extensions: Vec::new(),

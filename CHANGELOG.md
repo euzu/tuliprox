@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- **Library inputs and the music index respect the `recursive` flag of a scan directory.** A non-recursive
+  directory now emits and indexes only the files directly inside it, instead of every file below it, so a
+  nested directory selected by another input or disabled in the config no longer leaks into this input, a
+  target, or the `MusicIndex`. The `library` input also ignores `recording` directories, and a stale series
+  row now leaves when one episode was deleted and the remaining episodes were reclassified into movie or
+  music rows. A manual library rescan additionally aborts the target rebuild when the main config changed
+  during the scan, and a cancelled music index rebuild no longer blocks later rebuilds.
+
 - **Library scans keep removals exact after failed listings, deferred series, and non-UTF-8 aliases.** A failed
   `recording` scan directory no longer freezes an ordinary directory on the same path, so deleted ordinary
   files still prune while the recording failure still counts as a scan error. A deferred series group whose

@@ -26,7 +26,12 @@ fn track(path: &str, title: &str, artist: &str, album: &str) -> MetadataCacheEnt
 }
 
 fn scan_dir(path: &str) -> MusicScanDir {
-    MusicScanDir { path: path.to_string(), name: String::new(), content_type: LibraryContentType::Music }
+    MusicScanDir {
+        path: path.to_string(),
+        name: String::new(),
+        content_type: LibraryContentType::Music,
+        recursive: true,
+    }
 }
 
 fn build(entries: &[MetadataCacheEntry], dirs: &[MusicScanDir]) -> MusicIndex {
@@ -894,6 +899,7 @@ fn folder_names_come_from_the_directory_names_and_ids_stay_position_based() {
         path: path.to_string(),
         name: name.to_string(),
         content_type: LibraryContentType::Music,
+        recursive: true,
     };
     // Without names the folders carry the last path component.
     let unnamed = build(&entries, &[scan_dir("/one"), scan_dir("/two")]);
@@ -1038,14 +1044,32 @@ fn holder_counters_survive_concurrent_start_and_finish() {
 }
 
 #[test]
+fn non_recursive_music_root_excludes_subdirectory_tracks_from_index() {
+    let entries = vec![
+        track("/music/Top.mp3", "Top", "Artist", "Album"),
+        track("/music/sub/Private.mp3", "Private", "Artist", "Album"),
+    ];
+    let dirs = vec![MusicScanDir {
+        path: "/music".to_string(),
+        name: String::new(),
+        content_type: LibraryContentType::Music,
+        recursive: false,
+    }];
+    let index = build(&entries, &dirs);
+    let paths: Vec<&str> = index.tracks().iter().map(|track| track.path.as_ref()).collect();
+    assert_eq!(paths, ["/music/Top.mp3"], "a non-recursive root indexes direct files only");
+}
+
+#[test]
 fn rebuild_flight_coalesces_triggers_into_one_follow_up() {
     let holder = MusicIndexHolder::new();
     let first = holder.try_begin_rebuild().expect("first flight claims the slot");
-    assert_eq!(holder.try_begin_rebuild(), None, "trigger during a run marks dirty only");
-    assert_eq!(holder.try_begin_rebuild(), None, "repeated triggers still coalesce");
-    let follow_up = holder.finish_rebuild().expect("dirty flight hands out one follow-up");
-    assert!(follow_up > first);
-    assert_eq!(holder.finish_rebuild(), None, "clean flight releases the slot");
+    let first_generation = first.generation();
+    assert!(holder.try_begin_rebuild().is_none(), "trigger during a run marks dirty only");
+    assert!(holder.try_begin_rebuild().is_none(), "repeated triggers still coalesce");
+    let follow_up = first.finish().expect("dirty flight hands out one follow-up");
+    assert!(follow_up.generation() > first_generation);
+    assert!(follow_up.finish().is_none(), "clean flight releases the slot");
     assert!(holder.try_begin_rebuild().is_some(), "slot is free for the next trigger");
 }
 
@@ -1056,13 +1080,34 @@ fn rebuild_flight_trigger_after_finish_claims_the_slot() {
     // of stranding dirty work without a worker.
     let holder = MusicIndexHolder::new();
     let first = holder.try_begin_rebuild().expect("first flight claims the slot");
-    assert_eq!(holder.finish_rebuild(), None, "clean flight releases the slot");
+    let first_generation = first.generation();
+    assert!(first.finish().is_none(), "clean flight releases the slot");
     let second = holder.try_begin_rebuild().expect("trigger after finish claims the slot");
-    assert!(second > first);
-    assert_eq!(holder.try_begin_rebuild(), None, "trigger during the run marks dirty only");
-    let follow_up = holder.finish_rebuild().expect("dirty flight hands out one follow-up");
-    assert!(follow_up > second);
-    assert_eq!(holder.finish_rebuild(), None, "clean flight releases the slot");
+    let second_generation = second.generation();
+    assert!(second_generation > first_generation);
+    assert!(holder.try_begin_rebuild().is_none(), "trigger during the run marks dirty only");
+    let follow_up = second.finish().expect("dirty flight hands out one follow-up");
+    assert!(follow_up.generation() > second_generation);
+    assert!(follow_up.finish().is_none(), "clean flight releases the slot");
+}
+
+#[test]
+fn rebuild_flight_slot_frees_when_the_worker_future_is_dropped_without_finish() {
+    let holder = MusicIndexHolder::new();
+    // A cancelled or panicked worker drops its guard without ever
+    // finishing it. The slot must free on drop instead of wedging
+    // every later rebuild.
+    {
+        let guard = holder.try_begin_rebuild().expect("first flight claims the slot");
+        assert!(guard.generation() > 0);
+    }
+    {
+        let guard = holder.try_begin_rebuild().expect("a dropped guard must release the flight slot");
+        assert!(holder.try_begin_rebuild().is_none(), "trigger during the run marks dirty only");
+        drop(guard);
+    }
+    let guard = holder.try_begin_rebuild().expect("slot is free after the dirty flight was dropped");
+    assert!(guard.finish().is_none(), "a dropped dirty flag must not hand out a stale follow-up");
 }
 
 #[test]
@@ -1083,27 +1128,21 @@ fn rebuild_flight_never_strands_dirty_without_a_worker() {
         let worker_start = Arc::clone(&start);
         let worker = std::thread::spawn(move || {
             worker_start.wait();
-            let generation = worker_holder.try_begin_rebuild();
-            let follow_up = worker_holder.finish_rebuild();
-            (generation, follow_up)
+            worker_holder.try_begin_rebuild().map(|guard| {
+                let generation = guard.generation();
+                let follow_up = guard.finish().map(|next| next.generation());
+                (generation, follow_up)
+            })
         });
         for handle in handles {
             handle.join().expect("trigger thread");
         }
         let _ = worker.join().expect("worker thread");
-        // A handed-out follow-up must hold the slot: no second
-        // trigger may claim it while the follow-up generation is
-        // outstanding. Stranded dirty work breaks this check
-        // because finish hands out a generation without claiming.
-        // The probe trigger itself marks the flight dirty, so one
-        // more follow-up run drains it before the slot frees.
-        if holder.finish_rebuild().is_some() {
-            assert_eq!(holder.try_begin_rebuild(), None, "follow-up generation must keep the slot claimed");
-            assert!(holder.finish_rebuild().is_some(), "probe trigger hands out one more follow-up");
-            assert_eq!(holder.finish_rebuild(), None, "clean follow-up flight releases the slot");
-        }
-        assert!(holder.try_begin_rebuild().is_some(), "slot is free once every flight drains");
-        assert_eq!(holder.finish_rebuild(), None, "drained flight stays clean");
+        // Every guard was finished or dropped by its thread, so the
+        // slot is free: a new trigger claims it and a clean finish
+        // releases it without a follow-up.
+        let guard = holder.try_begin_rebuild().expect("slot is free once every flight drains");
+        assert!(guard.finish().is_none(), "drained flight stays clean");
     }
 }
 
