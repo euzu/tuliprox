@@ -10,19 +10,6 @@ pub struct MetadataAsyncIter {
     index: usize,
 }
 
-async fn collect_paths(storage_dir: &Path) -> Vec<PathBuf> {
-    let mut paths = Vec::new();
-    if let Ok(mut read_dir) = tokio::fs::read_dir(storage_dir).await {
-        while let Ok(Some(entry)) = read_dir.next_entry().await {
-            let path = entry.path();
-            if path.extension().and_then(|s| s.to_str()) == Some("json") {
-                paths.push(path);
-            }
-        }
-    }
-    paths
-}
-
 impl MetadataAsyncIter {
     /// Opens the canonical catalog without treating an unreadable directory as empty.
     pub async fn try_new(storage_dir: &Path) -> io::Result<Self> {
@@ -35,11 +22,6 @@ impl MetadataAsyncIter {
             }
         }
         Ok(Self { paths, index: 0 })
-    }
-
-    pub async fn new(storage_dir: &Path) -> Self {
-        let paths = collect_paths(storage_dir).await;
-        Self { paths, index: 0 }
     }
 
     pub async fn next(&mut self) -> Option<MetadataCacheEntry> {

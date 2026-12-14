@@ -243,20 +243,48 @@ pub(crate) async fn publish_target_music_tracks_with_ops<O: utils::AtomicWriteOp
     }
 }
 
-/// Returns `None` when the file is missing. A file that does not parse
-/// or carries an unsupported version is an error; callers that serve
-/// reads map it to an empty set.
+/// One music catalog read, kept apart so a read done while the
+/// failure mark stood never looks like a clean missing file:
+///
+/// * `Present` holds the stored track ids.
+/// * `Missing` means no catalog file stands on disk.
+/// * `Marked` means the failure mark of a failed publication stood
+///   for this read, so the stale file was not served at all.
+pub enum LoadedTargetMusicTracks {
+    Present(Vec<String>),
+    Missing,
+    Marked,
+}
+
+/// Returns `None` when the file is missing or the target carries a
+/// failed-publication mark. A file that does not parse or carries an
+/// unsupported version is an error; callers that serve reads map it
+/// to an empty set. Readers that cache the result use
+/// [`load_target_music_tracks_detailed`] instead, so a marked read
+/// is never stored as a clean empty set.
 pub async fn load_target_music_tracks(target_storage_path: &Path) -> Result<Option<Vec<String>>, TuliproxError> {
+    match load_target_music_tracks_detailed(target_storage_path).await? {
+        LoadedTargetMusicTracks::Present(track_ids) => Ok(Some(track_ids)),
+        LoadedTargetMusicTracks::Missing | LoadedTargetMusicTracks::Marked => Ok(None),
+    }
+}
+
+/// Loads one music catalog and reports whether this read was clean:
+/// a poisoned target reads as [`LoadedTargetMusicTracks::Marked`]
+/// until the next successful write clears the mark.
+pub async fn load_target_music_tracks_detailed(
+    target_storage_path: &Path,
+) -> Result<LoadedTargetMusicTracks, TuliproxError> {
     // A poisoned target had a failed publication with the stale
-    // file left behind; it reads as missing until the next
+    // file left behind; it reads as marked until the next
     // successful write.
     if target_music_catalog_publication_failed(target_storage_path) {
-        return Ok(None);
+        return Ok(LoadedTargetMusicTracks::Marked);
     }
     let file_path = get_target_music_tracks_file_path(target_storage_path);
     let content = match tokio::fs::read(&file_path).await {
         Ok(content) => content,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(LoadedTargetMusicTracks::Missing),
         Err(err) => {
             return Err(TuliproxError::RepositoryStorage(format!(
                 "Failed to read target music tracks {}: {err}",
@@ -274,7 +302,7 @@ pub async fn load_target_music_tracks(target_storage_path: &Path) -> Result<Opti
             file_path.display()
         )));
     }
-    Ok(Some(file.track_ids))
+    Ok(LoadedTargetMusicTracks::Present(file.track_ids))
 }
 
 pub async fn save_target_analytics_unmapped_csv(

@@ -394,7 +394,9 @@ async fn confirmed_missing(path: &Path) -> bool { matches!(tokio::fs::try_exists
 /// without preparing it: only the inputs' names and directory
 /// selections are needed here, and preparing would reject target
 /// filters that use templates from `template.yml`, which this read
-/// does not supply. Falls back to the live snapshot only when the
+/// does not supply. The directory selections still get the prepare
+/// trim-and-drop-empty normalization, so an untrimmed selection
+/// matches the directory name it meant. Falls back to the live snapshot only when the
 /// file is confirmed missing, so a first save before any sources
 /// file was written keeps the old behavior. Any other read or
 /// parse failure rejects the save: judging against a lagging
@@ -405,7 +407,10 @@ async fn persisted_source_inputs(
     let sources_file = app_state.app_config.paths.load().sources_file_path.clone();
     if !sources_file.is_empty() {
         match crate::config_loader::parse_sources_file_from_path(Path::new(&sources_file), true).await {
-            Ok(dto) => {
+            Ok(mut dto) => {
+                for input in &mut dto.inputs {
+                    input.normalize_directories();
+                }
                 return Ok(dto.inputs.iter().map(tuliprox_core::model::ConfigInput::from).map(Arc::new).collect());
             }
             Err(err) => {
@@ -430,8 +435,15 @@ async fn validate_sources_against_persisted_config(
     sources: &SourcesConfigDto,
 ) -> Result<(), TuliproxError> {
     let persisted = persisted_library_scan_directories(app_state).await?;
-    let inputs: Vec<Arc<tuliprox_core::model::ConfigInput>> =
-        sources.inputs.iter().map(tuliprox_core::model::ConfigInput::from).map(Arc::new).collect();
+    let inputs: Vec<Arc<tuliprox_core::model::ConfigInput>> = sources
+        .inputs
+        .iter()
+        .map(|dto| {
+            let mut dto = dto.clone();
+            dto.normalize_directories();
+            Arc::new(tuliprox_core::model::ConfigInput::from(&dto))
+        })
+        .collect();
     tuliprox_core::model::validate_input_directories(&inputs, &persisted)
 }
 
@@ -2568,6 +2580,78 @@ mod tests {
             .expect("a missing config file keeps the live fallback");
         std::env::remove_var("TULIPROX_TEST_CR6_SOURCES_DIR");
         let _ = sources_file;
+    }
+
+    #[tokio::test]
+    async fn persisted_sources_directory_selection_is_trimmed_before_validation() {
+        use shared::model::{
+            ConfigInputDto, InputType, LibraryConfigDto, LibraryContentType, LibraryScanDirectoryDto, SourcesConfigDto,
+        };
+
+        let temp = tempfile::tempdir().unwrap();
+        let media = temp.path().join("media");
+        tokio::fs::create_dir_all(&media).await.unwrap();
+        let config_file = temp.path().join("config.yml");
+        let sources_file = temp.path().join("source.yml");
+        let directory = LibraryScanDirectoryDto {
+            path: media.to_string_lossy().into_owned(),
+            name: "music".to_string(),
+            content_type: LibraryContentType::Music,
+            ..LibraryScanDirectoryDto::default()
+        };
+        let live_library = crate::model::LibraryConfig::from(&LibraryConfigDto {
+            enabled: true,
+            scan_directories: vec![directory.clone()],
+            ..LibraryConfigDto::default()
+        });
+        let config = crate::model::Config {
+            backup_dir: Some(temp.path().join("backup").to_string_lossy().into_owned()),
+            library: Some(live_library),
+            ..Default::default()
+        };
+        let app = crate::api::model::create_test_app_state(config);
+        let mut paths = app.app_config.paths.load_full().as_ref().clone();
+        paths.home_path = temp.path().to_string_lossy().into_owned();
+        paths.config_path.clone_from(&paths.home_path);
+        paths.storage_path.clone_from(&paths.home_path);
+        paths.config_file_path = config_file.to_string_lossy().into_owned();
+        paths.sources_file_path = sources_file.to_string_lossy().into_owned();
+        app.app_config.paths.store(Arc::new(paths));
+
+        let persisted_dto = ConfigDto {
+            backup_dir: Some(temp.path().join("backup").to_string_lossy().into_owned()),
+            library: Some(LibraryConfigDto {
+                enabled: true,
+                scan_directories: vec![directory],
+                ..LibraryConfigDto::default()
+            }),
+            ..ConfigDto::default()
+        };
+        tokio::fs::write(&config_file, serde_saphyr::to_string(&persisted_dto).unwrap()).await.unwrap();
+
+        // The persisted sources file holds an untrimmed selection
+        // with an empty entry, as a hand edit can leave it. The
+        // parse-only read applies the prepare normalization, so the
+        // selection matches the directory name exactly.
+        let sources_dto = SourcesConfigDto {
+            inputs: vec![ConfigInputDto {
+                name: Arc::from("musicin"),
+                input_type: InputType::MusicLibrary,
+                directories: vec![" music ".to_string(), String::new()],
+                ..ConfigInputDto::default()
+            }],
+            ..SourcesConfigDto::default()
+        };
+        tokio::fs::write(&sources_file, serde_saphyr::to_string(&sources_dto).unwrap()).await.unwrap();
+
+        let inputs = super::persisted_source_inputs(&app).await.expect("persisted sources read");
+        assert_eq!(inputs.len(), 1);
+        let names: Vec<&str> = inputs[0].directories.iter().map(AsRef::as_ref).collect();
+        assert_eq!(names, vec!["music"], "the parse-only read trims selections and drops empty entries");
+
+        super::validate_sources_against_persisted_config(&app, &sources_dto)
+            .await
+            .expect("an untrimmed incoming selection matches after normalization");
     }
 
     #[test]

@@ -43,15 +43,18 @@ impl MetadataStorage {
         Ok(entries)
     }
 
-    /// Loads the catalog for derived consumers. Unreadable entries are
-    /// skipped and logged, so one torn file cannot block the consumer.
-    pub async fn load_all_best_effort(&self) -> Vec<MetadataCacheEntry> {
-        let mut iter = super::MetadataAsyncIter::new(&self.storage_dir.join(LIBRARY_PATH)).await;
+    /// Loads the catalog for derived consumers. A failure to list
+    /// the catalog directory is an error, so callers keep their
+    /// previous state instead of replacing it with an empty catalog.
+    /// Unreadable entries in a listed directory are skipped and
+    /// logged, so one torn file cannot block the consumer.
+    pub async fn load_all_best_effort(&self) -> std::io::Result<Vec<MetadataCacheEntry>> {
+        let mut iter = super::MetadataAsyncIter::try_new(&self.storage_dir.join(LIBRARY_PATH)).await?;
         let mut entries = Vec::new();
         while let Some(entry) = iter.next().await {
             entries.push(entry);
         }
-        entries
+        Ok(entries)
     }
 
     // Creates a new metadata storage instance
@@ -133,37 +136,40 @@ impl MetadataStorage {
         }
     }
 
-    // Loads all metadata entries from storage
-    pub async fn load_all(&self) -> Vec<MetadataCacheEntry> {
+    // Loads all metadata entries from storage. A missing library
+    // directory loads as an empty catalog; any other listing failure
+    // is an error, so callers keep their state instead of treating
+    // the catalog as empty. Unreadable entry files are logged and
+    // skipped.
+    pub async fn load_all(&self) -> std::io::Result<Vec<MetadataCacheEntry>> {
         let mut entries = Vec::new();
         let library_dir = self.storage_dir.join(LIBRARY_PATH);
 
         let mut read_dir = match fs::read_dir(&library_dir).await {
             Ok(dir) => dir,
-            Err(e) => {
-                if e.kind() != std::io::ErrorKind::NotFound {
-                    error!("Failed to read metadata directory {}: {e}", library_dir.display());
-                }
-                return entries;
-            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(entries),
+            Err(e) => return Err(e),
         };
 
-        while let Ok(Some(dir_entry)) = read_dir.next_entry().await {
+        while let Some(dir_entry) = read_dir.next_entry().await? {
             let path = dir_entry.path();
             if path.extension().and_then(|s| s.to_str()) == Some("json") {
-                if let Ok(content) = fs::read_to_string(&path).await {
-                    match serde_json::from_str::<MetadataCacheEntry>(&content) {
+                match fs::read_to_string(&path).await {
+                    Ok(content) => match serde_json::from_str::<MetadataCacheEntry>(&content) {
                         Ok(entry) => entries.push(entry),
                         Err(e) => {
                             error!("Failed to parse metadata file {}: {}", path.display(), e);
                         }
+                    },
+                    Err(e) => {
+                        error!("Failed to read metadata file {}: {}", path.display(), e);
                     }
                 }
             }
         }
 
         debug!("Loaded {} metadata entries from storage", entries.len());
-        entries
+        Ok(entries)
     }
 
     // Deletes metadata for a specific UUID
@@ -176,12 +182,16 @@ impl MetadataStorage {
         let entry = self.load_by_uuid(uuid).await;
         let file_path = self.get_library_metadata_file_path(uuid);
 
-        if fs::try_exists(&file_path).await.unwrap_or(false) {
-            debug!("Deleting metadata file: {}", file_path.display());
-            fs::remove_file(&file_path).await?;
+        // Attempt the removal instead of probing first: a missing
+        // file is a success, every other failure propagates so the
+        // caller can count a scan error and keep its fingerprint.
+        match fs::remove_file(&file_path).await {
+            Ok(()) => debug!("Deleting metadata file: {}", file_path.display()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err),
         }
 
-        let cached_entries = self.load_all().await;
+        let cached_entries = self.load_all().await?;
 
         if let Some(entry) = entry {
             for thumbnail_id in referenced_thumbnail_ids_for_entry(&entry) {
@@ -197,8 +207,16 @@ impl MetadataStorage {
         let entries = if let Some(entries) = cached_entries {
             entries
         } else {
-            loaded_entries = self.load_all().await;
-            &loaded_entries
+            match self.load_all().await {
+                Ok(entries) => {
+                    loaded_entries = entries;
+                    &loaded_entries
+                }
+                Err(err) => {
+                    warn!("Failed to load catalog entries before deleting thumbnail {hash}: {err}; keeping it");
+                    return;
+                }
+            }
         };
 
         let still_referenced = entries.iter().any(|entry| entry_references_thumbnail(entry, hash));
@@ -218,7 +236,7 @@ impl MetadataStorage {
     // Cleans up metadata for files that no longer exist
     pub async fn cleanup_orphaned(&self) -> std::io::Result<usize> {
         let _guard = self.mutation_guard.lock().await;
-        let entries = self.load_all().await;
+        let entries = self.load_all().await?;
 
         // Partition into orphaned (source file missing) and surviving entries in a
         // single pass so we read the library exactly once for the whole cleanup.
@@ -283,9 +301,9 @@ impl MetadataStorage {
     }
 
     // Builds a map of file paths to UUIDs for quick lookups
-    pub async fn build_path_index(&self) -> HashMap<String, String> {
-        let entries = self.load_all().await;
-        entries.into_iter().map(|entry| (entry.file_path.clone(), entry.uuid.clone())).collect()
+    pub async fn build_path_index(&self) -> std::io::Result<HashMap<String, String>> {
+        let entries = self.load_all().await?;
+        Ok(entries.into_iter().map(|entry| (entry.file_path.clone(), entry.uuid.clone())).collect())
     }
 
     /// Loads the per-root classification fingerprints of the last
@@ -349,8 +367,15 @@ impl MetadataStorage {
             return;
         }
 
-        // Collect all referenced hashes
-        let entries = self.load_all().await;
+        // Collect all referenced hashes. A failed load keeps every
+        // thumbnail instead of sweeping against an empty reference set.
+        let entries = match self.load_all().await {
+            Ok(entries) => entries,
+            Err(err) => {
+                error!("Failed to load catalog entries before the thumbnail sweep: {err}");
+                return;
+            }
+        };
         let referenced: std::collections::HashSet<String> =
             entries.iter().flat_map(referenced_thumbnail_ids_for_entry).collect();
 
@@ -734,6 +759,46 @@ mod tests {
         assert_eq!(loaded.file_size, 2048);
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_delete_by_uuid_propagates_non_not_found_errors() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let storage = MetadataStorage::new(dir.path().to_path_buf());
+        storage.initialize().await.unwrap();
+        let entry = MetadataCacheEntry::new(
+            "/test/movie.mp4".to_string(),
+            1024,
+            1,
+            MediaMetadata::Movie(MovieMetadata::default()),
+        );
+        storage.store(&entry).await.unwrap();
+        let library_dir = dir.path().join(LIBRARY_PATH);
+        let file_path = storage.get_library_metadata_file_path(&entry.uuid);
+
+        // Without execute permission on the library directory the
+        // exists check fails, so a delete that skips on that check
+        // reports success while the row stays on disk.
+        std::fs::set_permissions(&library_dir, std::fs::Permissions::from_mode(0o444)).unwrap();
+        if std::fs::metadata(&file_path).is_ok() {
+            // Permitted to read anyway (for example as root): nothing to prove.
+            std::fs::set_permissions(&library_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+            return;
+        }
+        let result = storage.delete_by_uuid(&entry.uuid).await;
+        std::fs::set_permissions(&library_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(result.is_err(), "a permission failure propagates instead of reading as already gone");
+        assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::PermissionDenied);
+
+        storage.delete_by_uuid(&entry.uuid).await.unwrap();
+        assert!(storage.load_by_uuid(&entry.uuid).await.is_none());
+        storage
+            .delete_by_uuid("00000000-0000-4000-8000-000000000000")
+            .await
+            .expect("deleting a missing row stays a success");
+    }
+
     #[tokio::test]
     async fn test_load_all_best_effort_skips_unreadable_entries() {
         let temp_dir = tempfile::tempdir().unwrap();
@@ -747,9 +812,32 @@ mod tests {
         );
         storage.store(&entry).await.unwrap();
         tokio::fs::write(temp_dir.path().join(LIBRARY_PATH).join("broken.json"), "not json").await.unwrap();
-        let best = storage.load_all_best_effort().await;
+        let best = storage.load_all_best_effort().await.expect("a listed directory loads best effort");
         assert_eq!(best.len(), 1);
         assert_eq!(best[0].uuid, entry.uuid);
         assert!(storage.load_all_complete().await.is_err(), "strict load still reports the broken entry");
+    }
+
+    #[tokio::test]
+    async fn test_load_all_reports_a_failed_listing() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let storage = MetadataStorage::new(temp_dir.path().to_path_buf());
+        storage.initialize().await.unwrap();
+        let entry = MetadataCacheEntry::new(
+            "/test/movie.mp4".to_string(),
+            1024,
+            1,
+            MediaMetadata::Movie(MovieMetadata::default()),
+        );
+        storage.store(&entry).await.unwrap();
+
+        // Replace the catalog directory with a file, so listing it
+        // fails in every environment. Both loads report the failure
+        // instead of returning an empty catalog.
+        let library_dir = temp_dir.path().join(LIBRARY_PATH);
+        tokio::fs::remove_dir_all(&library_dir).await.unwrap();
+        tokio::fs::write(&library_dir, b"occupied").await.unwrap();
+        assert!(storage.load_all_best_effort().await.is_err(), "best effort load reports the failed listing");
+        assert!(storage.load_all().await.is_err(), "load reports the failed listing");
     }
 }

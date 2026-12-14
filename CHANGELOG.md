@@ -2,13 +2,23 @@
 
 ## Unreleased
 
-- **Library scans rebuild a directory once after a classification change and freeze it after a failed listing.**
+- **Library scans reclassify a directory once after a classification change and freeze it after a failed listing.**
   Each scan directory stores a fingerprint of the extension lists and its `content_type`; when the fingerprint
-  changes, the next scan drops that directory's catalog entries and catalogs it fresh with new ids, and later
-  scans are incremental again. A directory with any failed listing in a scan reports an error and stays
+  changes, the next scan re-derives every file of that directory under the current lists instead of dropping its
+  catalog entries first, and later scans are incremental again. A stale row leaves only after its replacement
+  row was written, a row whose re-derivation fails stays, and the new fingerprint is stored only after a
+  complete scan of every media kind the directory involves, so an unconsumed kind, a frozen directory or a
+  processing error retries on the next scan. A directory with any failed listing in a scan reports an error and stays
   completely unchanged for that scan (new files and changed movie or track files still write); the next clean
   scan applies the removals. A failed-publication mark of a music catalog now clears inside the replacement
   commit that publishes the catalog, while the publication guards are held, instead of after it.
+
+- **Catalog storage failures keep the previous state instead of reading as empty.** A catalog delete propagates
+  every failure except a missing file, a failed listing of the catalog directory is an error for the music index
+  rebuild, the library scan and the thumbnail sweep (unreadable single entries in a listed directory still skip
+  with a log line), and a music catalog read done while a failed-publication mark stood is served uncached
+  instead of being stored as a clean empty set. The parse-only directory check of a config save trims persisted
+  input directory selections like the full prepare does, so an untrimmed entry matches its directory name.
 
 - **Config saves, the music catalog and library scans stay exact under failures.** A main config save no longer
   fails because a persisted target filter uses a template from `template.yml`: the directory check reads the

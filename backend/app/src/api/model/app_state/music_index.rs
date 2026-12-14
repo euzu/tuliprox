@@ -63,8 +63,16 @@ impl AppState {
             return;
         }
         // Best-effort load: the index is a derived cache, so unreadable
-        // entries are skipped instead of freezing the snapshot.
-        let entries = storage.load_all_best_effort().await;
+        // entries are skipped instead of freezing the snapshot. A
+        // failed listing keeps the previous index instead of
+        // replacing it with an empty one.
+        let entries = match storage.load_all_best_effort().await {
+            Ok(entries) => entries,
+            Err(err) => {
+                error!("Music index rebuild failed to list the catalog storage: {err}");
+                return;
+            }
+        };
         let built =
             tokio::task::spawn_blocking(move || MusicIndex::build(&entries, &scan_dirs, &ignored_articles)).await;
         match built {
@@ -251,6 +259,79 @@ mod tests {
 
         state.rebuild_music_index().await;
         assert_eq!(state.music_index.track_count(), 1, "one broken file must not freeze the index");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn rebuild_keeps_the_previous_index_when_the_catalog_directory_cannot_be_listed() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let music_root = dir.path().join("music");
+        tokio::fs::create_dir_all(&music_root).await.expect("music root creates");
+        let config = tuliprox_core::model::Config {
+            storage_dir: dir.path().to_string_lossy().into_owned(),
+            subsonic: Some(tuliprox_core::model::SubsonicConfig { enabled: true, ..Default::default() }),
+            library: Some(tuliprox_core::model::LibraryConfig {
+                enabled: true,
+                scan_directories: vec![tuliprox_core::model::LibraryScanDirectory {
+                    enabled: true,
+                    path: music_root.to_string_lossy().into_owned(),
+                    content_type: shared::model::LibraryContentType::Music,
+                    ..Default::default()
+                }],
+                supported_vod_extensions: Vec::new(),
+                supported_audio_extensions: Vec::new(),
+                metadata: tuliprox_core::model::LibraryMetadataConfig {
+                    read_existing: tuliprox_core::model::LibraryMetadataReadConfig {
+                        kodi: false,
+                        jellyfin: false,
+                        plex: false,
+                    },
+                    fallback_to_filename: false,
+                    formats: Vec::new(),
+                },
+                playlist: tuliprox_core::model::LibraryPlaylistConfig {
+                    movie_category: std::sync::Arc::from(""),
+                    series_category: std::sync::Arc::from(""),
+                    music_category: std::sync::Arc::from(""),
+                },
+                thumbnails: tuliprox_core::model::ThumbnailConfig { enabled: false, width: 320, height: 180 },
+            }),
+            ..tuliprox_core::model::Config::default()
+        };
+        let state = crate::api::model::create_test_app_state(config);
+        let storage_path =
+            crate::library::resolve_metadata_storage_path(None, dir.path().to_str().expect("utf8 temp path"));
+        let storage = crate::library::MetadataStorage::new(storage_path.clone());
+        storage.initialize().await.expect("storage initializes");
+        let track_path = music_root.join("Artist").join("Album").join("01 - Song.mp3");
+        let entry = crate::library::MetadataCacheEntry::new(
+            track_path.to_string_lossy().into_owned(),
+            10,
+            1,
+            crate::library::MediaMetadata::Music(crate::library::MusicMetadata {
+                title: "Song".to_string(),
+                artist: "Artist".to_string(),
+                album: "Album".to_string(),
+                ..crate::library::MusicMetadata::default()
+            }),
+        );
+        storage.store(&entry).await.expect("valid entry stores");
+
+        state.rebuild_music_index().await;
+        assert_eq!(state.music_index.track_count(), 1);
+
+        let library_dir = storage_path.join("library");
+        std::fs::set_permissions(&library_dir, std::fs::Permissions::from_mode(0o000)).expect("block listing");
+        if std::fs::read_dir(&library_dir).is_ok() {
+            // Listing still works (for example as root): nothing to prove.
+            std::fs::set_permissions(&library_dir, std::fs::Permissions::from_mode(0o755)).expect("restore listing");
+            return;
+        }
+        state.rebuild_music_index().await;
+        std::fs::set_permissions(&library_dir, std::fs::Permissions::from_mode(0o755)).expect("restore listing");
+        assert_eq!(state.music_index.track_count(), 1, "a failed listing keeps the previous index");
     }
 
     #[tokio::test]

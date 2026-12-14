@@ -222,15 +222,23 @@ impl ConfigInputDto {
         Ok(())
     }
 
-    /// Trims and deduplicates the selected scan directory names. Only the
-    /// `library` and `music_library` inputs read scan directories.
-    pub(super) fn prepare_directories(&mut self) -> Result<(), TuliproxError> {
+    /// Trims the selected scan directory names and drops empty and
+    /// duplicate entries, without the library-type check. Parse-only
+    /// readers that skip full preparation apply the same
+    /// normalization before they validate the selections.
+    pub fn normalize_directories(&mut self) {
         let mut seen = HashSet::new();
         self.directories.retain_mut(|name| {
             let trimmed = name.trim().to_string();
             *name = trimmed;
             !name.is_empty() && seen.insert(name.clone())
         });
+    }
+
+    /// Trims and deduplicates the selected scan directory names. Only the
+    /// `library` and `music_library` inputs read scan directories.
+    pub(super) fn prepare_directories(&mut self) -> Result<(), TuliproxError> {
+        self.normalize_directories();
         if !self.directories.is_empty() && !self.input_type.is_library() {
             return Err(TuliproxError::ConfigInput(format!(
                 "directories is only supported for library and music_library inputs, not {} (input: {})",

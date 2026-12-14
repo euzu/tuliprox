@@ -263,12 +263,19 @@ a directory removed from `library.scan_directories` removes catalog entries like
 `library` or `music_library` input enabled there is no scan. In the music API, a music folder carries the name
 of its scan directory. Two rules keep scans simple when something changes or fails midway:
 
-* **Classification changes rebuild the directory once.** Each scan directory stores a fingerprint of everything
-  that decides a file's kind there: the two extension lists and the directory `content_type`. When the next scan
-  finds a different fingerprint, it drops the catalog entries of that directory and catalogs it fresh, with new
-  ids; later scans are incremental again. Moving an extension between the video and audio lists, or changing
-  a `content_type`, therefore reclassifies unchanged files on the next scan, and a file that leaves a series
-  gets its own id. The first scan on an existing catalog only stores the fingerprints, without a rebuild.
+* **Classification changes reclassify the directory once, without dropping entries first.** Each scan directory
+  stores a fingerprint of everything that decides a file's kind there: the two extension lists and the directory
+  `content_type`. When the next scan finds a different fingerprint, every file of that directory skips the
+  unchanged shortcut and is re-derived under the current lists, so a file that moved from the audio list to the
+  video list becomes a movie or a series episode in place of its track row. A stale row of the old kind is
+  removed only after its replacement row was written, and a row whose re-derivation fails (for example without
+  metadata resolution) stays as it was. The new fingerprint is stored only when the scan covered the directory
+  completely for every media kind its entries and its `content_type` involve; a frozen directory, an unconsumed
+  kind, or a processing or storage error keeps the old fingerprint, so the next scan retries. Entries of a kind
+  no enabled input consumes in that scan always stay, also under a fingerprint change. Moving an extension
+  between the video and audio lists, or changing a `content_type`, therefore reclassifies unchanged files on
+  the next scan, and a file that leaves a series gets its own id. The first scan on an existing catalog only
+  stores the fingerprints, without a reclassification.
 * **A failed listing freezes the directory for removals.** When discovery of a directory or subdirectory below
   a scan directory fails (for example it is unreadable or missing), the scan logs each failed path once,
   reports an error, and keeps every entry of that directory as stored: nothing is removed, merged or renamed,

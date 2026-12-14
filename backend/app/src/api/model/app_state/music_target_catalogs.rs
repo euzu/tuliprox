@@ -138,7 +138,10 @@ impl MusicTargetCatalogs {
     /// current generation instead of serving the stale ids. A
     /// failed-publication marker that landed while the read was in
     /// flight also refuses the set: the ids just read may come from
-    /// the stale file the failed publication left behind.
+    /// the stale file the failed publication left behind. A read
+    /// that ran while the marker stood (`clean` is false) is refused
+    /// the same way, even when a later write already cleared the
+    /// marker: only a clean read is stored.
     fn accept_load(
         &self,
         target_name: &str,
@@ -146,8 +149,9 @@ impl MusicTargetCatalogs {
         key: Option<CatalogKey>,
         set: Arc<TargetMusicSet>,
         target_path: &std::path::Path,
+        clean: bool,
     ) -> Option<Arc<TargetMusicSet>> {
-        if tuliprox_repository::target_music_catalog_publication_failed(target_path) {
+        if !clean || tuliprox_repository::target_music_catalog_publication_failed(target_path) {
             self.remove(target_name);
             return None;
         }
@@ -211,9 +215,19 @@ impl MusicTargetCatalogs {
             if let Some(set) = hit {
                 return set;
             }
-            let set = match tuliprox_repository::load_target_music_tracks(&target_path).await {
-                Ok(Some(track_ids)) => Arc::new(TargetMusicSet::new_stamped(track_ids, self.next_stamp())),
-                Ok(None) => Arc::new(TargetMusicSet::empty_stamped(self.next_stamp())),
+            let (set, clean) = match tuliprox_repository::load_target_music_tracks_detailed(&target_path).await {
+                Ok(tuliprox_repository::LoadedTargetMusicTracks::Present(track_ids)) => {
+                    (Arc::new(TargetMusicSet::new_stamped(track_ids, self.next_stamp())), true)
+                }
+                Ok(tuliprox_repository::LoadedTargetMusicTracks::Missing) => {
+                    (Arc::new(TargetMusicSet::empty_stamped(self.next_stamp())), true)
+                }
+                // A read done while the failure mark stood served
+                // no file at all. It stays uncached, so the retry
+                // below reads the file a later write published.
+                Ok(tuliprox_repository::LoadedTargetMusicTracks::Marked) => {
+                    (Arc::new(TargetMusicSet::empty_stamped(self.next_stamp())), false)
+                }
                 Err(err) => {
                     // A failed read serves empty for this request only.
                     // Caching it under the file stamp would hide a later
@@ -222,7 +236,7 @@ impl MusicTargetCatalogs {
                     return Arc::new(TargetMusicSet::empty_stamped(self.next_stamp()));
                 }
             };
-            match self.accept_load(target_name, generation, key, set, &target_path) {
+            match self.accept_load(target_name, generation, key, set, &target_path, clean) {
                 Some(set) => return set,
                 // Stale on the first attempt: loop retries once
                 // under the current generation.
@@ -528,8 +542,14 @@ mod tests {
         catalogs.invalidate(Some("music-target"));
 
         let stale = Arc::new(TargetMusicSet::new(["tr-old".to_string()]));
-        let accepted =
-            catalogs.accept_load("music-target", generation, tracks_key(dir.path()), stale, &target_dir(dir.path()));
+        let accepted = catalogs.accept_load(
+            "music-target",
+            generation,
+            tracks_key(dir.path()),
+            stale,
+            &target_dir(dir.path()),
+            true,
+        );
         assert!(accepted.is_none(), "the rejected read must not serve its ids to the current request");
         assert_eq!(catalogs.cached_targets(), 0);
 
@@ -588,7 +608,8 @@ mod tests {
         // and served unchanged.
         let (generation, _) = catalogs.capture_generation("music-target", tracks_key(dir.path()).as_ref());
         let read_set = Arc::new(TargetMusicSet::new(["tr-old".to_string()]));
-        let accepted = catalogs.accept_load("music-target", generation, tracks_key(dir.path()), read_set, &target_path);
+        let accepted =
+            catalogs.accept_load("music-target", generation, tracks_key(dir.path()), read_set, &target_path, true);
         assert!(accepted.as_ref().is_some_and(|set| set.contains("tr-old")), "a clean read is served");
         assert_eq!(catalogs.cached_targets(), 1);
 
@@ -613,7 +634,7 @@ mod tests {
         // of serving or caching them.
         let stale_read = Arc::new(TargetMusicSet::new(["tr-old".to_string()]));
         let accepted =
-            catalogs.accept_load("music-target", generation, tracks_key(dir.path()), stale_read, &target_path);
+            catalogs.accept_load("music-target", generation, tracks_key(dir.path()), stale_read, &target_path, true);
         assert!(accepted.is_none(), "a read finished after the failed publication is not served");
         assert_eq!(catalogs.cached_targets(), 0, "the refused read installs nothing");
         let set = catalogs.get(&config, "music-target").await;
@@ -626,6 +647,51 @@ mod tests {
         let set = catalogs.get(&config, "music-target").await;
         assert_eq!(set.len(), 1);
         assert!(set.contains("tr-new"));
+        assert!(!set.contains("tr-old"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_read_done_while_marked_is_not_cached_after_the_mark_clears() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let config = test_config(dir.path());
+        let catalogs = MusicTargetCatalogs::new();
+        save_ids(dir.path(), &["tr-old"]).await;
+        let target_path = target_dir(dir.path());
+
+        // The in-flight read captures its generation while no
+        // failure mark stands.
+        let (generation, _) = catalogs.capture_generation("music-target", tracks_key(dir.path()).as_ref());
+
+        // The publication fails while the read runs, so the read
+        // completes as a marked read (an empty set), not as a clean
+        // missing file. The next successful write clears the mark
+        // and publishes the new ids at the same file stamp length.
+        std::fs::set_permissions(&target_path, std::fs::Permissions::from_mode(0o500)).expect("block writes");
+        if std::fs::write(target_path.join("probe"), b"x").is_ok() {
+            let _ = std::fs::remove_file(target_path.join("probe"));
+            std::fs::set_permissions(&target_path, std::fs::Permissions::from_mode(0o700)).expect("restore writes");
+            return;
+        }
+        let failed = tuliprox_repository::publish_target_music_tracks(&target_path, &["tr-new".to_string()]).await;
+        assert!(failed.is_err(), "the publication fails and poisons the target");
+        std::fs::set_permissions(&target_path, std::fs::Permissions::from_mode(0o700)).expect("restore writes");
+        tuliprox_repository::publish_target_music_tracks(&target_path, &["tr-new".to_string()])
+            .await
+            .expect("the next write succeeds and clears the mark");
+
+        // Acceptance of the marked read must refuse it, even though
+        // the mark no longer stands when it finishes.
+        let marked_read = Arc::new(TargetMusicSet::empty_stamped(1));
+        let accepted =
+            catalogs.accept_load("music-target", generation, tracks_key(dir.path()), marked_read, &target_path, false);
+        assert!(accepted.is_none(), "a read done while marked is not served");
+        assert_eq!(catalogs.cached_targets(), 0, "a read done while marked is not cached");
+
+        let set = catalogs.get(&config, "music-target").await;
+        assert_eq!(set.len(), 1);
+        assert!(set.contains("tr-new"), "the next read loads the clean file instead of a cached marked read");
         assert!(!set.contains("tr-old"));
     }
 }
