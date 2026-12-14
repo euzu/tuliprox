@@ -131,6 +131,9 @@ fn test_state_with_storage(
     }
     state.app_config.set_api_proxy(api_proxy).expect("api proxy stays valid");
     state
+        .subsonic_users
+        .seed_accepted_for_test(&["alice", "bob", "carol", "dave", "erin", "frank", "grace", "mallory"]);
+    state
 }
 
 fn router(state: &Arc<crate::api::model::AppState>) -> Router {
@@ -2842,6 +2845,7 @@ async fn get_playlists_fails_when_the_account_is_deleted_mid_call() {
             .expect("alice authenticates");
     // A test hold parks every `aaa` load at the gate. One poll of
     // the load parks on every scheduler, as in the disk-pass test.
+    state.subsonic_users.seed_accepted_for_test(&["aaa"]);
     let hold = state.subsonic_users.arm_test_hold("aaa", crate::api::model::TestGatePoint::Load);
     let waker = std::task::Waker::noop();
     let mut cx = Context::from_waker(waker);
@@ -2950,6 +2954,7 @@ async fn get_playlists_disk_pass_skips_owner_loaded_mid_call() {
     // A test hold parks every `aaa` load at the gate inside the
     // first load, before any file read starts. One poll of the load
     // therefore always parks, on every scheduler and platform.
+    state.subsonic_users.seed_accepted_for_test(&["aaa"]);
     let hold = state.subsonic_users.arm_test_hold("aaa", crate::api::model::TestGatePoint::Load);
     // Pre-create an unloaded entry so the handler parks on its load
     // after it captured the username list. Bob and carol have no

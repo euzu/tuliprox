@@ -120,11 +120,46 @@ async fn snapshot_template_file(
     Ok(Some((path, content)))
 }
 
+/// The live scan directories before a sources save syncs them from
+/// the persisted config. `None` means the live config had no library
+/// block.
+fn capture_live_scan_directories(app_state: &Arc<AppState>) -> Option<Vec<tuliprox_core::model::LibraryScanDirectory>> {
+    app_state.app_config.config.load().library.as_ref().map(|library| library.scan_directories.clone())
+}
+
+/// Puts the captured live scan directories back, as part of the
+/// sources rollback. The sources reload that follows validates
+/// against the live snapshot, so the restored roots and the restored
+/// sources file agree again.
+fn restore_live_scan_directories(
+    app_state: &Arc<AppState>,
+    previous: Option<&[tuliprox_core::model::LibraryScanDirectory]>,
+) {
+    app_state.app_config.config.rcu(|current| {
+        let mut next = (**current).clone();
+        match previous {
+            Some(directories) => {
+                if let Some(library) = next.library.as_mut() {
+                    library.scan_directories = directories.to_vec();
+                } else {
+                    let mut library =
+                        tuliprox_core::model::LibraryConfig::from(&shared::model::LibraryConfigDto::default());
+                    library.scan_directories = directories.to_vec();
+                    next.library = Some(library);
+                }
+            }
+            None => next.library = None,
+        }
+        Arc::new(next)
+    });
+}
+
 async fn roll_back_sources_after_update_failure(
     app_state: &Arc<AppState>,
     sources_file_path: &Path,
     original_sources_file: Option<&[u8]>,
     template_snapshot: Option<(&Path, Option<&[u8]>)>,
+    previous_scan_directories: Option<Vec<tuliprox_core::model::LibraryScanDirectory>>,
     update_err: &TuliproxError,
 ) -> axum::response::Response {
     error!("Failed to complete sources configuration update: {update_err}");
@@ -154,6 +189,7 @@ async fn roll_back_sources_after_update_failure(
                 .into_response();
         }
     }
+    restore_live_scan_directories(app_state, previous_scan_directories.as_deref());
     if let Err(reload_err) = ConfigFile::load_sources(app_state).await {
         error!("source.yml was rolled back, but reloading the previous runtime configuration failed: {reload_err}");
         return (
@@ -1051,6 +1087,10 @@ async fn save_config_sources(
     // The reload validates against the live snapshot: bring its scan
     // directories to the persisted state first, or a directory the
     // persisted check just accepted would fail here and roll back.
+    // The previous roots ride along into every rollback below, so a
+    // failed save leaves the live roots as they were and a retry
+    // syncs (and rebuilds the music index) again.
+    let previous_scan_directories = capture_live_scan_directories(&app_state);
     let scan_directories_synced = match sync_live_scan_directories_from_persisted(&app_state).await {
         Ok(changed) => changed,
         Err(sync_err) => {
@@ -1059,6 +1099,7 @@ async fn save_config_sources(
                 Path::new(&sources_file_path),
                 original_sources_file.as_deref(),
                 template_snapshot.as_ref().map(|(path, content)| (Path::new(path), content.as_deref())),
+                previous_scan_directories.clone(),
                 &sync_err,
             )
             .await;
@@ -1073,6 +1114,7 @@ async fn save_config_sources(
             Path::new(&sources_file_path),
             original_sources_file.as_deref(),
             template_snapshot.as_ref().map(|(path, content)| (Path::new(path), content.as_deref())),
+            previous_scan_directories.clone(),
             &reload_err,
         )
         .await;
@@ -1085,6 +1127,7 @@ async fn save_config_sources(
             Path::new(&sources_file_path),
             original_sources_file.as_deref(),
             template_snapshot.as_ref().map(|(path, content)| (Path::new(path), content.as_deref())),
+            previous_scan_directories.clone(),
             &mutation_err,
         )
         .await;
@@ -2695,6 +2738,131 @@ mod tests {
                 break;
             }
             assert!(tokio::time::Instant::now() < deadline, "the music index rebuild runs after the sync");
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn save_config_sources_restores_live_scan_roots_when_the_reload_fails() {
+        use axum::response::IntoResponse;
+        use shared::model::{
+            ConfigInputDto, InputType, LibraryConfigDto, LibraryContentType, LibraryScanDirectoryDto, SourcesConfigDto,
+        };
+
+        let temp = tempfile::tempdir().unwrap();
+        let media = temp.path().join("media");
+        tokio::fs::create_dir_all(&media).await.unwrap();
+        let config_file = temp.path().join("config.yml");
+        let sources_file = temp.path().join("source.yml");
+        let directory = |name: &str| LibraryScanDirectoryDto {
+            path: media.to_string_lossy().into_owned(),
+            name: name.to_string(),
+            content_type: LibraryContentType::Music,
+            ..LibraryScanDirectoryDto::default()
+        };
+        let live_library = crate::model::LibraryConfig::from(&LibraryConfigDto {
+            enabled: true,
+            scan_directories: vec![directory("music"), directory("jazz")],
+            ..LibraryConfigDto::default()
+        });
+        let config = crate::model::Config {
+            backup_dir: Some(temp.path().join("backup").to_string_lossy().into_owned()),
+            library: Some(live_library),
+            ..Default::default()
+        };
+        let app = crate::api::model::create_test_app_state(config);
+        let mut paths = app.app_config.paths.load_full().as_ref().clone();
+        paths.home_path = temp.path().to_string_lossy().into_owned();
+        paths.config_path.clone_from(&paths.home_path);
+        paths.storage_path.clone_from(&paths.home_path);
+        paths.config_file_path = config_file.to_string_lossy().into_owned();
+        paths.sources_file_path = sources_file.to_string_lossy().into_owned();
+        app.app_config.paths.store(Arc::new(paths));
+
+        // The persisted config knows only the jazz directory (hot reload off).
+        let persisted_dto = ConfigDto {
+            backup_dir: Some(temp.path().join("backup").to_string_lossy().into_owned()),
+            library: Some(LibraryConfigDto {
+                enabled: true,
+                scan_directories: vec![directory("jazz")],
+                ..LibraryConfigDto::default()
+            }),
+            ..ConfigDto::default()
+        };
+        tokio::fs::write(&config_file, serde_saphyr::to_string(&persisted_dto).unwrap()).await.unwrap();
+
+        let initial_sources = SourcesConfigDto {
+            inputs: vec![ConfigInputDto {
+                name: Arc::from("input1"),
+                input_type: InputType::Library,
+                ..ConfigInputDto::default()
+            }],
+            sources: vec![shared::model::ConfigSourceDto {
+                inputs: vec![Arc::from("input1")],
+                targets: vec![shared::model::ConfigTargetDto {
+                    id: 1,
+                    name: "target_1".to_string(),
+                    output: vec![shared::model::TargetOutputDto::M3u(shared::model::M3uTargetOutputDto::default())],
+                    ..Default::default()
+                }],
+            }],
+            ..SourcesConfigDto::default()
+        };
+        tokio::fs::write(&sources_file, serde_saphyr::to_string(&initial_sources).unwrap()).await.unwrap();
+        super::ConfigFile::load_sources(&app).await.unwrap();
+        let original_sources = tokio::fs::read(&sources_file).await.unwrap();
+
+        // A regular file at the bouquet dir makes the bouquet
+        // mutation fail after the reload, when the save removes the
+        // only target.
+        let bouquet_dir = temp.path().join("bouquets");
+        tokio::fs::write(&bouquet_dir, b"blocked").await.unwrap();
+
+        let live_names = |app: &Arc<crate::api::model::AppState>| -> Vec<String> {
+            let live = app.app_config.config.load();
+            live.library
+                .as_ref()
+                .map_or_else(Vec::new, |library| library.scan_directories.iter().map(|dir| dir.name.clone()).collect())
+        };
+        let mut updated_sources = initial_sources;
+        updated_sources.inputs[0].directories = vec!["jazz".to_string()];
+        updated_sources.sources = Vec::new();
+        let save = |app: Arc<crate::api::model::AppState>,
+                    sources_file: std::path::PathBuf,
+                    payload: SourcesConfigDto| async move {
+            let rev = super::read_file_revision(sources_file.to_str().unwrap()).await.unwrap();
+            let mut headers = HeaderMap::new();
+            headers.insert(HEADER_IF_MATCH, HeaderValue::from_str(&rev).unwrap());
+            super::save_config_sources(axum::extract::State(app), headers, axum::Json(payload)).await.into_response()
+        };
+        let built_before = app.music_index.built_at_ms();
+        let response = save(Arc::clone(&app), sources_file.clone(), updated_sources.clone()).await;
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR, "a failing reload rejects the save");
+        assert_eq!(
+            tokio::fs::read(&sources_file).await.unwrap(),
+            original_sources,
+            "the rollback restores the sources file"
+        );
+        assert_eq!(
+            live_names(&app),
+            vec!["music".to_string(), "jazz".to_string()],
+            "the rollback restores the previous live scan roots"
+        );
+
+        // With the bouquet dir readable again, the retry syncs the
+        // roots anew and rebuilds the music index over them.
+        tokio::fs::remove_file(&bouquet_dir).await.unwrap();
+        tokio::fs::create_dir_all(&bouquet_dir).await.unwrap();
+        let response = save(app.clone(), sources_file.clone(), updated_sources).await;
+        assert_eq!(response.status(), StatusCode::OK, "the retry succeeds: {response:?}");
+        assert_eq!(live_names(&app), vec!["jazz".to_string()], "the retry publishes the persisted roots");
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            if app.music_index.built_at_ms() != built_before {
+                break;
+            }
+            assert!(tokio::time::Instant::now() < deadline, "the music index rebuild runs after the retry");
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
     }

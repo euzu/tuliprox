@@ -10,15 +10,19 @@
   from one snapshot. `getPlaylists` answers not authorized when the account is deleted while the call runs,
   instead of returning the deleted account's playlists.
 
-- **A failed stale-state cleanup now blocks the added music account, and persisted scan roots stay prepared.**
-  When clearing the earlier account's music state of a newly added user fails, the api-proxy reload fails before
-  publishing the new config (the previous config stays live), and a durable pending-cleanup marker keeps the
-  username blocked across a restart until a later reload completes the cleanup; the account then starts with
-  empty state. A sources save that syncs scan directories from a persisted `config.yml` with hot reload off now
-  prepares relative roots against the live storage directory like startup does, and rebuilds the music index
-  after the successful reload when the sync changed the roots, so newly enabled roots serve their tracks
-  without waiting for another rebuild. The duplicate music password error now names the user that newly joins
-  the group instead of an existing member.
+- **Added music accounts are accepted durably before their state serves, and persisted scan roots stay prepared.**
+  The user-state store keeps an `accepted_users.json` registry next to the per-user state files. A username joins
+  it only after stale state of an earlier account with the same name is gone, and leaves it when the account is
+  deleted, before the cleanup starts. Startup and hot reload accept every published user the same way, so when
+  clearing one added user fails, that user and every later addition stay blocked with an error across a restart
+  instead of publishing with the earlier account's state, while the other users start normally; a successful
+  retry publishes them with empty state. An unreadable registry serves no music state until it is readable again.
+  Installs without a registry migrate from the users present at startup. A sources save that syncs scan
+  directories from a persisted `config.yml` with hot reload off now prepares relative roots against the live
+  storage directory like startup does, restores the previous live roots when the save rolls back (so a retry
+  syncs and rebuilds again), and rebuilds the music index after the successful reload when the sync changed the
+  roots, so newly enabled roots serve their tracks without waiting for another rebuild. The duplicate music
+  password error now names the user that newly joins the group instead of an existing member.
 
 - **Library scans keep shared-path directories, overlapping music folders and sidecars exact.** Two scan
   directories on one path now track their classification fingerprints per directory name, so disabling one

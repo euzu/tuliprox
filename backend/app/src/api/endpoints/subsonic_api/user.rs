@@ -327,8 +327,14 @@ pub async fn get_playlists(req: SubsonicRequest) -> SubsonicResult<Value> {
     // The listing await can outlive the account: when the
     // incarnation changed meanwhile, the copied own playlists
     // belong to a deleted account and the call answers not
-    // authorized instead of serving them.
-    own_snapshot(&req).await?;
+    // authorized instead of serving them. The recheck reads no
+    // state out, so it clones nothing.
+    let epoch = auth_epoch(&req)?;
+    match req.state.subsonic_users.read_if_epoch(&name, epoch, |_| ()).await {
+        Ok(Some(())) => {}
+        Ok(None) => return Err(SubsonicError::not_authorized()),
+        Err(err) => return Err(store_error(err)),
+    }
     payload(PlaylistsPayload { playlists: PlaylistsBody { playlists } })
 }
 

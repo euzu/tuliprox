@@ -406,9 +406,13 @@ sees the recreated account's state. A track file replaced on disk by a directory
 unknown id on `stream` and `download`, as it already did on `HEAD`.
 
 If clearing the stale state of an added account fails, the api-proxy reload (and a new-account save) fails
-before the account is published: the previous config stays live and the new account cannot authenticate yet. A
-small `<state file>.pending-cleanup` marker next to the state file keeps the username blocked across a restart
-until a later reload completes the cleanup; the account then starts with empty state as usual.
+before the account is published: the previous config stays live and the new account cannot authenticate yet. The
+store keeps an `accepted_users.json` registry in the `subsonic` storage directory: a username joins it only after
+its stale state is gone and leaves it when the account is deleted, so a failed cleanup keeps that username and
+every later addition blocked across a restart until a later reload completes the cleanup; the account then
+starts with empty state as usual. At startup the same check runs for every configured user, and a failure blocks
+only that user (with an error in the log) while the others start normally. If the registry file itself cannot be
+read, no music state is served until it is readable again.
 
 ## Scrobbling
 

@@ -351,32 +351,40 @@ impl ConfigFile {
                 // candidate runs no retirement or creation below.
                 app_state.app_config.validate_api_proxy_candidate(&api_proxy)?;
                 // Removed users lose their music state like an API
-                // delete. Users in both snapshots keep their state,
-                // also across a password change. Added users start
-                // with empty state.
+                // delete. Accepted users in both snapshots keep their
+                // state, also across a password change. Users the
+                // registry does not accept start with empty state.
                 //
-                // Added users clear their stale state before the
-                // publish: the account does not exist in the live
-                // config yet, so nobody can authenticate as the new
-                // user, read an earlier account's state, or write
-                // state that a later clear would wipe. Removed users
-                // retire after the publish, when authentication for
-                // them already fails.
-                let mut added: Vec<&String> = incoming_usernames.difference(&previous_usernames).collect();
-                added.sort();
-                // A failed cleanup fails the whole reload before the
-                // publish: the previous config stays live, and the
-                // durable marker keeps the name blocked across a
-                // restart until a later reload completes the cleanup.
-                for username in &added {
-                    app_state.subsonic_users.prepare_new_user(username).await.map_err(|err| {
-                        TuliproxError::Config(format!(
-                            "Failed to clear stale music state of added user {username}: {err}"
-                        ))
-                    })?;
+                // Unaccepted candidates clear their stale state
+                // before the publish: the account does not exist in
+                // the live config yet, so nobody can authenticate as
+                // the new user, read an earlier account's state, or
+                // write state that a later clear would wipe. Removed
+                // users retire after the publish, when authentication
+                // for them already fails.
+                let mut candidates: Vec<String> = incoming_usernames.iter().cloned().collect();
+                candidates.sort();
+                // Every candidate goes through the same acceptance
+                // check as startup: a name the registry does not
+                // accept has its stale state cleared and accepted
+                // before the publish. A failed cleanup fails the
+                // whole reload before the publish: the previous
+                // config stays live, and the unaccepted names stay
+                // blocked across a restart until a later reload
+                // completes their cleanup.
+                let mut prepared: Vec<&String> = Vec::new();
+                for username in &candidates {
+                    if !app_state.subsonic_users.is_accepted_user(username) {
+                        app_state.subsonic_users.prepare_new_user(username).await.map_err(|err| {
+                            TuliproxError::Config(format!(
+                                "Failed to clear stale music state of added user {username}: {err}"
+                            ))
+                        })?;
+                        prepared.push(username);
+                    }
                 }
                 #[cfg(test)]
-                for username in &added {
+                for username in &prepared {
                     app_state.subsonic_users.test_gate(username, crate::api::model::TestGatePoint::BeforePublish).await;
                 }
                 app_state.app_config.set_api_proxy(api_proxy)?;
@@ -386,6 +394,9 @@ impl ConfigFile {
                     if let Err(err) = app_state.subsonic_users.retire_user(username).await {
                         error!("Failed to delete music state of removed user {username} after api-proxy reload: {err}");
                     }
+                }
+                if let Err(err) = app_state.subsonic_users.retain_accepted_users(&candidates).await {
+                    error!("Failed to update the music user registry after api-proxy reload: {err}");
                 }
                 let paths = app_state.app_config.paths.load();
                 info!("Loaded Api Proxy File: {:?}", paths.api_proxy_file_path);
@@ -1136,10 +1147,8 @@ mod tests {
 
         assert!(app_state.subsonic_users.snapshot("alice").await.is_err(), "removed user is retired by the reload");
         assert!(!alice_file.exists(), "removed user state file is gone");
-        assert!(
-            app_state.subsonic_users.snapshot("bob").await.is_err(),
-            "present user keeps the tombstone; a password change alone must not clear it"
-        );
+        let bob = app_state.subsonic_users.snapshot("bob").await?;
+        assert!(bob.starred.is_empty(), "a present user the registry no longer accepts restarts empty at the reload");
         let carol = app_state.subsonic_users.snapshot("carol").await?;
         assert!(carol.starred.is_empty(), "added user starts with empty state");
         assert_eq!(carol.listenbrainz_token, None, "added user sees no stale ListenBrainz token");
@@ -1325,6 +1334,117 @@ mod tests {
         ConfigFile::ApiProxy.reload(&api_proxy_yml, &app_state).await?;
         let carol = app_state.subsonic_users.snapshot("carol").await?;
         assert!(carol.starred.is_empty(), "added user starts with empty state: {:?}", carol.starred);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn api_proxy_reload_blocks_later_added_users_after_a_cleanup_failure_across_a_restart(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let storage = dir.path().join("storage");
+        std::fs::create_dir_all(&storage)?;
+        let api_proxy_yml = dir.path().join("api-proxy.yml");
+        let sources_yml = dir.path().join("source.yml");
+        std::fs::write(&sources_yml, "inputs: []\nsources: []\n")?;
+        let server_yaml =
+            "server:\n  - name: default\n    protocol: http\n    host: localhost\n    port: 8901\n    timezone: UTC\n    message: ''\n    path: /\n";
+        let users_yaml = |names: &[&str]| -> String {
+            use std::fmt::Write as _;
+            let mut yaml = format!("{server_yaml}user:\n  - target: Main\n    credentials:\n");
+            for name in names {
+                let _ = write!(yaml, "      - username: {name}\n        password: pw-{name}\n");
+            }
+            yaml
+        };
+        std::fs::write(&api_proxy_yml, users_yaml(&["alice"]))?;
+        let app_state = create_test_app_state(Config {
+            storage_dir: storage.to_string_lossy().into_owned(),
+            backup_dir: Some(dir.path().join("backup").to_string_lossy().into_owned()),
+            ..Default::default()
+        });
+        {
+            let mut paths = (*app_state.app_config.paths.load_full()).clone();
+            paths.config_path = dir.path().to_string_lossy().into_owned();
+            paths.config_file_path = dir.path().join("config.yml").to_string_lossy().into_owned();
+            paths.sources_file_path = sources_yml.to_string_lossy().into_owned();
+            paths.api_proxy_file_path = api_proxy_yml.to_string_lossy().into_owned();
+            app_state.app_config.paths.store(Arc::new(paths));
+        }
+        ConfigFile::ApiProxy.reload(&api_proxy_yml, &app_state).await?;
+
+        // Stale state of three earlier accounts sits on disk. A
+        // directory at Carol's path blocks her cleanup, so the
+        // reload fails on the second of the three added users.
+        let state_file = |name: &str| {
+            storage
+                .join("subsonic")
+                .join("users")
+                .join(format!("{}.json", hex::encode(blake3::hash(name.as_bytes()).as_bytes())))
+        };
+        for name in ["bob", "carol", "dave"] {
+            let file = state_file(name);
+            if let Some(parent) = file.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            let stale = crate::api::model::UserStateData {
+                username: name.to_string(),
+                version: 9,
+                starred: std::collections::HashMap::from([("song-old".to_string(), 100)]),
+                ..crate::api::model::UserStateData::default()
+            };
+            std::fs::write(&file, serde_json::to_vec(&stale)?)?;
+        }
+        std::fs::remove_file(state_file("carol"))?;
+        std::fs::create_dir(state_file("carol"))?;
+        std::fs::write(&api_proxy_yml, users_yaml(&["alice", "bob", "carol", "dave"]))?;
+        let err = ConfigFile::ApiProxy
+            .reload(&api_proxy_yml, &app_state)
+            .await
+            .expect_err("cleanup failure must fail the reload");
+        assert!(err.to_string().contains("carol"), "the error names the blocked user: {err}");
+        let published = app_state.app_config.api_proxy.load();
+        let names = published.as_ref().map_or_else(Vec::new, |proxy| published_usernames(proxy));
+        assert_eq!(names, vec!["alice".to_string()], "the previous config stays live");
+
+        // A restart must not publish the later additions with their
+        // predecessors' state: Bob was prepared and accepted, Carol
+        // and Dave stay retired until a reload prepares them.
+        let storage_clone = storage.clone();
+        let restarted = crate::api::model::SubsonicUserState::new(move || storage_clone.clone());
+        let bob = restarted.snapshot("bob").await?;
+        assert!(bob.starred.is_empty(), "the prepared user starts empty after a restart: {:?}", bob.starred);
+        assert!(
+            matches!(restarted.snapshot("carol").await, Err(crate::api::model::UserStateError::Retired)),
+            "the blocked user stays retired after a restart"
+        );
+        assert!(
+            matches!(restarted.snapshot("dave").await, Err(crate::api::model::UserStateError::Retired)),
+            "the user behind the failure stays retired after a restart"
+        );
+        drop(restarted);
+
+        // Once the block clears, the same reload from the file
+        // publishes everyone with empty state.
+        std::fs::remove_dir(state_file("carol"))?;
+        let stale_carol = crate::api::model::UserStateData {
+            username: "carol".to_string(),
+            version: 9,
+            starred: std::collections::HashMap::from([("song-old".to_string(), 100)]),
+            ..crate::api::model::UserStateData::default()
+        };
+        std::fs::write(state_file("carol"), serde_json::to_vec(&stale_carol)?)?;
+        ConfigFile::ApiProxy.reload(&api_proxy_yml, &app_state).await?;
+        let published = app_state.app_config.api_proxy.load();
+        let names = published.as_ref().map_or_else(Vec::new, |proxy| published_usernames(proxy));
+        assert_eq!(
+            names,
+            vec!["alice".to_string(), "bob".to_string(), "carol".to_string(), "dave".to_string()],
+            "the retry publishes every user"
+        );
+        for name in ["bob", "carol", "dave"] {
+            let data = app_state.subsonic_users.snapshot(name).await?;
+            assert!(data.starred.is_empty(), "added user {name} starts empty: {:?}", data.starred);
+        }
         Ok(())
     }
 }

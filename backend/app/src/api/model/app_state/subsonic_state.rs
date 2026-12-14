@@ -419,42 +419,35 @@ pub struct SubsonicUserState {
     pending_deletes: Mutex<HashMap<String, PendingDelete>>,
     pending_delete_generation: AtomicU64,
     lastfm_attempts: AtomicU64,
+    accepted_users: Mutex<Option<HashSet<String>>>,
+    accepted_legacy: AtomicBool,
+    accepted_write_lock: tokio::sync::Mutex<()>,
     #[cfg(test)]
     test_load_hold: Mutex<Option<Arc<TestLoadHold>>>,
+    #[cfg(test)]
+    test_disk_listing: Mutex<Option<Vec<(String, UserStateData)>>>,
 }
 
 impl SubsonicUserState {
     /// A store over files below the directory the provider returns at
     /// creation time. Later answers of the provider do not move it.
     pub fn new(storage_dir: impl Fn() -> PathBuf + Send + Sync + 'static) -> Self {
-        let store = Self {
-            storage_dir: storage_dir(),
-            users: Mutex::new(HashMap::new()),
-            now_playing: Mutex::new(Vec::new()),
-            scrobble_hook: Mutex::new(None),
-            lastfm_pending: Mutex::new(HashMap::new()),
-            shutdown: None,
-            disk_cache: Mutex::new(HashMap::new()),
-            disk_listing_cache: Mutex::new(None),
-            disk_listing_generation: AtomicU64::new(0),
-            disk_reads: AtomicU64::new(0),
-            epochs: Mutex::new(HashMap::new()),
-            tombstones: Mutex::new(HashSet::new()),
-            pending_deletes: Mutex::new(HashMap::new()),
-            pending_delete_generation: AtomicU64::new(0),
-            lastfm_attempts: AtomicU64::new(u64::try_from(now_ms()).unwrap_or(0)),
-            #[cfg(test)]
-            test_load_hold: Mutex::new(None),
-        };
-        store.seed_pending_cleanups();
-        store
+        Self::open(storage_dir(), None, HashSet::new())
     }
 
     /// A store bound to the storage directory of the config at
     /// creation time. It flushes pending writes when `shutdown` cancels.
     pub fn for_app_config(app_config: &Arc<crate::model::AppConfig>, shutdown: Option<CancellationToken>) -> Arc<Self> {
-        let store = Self {
-            storage_dir: app_config.resolve_storage_dir(),
+        let config_users: HashSet<String> = app_config.api_proxy.load().as_ref().map_or_else(HashSet::new, |proxy| {
+            proxy.user.iter().flat_map(|target| target.credentials.iter().map(|user| user.username.clone())).collect()
+        });
+        Arc::new(Self::open(app_config.resolve_storage_dir(), shutdown, config_users))
+    }
+
+    fn open(storage_dir: PathBuf, shutdown: Option<CancellationToken>, config_users: HashSet<String>) -> Self {
+        let (accepted_users, accepted_legacy) = load_accepted_registry(&storage_dir, config_users);
+        Self {
+            storage_dir,
             users: Mutex::new(HashMap::new()),
             now_playing: Mutex::new(Vec::new()),
             scrobble_hook: Mutex::new(None),
@@ -469,11 +462,141 @@ impl SubsonicUserState {
             pending_deletes: Mutex::new(HashMap::new()),
             pending_delete_generation: AtomicU64::new(0),
             lastfm_attempts: AtomicU64::new(u64::try_from(now_ms()).unwrap_or(0)),
+            accepted_users: Mutex::new(accepted_users),
+            accepted_legacy: AtomicBool::new(accepted_legacy),
+            accepted_write_lock: tokio::sync::Mutex::new(()),
             #[cfg(test)]
             test_load_hold: Mutex::new(None),
-        };
-        store.seed_pending_cleanups();
-        Arc::new(store)
+            #[cfg(test)]
+            test_disk_listing: Mutex::new(None),
+        }
+    }
+
+    /// The path of the accepted-users registry of this store.
+    fn accepted_path(&self) -> PathBuf { accepted_registry_path(&self.storage_dir) }
+
+    /// Whether the incarnation of `username` was accepted for state
+    /// access. An unaccepted name answers like a tombstone. Before
+    /// the first registry write of an install without a registry
+    /// file every name counts as migrated and accepted.
+    pub fn is_accepted_user(&self, username: &str) -> bool {
+        if self.accepted_legacy.load(Ordering::SeqCst) {
+            return true;
+        }
+        match &*lock(&self.accepted_users) {
+            Some(users) => users.contains(username),
+            None => false,
+        }
+    }
+
+    /// The usernames stored in the state files currently on disk.
+    fn disk_usernames_sync(&self) -> HashSet<String> {
+        let dir = self.storage_dir.join("subsonic").join("users");
+        let Ok(entries) = std::fs::read_dir(&dir) else { return HashSet::new() };
+        let mut names = HashSet::new();
+        for entry in entries.flatten() {
+            if entry.path().extension().is_none_or(|ext| ext != "json") {
+                continue;
+            }
+            let Ok(bytes) = std::fs::read(entry.path()) else { continue };
+            let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes) else { continue };
+            if let Some(username) = value.get("username").and_then(serde_json::Value::as_str) {
+                if !username.is_empty() {
+                    names.insert(username.to_string());
+                }
+            }
+        }
+        names
+    }
+
+    /// Rewrites the accepted-users registry from the current set
+    /// with `apply` applied, then swaps the in-memory set. The
+    /// in-memory set changes only after the write succeeded, so a
+    /// failed write keeps the previous acceptance decision. Before
+    /// the first write of a migrated install the base set also
+    /// gains the users whose state files are on disk.
+    async fn update_accepted_users(&self, apply: impl FnOnce(&mut HashSet<String>)) -> Result<(), UserStateError> {
+        let legacy_users =
+            if self.accepted_legacy.load(Ordering::SeqCst) { self.disk_usernames_sync() } else { HashSet::new() };
+        let _guard = self.accepted_write_lock.lock().await;
+        let mut next = lock(&self.accepted_users).clone().unwrap_or_default();
+        next.extend(legacy_users);
+        apply(&mut next);
+        let mut sorted: Vec<String> = next.iter().cloned().collect();
+        sorted.sort();
+        let body = serde_json::to_vec(&AcceptedUsersFile { users: sorted })
+            .map_err(|err| UserStateError::Io(format!("could not encode music user registry: {err}")))?;
+        let path = self.accepted_path();
+        if let Some(parent) = path.parent() {
+            tokio::fs::create_dir_all(parent)
+                .await
+                .map_err(|err| UserStateError::Io(format!("could not create {}: {err}", parent.display())))?;
+        }
+        write_file_atomic_owner_only(&path, &body).await.map_err(|err| {
+            UserStateError::Io(format!("could not write music user registry {}: {err}", path.display()))
+        })?;
+        *lock(&self.accepted_users) = Some(next);
+        self.accepted_legacy.store(false, Ordering::SeqCst);
+        Ok(())
+    }
+
+    /// Test helper: marks the given names accepted in memory, like
+    /// a startup above a registry that holds them. The migration
+    /// mode ends, so later registry writes build on this set.
+    #[cfg(test)]
+    pub fn seed_accepted_for_test(&self, names: &[&str]) {
+        let mut accepted = lock(&self.accepted_users).clone().unwrap_or_default();
+        accepted.extend(names.iter().copied().map(str::to_string));
+        *lock(&self.accepted_users) = Some(accepted);
+        self.accepted_legacy.store(false, Ordering::SeqCst);
+    }
+
+    /// Drops every accepted name that is not a candidate and accepts
+    /// the candidates. Callers run this after every candidate was
+    /// prepared, so a failed preparation never reaches this point.
+    pub async fn retain_accepted_users(&self, candidates: &[String]) -> Result<(), UserStateError> {
+        let keep: HashSet<String> = candidates.iter().cloned().collect();
+        self.update_accepted_users(|users| {
+            users.retain(|name| keep.contains(name));
+            users.extend(keep);
+        })
+        .await
+    }
+
+    /// Brings the acceptance of the startup candidates in line with
+    /// the published config: an unaccepted candidate gets its stale
+    /// state cleared and accepted, a failure keeps that name blocked
+    /// and logs, and accepted names outside the candidates leave the
+    /// registry. Other candidates start normally either way.
+    pub async fn reconcile_startup_users(&self, candidates: &[String]) {
+        let mut names: Vec<String> = candidates.to_vec();
+        names.sort();
+        names.dedup();
+        let mut accepted_now: HashSet<String> =
+            names.iter().filter(|name| self.is_accepted_user(name)).cloned().collect();
+        for name in &names {
+            if accepted_now.contains(name) {
+                continue;
+            }
+            match self.prepare_new_user(name).await {
+                Ok(()) => {
+                    accepted_now.insert(name.clone());
+                }
+                Err(err) => log::error!(
+                    "music state of startup user {name} stays blocked until its stale state can be cleared: {err}"
+                ),
+            }
+        }
+        let keep: HashSet<String> = names.iter().cloned().collect();
+        if let Err(err) = self
+            .update_accepted_users(|users| {
+                users.retain(|name| keep.contains(name));
+                users.extend(accepted_now.iter().cloned());
+            })
+            .await
+        {
+            log::error!("music user registry could not be updated at startup: {err}");
+        }
     }
 
     /// Registers the scrobble hook. There is at most one hook; registering
@@ -568,8 +691,11 @@ impl SubsonicUserState {
         delete_user_state_files(&path).await
     }
 
-    /// Retries every pending delete once, in name order. A failure
-    /// logs a warning and keeps the pending marker for the next scan.
+    /// Retries every pending delete once, in name order. A creation
+    /// retry accepts the name in the registry after its files are
+    /// gone; a removal retry drops the name from the registry before
+    /// it deletes. A failure logs a warning and keeps the pending
+    /// marker for the next scan.
     async fn retry_pending_deletes(&self) {
         let pending: Vec<(String, bool, u64)> = {
             let pending = lock(&self.pending_deletes);
@@ -580,7 +706,28 @@ impl SubsonicUserState {
         };
         for (username, lift_tombstone, generation) in pending {
             let entry = lock(&self.users).get(&username).cloned();
-            match self.delete_state_files(&username, entry.as_ref()).await {
+            let result = if lift_tombstone {
+                match self.delete_state_files(&username, entry.as_ref()).await {
+                    Ok(()) => {
+                        self.update_accepted_users(|users| {
+                            users.insert(username.clone());
+                        })
+                        .await
+                    }
+                    Err(err) => Err(err),
+                }
+            } else {
+                match self
+                    .update_accepted_users(|users| {
+                        users.remove(&username);
+                    })
+                    .await
+                {
+                    Ok(()) => self.delete_state_files(&username, entry.as_ref()).await,
+                    Err(err) => Err(err),
+                }
+            };
+            match result {
                 Ok(()) => {
                     #[cfg(test)]
                     self.test_gate(&username, TestGatePoint::BeforeRetryFinish).await;
@@ -589,78 +736,17 @@ impl SubsonicUserState {
                     // newer marker and completes its own delete.
                     self.finish_pending_delete(&username, lift_tombstone, entry.as_ref(), generation);
                 }
-                Err(err) => log::warn!("could not delete music state of user {username}: {err}"),
-            }
-        }
-    }
-
-    /// Writes the durable pending-cleanup marker of one user. The
-    /// marker holds the username next to the state file, so a
-    /// restarted store can keep blocking the name until the cleanup
-    /// succeeds. The in-memory tombstone and pending delete land
-    /// before this write, so a failed marker write still blocks
-    /// reads in this process.
-    async fn write_pending_cleanup_marker(&self, username: &str) -> Result<(), UserStateError> {
-        let marker = pending_cleanup_path_for(&self.user_path(username));
-        if let Some(parent) = marker.parent() {
-            tokio::fs::create_dir_all(parent).await.map_err(|err| {
-                UserStateError::Io(format!("could not create user state dir {}: {err}", parent.display()))
-            })?;
-        }
-        write_file_atomic_owner_only(&marker, username.as_bytes()).await.map_err(|err| {
-            UserStateError::Io(format!("could not write pending cleanup marker {}: {err}", marker.display()))
-        })?;
-        Ok(())
-    }
-
-    /// Finishes or re-blocks every pending cleanup whose marker
-    /// survived a restart. Runs at store creation, before the store
-    /// serves anyone: a cleanup that succeeds now removes the stale
-    /// files and the marker, a still-blocked one seeds the tombstone
-    /// and pending delete that keep the username unreadable until a
-    /// later disk scan retries it.
-    fn seed_pending_cleanups(&self) {
-        let dir = self.storage_dir.join("subsonic").join("users");
-        let Ok(entries) = std::fs::read_dir(&dir) else { return };
-        for entry in entries.flatten() {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            let Some(state_name) = name.strip_suffix(".pending-cleanup") else { continue };
-            let marker_path = entry.path();
-            let username = std::fs::read_to_string(&marker_path)
-                .map_or_else(|_| String::new(), |content| content.trim().to_string());
-            if username.is_empty() {
-                log::warn!(
-                    "pending cleanup marker {} without a username; its state file stays untouched",
-                    marker_path.display()
-                );
-                continue;
-            }
-            let state_path = dir.join(state_name);
-            if cleanup_state_files_sync(&state_path) {
-                match std::fs::remove_file(&marker_path) {
-                    Err(err) if err.kind() != std::io::ErrorKind::NotFound => {
-                        log::warn!("could not delete pending cleanup marker {}: {err}", marker_path.display());
-                    }
-                    _ => {}
-                }
-            } else {
-                log::warn!(
-                    "music state cleanup of added user {username} is still blocked; the user stays blocked until it succeeds"
-                );
-                lock(&self.tombstones).insert(username.clone());
-                let generation = self.next_pending_generation();
-                lock(&self.pending_deletes).insert(username, PendingDelete { lift_tombstone: true, generation });
+                Err(err) => log::warn!("music state cleanup of user {username} is still blocked: {err}"),
             }
         }
     }
 
     /// Starts one user with empty music state. Any state files of an
-    /// earlier account with the same name go first; only then do the
-    /// pending delete and the tombstone clear. A durable marker
-    /// lands before the deletion, so a failure keeps the name
-    /// blocked across a restart as well. A failure keeps the
-    /// tombstone, the marker and the pending delete for the next
-    /// disk scan, which lifts the tombstone once the files are gone.
+    /// earlier account with the same name go first; only then does
+    /// the registry accept the name and do the pending delete and
+    /// the tombstone clear. A failure at any step keeps the name
+    /// unaccepted and blocked across a restart as well; the pending
+    /// delete retries on the next disk scan.
     pub async fn prepare_new_user(&self, username: &str) -> Result<(), UserStateError> {
         lock(&self.tombstones).insert(username.to_string());
         let generation = self.next_pending_generation();
@@ -673,8 +759,11 @@ impl SubsonicUserState {
         let path = self.user_path(username);
         lock(&self.disk_cache).remove(&path);
         self.invalidate_disk_listing();
-        self.write_pending_cleanup_marker(username).await?;
         self.delete_state_files(username, entry.as_ref()).await?;
+        self.update_accepted_users(|users| {
+            users.insert(username.to_string());
+        })
+        .await?;
         self.finish_pending_delete(username, true, entry.as_ref(), generation);
         Ok(())
     }
@@ -773,7 +862,7 @@ impl SubsonicUserState {
     /// retired name never inserts an unloaded entry that no later
     /// retirement removes again.
     fn entry_for_active(&self, username: &str) -> Result<Arc<UserEntry>, UserStateError> {
-        if self.is_tombstoned(username) {
+        if self.is_tombstoned(username) || !self.is_accepted_user(username) {
             return Err(UserStateError::Retired);
         }
         let entry = self.entry_for(username);
@@ -792,8 +881,11 @@ impl SubsonicUserState {
     /// The usernames with state loaded or created so far, sorted.
     pub fn usernames(&self) -> Vec<String> {
         let tombstones = lock(&self.tombstones);
-        let mut names: Vec<String> =
-            lock(&self.users).keys().filter(|name| !tombstones.contains(*name)).cloned().collect();
+        let mut names: Vec<String> = lock(&self.users)
+            .keys()
+            .filter(|name| !tombstones.contains(*name) && self.is_accepted_user(name))
+            .cloned()
+            .collect();
         names.sort();
         names
     }
@@ -807,10 +899,12 @@ impl SubsonicUserState {
     /// increment, the tombstone, the dropped pending authorizations
     /// and now-playing entries, and the pending delete land before
     /// the first await, so late work fails closed from here on and
-    /// no pending write recreates the state file. Then the state
-    /// file and its sidecars go away under the write lock, which
-    /// waits for in-flight writes. A failure keeps the tombstone,
-    /// the entry and the pending delete for the next disk scan.
+    /// no pending write recreates the state file. The registry drops
+    /// the name before the state cleanup starts, so a crash in
+    /// between leaves the name unaccepted. Then the state file and
+    /// its sidecars go away under the write lock, which waits for
+    /// in-flight writes. A failure keeps the tombstone, the entry
+    /// and the pending delete for the next disk scan.
     pub async fn retire_user(&self, username: &str) -> Result<(), UserStateError> {
         {
             let mut epochs = lock(&self.epochs);
@@ -830,6 +924,10 @@ impl SubsonicUserState {
             entry.retired.store(true, Ordering::SeqCst);
             entry.flush_generation.fetch_add(1, Ordering::SeqCst);
         }
+        self.update_accepted_users(|users| {
+            users.remove(username);
+        })
+        .await?;
         self.delete_state_files(username, entry.as_ref()).await?;
         self.finish_pending_delete(username, false, entry.as_ref(), generation);
         Ok(())
@@ -850,7 +948,7 @@ impl SubsonicUserState {
         if entry.loaded.load(Ordering::SeqCst) {
             return Ok(());
         }
-        if entry.retired.load(Ordering::SeqCst) || self.is_tombstoned(username) {
+        if entry.retired.load(Ordering::SeqCst) || self.is_tombstoned(username) || !self.is_accepted_user(username) {
             return Err(UserStateError::Retired);
         }
         let path = self.user_path(username);
@@ -932,6 +1030,7 @@ impl SubsonicUserState {
         let entry = lock(&self.users).get(username).cloned();
         entry.is_some_and(|entry| entry.loaded.load(Ordering::SeqCst) && !entry.retired.load(Ordering::SeqCst))
             && !self.is_tombstoned(username)
+            && self.is_accepted_user(username)
     }
 
     /// Commits one read-modify-write of a user state. The closure runs
@@ -1081,7 +1180,10 @@ impl SubsonicUserState {
         // The epoch and tombstone check runs under the same lock the
         // retire path clears entries with, so an update authenticated
         // before a retirement cannot land on the recreated user.
-        if entry.epoch != self.epoch(&entry.username) || self.is_tombstoned(&entry.username) {
+        if entry.epoch != self.epoch(&entry.username)
+            || self.is_tombstoned(&entry.username)
+            || !self.is_accepted_user(&entry.username)
+        {
             return;
         }
         entries.retain(|existing| existing.expires_at_ms > now);
@@ -1158,7 +1260,10 @@ impl SubsonicUserState {
                     .map(|cached| cached.data.clone())
             };
             if let Some(data) = cached_hit {
-                if !self.is_tombstoned(&data.username) && !self.is_pending_delete(&data.username) {
+                if !self.is_tombstoned(&data.username)
+                    && !self.is_pending_delete(&data.username)
+                    && self.is_accepted_user(&data.username)
+                {
                     seen_paths.insert(path.clone());
                     result.push((data.username.clone(), data));
                 }
@@ -1169,7 +1274,9 @@ impl SubsonicUserState {
             match serde_json::from_slice::<UserStateData>(&bytes) {
                 Ok(data)
                     if !data.username.is_empty()
-                        && (self.is_tombstoned(&data.username) || self.is_pending_delete(&data.username)) => {}
+                        && (self.is_tombstoned(&data.username)
+                            || self.is_pending_delete(&data.username)
+                            || !self.is_accepted_user(&data.username)) => {}
                 Ok(data) if !data.username.is_empty() => {
                     seen_paths.insert(path.clone());
                     lock(&self.disk_cache).insert(path, CachedDiskSnapshot { modified, len, data: data.clone() });
@@ -1191,6 +1298,10 @@ impl SubsonicUserState {
     /// the cache nor goes back to this caller; the call scans again.
     pub async fn disk_snapshots_cached(&self) -> Vec<(String, UserStateData)> {
         loop {
+            #[cfg(test)]
+            if let Some(listing) = lock(&self.test_disk_listing).clone() {
+                return listing;
+            }
             {
                 let cache = lock(&self.disk_listing_cache);
                 if let Some((cached_at, listing)) = cache.as_ref() {
@@ -1213,12 +1324,13 @@ impl SubsonicUserState {
         }
     }
 
-    /// Test helper: installs a listing as the current disk cache,
-    /// so a handler reads a snapshot taken before an owner loaded,
-    /// without depending on the listing TTL clock.
+    /// Test helper: installs a listing that every cached read
+    /// returns until the test ends, so a handler reads a snapshot
+    /// taken before an owner loaded. The listing never expires on
+    /// the TTL clock, so no rescan can mask the use-time filter.
     #[cfg(test)]
     pub(crate) fn inject_disk_listing_for_test(&self, listing: Vec<(String, UserStateData)>) {
-        *lock(&self.disk_listing_cache) = Some((tokio::time::Instant::now(), listing));
+        *lock(&self.test_disk_listing) = Some(listing);
     }
 
     /// The owner and playlist of one id, searched in the loaded
@@ -1232,6 +1344,7 @@ impl SubsonicUserState {
             if !entry.loaded.load(Ordering::SeqCst)
                 || entry.retired.load(Ordering::SeqCst)
                 || self.is_tombstoned_or_pending(&name)
+                || !self.is_accepted_user(&name)
             {
                 continue;
             }
@@ -1258,44 +1371,47 @@ fn commit_version(data: &mut UserStateData, entry: &UserEntry) {
     }
 }
 
-/// The pending-cleanup marker path of one state file. The marker
-/// sits next to the state file, named after it plus the suffix.
-fn pending_cleanup_path_for(state_path: &std::path::Path) -> PathBuf {
-    let mut marker = state_path.as_os_str().to_owned();
-    marker.push(".pending-cleanup");
-    PathBuf::from(marker)
+/// The on-disk shape of the accepted-users registry.
+#[derive(Debug, Serialize, Deserialize)]
+struct AcceptedUsersFile {
+    users: Vec<String>,
 }
 
-/// The synchronous variant used at store creation for one seeded
-/// marker: removes the state file and its sidecars.
-/// A missing file counts as deleted; a non-regular file or a
-/// failed removal reports false, so the user stays blocked.
-fn cleanup_state_files_sync(path: &std::path::Path) -> bool {
-    let mut removed = true;
-    match std::fs::metadata(path) {
-        Ok(metadata) if metadata.is_file() => {
-            if std::fs::remove_file(path).is_err() {
-                removed = false;
+/// The registry path for one storage directory.
+fn accepted_registry_path(storage_dir: &std::path::Path) -> PathBuf {
+    storage_dir.join("subsonic").join("accepted_users.json")
+}
+
+/// Loads the accepted-users registry at store creation. A readable
+/// file wins. A missing file starts a migrated install with the
+/// config users accepted until the first registry write. An
+/// unreadable or corrupt file fails closed: no user is accepted
+/// until a later write replaces it with a readable one.
+fn load_accepted_registry(
+    storage_dir: &std::path::Path,
+    config_users: HashSet<String>,
+) -> (Option<HashSet<String>>, bool) {
+    let path = accepted_registry_path(storage_dir);
+    match std::fs::read(&path) {
+        Ok(bytes) => match serde_json::from_slice::<AcceptedUsersFile>(&bytes) {
+            Ok(file) => (Some(file.users.into_iter().collect()), false),
+            Err(err) => {
+                log::error!(
+                    "music user registry {} is unreadable: {err}; no user state is served until it is readable again",
+                    path.display()
+                );
+                (None, false)
             }
-        }
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-        Ok(_) | Err(_) => removed = false,
-    }
-    if let (Some(parent), Some(file_name)) = (path.parent(), path.file_name()) {
-        let prefix = file_name.to_string_lossy().into_owned();
-        if let Ok(entries) = std::fs::read_dir(parent) {
-            for entry in entries.flatten() {
-                let name = entry.file_name().to_string_lossy().into_owned();
-                if name.starts_with(&prefix)
-                    && (name.contains(".corrupt-") || name.contains(".retired-"))
-                    && std::fs::remove_file(entry.path()).is_err()
-                {
-                    removed = false;
-                }
-            }
+        },
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => (Some(config_users), true),
+        Err(err) => {
+            log::error!(
+                "music user registry {} could not be read: {err}; no user state is served until it is readable again",
+                path.display()
+            );
+            (None, false)
         }
     }
-    removed
 }
 
 /// Deletes the state file of one user and every sidecar entry in
@@ -1303,10 +1419,7 @@ fn cleanup_state_files_sync(path: &std::path::Path) -> bool {
 /// of older builds. A missing file counts as deleted. A
 /// non-regular file at a matching name fails, so a blocked path
 /// stays pending instead of looking deleted. Every match is
-/// attempted; the first failure comes back as the error. The
-/// pending-cleanup marker goes last and only after every file
-/// deletion succeeded, so a crash in between keeps the marker and
-/// the next startup retries instead of losing the block.
+/// attempted; the first failure comes back as the error.
 async fn delete_user_state_files(path: &std::path::Path) -> Result<(), UserStateError> {
     let mut first_error: Option<UserStateError> = None;
     match tokio::fs::metadata(path).await {
@@ -1345,17 +1458,6 @@ async fn delete_user_state_files(path: &std::path::Path) -> Result<(), UserState
             }
         }
     }
-    if first_error.is_none() {
-        let marker = pending_cleanup_path_for(path);
-        if let Err(err) = tokio::fs::remove_file(&marker).await {
-            if err.kind() != std::io::ErrorKind::NotFound {
-                first_error = Some(UserStateError::Io(format!(
-                    "could not delete pending cleanup marker {}: {err}",
-                    marker.display()
-                )));
-            }
-        }
-    }
     match first_error {
         Some(err) => Err(err),
         None => Ok(()),
@@ -1387,7 +1489,9 @@ async fn list_state_sidecars(path: &std::path::Path) -> Result<Vec<PathBuf>, Use
             }
         };
         let name = entry.file_name().to_string_lossy().into_owned();
-        if name.starts_with(&prefix) && (name.contains(".corrupt-") || name.contains(".retired-")) {
+        if name.starts_with(&prefix)
+            && (name.contains(".corrupt-") || name.contains(".retired-") || name.ends_with(".pending-cleanup"))
+        {
             targets.push(entry.path());
         }
     }
@@ -2482,37 +2586,153 @@ mod tests {
         assert!(fresh.starred.is_empty(), "prepared user starts empty");
     }
 
-    #[tokio::test]
-    async fn prepare_failure_keeps_the_user_blocked_across_a_restart() {
-        let dir = TempDir::new().expect("temp dir");
-        let path = user_file(dir.path(), "alice");
-        std::fs::create_dir_all(&path).expect("blocking directory");
-        let store = test_store(dir.path());
-        let failed = store.prepare_new_user("alice").await;
-        assert!(matches!(failed, Err(UserStateError::Io(_))), "blocked prepare fails: {failed:?}");
-        let marker = super::pending_cleanup_path_for(&path);
-        assert!(marker.exists(), "failed prepare leaves a durable marker");
-        drop(store);
+    fn registry_file(root: &std::path::Path) -> PathBuf { root.join("subsonic").join("accepted_users.json") }
 
-        // A restarted store blocks the name while cleanup is blocked.
-        let restarted = test_store(dir.path());
-        assert!(restarted.snapshot("alice").await.is_err(), "restarted store refuses the stale state");
-        drop(restarted);
+    fn write_registry(root: &std::path::Path, users: &[&str]) {
+        let path = registry_file(root);
+        std::fs::create_dir_all(path.parent().expect("registry parent")).expect("subsonic dir");
+        let body = serde_json::json!({ "users": users }).to_string();
+        std::fs::write(&path, body).expect("registry file");
+    }
 
-        // Once unblocked, the next store finishes the cleanup at creation.
-        std::fs::remove_dir(&path).expect("remove blocking directory");
+    fn registry_users(root: &std::path::Path) -> Vec<String> {
+        let body = std::fs::read_to_string(registry_file(root)).expect("registry file reads");
+        let value: serde_json::Value = serde_json::from_str(&body).expect("registry json");
+        value["users"]
+            .as_array()
+            .expect("registry users")
+            .iter()
+            .filter_map(|user| user.as_str().map(str::to_string))
+            .collect()
+    }
+
+    fn write_stale_state(root: &std::path::Path, username: &str) -> PathBuf {
+        let path = user_file(root, username);
+        std::fs::create_dir_all(path.parent().expect("users dir")).expect("users dir");
         let stale = UserStateData {
-            username: "alice".to_string(),
+            username: username.to_string(),
             version: 9,
             starred: std::collections::HashMap::from([("song-old".to_string(), 100)]),
             ..UserStateData::default()
         };
         std::fs::write(&path, serde_json::to_vec(&stale).expect("stale json")).expect("stale file");
+        path
+    }
+
+    #[tokio::test]
+    async fn prepare_failure_keeps_the_user_blocked_across_a_restart() {
+        let dir = TempDir::new().expect("temp dir");
+        write_registry(dir.path(), &["bob"]);
+        let path = user_file(dir.path(), "alice");
+        std::fs::create_dir_all(&path).expect("blocking directory");
+        let store = test_store(dir.path());
+        let failed = store.prepare_new_user("alice").await;
+        assert!(matches!(failed, Err(UserStateError::Io(_))), "blocked prepare fails: {failed:?}");
+        assert!(
+            matches!(store.snapshot("alice").await, Err(UserStateError::Retired)),
+            "failed prepare keeps the user retired"
+        );
+        drop(store);
+
+        // A restarted store keeps the unaccepted name retired while
+        // the cleanup is blocked and after it unblocks, until a
+        // prepare accepts the name.
         let restarted = test_store(dir.path());
-        assert!(!marker.exists(), "startup cleanup removes the marker");
-        assert!(!path.exists(), "startup cleanup removes the stale file");
+        assert!(
+            matches!(restarted.snapshot("alice").await, Err(UserStateError::Retired)),
+            "restarted store answers Retired for the blocked user"
+        );
+        drop(restarted);
+        std::fs::remove_dir(&path).expect("remove blocking directory");
+        write_stale_state(dir.path(), "alice");
+        let restarted = test_store(dir.path());
+        assert!(
+            matches!(restarted.snapshot("alice").await, Err(UserStateError::Retired)),
+            "unaccepted user stays retired until prepared"
+        );
+        restarted.prepare_new_user("alice").await.expect("prepare after unblock");
+        assert!(!path.exists(), "prepare removes the stale file");
         let fresh = restarted.snapshot("alice").await.expect("prepared user loads");
         assert!(fresh.starred.is_empty(), "prepared user inherits no stale stars");
+    }
+
+    #[tokio::test]
+    async fn corrupt_registry_blocks_every_user_state() {
+        let dir = TempDir::new().expect("temp dir");
+        write_stale_state(dir.path(), "alice");
+        std::fs::write(registry_file(dir.path()), b"not json").expect("corrupt registry");
+        let store = test_store(dir.path());
+        assert!(
+            matches!(store.snapshot("alice").await, Err(UserStateError::Retired)),
+            "corrupt registry fails closed for a stored user"
+        );
+        assert!(
+            matches!(store.snapshot("bob").await, Err(UserStateError::Retired)),
+            "corrupt registry fails closed for a user without a file"
+        );
+        assert!(store.disk_snapshots().await.is_empty(), "corrupt registry lists no state");
+    }
+
+    #[tokio::test]
+    async fn unaccepted_user_is_blocked_until_prepared() {
+        let dir = TempDir::new().expect("temp dir");
+        write_registry(dir.path(), &["bob"]);
+        write_stale_state(dir.path(), "alice");
+        let store = test_store(dir.path());
+        assert!(
+            matches!(store.snapshot("alice").await, Err(UserStateError::Retired)),
+            "unaccepted user cannot load stale state"
+        );
+        let bob = store.snapshot("bob").await.expect("accepted user loads");
+        assert!(bob.starred.is_empty(), "accepted user without a file starts empty");
+        store.prepare_new_user("alice").await.expect("prepare accepts alice");
+        let fresh = store.snapshot("alice").await.expect("prepared user loads");
+        assert!(fresh.starred.is_empty(), "prepared user inherits no stale stars");
+        assert_eq!(
+            registry_users(dir.path()),
+            vec!["alice".to_string(), "bob".to_string()],
+            "registry holds bob and the prepared alice"
+        );
+    }
+
+    #[tokio::test]
+    async fn prepare_fails_when_the_registry_write_fails_and_the_user_stays_blocked() {
+        let dir = TempDir::new().expect("temp dir");
+        let path = write_stale_state(dir.path(), "alice");
+        std::fs::create_dir_all(registry_file(dir.path())).expect("registry path is a directory");
+        let store = test_store(dir.path());
+        let failed = store.prepare_new_user("alice").await;
+        assert!(matches!(failed, Err(UserStateError::Io(_))), "blocked registry write fails prepare: {failed:?}");
+        assert!(!path.exists(), "stale file is gone before the registry write");
+        assert!(
+            matches!(store.snapshot("alice").await, Err(UserStateError::Retired)),
+            "user stays retired while the registry write fails"
+        );
+        std::fs::remove_dir(registry_file(dir.path())).expect("remove registry directory");
+        store.prepare_new_user("alice").await.expect("prepare succeeds once the registry writes");
+        let fresh = store.snapshot("alice").await.expect("prepared user loads");
+        assert!(fresh.starred.is_empty(), "prepared user starts empty");
+    }
+
+    #[tokio::test]
+    async fn missing_registry_migrates_existing_state_and_tracks_delete_and_readd() {
+        let dir = TempDir::new().expect("temp dir");
+        write_stale_state(dir.path(), "alice");
+        let store = test_store(dir.path());
+        let migrated = store.snapshot("alice").await.expect("existing state loads without a registry");
+        assert_eq!(migrated.starred.get("song-old"), Some(&100), "migration keeps the stored state");
+        store.prepare_new_user("bob").await.expect("prepare bob");
+        assert_eq!(
+            registry_users(dir.path()),
+            vec!["alice".to_string(), "bob".to_string()],
+            "first registry write keeps the migrated alice and adds bob"
+        );
+        store.retire_user("bob").await.expect("retire bob");
+        assert_eq!(registry_users(dir.path()), vec!["alice".to_string()], "delete removes bob from the registry");
+        assert!(matches!(store.snapshot("bob").await, Err(UserStateError::Retired)), "deleted user stays retired");
+        store.prepare_new_user("bob").await.expect("re-add bob");
+        let fresh = store.snapshot("bob").await.expect("re-added user loads");
+        assert!(fresh.starred.is_empty(), "re-added user starts empty");
     }
 
     #[tokio::test]
@@ -2634,8 +2854,13 @@ mod tests {
             pending_deletes: std::sync::Mutex::new(std::collections::HashMap::new()),
             pending_delete_generation: std::sync::atomic::AtomicU64::new(0),
             lastfm_attempts: std::sync::atomic::AtomicU64::new(0),
+            accepted_users: std::sync::Mutex::new(Some(std::collections::HashSet::new())),
+            accepted_legacy: std::sync::atomic::AtomicBool::new(true),
+            accepted_write_lock: tokio::sync::Mutex::new(()),
             #[cfg(test)]
             test_load_hold: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            test_disk_listing: std::sync::Mutex::new(None),
         };
         store
             .update("alice", |data| {
