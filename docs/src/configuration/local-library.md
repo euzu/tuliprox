@@ -99,8 +99,9 @@ With `follow_symlinks: true` (default):
 * The catalog stores the link path, not the target path. The file extension of the link name decides whether a file
   is scanned.
 * A symlinked file and its target are separate catalog entries when scan directories reach them under different
-  paths. When overlapping directories reach the same path, the file is cataloged once, from the innermost
-  directory.
+  paths. When overlapping `auto`, `movie`, `series`, or `music` directories reach the same path, the file is
+  cataloged once, from the innermost directory (`recording` directories stay separate from that selection, so an
+  overlapping DVR directory never hides an ordinary catalog entry).
 * Directory loops (`Shows/loop -> ..`) are detected; every directory is scanned once.
 * A dangling link, for example while a cloud mount is offline, is logged and skipped. A scan before a target rebuild
   stops with an error instead, so an offline mount never removes entries from the catalog.
@@ -280,16 +281,24 @@ of its scan directory. Two rules keep scans simple when something changes or fai
   completely for every media kind its `content_type` allows; a frozen directory, an allowed but unconsumed
   kind, or a processing or storage error keeps the old fingerprint, so the next scan retries. Entries of a kind
   the `content_type` allows but no enabled input consumes in that scan always stay, also under a fingerprint
-  change. Entries of a kind the `content_type` excludes never stay: they are replaced or removed like entries
-  of a consumed kind, and the fingerprint can complete. Moving an extension
-  between the video and audio lists, or changing a `content_type`, therefore reclassifies unchanged files on
-  the next scan, and a file that leaves a series gets its own id. The first scan on an existing catalog only
-  stores the fingerprints, without a reclassification.
+  change. A kind the `content_type` excludes loses protection from that directory, though an overlapping
+  directory that reaches the path and allows the kind without consuming it (or is disabled) can still protect
+  the row; when no overlapping directory protects it, its rows are replaced or removed like entries of a
+  consumed kind (except when discovery failed and froze the directory, or when re-derivation of the replacement
+  row failed), and the fingerprint can complete. If a scanned series group would merge (or split) stored series
+  rows and any of those owner rows is protected by an unconsumed kind or a frozen directory, the merge is
+  deferred: no new series row is written in that scan and the stored owner rows stay as they are until a scan
+  consumes every involved kind cleanly, which writes the merged row and retires obsolete rows after the
+  replacement commits. Moving an extension between the video and audio lists, or changing a `content_type`,
+  therefore reclassifies unchanged files on the next scan, and a file that leaves a series gets its own id. The
+  first scan on an existing catalog only stores the fingerprints, without a reclassification.
 * **A failed listing freezes the directory for removals.** When discovery of a directory or subdirectory below
   a scan directory fails (for example it is unreadable or missing), the scan logs each failed path once,
   reports an error, and keeps every entry of that directory as stored: nothing is removed, merged or renamed,
-  and series rows stay unchanged. New files are still added, and movie and track files the scan read
-  successfully still update. The next scan with complete listings applies all removals.
+  series rows stay unchanged, and a stored row of another kind is never reused or replaced in place. New files
+  are still added, a readable file whose kind changed writes under a new id beside the stored row (the next
+  clean scan retires the old row), and movie and track files of the same kind that the scan read successfully
+  still update. The next scan with complete listings applies all removals.
 
 Deleting the first episode of a series keeps the series with its remaining episodes under the same id.
 

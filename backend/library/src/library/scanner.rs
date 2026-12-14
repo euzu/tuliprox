@@ -235,36 +235,53 @@ fn relative_folders(path: &Path, scan_root: &Path) -> Vec<String> {
     folder_components(relative)
 }
 
-/// Overlapping roots can find the same file twice under one
-/// lexical path. Discoveries group by lexical path, never by
-/// canonical path: a symlink and its target are two catalog
-/// entries under their link and target paths, each reachable by
-/// its own input. One discovery per lexical path survives: the
-/// one from the deepest root, so its content type and folder
-/// names decide, matching the longest-root assignment of the
-/// music index. Equal depth goes to the lowest configured
-/// index, so the winner is deterministic.
+/// Overlapping ordinary roots (`auto`, `movie`, `series`, `music`)
+/// can find the same file twice under one lexical path. Discoveries
+/// group by lexical path, never by canonical path: a symlink and its
+/// target are two catalog entries under their link and target paths,
+/// each reachable by its own input. Within the ordinary catalog one
+/// discovery per lexical path survives: the one from the deepest
+/// root, so its content type and folder names decide, matching the
+/// longest-root assignment of the music index. Equal depth goes to
+/// the lowest configured index, so the winner is deterministic.
+/// `Recording` (DVR) discoveries stay out of that selection and pass
+/// through unchanged, so an overlapping DVR root never hides an
+/// ordinary library entry.
 fn deduplicate_discoveries(
     files: Vec<(usize, ScannedMediaFile)>,
     directories: &[LibraryScanDirectory],
 ) -> Vec<ScannedMediaFile> {
-    let mut order: Vec<PathBuf> = Vec::new();
+    enum DiscoverySlot {
+        Recording(ScannedMediaFile),
+        Ordinary(PathBuf),
+    }
+
+    let mut slots: Vec<DiscoverySlot> = Vec::new();
     let mut groups: HashMap<PathBuf, Vec<(usize, usize, ScannedMediaFile)>> = HashMap::new();
     for (index, file) in files {
+        if file.content_type == LibraryContentType::Recording {
+            slots.push(DiscoverySlot::Recording(file));
+            continue;
+        }
         let key = file.path.clone();
         let depth = directories.get(index).map_or(0, |directory| Path::new(&directory.path).components().count());
         if !groups.contains_key(&key) {
-            order.push(key.clone());
+            slots.push(DiscoverySlot::Ordinary(key.clone()));
         }
         groups.entry(key).or_default().push((depth, index, file));
     }
     let mut result = Vec::new();
-    for key in order {
-        let Some(mut group) = groups.remove(&key) else { continue };
-        // Deepest root first; equal depth goes to the lowest index.
-        group.sort_by(|left, right| right.0.cmp(&left.0).then_with(|| left.1.cmp(&right.1)));
-        if let Some((_, _, file)) = group.into_iter().next() {
-            result.push(file);
+    for slot in slots {
+        match slot {
+            DiscoverySlot::Recording(file) => result.push(file),
+            DiscoverySlot::Ordinary(key) => {
+                let Some(mut group) = groups.remove(&key) else { continue };
+                // Deepest root first; equal depth goes to the lowest index.
+                group.sort_by(|left, right| right.0.cmp(&left.0).then_with(|| left.1.cmp(&right.1)));
+                if let Some((_, _, file)) = group.into_iter().next() {
+                    result.push(file);
+                }
+            }
         }
     }
     result
@@ -995,6 +1012,56 @@ mod tests {
         let nested_files: Vec<&ScannedMediaFile> = files.iter().filter(|file| file.path == nested).collect();
         assert_eq!(nested_files.len(), 1, "one discovery per lexical path");
         assert_eq!(nested_files[0].content_type, LibraryContentType::Movie, "the deepest root wins");
+    }
+
+    /// Recording roots stay out of ordinary Movie/Series/Music winner
+    /// selection and keep their own discoveries untouched.
+    #[tokio::test]
+    async fn test_recording_root_does_not_suppress_ordinary_discovery_or_get_deduplicated() {
+        fn root(path: &Path, content_type: LibraryContentType, recursive: bool) -> LibraryScanDirectory {
+            LibraryScanDirectory {
+                enabled: true,
+                path: path.to_string_lossy().into_owned(),
+                name: String::new(),
+                content_type,
+                recursive,
+                follow_symlinks: false,
+            }
+        }
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let dvr = temp.path().join("dvr");
+        tokio::fs::create_dir_all(&dvr).await.expect("create dvr");
+        let shared_file = dvr.join("Broadcast.mp4");
+        tokio::fs::write(&shared_file, b"content").await.expect("write file");
+
+        // Equal depth with Recording first, plus two ordinary roots:
+        // Recording is kept and Movie beats Series among ordinary roots.
+        let mut equal_config = create_test_config();
+        equal_config.scan_directories = vec![
+            root(&dvr, LibraryContentType::Recording, false),
+            root(&dvr, LibraryContentType::Movie, false),
+            root(&dvr, LibraryContentType::Series, false),
+        ];
+        let equal_files = LibraryScanner::new(equal_config).scan_all().await.expect("scan_all equal");
+        let equal_types: Vec<LibraryContentType> = equal_files.iter().map(|file| file.content_type).collect();
+        assert_eq!(equal_types, vec![LibraryContentType::Recording, LibraryContentType::Movie]);
+
+        // Deeper Recording roots below a recursive Movie parent: the
+        // parent Movie discovery survives and multiple Recording roots
+        // keep every recording discovery as before deduplication.
+        let mut nested_config = create_test_config();
+        nested_config.scan_directories = vec![
+            root(temp.path(), LibraryContentType::Movie, true),
+            root(&dvr, LibraryContentType::Recording, false),
+            root(&dvr, LibraryContentType::Recording, false),
+        ];
+        let nested_files = LibraryScanner::new(nested_config).scan_all().await.expect("scan_all nested");
+        let nested_types: Vec<LibraryContentType> = nested_files.iter().map(|file| file.content_type).collect();
+        assert_eq!(
+            nested_types,
+            vec![LibraryContentType::Movie, LibraryContentType::Recording, LibraryContentType::Recording]
+        );
     }
 
     /// Grouping turns a music file into a track group with derived names.

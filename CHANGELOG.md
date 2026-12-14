@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- **Library scans preserve protected rows across frozen roots, series merges, and DVR directories.** Below a
+  frozen scan directory (failed listing), a readable file that changed kind now writes under a fresh id and
+  keeps the stored row of the old kind until the next clean scan retires it, while same-kind updates still
+  continue in place. Merging stored series rows defers when any owner row is protected by an unconsumed kind or
+  a frozen directory, preventing duplicate series rows for the same episode until a scan consumes all involved
+  kinds. `recording` (DVR) directories stay separate from `auto`, `movie`, `series`, and `music` root winner
+  selection so an overlapping DVR directory no longer hides ordinary library items, and the local library docs
+  describe overlapping-directory protection and failure exceptions explicitly.
+
 - **Library scans retire rows of a kind the directory excludes.** A directory `content_type` of `music`, `movie`,
   `series`, or `recording` now retires stored rows of the excluded kind in the next scan: a replacement row
   continues under the same id, a stale row without a replacement is removed, and the directory fingerprint can
