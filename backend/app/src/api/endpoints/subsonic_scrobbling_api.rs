@@ -80,11 +80,7 @@ fn require_user(state: &AppState, username: &str) -> Option<Response> {
 /// The music state key of the named configured account. An account
 /// without a music id has no key and no music state access.
 fn user_key(state: &AppState, username: &str) -> Option<String> {
-    state
-        .app_config
-        .get_user_credentials(username)
-        .and_then(|credentials| credentials.music_state_key())
-        .or_else(|| state.subsonic_users.key_for_username(username))
+    state.app_config.get_user_credentials(username).and_then(|credentials| credentials.music_state_key())
 }
 
 /// Logs why a configured account has no music state access: without
@@ -960,7 +956,7 @@ mod tests {
             ..Config::default()
         };
         let state = create_test_app_state(config);
-        state.subsonic_users.seed_accounts_for_test(&[("alice", Some("alice-id"))]);
+        set_api_proxy_users(&state, Vec::new());
         let mut headers = HeaderMap::new();
         headers.insert("host", "evil.example".parse().expect("host"));
         let auth_url = lastfm_connect_with_base(&state, "alice", &headers, mock.url()).await.expect("connect");
@@ -1148,5 +1144,32 @@ mod tests {
         assert!(matches!(outcome, CallbackOutcome::BadRequest), "stale-epoch callback rejected");
         let stored = state.subsonic_users.snapshot("music:alice-id").await.expect("snapshot");
         assert!(stored.lastfm.is_none(), "stale-epoch callback installed nothing");
+    }
+
+    #[tokio::test]
+    async fn user_key_comes_only_from_the_published_credentials() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let state = test_state(dir.path(), "https://api.listenbrainz.org", false);
+        // The account map still carries Alice's old key, as it does
+        // between publishing credentials without a music id and the
+        // map sync right after.
+        assert_eq!(super::user_key(&state, "alice").as_deref(), Some("music:alice-id"));
+        let dto = ApiProxyConfigDto {
+            user: vec![TargetUserDto {
+                target: "main".to_string(),
+                credentials: vec![ProxyUserCredentialsDto {
+                    username: "alice".to_string(),
+                    password: "alicepass".to_string(),
+                    ..Default::default()
+                }],
+            }],
+            ..Default::default()
+        };
+        state.app_config.set_api_proxy(ApiProxyConfig::from(&dto)).expect("api proxy stays valid");
+        assert_eq!(
+            super::user_key(&state, "alice"),
+            None,
+            "an account without a music id resolves no key from the stale account map"
+        );
     }
 }

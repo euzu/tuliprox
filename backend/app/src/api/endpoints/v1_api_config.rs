@@ -537,7 +537,15 @@ async fn persisted_library_scan_directories(
                     // raw paths, exactly as startup does.
                     let mut library = dto.library.as_ref().map(tuliprox_core::model::LibraryConfig::from);
                     if let Some(library) = library.as_mut() {
-                        let storage_dir = app_state.app_config.config.load().storage_dir.clone();
+                        // Resolve the persisted DTO's own storage
+                        // directory with the startup home/default
+                        // rules: with hot reload off the live snapshot
+                        // can still carry the previous directory.
+                        let home_path = app_state.app_config.paths.load().home_path.clone();
+                        let storage_dir = tuliprox_core::model::resolve_storage_directory(
+                            dto.storage_dir.as_deref().unwrap_or_default(),
+                            &home_path,
+                        );
                         library.prepare(&storage_dir)?;
                     }
                     return Ok(library.map_or_else(Vec::new, |library| library.scan_directories));
@@ -2523,6 +2531,7 @@ mod tests {
         let expected = std::fs::canonicalize(&media).unwrap().to_string_lossy().into_owned();
 
         let persisted_dto = ConfigDto {
+            storage_dir: Some(storage.to_string_lossy().into_owned()),
             library: Some(LibraryConfigDto {
                 enabled: true,
                 scan_directories: vec![LibraryScanDirectoryDto {
@@ -2557,7 +2566,51 @@ mod tests {
 
         let dirs = super::persisted_library_scan_directories(&app).await.expect("persisted dirs load");
         assert_eq!(dirs.len(), 1);
-        assert_eq!(dirs[0].path, expected, "a relative persisted root resolves under the live storage dir");
+        assert_eq!(dirs[0].path, expected, "a relative persisted root resolves under the persisted storage dir");
+        assert_eq!(dirs[0].name, "music");
+    }
+
+    #[tokio::test]
+    async fn persisted_library_scan_directories_resolves_against_persisted_storage_dir() {
+        use shared::model::{ConfigDto, LibraryConfigDto, LibraryScanDirectoryDto};
+
+        let temp = tempfile::tempdir().unwrap();
+        let new_storage = temp.path().join("new-storage");
+        let media = new_storage.join("media");
+        tokio::fs::create_dir_all(&media).await.unwrap();
+        let expected = std::fs::canonicalize(&media).unwrap().to_string_lossy().into_owned();
+
+        let persisted_dto = ConfigDto {
+            storage_dir: Some(new_storage.to_string_lossy().into_owned()),
+            library: Some(LibraryConfigDto {
+                enabled: true,
+                scan_directories: vec![LibraryScanDirectoryDto {
+                    path: "media".to_string(),
+                    name: "music".to_string(),
+                    ..LibraryScanDirectoryDto::default()
+                }],
+                ..LibraryConfigDto::default()
+            }),
+            ..ConfigDto::default()
+        };
+        let config_file = temp.path().join("config.yml");
+        tokio::fs::write(&config_file, serde_saphyr::to_string(&persisted_dto).unwrap()).await.unwrap();
+
+        // The live storage dir still points at the old location,
+        // where no media directory exists.
+        let config = crate::model::Config {
+            storage_dir: temp.path().join("old-storage").to_string_lossy().into_owned(),
+            ..Default::default()
+        };
+        let app = crate::api::model::create_test_app_state(config);
+        let mut paths = app.app_config.paths.load_full().as_ref().clone();
+        paths.config_file_path = config_file.to_string_lossy().into_owned();
+        paths.home_path = temp.path().to_string_lossy().into_owned();
+        app.app_config.paths.store(Arc::new(paths));
+
+        let dirs = super::persisted_library_scan_directories(&app).await.expect("persisted dirs load");
+        assert_eq!(dirs.len(), 1);
+        assert_eq!(dirs[0].path, expected, "a relative persisted root resolves under the persisted storage dir");
         assert_eq!(dirs[0].name, "music");
     }
 

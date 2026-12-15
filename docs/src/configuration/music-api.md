@@ -425,7 +425,8 @@ either side wins. No state file is moved. If persisting fails, the account stays
 (the failure is logged), so it has no music state access and the migration retries at the next startup; if the
 account list could not be read completely, the migration is skipped. A hand-written account added after startup
 stays without a `music_id` until the next restart assigns one or the account is saved once through the API; a reload
-never writes files.
+does not assign missing music ids or move music state files, though it may still write other config files (for
+example a migrated `plans.yml`).
 
 State files are never deleted automatically, and a reload never deletes or moves them. Removing an account from the
 config leaves its id-keyed file on disk, unreachable behind its random id; re-adding the account under the same

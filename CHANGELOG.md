@@ -9,7 +9,11 @@
   any other field or row and without moving any state file. When both stores hold the same account, an existing id
   from either side wins. An account that still has no id (a failed persist, or hand-written config added at reload)
   has no music state access until the next startup or an API save assigns one; the music API answers not authorized
-  and logs the account name, while IPTV access is unaffected, and reloads never write files. State files are never
+  and logs the account name, while IPTV access is unaffected; reloads assign no missing music ids and move no music
+  state files, though they may still write other config files (for example a migrated `plans.yml`). Rewritten config
+  files (for example `api-proxy.yml` at startup) are replaced atomically and keep the permissions of the file they replace; a new file is owner-only (0600
+  on unix). State
+  files are never
   swept automatically: a removed account's id-keyed file stays on disk unreachable behind its random id, and only an
   explicit API delete removes the state file and sidecars after in-flight writes drained (best effort, so a
   successful delete does not guarantee the file is gone, and skipped while another account still carries the same
@@ -45,8 +49,9 @@
   instead of returning the deleted account's playlists.
 
 - **Persisted scan roots stay prepared on a sources save with hot reload off.** A sources save that syncs scan
-  directories from a persisted `config.yml` with hot reload off now prepares relative roots against the live
-  storage directory like startup does, restores the previous live roots when the save rolls back (so a retry
+  directories from a persisted `config.yml` with hot reload off now prepares relative roots against the persisted
+  storage directory resolved with the startup home/default rules, restores the previous live roots when the save
+  rolls back (so a retry
   syncs and rebuilds again), and rebuilds the music index after the successful reload when the sync changed the
   roots, so newly enabled roots serve their tracks without waiting for another rebuild. The duplicate music
   password error now names the user that newly joins the group instead of an existing member.

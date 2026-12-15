@@ -312,13 +312,16 @@ struct UserEntry {
     /// Set when the key left the configured accounts. A delayed
     /// flush of such an entry must never recreate its file.
     retired: AtomicBool,
-    write_lock: tokio::sync::Mutex<()>,
+    /// The write gate of the entry key. The store keeps one gate per
+    /// key across retire and reactivation, so a reactivated entry
+    /// waits for a retired writer of the same key.
+    write_lock: Arc<tokio::sync::Mutex<()>>,
     #[cfg(test)]
     test_flush_hold: Mutex<Option<Arc<TestLoadHold>>>,
 }
 
 impl UserEntry {
-    fn new() -> Self {
+    fn new(write_lock: Arc<tokio::sync::Mutex<()>>) -> Self {
         Self {
             data: Mutex::new(UserStateData::default()),
             loaded: AtomicBool::new(false),
@@ -326,7 +329,7 @@ impl UserEntry {
             rollover_generation: AtomicU64::new(0),
             flush_generation: AtomicU64::new(0),
             retired: AtomicBool::new(false),
-            write_lock: tokio::sync::Mutex::new(()),
+            write_lock,
             #[cfg(test)]
             test_flush_hold: Mutex::new(None),
         }
@@ -425,6 +428,12 @@ pub struct SubsonicUserState {
     /// explicit account delete consumed them, so the delete can wait
     /// for their write lock before it unlinks the state files.
     retired_entries: Mutex<HashMap<String, Arc<UserEntry>>>,
+    /// One write gate per key for the life of the store. Entries
+    /// come and go across retire and reactivation; the gate stays,
+    /// so a load of a reactivated key waits for a writer admitted
+    /// under the retired entry, exactly like the delete does. A
+    /// different key has its own gate and loads independently.
+    write_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     /// The configured accounts, synced from the published api-proxy
     /// config at startup and after every accounts reload or change.
     accounts: Mutex<MusicAccounts>,
@@ -469,6 +478,7 @@ impl SubsonicUserState {
             storage_dir,
             users: Mutex::new(HashMap::new()),
             retired_entries: Mutex::new(HashMap::new()),
+            write_locks: Mutex::new(HashMap::new()),
             accounts: Mutex::new(MusicAccounts::default()),
             now_playing: Mutex::new(Vec::new()),
             scrobble_hook: Mutex::new(None),
@@ -861,9 +871,17 @@ impl SubsonicUserState {
         lock(&self.lastfm_pending).remove(token)
     }
 
+    /// The write gate of one key, created on first sight and kept
+    /// across retire and reactivation.
+    fn write_lock_for(&self, key: &str) -> Arc<tokio::sync::Mutex<()>> {
+        lock(&self.write_locks).entry(key.to_string()).or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))).clone()
+    }
+
     fn entry_for(&self, key: &str) -> Arc<UserEntry> {
+        let write_lock = self.write_lock_for(key);
         let mut users = lock(&self.users);
-        let entry = users.entry(key.to_string()).or_insert_with(|| Arc::new(UserEntry::new())).clone();
+        let entry =
+            users.entry(key.to_string()).or_insert_with(|| Arc::new(UserEntry::new(Arc::clone(&write_lock)))).clone();
         #[cfg(test)]
         {
             let armed = lock(&self.test_load_hold);
@@ -2507,6 +2525,7 @@ mod tests {
             storage_dir: dir.path().to_path_buf(),
             users: std::sync::Mutex::new(std::collections::HashMap::new()),
             retired_entries: std::sync::Mutex::new(std::collections::HashMap::new()),
+            write_locks: std::sync::Mutex::new(std::collections::HashMap::new()),
             accounts: std::sync::Mutex::new(super::MusicAccounts::default()),
             now_playing: std::sync::Mutex::new(Vec::new()),
             scrobble_hook: std::sync::Mutex::new(None),
@@ -2908,6 +2927,55 @@ mod tests {
             })
             .collect();
         assert!(leftovers.is_empty(), "no alice state or sidecar remains: {leftovers:?}");
+    }
+
+    #[tokio::test]
+    async fn reactivated_key_loads_only_after_the_retired_writer_flushes() {
+        let dir = TempDir::new().expect("temp dir");
+        let store = Arc::new(test_store(dir.path()));
+        store
+            .update("music:alice", |data| {
+                data.starred.insert("song-1".to_string(), 100);
+                Ok(())
+            })
+            .await
+            .expect("commit");
+        store.flush_user("music:alice").await.expect("first flush");
+        store
+            .update("music:alice", |data| {
+                data.starred.insert("song-2".to_string(), 200);
+                Ok(())
+            })
+            .await
+            .expect("second commit");
+
+        // Park an admitted flush after its retired check, then run
+        // two reloads: the first removes the key, the second adds
+        // the same music id back. The load of the reactivated key
+        // must wait for the retired writer like the delete does.
+        let hold = store.arm_test_hold("music:alice", super::TestGatePoint::BeforeAtomicWrite);
+        let flush_store = Arc::clone(&store);
+        let flush = tokio::spawn(async move { flush_store.flush_user("music:alice").await });
+        for _ in 0..1000 {
+            if hold.entered_count() >= 1 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(hold.entered_count(), 1, "the flush parks before the atomic write");
+        store.seed_accounts_for_test(&[("bob", Some("bob"))]);
+        store.seed_accounts_for_test(&[("alice", Some("alice"))]);
+        let load_store = Arc::clone(&store);
+        let load = tokio::spawn(async move { load_store.snapshot("music:alice").await });
+        for _ in 0..20 {
+            tokio::task::yield_now().await;
+        }
+        assert!(!load.is_finished(), "the reactivated key waits for the retired writer");
+        hold.release();
+        flush.await.expect("flush task").expect("admitted flush writes");
+        let loaded = load.await.expect("load task").expect("reactivated key loads");
+        assert_eq!(loaded.version, 2, "the load sees the flushed version");
+        assert_eq!(loaded.starred.get("song-2"), Some(&200), "the load sees the flushed star");
     }
 
     #[tokio::test]

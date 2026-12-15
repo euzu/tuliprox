@@ -147,6 +147,27 @@ pub fn resolve_recording_directory(directory: &str, home_path: &str) -> String {
     resolved.clean().to_string_lossy().to_string()
 }
 
+/// Resolve a configured storage directory the way `Config::prepare` does:
+/// blank means the default directory under `home_path`, relative paths are
+/// joined onto `home_path`, absolute paths are kept. The caller applies
+/// `resolve_directory_path` when it needs the created and canonicalized
+/// directory, like `prepare_directories` does.
+pub fn resolve_storage_directory(directory: &str, home_path: &str) -> String {
+    let raw = directory.trim();
+    if raw.is_empty() {
+        return get_default_path_for_home(Path::new(home_path), DEFAULT_STORAGE_DIR)
+            .clean()
+            .to_string_lossy()
+            .to_string();
+    }
+    let path = PathBuf::from(raw);
+    if path.is_relative() {
+        PathBuf::from(home_path).join(path).clean().to_string_lossy().to_string()
+    } else {
+        raw.to_string()
+    }
+}
+
 impl Config {
     pub fn replace_xtream_rating(&self) -> bool {
         self.metadata_update.as_ref().is_some_and(|update| update.imdb.replace_rating)
@@ -278,17 +299,8 @@ impl Config {
 
     fn prepare_directories(&mut self, home_path: &str) {
         let raw_storage_dir = self.storage_dir.trim().to_string();
-        let storage_dir_path = if raw_storage_dir.is_empty() {
-            get_default_path_for_home(Path::new(home_path), DEFAULT_STORAGE_DIR)
-        } else {
-            let configured_storage_path = PathBuf::from(&raw_storage_dir);
-            if configured_storage_path.is_relative() {
-                PathBuf::from(home_path).join(configured_storage_path)
-            } else {
-                configured_storage_path
-            }
-        };
-        self.storage_dir = utils::resolve_directory_path(storage_dir_path.to_string_lossy().as_ref());
+        let storage_dir = resolve_storage_directory(&raw_storage_dir, home_path);
+        self.storage_dir = utils::resolve_directory_path(&storage_dir);
         self.prepare_reverse_proxy_cache_dir(&raw_storage_dir);
 
         let storage_dir = self.storage_dir.clone();
@@ -473,7 +485,7 @@ impl From<&ConfigDto> for Config {
 
 #[cfg(test)]
 mod tests {
-    use super::{resolve_recording_directory, Config, NamedProxyConfig, ProxyConfig};
+    use super::{resolve_recording_directory, resolve_storage_directory, Config, NamedProxyConfig, ProxyConfig};
     use shared::model::{ConfigDto, GeoIpUnavailablePolicy, RecordingConfigDto, VideoConfigDto};
     use std::sync::Arc;
     use tempfile::tempdir;
@@ -495,6 +507,24 @@ mod tests {
             let prepared = config.video.and_then(|video| video.recording).expect("recording").directory;
             assert_eq!(resolve_recording_directory(raw, "/home/tp"), prepared, "raw directory {raw:?}");
         }
+    }
+
+    #[test]
+    fn storage_directory_resolves_with_the_startup_rules() {
+        let default_dir = format!("/home/tp/{}", super::DEFAULT_STORAGE_DIR);
+        assert_eq!(resolve_storage_directory("", "/home/tp"), default_dir, "blank means the default directory");
+        assert_eq!(resolve_storage_directory("  ", "/home/tp"), default_dir, "whitespace means the default directory");
+        assert_eq!(
+            resolve_storage_directory("storage", "/home/tp"),
+            "/home/tp/storage",
+            "relative joins the home path"
+        );
+        assert_eq!(
+            resolve_storage_directory("./data/storage", "/home/tp"),
+            "/home/tp/data/storage",
+            "a relative path is cleaned under the home path"
+        );
+        assert_eq!(resolve_storage_directory("/srv/storage", "/home/tp"), "/srv/storage", "absolute paths are kept");
     }
 
     #[test]

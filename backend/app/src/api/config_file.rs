@@ -1318,8 +1318,8 @@ mod tests {
 
         // Files keyed by username alone sit on disk for the accounts
         // added below. Hand-written accounts without a music id publish
-        // on reload but get no music state access, and the reload
-        // writes no files.
+        // on reload but get no music state access, and the reload moves
+        // no music state files.
         let mut bob_file = None;
         for name in ["bob", "dave"] {
             let path = reload_state_file(&storage, name);

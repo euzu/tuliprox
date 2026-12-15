@@ -123,7 +123,9 @@ async fn read_stored_users(cfg: &AppConfig) -> StoredUsers {
 /// its own target and loses to the same username in that target.
 /// When both stores hold the same account, an existing music id
 /// from either side wins: a row without an id never overwrites the
-/// id the other store already has.
+/// id the other store already has. The DB merge keeps a stored id
+/// by username alone, so in DB mode the candidate looks the id up
+/// by username too; in file mode the lookup stays per target.
 fn merged_user_candidate(users: &[TargetUser], stored_users: &[TargetUser], use_user_db: bool) -> Vec<TargetUser> {
     let mut candidate = users.to_vec();
     if use_user_db {
@@ -154,18 +156,25 @@ fn merged_user_candidate(users: &[TargetUser], stored_users: &[TargetUser], use_
             }
         }
     }
-    let stored_ids: HashMap<(&str, &str), String> = stored_users
-        .iter()
-        .flat_map(|target| {
-            target.credentials.iter().filter_map(|cred| {
-                cred.normalized_music_id().map(|music_id| ((target.target.as_str(), cred.username.as_str()), music_id))
-            })
-        })
-        .collect();
+    let mut stored_ids_by_username: HashMap<&str, String> = HashMap::new();
+    let mut stored_ids_by_target: HashMap<(&str, &str), String> = HashMap::new();
+    for target in stored_users {
+        for cred in &target.credentials {
+            if let Some(music_id) = cred.normalized_music_id() {
+                stored_ids_by_username.entry(cred.username.as_str()).or_insert_with(|| music_id.clone());
+                stored_ids_by_target.insert((target.target.as_str(), cred.username.as_str()), music_id);
+            }
+        }
+    }
     for target_user in &mut candidate {
         for credential in &mut target_user.credentials {
             if credential.normalized_music_id().is_none() {
-                if let Some(music_id) = stored_ids.get(&(target_user.target.as_str(), credential.username.as_str())) {
+                let stored_id = if use_user_db {
+                    stored_ids_by_username.get(credential.username.as_str())
+                } else {
+                    stored_ids_by_target.get(&(target_user.target.as_str(), credential.username.as_str()))
+                };
+                if let Some(music_id) = stored_id {
                     Arc::make_mut(credential).music_id = Some(music_id.clone());
                 }
             }
@@ -260,10 +269,12 @@ async fn read_api_proxy_config_inner(
         }
         apply_authoritative_plans(config, &mut api_proxy, resolve_env).await;
         let complete = migrate_api_user_loaded(&mut api_proxy, config, &mut errors, &stored_users, candidate).await;
-        // Startup only: a strict reload never assigns ids and never
-        // writes files, so a hand-written account added later stays
-        // without a music id (and without music state access) until
-        // the next restart or an API save. An incomplete list
+        // Startup only: a strict reload assigns no missing ids and
+        // moves no music state files, though it may still write
+        // other config files (for example a migrated plans.yml).
+        // A hand-written account added later stays without a music
+        // id (and without music state access) until the next
+        // restart or an API save. An incomplete list
         // (unreadable user DB, failed merge) skips the migration.
         if allow_duplicate_subsonic_passwords && complete {
             migrate_music_ids(config, &mut api_proxy).await;
@@ -1098,9 +1109,34 @@ pub async fn write_config_text_file(
     result
 }
 
+/// Writes `content` to a fresh temp file. On unix the temp file
+/// gets the permission bits of the file it replaces, or owner-only
+/// (0600) for a new file, before any content lands in it, so the
+/// rename never widens access to a file that holds credentials.
+async fn write_temp_file_keeping_mode(path: &Path, tmp_path: &Path, content: &str) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+        use tokio::io::AsyncWriteExt as _;
+        let mode = fs::metadata(path).await.map_or(0o600, |meta| meta.permissions().mode() & 0o777);
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create(true).truncate(true).mode(0o600);
+        let mut file = fs::OpenOptions::from(options).open(tmp_path).await?;
+        fs::set_permissions(tmp_path, std::fs::Permissions::from_mode(mode)).await?;
+        file.write_all(content.as_bytes()).await?;
+        file.flush().await?;
+        return Ok(());
+    }
+    #[allow(unreachable_code)]
+    {
+        let _ = path;
+        fs::write(tmp_path, content).await
+    }
+}
+
 /// Writes `content` to `tmp_path` and atomically moves it over `path`.
 async fn replace_with_temp_file(path: &Path, tmp_path: &Path, content: &str) -> Result<bool, TuliproxError> {
-    if let Err(err) = fs::write(tmp_path, content).await {
+    if let Err(err) = write_temp_file_keeping_mode(path, tmp_path, content).await {
         let _ = fs::remove_file(tmp_path).await;
         return Err(TuliproxError::Config(format!(
             "Could not write temp file {}: {err}",
@@ -1764,10 +1800,16 @@ async fn persist_music_ids_to_yaml(
         .ok_or_else(|| format!("api-proxy file {api_proxy_file} is missing"))?;
     let mut applied: Vec<(String, String, String)> = Vec::new();
     for (target, username, music_id) in planned {
-        let Some(target_user) = dto.user.iter_mut().find(|target_user| &target_user.target == target) else { continue };
-        let Some(credential) = target_user.credentials.iter_mut().find(|cred| &cred.username == username) else {
-            continue;
-        };
+        // Several blocks can carry the same target with different
+        // usernames; the credential lives in exactly one of them.
+        let mut found = None;
+        for target_user in dto.user.iter_mut().filter(|target_user| &target_user.target == target) {
+            if let Some(credential) = target_user.credentials.iter_mut().find(|cred| &cred.username == username) {
+                found = Some(credential);
+                break;
+            }
+        }
+        let Some(credential) = found else { continue };
         let existing =
             credential.music_id.as_deref().map(str::trim).filter(|value| !value.is_empty()).map(str::to_string);
         let final_id = if let Some(existing) = existing {
@@ -2683,6 +2725,151 @@ plans:
             Some("db-alice-id"),
             "the yaml row without an id must not overwrite the stored id"
         );
+    }
+
+    fn target_user_with_credential(
+        target: &str,
+        username: &str,
+        subsonic_password: &str,
+        music_id: Option<&str>,
+    ) -> tuliprox_core::model::TargetUser {
+        let dto = shared::model::ProxyUserCredentialsDto {
+            username: username.to_string(),
+            password: "pass".to_string(),
+            subsonic_password: Some(subsonic_password.to_string()),
+            music_id: music_id.map(str::to_string),
+            ..Default::default()
+        };
+        tuliprox_core::model::TargetUser {
+            target: target.to_string(),
+            credentials: vec![std::sync::Arc::new(tuliprox_core::model::ProxyUserCredentials::from(&dto))],
+        }
+    }
+
+    #[test]
+    fn merged_candidate_in_db_mode_keeps_the_stored_id_by_username_across_targets() {
+        let users = vec![target_user_with_credential("target-b", "alice", "alice-music", None)];
+        let stored = vec![target_user_with_credential("target-a", "alice", "alice-music", Some("stored-id-x"))];
+        let candidate = super::merged_user_candidate(&users, &stored, true);
+        let alice = candidate
+            .iter()
+            .flat_map(|target| target.credentials.iter())
+            .find(|cred| cred.username == "alice")
+            .expect("alice in candidate");
+        assert_eq!(
+            alice.music_id.as_deref(),
+            Some("stored-id-x"),
+            "db mode keeps the stored id by username even when the target moved"
+        );
+    }
+
+    #[test]
+    fn merged_candidate_in_file_mode_keeps_the_stored_id_per_target() {
+        let users = vec![target_user_with_credential("target-b", "alice", "alice-music", None)];
+        let stored = vec![target_user_with_credential("target-a", "alice", "alice-music", Some("stored-id-x"))];
+        let candidate = super::merged_user_candidate(&users, &stored, false);
+        let in_a = candidate
+            .iter()
+            .find(|target| target.target == "target-a")
+            .expect("stored target-a block remains")
+            .credentials[0]
+            .clone();
+        assert_eq!(in_a.music_id.as_deref(), Some("stored-id-x"), "the target-a row keeps its id");
+        let in_b = candidate
+            .iter()
+            .find(|target| target.target == "target-b")
+            .expect("yaml target-b block remains")
+            .credentials[0]
+            .clone();
+        assert_eq!(in_b.music_id, None, "file mode does not carry the id across targets");
+    }
+
+    #[tokio::test]
+    async fn startup_persists_music_ids_across_blocks_with_the_same_target() {
+        let dir = tempdir().expect("temp dir");
+        let yaml = "server:\n  - name: default\n    protocol: http\n    host: localhost\n    port: 8901\n    timezone: UTC\n    message: ''\n    path: /\nuser:\n  - target: default\n    credentials:\n      - username: alice\n        password: alicepass\n        subsonic_password: alice-music\n  - target: default\n    credentials:\n      - username: bob\n        password: bobpass\n        subsonic_password: bob-music\n";
+        let (proxy_path, app_config) = seed_proxy_and_sources(dir.path(), yaml).await;
+
+        let api_proxy = super::read_api_proxy_config_at_startup(&app_config, true)
+            .await
+            .expect("startup read")
+            .expect("api proxy found");
+        let mut published: Vec<(String, String)> = api_proxy
+            .user
+            .iter()
+            .flat_map(|target| target.credentials.iter())
+            .map(|cred| (cred.username.clone(), cred.music_id.clone().unwrap_or_default()))
+            .collect();
+        published.sort();
+        assert_eq!(published.len(), 2, "both accounts publish");
+        let alice_id = published[0].1.clone();
+        let bob_id = published[1].1.clone();
+        assert_eq!(published[0].0, "alice");
+        assert_eq!(published[1].0, "bob");
+        assert_eq!(alice_id.len(), 32, "alice gets an id: {published:?}");
+        assert_eq!(bob_id.len(), 32, "bob in the second block gets an id: {published:?}");
+        assert_ne!(alice_id, bob_id, "each account gets its own id");
+        let yaml_after = tokio::fs::read_to_string(&proxy_path).await.expect("api-proxy.yml");
+        assert!(yaml_after.contains(&alice_id), "alice id persists to the file: {yaml_after}");
+        assert!(yaml_after.contains(&bob_id), "bob id persists to the file: {yaml_after}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn text_write_over_owner_only_file_keeps_owner_only_mode() -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempdir()?;
+        let path = dir.path().join("api-proxy.yml");
+        tokio::fs::write(&path, "old content").await?;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
+
+        let written = write_config_text_file(
+            path.to_string_lossy().as_ref(),
+            dir.path().join("backup").to_string_lossy().as_ref(),
+            "new content",
+            "api-proxy.yml",
+            None,
+        )
+        .await?;
+
+        assert!(written);
+        assert_eq!(tokio::fs::read_to_string(&path).await?, "new content");
+        let mode = std::fs::metadata(&path)?.permissions().mode();
+        assert_eq!(mode & 0o777, 0o600, "the replaced file stays owner-only");
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn text_write_keeps_existing_mode_and_creates_new_files_owner_only() -> Result<(), Box<dyn std::error::Error>>
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempdir()?;
+        let backup = dir.path().join("backup");
+        let shared = dir.path().join("config.yml");
+        tokio::fs::write(&shared, "old content").await?;
+        std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o640))?;
+        write_config_text_file(
+            shared.to_string_lossy().as_ref(),
+            backup.to_string_lossy().as_ref(),
+            "new content",
+            "config.yml",
+            None,
+        )
+        .await?;
+        assert_eq!(std::fs::metadata(&shared)?.permissions().mode() & 0o777, 0o640, "existing mode is kept");
+
+        let fresh = dir.path().join("plans.yml");
+        write_config_text_file(
+            fresh.to_string_lossy().as_ref(),
+            backup.to_string_lossy().as_ref(),
+            "plans: []",
+            "plans.yml",
+            None,
+        )
+        .await?;
+        assert_eq!(std::fs::metadata(&fresh)?.permissions().mode() & 0o777, 0o600, "a new file is owner-only");
+        Ok(())
     }
 
     #[tokio::test]
