@@ -2,6 +2,23 @@
 
 ## Unreleased
 
+- **The Web UI music tab has a player shell.** API users with `capabilities.music` get a Playlist and Music tab
+  switch above which the player engine runs, so playback continues across tabs. The sticky player bar shows
+  cover, title, transport controls, seek and volume sliders, a star toggle and the queue panel; the Music tab
+  lists the home shelves as plain rows that play, queue next and add to the queue until the browse pages land.
+  Playback preloads the next track, falls back to mp3 transcoding with `time_offset` seeking when the browser
+  cannot play a format, re-mints an expired stream URL once, restores the saved queue paused, syncs queue
+  changes debounced, reports now-playing and scrobbles after half of a track, and answers keyboard shortcuts
+  and Media Session actions.
+
+- **Queue restore downloads no catalog, and dragging the seek slider seeks on release.**
+  `GET /api/v1/me/music/queue` now answers the visible tracks in queue order with the current index remapped
+  onto them (a current on a since-removed track falls back to the next visible track at position zero), so
+  the player restores the saved queue from that single answer instead of paging the whole song list. Dragging
+  the seek slider only moves the displayed position and seeks when released, which keeps transcoded playback
+  from reloading the stream on every drag step; repeated Left and Right presses within 400 ms add up into one
+  seek.
+
 - **The Web UI music API can play media and change user data.** New bound-token routes bring playback and covers to
   the browser: `GET /api/v1/me/music/tracks/{id}/stream-url` mints a stream URL for the track duration plus
   1800 seconds (clamped to 3600 to 14400 seconds), and the JWT-free `/api/v1/music/stream/{id}` and

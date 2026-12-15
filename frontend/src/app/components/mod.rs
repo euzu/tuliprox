@@ -34,6 +34,7 @@ mod loading_indicator;
 mod loading_screen;
 mod login;
 mod menu_item;
+mod music;
 mod no_access;
 mod no_content;
 mod no_submit_form;
@@ -92,7 +93,7 @@ pub(crate) use self::{
     cluster_flags_input::*, collapse_panel::*, country::*, custom_dialog::*, dashboard::*, date_input::*,
     date_input_action::*, datetime_input::*, drop_down_icon_button::*, error_boundary::*, field_explanation::*,
     field_id::*, field_wrapper::*, filter::*, health_banner::*, hide_content::*, home::*, icon_button::*, jobs::*,
-    key_value_editor::*, language_picker::*, loading_indicator::*, loading_screen::*, login::*, no_access::*,
+    key_value_editor::*, language_picker::*, loading_indicator::*, loading_screen::*, login::*, music::*, no_access::*,
     no_content::*, no_submit_form::*, panel::*, particle_flow_background::*, playlist::*, progress_indicator::*,
     radio_button_group::*, range_slider::*, rbac::*, recording_options::*, reveal_content::*, role_based_content::*,
     search::*, select::*, select_helpers::*, setup::*, sidebar::*, source_editor::*, split_pane::*, svg_icon::*,

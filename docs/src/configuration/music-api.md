@@ -527,13 +527,56 @@ fences) as the Subsonic handlers, so both APIs always show the same stars, ratin
 | `PUT /api/v1/me/music/playlists/{id}` | `{ "name"?, "public"?, "track_ids"? }` (rename, flag, replace entries); owner only |
 | `POST /api/v1/me/music/playlists/{id}/tracks` | `{ "track_ids": [...] }` appended in order; owner only |
 | `DELETE /api/v1/me/music/playlists/{id}` | Answers 204; owner only |
-| `GET /api/v1/me/music/queue` | `{ "track_ids", "current_index", "position_ms" }` of the shown (visible) entries |
-| `PUT /api/v1/me/music/queue` | Same body; stored as the Subsonic play queue so other clients resume it |
+| `GET /api/v1/me/music/queue` | `{ "tracks", "current_index", "position_ms" }`: visible tracks in queue order, current remapped |
+| `PUT /api/v1/me/music/queue` | Body `{ "track_ids", "current_index", "position_ms" }`; answers like GET |
 | `POST /api/v1/me/music/now-playing/{id}` | `{ "time_ms"? }`; notes now playing without counting a play |
 | `POST /api/v1/me/music/scrobble/{id}` | `{ "time_ms"? }`; counts the play, records the history and forwards to external scrobblers |
 
+PUT stores the queue as the Subsonic play queue so other clients resume it. Entries that are no longer visible
+drop out of the GET answer without changing the stored queue. A saved current on a dropped entry falls back
+to the next visible track at position zero; the saved position stays only with a still-visible current.
+
 Only the playlist owner may change a playlist; another user answers 403 and an unknown playlist 404. Ids outside
 the user's target answer 404 on the write routes and store nothing, like on `/rest`.
+
+## Web UI music tab and player
+
+A signed-in API user who may browse music (the `music` player feature is on and `capabilities.music` answers
+`true`) sees a **Playlist | Music** tab switch in the API user view. Users without the capability see the playlist
+view unchanged. The music player engine sits above the tab switch, so playback continues while the user moves
+between the tabs, and the player bar stays pinned to the bottom of the view.
+
+The Music tab currently shows the home shelves as plain rows (quick picks, listen again, forgotten favourites,
+recently added albums and genres) so playback can be exercised before the browse pages land. A track row can
+play the track, queue it next, or add it to the queue; an album row loads the album and plays its first track.
+The browsable catalog pages follow separately; the player, queue and playback reports below are already final.
+
+The bottom player bar shows the cover, title and artist, previous and next buttons, play and pause, a shuffle
+toggle, a seek slider with elapsed and total time, a star toggle for the current track, a volume slider with a
+mute button, and a queue toggle that opens the queue list. Queue entries start their track on click, and the
+arrow buttons move an entry up or down. On narrow screens the bar collapses to the cover, title, play and
+pause, and next. Every control carries a translated label, and the sliders announce their position.
+
+Playback uses two audio elements (current and preloaded next). The next track starts loading at 12 seconds
+remaining. When the browser cannot play a track format, the player requests the mp3 stream instead and seeks
+with `time_offset`; regular playback seeks with `currentTime`. A media error mints a fresh stream URL once
+and resumes at the previous position, which covers expired bound tokens. The Media Session API supplies lock
+screen and hardware key controls (play, pause, previous, next, seek). Volume is kept in the browser local
+storage. The play queue syncs to `PUT /api/v1/me/music/queue` two seconds after the last change and restores
+paused at the saved position on the next visit from the single `GET /api/v1/me/music/queue` answer, which
+already carries the visible tracks, so other Subsonic clients resume the same queue. Dragging the seek slider
+only moves the displayed position; the seek follows on release, so transcoded playback reloads once per drag
+instead of once per step. Starting a
+track posts now-playing, and a play scrobbles once after half of the track (at most four minutes).
+
+Keyboard shortcuts apply while the focus is not in a text input, textarea, select or slider:
+
+| Key | Action |
+| :--- | :--- |
+| Space | Play or pause |
+| Shift + Left / Shift + Right | Previous or next track |
+| Left / Right | Seek five seconds back or forward; presses within 400 ms add up into one seek |
+| M | Mute or unmute |
 
 ## Scrobbling
 

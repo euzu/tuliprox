@@ -23,10 +23,9 @@ use super::subsonic_api::{
     response::{SubsonicError, SubsonicErrorCode},
     user::{
         album_annotations, all_user_states, artist_annotations, create_playlist as ss_create_playlist,
-        delete_playlist as ss_delete_playlist, get_play_queue_by_index as ss_get_play_queue_by_index, playlist_owner,
-        save_play_queue as ss_save_play_queue, save_play_queue_by_index as ss_save_play_queue_by_index,
-        scrobble as ss_scrobble, set_rating as ss_set_rating, star as ss_star, track_annotations, unstar as ss_unstar,
-        visible_tracks,
+        delete_playlist as ss_delete_playlist, playlist_owner, save_play_queue as ss_save_play_queue,
+        save_play_queue_by_index as ss_save_play_queue_by_index, scrobble as ss_scrobble, set_rating as ss_set_rating,
+        star as ss_star, track_annotations, unstar as ss_unstar, visible_tracks,
     },
     SubsonicRequest,
 };
@@ -59,8 +58,8 @@ use shared::{
         MusicAlbumDetailDto, MusicAlbumDto, MusicArtistDetailDto, MusicArtistDto, MusicErrorDto, MusicGenreDetailDto,
         MusicGenreDto, MusicHomeDto, MusicLyricsDto, MusicLyricsLineDto, MusicPageDto, MusicPlaylistCreateRequestDto,
         MusicPlaylistDetailDto, MusicPlaylistDto, MusicPlaylistTracksRequestDto, MusicPlaylistUpdateRequestDto,
-        MusicQueueDto, MusicRatingRequestDto, MusicScrobbleRequestDto, MusicSearchDto, MusicStreamUrlDto,
-        MusicTrackDto,
+        MusicQueueDto, MusicQueueResponseDto, MusicRatingRequestDto, MusicScrobbleRequestDto, MusicSearchDto,
+        MusicStreamUrlDto, MusicTrackDto,
     },
     utils::sanitize_sensitive_info,
 };
@@ -1417,44 +1416,87 @@ async fn delete_playlist(
     }
 }
 
-/// The saved queue as shown to the caller: visible entries with
-/// the current index and position of the Subsonic play queue.
-async fn queue_response(state: &Arc<AppState>, access: &MusicAccess, api_user: &ApiUserContext) -> Response {
-    let params = subsonic_params(&[]);
-    let request = jwt_subsonic_request(Arc::clone(state), access, api_user, params);
-    let value = match ss_get_play_queue_by_index(request).await {
-        Ok(value) => value,
-        Err(err) => return subsonic_error_response(err),
-    };
-    let queue = value.get("playQueueByIndex");
-    let track_ids = queue.and_then(|queue| queue.get("entry")).and_then(|entries| entries.as_array()).map_or_else(
-        Vec::new,
-        |entries| {
-            entries
-                .iter()
-                .filter_map(|entry| entry.get("id").and_then(|value| value.as_str()).map(str::to_string))
-                .collect()
-        },
-    );
-    let current_index = queue
-        .and_then(|queue| queue.get("currentIndex"))
-        .and_then(serde_json::Value::as_u64)
-        .and_then(|value| usize::try_from(value).ok());
-    let position_ms = queue.and_then(|queue| queue.get("position")).and_then(serde_json::Value::as_i64).unwrap_or(0);
-    Json(MusicQueueDto { track_ids, current_index, position_ms }).into_response()
+/// The raw queue position of the saved current entry. A saved
+/// index that still points at the saved current wins, so a track
+/// queued twice keeps its slot; a mismatched pair trusts the
+/// current id and its first entry.
+fn queue_anchor(entries: &[String], current: Option<&str>, current_index: Option<usize>) -> Option<usize> {
+    if let Some(index) = current_index.filter(|index| *index < entries.len()) {
+        if current.is_none_or(|current| entries[index] == current) {
+            return Some(index);
+        }
+    }
+    if let Some(current) = current {
+        if let Some(position) = entries.iter().position(|entry| entry == current) {
+            return Some(position);
+        }
+    }
+    current_index.filter(|index| *index < entries.len())
 }
 
-async fn get_queue(State(state): State<Arc<AppState>>, api_user: ApiUserContext) -> Response {
+/// Maps the saved current onto the visible queue entries. A
+/// visible current keeps its rank and position; a current that is
+/// no longer visible falls back to the next visible entry (the
+/// last visible entry when none follows) at position zero, since
+/// the saved offset belongs to the removed track. No anchor or no
+/// visible entry leaves the queue without a current.
+fn remapped_queue_current(
+    entries: &[String],
+    is_visible: impl Fn(&str) -> bool,
+    current: Option<&str>,
+    current_index: Option<usize>,
+    position_ms: i64,
+) -> (Option<usize>, i64) {
+    let visible_len = entries.iter().filter(|entry| is_visible(entry)).count();
+    if visible_len == 0 {
+        return (None, 0);
+    }
+    let Some(anchor) = queue_anchor(entries, current, current_index) else {
+        return (None, 0);
+    };
+    let anchor_visible = entries.get(anchor).is_some_and(|entry| is_visible(entry));
+    let before = entries[..anchor].iter().filter(|entry| is_visible(entry)).count();
+    let mapped = before.min(visible_len - 1);
+    (Some(mapped), if anchor_visible { position_ms.max(0) } else { 0 })
+}
+
+/// The saved queue as shown to the caller: the visible tracks in
+/// queue order with the current index remapped onto them and the
+/// saved position. Entries without a visible track drop out.
+async fn queue_response(state: &Arc<AppState>, access: &MusicAccess, uri: &Uri) -> Response {
+    let data = match load_data(state, access).await {
+        Ok(data) => data,
+        Err(response) => return response,
+    };
+    let ctx = CoverCtx::new(state, access, uri);
+    let queue = &data.play_queue;
+    let tracks = track_dtos(&access.view, &data, visible_tracks(&access.view, &queue.entries).into_iter(), &ctx);
+    let (current_index, position_ms) = remapped_queue_current(
+        &queue.entries,
+        |id| access.view.track_visible(id),
+        queue.current.as_deref(),
+        queue.current_index,
+        queue.position_ms,
+    );
+    Json(MusicQueueResponseDto { tracks, current_index, position_ms }).into_response()
+}
+
+async fn get_queue(
+    State(state): State<Arc<AppState>>,
+    api_user: ApiUserContext,
+    OriginalUri(uri): OriginalUri,
+) -> Response {
     let access = match resolve_access(&state, &api_user).await {
         Ok(access) => access,
         Err(response) => return response,
     };
-    queue_response(&state, &access, &api_user).await
+    queue_response(&state, &access, &uri).await
 }
 
 async fn put_queue(
     State(state): State<Arc<AppState>>,
     api_user: ApiUserContext,
+    OriginalUri(uri): OriginalUri,
     body: Result<Json<MusicQueueDto>, JsonRejection>,
 ) -> Response {
     let body = match json_body(body) {
@@ -1483,7 +1525,7 @@ async fn put_queue(
     let request = jwt_subsonic_request(Arc::clone(&state), &access, &api_user, params);
     let saved = if by_index { ss_save_play_queue_by_index(request).await } else { ss_save_play_queue(request).await };
     match saved {
-        Ok(_) => queue_response(&state, &access, &api_user).await,
+        Ok(_) => queue_response(&state, &access, &uri).await,
         Err(err) => subsonic_error_response(err),
     }
 }
@@ -3272,12 +3314,20 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::OK, "{body}");
-        let expected_queue =
-            serde_json::json!({ "track_ids": [ids.alpha, ids.zulu], "current_index": 1, "position_ms": 42000 });
-        assert_eq!(body, expected_queue);
+        let expected_queue_ids = vec![ids.alpha.clone(), ids.zulu.clone()];
+        let expected_titles = vec!["Alpha Song".to_string(), "Zulu Song".to_string()];
+        let assert_queue = |queue: &serde_json::Value| {
+            assert_eq!(item_ids(&serde_json::json!({ "items": queue["tracks"] })), expected_queue_ids);
+            assert_eq!(titles(queue["tracks"].as_array().expect("queue tracks")), expected_titles);
+            assert_eq!(queue["current_index"], 1);
+            assert_eq!(queue["position_ms"], 42000);
+            assert!(queue["tracks"][0]["cover_url"].is_null(), "queue tracks carry cover_url: {queue}");
+            assert!(queue.get("track_ids").is_none(), "queue answers tracks, not ids: {queue}");
+        };
+        assert_queue(&body);
         let (status, queue) = get(&env.state, &env.alice, "/api/v1/me/music/queue").await;
         assert_eq!(status, StatusCode::OK, "{queue}");
-        assert_eq!(queue, expected_queue);
+        assert_queue(&queue);
         let (status, _) = call_jwt(
             &env.state,
             &env.alice,
@@ -3297,7 +3347,8 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::NOT_FOUND, "queue with an invisible track");
         let (_, queue) = get(&env.state, &env.alice, "/api/v1/me/music/queue").await;
-        assert_eq!(queue, expected_queue, "rejected queue saves stored nothing");
+        assert_queue(&queue);
+        assert_eq!(queue["current_index"], 1, "rejected queue saves stored nothing");
 
         let before = env.state.subsonic_users.snapshot("music:alice-id").await.expect("snapshot");
         let recent_before = before.recent_plays.len();
@@ -3354,5 +3405,103 @@ mod tests {
         assert_eq!(status, StatusCode::NO_CONTENT);
         let (status, body) = get(&env.state, &env.alice, &format!("/api/v1/me/music/playlists/{playlist_id}")).await;
         assert_eq!(status, StatusCode::NOT_FOUND, "deleted playlist: {body}");
+    }
+
+    #[test]
+    fn queue_current_remaps_onto_visible_entries_with_exact_fallbacks() {
+        let visible = |id: &str| id != "gone";
+        let entries = |ids: &[&str]| ids.iter().map(ToString::to_string).collect::<Vec<String>>();
+        // An invisible entry in the middle drops out and the current
+        // index shifts onto the filtered list; the position stays.
+        assert_eq!(
+            remapped_queue_current(&entries(&["a", "gone", "b", "c"]), visible, Some("c"), Some(3), 42000),
+            (Some(2), 42000)
+        );
+        // A current on the removed entry falls back to the next
+        // visible entry at position zero.
+        assert_eq!(
+            remapped_queue_current(&entries(&["a", "gone", "b"]), visible, Some("gone"), Some(1), 42000),
+            (Some(1), 0)
+        );
+        // A removed last entry falls back to the last visible entry.
+        assert_eq!(
+            remapped_queue_current(&entries(&["a", "b", "gone"]), visible, Some("gone"), Some(2), 42000),
+            (Some(1), 0)
+        );
+        // Empty and fully invisible queues have no current.
+        assert_eq!(remapped_queue_current(&entries(&[]), visible, None, None, 42000), (None, 0));
+        assert_eq!(remapped_queue_current(&entries(&["gone"]), visible, Some("gone"), Some(0), 42000), (None, 0));
+        // Without a saved current the visible tracks stay currentless.
+        assert_eq!(remapped_queue_current(&entries(&["a", "b"]), visible, None, None, 42000), (None, 0));
+        // A duplicated current keeps the slot its raw index names.
+        assert_eq!(
+            remapped_queue_current(&entries(&["a", "b", "a"]), visible, Some("a"), Some(2), 7000),
+            (Some(2), 7000)
+        );
+        // A mismatched pair trusts the current id over the index.
+        assert_eq!(remapped_queue_current(&entries(&["a", "b"]), visible, Some("b"), Some(0), 7000), (Some(1), 7000));
+        // A negative saved position never answers negative.
+        assert_eq!(remapped_queue_current(&entries(&["a"]), visible, Some("a"), Some(0), -5), (Some(0), 0));
+    }
+
+    #[tokio::test]
+    async fn queue_get_returns_visible_tracks_with_remapped_current() {
+        let env = setup_env().await;
+        let ids = &env.ids;
+        let seed = |entries: Vec<String>, current: Option<String>, current_index: Option<usize>| {
+            let state = Arc::clone(&env.state);
+            async move {
+                state
+                    .subsonic_users
+                    .update("music:alice-id", move |data| {
+                        data.play_queue = crate::api::model::QueueData {
+                            entries,
+                            current,
+                            current_index,
+                            position_ms: 42000,
+                            changed_ms: 9000,
+                            changed_by: "test".to_string(),
+                        };
+                        Ok(())
+                    })
+                    .await
+                    .expect("queue seeds");
+            }
+        };
+        let assert_queue = |queue: &serde_json::Value, expected_ids: &[String], index: Option<usize>, pos: i64| {
+            assert_eq!(item_ids(&serde_json::json!({ "items": queue["tracks"] })), expected_ids);
+            assert_eq!(queue["current_index"], serde_json::json!(index));
+            assert_eq!(queue["position_ms"], pos);
+        };
+
+        // The seeded state starts with an empty queue.
+        let (status, queue) = get(&env.state, &env.alice, "/api/v1/me/music/queue").await;
+        assert_eq!(status, StatusCode::OK, "{queue}");
+        assert_queue(&queue, &[], None, 0);
+
+        // The other-target track in the middle is now invisible: it
+        // drops out and the current index shifts from 2 to 1.
+        seed(vec![ids.alpha.clone(), ids.other.clone(), ids.zulu.clone()], Some(ids.zulu.clone()), Some(2)).await;
+        let (status, queue) = get(&env.state, &env.alice, "/api/v1/me/music/queue").await;
+        assert_eq!(status, StatusCode::OK, "{queue}");
+        assert_queue(&queue, &[ids.alpha.clone(), ids.zulu.clone()], Some(1), 42000);
+        assert_eq!(
+            titles(queue["tracks"].as_array().expect("queue tracks")),
+            vec!["Alpha Song".to_string(), "Zulu Song".to_string()]
+        );
+
+        // A current on the invisible entry falls back to the next
+        // visible track (zulu at filtered index 1) at position zero.
+        seed(vec![ids.alpha.clone(), ids.other.clone(), ids.zulu.clone()], Some(ids.other.clone()), Some(1)).await;
+        let (status, queue) = get(&env.state, &env.alice, "/api/v1/me/music/queue").await;
+        assert_eq!(status, StatusCode::OK, "{queue}");
+        assert_queue(&queue, &[ids.alpha.clone(), ids.zulu.clone()], Some(1), 0);
+        assert_eq!(queue["tracks"][1]["id"], ids.zulu, "fallback points at the next visible track");
+
+        // An empty saved queue answers empty tracks without a current.
+        seed(Vec::new(), None, None).await;
+        let (status, queue) = get(&env.state, &env.alice, "/api/v1/me/music/queue").await;
+        assert_eq!(status, StatusCode::OK, "{queue}");
+        assert_queue(&queue, &[], None, 0);
     }
 }

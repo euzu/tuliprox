@@ -1,0 +1,196 @@
+@use '../../../size' as size;
+
+// The tab set takes the free height of the API user view body, the
+// player bar stays at its bottom edge.
+.tp__app-main__body > .tp__tab-set {
+  flex: 1 1 auto;
+  min-height: 0;
+  width: 100%;
+  height: auto;
+}
+
+.tp__music-player-bar {
+  position: sticky;
+  bottom: 0;
+  z-index: 20;
+  display: flex;
+  flex-flow: column;
+  gap: var(--gap-small);
+  width: 100%;
+  box-sizing: border-box;
+  padding: var(--padding-small) var(--padding-default);
+  background-color: var(--card-background-color);
+  color: var(--text-color);
+  border-top: 1px solid var(--card-border-color);
+
+  &__main {
+    display: flex;
+    align-items: center;
+    gap: var(--gap-large);
+    width: 100%;
+    box-sizing: border-box;
+  }
+
+  &__identity {
+    display: flex;
+    align-items: center;
+    gap: var(--gap-default);
+    min-width: 0;
+    flex: 0 1 260px;
+  }
+
+  &__cover {
+    width: 3.25rem;
+    height: 3.25rem;
+    flex: none;
+    object-fit: cover;
+    border-radius: var(--border-radius-small);
+
+    &--empty {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      background-color: var(--input-background-color);
+      color: var(--modest-text-color);
+
+      svg {
+        width: 1.4rem;
+        height: 1.4rem;
+      }
+    }
+  }
+
+  &__track {
+    display: flex;
+    flex-flow: column;
+    min-width: 0;
+  }
+
+  &__title {
+    font-weight: bold;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  &__artist {
+    color: var(--modest-text-color);
+    font-size: var(--font-size-sm);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  &__controls {
+    display: flex;
+    align-items: center;
+    gap: var(--gap-small);
+    flex: none;
+  }
+
+  &__optional {
+    display: contents;
+  }
+
+  &__seek {
+    display: flex;
+    align-items: center;
+    gap: var(--gap-small);
+    flex: 1 1 auto;
+    min-width: 120px;
+  }
+
+  &__seek-slider {
+    flex: 1 1 auto;
+    min-width: 0;
+  }
+
+  &__time {
+    color: var(--modest-text-color);
+    font-size: var(--font-size-sm);
+    min-width: 2.75rem;
+    text-align: center;
+    font-variant-numeric: tabular-nums;
+  }
+
+  &__actions {
+    display: flex;
+    align-items: center;
+    gap: var(--gap-small);
+    flex: none;
+  }
+
+  &__volume-wrap {
+    align-items: center;
+    gap: var(--gap-small);
+  }
+
+  &__volume-slider {
+    width: 6.5rem;
+  }
+
+  // The player sliders carry no numeric box; the time labels and
+  // the slider position show the values instead.
+  .tp__range-slider {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .tp__range-slider__value {
+    display: none;
+  }
+
+  &__queue {
+    border: 1px solid var(--card-border-color);
+    border-radius: var(--border-radius);
+    background-color: var(--input-background-color);
+    padding: var(--padding-small);
+    max-height: 40vh;
+    overflow: auto;
+    box-sizing: border-box;
+  }
+
+  &__queue-title {
+    font-weight: bold;
+    margin-bottom: var(--gap-small);
+  }
+
+  &__queue-list {
+    display: flex;
+    flex-flow: column;
+    gap: var(--gap-micro);
+
+    li {
+      display: flex;
+      align-items: center;
+      gap: var(--gap-small);
+      border-radius: var(--border-radius-small);
+      padding: 0 var(--padding-micro);
+
+      .tp__text-button {
+        flex: 1 1 auto;
+        min-width: 0;
+        justify-content: flex-start;
+      }
+    }
+  }
+
+  &__queue-row--current {
+    background-color: var(--text-button-active-background-color);
+    color: var(--text-button-active-color);
+  }
+
+  @media (max-width: size.$mobile-breakpoint) {
+    &__main {
+      gap: var(--gap-default);
+    }
+
+    &__identity {
+      flex: 1 1 auto;
+    }
+
+    &__optional,
+    &__seek {
+      display: none !important;
+    }
+  }
+}

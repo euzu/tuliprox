@@ -216,6 +216,21 @@ pub struct MusicQueueDto {
     pub position_ms: i64,
 }
 
+/// The saved play queue as answered by the queue routes: the
+/// visible tracks in queue order, the current index remapped onto
+/// them, and the position in milliseconds. Ids that are no longer
+/// visible drop out; a current track that dropped out falls back
+/// to the next visible track at position zero.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct MusicQueueResponseDto {
+    #[serde(default)]
+    pub tracks: Vec<MusicTrackDto>,
+    #[serde(default)]
+    pub current_index: Option<usize>,
+    #[serde(default)]
+    pub position_ms: i64,
+}
+
 /// Play report body of the now-playing and scrobble routes: the
 /// play time in milliseconds, or the server time when unset.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -274,6 +289,12 @@ mod tests {
     fn write_dtos_default_the_optional_fields() {
         let queue: MusicQueueDto = serde_json::from_str("{}").expect("empty queue body");
         assert_eq!(queue, MusicQueueDto { track_ids: Vec::new(), current_index: None, position_ms: 0 });
+        let response: MusicQueueResponseDto = serde_json::from_str("{}").expect("empty queue response");
+        assert_eq!(response, MusicQueueResponseDto { tracks: Vec::new(), current_index: None, position_ms: 0 });
+        assert_eq!(
+            serde_json::to_string(&response).expect("serialize queue response"),
+            "{\"tracks\":[],\"current_index\":null,\"position_ms\":0}"
+        );
         let report: MusicScrobbleRequestDto = serde_json::from_str("{}").expect("empty report body");
         assert_eq!(report, MusicScrobbleRequestDto { time_ms: None });
         let update: MusicPlaylistUpdateRequestDto = serde_json::from_str("{\"public\":true}").expect("update body");

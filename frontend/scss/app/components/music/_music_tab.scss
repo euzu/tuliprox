@@ -1,0 +1,84 @@
+.tp__music-tab {
+  display: flex;
+  flex-flow: column;
+  gap: var(--gap-large);
+  width: 100%;
+  box-sizing: border-box;
+  padding: var(--padding-default);
+
+  &__shelf {
+    display: flex;
+    flex-flow: column;
+
+    h2 {
+      margin-bottom: var(--gap-small);
+    }
+  }
+
+  &__row {
+    display: flex;
+    align-items: center;
+    gap: var(--gap-default);
+    padding: var(--padding-small);
+    border-bottom: 1px solid var(--card-border-color);
+    box-sizing: border-box;
+  }
+
+  &__cover {
+    width: 2.75rem;
+    height: 2.75rem;
+    flex: none;
+    object-fit: cover;
+    border-radius: var(--border-radius-small);
+
+    &--empty {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      background-color: var(--input-background-color);
+      color: var(--modest-text-color);
+
+      svg {
+        width: 1.25rem;
+        height: 1.25rem;
+      }
+    }
+  }
+
+  &__row-text {
+    display: flex;
+    flex-flow: column;
+    flex: 1 1 auto;
+    min-width: 0;
+  }
+
+  &__row-title {
+    font-weight: bold;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  &__row-artist {
+    color: var(--modest-text-color);
+    font-size: var(--font-size-sm);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  &__genres {
+    display: flex;
+    flex-flow: row wrap;
+    gap: var(--gap-small);
+  }
+
+  &__genre {
+    padding: var(--tag-padding);
+    border: 1px solid var(--card-border-color);
+    border-radius: var(--tag-border-radius);
+    background-color: var(--card-background-color);
+    color: var(--text-color);
+    font-size: var(--font-size-sm);
+  }
+}

@@ -1,8 +1,8 @@
 use crate::{
     model::WebConfig,
     services::{
-        AuthService, ConfigService, EventService, FlagsService, PlaylistService, PluginService, RbacService,
-        StatusService, StreamHistoryService, StreamsService, ToastrService, UserApiService, UserService,
+        AuthService, ConfigService, EventService, FlagsService, MusicService, PlaylistService, PluginService,
+        RbacService, StatusService, StreamHistoryService, StreamsService, ToastrService, UserApiService, UserService,
         WebSocketService,
     },
 };
@@ -26,6 +26,7 @@ pub struct Services {
     pub rbac: Rc<RbacService>,
     pub flags: Rc<FlagsService>,
     pub maintenance: Rc<crate::services::MaintenanceService>,
+    pub music: Rc<MusicService>,
 }
 
 impl Services {
@@ -46,6 +47,7 @@ impl Services {
         let flags = Rc::new(flags_service);
         let user_settings = Rc::new(crate::services::UserSettingsService::new());
         let maintenance = Rc::new(crate::services::MaintenanceService::new());
+        let music = Rc::new(MusicService::new());
         Self {
             auth,
             user_settings,
@@ -63,6 +65,7 @@ impl Services {
             rbac,
             flags,
             maintenance,
+            music,
         }
     }
 }

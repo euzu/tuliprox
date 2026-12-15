@@ -1,0 +1,345 @@
+use crate::{
+    error::Error,
+    services::{get_base_href, request_delete, request_get, request_post, request_put},
+};
+use log::error;
+use shared::{
+    model::{
+        MusicAlbumDetailDto, MusicAlbumDto, MusicArtistDetailDto, MusicArtistDto, MusicGenreDetailDto, MusicGenreDto,
+        MusicHomeDto, MusicLyricsDto, MusicPageDto, MusicPlaylistCreateRequestDto, MusicPlaylistDetailDto,
+        MusicPlaylistDto, MusicPlaylistTracksRequestDto, MusicPlaylistUpdateRequestDto, MusicQueueDto,
+        MusicQueueResponseDto, MusicRatingRequestDto, MusicScrobbleRequestDto, MusicSearchDto, MusicStreamUrlDto,
+        MusicTrackDto, PlayerCapabilitiesDto,
+    },
+    utils::concat_path_leading_slash,
+};
+use std::rc::Rc;
+
+/// Star kinds the music API accepts in the star route.
+pub const STAR_KIND_TRACK: &str = "track";
+pub const STAR_KIND_ALBUM: &str = "album";
+pub const STAR_KIND_ARTIST: &str = "artist";
+
+fn music_path(base_href: &str, endpoint: &str) -> String {
+    concat_path_leading_slash(base_href, &format!("api/v1/me/music/{endpoint}"))
+}
+
+fn capabilities_path(base_href: &str) -> String { concat_path_leading_slash(base_href, "api/v1/me/capabilities") }
+
+/// Percent-encodes one path segment. Unreserved bytes stay literal.
+fn encode_path_segment(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => out.push(char::from(byte)),
+            _ => out.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    out
+}
+
+/// Percent-encodes one query value.
+fn encode_query_value(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => out.push(char::from(byte)),
+            _ => out.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    out
+}
+
+fn paging_query(offset: usize, limit: usize) -> String { format!("offset={offset}&limit={limit}") }
+
+/// Replaces the size of a DTO cover URL, which carries size 300.
+/// A URL without a size parameter stays unchanged.
+pub fn cover_url_with_size(cover_url: &str, size: u32) -> String {
+    if let Some(at) = cover_url.find("size=") {
+        let start = at + "size=".len();
+        let end = cover_url[start..].find('&').map_or(cover_url.len(), |offset| start + offset);
+        format!("{}{}{}", &cover_url[..start], size, &cover_url[end..])
+    } else {
+        cover_url.to_string()
+    }
+}
+
+/// Appends a query parameter to a media URL, with `?` or `&` as the
+/// URL already needs.
+pub fn media_url_with_param(url: &str, name: &str, value: &str) -> String {
+    let separator = if url.contains('?') { '&' } else { '?' };
+    format!("{url}{separator}{name}={}", encode_query_value(value))
+}
+
+/// Client for the music JSON API of the signed-in API user. Every
+/// route runs behind the user JWT through the shared request
+/// helpers; the returned media URLs carry their own bound tokens.
+#[derive(Debug)]
+pub struct MusicService {
+    base_path: String,
+    capabilities_path: String,
+}
+
+impl MusicService {
+    pub fn new() -> Self {
+        let base_href = get_base_href();
+        Self { base_path: music_path(&base_href, ""), capabilities_path: capabilities_path(&base_href) }
+    }
+
+    fn path(&self, endpoint: &str) -> String { format!("{}{endpoint}", self.base_path) }
+
+    pub async fn get_capabilities(&self) -> Result<Option<Rc<PlayerCapabilitiesDto>>, Error> {
+        request_get::<Rc<PlayerCapabilitiesDto>>(&self.capabilities_path, None, None)
+            .await
+            .inspect_err(|err| error!("{err}"))
+    }
+
+    pub async fn get_home(&self) -> Result<Option<Rc<MusicHomeDto>>, Error> {
+        request_get::<Rc<MusicHomeDto>>(&self.path("home"), None, None).await.inspect_err(|err| error!("{err}"))
+    }
+
+    pub async fn get_albums(
+        &self,
+        sort: &str,
+        offset: usize,
+        limit: usize,
+    ) -> Result<Option<MusicPageDto<MusicAlbumDto>>, Error> {
+        let url = format!("{}?sort={}&{}", self.path("albums"), encode_query_value(sort), paging_query(offset, limit));
+        request_get::<MusicPageDto<MusicAlbumDto>>(&url, None, None).await.inspect_err(|err| error!("{err}"))
+    }
+
+    pub async fn get_album(&self, id: &str) -> Result<Option<Rc<MusicAlbumDetailDto>>, Error> {
+        let url = self.path(&format!("albums/{}", encode_path_segment(id)));
+        request_get::<Rc<MusicAlbumDetailDto>>(&url, None, None).await.inspect_err(|err| error!("{err}"))
+    }
+
+    pub async fn get_artists(
+        &self,
+        offset: usize,
+        limit: usize,
+    ) -> Result<Option<MusicPageDto<MusicArtistDto>>, Error> {
+        let url = format!("{}?{}", self.path("artists"), paging_query(offset, limit));
+        request_get::<MusicPageDto<MusicArtistDto>>(&url, None, None).await.inspect_err(|err| error!("{err}"))
+    }
+
+    pub async fn get_artist(
+        &self,
+        id: &str,
+        offset: usize,
+        limit: usize,
+    ) -> Result<Option<Rc<MusicArtistDetailDto>>, Error> {
+        let url =
+            format!("{}?{}", self.path(&format!("artists/{}", encode_path_segment(id))), paging_query(offset, limit));
+        request_get::<Rc<MusicArtistDetailDto>>(&url, None, None).await.inspect_err(|err| error!("{err}"))
+    }
+
+    pub async fn get_songs(
+        &self,
+        sort: &str,
+        offset: usize,
+        limit: usize,
+    ) -> Result<Option<MusicPageDto<MusicTrackDto>>, Error> {
+        let url = format!("{}?sort={}&{}", self.path("songs"), encode_query_value(sort), paging_query(offset, limit));
+        request_get::<MusicPageDto<MusicTrackDto>>(&url, None, None).await.inspect_err(|err| error!("{err}"))
+    }
+
+    pub async fn get_genres(&self, offset: usize, limit: usize) -> Result<Option<MusicPageDto<MusicGenreDto>>, Error> {
+        let url = format!("{}?{}", self.path("genres"), paging_query(offset, limit));
+        request_get::<MusicPageDto<MusicGenreDto>>(&url, None, None).await.inspect_err(|err| error!("{err}"))
+    }
+
+    pub async fn get_genre(
+        &self,
+        name: &str,
+        offset: usize,
+        limit: usize,
+    ) -> Result<Option<Rc<MusicGenreDetailDto>>, Error> {
+        let url =
+            format!("{}?{}", self.path(&format!("genres/{}", encode_path_segment(name))), paging_query(offset, limit));
+        request_get::<Rc<MusicGenreDetailDto>>(&url, None, None).await.inspect_err(|err| error!("{err}"))
+    }
+
+    pub async fn get_playlists(
+        &self,
+        offset: usize,
+        limit: usize,
+    ) -> Result<Option<MusicPageDto<MusicPlaylistDto>>, Error> {
+        let url = format!("{}?{}", self.path("playlists"), paging_query(offset, limit));
+        request_get::<MusicPageDto<MusicPlaylistDto>>(&url, None, None).await.inspect_err(|err| error!("{err}"))
+    }
+
+    pub async fn get_playlist(&self, id: &str) -> Result<Option<Rc<MusicPlaylistDetailDto>>, Error> {
+        let url = self.path(&format!("playlists/{}", encode_path_segment(id)));
+        request_get::<Rc<MusicPlaylistDetailDto>>(&url, None, None).await.inspect_err(|err| error!("{err}"))
+    }
+
+    pub async fn search(&self, query: &str, offset: usize, limit: usize) -> Result<Option<Rc<MusicSearchDto>>, Error> {
+        let url = format!("{}?q={}&{}", self.path("search"), encode_query_value(query), paging_query(offset, limit));
+        request_get::<Rc<MusicSearchDto>>(&url, None, None).await.inspect_err(|err| error!("{err}"))
+    }
+
+    pub async fn get_lyrics(&self, track_id: &str) -> Result<Option<Rc<MusicLyricsDto>>, Error> {
+        let url = self.path(&format!("lyrics/{}", encode_path_segment(track_id)));
+        request_get::<Rc<MusicLyricsDto>>(&url, None, None).await.inspect_err(|err| error!("{err}"))
+    }
+
+    /// Mints a stream URL for one track. `format` asks the server
+    /// for that container (for example `mp3` for transcoding), and
+    /// `max_bitrate` caps the bit rate in kbit/s when set.
+    pub async fn get_stream_url(
+        &self,
+        track_id: &str,
+        format: Option<&str>,
+        max_bitrate: Option<u32>,
+    ) -> Result<Option<Rc<MusicStreamUrlDto>>, Error> {
+        let mut url = self.path(&format!("tracks/{}/stream-url", encode_path_segment(track_id)));
+        let mut params: Vec<String> = Vec::new();
+        if let Some(format) = format.filter(|value| !value.is_empty()) {
+            params.push(format!("format={}", encode_query_value(format)));
+        }
+        if let Some(max_bitrate) = max_bitrate {
+            params.push(format!("max_bitrate={max_bitrate}"));
+        }
+        if !params.is_empty() {
+            url.push('?');
+            url.push_str(&params.join("&"));
+        }
+        request_get::<Rc<MusicStreamUrlDto>>(&url, None, None).await.inspect_err(|err| error!("{err}"))
+    }
+
+    pub async fn star(&self, kind: &str, id: &str) -> Result<(), Error> {
+        let url = self.path(&format!("star/{}/{id}", encode_path_segment(kind), id = encode_path_segment(id)));
+        request_put::<(), serde_json::Value>(&url, (), None, None).await.inspect_err(|err| error!("{err}")).map(|_| ())
+    }
+
+    pub async fn unstar(&self, kind: &str, id: &str) -> Result<(), Error> {
+        let url = self.path(&format!("star/{}/{}", encode_path_segment(kind), encode_path_segment(id)));
+        request_delete::<serde_json::Value>(&url, None, None).await.inspect_err(|err| error!("{err}")).map(|_| ())
+    }
+
+    pub async fn set_rating(&self, track_id: &str, rating: i64) -> Result<(), Error> {
+        let url = self.path(&format!("rating/{}", encode_path_segment(track_id)));
+        request_put::<MusicRatingRequestDto, serde_json::Value>(&url, MusicRatingRequestDto { rating }, None, None)
+            .await
+            .inspect_err(|err| error!("{err}"))
+            .map(|_| ())
+    }
+
+    pub async fn create_playlist(
+        &self,
+        body: &MusicPlaylistCreateRequestDto,
+    ) -> Result<Option<Rc<MusicPlaylistDetailDto>>, Error> {
+        request_post::<&MusicPlaylistCreateRequestDto, Rc<MusicPlaylistDetailDto>>(
+            &self.path("playlists"),
+            body,
+            None,
+            None,
+        )
+        .await
+        .inspect_err(|err| error!("{err}"))
+    }
+
+    pub async fn update_playlist(
+        &self,
+        id: &str,
+        body: &MusicPlaylistUpdateRequestDto,
+    ) -> Result<Option<Rc<MusicPlaylistDetailDto>>, Error> {
+        let url = self.path(&format!("playlists/{}", encode_path_segment(id)));
+        request_put::<&MusicPlaylistUpdateRequestDto, Rc<MusicPlaylistDetailDto>>(&url, body, None, None)
+            .await
+            .inspect_err(|err| error!("{err}"))
+    }
+
+    pub async fn add_playlist_tracks(
+        &self,
+        id: &str,
+        body: &MusicPlaylistTracksRequestDto,
+    ) -> Result<Option<Rc<MusicPlaylistDetailDto>>, Error> {
+        let url = self.path(&format!("playlists/{}/tracks", encode_path_segment(id)));
+        request_post::<&MusicPlaylistTracksRequestDto, Rc<MusicPlaylistDetailDto>>(&url, body, None, None)
+            .await
+            .inspect_err(|err| error!("{err}"))
+    }
+
+    pub async fn delete_playlist(&self, id: &str) -> Result<(), Error> {
+        let url = self.path(&format!("playlists/{}", encode_path_segment(id)));
+        request_delete::<serde_json::Value>(&url, None, None).await.inspect_err(|err| error!("{err}")).map(|_| ())
+    }
+
+    pub async fn get_queue(&self) -> Result<Option<Rc<MusicQueueResponseDto>>, Error> {
+        request_get::<Rc<MusicQueueResponseDto>>(&self.path("queue"), None, None)
+            .await
+            .inspect_err(|err| error!("{err}"))
+    }
+
+    pub async fn put_queue(&self, queue: &MusicQueueDto) -> Result<Option<Rc<MusicQueueResponseDto>>, Error> {
+        request_put::<&MusicQueueDto, Rc<MusicQueueResponseDto>>(&self.path("queue"), queue, None, None)
+            .await
+            .inspect_err(|err| error!("{err}"))
+    }
+
+    pub async fn post_now_playing(&self, track_id: &str, body: &MusicScrobbleRequestDto) -> Result<(), Error> {
+        let url = self.path(&format!("now-playing/{}", encode_path_segment(track_id)));
+        request_post::<&MusicScrobbleRequestDto, serde_json::Value>(&url, body, None, None)
+            .await
+            .inspect_err(|err| error!("{err}"))
+            .map(|_| ())
+    }
+
+    pub async fn post_scrobble(&self, track_id: &str, body: &MusicScrobbleRequestDto) -> Result<(), Error> {
+        let url = self.path(&format!("scrobble/{}", encode_path_segment(track_id)));
+        request_post::<&MusicScrobbleRequestDto, serde_json::Value>(&url, body, None, None)
+            .await
+            .inspect_err(|err| error!("{err}"))
+            .map(|_| ())
+    }
+}
+
+impl Default for MusicService {
+    fn default() -> Self { Self::new() }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn music_paths_stack_on_the_base_href() {
+        assert_eq!(music_path("", "home"), "/api/v1/me/music/home");
+        assert_eq!(music_path("/tp/", "queue"), "/tp/api/v1/me/music/queue");
+        assert_eq!(music_path("/tp/", ""), "/tp/api/v1/me/music/");
+        assert_eq!(capabilities_path("/tp/"), "/tp/api/v1/me/capabilities");
+        assert_eq!(capabilities_path(""), "/api/v1/me/capabilities");
+    }
+
+    #[test]
+    fn path_segments_encode_reserved_bytes_and_keep_unreserved_ones() {
+        assert_eq!(encode_path_segment("tr abc/def?x"), "tr%20abc%2Fdef%3Fx");
+        assert_eq!(encode_path_segment("alb-1_2.3~x"), "alb-1_2.3~x");
+        assert_eq!(encode_query_value("a+b c"), "a%2Bb%20c");
+    }
+
+    #[test]
+    fn cover_size_replaces_300_and_keeps_urls_without_a_size() {
+        let url = "/api/v1/music/cover/al-1?s=handle&size=300&token=abc";
+        assert_eq!(cover_url_with_size(url, 128), "/api/v1/music/cover/al-1?s=handle&size=128&token=abc");
+        assert_eq!(cover_url_with_size(url, 600), "/api/v1/music/cover/al-1?s=handle&size=600&token=abc");
+        assert_eq!(cover_url_with_size("/cover/al-1?token=abc", 128), "/cover/al-1?token=abc");
+        assert_eq!(cover_url_with_size("/cover/al-1?size=300", 128), "/cover/al-1?size=128");
+    }
+
+    #[test]
+    fn media_url_params_use_the_right_separator_and_encode_the_value() {
+        assert_eq!(
+            media_url_with_param("/stream/tr?token=a", "time_offset", "42"),
+            "/stream/tr?token=a&time_offset=42"
+        );
+        assert_eq!(media_url_with_param("/stream/tr", "format", "m p3"), "/stream/tr?format=m%20p3");
+    }
+
+    #[test]
+    fn paging_query_uses_offset_and_limit_names() {
+        assert_eq!(paging_query(50, 500), "offset=50&limit=500");
+        assert_eq!(paging_query(0, 50), "offset=0&limit=50");
+    }
+}
