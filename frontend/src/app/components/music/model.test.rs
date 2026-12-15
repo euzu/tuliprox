@@ -274,8 +274,14 @@ fn star_overrides_toggle_confirm_and_rollback() {
     assert!(!stars.effective("tr-1", false), "rollback returns to the server value");
 
     assert!(stars.toggle("tr-1", false));
-    stars.clear("tr-1");
-    assert!(stars.effective("tr-1", true), "after confirm the caller's server value carries the new state");
+    stars.confirm("tr-1", true);
+    assert!(stars.effective("tr-1", false), "a confirmed toggle stays visible over the stale server value");
+    assert!(!stars.toggle("tr-1", false), "the next toggle unstars the confirmed value");
+    stars.confirm("tr-1", false);
+    assert!(!stars.effective("tr-1", false));
+    assert!(stars.toggle("tr-1", true), "toggling the confirmed unstarred value stars again");
+    stars.rollback("tr-1");
+    assert!(!stars.effective("tr-1", false), "rollback returns to the server value");
 
     assert!(!stars.toggle("tr-1", true), "toggling a starred item unstars it optimistically");
     stars.set("tr-2", true);
@@ -377,4 +383,21 @@ fn queue_from_offset_takes_the_clicked_song_and_followers_capped() {
     assert_eq!(capped.len(), SONGS_QUEUE_CAP, "the queue caps at 500 songs");
     assert_eq!(capped[0].id, "tr-50");
     assert_eq!(capped[SONGS_QUEUE_CAP - 1].id, "tr-549");
+}
+
+#[test]
+fn loaded_page_key_binds_rows_numbers_and_offsets_to_their_request() {
+    let key = LoadedPageKey { page: 2, page_size: 50, sort: "title".to_string() };
+    assert!(key.matches(2, 50, "title"));
+    assert!(!key.matches(1, 50, "title"), "page one rows never match a page two request");
+    assert!(!key.matches(2, 100, "title"));
+    assert!(!key.matches(2, 50, "artist"));
+    assert_eq!(key.first_number(), 51, "the first row of page two is number 51");
+    assert_eq!(key.offset_in_page(50), 0, "the first displayed song sits at page offset 0");
+    assert_eq!(key.offset_in_page(57), 7);
+    assert_eq!(key.offset_in_page(10), 0, "an offset before the page clamps to the page start");
+
+    let first = LoadedPageKey { page: 1, page_size: 50, sort: "artist".to_string() };
+    assert_eq!(first.first_number(), 1);
+    assert_eq!(first.offset_in_page(0), 0);
 }

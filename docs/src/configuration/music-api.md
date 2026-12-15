@@ -672,6 +672,10 @@ paused at the saved position on the next visit from the single `GET /api/v1/me/m
 already carries the visible tracks, so other Subsonic clients resume the same queue. Dragging the seek slider
 only moves the displayed position; the seek follows on release, so transcoded playback reloads once per drag
 instead of once per step. Starting a track posts now-playing, and a play scrobbles once after half of the track (at most four minutes).
+Only actually heard playback counts toward that scrobble, so seeking near the end of a track does not submit one. On a
+transcoded stream the position display adds the seek offset to the stream time and keeps the track duration, so seeks
+show the position inside the track. Queue edits stop at the server limit of 5000 entries and say so instead of asking
+the server to reject the whole save; the player bar then shows a notice and keeps the existing queue.
 
 Keyboard shortcuts apply while the focus is not in a text input, textarea, select or slider:
 

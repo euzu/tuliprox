@@ -2,7 +2,7 @@ use super::{
     engine::MusicPlayerEngine,
     queue::{player_key_action, PlayerKeyAction},
 };
-use crate::hooks::{is_text_input_focused, use_key_down, use_service_context};
+use crate::hooks::{is_interactive_target, use_key_down, use_service_context};
 use std::{cell::RefCell, rc::Rc};
 use yew::prelude::*;
 
@@ -88,7 +88,7 @@ pub fn MusicPlayerProvider(props: &MusicPlayerProviderProps) -> Html {
     {
         let key_engine = (*engine).clone();
         use_key_down((), move |event: &KeyboardEvent| {
-            if is_text_input_focused(event) {
+            if is_interactive_target(event) {
                 return;
             }
             let Some(action) = player_key_action(&event.key(), event.shift_key()) else { return };

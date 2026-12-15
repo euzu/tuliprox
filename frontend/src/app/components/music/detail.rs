@@ -3,7 +3,7 @@ use super::{
     menus::{play_list, MusicStarButton, TextInputDialog},
     model::{
         format_duration_secs, group_tracks_by_disc, mosaic_cover_urls, spans_multiple_discs, total_duration_secs,
-        COVER_SIZE_CARD, COVER_SIZE_LARGE, COVER_SIZE_SMALL,
+        SearchGuard, COVER_SIZE_CARD, COVER_SIZE_LARGE, COVER_SIZE_SMALL,
     },
     music_tab::MusicPageProps,
     spotify_import::SpotifyImportDialog,
@@ -77,26 +77,34 @@ pub fn AlbumPage(props: &AlbumPageProps) -> Html {
     let services = use_service_context();
     let translate = use_translation();
     let engine = super::player::provider::use_music_player();
-    let detail = use_state(|| None::<Rc<MusicAlbumDetailDto>>);
-    let failed = use_state(|| false);
+    let detail = use_state(|| None::<(String, Rc<MusicAlbumDetailDto>)>);
+    let failed = use_state(|| None::<String>);
     let retry = use_state(|| 0u32);
+    let generation = use_mut_ref(SearchGuard::new);
 
     {
         let detail = detail.clone();
         let failed = failed.clone();
+        let generation = generation.clone();
         let music = Rc::clone(&services.music);
         let album_id = props.album_id.clone();
         use_effect_with((album_id.clone(), *retry), move |(album_id, _)| {
             detail.set(None);
-            failed.set(false);
+            failed.set(None);
+            let gen = generation.borrow_mut().begin();
             let music = music.clone();
             let detail = detail.clone();
             let failed = failed.clone();
+            let generation = generation.clone();
             let album_id = album_id.clone();
             spawn_local(async move {
-                match music.get_album(&album_id).await {
-                    Ok(Some(dto)) => detail.set(Some(dto)),
-                    _ => failed.set(true),
+                let result = music.get_album(&album_id).await;
+                if !generation.borrow().is_current(gen) {
+                    return;
+                }
+                match result {
+                    Ok(Some(dto)) => detail.set(Some((album_id, dto))),
+                    _ => failed.set(Some(album_id)),
                 }
             });
             || ()
@@ -107,10 +115,11 @@ pub fn AlbumPage(props: &AlbumPageProps) -> Html {
         let retry = retry.clone();
         Callback::from(move |()| retry.set(*retry + 1))
     };
-    let hero_ref = use_hero_accent((*detail).as_ref().and_then(|loaded| loaded.album.cover_url.clone()));
+    let hero_ref = use_hero_accent((*detail).as_ref().and_then(|loaded| loaded.1.album.cover_url.clone()));
 
-    let Some(detail) = (*detail).clone() else {
-        if *failed {
+    let loaded = (*detail).clone().filter(|(id, _)| id == &props.album_id);
+    let Some((_, detail)) = loaded else {
+        if (*failed).as_deref() == Some(props.album_id.as_str()) {
             return html! {
                 <div class="tp__music-tab__page">
                     <NoContent icon="Record" text={translate.t("LABEL.MUSIC_LOAD_FAILED")} hint={translate.t("LABEL.MUSIC_BROWSE_LOAD_FAILED_HINT")} action_label={translate.t("LABEL.RETRY")} action_icon="Refresh" onaction={on_retry} />
@@ -224,26 +233,34 @@ pub fn ArtistPage(props: &ArtistPageProps) -> Html {
     let services = use_service_context();
     let translate = use_translation();
     let engine = super::player::provider::use_music_player();
-    let detail = use_state(|| None::<Rc<MusicArtistDetailDto>>);
-    let failed = use_state(|| false);
+    let detail = use_state(|| None::<(String, Rc<MusicArtistDetailDto>)>);
+    let failed = use_state(|| None::<String>);
     let retry = use_state(|| 0u32);
+    let generation = use_mut_ref(SearchGuard::new);
 
     {
         let detail = detail.clone();
         let failed = failed.clone();
+        let generation = generation.clone();
         let music = Rc::clone(&services.music);
         let artist_id = props.artist_id.clone();
         use_effect_with((artist_id.clone(), *retry), move |(artist_id, _)| {
             detail.set(None);
-            failed.set(false);
+            failed.set(None);
+            let gen = generation.borrow_mut().begin();
             let music = music.clone();
             let detail = detail.clone();
             let failed = failed.clone();
+            let generation = generation.clone();
             let artist_id = artist_id.clone();
             spawn_local(async move {
-                match music.get_artist(&artist_id, 0, 100).await {
-                    Ok(Some(dto)) => detail.set(Some(dto)),
-                    _ => failed.set(true),
+                let result = music.get_artist(&artist_id, 0, 100).await;
+                if !generation.borrow().is_current(gen) {
+                    return;
+                }
+                match result {
+                    Ok(Some(dto)) => detail.set(Some((artist_id, dto))),
+                    _ => failed.set(Some(artist_id)),
                 }
             });
             || ()
@@ -255,10 +272,11 @@ pub fn ArtistPage(props: &ArtistPageProps) -> Html {
         Callback::from(move |()| retry.set(*retry + 1))
     };
 
-    let hero_ref = use_hero_accent((*detail).as_ref().and_then(|loaded| loaded.artist.cover_url.clone()));
+    let hero_ref = use_hero_accent((*detail).as_ref().and_then(|loaded| loaded.1.artist.cover_url.clone()));
 
-    let Some(detail) = (*detail).clone() else {
-        if *failed {
+    let loaded = (*detail).clone().filter(|(id, _)| id == &props.artist_id);
+    let Some((_, detail)) = loaded else {
+        if (*failed).as_deref() == Some(props.artist_id.as_str()) {
             return html! {
                 <div class="tp__music-tab__page">
                     <NoContent icon="User" text={translate.t("LABEL.MUSIC_LOAD_FAILED")} hint={translate.t("LABEL.MUSIC_BROWSE_LOAD_FAILED_HINT")} action_label={translate.t("LABEL.RETRY")} action_icon="Refresh" onaction={on_retry} />
@@ -335,26 +353,34 @@ pub fn GenrePage(props: &GenrePageProps) -> Html {
     let nav = &props.page_props;
     let services = use_service_context();
     let translate = use_translation();
-    let detail = use_state(|| None::<Rc<MusicGenreDetailDto>>);
-    let failed = use_state(|| false);
+    let detail = use_state(|| None::<(String, Rc<MusicGenreDetailDto>)>);
+    let failed = use_state(|| None::<String>);
     let retry = use_state(|| 0u32);
+    let generation = use_mut_ref(SearchGuard::new);
 
     {
         let detail = detail.clone();
         let failed = failed.clone();
+        let generation = generation.clone();
         let music = Rc::clone(&services.music);
         let genre_name = props.genre_name.clone();
         use_effect_with((genre_name.clone(), *retry), move |(genre_name, _)| {
             detail.set(None);
-            failed.set(false);
+            failed.set(None);
+            let gen = generation.borrow_mut().begin();
             let music = music.clone();
             let detail = detail.clone();
             let failed = failed.clone();
+            let generation = generation.clone();
             let genre_name = genre_name.clone();
             spawn_local(async move {
-                match music.get_genre(&genre_name, 0, 100).await {
-                    Ok(Some(dto)) => detail.set(Some(dto)),
-                    _ => failed.set(true),
+                let result = music.get_genre(&genre_name, 0, 100).await;
+                if !generation.borrow().is_current(gen) {
+                    return;
+                }
+                match result {
+                    Ok(Some(dto)) => detail.set(Some((genre_name, dto))),
+                    _ => failed.set(Some(genre_name)),
                 }
             });
             || ()
@@ -366,8 +392,9 @@ pub fn GenrePage(props: &GenrePageProps) -> Html {
         Callback::from(move |()| retry.set(*retry + 1))
     };
 
-    let Some(detail) = (*detail).clone() else {
-        if *failed {
+    let loaded = (*detail).clone().filter(|(id, _)| id == &props.genre_name);
+    let Some((_, detail)) = loaded else {
+        if (*failed).as_deref() == Some(props.genre_name.as_str()) {
             return html! {
                 <div class="tp__music-tab__page">
                     <NoContent icon="Music" text={translate.t("LABEL.MUSIC_LOAD_FAILED")} hint={translate.t("LABEL.MUSIC_BROWSE_LOAD_FAILED_HINT")} action_label={translate.t("LABEL.RETRY")} action_icon="Refresh" onaction={on_retry} />
@@ -445,30 +472,38 @@ pub fn PlaylistPage(props: &PlaylistPageProps) -> Html {
     let translate = use_translation();
     let engine = super::player::provider::use_music_player();
     let dialog = use_context::<crate::services::DialogService>();
-    let detail = use_state(|| None::<Rc<MusicPlaylistDetailDto>>);
-    let failed = use_state(|| false);
+    let detail = use_state(|| None::<(String, Rc<MusicPlaylistDetailDto>)>);
+    let failed = use_state(|| None::<String>);
     let retry = use_state(|| 0u32);
     let renaming = use_state(|| false);
     let reimporting = use_state(|| false);
     let busy = use_state(|| false);
+    let generation = use_mut_ref(SearchGuard::new);
     let username = services.auth.get_username();
 
     {
         let detail = detail.clone();
         let failed = failed.clone();
+        let generation = generation.clone();
         let music = Rc::clone(&services.music);
         let playlist_id = props.playlist_id.clone();
         use_effect_with((playlist_id.clone(), *retry), move |(playlist_id, _)| {
             detail.set(None);
-            failed.set(false);
+            failed.set(None);
+            let gen = generation.borrow_mut().begin();
             let music = music.clone();
             let detail = detail.clone();
             let failed = failed.clone();
+            let generation = generation.clone();
             let playlist_id = playlist_id.clone();
             spawn_local(async move {
-                match music.get_playlist(&playlist_id).await {
-                    Ok(Some(dto)) => detail.set(Some(dto)),
-                    _ => failed.set(true),
+                let result = music.get_playlist(&playlist_id).await;
+                if !generation.borrow().is_current(gen) {
+                    return;
+                }
+                match result {
+                    Ok(Some(dto)) => detail.set(Some((playlist_id, dto))),
+                    _ => failed.set(Some(playlist_id)),
                 }
             });
             || ()
@@ -480,8 +515,9 @@ pub fn PlaylistPage(props: &PlaylistPageProps) -> Html {
         Callback::from(move |()| retry.set(*retry + 1))
     };
 
-    let Some(loaded) = (*detail).clone() else {
-        if *failed {
+    let loaded = (*detail).clone().filter(|(id, _)| id == &props.playlist_id);
+    let Some((_, loaded)) = loaded else {
+        if (*failed).as_deref() == Some(props.playlist_id.as_str()) {
             return html! {
                 <div class="tp__music-tab__page">
                     <NoContent icon="Playlist" text={translate.t("LABEL.MUSIC_LOAD_FAILED")} hint={translate.t("LABEL.MUSIC_BROWSE_LOAD_FAILED_HINT")} action_label={translate.t("LABEL.RETRY")} action_icon="Refresh" onaction={on_retry} />
@@ -524,7 +560,7 @@ pub fn PlaylistPage(props: &PlaylistPageProps) -> Html {
                 match service.update_playlist(&playlist_id, &body).await {
                     Ok(Some(updated)) => {
                         toastr.success(translate.t("LABEL.MUSIC_BROWSE_PLAYLIST_RENAMED"));
-                        detail.set(Some(updated));
+                        detail.set(Some((playlist_id.clone(), updated)));
                     }
                     _ => toastr.error(translate.t("LABEL.MUSIC_BROWSE_PLAYLIST_FAILED")),
                 }
@@ -560,7 +596,7 @@ pub fn PlaylistPage(props: &PlaylistPageProps) -> Html {
                         } else {
                             "LABEL.MUSIC_BROWSE_PLAYLIST_PRIVATE"
                         }));
-                        detail.set(Some(updated));
+                        detail.set(Some((playlist_id.clone(), updated)));
                     }
                     _ => toastr.error(translate.t("LABEL.MUSIC_BROWSE_PLAYLIST_FAILED")),
                 }
@@ -642,7 +678,7 @@ pub fn PlaylistPage(props: &PlaylistPageProps) -> Html {
                 match service.update_playlist(&playlist_id, &body).await {
                     Ok(Some(updated)) => {
                         toastr.success(translate.t("LABEL.MUSIC_BROWSE_REMOVED_FROM_PLAYLIST"));
-                        detail.set(Some(updated));
+                        detail.set(Some((playlist_id.clone(), updated)));
                     }
                     _ => toastr.error(translate.t("LABEL.MUSIC_BROWSE_PLAYLIST_FAILED")),
                 }

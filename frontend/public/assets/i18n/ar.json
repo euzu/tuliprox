@@ -2937,6 +2937,7 @@
     "MUSIC_PREVIOUS_TRACK": "المقطع السابق",
     "MUSIC_NEXT_TRACK": "المقطع التالي",
     "MUSIC_QUEUE": "قائمة الانتظار",
+    "MUSIC_QUEUE_LIMIT": "تتسع قائمة الانتظار لـ 5,000 مسار كحد أقصى.",
     "MUSIC_QUEUE_EMPTY": "قائمة الانتظار فارغة.",
     "MUSIC_VOLUME": "مستوى الصوت",
     "MUSIC_MUTE": "كتم الصوت",

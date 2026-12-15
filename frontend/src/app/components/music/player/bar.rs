@@ -6,6 +6,7 @@ use super::{
 };
 use crate::{
     app::components::{AppIcon, IconButton, ImageButton},
+    hooks::use_service_context,
     i18n::use_translation,
     services::cover_url_with_size,
 };
@@ -28,6 +29,20 @@ pub fn MusicPlayerBar() -> Html {
     let engine = context.engine();
     let version = use_player_events(Rc::clone(&engine));
     let snapshot = engine.snapshot();
+    let services = use_service_context();
+    {
+        let engine = engine.clone();
+        let toastr = Rc::clone(&services.toastr);
+        let translate = translate.clone();
+        let exceeded = snapshot.queue_limit_exceeded;
+        use_effect_with(exceeded, move |exceeded| {
+            if *exceeded {
+                toastr.error(translate.t("LABEL.MUSIC_QUEUE_LIMIT"));
+                engine.clear_queue_limit_notice();
+            }
+            || ()
+        });
+    }
     let queue_open = use_state(|| false);
     let bar_ref = use_node_ref();
     let _render_version = *version;
@@ -113,7 +128,7 @@ pub fn MusicPlayerBar() -> Html {
         <>
             <div ref={bar_ref} class="tp__music-player-bar" role="region" aria-label={translate.t("LABEL.MUSIC_PLAYER")}>
                 if *queue_open {
-                    <QueueList engine={engine.clone()} tracks={Rc::new(snapshot.queue.clone())} current_index={snapshot.current_index} show_clear=true class="tp__music-player-bar__queue" />
+                    <QueueList engine={engine.clone()} tracks={snapshot.queue.clone()} current_index={snapshot.current_index} show_clear=true class="tp__music-player-bar__queue" />
                 }
                 <div class="tp__music-player-bar__main">
                     <div class="tp__music-player-bar__identity">

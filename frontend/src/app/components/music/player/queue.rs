@@ -8,6 +8,100 @@ pub const QUEUE_SYNC_DEBOUNCE_MS: i64 = 2000;
 pub const SEEK_COALESCE_MS: i64 = 400;
 /// Seconds before the end of a track at which the next track loads.
 pub const PRELOAD_REMAINING_SECS: f64 = 12.0;
+/// Most entries the server play queue accepts; a save over the cap
+/// is rejected as a whole, so edits stop at the same limit.
+pub const MAX_QUEUE_ENTRIES: usize = 5000;
+/// Largest step between two position readings that still counts as
+/// continuous playback. The player ticks four times a second, so a
+/// bigger step is a seek (or a long stall) and adds no heard time.
+pub const MAX_CONTINUOUS_DELTA_SECS: f64 = 2.0;
+
+/// Accumulates the actually heard playback time of the current
+/// track. Ticks feed the effective position; only continuous
+/// forward movement while playing counts, so seek jumps and paused
+/// or previewed movement never reach the scrobble threshold.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct HeardTracker {
+    heard_secs: f64,
+    last_position: Option<f64>,
+}
+
+impl HeardTracker {
+    pub fn new() -> Self { Self::default() }
+
+    pub fn reset(&mut self) {
+        self.heard_secs = 0.0;
+        self.last_position = None;
+    }
+
+    /// Anchors the tracker at a seek target without counting the
+    /// jump that got there.
+    pub fn sync(&mut self, position_secs: f64) {
+        if position_secs.is_finite() {
+            self.last_position = Some(position_secs);
+        }
+    }
+
+    /// Feeds one position reading and returns the heard total.
+    pub fn observe(&mut self, position_secs: f64, playing: bool, preview: bool) -> f64 {
+        if !position_secs.is_finite() {
+            return self.heard_secs;
+        }
+        let delta = self.last_position.map(|last| position_secs - last);
+        self.last_position = Some(position_secs);
+        if playing && !preview {
+            if let Some(delta) = delta {
+                if (0.0..=MAX_CONTINUOUS_DELTA_SECS).contains(&delta) {
+                    self.heard_secs += delta;
+                }
+            }
+        }
+        self.heard_secs
+    }
+
+    #[must_use]
+    pub fn heard_secs(&self) -> f64 { self.heard_secs }
+}
+
+/// Serializes queue writes: one PUT in flight at a time, and the
+/// newest snapshot taken while it runs replaces any older pending
+/// one. The server applies writes in arrival order only, so a slow
+/// older write must never land after a newer one.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct QueueSyncGate {
+    in_flight: bool,
+    pending: Option<MusicQueueDto>,
+}
+
+impl QueueSyncGate {
+    pub fn new() -> Self { Self::default() }
+
+    /// Takes a snapshot for sending. Returns it when no write runs
+    /// yet; otherwise stores it as the pending snapshot (replacing
+    /// an older pending one) and returns none.
+    pub fn try_start(&mut self, snapshot: MusicQueueDto) -> Option<MusicQueueDto> {
+        if self.in_flight {
+            self.pending = Some(snapshot);
+            None
+        } else {
+            self.in_flight = true;
+            Some(snapshot)
+        }
+    }
+
+    /// Marks the running write settled and returns the pending
+    /// snapshot to send next, if any. The gate stays in flight
+    /// while a pending snapshot takes over.
+    pub fn finish(&mut self) -> Option<MusicQueueDto> {
+        let next = self.pending.take();
+        self.in_flight = next.is_some();
+        next
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub fn is_in_flight(&self) -> bool { self.in_flight }
+}
 
 /// The scrobble threshold of one track: half of its duration, capped
 /// at 240 seconds. An unknown duration uses the cap, so a track
@@ -216,8 +310,12 @@ impl MusicQueue {
     pub fn set_shuffle(&mut self, shuffle: bool) { self.shuffle = shuffle; }
 
     /// Replaces the queue and starts at `start_index`, clamped to
-    /// the last track of a shorter list.
+    /// the last track of a shorter list. A list over the server cap
+    /// is rejected whole and leaves the queue unchanged.
     pub fn play_now(&mut self, tracks: Vec<MusicTrackDto>, start_index: usize) -> Option<usize> {
+        if tracks.len() > MAX_QUEUE_ENTRIES {
+            return None;
+        }
         self.tracks = tracks;
         self.shuffle = false;
         self.current_index = (!self.tracks.is_empty()).then(|| start_index.min(self.tracks.len() - 1));
@@ -225,41 +323,54 @@ impl MusicQueue {
     }
 
     /// Replaces the track list and keeps the current position,
-    /// clamped to the new list.
+    /// clamped to the new list. Returns false and leaves the queue
+    /// unchanged when the list exceeds the server cap.
     #[allow(dead_code)]
-    pub fn replace_queue(&mut self, tracks: Vec<MusicTrackDto>) {
+    pub fn replace_queue(&mut self, tracks: Vec<MusicTrackDto>) -> bool {
+        if tracks.len() > MAX_QUEUE_ENTRIES {
+            return false;
+        }
         self.tracks = tracks;
         self.shuffle = false;
         self.current_index = match self.current_index {
             Some(index) if !self.tracks.is_empty() => Some(index.min(self.tracks.len() - 1)),
             _ => (!self.tracks.is_empty()).then_some(0),
         };
+        true
     }
 
-    /// Appends a track at the end of the queue.
-    pub fn add_to_queue(&mut self, track: MusicTrackDto) -> usize {
+    /// Appends a track at the end of the queue. Returns none and
+    /// leaves the queue unchanged at the server cap.
+    pub fn add_to_queue(&mut self, track: MusicTrackDto) -> Option<usize> {
+        if self.tracks.len() >= MAX_QUEUE_ENTRIES {
+            return None;
+        }
         self.tracks.push(track);
         let index = self.tracks.len() - 1;
         if self.current_index.is_none() {
             self.current_index = Some(0);
         }
-        index
+        Some(index)
     }
 
     /// Inserts a track right after the current one, so it plays
     /// next. An empty queue starts with the inserted track.
-    pub fn play_next(&mut self, track: MusicTrackDto) -> usize {
+    /// Returns none and leaves the queue unchanged at the server cap.
+    pub fn play_next(&mut self, track: MusicTrackDto) -> Option<usize> {
+        if self.tracks.len() >= MAX_QUEUE_ENTRIES {
+            return None;
+        }
         if self.tracks.is_empty() {
             self.tracks.push(track);
             self.current_index = Some(0);
-            return 0;
+            return Some(0);
         }
         let at = self.current_index.map_or(0, |index| index + 1).min(self.tracks.len());
         self.tracks.insert(at, track);
         if self.current_index.is_none() {
             self.current_index = Some(0);
         }
-        at
+        Some(at)
     }
 
     /// Moves a track and lets the current index follow its track.
@@ -435,26 +546,26 @@ mod tests {
     #[test]
     fn play_next_inserts_after_current_and_starts_an_empty_queue() {
         let mut queue = MusicQueue::new();
-        assert_eq!(queue.play_next(track("a")), 0);
+        assert_eq!(queue.play_next(track("a")), Some(0));
         assert_eq!(ids(&queue), ["a"]);
         assert_eq!(queue.current_index(), Some(0));
 
         let mut queue = queue_with(&["a", "b", "c"], 0);
-        assert_eq!(queue.play_next(track("x")), 1);
+        assert_eq!(queue.play_next(track("x")), Some(1));
         assert_eq!(ids(&queue), ["a", "x", "b", "c"]);
         assert_eq!(queue.current_index(), Some(0));
 
         let mut queue = queue_with(&["a", "b", "c"], 2);
-        assert_eq!(queue.play_next(track("x")), 3);
+        assert_eq!(queue.play_next(track("x")), Some(3));
         assert_eq!(ids(&queue), ["a", "b", "c", "x"]);
     }
 
     #[test]
     fn add_to_queue_appends_and_replace_queue_clamps_the_current_index() {
         let mut queue = MusicQueue::new();
-        assert_eq!(queue.add_to_queue(track("a")), 0);
+        assert_eq!(queue.add_to_queue(track("a")), Some(0));
         assert_eq!(queue.current_index(), Some(0));
-        assert_eq!(queue.add_to_queue(track("b")), 1);
+        assert_eq!(queue.add_to_queue(track("b")), Some(1));
         assert_eq!(ids(&queue), ["a", "b"]);
         assert_eq!(queue.current_index(), Some(0));
 
@@ -730,5 +841,77 @@ mod tests {
         assert_eq!(format_track_time(65.9), "1:05");
         assert_eq!(format_track_time(600.0), "10:00");
         assert_eq!(format_track_time(3661.0), "1:01:01");
+    }
+
+    #[test]
+    fn queue_limit_rejects_inserts_and_replacement_past_the_server_cap() {
+        assert_eq!(MAX_QUEUE_ENTRIES, 5000);
+        let mut queue = MusicQueue::new();
+        let at_cap: Vec<MusicTrackDto> = (0..MAX_QUEUE_ENTRIES).map(|index| track(&format!("t{index}"))).collect();
+        assert_eq!(queue.play_now(at_cap, 0), Some(0));
+        assert_eq!(queue.tracks().len(), MAX_QUEUE_ENTRIES);
+        assert_eq!(queue.add_to_queue(track("overflow")), None, "insert at the cap is rejected");
+        assert_eq!(queue.play_next(track("overflow")), None, "play next at the cap is rejected");
+        assert_eq!(queue.tracks().len(), MAX_QUEUE_ENTRIES);
+        assert_eq!(queue.tracks().last().map(|last| last.id.as_str()), Some("t4999"), "the queue stays untouched");
+
+        let over_cap: Vec<MusicTrackDto> = (0..=MAX_QUEUE_ENTRIES).map(|index| track(&format!("t{index}"))).collect();
+        assert_eq!(queue.play_now(over_cap.clone(), 7), None, "a replacement over the cap is rejected");
+        assert_eq!(queue.current_index(), Some(0), "the current index survives a rejected replacement");
+        assert!(!queue.replace_queue(over_cap), "replace_queue reports the rejection");
+        assert_eq!(queue.tracks().len(), MAX_QUEUE_ENTRIES);
+
+        let mut almost = MusicQueue::new();
+        let below_cap: Vec<MusicTrackDto> =
+            (0..MAX_QUEUE_ENTRIES - 1).map(|index| track(&format!("t{index}"))).collect();
+        assert_eq!(almost.play_now(below_cap, 0), Some(0));
+        assert_eq!(almost.add_to_queue(track("last")), Some(MAX_QUEUE_ENTRIES - 1), "one below the cap still accepts");
+        assert_eq!(almost.tracks().len(), MAX_QUEUE_ENTRIES);
+    }
+
+    #[test]
+    fn queue_sync_gate_serializes_writes_and_keeps_only_the_latest_pending() {
+        fn dto(id: &str) -> MusicQueueDto {
+            MusicQueueDto { track_ids: vec![id.to_string()], current_index: Some(0), position_ms: 0 }
+        }
+        let mut gate = QueueSyncGate::new();
+        assert!(!gate.is_in_flight());
+        assert_eq!(gate.try_start(dto("a")), Some(dto("a")), "the first write starts at once");
+        assert!(gate.is_in_flight());
+        assert_eq!(gate.try_start(dto("b")), None, "a second write waits for the first");
+        assert_eq!(gate.try_start(dto("c")), None, "the newest snapshot replaces the pending one");
+        assert_eq!(gate.finish(), Some(dto("c")), "settling sends only the latest pending snapshot");
+        assert!(gate.is_in_flight());
+        assert_eq!(gate.finish(), None, "nothing pending after the latest write settles");
+        assert!(!gate.is_in_flight());
+        assert_eq!(gate.finish(), None, "finishing an idle gate stays idle");
+        assert_eq!(gate.try_start(dto("d")), Some(dto("d")));
+    }
+
+    #[test]
+    fn heard_tracker_counts_continuous_playback_but_never_seek_jumps() {
+        let mut tracker = HeardTracker::new();
+        assert_eq!(tracker.heard_secs(), 0.0);
+        assert_eq!(tracker.observe(0.0, true, false), 0.0, "the first reading only anchors");
+        assert_eq!(tracker.observe(0.25, true, false), 0.25);
+        assert_eq!(tracker.observe(0.5, true, false), 0.5);
+        assert_eq!(tracker.observe(90.0, true, false), 0.5, "a seek jump adds no heard time");
+        assert_eq!(tracker.observe(90.25, true, false), 0.75);
+        assert!(!should_scrobble(0.75, Some(120)), "seeking near the end must not scrobble a 120 second track");
+        assert_eq!(tracker.observe(95.0, false, false), 0.75, "movement while paused adds nothing");
+        assert_eq!(tracker.observe(100.0, true, true), 0.75, "a position preview adds nothing");
+        tracker.sync(10.0);
+        assert_eq!(tracker.observe(10.25, true, false), 1.0, "playback after a synced seek counts again");
+        assert_eq!(tracker.observe(5.0, true, false), 1.0, "a backwards jump adds nothing");
+        tracker.reset();
+        assert_eq!(tracker.heard_secs(), 0.0);
+        assert_eq!(tracker.observe(5.0, true, false), 0.0, "after a reset the first reading anchors again");
+
+        let mut full = HeardTracker::new();
+        for step in 0..=16 {
+            full.observe(f64::from(step) * 0.25, true, false);
+        }
+        assert_eq!(full.heard_secs(), 4.0, "a fully played four second track hears four seconds");
+        assert!(should_scrobble(full.heard_secs(), Some(4)));
     }
 }

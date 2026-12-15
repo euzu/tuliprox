@@ -2937,6 +2937,7 @@
     "MUSIC_PREVIOUS_TRACK": "Предыдущий трек",
     "MUSIC_NEXT_TRACK": "Следующий трек",
     "MUSIC_QUEUE": "Очередь",
+    "MUSIC_QUEUE_LIMIT": "Очередь вмещает не более 5 000 треков.",
     "MUSIC_QUEUE_EMPTY": "Очередь пуста.",
     "MUSIC_VOLUME": "Громкость",
     "MUSIC_MUTE": "Выключить звук",

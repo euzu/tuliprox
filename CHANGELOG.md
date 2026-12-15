@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+- **The music player and browse pages discard stale answers instead of applying them.** A slow album or artist
+  request no longer replaces a queue the user has since started, a sort or page change no longer shows the previous
+  page under the new numbers (and Songs retry reloads the selected page), and detail pages ignore answers for a
+  route that is no longer selected. In the player, switching tracks stops the old audio at once, a pause pressed
+  during stream recovery stays paused, a rejected browser play request shows Play again, a failed stream request
+  can be retried with Play, queue writes run one at a time in edit order, removing the current track resets its
+  position, and the saved queue never restores over edits made while it loaded. Star toggles stay in their confirmed
+  state, Space activates the focused button instead of toggling playback, queue edits stop at the 5000-entry server
+  limit with a notice, scrobbles count heard time rather than track position, and transcoded seeks keep showing the
+  position inside the track.
+
 - **Spotify import and the music media API keep their data and keys straight.** An imported track now counts as
   found only when a listed artist matches the catalog artist (or the source lists no artist), mixed-script titles
   stay distinct, an embed page without a track list answers `schema_changed` instead of clearing a playlist, and

@@ -2945,6 +2945,7 @@
     "MUSIC_PREVIOUS_TRACK": "Previous track",
     "MUSIC_NEXT_TRACK": "Next track",
     "MUSIC_QUEUE": "Queue",
+    "MUSIC_QUEUE_LIMIT": "The queue holds at most 5,000 tracks.",
     "MUSIC_QUEUE_EMPTY": "The queue is empty.",
     "MUSIC_VOLUME": "Volume",
     "MUSIC_MUTE": "Mute",

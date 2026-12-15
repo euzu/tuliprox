@@ -2945,6 +2945,7 @@
     "MUSIC_PREVIOUS_TRACK": "Piste précédente",
     "MUSIC_NEXT_TRACK": "Piste suivante",
     "MUSIC_QUEUE": "File d'attente",
+    "MUSIC_QUEUE_LIMIT": "La file d'attente contient au maximum 5 000 titres.",
     "MUSIC_QUEUE_EMPTY": "La file d'attente est vide.",
     "MUSIC_VOLUME": "Volume",
     "MUSIC_MUTE": "Couper le son",

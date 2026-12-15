@@ -2,8 +2,8 @@ use super::{
     cards::{AlbumCard, ArtistCard, CoverImage, GenreCard, ShelfHeading, SkeletonCards, SkeletonRows},
     menus::TextInputDialog,
     model::{
-        album_sort_label_key, format_duration_secs, page_count, page_offset, queue_from_offset, PageWindow,
-        ALBUM_SORTS, LIBRARY_PAGE_LIMIT,
+        album_sort_label_key, format_duration_secs, page_count, page_offset, queue_from_offset, LoadedPageKey,
+        PageWindow, SearchGuard, ALBUM_SORTS, LIBRARY_PAGE_LIMIT,
     },
     music_tab::MusicPageProps,
     spotify_import::SpotifyImportDialog,
@@ -94,31 +94,35 @@ pub fn AlbumsPage(props: &AlbumsPageProps) -> Html {
     let failed = use_state(|| false);
     let sort = use_state(|| "name".to_string());
     let seed = use_state(|| None::<u64>);
+    let generation = use_mut_ref(SearchGuard::new);
 
-    let start_load: Rc<dyn Fn()> = {
+    // Loads one page for explicit sort, offset, and seed values.
+    // Every load takes a new generation, so the completion of a
+    // request a sort change has retired applies nothing - not even
+    // the loading flag of the request that replaced it.
+    let load_page: Rc<dyn Fn(String, usize, Option<u64>)> = {
         let service = Rc::clone(&services.music);
         let items = items.clone();
         let window = window.clone();
         let loading = loading.clone();
         let failed = failed.clone();
-        let sort = (*sort).clone();
-        let seed_value = *seed;
         let seed_state = seed.clone();
-        Rc::new(move || {
-            if !window.can_load(*loading) {
-                return;
-            }
-            let offset = window.next_offset();
+        let generation = generation.clone();
+        Rc::new(move |sort_value: String, offset: usize, seed_value: Option<u64>| {
+            let gen = generation.borrow_mut().begin();
             loading.set(true);
             let service = service.clone();
             let items = items.clone();
             let window = window.clone();
             let loading = loading.clone();
             let failed = failed.clone();
-            let sort = sort.clone();
             let seed_state = seed_state.clone();
+            let generation = generation.clone();
             spawn_local(async move {
-                let page = fetch_page(service.get_albums(&sort, offset, LIBRARY_PAGE_LIMIT, seed_value).await);
+                let page = fetch_page(service.get_albums(&sort_value, offset, LIBRARY_PAGE_LIMIT, seed_value).await);
+                if !generation.borrow().is_current(gen) {
+                    return;
+                }
                 match page {
                     Some(page) => {
                         if let Some(returned_seed) = page.seed {
@@ -144,24 +148,41 @@ pub fn AlbumsPage(props: &AlbumsPageProps) -> Html {
     };
 
     {
-        let start_load = start_load.clone();
+        let load_page = load_page.clone();
         let items = items.clone();
         let window = window.clone();
+        let loading = loading.clone();
         let failed = failed.clone();
         let seed = seed.clone();
-        use_effect_with((*sort).clone(), move |_| {
+        let generation = generation.clone();
+        use_effect_with((*sort).clone(), move |sort_value| {
+            generation.borrow_mut().invalidate();
             items.set(Rc::new(Vec::new()));
             window.set(PageWindow::new());
             failed.set(false);
             seed.set(None);
-            start_load();
+            loading.set(false);
+            load_page(sort_value.clone(), 0, None);
             || ()
         });
     }
 
+    let load_next: Rc<dyn Fn()> = {
+        let load_page = load_page.clone();
+        let window = window.clone();
+        let loading = loading.clone();
+        let sort = sort.clone();
+        let seed = seed.clone();
+        Rc::new(move || {
+            if window.can_load(*loading) {
+                load_page((*sort).clone(), window.next_offset(), *seed);
+            }
+        })
+    };
+
     let on_reached = {
-        let start_load = start_load.clone();
-        Callback::from(move |()| start_load())
+        let load_next = load_next.clone();
+        Callback::from(move |()| load_next())
     };
 
     let on_sort_select = {
@@ -180,17 +201,17 @@ pub fn AlbumsPage(props: &AlbumsPageProps) -> Html {
     );
 
     let on_retry = {
-        let retry = start_load.clone();
+        let load_next = load_next.clone();
         let failed = failed.clone();
         Callback::from(move |()| {
             failed.set(false);
-            retry();
+            load_next();
         })
     };
 
     let load_more = {
-        let start_load = start_load.clone();
-        Callback::from(move |_: String| start_load())
+        let load_next = load_next.clone();
+        Callback::from(move |_: String| load_next())
     };
 
     if items.is_empty() && *failed {
@@ -272,26 +293,29 @@ pub fn ArtistsPage(props: &ArtistsPageProps) -> Html {
     let window = use_state(PageWindow::new);
     let loading = use_state(|| false);
     let failed = use_state(|| false);
+    let generation = use_mut_ref(SearchGuard::new);
 
-    let start_load: Rc<dyn Fn()> = {
+    let load_page: Rc<dyn Fn(usize)> = {
         let service = Rc::clone(&services.music);
         let items = items.clone();
         let window = window.clone();
         let loading = loading.clone();
         let failed = failed.clone();
-        Rc::new(move || {
-            if !window.can_load(*loading) {
-                return;
-            }
-            let offset = window.next_offset();
+        let generation = generation.clone();
+        Rc::new(move |offset: usize| {
+            let gen = generation.borrow_mut().begin();
             loading.set(true);
             let service = service.clone();
             let items = items.clone();
             let window = window.clone();
             let loading = loading.clone();
             let failed = failed.clone();
+            let generation = generation.clone();
             spawn_local(async move {
                 let page = fetch_page(service.get_artists(offset, LIBRARY_PAGE_LIMIT).await);
+                if !generation.borrow().is_current(gen) {
+                    return;
+                }
                 match page {
                     Some(page) => {
                         let count = page.items.len();
@@ -313,25 +337,36 @@ pub fn ArtistsPage(props: &ArtistsPageProps) -> Html {
         })
     };
 
+    let load_next: Rc<dyn Fn()> = {
+        let load_page = load_page.clone();
+        let window = window.clone();
+        let loading = loading.clone();
+        Rc::new(move || {
+            if window.can_load(*loading) {
+                load_page(window.next_offset());
+            }
+        })
+    };
+
     {
-        let start_load = start_load.clone();
+        let load_page = load_page.clone();
         use_effect_with((), move |()| {
-            start_load();
+            load_page(0);
             || ()
         });
     }
 
     let on_reached = {
-        let start_load = start_load.clone();
-        Callback::from(move |()| start_load())
+        let load_next = load_next.clone();
+        Callback::from(move |()| load_next())
     };
 
     let on_retry = {
         let failed = failed.clone();
-        let start_load = start_load.clone();
+        let load_next = load_next.clone();
         Callback::from(move |()| {
             failed.set(false);
-            start_load();
+            load_next();
         })
     };
 
@@ -394,37 +429,53 @@ pub fn SongsPage(props: &SongsPageProps) -> Html {
     let page = use_state(|| 1u32);
     let page_size = use_state(|| 50u16);
     let sort = use_state(|| "title".to_string());
+    let retry = use_state(|| 0u32);
+    let loaded_key = use_state(|| None::<LoadedPageKey>);
+    let generation = use_mut_ref(SearchGuard::new);
 
     {
         let items = items.clone();
         let total = total.clone();
         let loading = loading.clone();
         let failed = failed.clone();
+        let loaded_key = loaded_key.clone();
+        let generation = generation.clone();
         let music = Rc::clone(&services.music);
         let sort_value = (*sort).clone();
-        use_effect_with((*page, *page_size, sort_value.clone()), move |(page, page_size, sort_value)| {
-            let offset = page_offset(*page, *page_size);
-            let limit = usize::from(*page_size);
-            let music = music.clone();
-            let items = items.clone();
-            let total = total.clone();
-            let loading = loading.clone();
-            let failed = failed.clone();
-            let sort_value = sort_value.clone();
-            loading.set(true);
-            spawn_local(async move {
-                match fetch_page(music.get_songs(&sort_value, offset, limit).await) {
-                    Some(fetched) => {
-                        total.set(fetched.total as u64);
-                        items.set(Rc::new(fetched.items));
-                        failed.set(false);
+        use_effect_with(
+            (*page, *page_size, sort_value.clone(), *retry),
+            move |(page, page_size, sort_value, _retry)| {
+                let offset = page_offset(*page, *page_size);
+                let limit = usize::from(*page_size);
+                let key = LoadedPageKey { page: *page, page_size: *page_size, sort: sort_value.clone() };
+                let gen = generation.borrow_mut().begin();
+                let music = music.clone();
+                let items = items.clone();
+                let total = total.clone();
+                let loading = loading.clone();
+                let failed = failed.clone();
+                let loaded_key = loaded_key.clone();
+                let generation = generation.clone();
+                loading.set(true);
+                spawn_local(async move {
+                    let fetched = fetch_page(music.get_songs(&key.sort, offset, limit).await);
+                    if !generation.borrow().is_current(gen) {
+                        return;
                     }
-                    None => failed.set(true),
-                }
-                loading.set(false);
-            });
-            || ()
-        });
+                    match fetched {
+                        Some(fetched) => {
+                            total.set(fetched.total as u64);
+                            items.set(Rc::new(fetched.items));
+                            loaded_key.set(Some(key));
+                            failed.set(false);
+                        }
+                        None => failed.set(true),
+                    }
+                    loading.set(false);
+                });
+                || ()
+            },
+        );
     }
 
     let on_page_change = {
@@ -458,26 +509,29 @@ pub fn SongsPage(props: &SongsPageProps) -> Html {
     let on_play_from_offset = {
         let service = Rc::clone(&services.music);
         let engine = engine.clone();
-        let sort_state = sort.clone();
         let items_state = items.clone();
-        let page_state = page.clone();
-        let page_size_state = page_size.clone();
+        let loaded_key_state = loaded_key.clone();
         Callback::from(move |offset: usize| {
+            // The offset belongs to the rows on screen, so sort and
+            // page position come from the key that loaded them, not
+            // from the page the user has since selected.
+            let Some(key) = (*loaded_key_state).clone() else { return };
+            let visible = (*items_state).clone();
+            if visible.is_empty() {
+                return;
+            }
             let service = service.clone();
             let engine = engine.clone();
-            let sort_value = (*sort_state).clone();
-            let visible = (*items_state).clone();
-            let in_page = offset.saturating_sub(page_offset(*page_state, *page_size_state));
+            let in_page = key.offset_in_page(offset);
+            let intent = engine.begin_play_intent();
             spawn_local(async move {
-                match service.get_songs(&sort_value, offset, 500).await {
+                match service.get_songs(&key.sort, offset, 500).await {
                     Ok(Some(fetched)) if !fetched.items.is_empty() => {
                         let queue = queue_from_offset(&fetched.items, 0);
-                        engine.play_now(queue, 0);
+                        engine.play_now_if_current(intent, queue, 0);
                     }
                     _ => {
-                        if !visible.is_empty() {
-                            engine.play_now((*visible).clone(), in_page.min(visible.len() - 1));
-                        }
+                        engine.play_now_if_current(intent, (*visible).clone(), in_page.min(visible.len() - 1));
                     }
                 }
             });
@@ -486,14 +540,37 @@ pub fn SongsPage(props: &SongsPageProps) -> Html {
 
     let total_pages = page_count(*total, *page_size);
     let on_retry = {
-        let page_state = page.clone();
-        Callback::from(move |()| page_state.set(*page_state))
+        let retry = retry.clone();
+        let failed = failed.clone();
+        Callback::from(move |()| {
+            failed.set(false);
+            retry.set(*retry + 1);
+        })
     };
+    let on_retry_click = {
+        let retry = retry.clone();
+        let failed = failed.clone();
+        Callback::from(move |_: String| {
+            failed.set(false);
+            retry.set(*retry + 1);
+        })
+    };
+
+    // Rows render only under the key that loaded them. While the
+    // selected page loads, the previous rows stay hidden instead of
+    // showing under the new page numbers; after a failed page
+    // change they stay visible under their own numbers, with the
+    // error and a working retry above them.
+    let shown_key = (*loaded_key).clone();
+    let rows_current = shown_key.as_ref().is_some_and(|key| key.matches(*page, *page_size, &sort));
+    let display_key =
+        shown_key.clone().unwrap_or(LoadedPageKey { page: *page, page_size: *page_size, sort: (*sort).clone() });
+    let show_rows = !items.is_empty() && (rows_current || !*loading);
 
     html! {
         <div class="tp__music-tab__page">
             <ShelfHeading title={translate.t("LABEL.MUSIC_BROWSE_SONGS")} />
-            if *failed && items.is_empty() {
+            if *failed && items.is_empty() && !*loading {
                 <NoContent
                     icon="Headphones"
                     text={translate.t("LABEL.MUSIC_LOAD_FAILED")}
@@ -504,19 +581,30 @@ pub fn SongsPage(props: &SongsPageProps) -> Html {
                 />
             } else if items.is_empty() && !*loading {
                 <NoContent icon="Headphones" text={translate.t("LABEL.MUSIC_BROWSE_SONGS_EMPTY")} hint={translate.t("LABEL.MUSIC_BROWSE_SONGS_EMPTY_HINT")} />
-            } else if items.is_empty() {
+            } else if !show_rows {
                 <SkeletonRows count={10} />
             } else {
                 <p class="tp__music-tab__count-hint">
                     { translate.t("LABEL.MUSIC_BROWSE_SONGS_COUNT").replace("{count}", &total.to_string()) }
-                    { if total_pages > 1 { format!(" - {} {} / {}", translate.t("LABEL.PAGE"), *page, total_pages) } else { String::new() } }
+                    { if total_pages > 1 { format!(" - {} {} / {}", translate.t("LABEL.PAGE"), display_key.page, total_pages) } else { String::new() } }
                 </p>
+                if *failed && !rows_current {
+                    <div class="tp__music-tab__count-hint" role="alert">
+                        <span>{ translate.t("LABEL.MUSIC_LOAD_FAILED") }</span>
+                        <TextButton
+                            name="music-songs-retry"
+                            class="secondary"
+                            title={translate.t("LABEL.RETRY")}
+                            onclick={on_retry_click}
+                        />
+                    </div>
+                }
                 <TrackPagedTable
                     tracks={(*items).clone()}
-                    first_number={page_offset(*page, *page_size) + 1}
+                    first_number={display_key.first_number()}
                     total_items={*total}
-                    page={*page}
-                    page_size={*page_size}
+                    page={display_key.page}
+                    page_size={display_key.page_size}
                     on_page_change={on_page_change}
                     on_page_size_change={on_page_size_change}
                     on_add_to_playlist={props.on_add_to_playlist.clone()}
@@ -544,16 +632,23 @@ pub fn GenresPage(props: &GenresPageProps) -> Html {
     let genres = use_state(|| None::<Rc<Vec<MusicGenreDto>>>);
     let failed = use_state(|| false);
     let retry = use_state(|| 0u32);
+    let generation = use_mut_ref(SearchGuard::new);
 
     {
         let genres = genres.clone();
         let failed = failed.clone();
+        let generation = generation.clone();
         let music = Rc::clone(&services.music);
         use_effect_with(*retry, move |_| {
             genres.set(None);
             failed.set(false);
+            let gen = generation.borrow_mut().begin();
             spawn_local(async move {
-                match fetch_page(music.get_genres(0, LIBRARY_PAGE_LIMIT).await) {
+                let fetched = fetch_page(music.get_genres(0, LIBRARY_PAGE_LIMIT).await);
+                if !generation.borrow().is_current(gen) {
+                    return;
+                }
+                match fetched {
                     Some(page) => genres.set(Some(Rc::new(page.items))),
                     None => failed.set(true),
                 }
@@ -665,17 +760,24 @@ pub fn PlaylistsPage(props: &PlaylistsPageProps) -> Html {
     let creating = use_state(|| false);
     let importing = use_state(|| false);
     let retry = use_state(|| 0u32);
+    let generation = use_mut_ref(SearchGuard::new);
     let username = services.auth.get_username();
 
     {
         let playlists = playlists.clone();
         let failed = failed.clone();
+        let generation = generation.clone();
         let music = Rc::clone(&services.music);
         use_effect_with(*retry, move |_| {
             playlists.set(None);
             failed.set(false);
+            let gen = generation.borrow_mut().begin();
             spawn_local(async move {
-                match fetch_page(music.get_playlists(0, 500).await) {
+                let fetched = fetch_page(music.get_playlists(0, 500).await);
+                if !generation.borrow().is_current(gen) {
+                    return;
+                }
+                match fetched {
                     Some(page) => playlists.set(Some(Rc::new(page.items))),
                     None => failed.set(true),
                 }

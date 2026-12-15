@@ -2945,6 +2945,7 @@
     "MUSIC_PREVIOUS_TRACK": "Önceki parça",
     "MUSIC_NEXT_TRACK": "Sonraki parça",
     "MUSIC_QUEUE": "Kuyruk",
+    "MUSIC_QUEUE_LIMIT": "Kuyruk en fazla 5.000 parça tutabilir.",
     "MUSIC_QUEUE_EMPTY": "Kuyruk boş.",
     "MUSIC_VOLUME": "Ses",
     "MUSIC_MUTE": "Sesi kapat",

@@ -210,7 +210,9 @@ impl TrackTableContext {
         }
         let engine = self.engine.clone();
         let play_tracks = self.play_tracks.clone();
-        Callback::from(move |row: Rc<TrackRow>| engine.play_now((*play_tracks).clone(), row.index))
+        Callback::from(move |row: Rc<TrackRow>| {
+            engine.play_now((*play_tracks).clone(), row.index);
+        })
     }
 
     fn definition(&self) -> Rc<TableDefinition<TrackRow>> {

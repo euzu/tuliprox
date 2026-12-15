@@ -372,6 +372,34 @@ pub fn page_offset(page: u32, page_size: u16) -> usize {
     (u64::from(page.saturating_sub(1)) * u64::from(page_size)) as usize
 }
 
+/// The request identity of the rows a paged songs table shows: the
+/// page, page size, and sort that loaded them. Row numbers and
+/// playback offsets derive from this key, never from the page the
+/// user has since selected, so rows from one page can never be
+/// numbered or played as another page.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoadedPageKey {
+    pub page: u32,
+    pub page_size: u16,
+    pub sort: String,
+}
+
+impl LoadedPageKey {
+    /// Whether the key belongs to the given request triple.
+    pub fn matches(&self, page: u32, page_size: u16, sort: &str) -> bool {
+        self.page == page && self.page_size == page_size && self.sort == sort
+    }
+
+    /// The shown number of the first row of the loaded page.
+    pub fn first_number(&self) -> usize { page_offset(self.page, self.page_size) + 1 }
+
+    /// The offset of a global song offset inside the loaded page,
+    /// clamped to the page start for offsets before the page.
+    pub fn offset_in_page(&self, offset: usize) -> usize {
+        offset.saturating_sub(page_offset(self.page, self.page_size))
+    }
+}
+
 /// Generation guard of the debounced search: every new request
 /// takes the next generation, and only the latest generation may
 /// apply its result, so a slow earlier answer never overwrites a
@@ -398,8 +426,9 @@ impl SearchGuard {
 }
 
 /// Optimistic star overlays on top of the server values: a toggle
-/// flips the shown state at once, confirm drops the overlay once
-/// the server agrees, and rollback drops it after a failed request.
+/// flips the shown state at once, confirm keeps the confirmed value
+/// until the DTO reflects it, and rollback drops the overlay after
+/// a failed request.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct StarOverrides {
     values: HashMap<String, bool>,
@@ -421,8 +450,16 @@ impl StarOverrides {
     }
 
     /// Sets the shown state of one item, for example after a server answer.
-    #[cfg(test)]
     pub fn set(&mut self, id: &str, starred: bool) { self.values.insert(id.to_string(), starred); }
+
+    /// Keeps a server-confirmed value visible. The DTO still holds
+    /// the old state until it reloads, so clearing here would flip
+    /// the shown state back and repeat the same request next time.
+    pub fn confirm(&mut self, id: &str, starred: bool) { self.set(id, starred); }
+
+    /// Drops the overlay of one item after a failed request; the
+    /// server value shows again.
+    pub fn rollback(&mut self, id: &str) { self.clear(id); }
 
     /// Drops the overlay of one item; the server value shows again.
     pub fn clear(&mut self, id: &str) { self.values.remove(id); }

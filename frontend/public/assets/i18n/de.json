@@ -2945,6 +2945,7 @@
     "MUSIC_PREVIOUS_TRACK": "Vorheriger Titel",
     "MUSIC_NEXT_TRACK": "Nächster Titel",
     "MUSIC_QUEUE": "Warteschlange",
+    "MUSIC_QUEUE_LIMIT": "Die Warteschlange fasst höchstens 5.000 Titel.",
     "MUSIC_QUEUE_EMPTY": "Die Warteschlange ist leer.",
     "MUSIC_VOLUME": "Lautstärke",
     "MUSIC_MUTE": "Stumm schalten",

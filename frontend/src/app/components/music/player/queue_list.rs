@@ -26,7 +26,7 @@ pub struct QueueListProps {
 impl PartialEq for QueueListProps {
     fn eq(&self, other: &Self) -> bool {
         Rc::ptr_eq(&self.engine, &other.engine)
-            && self.tracks == other.tracks
+            && (Rc::ptr_eq(&self.tracks, &other.tracks) || self.tracks == other.tracks)
             && self.current_index == other.current_index
             && self.show_clear == other.show_clear
             && self.class == other.class

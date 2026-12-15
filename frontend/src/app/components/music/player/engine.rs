@@ -1,6 +1,9 @@
-use super::queue::{
-    format_track_time, should_scrobble, MusicQueue, QueueSyncDebouncer, SeekCoalescer, PRELOAD_REMAINING_SECS,
-    QUEUE_SYNC_DEBOUNCE_MS, SEEK_COALESCE_MS,
+use super::{
+    super::model::SearchGuard,
+    queue::{
+        format_track_time, should_scrobble, HeardTracker, MusicQueue, QueueSyncDebouncer, QueueSyncGate, SeekCoalescer,
+        PRELOAD_REMAINING_SECS, QUEUE_SYNC_DEBOUNCE_MS, SEEK_COALESCE_MS,
+    },
 };
 use crate::services::{cover_url_with_size, media_url_with_param, MusicService, STAR_KIND_TRACK};
 use gloo_storage::{LocalStorage, Storage};
@@ -32,10 +35,12 @@ pub enum PlayerEvent {
     Volume,
 }
 
-/// One readable copy of the player state for rendering.
+/// One readable copy of the player state for rendering. The queue
+/// is a shared snapshot that only changes on queue edits, so a
+/// position tick never copies the track list.
 #[derive(Debug, Clone)]
 pub struct PlayerSnapshot {
-    pub queue: Vec<MusicTrackDto>,
+    pub queue: Rc<Vec<MusicTrackDto>>,
     pub current_index: Option<usize>,
     pub current_track: Option<MusicTrackDto>,
     pub playing: bool,
@@ -44,6 +49,7 @@ pub struct PlayerSnapshot {
     pub volume: f64,
     pub muted: bool,
     pub shuffle: bool,
+    pub queue_limit_exceeded: bool,
 }
 
 impl PlayerSnapshot {
@@ -79,6 +85,32 @@ fn seek_duration_locked(state: &EngineState) -> f64 {
         state.duration_secs
     } else {
         state.queue.current_track().and_then(|track| track.duration_secs).map_or(0.0, |value| value as f64)
+    }
+}
+
+/// The playback position inside the track: the element time plus
+/// the offset a transcoded stream started at. A transcoded stream
+/// begins at zero wherever the track was seeked to, so its element
+/// time alone would restart the display at the seek point.
+fn effective_position(element_secs: f64, transcode_offset_secs: f64) -> f64 {
+    let offset =
+        if transcode_offset_secs.is_finite() && transcode_offset_secs > 0.0 { transcode_offset_secs } else { 0.0 };
+    if element_secs.is_finite() {
+        element_secs.max(0.0) + offset
+    } else {
+        offset
+    }
+}
+
+/// The element duration worth keeping, if any. A transcoded stream
+/// holds only the remaining audio, so its duration must never
+/// replace the track duration: forward seeks would clamp to the
+/// rest of the stream instead of the track.
+fn accepted_stream_duration(is_transcode: bool, element_duration: f64) -> Option<f64> {
+    if is_transcode || !element_duration.is_finite() || element_duration <= 0.0 {
+        None
+    } else {
+        Some(element_duration)
     }
 }
 
@@ -139,6 +171,14 @@ struct EngineState {
     dom_closures: Vec<Closure<dyn FnMut(Event)>>,
     media_closures: Vec<Closure<dyn FnMut(JsValue)>>,
     restored: bool,
+    queue_snapshot: Rc<Vec<MusicTrackDto>>,
+    queue_revision: u64,
+    play_intents: SearchGuard,
+    sync_gate: QueueSyncGate,
+    heard: HeardTracker,
+    transcode_offset_secs: f64,
+    source_generation: u64,
+    queue_limit_exceeded: bool,
 }
 
 /// The music player engine. It owns the two audio elements and the
@@ -187,6 +227,14 @@ impl MusicPlayerEngine {
             dom_closures: Vec::new(),
             media_closures: Vec::new(),
             restored: false,
+            queue_snapshot: Rc::new(Vec::new()),
+            queue_revision: 0,
+            play_intents: SearchGuard::new(),
+            sync_gate: QueueSyncGate::new(),
+            heard: HeardTracker::new(),
+            transcode_offset_secs: 0.0,
+            source_generation: 0,
+            queue_limit_exceeded: false,
         }));
         let engine = Self { state: state.clone(), service: service.clone() };
         engine.attach_audio_events();
@@ -226,7 +274,7 @@ impl MusicPlayerEngine {
     pub fn snapshot(&self) -> PlayerSnapshot {
         let state = self.state.borrow();
         PlayerSnapshot {
-            queue: state.queue.tracks().to_vec(),
+            queue: state.queue_snapshot.clone(),
             current_index: state.queue.current_index(),
             current_track: state.queue.current_track().cloned(),
             playing: state.playing,
@@ -235,6 +283,99 @@ impl MusicPlayerEngine {
             volume: if state.muted { 0.0 } else { state.volume },
             muted: state.muted,
             shuffle: state.queue.is_shuffle(),
+            queue_limit_exceeded: state.queue_limit_exceeded,
+        }
+    }
+
+    /// Records a queue mutation: bumps the revision the queue
+    /// restore compares against and rebuilds the shared queue
+    /// snapshot. Position ticks never touch either.
+    fn touch_queue_locked(state: &mut EngineState) {
+        state.queue_revision = state.queue_revision.wrapping_add(1);
+        state.queue_snapshot = Rc::new(state.queue.tracks().to_vec());
+    }
+
+    /// Whether the audio element currently holds the source of the
+    /// latest generation. Media events and ticks of a retired
+    /// source must not drive the new track.
+    fn source_is_current(state: &EngineState) -> bool {
+        state.source_generation != 0 && state.source_generation == state.generation
+    }
+
+    /// Stops the current audio element and drops its source, so a
+    /// slow URL request cannot let the old track finish under the
+    /// new track's identity.
+    fn stop_current_audio_locked(state: &mut EngineState) {
+        state.source_generation = 0;
+        if let Some(audio) = state.current_audio.clone() {
+            let _ = audio.pause();
+            audio.set_src("");
+            audio.load();
+        }
+    }
+
+    /// Flags that an edit exceeded the server queue limit, for the
+    /// player bar to toast once. The queue itself stays unchanged.
+    fn flag_queue_limit(&self) {
+        self.state.borrow_mut().queue_limit_exceeded = true;
+        self.notify(PlayerEvent::Queue);
+    }
+
+    /// Clears the queue limit flag after the bar consumed it.
+    pub fn clear_queue_limit_notice(&self) { self.state.borrow_mut().queue_limit_exceeded = false; }
+
+    /// Takes the next player-wide play intent. Async play requests
+    /// capture theirs at click time and may only replace the queue
+    /// while no newer selection has taken over.
+    pub fn begin_play_intent(&self) -> u64 { self.state.borrow_mut().play_intents.begin() }
+
+    /// Whether a captured play intent is still the latest one.
+    #[must_use]
+    pub fn is_current_play_intent(&self, intent: u64) -> bool { self.state.borrow().play_intents.is_current(intent) }
+
+    /// Plays a fetched queue only while its play intent is current.
+    /// Returns false when a newer selection already won.
+    pub fn play_now_if_current(&self, intent: u64, tracks: Vec<MusicTrackDto>, start_index: usize) -> bool {
+        if !self.is_current_play_intent(intent) {
+            return false;
+        }
+        self.play_now(tracks, start_index)
+    }
+
+    /// Plays on an audio element and routes a rejected `play()`
+    /// promise back. A rejection of a retired generation leaves
+    /// the newer playback alone.
+    fn play_audio_element(&self, audio: HtmlAudioElement, generation: u64) {
+        match audio.play() {
+            Ok(promise) => {
+                let engine = self.clone();
+                spawn_local(async move {
+                    if wasm_bindgen_futures::JsFuture::from(promise).await.is_err() {
+                        engine.apply_play_rejection(generation);
+                    }
+                });
+            }
+            Err(_) => self.apply_play_rejection(generation),
+        }
+    }
+
+    /// Settles a rejected play request of the current generation:
+    /// playback stops reporting itself as playing, so the controls
+    /// offer Play again.
+    fn apply_play_rejection(&self, generation: u64) {
+        let applies = {
+            let mut state = self.state.borrow_mut();
+            if state.generation != generation || !Self::source_is_current(&state) {
+                false
+            } else {
+                state.playing = false;
+                state.pending_play = false;
+                true
+            }
+        };
+        if applies {
+            self.update_media_session();
+            self.notify(PlayerEvent::Playback);
         }
     }
 
@@ -268,10 +409,19 @@ impl MusicPlayerEngine {
     fn flush_queue_sync(&self) {
         let snapshot = self.state.borrow_mut().debouncer.take_due(now_ms());
         let Some(snapshot) = snapshot else { return };
+        let Some(first) = self.state.borrow_mut().sync_gate.try_start(snapshot) else { return };
         let service = self.service.clone();
+        let engine = self.clone();
         spawn_local(async move {
-            if let Err(err) = service.put_queue(&snapshot).await {
-                warn!("music queue sync failed: {err}");
+            let mut current = first;
+            loop {
+                if let Err(err) = service.put_queue(&current).await {
+                    warn!("music queue sync failed: {err}");
+                }
+                match engine.state.borrow_mut().sync_gate.finish() {
+                    Some(next) => current = next,
+                    None => break,
+                }
             }
         });
     }
@@ -294,6 +444,8 @@ impl MusicPlayerEngine {
         state.seek_base = None;
         state.seek_timeout = None;
         state.position_preview = false;
+        state.heard.reset();
+        state.transcode_offset_secs = 0.0;
     }
 
     /// Whether the browser cannot play the track format itself, so
@@ -314,6 +466,7 @@ impl MusicPlayerEngine {
             state.pending_seek = seek_to;
             state.pending_play = autoplay;
             state.playing = autoplay;
+            Self::stop_current_audio_locked(&mut state);
             let track = Self::current_track_locked(&state);
             (track, state.generation)
         };
@@ -330,9 +483,13 @@ impl MusicPlayerEngine {
             let minted = service.get_stream_url(&track.id, format, None).await;
             let stream = match minted {
                 Ok(Some(stream)) => stream,
-                Ok(None) => return,
+                Ok(None) => {
+                    engine.on_stream_mint_failed(&track.id, generation);
+                    return;
+                }
                 Err(err) => {
                     warn!("music stream url failed: {err}");
+                    engine.on_stream_mint_failed(&track.id, generation);
                     return;
                 }
             };
@@ -345,6 +502,8 @@ impl MusicPlayerEngine {
                 }
                 state.current_stream_url = Some(stream.url.clone());
                 state.current_is_transcode = transcode;
+                state.transcode_offset_secs = if transcode { state.pending_seek.unwrap_or(0.0) } else { 0.0 };
+                state.source_generation = generation;
                 let src = match (transcode, state.pending_seek) {
                     (true, Some(seek)) => media_url_with_param(&stream.url, "time_offset", &format!("{seek:.0}")),
                     _ => stream.url.clone(),
@@ -360,6 +519,34 @@ impl MusicPlayerEngine {
             }
             engine.notify(PlayerEvent::Track);
         });
+    }
+
+    /// A stream request that produced no URL for the current
+    /// generation: drop the failed source and the pending playback
+    /// intent, so the next Play press mints a fresh URL instead of
+    /// pausing nothing. A superseded request changes nothing.
+    fn on_stream_mint_failed(&self, track_id: &str, generation: u64) {
+        let applies = {
+            let mut state = self.state.borrow_mut();
+            if state.generation != generation || Self::current_track_locked(&state).is_none_or(|now| now.id != track_id)
+            {
+                false
+            } else {
+                state.playing = false;
+                state.pending_play = false;
+                state.current_stream_url = None;
+                state.current_is_transcode = false;
+                state.remint_used = false;
+                state.transcode_offset_secs = 0.0;
+                Self::stop_current_audio_locked(&mut state);
+                true
+            }
+        };
+        if applies {
+            self.update_media_session();
+            self.notify(PlayerEvent::Playback);
+            self.notify(PlayerEvent::Track);
+        }
     }
 
     fn report_now_playing(&self, track_id: &str) {
@@ -381,19 +568,34 @@ impl MusicPlayerEngine {
     }
 
     /// Replaces the queue with a list and plays the chosen track.
-    pub fn play_now(&self, tracks: Vec<MusicTrackDto>, start_index: usize) {
+    /// Returns false when the list is empty or exceeds the server
+    /// queue limit; the current queue then stays untouched. An
+    /// accepted play takes a new play intent, retiring every older
+    /// async play request.
+    pub fn play_now(&self, tracks: Vec<MusicTrackDto>, start_index: usize) -> bool {
         if tracks.is_empty() {
-            return;
+            return false;
         }
-        {
+        let accepted = {
             let mut state = self.state.borrow_mut();
-            state.queue.play_now(tracks, start_index);
-            Self::reset_track_flags_locked(&mut state);
+            if state.queue.play_now(tracks, start_index).is_some() {
+                state.play_intents.begin();
+                Self::touch_queue_locked(&mut state);
+                Self::reset_track_flags_locked(&mut state);
+                true
+            } else {
+                false
+            }
+        };
+        if !accepted {
+            self.flag_queue_limit();
+            return false;
         }
         self.notify(PlayerEvent::Queue);
         self.notify(PlayerEvent::Track);
         self.load_current_track(true, None);
         self.schedule_queue_sync();
+        true
     }
 
     /// Plays the track at a queue position.
@@ -403,6 +605,8 @@ impl MusicPlayerEngine {
             if state.queue.jump_to(index).is_none() {
                 return;
             }
+            state.play_intents.begin();
+            Self::touch_queue_locked(&mut state);
             Self::reset_track_flags_locked(&mut state);
         }
         self.notify(PlayerEvent::Track);
@@ -411,27 +615,55 @@ impl MusicPlayerEngine {
     }
 
     /// Inserts a track after the current one. On an empty queue the
-    /// track becomes current and starts playing.
-    pub fn play_next(&self, track: MusicTrackDto) {
+    /// track becomes current and starts playing. Returns false at
+    /// the server queue limit, leaving the queue unchanged.
+    pub fn play_next(&self, track: MusicTrackDto) -> bool {
         let was_empty = self.state.borrow().queue.is_empty();
-        self.state.borrow_mut().queue.play_next(track);
+        let accepted = {
+            let mut state = self.state.borrow_mut();
+            if state.queue.play_next(track).is_some() {
+                Self::touch_queue_locked(&mut state);
+                true
+            } else {
+                false
+            }
+        };
+        if !accepted {
+            self.flag_queue_limit();
+            return false;
+        }
         self.notify(PlayerEvent::Queue);
         if was_empty {
             self.load_current_track(true, None);
         }
         self.schedule_queue_sync();
+        true
     }
 
     /// Appends a track to the queue. On an empty queue the track
-    /// becomes current and loads paused.
-    pub fn add_to_queue(&self, track: MusicTrackDto) {
+    /// becomes current and loads paused. Returns false at the
+    /// server queue limit, leaving the queue unchanged.
+    pub fn add_to_queue(&self, track: MusicTrackDto) -> bool {
         let was_empty = self.state.borrow().queue.is_empty();
-        self.state.borrow_mut().queue.add_to_queue(track);
+        let accepted = {
+            let mut state = self.state.borrow_mut();
+            if state.queue.add_to_queue(track).is_some() {
+                Self::touch_queue_locked(&mut state);
+                true
+            } else {
+                false
+            }
+        };
+        if !accepted {
+            self.flag_queue_limit();
+            return false;
+        }
         self.notify(PlayerEvent::Queue);
         if was_empty {
             self.load_current_track(false, None);
         }
         self.schedule_queue_sync();
+        true
     }
 
     /// Replaces the queue and keeps the current position. A changed
@@ -442,11 +674,19 @@ impl MusicPlayerEngine {
             let state = self.state.borrow();
             (Self::current_track_locked(&state).map(|track| track.id), state.playing)
         };
-        let current_id = {
+        let (current_id, accepted) = {
             let mut state = self.state.borrow_mut();
-            state.queue.replace_queue(tracks);
-            Self::current_track_locked(&state).map(|track| track.id)
+            let accepted = state.queue.replace_queue(tracks);
+            if accepted {
+                state.play_intents.begin();
+                Self::touch_queue_locked(&mut state);
+            }
+            (Self::current_track_locked(&state).map(|track| track.id), accepted)
         };
+        if !accepted {
+            self.flag_queue_limit();
+            return;
+        }
         self.notify(PlayerEvent::Queue);
         if current_id != previous_id {
             self.state.borrow_mut().preload = None;
@@ -458,9 +698,18 @@ impl MusicPlayerEngine {
 
     /// Moves a queue entry and persists the new order.
     pub fn move_in_queue(&self, from: usize, to: usize) {
-        if self.state.borrow_mut().queue.move_track(from, to) {
-            self.state.borrow_mut().loading_next = false;
-            self.state.borrow_mut().preload = None;
+        let moved = {
+            let mut state = self.state.borrow_mut();
+            if state.queue.move_track(from, to) {
+                state.loading_next = false;
+                state.preload = None;
+                Self::touch_queue_locked(&mut state);
+                true
+            } else {
+                false
+            }
+        };
+        if moved {
             self.notify(PlayerEvent::Queue);
             self.schedule_queue_sync();
         }
@@ -475,6 +724,9 @@ impl MusicPlayerEngine {
             let was_current = state.queue.current_index() == Some(index);
             let was_playing = state.playing;
             let removed = state.queue.remove_at(index).is_some();
+            if removed {
+                Self::touch_queue_locked(&mut state);
+            }
             (removed, was_current, was_playing, state.queue.is_empty())
         };
         if !removed {
@@ -484,12 +736,19 @@ impl MusicPlayerEngine {
             let mut state = self.state.borrow_mut();
             state.loading_next = false;
             state.preload = None;
+            if was_current {
+                // The removed track owned the position, the remint
+                // budget, and the heard time. Reset them before any
+                // notify or save captures the new current track with
+                // the old track's state. Removing an upcoming entry
+                // keeps the current track state untouched.
+                Self::reset_track_flags_locked(&mut state);
+                state.play_intents.begin();
+            }
             if was_current && now_empty {
                 state.playing = false;
                 state.pending_play = false;
-                if let Some(audio) = state.current_audio.clone() {
-                    let _ = audio.pause();
-                }
+                Self::stop_current_audio_locked(&mut state);
             }
         }
         self.notify(PlayerEvent::Queue);
@@ -504,9 +763,18 @@ impl MusicPlayerEngine {
 
     /// Drops every track after the current one.
     pub fn clear_upcoming(&self) {
-        if self.state.borrow_mut().queue.clear_upcoming() > 0 {
-            self.state.borrow_mut().loading_next = false;
-            self.state.borrow_mut().preload = None;
+        let cleared = {
+            let mut state = self.state.borrow_mut();
+            if state.queue.clear_upcoming() > 0 {
+                state.loading_next = false;
+                state.preload = None;
+                Self::touch_queue_locked(&mut state);
+                true
+            } else {
+                false
+            }
+        };
+        if cleared {
             self.notify(PlayerEvent::Queue);
             self.schedule_queue_sync();
         }
@@ -532,13 +800,14 @@ impl MusicPlayerEngine {
             let seek = (position > 0.0).then_some(position);
             self.load_current_track(true, seek);
         } else {
-            {
+            let generation = {
                 let mut state = self.state.borrow_mut();
                 state.playing = true;
                 state.pending_play = true;
-            }
+                state.generation
+            };
             if let Some(audio) = self.state.borrow().current_audio.clone() {
-                let _ = audio.play();
+                self.play_audio_element(audio, generation);
             }
             self.update_media_session();
             self.notify(PlayerEvent::Playback);
@@ -565,6 +834,8 @@ impl MusicPlayerEngine {
             let mut state = self.state.borrow_mut();
             let moved = state.queue.advance_next().is_some();
             if moved {
+                state.play_intents.begin();
+                Self::touch_queue_locked(&mut state);
                 Self::reset_track_flags_locked(&mut state);
             }
             moved
@@ -586,6 +857,8 @@ impl MusicPlayerEngine {
             let mut state = self.state.borrow_mut();
             let moved = state.queue.retreat_previous().is_some();
             if moved {
+                state.play_intents.begin();
+                Self::touch_queue_locked(&mut state);
                 Self::reset_track_flags_locked(&mut state);
             }
             moved
@@ -629,6 +902,7 @@ impl MusicPlayerEngine {
             state.seek_timeout = None;
             state.position_preview = false;
             let target = clamp_seek_target(secs, seek_duration_locked(&state));
+            state.heard.sync(target);
             (target, state.current_is_transcode, state.current_stream_url.is_some(), state.playing)
         };
         self.state.borrow_mut().position_secs = target;
@@ -731,6 +1005,7 @@ impl MusicPlayerEngine {
             state.queue.shuffle_upcoming(seed);
             state.preload = None;
             state.loading_next = false;
+            Self::touch_queue_locked(&mut state);
         } else {
             self.state.borrow_mut().queue.set_shuffle(false);
         }
@@ -754,7 +1029,12 @@ impl MusicPlayerEngine {
                 warn!("music star toggle failed: {err}");
                 return;
             }
-            engine.state.borrow_mut().queue.set_starred(&track.id, !track.starred);
+            {
+                let mut state = engine.state.borrow_mut();
+                if state.queue.set_starred(&track.id, !track.starred) {
+                    Self::touch_queue_locked(&mut state);
+                }
+            }
             engine.notify(PlayerEvent::Track);
         });
     }
@@ -766,7 +1046,11 @@ impl MusicPlayerEngine {
         if self.state.borrow().restored {
             return;
         }
-        self.state.borrow_mut().restored = true;
+        let revision_at_start = {
+            let mut state = self.state.borrow_mut();
+            state.restored = true;
+            state.queue_revision
+        };
         let service = self.service.clone();
         let engine = self.clone();
         spawn_local(async move {
@@ -781,7 +1065,13 @@ impl MusicPlayerEngine {
             let position_secs = if saved.position_ms > 0 { saved.position_ms as f64 / 1000.0 } else { 0.0 };
             {
                 let mut state = engine.state.borrow_mut();
+                if state.queue_revision != revision_at_start {
+                    // The user already changed the queue while the
+                    // saved one was loading; never restore over it.
+                    return;
+                }
                 state.queue = queue;
+                Self::touch_queue_locked(&mut state);
                 state.position_secs = position_secs;
                 Self::reset_track_flags_locked(&mut state);
                 state.position_secs = position_secs;
@@ -798,14 +1088,18 @@ impl MusicPlayerEngine {
     fn on_tick(&self) {
         let scrobble_id = {
             let mut state = self.state.borrow_mut();
-            if let Some(audio) = state.current_audio.clone() {
-                let position = audio.current_time();
-                if !state.position_preview && position.is_finite() && position >= 0.0 {
-                    state.position_secs = position;
-                }
-                let duration = audio.duration();
-                if duration.is_finite() && duration > 0.0 {
-                    state.duration_secs = duration;
+            if Self::source_is_current(&state) {
+                if let Some(audio) = state.current_audio.clone() {
+                    let position = effective_position(audio.current_time(), state.transcode_offset_secs);
+                    let playing = state.playing;
+                    let preview = state.position_preview;
+                    state.heard.observe(position, playing, preview);
+                    if !state.position_preview {
+                        state.position_secs = position;
+                    }
+                    if let Some(duration) = accepted_stream_duration(state.current_is_transcode, audio.duration()) {
+                        state.duration_secs = duration;
+                    }
                 }
             }
             let track = Self::current_track_locked(&state);
@@ -814,7 +1108,7 @@ impl MusicPlayerEngine {
                 if state.playing
                     && !state.position_preview
                     && !already
-                    && should_scrobble(state.position_secs, track.duration_secs)
+                    && should_scrobble(state.heard.heard_secs(), track.duration_secs)
                 {
                     state.scrobbled_track_id = Some(track.id.clone());
                     Some(track.id)
@@ -896,13 +1190,13 @@ impl MusicPlayerEngine {
 
     fn on_loaded_metadata(&self, fired: &HtmlAudioElement) {
         let mut should_play = false;
+        let mut generation = 0;
         {
             let mut state = self.state.borrow_mut();
-            if !is_current_audio(&state, fired) {
+            if !is_current_audio(&state, fired) || !Self::source_is_current(&state) {
                 return;
             }
-            let duration = fired.duration();
-            if duration.is_finite() && duration > 0.0 {
+            if let Some(duration) = accepted_stream_duration(state.current_is_transcode, fired.duration()) {
                 state.duration_secs = duration;
             }
             if state.current_is_transcode {
@@ -910,15 +1204,17 @@ impl MusicPlayerEngine {
             } else if let Some(seek) = state.pending_seek.take() {
                 fired.set_current_time(seek);
                 state.position_secs = seek;
+                state.heard.sync(seek);
             }
             if state.pending_play {
                 should_play = true;
                 state.pending_play = false;
                 state.playing = true;
+                generation = state.generation;
             }
         }
         if should_play {
-            let _ = fired.play();
+            self.play_audio_element(fired.clone(), generation);
             self.update_media_session();
             self.notify(PlayerEvent::Playback);
         }
@@ -927,20 +1223,29 @@ impl MusicPlayerEngine {
     fn on_ended(&self, fired: &HtmlAudioElement) {
         {
             let state = self.state.borrow();
-            if !is_current_audio(&state, fired) {
+            if !is_current_audio(&state, fired) || !Self::source_is_current(&state) {
                 return;
             }
         }
-        // A finished track counts for the scrobble threshold with
-        // its full length, so a short track still scrobbles at the end.
+        // The scrobble check uses the heard time, fed with the
+        // final position first, so seeking to the end still does
+        // not count as listening to the track.
         let scrobble_id = {
             let mut state = self.state.borrow_mut();
+            let final_position = effective_position(fired.current_time(), state.transcode_offset_secs);
+            let playing = state.playing;
+            state.heard.observe(final_position, playing, false);
             let track = Self::current_track_locked(&state);
             track.and_then(|track| {
                 let already = state.scrobbled_track_id.as_deref() == Some(track.id.as_str());
-                let duration =
-                    if state.duration_secs > 0.0 { Some(state.duration_secs as u64) } else { track.duration_secs };
-                if !already && should_scrobble(duration.unwrap_or(0) as f64, duration) {
+                let duration = track.duration_secs.or_else(|| {
+                    if state.duration_secs > 0.0 {
+                        Some(state.duration_secs as u64)
+                    } else {
+                        None
+                    }
+                });
+                if !already && should_scrobble(state.heard.heard_secs(), duration) {
                     state.scrobbled_track_id = Some(track.id.clone());
                     Some(track.id)
                 } else {
@@ -955,14 +1260,20 @@ impl MusicPlayerEngine {
             let mut state = self.state.borrow_mut();
             let moved = state.queue.advance_next().is_some();
             if moved {
+                state.play_intents.begin();
+                Self::touch_queue_locked(&mut state);
                 let next_id = Self::current_track_locked(&state).map(|track| track.id);
                 let preloaded = state.preload.take().filter(|preload| Some(&preload.track_id) == next_id.as_ref());
                 if let Some(preload) = preloaded {
                     let previous_audio = state.current_audio.take();
                     state.current_audio = state.next_audio.take();
                     state.next_audio = previous_audio;
+                    state.generation += 1;
+                    state.source_generation = state.generation;
                     state.current_stream_url = Some(preload.url);
                     state.current_is_transcode = preload.is_transcode;
+                    state.transcode_offset_secs = 0.0;
+                    state.heard.reset();
                     state.remint_used = false;
                     state.pending_seek = None;
                     state.pending_play = true;
@@ -990,8 +1301,9 @@ impl MusicPlayerEngine {
         self.notify(PlayerEvent::Track);
         let swapped_preloaded = self.state.borrow().current_stream_url.is_some();
         if swapped_preloaded {
+            let generation = self.state.borrow().generation;
             if let Some(audio) = self.state.borrow().current_audio.clone() {
-                let _ = audio.play();
+                self.play_audio_element(audio, generation);
             }
             self.update_media_session();
             if let Some(track) = Self::current_track_locked(&self.state.borrow()) {
@@ -1007,29 +1319,40 @@ impl MusicPlayerEngine {
     /// at the previous position. Browsers hide the HTTP status of an
     /// audio error, so the event itself is the 401 or 403 signal.
     fn on_error(&self, fired: &HtmlAudioElement) {
-        let (track, generation, saved_position, was_playing, is_transcode) = {
+        let (track, generation, saved_position, is_transcode) = {
             let mut state = self.state.borrow_mut();
-            if !is_current_audio(&state, fired) || state.remint_used || state.current_stream_url.is_none() {
+            if !is_current_audio(&state, fired)
+                || !Self::source_is_current(&state)
+                || state.remint_used
+                || state.current_stream_url.is_none()
+            {
                 return;
             }
             let Some(track) = Self::current_track_locked(&state) else { return };
             state.remint_used = true;
             state.generation += 1;
+            state.source_generation = 0;
             let from_audio = fired.current_time();
-            let saved = if from_audio.is_finite() && from_audio > 0.0 { from_audio } else { state.position_secs };
+            let saved = if from_audio.is_finite() && from_audio > 0.0 {
+                effective_position(from_audio, state.transcode_offset_secs)
+            } else {
+                state.position_secs
+            };
             state.position_secs = saved;
             state.pending_seek = Some(saved);
             state.pending_play = state.playing;
-            (track, state.generation, saved, state.playing, state.current_is_transcode)
+            (track, state.generation, saved, state.current_is_transcode)
         };
         let service = self.service.clone();
         let engine = self.clone();
         spawn_local(async move {
             let format = is_transcode.then_some(TRANSCODE_FORMAT);
             let minted = service.get_stream_url(&track.id, format, None).await;
-            let stream = match minted {
-                Ok(Some(stream)) => stream,
-                _ => return,
+            let stream = if let Ok(Some(stream)) = minted {
+                stream
+            } else {
+                engine.on_stream_mint_failed(&track.id, generation);
+                return;
             };
             {
                 let mut state = engine.state.borrow_mut();
@@ -1039,6 +1362,8 @@ impl MusicPlayerEngine {
                     return;
                 }
                 state.current_stream_url = Some(stream.url.clone());
+                state.transcode_offset_secs = if is_transcode { saved_position } else { 0.0 };
+                state.source_generation = generation;
                 let src = if is_transcode {
                     media_url_with_param(&stream.url, "time_offset", &format!("{saved_position:.0}"))
                 } else {
@@ -1048,7 +1373,9 @@ impl MusicPlayerEngine {
                     audio.set_src(&src);
                     audio.load();
                 }
-                state.pending_play = was_playing;
+                // Keep the latest playback intent: a pause pressed
+                // while this mint was pending stays paused, and an
+                // untouched pending_play still resumes.
                 state.pending_seek = Some(saved_position);
             }
             engine.notify(PlayerEvent::Position);
@@ -1241,7 +1568,7 @@ mod tests {
     #[test]
     fn snapshot_seek_text_uses_position_and_effective_duration() {
         let snapshot = PlayerSnapshot {
-            queue: Vec::new(),
+            queue: Rc::new(Vec::new()),
             current_index: None,
             current_track: None,
             playing: false,
@@ -1250,6 +1577,7 @@ mod tests {
             volume: 1.0,
             muted: false,
             shuffle: false,
+            queue_limit_exceeded: false,
         };
         assert_eq!(snapshot.effective_duration_secs(), 0.0);
         assert_eq!(snapshot.seek_aria_value_text(), "1:05 / 0:00");
@@ -1257,5 +1585,24 @@ mod tests {
         let playing = PlayerSnapshot { position_secs: 5.0, duration_secs: 125.0, playing: true, ..snapshot };
         assert_eq!(playing.effective_duration_secs(), 125.0);
         assert_eq!(playing.seek_aria_value_text(), "0:05 / 2:05");
+    }
+
+    #[test]
+    fn effective_position_adds_the_transcode_seek_offset() {
+        assert_eq!(effective_position(12.5, 60.0), 72.5, "a transcoded stream reports time from the seek point");
+        assert_eq!(effective_position(12.5, 0.0), 12.5, "a plain stream reports the track position");
+        assert_eq!(effective_position(f64::NAN, 60.0), 60.0, "an unknown element time keeps the seek offset");
+        assert_eq!(effective_position(-3.0, 60.0), 60.0, "a negative element time clamps to the offset");
+        assert_eq!(effective_position(f64::INFINITY, 0.0), 0.0);
+    }
+
+    #[test]
+    fn stream_duration_of_a_transcoded_stream_never_replaces_the_track_duration() {
+        assert_eq!(accepted_stream_duration(true, 60.0), None, "the remaining-audio duration is rejected");
+        assert_eq!(accepted_stream_duration(false, 120.0), Some(120.0));
+        assert_eq!(accepted_stream_duration(false, f64::INFINITY), None);
+        assert_eq!(accepted_stream_duration(false, f64::NAN), None);
+        assert_eq!(accepted_stream_duration(false, 0.0), None);
+        assert_eq!(accepted_stream_duration(false, -1.0), None);
     }
 }

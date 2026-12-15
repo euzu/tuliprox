@@ -25,8 +25,9 @@ pub struct StarToggleRequest {
 }
 
 /// Applies one optimistic star toggle: flips the shown state at
-/// once, writes to the server, and rolls back with a toast when the
-/// write fails.
+/// once and writes to the server. Success confirms the new value
+/// in the overrides, so it stays visible until the DTO reflects
+/// it; failure rolls back with a toast.
 pub fn apply_star_toggle(request: StarToggleRequest, apply: impl Fn(Rc<StarOverrides>) + 'static) {
     let StarToggleRequest { service, toastr, translate, kind, id, server_starred, overrides } = request;
     let mut next = (*overrides).clone();
@@ -34,11 +35,13 @@ pub fn apply_star_toggle(request: StarToggleRequest, apply: impl Fn(Rc<StarOverr
     apply(Rc::new(next.clone()));
     spawn_local(async move {
         let result = if optimistic { service.star(kind, &id).await } else { service.unstar(kind, &id).await };
-        next.clear(&id);
-        apply(Rc::new(next));
-        if result.is_err() {
+        if result.is_ok() {
+            next.confirm(&id, optimistic);
+        } else {
+            next.rollback(&id);
             toastr.error(translate.t("LABEL.MUSIC_BROWSE_STAR_FAILED"));
         }
+        apply(Rc::new(next));
     });
 }
 
@@ -174,9 +177,15 @@ pub fn TrackMenuButton(props: &TrackMenuButtonProps) -> Html {
         Callback::from(move |(_, selection): (String, DropDownSelection)| {
             let track = track.clone();
             match selection_first(&selection) {
-                Some("play") => engine.play_now((*play_tracks).clone(), play_index),
-                Some("play_next") => engine.play_next(track),
-                Some("add_queue") => engine.add_to_queue(track),
+                Some("play") => {
+                    engine.play_now((*play_tracks).clone(), play_index);
+                }
+                Some("play_next") => {
+                    engine.play_next(track);
+                }
+                Some("add_queue") => {
+                    engine.add_to_queue(track);
+                }
                 Some("add_playlist") => on_add_to_playlist.emit(track),
                 Some("star") => {
                     let apply_overrides = own_overrides.clone();
@@ -226,27 +235,45 @@ pub fn TrackMenuButton(props: &TrackMenuButtonProps) -> Html {
 
 /// Plays a whole album or top-track list right away, optionally shuffled.
 pub fn play_list(engine: &Rc<super::player::engine::MusicPlayerEngine>, tracks: Vec<MusicTrackDto>, shuffle: bool) {
+    play_list_if_current(engine, None, tracks, shuffle);
+}
+
+/// Plays a fetched list only while its play intent is still the
+/// latest one, so a slow detail answer cannot replace a queue the
+/// user has since chosen. A `None` intent plays unconditionally.
+pub fn play_list_if_current(
+    engine: &Rc<super::player::engine::MusicPlayerEngine>,
+    intent: Option<u64>,
+    tracks: Vec<MusicTrackDto>,
+    shuffle: bool,
+) -> bool {
     if tracks.is_empty() {
-        return;
+        return false;
     }
-    if shuffle {
+    let queue = if shuffle {
         let seed = js_sys::Date::now() as u64;
-        engine.play_now(shuffled_tracks(&tracks, seed), 0);
+        shuffled_tracks(&tracks, seed)
     } else {
-        engine.play_now(tracks, 0);
+        tracks
+    };
+    match intent {
+        Some(intent) => engine.play_now_if_current(intent, queue, 0),
+        None => engine.play_now(queue, 0),
     }
 }
 
-/// Loads an album and plays it, optionally shuffled.
+/// Loads an album and plays it, optionally shuffled. The play
+/// intent is taken at click time, before the detail request runs.
 pub fn play_album(
     service: Rc<crate::services::MusicService>,
     engine: Rc<super::player::engine::MusicPlayerEngine>,
     album_id: String,
     shuffle: bool,
 ) {
+    let intent = engine.begin_play_intent();
     spawn_local(async move {
         if let Ok(Some(detail)) = service.get_album(&album_id).await {
-            play_list(&engine, detail.tracks.clone(), shuffle);
+            play_list_if_current(&engine, Some(intent), detail.tracks.clone(), shuffle);
         }
     });
 }
@@ -258,9 +285,10 @@ pub fn play_artist(
     artist_id: String,
     shuffle: bool,
 ) {
+    let intent = engine.begin_play_intent();
     spawn_local(async move {
         if let Ok(Some(detail)) = service.get_artist(&artist_id, 0, 10).await {
-            play_list(&engine, detail.top_tracks.clone(), shuffle);
+            play_list_if_current(&engine, Some(intent), detail.top_tracks.clone(), shuffle);
         }
     });
 }

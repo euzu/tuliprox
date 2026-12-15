@@ -71,7 +71,9 @@ pub fn TrackTile(props: &TrackTileProps) -> Html {
         let engine = engine.clone();
         let play_tracks = props.play_tracks.clone();
         let play_index = props.play_index;
-        Callback::from(move |_: String| engine.play_now((*play_tracks).clone(), play_index))
+        Callback::from(move |_: String| {
+            engine.play_now((*play_tracks).clone(), play_index);
+        })
     };
     let play_cover = {
         let play = play.clone();

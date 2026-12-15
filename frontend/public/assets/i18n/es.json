@@ -2937,6 +2937,7 @@
     "MUSIC_PREVIOUS_TRACK": "Pista anterior",
     "MUSIC_NEXT_TRACK": "Pista siguiente",
     "MUSIC_QUEUE": "Cola",
+    "MUSIC_QUEUE_LIMIT": "La cola admite como máximo 5.000 canciones.",
     "MUSIC_QUEUE_EMPTY": "La cola está vacía.",
     "MUSIC_VOLUME": "Volumen",
     "MUSIC_MUTE": "Silenciar",
