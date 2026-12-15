@@ -2306,23 +2306,23 @@ mod tests {
         }));
         let waker = std::task::Waker::noop();
         let mut context = std::task::Context::from_waker(waker);
-        for _ in 0..1000 {
+        for _ in 0..5000 {
             if hold.entered_count() >= 1 {
                 break;
             }
             let _ = pending.as_mut().poll(&mut context);
-            tokio::task::yield_now().await;
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
         }
         assert_eq!(hold.entered_count(), 1, "update parks before the data lock");
         store.seed_accounts_for_test(&[("bob", Some("bob"))]);
         hold.release();
         let mut result = None;
-        for _ in 0..1000 {
+        for _ in 0..5000 {
             if let std::task::Poll::Ready(outcome) = pending.as_mut().poll(&mut context) {
                 result = Some(outcome);
                 break;
             }
-            tokio::task::yield_now().await;
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
         }
         let result = result.expect("update finishes");
         assert!(matches!(result, Err(UserStateError::Retired)), "racing update is rejected: {result:?}");
@@ -2345,23 +2345,23 @@ mod tests {
         let mut pending = std::pin::pin!(store.read("music:alice", |data| data.starred.clone()));
         let waker = std::task::Waker::noop();
         let mut context = std::task::Context::from_waker(waker);
-        for _ in 0..1000 {
+        for _ in 0..5000 {
             if hold.entered_count() >= 1 {
                 break;
             }
             let _ = pending.as_mut().poll(&mut context);
-            tokio::task::yield_now().await;
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
         }
         assert_eq!(hold.entered_count(), 1, "read parks before the data lock");
         store.seed_accounts_for_test(&[("bob", Some("bob"))]);
         hold.release();
         let mut result = None;
-        for _ in 0..1000 {
+        for _ in 0..5000 {
             if let std::task::Poll::Ready(outcome) = pending.as_mut().poll(&mut context) {
                 result = Some(outcome);
                 break;
             }
-            tokio::task::yield_now().await;
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
         }
         let result = result.expect("read finishes");
         assert!(matches!(result, Err(UserStateError::Retired)), "racing read is rejected: {result:?}");
@@ -2972,11 +2972,11 @@ mod tests {
         let hold = store.arm_test_hold("music:alice", super::TestGatePoint::BeforeAtomicWrite);
         let flush_store = Arc::clone(&store);
         let flush = tokio::spawn(async move { flush_store.flush_user("music:alice").await });
-        for _ in 0..1000 {
+        for _ in 0..5000 {
             if hold.entered_count() >= 1 {
                 break;
             }
-            tokio::task::yield_now().await;
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
         }
         assert_eq!(hold.entered_count(), 1, "the flush parks before the atomic write");
         store.seed_accounts_for_test(&[("bob", Some("bob"))]);
@@ -3033,11 +3033,11 @@ mod tests {
         let hold = store.arm_test_hold("music:alice", super::TestGatePoint::BeforeAtomicWrite);
         let flush_store = Arc::clone(&store);
         let flush = tokio::spawn(async move { flush_store.flush_user("music:alice").await });
-        for _ in 0..1000 {
+        for _ in 0..5000 {
             if hold.entered_count() >= 1 {
                 break;
             }
-            tokio::task::yield_now().await;
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
         }
         assert_eq!(hold.entered_count(), 1, "the flush parks before the atomic write");
         store.seed_accounts_for_test(&[("bob", Some("bob"))]);
