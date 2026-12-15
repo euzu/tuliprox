@@ -201,12 +201,10 @@ pub fn parse_embed_page(html: &str) -> Result<SpotifyCollection, EmbedError> {
         .unwrap_or("")
         .to_string();
     let kind = entity_kind(entity);
-    let track_list = entity
-        .get("trackList")
-        .or_else(|| entity.get("tracks"))
-        .and_then(Value::as_array)
-        .map_or_else(Vec::new, |list| list.iter().filter_map(parse_track).collect());
-    let truncated = track_list.len() >= EMBED_TRACK_CAP;
+    let raw_tracks = entity.get("trackList").or_else(|| entity.get("tracks")).ok_or(EmbedError::SchemaChanged)?;
+    let raw_list = raw_tracks.as_array().ok_or(EmbedError::SchemaChanged)?;
+    let truncated = raw_list.len() >= EMBED_TRACK_CAP;
+    let track_list = raw_list.iter().filter_map(parse_track).collect();
     Ok(SpotifyCollection { name, kind, tracks: track_list, truncated })
 }
 
@@ -412,6 +410,43 @@ mod tests {
         let under = parse_embed_page(&synthetic_page(99)).unwrap();
         assert_eq!(under.tracks.len(), 99);
         assert!(!under.truncated);
+    }
+
+    #[test]
+    fn missing_or_mistyped_track_array_is_schema_changed() {
+        let missing = r#"<script id="__NEXT_DATA__" type="application/json">{"props":{"pageProps":{"state":{"data":{"entity":{"name":"No Tracks","type":"playlist"}}}}}}</script>"#;
+        assert_eq!(parse_embed_page(missing), Err(EmbedError::SchemaChanged));
+        let mistyped = r#"<script id="__NEXT_DATA__" type="application/json">{"props":{"pageProps":{"state":{"data":{"entity":{"name":"Bad","type":"playlist","trackList":"nope"}}}}}}</script>"#;
+        assert_eq!(parse_embed_page(mistyped), Err(EmbedError::SchemaChanged));
+        let mistyped_tracks = r#"<script id="__NEXT_DATA__" type="application/json">{"props":{"pageProps":{"state":{"data":{"entity":{"name":"Bad","type":"album","tracks":42}}}}}}</script>"#;
+        assert_eq!(parse_embed_page(mistyped_tracks), Err(EmbedError::SchemaChanged));
+        let empty = r#"<script id="__NEXT_DATA__" type="application/json">{"props":{"pageProps":{"state":{"data":{"entity":{"name":"Empty","type":"playlist","trackList":[]}}}}}}</script>"#;
+        let collection = parse_embed_page(empty).unwrap();
+        assert_eq!(collection.name, "Empty");
+        assert_eq!(collection.tracks.len(), 0);
+        assert!(!collection.truncated);
+    }
+
+    #[test]
+    fn truncation_counts_raw_rows_before_filtering() {
+        let mut tracks = String::new();
+        for index in 0..100 {
+            if index > 0 {
+                tracks.push(',');
+            }
+            if index == 99 {
+                let _ = write!(tracks, r#"{{"subtitle":"No Title","duration":200000}}"#);
+            } else {
+                let _ =
+                    write!(tracks, r#"{{"title":"Track {index}","subtitle":"Synthetic Artist","duration":200000}}"#);
+            }
+        }
+        let page = format!(
+            r#"<script id="__NEXT_DATA__" type="application/json">{{"props":{{"pageProps":{{"state":{{"data":{{"entity":{{"name":"Synthetic","type":"playlist","trackList":[{tracks}]}}}}}}}}}}}}</script>"#
+        );
+        let collection = parse_embed_page(&page).unwrap();
+        assert_eq!(collection.tracks.len(), 99);
+        assert!(collection.truncated);
     }
 
     #[test]

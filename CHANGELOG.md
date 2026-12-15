@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- **Spotify import and the music media API keep their data and keys straight.** An imported track now counts as
+  found only when a listed artist matches the catalog artist (or the source lists no artist), mixed-script titles
+  stay distinct, an embed page without a track list answers `schema_changed` instead of clearing a playlist, and
+  the truncation warning counts the raw embed rows. Stream and cover URLs keep a configured `web_ui.path` prefix,
+  media tokens stop working when the account moves to a new music key, stream answers keep the Subsonic cache
+  policy, recent plays order by play time, and removing a visible playlist track keeps the entries the user
+  cannot currently see.
+
 - **The music UI uses the shared components for its sections and buttons.** The found and missing lists in the
   Spotify import dialog now sit in collapsible panels that start expanded, and the player bar cover and the
   now playing tabs render through the shared image button component. Titles, content and look stay the same.

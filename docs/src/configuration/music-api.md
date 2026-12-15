@@ -470,6 +470,10 @@ number answers 400, a larger limit clamps to 500) and answer `{ "items": [...], 
 | `GET /api/v1/me/music/lyrics/{track_id}` | Synced lines when a timed `.lrc` sidecar exists, else plain lines | - |
 | `POST /api/v1/me/music/import/spotify` | Import a public Spotify playlist or album into a playlist of the user | - |
 
+Stream and cover URLs keep a configured `web_ui.path` prefix (for example `/me/musicbox/api/v1/music/...`), also
+when the prefix itself contains `/me/music`. Updating a playlist with `track_ids` replaces the visible tracks and
+keeps the stored entries the user cannot currently see in place.
+
 Home ranking reads the recorded play history: quick picks weight each play with a two-week half-life, listen again
 follows the most recent plays album by album, forgotten favourites are starred or often played tracks idle for
 60 days, and recently added follows the catalog add time. Errors answer `{ "error": "<code>" }` with 400 for bad
@@ -486,7 +490,11 @@ longer source answers with `truncated: true` and only the first 100 tracks are c
 
 Every source track is matched against the tracks visible to the user (the user's own target catalog): the cleaned
 title must match and one of the listed artists must match the track or album artist, with the duration as a
-tie-breaker. Tracks outside the user's target never match. The answer carries `name`, `kind` (`playlist` or
+tie-breaker. A track whose listed artists do not match stays missing and is never saved under a different artist;
+only a source track without usable artist names can fall back to a unique exact title within two seconds of
+duration. An embed page without a track list answers `schema_changed` instead of importing an empty playlist, and
+`truncated` counts the raw embed rows, so an untitled row at the cap still warns that later tracks may be missing.
+Tracks outside the user's target never match. The answer carries `name`, `kind` (`playlist` or
 `album`), `total`, `found`, `truncated` and `playlist_id`, plus `matched` (the catalog track DTO with its source
 `index`) and `missing` (source `index`, title, artists and duration) in source order; a track matched twice stays
 twice.

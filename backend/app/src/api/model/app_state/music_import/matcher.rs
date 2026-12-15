@@ -1,8 +1,8 @@
 //! Title and artist normalization plus deterministic catalog
 //! matching for imported tracks. The index is built once over the
 //! visible catalog; each lookup then scores exact title hits first,
-//! fuzzy title hits second, and a unique exact hit with no artist
-//! match last.
+//! fuzzy title hits second, and a unique exact hit without source
+//! artists last.
 
 use super::spotify::SpotifyTrack;
 use std::collections::HashMap;
@@ -116,7 +116,7 @@ impl MatchIndex {
                 }
             }
         }
-        if best.is_none() {
+        if best.is_none() && artists.is_empty() {
             best = fallback_match(self, &norm_title, spotify_secs);
         }
         best.filter(|candidate| candidate.score >= MATCH_THRESHOLD)
@@ -232,6 +232,8 @@ fn fold_to_ascii(input: &str) -> String {
                     folded.push(folded_ch.to_ascii_lowercase());
                 }
             }
+        } else if ch.is_alphabetic() && !is_combining_mark(ch) {
+            folded.push(ch);
         } else if !is_combining_mark(ch) {
             folded.push(' ');
         }
@@ -442,11 +444,24 @@ mod tests {
     }
 
     #[test]
-    fn fallback_unique_within_two_seconds() {
+    fn artist_mismatch_has_no_fallback_match() {
         let index = MatchIndex::build(&[catalog("t1", "Song", "Other Artist", "Other Artist", Some(200))]);
-        let found = index.best_match(&spotify("Song", &["Different Artist"], Some(201_000))).unwrap();
-        assert_eq!(found.id, "t1");
-        assert_eq!((found.score * 1000.0).round(), 650.0);
+        assert_eq!(index.best_match(&spotify("Song", &["Different Artist"], Some(201_000))), None);
+    }
+
+    #[test]
+    fn mixed_script_titles_stay_distinct() {
+        assert_eq!(normalize_title("\u{6771}\u{4eac} 2024"), "\u{6771}\u{4eac} 2024");
+        assert_eq!(normalize_title("\u{5927}\u{962a} 2024"), "\u{5927}\u{962a} 2024");
+        assert_ne!(normalize_title("\u{6771}\u{4eac} 2024"), normalize_title("\u{5927}\u{962a} 2024"));
+        assert_eq!(normalize_artist("The \u{6771}\u{4eac} Band"), "\u{6771}\u{4eac} band");
+        let index =
+            MatchIndex::build(&[catalog("osaka", "\u{5927}\u{962a} 2024", "Same Artist", "Same Artist", Some(200))]);
+        assert_eq!(index.best_match(&spotify("\u{6771}\u{4eac} 2024", &["Same Artist"], Some(200_000))), None);
+        assert_eq!(
+            matched_id(&index, &spotify("\u{5927}\u{962a} 2024", &["Same Artist"], Some(200_000))),
+            Some("osaka".to_string())
+        );
     }
 
     #[test]

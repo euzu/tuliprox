@@ -224,12 +224,13 @@ async fn load_data(state: &AppState, access: &MusicAccess) -> Result<UserStateDa
 
 fn forbidden() -> Response { error_response(StatusCode::FORBIDDEN, "forbidden") }
 
-/// The media base path of one request: the part before `/me/music`
-/// in the request path plus `/music`, so minted URLs keep the
-/// server base path (for example a configured `web_ui.path`).
+/// The media base path of one request: the part before
+/// `/api/v1/me/music` in the request path plus `/api/v1/music`, so
+/// minted URLs keep the server base path (for example a configured
+/// `web_ui.path` that itself contains `/me/music`).
 fn media_base_from_path(path: &str) -> String {
-    match path.find("/me/music") {
-        Some(pos) => format!("{}/music", &path[..pos]),
+    match path.rfind("/api/v1/me/music") {
+        Some(pos) => format!("{}/api/v1/music", &path[..pos]),
         None => "/api/v1/music".to_string(),
     }
 }
@@ -1328,6 +1329,54 @@ async fn post_playlist(
     (StatusCode::CREATED, Json(dto)).into_response()
 }
 
+/// The stored entries of one playlist update: the submitted
+/// visible list in its order, with the hidden entries of the
+/// stored list kept behind their nearest surviving visible
+/// predecessor (at the front when none survives). Hidden entries
+/// were never shown, so an update of the visible tracks cannot
+/// remove them by accident.
+fn preserved_playlist_entries(old: &[String], submitted: &[String], is_visible: impl Fn(&str) -> bool) -> Vec<String> {
+    let mut result: Vec<String> = submitted.to_vec();
+    let mut leading = 0_usize;
+    for (position, entry) in old.iter().enumerate() {
+        if is_visible(entry) {
+            continue;
+        }
+        let mut insert_at = leading;
+        let mut anchored = false;
+        for anchor_pos in (0..position).rev() {
+            if !is_visible(&old[anchor_pos]) {
+                continue;
+            }
+            let rank = old[..=anchor_pos].iter().filter(|candidate| *candidate == &old[anchor_pos]).count();
+            let mut seen = 0_usize;
+            let mut found_at = None;
+            for (index, candidate) in result.iter().enumerate() {
+                if candidate == &old[anchor_pos] {
+                    seen += 1;
+                    if seen == rank {
+                        found_at = Some(index);
+                        break;
+                    }
+                }
+            }
+            if let Some(index) = found_at {
+                insert_at = index + 1;
+                while insert_at < result.len() && !is_visible(&result[insert_at]) {
+                    insert_at += 1;
+                }
+                anchored = true;
+                break;
+            }
+        }
+        result.insert(insert_at, entry.clone());
+        if !anchored {
+            leading += 1;
+        }
+    }
+    result
+}
+
 async fn put_playlist(
     State(state): State<Arc<AppState>>,
     api_user: ApiUserContext,
@@ -1362,9 +1411,11 @@ async fn put_playlist(
     let entries = body.track_ids;
     let now = now_ms();
     let playlist_id = id.clone();
+    let view = Arc::clone(&access.view);
     let result = state
         .subsonic_users
         .update_if_epoch(&access.key, access.epoch, |data| {
+            let view = &view;
             let playlist = data
                 .playlists
                 .iter_mut()
@@ -1377,7 +1428,10 @@ async fn put_playlist(
                 playlist.public = public;
             }
             if let Some(entries) = &entries {
-                playlist.entries.clone_from(entries);
+                let merged =
+                    preserved_playlist_entries(&playlist.entries, entries, |track_id| view.track_visible(track_id));
+                ensure_playlist_entries(merged.len())?;
+                playlist.entries = merged;
             }
             playlist.changed_ms = now;
             Ok(playlist.clone())
@@ -1886,6 +1940,9 @@ async fn resolve_media_user(
     let Some((credentials, target)) = state.app_config.get_target_for_username(&username) else {
         return Err(media_error(StatusCode::FORBIDDEN, "forbidden"));
     };
+    if credentials.music_state_key().as_ref() != Some(&key) {
+        return Err(media_error(StatusCode::FORBIDDEN, "forbidden"));
+    }
     // The token proved the subject; the account itself must still
     // be allowed, with the same checks the Subsonic stream uses.
     if credentials.permission_denied(&state.app_config) || !credentials.player_features.music {
@@ -1991,12 +2048,21 @@ async fn media_stream(state: Arc<AppState>, req: Request<Body>) -> Response {
     let request = media_request(state, resolved, params, headers, fingerprint, method);
     match media::stream_with_transcoding_enabled(request, transcoding_enabled).await {
         Ok(mut response) => {
-            let headers = response.headers_mut();
-            headers.insert(header::REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
-            headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("private"));
+            apply_stream_media_headers(&mut response);
             response
         }
         Err(err) => media_subsonic_error(err),
+    }
+}
+
+/// Media headers of one stream answer: no referrer, and the cache
+/// policy of the Subsonic media handler kept as it stands unless
+/// the answer carries none.
+fn apply_stream_media_headers(response: &mut Response) {
+    let headers = response.headers_mut();
+    headers.insert(header::REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
+    if !headers.contains_key(header::CACHE_CONTROL) {
+        headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("private"));
     }
 }
 
@@ -3122,14 +3188,18 @@ mod tests {
         let (status, headers, bytes) = call_media(&env.state, &url, &[]).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(bytes, MEDIA_SONG_BYTES);
-        assert_eq!(header_text(&headers, "cache-control").as_deref(), Some("private"));
+        assert_eq!(header_text(&headers, "cache-control").as_deref(), Some("private, no-cache"));
         assert_eq!(header_text(&headers, "referrer-policy").as_deref(), Some("no-referrer"));
 
         let (status, headers, bytes) = call_media(&env.state, &url, &[("range", "bytes=0-9")]).await;
         assert_eq!(status, StatusCode::PARTIAL_CONTENT);
         assert_eq!(header_text(&headers, "content-range").as_deref(), Some("bytes 0-9/20"));
         assert_eq!(bytes, b"0123456789");
-        assert_eq!(header_text(&headers, "cache-control").as_deref(), Some("private"), "range keeps the header");
+        assert_eq!(
+            header_text(&headers, "cache-control").as_deref(),
+            Some("private, no-cache"),
+            "range keeps the header"
+        );
 
         for (uri, code) in [
             ("/api/v1/me/music/tracks/tr-nope/stream-url".to_string(), "not_found"),
@@ -3320,7 +3390,7 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         assert_eq!(header_text(&headers, "content-type").as_deref(), Some("audio/mpeg"));
         assert_eq!(header_text(&headers, "accept-ranges").as_deref(), Some("none"));
-        assert_eq!(header_text(&headers, "cache-control").as_deref(), Some("private"));
+        assert_eq!(header_text(&headers, "cache-control").as_deref(), Some("private, no-cache"));
         assert_eq!(header_text(&headers, "referrer-policy").as_deref(), Some("no-referrer"));
         assert!(body.len() > 1000, "transcoded body streams: {} bytes", body.len());
         let is_mp3 = body.starts_with(b"ID3") || (body.len() >= 2 && body[0] == 0xFF && body[1] & 0xE0 == 0xE0);
@@ -3657,7 +3727,11 @@ mod tests {
         assert_eq!(status, StatusCode::OK, "{body}");
         let after = env.state.subsonic_users.snapshot("music:alice-id").await.expect("snapshot");
         assert_eq!(after.recent_plays.len(), recent_before + 1, "scrobble appends exactly one play");
-        assert_eq!(after.recent_plays.last(), Some(&(ids.alpha.clone(), 5000)));
+        assert_eq!(
+            after.recent_plays.first(),
+            Some(&(ids.alpha.clone(), 5000)),
+            "a backdated play sorts by its time, not its arrival"
+        );
         let (_, songs) = get(&env.state, &env.alice, "/api/v1/me/music/songs").await;
         assert_eq!(alpha_play_count(&songs), 5, "scrobble counts one play");
 
@@ -3686,6 +3760,201 @@ mod tests {
         assert_eq!(status, StatusCode::NO_CONTENT);
         let (status, body) = get(&env.state, &env.alice, &format!("/api/v1/me/music/playlists/{playlist_id}")).await;
         assert_eq!(status, StatusCode::NOT_FOUND, "deleted playlist: {body}");
+    }
+
+    #[test]
+    fn media_base_keeps_the_configured_prefix() {
+        assert_eq!(media_base_from_path("/api/v1/me/music/albums"), "/api/v1/music");
+        assert_eq!(media_base_from_path("/api/v1/me/music/tracks/t1/stream-url"), "/api/v1/music");
+        assert_eq!(media_base_from_path("/me/musicbox/api/v1/me/music/albums"), "/me/musicbox/api/v1/music");
+        assert_eq!(
+            media_base_from_path("/me/musicbox/api/v1/me/music/tracks/t1/stream-url"),
+            "/me/musicbox/api/v1/music"
+        );
+        assert_eq!(media_base_from_path("/me/music/api/v1/me/music/albums"), "/me/music/api/v1/music");
+        assert_eq!(media_base_from_path("/other"), "/api/v1/music");
+    }
+
+    #[tokio::test]
+    async fn prefixed_mount_mints_stream_and_cover_urls_under_the_prefix() {
+        let env = setup_env().await;
+        let prefixed = axum::Router::new()
+            .merge(crate::api::endpoints::me_player_api::me_player_api_register("/me/musicbox"))
+            .nest("/me/musicbox/api/v1", music_media_api_register(axum::Router::new()))
+            .layer(axum::extract::connect_info::MockConnectInfo(SocketAddr::from(([127, 0, 0, 1], 12345))))
+            .with_state(Arc::clone(&env.state));
+        let call = |uri: String, token: String, body: Option<serde_json::Value>| {
+            let prefixed = prefixed.clone();
+            async move {
+                let mut builder =
+                    Request::builder().method("GET").uri(uri).header("Authorization", format!("Bearer {token}"));
+                if body.is_some() {
+                    builder = builder.header("Content-Type", "application/json");
+                }
+                let request = builder
+                    .body(body.map_or_else(Body::empty, |value| Body::from(value.to_string())))
+                    .expect("request builds");
+                let response = prefixed.oneshot(request).await.expect("router answers");
+                let status = response.status();
+                let bytes = to_bytes(response.into_body(), 10_000_000).await.expect("body reads");
+                let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null);
+                (status, value)
+            }
+        };
+        let (status, body) = call(
+            format!("/me/musicbox/api/v1/me/music/tracks/{}/stream-url", env.ids.abbey_one),
+            env.alice.clone(),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let stream_url = body["url"].as_str().expect("stream url").to_string();
+        assert!(
+            stream_url.starts_with(&format!("/me/musicbox/api/v1/music/stream/{}", env.ids.abbey_one)),
+            "stream url keeps the prefix: {stream_url}"
+        );
+        let (status, body) = call("/me/musicbox/api/v1/me/music/songs".to_string(), env.alice.clone(), None).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let cover_url = body["items"][0]["cover_url"].as_str().expect("cover url").to_string();
+        assert!(
+            cover_url.starts_with(&format!("/me/musicbox/api/v1/music/cover/{}", env.ids.abbey_album)),
+            "cover url keeps the prefix: {cover_url}"
+        );
+    }
+
+    #[tokio::test]
+    async fn media_token_rejected_when_credentials_moved_to_a_new_key_before_handle_sync() {
+        let env = setup_env().await;
+        write_media_files(&env);
+        write_cover_file(&env);
+        let id = &env.ids.abbey_one;
+        let handle = subject_handle("music:alice-id");
+        let stream_uri =
+            format!("/api/v1/music/stream/{id}?s={handle}&token={}", stream_token(&env, "music:alice-id", id));
+        let (status, _, _) = call_media(&env.state, &stream_uri, &[]).await;
+        assert_eq!(status, StatusCode::OK, "unchanged key serves");
+        let dto = ApiProxyConfigDto {
+            user: vec![
+                TargetUserDto {
+                    target: "main".to_string(),
+                    credentials: vec![
+                        music_user("alice", true, Some("alice-id2")),
+                        music_user("carol", false, Some("carol-id")),
+                        music_user("eve", true, None),
+                    ],
+                },
+                TargetUserDto {
+                    target: "other".to_string(),
+                    credentials: vec![music_user("mallory", true, Some("mallory-id"))],
+                },
+                TargetUserDto {
+                    target: "empty".to_string(),
+                    credentials: vec![music_user("nora", true, Some("nora-id"))],
+                },
+            ],
+            ..Default::default()
+        };
+        let mut api_proxy = ApiProxyConfig::from(&dto);
+        for target_user in &mut api_proxy.user {
+            for credentials in &mut target_user.credentials {
+                Arc::make_mut(credentials).resolve_plan(&std::collections::HashMap::new());
+            }
+        }
+        // The config reload publishes credentials before the handle
+        // map moves: no seed sync here, so the old handle still
+        // resolves while the username already carries the new key.
+        env.state.app_config.set_api_proxy(api_proxy).expect("api proxy stays valid");
+        let (status, _, bytes) = call_media(&env.state, &stream_uri, &[]).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "stream under the moved key");
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&bytes).expect("error json"),
+            serde_json::json!({ "error": "forbidden" })
+        );
+        let cover_token = create_cover_access_token(
+            &env.state.app_config.access_token_secret,
+            "music:alice-id",
+            &env.ids.abbey_album,
+        );
+        let (status, _, _) = call_media(
+            &env.state,
+            &format!("/api/v1/music/cover/{}?s={handle}&token={cover_token}", env.ids.abbey_album),
+            &[],
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "cover under the moved key");
+    }
+
+    #[tokio::test]
+    async fn playlist_update_preserves_hidden_entries() {
+        let env = setup_env().await;
+        let ids = &env.ids;
+        let (status, body) = call_jwt(
+            &env.state,
+            &env.alice,
+            "PUT",
+            "/api/v1/me/music/playlists/pl-mine",
+            Some(serde_json::json!({ "track_ids": [ids.abbey_one] })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(titles(body["tracks"].as_array().expect("tracks")), vec!["Abbey One"]);
+        let snapshot = env.state.subsonic_users.snapshot("music:alice-id").await.expect("snapshot");
+        let playlist = snapshot.playlists.iter().find(|playlist| playlist.id == "pl-mine").expect("playlist");
+        assert_eq!(playlist.entries, vec![ids.abbey_one.clone(), ids.other.clone()]);
+        let (status, body) = call_jwt(
+            &env.state,
+            &env.alice,
+            "PUT",
+            "/api/v1/me/music/playlists/pl-mine",
+            Some(serde_json::json!({ "track_ids": [] })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let snapshot = env.state.subsonic_users.snapshot("music:alice-id").await.expect("snapshot");
+        let playlist = snapshot.playlists.iter().find(|playlist| playlist.id == "pl-mine").expect("playlist");
+        assert_eq!(playlist.entries, vec![ids.other.clone()]);
+    }
+
+    #[test]
+    fn preserved_entries_keep_hidden_tracks_behind_surviving_neighbours() {
+        let ids = |values: &[&str]| values.iter().map(ToString::to_string).collect::<Vec<String>>();
+        let visible = |id: &str| id != "hidden" && id != "hidden-two";
+        assert_eq!(
+            preserved_playlist_entries(&ids(&["a", "hidden", "c"]), &ids(&["a"]), visible),
+            ids(&["a", "hidden"])
+        );
+        assert_eq!(
+            preserved_playlist_entries(&ids(&["a", "hidden", "c"]), &ids(&["c", "a"]), visible),
+            ids(&["c", "a", "hidden"])
+        );
+        assert_eq!(preserved_playlist_entries(&ids(&["a", "hidden", "c"]), &ids(&[]), visible), ids(&["hidden"]));
+        assert_eq!(preserved_playlist_entries(&ids(&["hidden", "a"]), &ids(&["a"]), visible), ids(&["hidden", "a"]));
+        assert_eq!(
+            preserved_playlist_entries(&ids(&["a", "hidden", "hidden-two", "c"]), &ids(&["a", "c"]), visible),
+            ids(&["a", "hidden", "hidden-two", "c"])
+        );
+        assert_eq!(
+            preserved_playlist_entries(&ids(&["a", "hidden", "a"]), &ids(&["a"]), visible),
+            ids(&["a", "hidden"])
+        );
+    }
+
+    #[test]
+    fn stream_media_headers_keep_the_downstream_cache_policy() {
+        let mut ranged = Response::new(Body::empty());
+        ranged.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("private, no-cache"));
+        apply_stream_media_headers(&mut ranged);
+        assert_eq!(header_text(ranged.headers(), "cache-control").as_deref(), Some("private, no-cache"));
+        assert_eq!(header_text(ranged.headers(), "referrer-policy").as_deref(), Some("no-referrer"));
+        let mut busy = Response::new(Body::empty());
+        busy.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        busy.headers_mut().insert(header::RETRY_AFTER, HeaderValue::from_static("5"));
+        apply_stream_media_headers(&mut busy);
+        assert_eq!(header_text(busy.headers(), "cache-control").as_deref(), Some("no-store"));
+        assert_eq!(header_text(busy.headers(), "retry-after").as_deref(), Some("5"));
+        let mut bare = Response::new(Body::empty());
+        apply_stream_media_headers(&mut bare);
+        assert_eq!(header_text(bare.headers(), "cache-control").as_deref(), Some("private"));
     }
 
     #[test]

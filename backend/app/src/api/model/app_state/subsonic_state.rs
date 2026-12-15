@@ -166,9 +166,11 @@ pub struct UserStateData {
 }
 
 impl UserStateData {
-    /// Append one counted play and drop the oldest entries past the cap.
+    /// Append one counted play, keep the history ordered by play
+    /// time, and drop the oldest entries past the cap.
     pub fn record_recent_play(&mut self, track_id: &str, played_at_ms: i64) {
         self.recent_plays.push((track_id.to_string(), played_at_ms));
+        self.recent_plays.sort_by_key(|(_, played_at_ms)| *played_at_ms);
         if self.recent_plays.len() > MAX_RECENT_PLAYS {
             let excess = self.recent_plays.len() - MAX_RECENT_PLAYS;
             self.recent_plays.drain(..excess);
@@ -3122,6 +3124,23 @@ mod tests {
         data.record_recent_play("song-1", 1000);
         let encoded = serde_json::to_string(&data).expect("state json");
         assert!(encoded.contains("\"recent_plays\":[[\"song-1\",1000]]"), "compact arrays: {encoded}");
+    }
+
+    #[test]
+    fn backdated_plays_sort_by_time_before_trimming() {
+        let mut data = UserStateData::default();
+        data.record_recent_play("b", 2000);
+        data.record_recent_play("a", 1000);
+        assert_eq!(data.recent_plays, [("a".to_string(), 1000), ("b".to_string(), 2000)]);
+        let mut capped = UserStateData::default();
+        for index in 0..1500_i64 {
+            capped.record_recent_play(&format!("track-{index}"), index + 1000);
+        }
+        capped.record_recent_play("backdated", 1);
+        assert_eq!(capped.recent_plays.len(), 1500);
+        assert_eq!(capped.recent_plays.first(), Some(&("track-0".to_string(), 1000)));
+        assert_eq!(capped.recent_plays.last(), Some(&("track-1499".to_string(), 2499)));
+        assert!(!capped.recent_plays.iter().any(|(id, _)| id == "backdated"));
     }
 
     #[test]
