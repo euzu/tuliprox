@@ -439,6 +439,40 @@ answers not authorized and the log names the accounts) until the collision is fi
 rejecting duplicates. Public playlist and now-playing listings only ever show configured accounts, under their
 current username.
 
+## Web UI music JSON API
+
+The Web UI reads music through a JSON API under `/api/v1/me/music/*`, behind the same API user JWT as the rest of
+`/api/v1/me/*`. It is internal to the Web UI: it serves the same per-target catalog and per-user state as `/rest`,
+with the same visibility rules, and answers JSON only. DTOs carry ids and metadata but no media URLs yet; tracks
+carry a `cover_id` (the album id when the album has a cover) instead of a cover URL.
+
+`GET /api/v1/me/capabilities` reports `music: true` only when the `music` player feature is on, the account carries
+a `music_id`, and the user's target has a visible music catalog. Without a music id or a catalog the music routes
+answer 404 with `{ "error": "music_not_available" }`.
+
+Lists are server-paged with `offset` (default 0) and `limit` (default 50, maximum 500; a limit of 0 or a malformed
+number answers 400, a larger limit clamps to 500) and answer `{ "items": [...], "total": <count before paging> }`:
+
+| Route | Content | Sorts |
+| :--- | :--- | :--- |
+| `GET /api/v1/me/music/home` | Quick picks, listen again, forgotten favourites, recently added, top genres in one call | - |
+| `GET /api/v1/me/music/albums` | Albums of the target | `name` (default), `artist`, `year`, `recent`, `frequent`, `random` |
+| `GET /api/v1/me/music/albums/{id}` | Album with its visible tracks | - |
+| `GET /api/v1/me/music/artists` | Top-level artists of the target | - |
+| `GET /api/v1/me/music/artists/{id}` | Artist with its albums and top tracks from the user's plays | - |
+| `GET /api/v1/me/music/songs` | Tracks of the target | `title` (default), `artist`, `recent` |
+| `GET /api/v1/me/music/genres` | Genres with counts from visible tracks and albums | - |
+| `GET /api/v1/me/music/genres/{name}` | Genre with one page of its albums and songs | - |
+| `GET /api/v1/me/music/playlists` | Own playlists plus public playlists of other users | - |
+| `GET /api/v1/me/music/playlists/{id}` | Playlist with its visible tracks | - |
+| `GET /api/v1/me/music/search?q=` | Songs, albums and artists per section, each section one page | - |
+| `GET /api/v1/me/music/lyrics/{track_id}` | Synced lines when a timed `.lrc` sidecar exists, else plain lines | - |
+
+Home ranking reads the recorded play history: quick picks weight each play with a two-week half-life, listen again
+follows the most recent plays album by album, forgotten favourites are starred or often played tracks idle for
+60 days, and recently added follows the catalog add time. Errors answer `{ "error": "<code>" }` with 400 for bad
+parameters and 404 for unknown ids and ids outside the user's target, like the rest of the music API.
+
 ## Scrobbling
 
 A scrobble submission also records the play count and, when forwarding is enabled, hands the play to a background

@@ -171,7 +171,7 @@ async fn read_capped(file: &tokio::fs::File) -> Option<String> {
 /// it passes the same scan root check as a stream file and reads
 /// through the checked handle; a sidecar outside the roots reads
 /// as no lyrics.
-async fn sidecar_lrc(state: &Arc<AppState>, track: &MusicTrack) -> Option<ParsedLrc> {
+pub(crate) async fn sidecar_lrc(state: &Arc<AppState>, track: &MusicTrack) -> Option<ParsedLrc> {
     let path = track.lyrics_path.as_ref()?;
     let checked = checked_track_file(state, path.as_ref()).await?;
     let text = read_capped(&checked.file).await?;

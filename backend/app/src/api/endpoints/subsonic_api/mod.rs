@@ -13,14 +13,14 @@
 //! return a raw `Response` through `raw_handler` instead.
 
 mod auth;
-mod browsing;
-mod lyrics;
+pub(super) mod browsing;
+pub(super) mod lyrics;
 mod media;
-mod model;
+pub(super) mod model;
 mod params;
 mod response;
 mod system;
-mod user;
+pub(super) mod user;
 
 use crate::{api::model::AppState, auth::Fingerprint};
 use auth::{authenticate, AuthKind, SubsonicUser};

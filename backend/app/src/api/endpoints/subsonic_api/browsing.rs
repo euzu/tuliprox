@@ -397,7 +397,7 @@ struct AlbumList2Body {
 
 /// Album list kinds that sort by the requesting user state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum UserAlbumList {
+pub(crate) enum UserAlbumList {
     Frequent,
     Recent,
     Starred,
@@ -461,17 +461,16 @@ fn album_list_request(req: &SubsonicRequest) -> SubsonicResult<AlbumListRequest<
 /// count, recent by latest play, starred by star date and highest by
 /// rating, each descending with the visible album sort name as
 /// tie-break.
-fn user_album_list(
-    req: &SubsonicRequest,
+pub(crate) fn user_album_list(
+    view: &crate::api::model::MusicView,
+    index: &tuliprox_library::library::MusicIndex,
     data: &UserStateData,
     kind: UserAlbumList,
     folder_id: Option<u32>,
-    offset: usize,
-    size: usize,
 ) -> Vec<usize> {
     let mut scored: Vec<(usize, i64)> = Vec::new();
-    for album_index in req.view.visible_album_indices().iter().copied() {
-        let Some(album) = req.view.album_by_index(album_index) else { continue };
+    for album_index in view.visible_album_indices().iter().copied() {
+        let Some(album) = view.album_by_index(album_index) else { continue };
         if folder_id.is_some_and(|wanted| !album.in_music_folder(wanted)) {
             continue;
         }
@@ -480,7 +479,7 @@ fn user_album_list(
                 let mut count: u64 = 0;
                 let mut last_ms: i64 = 0;
                 for track_id in &album.track_ids {
-                    if let Some(track) = req.index.tracks().get(*track_id) {
+                    if let Some(track) = index.tracks().get(*track_id) {
                         if let Some(stat) = data.plays.get(track.id.as_ref()) {
                             count = count.saturating_add(stat.count);
                             last_ms = last_ms.max(stat.last_ms);
@@ -502,18 +501,18 @@ fn user_album_list(
     }
     scored.sort_by(|a, b| {
         b.1.cmp(&a.1).then_with(|| {
-            let sort_name = |idx: usize| req.view.album_by_index(idx).map_or("", |album| album.sort_name.as_ref());
+            let sort_name = |idx: usize| view.album_by_index(idx).map_or("", |album| album.sort_name.as_ref());
             sort_name(a.0).cmp(sort_name(b.0))
         })
     });
-    scored.into_iter().map(|(album_index, _)| album_index).skip(offset).take(size).collect()
+    scored.into_iter().map(|(album_index, _)| album_index).collect()
 }
 
 fn album_list_indices(req: &SubsonicRequest, data: &UserStateData) -> SubsonicResult<Vec<usize>> {
     Ok(match album_list_request(req)? {
         AlbumListRequest::Index(query) => req.view.album_list(query),
         AlbumListRequest::User(kind, folder_id, offset, size) => {
-            user_album_list(req, data, kind, folder_id, offset, size)
+            user_album_list(&req.view, &req.index, data, kind, folder_id).into_iter().skip(offset).take(size).collect()
         }
     })
 }

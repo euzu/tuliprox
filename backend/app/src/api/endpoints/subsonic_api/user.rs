@@ -18,8 +18,8 @@ use super::{
 };
 use crate::api::model::{
     ensure_bookmark_room, ensure_comment_len, ensure_name_len, ensure_playlist_entries, ensure_playlist_room,
-    ensure_queue_entries, BookmarkData, MusicView, NowPlayingEntry, PlaylistData, ScrobbleEvent, UserStateData,
-    UserStateError,
+    ensure_queue_entries, AppState, BookmarkData, MusicView, NowPlayingEntry, PlaylistData, ScrobbleEvent,
+    UserStateData, UserStateError,
 };
 use serde::Serialize;
 use serde_json::Value;
@@ -97,7 +97,7 @@ fn play_count(stat_count: u64) -> Option<i64> { i64::try_from(stat_count).ok() }
 fn rating_as_f64(rating: Option<i64>) -> Option<f64> { rating.map(|value| f64::from(u8::try_from(value).unwrap_or(0))) }
 
 /// Annotations of one track for the given user state.
-pub(super) fn track_annotations(data: &UserStateData, track: &MusicTrack) -> Annotations {
+pub(crate) fn track_annotations(data: &UserStateData, track: &MusicTrack) -> Annotations {
     let id = track.id.as_ref();
     let stat = data.plays.get(id);
     let rating = data.ratings.get(id).copied();
@@ -112,7 +112,7 @@ pub(super) fn track_annotations(data: &UserStateData, track: &MusicTrack) -> Ann
 
 /// Annotations of one album. Play count sums the album tracks and the
 /// played date is their latest play.
-pub(super) fn album_annotations(data: &UserStateData, index: &MusicIndex, album: &MusicAlbum) -> Annotations {
+pub(crate) fn album_annotations(data: &UserStateData, index: &MusicIndex, album: &MusicAlbum) -> Annotations {
     let id = album.id.as_ref();
     let mut total: u64 = 0;
     let mut last_ms: Option<i64> = None;
@@ -136,7 +136,7 @@ pub(super) fn album_annotations(data: &UserStateData, index: &MusicIndex, album:
 
 /// Annotations of one artist. The average rating mirrors the own rating
 /// in this single-user view.
-pub(super) fn artist_annotations(data: &UserStateData, artist: &MusicArtist) -> Annotations {
+pub(crate) fn artist_annotations(data: &UserStateData, artist: &MusicArtist) -> Annotations {
     let id = artist.id.as_ref();
     let rating = data.ratings.get(id).copied();
     Annotations {
@@ -162,11 +162,11 @@ pub(super) fn id_annotations(data: &UserStateData, id: &str) -> Annotations {
 
 /// Track ids of the entries visible to the viewer, in order.
 /// Invisible entries stay stored; readers only skip them here.
-pub(super) fn visible_entry_ids(view: &MusicView, entries: &[String]) -> Vec<String> {
+pub(crate) fn visible_entry_ids(view: &MusicView, entries: &[String]) -> Vec<String> {
     entries.iter().filter(|id| view.track_visible(id.as_str())).cloned().collect()
 }
 
-fn visible_tracks<'a>(view: &'a MusicView, entries: &[String]) -> Vec<&'a MusicTrack> {
+pub(crate) fn visible_tracks<'a>(view: &'a MusicView, entries: &[String]) -> Vec<&'a MusicTrack> {
     visible_entry_ids(view, entries).iter().filter_map(|id| view.track_by_id(id.as_str())).collect()
 }
 
@@ -185,8 +185,8 @@ fn now_playing_expiry(started_ms: i64, duration_secs: Option<u32>) -> i64 {
     started_ms.saturating_add(after_ms)
 }
 
-async fn all_user_states(req: &SubsonicRequest) -> Vec<(String, UserStateData)> {
-    let store = &req.state.subsonic_users;
+pub(crate) async fn all_user_states(state: &AppState) -> Vec<(String, UserStateData)> {
+    let store = &state.subsonic_users;
     let mut result = Vec::new();
     let mut seen = HashSet::new();
     for name in store.usernames() {
@@ -215,16 +215,16 @@ async fn all_user_states(req: &SubsonicRequest) -> Vec<(String, UserStateData)> 
     result
 }
 
-async fn playlist_owner(req: &SubsonicRequest, playlist_id: &str) -> Option<(String, PlaylistData)> {
-    if let Some(found) = req.state.subsonic_users.find_playlist_owner(playlist_id) {
+pub(crate) async fn playlist_owner(state: &AppState, playlist_id: &str) -> Option<(String, PlaylistData)> {
+    if let Some(found) = state.subsonic_users.find_playlist_owner(playlist_id) {
         return Some(found);
     }
     // The disk fallback only serves owners whose state is not loaded.
     // A loaded owner without the playlist is authoritative: its disk
     // copy can lag the in-memory state.
-    for (owner, data) in req.state.subsonic_users.disk_snapshots_cached().await {
-        let Some(key) = req.state.subsonic_users.key_for_username(&owner) else { continue };
-        if req.state.subsonic_users.is_loaded(&key) {
+    for (owner, data) in state.subsonic_users.disk_snapshots_cached().await {
+        let Some(key) = state.subsonic_users.key_for_username(&owner) else { continue };
+        if state.subsonic_users.is_loaded(&key) {
             continue;
         }
         if let Some(playlist) = data.playlists.iter().find(|playlist| playlist.id == playlist_id) {
@@ -326,7 +326,7 @@ pub async fn get_playlists(req: SubsonicRequest) -> SubsonicResult<Value> {
     let own = own_snapshot(&req).await?;
     let mut playlists: Vec<PlaylistWire> =
         own.playlists.iter().map(|playlist| playlist_wire(&req.view, playlist, &name)).collect();
-    for (owner, data) in all_user_states(&req).await {
+    for (owner, data) in all_user_states(&req.state).await {
         if owner == name {
             continue;
         }
@@ -358,7 +358,7 @@ pub async fn get_playlist(req: SubsonicRequest) -> SubsonicResult<Value> {
     if let Some(playlist) = ann_data.playlists.iter().find(|playlist| playlist.id == id) {
         return payload(PlaylistPayload { playlist: playlist_with_songs(&req.view, playlist, &name, &ann_data) });
     }
-    if let Some((owner, playlist)) = playlist_owner(&req, id).await {
+    if let Some((owner, playlist)) = playlist_owner(&req.state, id).await {
         if playlist.public {
             return payload(PlaylistPayload { playlist: playlist_with_songs(&req.view, &playlist, &owner, &ann_data) });
         }
@@ -402,7 +402,7 @@ pub async fn create_playlist(req: SubsonicRequest) -> SubsonicResult<Value> {
         let (playlist, data) = match replaced {
             Ok(pair) => pair,
             Err(UserStateError::NotFound) => {
-                if playlist_owner(&req, &playlist_id).await.is_some() {
+                if playlist_owner(&req.state, &playlist_id).await.is_some() {
                     return Err(SubsonicError::not_authorized());
                 }
                 return Err(SubsonicError::not_found());
@@ -526,7 +526,7 @@ pub async fn update_playlist(req: SubsonicRequest) -> SubsonicResult<Value> {
     match result {
         Ok(()) => Ok(empty_value()),
         Err(UserStateError::NotFound) => {
-            if playlist_owner(&req, &playlist_id).await.is_some() {
+            if playlist_owner(&req.state, &playlist_id).await.is_some() {
                 Err(SubsonicError::not_authorized())
             } else {
                 Err(SubsonicError::not_found())
@@ -553,7 +553,7 @@ pub async fn delete_playlist(req: SubsonicRequest) -> SubsonicResult<Value> {
     if removed {
         return Ok(empty_value());
     }
-    if playlist_owner(&req, &id).await.is_some() {
+    if playlist_owner(&req.state, &id).await.is_some() {
         Err(SubsonicError::not_authorized())
     } else {
         Err(SubsonicError::not_found())

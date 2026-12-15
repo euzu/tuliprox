@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- **The Web UI can browse music over a JSON API.** New read-only routes under `/api/v1/me/music/*` (home, albums,
+  artists, songs, genres, playlists, search, lyrics) serve the user's target catalog with the same visibility
+  rules as the Subsonic API, behind the API user JWT. `capabilities.music` reports availability; a user without a
+  music id or without a target catalog gets `false` and 404 on the music routes. The home route aggregates quick
+  picks, listen again, forgotten favourites, recently added albums and top genres from the recorded play history.
+  No media URLs yet: track and album DTOs carry a `cover_id` only, and streaming, covers, write actions and the
+  Web UI pages follow in later steps.
+
 - **Music play history is kept for the upcoming Web UI home.** Counted plays now also record a bounded
   recent-plays history next to the play count; there is no user-visible endpoint for it yet.
 

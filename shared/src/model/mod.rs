@@ -26,6 +26,7 @@ mod mapping;
 mod media_properties;
 mod messaging;
 mod metadata_update_failure;
+mod music;
 pub mod notification;
 mod notification_dead_letter;
 mod pagination;
@@ -99,7 +100,7 @@ pub use self::{
     custom_video_stream_type::*, epg::*, epg_grid::*, epg_request::*, event::*, failover_group::*,
     input_refresh_policy::*, input_update_action::*, ip_check::*, item_field::*, jobs::*, joinable_stream::*,
     library_request::*, log::*, maintenance::*, mapping::*, media_properties::*, messaging::*,
-    metadata_update_failure::*, notification::*, notification_dead_letter::*, pagination::*, player_api::*,
+    metadata_update_failure::*, music::*, notification::*, notification_dead_letter::*, pagination::*, player_api::*,
     player_capabilities::*, player_event::*, playlist::*, playlist_categories::*, playlist_info_document::*,
     playlist_override::*, playlist_request::*, playlist_update_run::*, playlist_update_status::*, plugin::*,
     plugin_import_progress::*, plugin_update_event::*, plugins_dto::*, plugins_marketplace_dto::*,
