@@ -721,6 +721,27 @@ fn content_type_from_ext_maps_fragmented_mp4_extensions_case_insensitively() {
     }
 }
 
+#[test]
+fn content_type_from_ext_maps_audio_extensions() {
+    for (ext, expected) in [
+        ("mp3", "audio/mpeg"),
+        ("flac", "audio/flac"),
+        ("m4a", "audio/mp4"),
+        ("aac", "audio/aac"),
+        ("ogg", "audio/ogg"),
+        ("oga", "audio/ogg"),
+        ("opus", "audio/ogg"),
+        ("OPUS", "audio/ogg"),
+        ("wav", "audio/wav"),
+        ("wma", "audio/x-ms-wma"),
+        ("aiff", "audio/aiff"),
+        ("ape", "audio/x-ape"),
+        ("wv", "audio/x-wavpack"),
+    ] {
+        assert_eq!(super::super::content_type_from_ext(ext), expected, "{ext}");
+    }
+}
+
 #[tokio::test]
 async fn http_error_response_option_recovers_transient_statuses_in_both_request_paths(
 ) -> Result<(), Box<dyn std::error::Error>> {

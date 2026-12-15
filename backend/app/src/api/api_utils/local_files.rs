@@ -362,8 +362,84 @@ pub(crate) fn apply_stream_throttle(
     }
 }
 
-#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn local_stream_response(
+    fingerprint: &Fingerprint,
+    app_state: &Arc<AppState>,
+    pli: StreamChannel,
+    req_headers: &HeaderMap,
+    input: &ConfigInput,
+    target: &ConfigTarget,
+    user: &ProxyUserCredentials,
+    connection_permission: UserConnectionPermission,
+    connection_kind: crate::api::model::ConnectionKind,
+    playback_session_token: Option<&str>,
+    request_class: Option<PlaybackRequestClass>,
+    check_path: bool,
+) -> impl IntoResponse + Send {
+    let transition_guard = if let Some(session_token) = playback_session_token {
+        Some(app_state.active_users.acquire_playback_transition(&user.username, session_token).await)
+    } else {
+        None
+    };
+    local_stream_response_inner(
+        fingerprint,
+        app_state,
+        pli,
+        req_headers,
+        input,
+        target,
+        user,
+        connection_permission,
+        connection_kind,
+        playback_session_token,
+        request_class,
+        check_path,
+        transition_guard,
+    )
+    .await
+}
+
+/// Serves a local file with the transition guard already held by the
+/// caller. The caller takes the guard before admission and holds it
+/// through activation here, so admission and activation of one
+/// session cannot interleave with another request of that session.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn local_stream_response_guarded(
+    fingerprint: &Fingerprint,
+    app_state: &Arc<AppState>,
+    pli: StreamChannel,
+    req_headers: &HeaderMap,
+    input: &ConfigInput,
+    target: &ConfigTarget,
+    user: &ProxyUserCredentials,
+    connection_permission: UserConnectionPermission,
+    connection_kind: crate::api::model::ConnectionKind,
+    playback_session_token: Option<&str>,
+    request_class: Option<PlaybackRequestClass>,
+    check_path: bool,
+    transition_guard: tokio::sync::OwnedMutexGuard<()>,
+) -> impl IntoResponse + Send {
+    local_stream_response_inner(
+        fingerprint,
+        app_state,
+        pli,
+        req_headers,
+        input,
+        target,
+        user,
+        connection_permission,
+        connection_kind,
+        playback_session_token,
+        request_class,
+        check_path,
+        Some(transition_guard),
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+async fn local_stream_response_inner(
     fingerprint: &Fingerprint,
     app_state: &Arc<AppState>,
     pli: StreamChannel,
@@ -376,12 +452,9 @@ pub(crate) async fn local_stream_response(
     playback_session_token: Option<&str>,
     request_class: Option<PlaybackRequestClass>,
     check_path: bool,
+    transition_guard: Option<tokio::sync::OwnedMutexGuard<()>>,
 ) -> impl IntoResponse + Send {
-    let _transition_guard = if let Some(session_token) = playback_session_token {
-        Some(app_state.active_users.acquire_playback_transition(&user.username, session_token).await)
-    } else {
-        None
-    };
+    let _transition_guard = transition_guard;
     if log_enabled!(log::Level::Trace) {
         trace!("Try to open stream {}", sanitize_sensitive_info(&pli.url));
     }
@@ -404,8 +477,18 @@ pub(crate) async fn local_stream_response(
 
     let path = PathBuf::from(pli.url.strip_prefix("file://").unwrap_or(&pli.url));
 
-    let Ok(mut file) = tokio::fs::File::open(&path).await else { return StatusCode::NOT_FOUND.into_response() };
+    // O_NONBLOCK keeps a fifo that replaced the file from blocking
+    // the open; the kind check on the opened handle rejects it and
+    // directories before any byte streams.
+    let mut open_options = tokio::fs::OpenOptions::new();
+    open_options.read(true);
+    #[cfg(unix)]
+    open_options.custom_flags(libc::O_NONBLOCK);
+    let Ok(mut file) = open_options.open(&path).await else { return StatusCode::NOT_FOUND.into_response() };
     let Ok(opened_metadata) = file.metadata().await else { return internal_server_error!() };
+    if !opened_metadata.is_file() {
+        return StatusCode::NOT_FOUND.into_response();
+    }
 
     // Canonicalize and validate the path
     let canonical = match tokio::fs::canonicalize(&path).await {
@@ -444,19 +527,10 @@ pub(crate) async fn local_stream_response(
             return StatusCode::FORBIDDEN.into_response();
         }
 
-        let Some(scan_directories) = app_state.app_config.config.load().library.as_ref().map(|lib| {
-            lib.scan_directories.iter().map(|dir| (dir.path.clone(), dir.follow_symlinks)).collect::<Vec<_>>()
-        }) else {
+        if app_state.app_config.config.load().library.is_none() {
             return StatusCode::NOT_FOUND.into_response();
-        };
-
-        let mut roots = Vec::with_capacity(scan_directories.len());
-        for (dir_path, follow_symlinks) in scan_directories {
-            // Only no-follow roots compare canonical paths; skip the syscall otherwise.
-            let canonical = if follow_symlinks { None } else { tokio::fs::canonicalize(&dir_path).await.ok() };
-            let Ok(lexical) = std::path::absolute(&dir_path) else { continue };
-            roots.push(AllowedLibraryRoot { lexical, canonical, follow_symlinks });
         }
+        let roots = allowed_library_roots(app_state).await;
 
         // Verify path is within allowed media directories
         let requested = std::path::absolute(&path).unwrap_or_else(|_| path.clone());
@@ -467,7 +541,7 @@ pub(crate) async fn local_stream_response(
 
     let file_size = opened_metadata.len();
 
-    let range = req_headers.get("range").and_then(|v| v.to_str().ok()).and_then(parse_range);
+    let range = req_headers.get("range").and_then(|v| v.to_str().ok()).and_then(|v| parse_range(v, file_size));
 
     let (start, end) = if let Some((req_start, req_end)) = range {
         if file_size == 0 || req_start >= file_size {
@@ -554,6 +628,33 @@ pub(crate) async fn local_stream_response(
     response
 }
 
+/// The scan roots the local-file path check accepts. Only enabled
+/// directories count, so one policy decides for the guarded local
+/// stream, the Subsonic raw path and its HEAD answer alike. The
+/// check keeps the lexical requested path, so an enabled follow
+/// root still serves a link whose target lies outside it.
+pub(crate) async fn allowed_library_roots(app_state: &Arc<AppState>) -> Vec<AllowedLibraryRoot> {
+    let dirs: Vec<(String, bool)> = {
+        let config = app_state.app_config.config.load();
+        config.library.as_ref().map_or_else(Vec::new, |library| {
+            library
+                .scan_directories
+                .iter()
+                .filter(|dir| dir.enabled)
+                .map(|dir| (dir.path.clone(), dir.follow_symlinks))
+                .collect()
+        })
+    };
+    let mut roots = Vec::with_capacity(dirs.len());
+    for (path, follow_symlinks) in dirs {
+        // Only no-follow roots compare canonical paths; skip the syscall otherwise.
+        let canonical = if follow_symlinks { None } else { tokio::fs::canonicalize(&path).await.ok() };
+        let Ok(lexical) = std::path::absolute(&path) else { continue };
+        roots.push(AllowedLibraryRoot { lexical, canonical, follow_symlinks });
+    }
+    roots
+}
+
 /// A library scan directory as seen by the local stream path check.
 #[derive(Debug)]
 pub(crate) struct AllowedLibraryRoot {
@@ -579,13 +680,26 @@ impl AllowedLibraryRoot {
 /// The most specific root that lexically contains `requested` decides, so a no-follow root nested inside a
 /// follow root stays strict. Without a lexical match, only no-follow roots may accept the canonical path.
 pub(crate) fn is_library_path_allowed(requested: &Path, canonical: &Path, roots: &[AllowedLibraryRoot]) -> bool {
+    library_path_open_nofollow(requested, canonical, roots).is_some()
+}
+
+/// The allow decision of [`is_library_path_allowed`] plus the open
+/// mode the deciding root requires: `Some(true)` when the deciding
+/// root forbids following symlinks, so the caller opens the file
+/// with `O_NOFOLLOW`, `Some(false)` when following is allowed, and
+/// `None` when no root allows the path.
+pub(crate) fn library_path_open_nofollow(
+    requested: &Path,
+    canonical: &Path,
+    roots: &[AllowedLibraryRoot],
+) -> Option<bool> {
     match roots
         .iter()
         .filter(|root| requested.starts_with(&root.lexical))
         .max_by_key(|root| root.lexical.components().count())
     {
-        Some(root) => root.allows(requested, canonical),
-        None => roots.iter().any(|root| !root.follow_symlinks && root.allows(requested, canonical)),
+        Some(root) => root.allows(requested, canonical).then_some(!root.follow_symlinks),
+        None => roots.iter().any(|root| !root.follow_symlinks && root.allows(requested, canonical)).then_some(true),
     }
 }
 

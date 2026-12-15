@@ -11,6 +11,9 @@ pub struct CancelTokens {
     pub(crate) hls_cache: CancellationToken,
     /// Member key refresh of failover groups; lives across config reloads.
     pub(crate) failover_groups: CancellationToken,
+    /// Scrobble worker and user-state flush debounce; lives across
+    /// config reloads and cancels only at shutdown.
+    pub(crate) subsonic: CancellationToken,
 }
 impl Default for CancelTokens {
     fn default() -> Self {
@@ -24,6 +27,22 @@ impl Default for CancelTokens {
             recordings: CancellationToken::new(),
             hls_cache: CancellationToken::new(),
             failover_groups: CancellationToken::new(),
+            subsonic: CancellationToken::new(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::CancelTokens;
+
+    #[test]
+    fn subsonic_token_survives_scheduler_cancellation() {
+        let tokens = CancelTokens::default();
+        let subsonic = tokens.subsonic.clone();
+        tokens.scheduler.cancel();
+        assert!(!subsonic.is_cancelled());
+        subsonic.cancel();
+        assert!(subsonic.is_cancelled());
     }
 }

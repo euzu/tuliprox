@@ -205,7 +205,7 @@ async fn prepare_generic_stream_metadata<E: EventSink>(
         InputType::M3u | InputType::M3uBatch => {
             (get_input_m3u_playlist_file_path(&storage_path, &input.name), ProbeStorageKind::M3u)
         }
-        InputType::Library => {
+        InputType::Library | InputType::MusicLibrary => {
             (get_input_local_library_playlist_file_path(&storage_path, &input.name), ProbeStorageKind::Library)
         }
         InputType::Xtream | InputType::XtreamBatch => {
@@ -549,6 +549,7 @@ mod tests {
     #[test]
     fn library_probe_does_not_require_provider_connection() {
         assert!(!requires_provider_connection_for_generic_probe(InputType::Library));
+        assert!(!requires_provider_connection_for_generic_probe(InputType::MusicLibrary));
     }
 
     #[test]

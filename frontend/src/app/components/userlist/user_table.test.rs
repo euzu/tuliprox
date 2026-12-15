@@ -8,3 +8,24 @@ fn users_require_identity_and_actions_in_their_own_definition() {
     let controls: Vec<_> = columns.iter().filter(|column| !column.content).map(|column| column.id.as_str()).collect();
     assert_eq!(controls, vec!["actions"]);
 }
+
+#[test]
+fn scrobbling_action_needs_read_and_write_and_no_local_mode() {
+    assert!(scrobbling_action_visible(true, true, true, false));
+    assert!(!scrobbling_action_visible(true, false, true, false));
+    assert!(!scrobbling_action_visible(true, true, false, false));
+    assert!(!scrobbling_action_visible(true, true, true, true));
+    assert!(!scrobbling_action_visible(false, true, true, false));
+}
+
+#[test]
+fn scrobbling_action_visible_from_masked_config_flag() {
+    let masked = shared::model::AppConfigDto { subsonic_enabled: true, ..Default::default() };
+    assert!(masked.config.subsonic.is_none());
+    assert!(scrobbling_action_visible(masked.is_subsonic_enabled(), true, true, false));
+    assert!(!scrobbling_action_visible(masked.is_subsonic_enabled(), true, true, true));
+
+    let mut saved_only = shared::model::AppConfigDto::default();
+    saved_only.config.subsonic = Some(shared::model::SubsonicConfigDto { enabled: true, ..Default::default() });
+    assert!(!scrobbling_action_visible(saved_only.is_subsonic_enabled(), true, true, false));
+}

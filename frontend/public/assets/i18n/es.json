@@ -523,6 +523,7 @@
     },
     "INPUT_FORM": {
       "ALIASES": "Alias opcionales utilizados para gestionar varias líneas del mismo proveedor.",
+      "DIRECTORIES": "Directorios de escaneo que lee esta entrada. Déjelo vacío para usar todos los directorios habilitados.",
       "EPG_SOURCES": "Fuentes EPG (guía electrónica de programación) asociadas a esta entrada.\n Puede usar `auto` para crear la URL de EPG basada en la configuración de su entrada,\no puede escribir la URL de EPG completa.",
       "FETCH_METHOD": "Método HTTP utilizado para obtener la entrada (p. ej., GET, POST).",
       "HEADERS": "Cabeceras HTTP personalizadas enviadas al obtener la lista de reproducción de entrada.",
@@ -591,7 +592,8 @@
     "LIBRARY_CONFIG": {
       "ENABLED": "Habilita o deshabilita globalmente la función de biblioteca multimedia local.",
       "FORMATS": "Lista de formatos de metadatos a escribir (p. ej. 'nfo' para sidecars compatibles con Kodi).",
-      "SUPPORTED_EXTENSIONS": "Lista de extensiones de archivo de vídeo (p. ej. mp4, mkv) admitidas por el escáner."
+      "SUPPORTED_VOD_EXTENSIONS": "Lista de extensiones de archivo de vídeo (p. ej. mp4, mkv) admitidas por el escáner.",
+      "SUPPORTED_AUDIO_EXTENSIONS": "Lista de extensiones de archivo de audio (p. ej. mp3, flac) admitidas por el escáner como pistas de música."
     },
     "LIBRARY_METADATA_CONFIG": {
       "FALLBACK_TO_FILENAME": "Si la resolución NFO o TMDB falla, Tuliprox intenta adivinar los metadatos a partir del nombre de archivo.",
@@ -604,6 +606,7 @@
     },
     "LIBRARY_PLAYLIST_CONFIG": {
       "MOVIE_CATEGORY": "Nombre de categoría para las películas locales en la lista de reproducción generada (por defecto 'Local Movies').",
+      "MUSIC_CATEGORY": "Nombre de categoría para las pistas de música locales en la playlist generada (predeterminado 'Music').",
       "SERIES_CATEGORY": "Nombre de categoría para las series locales en la lista de reproducción generada (por defecto 'Local Series')."
     },
     "LOG_CONFIG": {
@@ -791,7 +794,9 @@
       "PLAYER_EVENT_STREAM": "Permite el flujo de eventos personal (WebSocket) que informa al reproductor de cambios en streams, failover y grabaciones.\n\nHeredar = usar el valor del plan; sin plan se aplica el valor predeterminado integrado.",
       "PLAYER_PLUGIN_RPC": "Permite al reproductor llamar a las funciones de plugin ofrecidas a los reproductores (por ejemplo, eventos deportivos con sus canales).\n\nHeredar = usar el valor del plan; sin plan se aplica el valor predeterminado integrado.",
       "PLAYER_SYNC": "Permite al reproductor almacenar y sincronizar entre dispositivos los datos de sincronización cifrados de extremo a extremo.\n\nHeredar = usar el valor del plan; sin plan se aplica el valor predeterminado integrado.",
-      "PLAYER_PRIVATE_RECORDINGS": "Permite al reproductor crear grabaciones privadas y reglas recurrentes privadas (predeterminado: activado). Con `false` y nivel de grabación `shared`, solo se pueden crear grabaciones compartidas; las grabaciones privadas existentes siguen pudiendo leerse, cancelarse y eliminarse.\n\nHeredar = usar el valor del plan; sin plan se aplica el valor predeterminado integrado."
+      "PLAYER_PRIVATE_RECORDINGS": "Permite al reproductor crear grabaciones privadas y reglas recurrentes privadas (predeterminado: activado). Con `false` y nivel de grabación `shared`, solo se pueden crear grabaciones compartidas; las grabaciones privadas existentes siguen pudiendo leerse, cancelarse y eliminarse.\n\nHeredar = usar el valor del plan; sin plan se aplica el valor predeterminado integrado.",
+      "SUBSONIC_PASSWORD": "Contraseña separada opcional solo para la API de música. Cuando está establecida, la API de música solo acepta esta contraseña para este usuario; la contraseña normal fallará allí. Nunca concede acceso a IPTV. Cuando está vacía, la contraseña normal funciona para música.",
+      "PLAYER_MUSIC": "Permite que este usuario inicie sesión en la API de música. Sin establecer hereda el valor del plan."
     },
     "USER_PLAN": {
       "NAME": "Nombre de plan único. Los usuarios lo referencian mediante su campo Plan para heredar esta configuración.",
@@ -814,7 +819,8 @@
       "EVENT_STREAM": "Permite el flujo de eventos personal (WebSocket) que informa al reproductor de cambios en streams, failover y grabaciones.\n\nLos usuarios de este plan sin valor propio heredan este ajuste.",
       "PLUGIN_RPC": "Permite al reproductor llamar a funciones de plugins ofrecidas a los reproductores de este plan.\n\nLos usuarios de este plan sin valor propio heredan este ajuste.",
       "SYNC": "Permite al reproductor almacenar y sincronizar entre dispositivos los datos de sincronización cifrados de extremo a extremo.\n\nLos usuarios de este plan sin valor propio heredan este ajuste.",
-      "PRIVATE_RECORDINGS": "Permite al reproductor crear grabaciones privadas y reglas recurrentes privadas (predeterminado: activado). Con `false` y nivel de grabación `shared`, solo se pueden crear grabaciones compartidas; las grabaciones privadas existentes siguen pudiendo leerse, cancelarse y eliminarse.\n\nLos usuarios de este plan sin valor propio heredan este ajuste."
+      "PRIVATE_RECORDINGS": "Permite al reproductor crear grabaciones privadas y reglas recurrentes privadas (predeterminado: activado). Con `false` y nivel de grabación `shared`, solo se pueden crear grabaciones compartidas; las grabaciones privadas existentes siguen pudiendo leerse, cancelarse y eliminarse.\n\nLos usuarios de este plan sin valor propio heredan este ajuste.",
+      "MUSIC": "Permite que los miembros del plan inicien sesión en la API de música."
     },
     "RATE_LIMIT_CONFIG": {
       "BURST_SIZE": "Define el número inicial de conexiones disponibles antes de que se aplique la limitación (p. ej. 10).",
@@ -1220,6 +1226,28 @@
     "TRAKT_CONFIG": {
       "ENABLED": "Habilita la integración de Trakt para esta salida de Xtream. Permite enriquecer categorías y filtrar catálogos utilizando listas y listas de éxitos de Trakt. El valor predeterminado es `true`.",
       "INCLUDE_XTREAM_BASE_CATEGORIES": "Cuando está activado, incluye las categorías estándar de VOD y series del proveedor en la salida de Xtream junto con las categorías de Trakt. El valor predeterminado es `true`."
+    },
+    "SUBSONIC_CONFIG": {
+      "ENABLED": "Sirve la API de música compatible con Subsonic a los clientes de música. Los usuarios también necesitan la función de reproductor Música.",
+      "LEGACY_PLAINTEXT_AUTH": "Permite que los clientes de música inicien sesión con la contraseña en texto plano en la URL. Las contraseñas en las URL terminan en registros y en el historial del navegador; déjala desactivada salvo que un cliente antiguo la necesite.",
+      "IGNORED_ARTICLES": "Artículos separados por espacios que se quitan del principio del nombre de ordenación al calcular la letra del índice, por ejemplo `The`. Déjalo vacío para desactivar la eliminación.",
+      "TRANSCODING": "Transcodifica flujos con ffmpeg cuando un cliente pide otro formato o una velocidad de bits menor. Desactivado significa que cada flujo sirve el archivo almacenado tal cual.",
+      "MAX_TRANSCODES": "Cuántas transcodificaciones de ffmpeg pueden ejecutarse a la vez. Debe ser al menos 1."
+    },
+    "LISTEN_BRAINZ_CONFIG": {
+      "ENABLED": "Reenvía las reproducciones a ListenBrainz con el token propio de cada usuario.",
+      "API_URL": "URL base de la API de ListenBrainz."
+    },
+    "LAST_FM_CONFIG": {
+      "ENABLED": "Reenvía las reproducciones a Last.fm con la cuenta conectada de cada usuario. Requiere la clave y el secreto de API siguientes.",
+      "API_KEY": "Clave de API de la aplicación de Last.fm de esta instalación.",
+      "API_SECRET": "Secreto de API de la aplicación de Last.fm de esta instalación. Guárdalo en secreto; el archivo de configuración puede referenciar una variable de entorno en su lugar."
+    },
+    "SCROBBLING": {
+      "LISTENBRAINZ_STATUS": "Si este usuario guardó un token de ListenBrainz. El token en sí nunca se muestra.",
+      "LISTENBRAINZ_TOKEN": "El token de ListenBrainz del usuario de listenbrainz.org. Guardar lo almacena, Borrar lo elimina.",
+      "LASTFM_STATUS": "Si este usuario conectó una cuenta de Last.fm.",
+      "LASTFM_USERNAME": "El nombre de la cuenta de Last.fm de la conexión."
     }
   },
   "HINT": {
@@ -1258,7 +1286,12 @@
     "SCHEDULE_EXAMPLE": "Ejemplo de programación",
     "WEB_ROOT": "Web-Root: contiene los archivos de la interfaz web. Normalmente se colocan en el mismo directorio bajo ./web",
     "FAILOVER_GROUPS_CONFIG": "Los grupos de failover unen el mismo canal en vivo de varias entradas en un solo canal. Estos ajustes valen para todos los targets que activan los grupos de failover; un target puede sobrescribir algunos en su propia página de grupos de failover.",
-    "FAILOVER_GROUPS_TARGET": "Activa los grupos de failover para este target. Los ajustes en \"Global\" usan Ajustes > Grupos de failover."
+    "FAILOVER_GROUPS_TARGET": "Activa los grupos de failover para este target. Los ajustes en \"Global\" usan Ajustes > Grupos de failover.",
+    "SUBSONIC_LEGACY_PLAINTEXT_RISK": "La autenticación heredada en texto plano envía la contraseña en la URL. Las URL terminan en registros y en el historial del navegador. Actívala solo para clientes antiguos que no pueden usar autenticación por token.",
+    "SUBSONIC_PASSWORD_HINT": "Cuando está establecida, la API de música solo acepta esta contraseña para este usuario. Nunca concede acceso a IPTV. Cuando está vacía, la contraseña normal funciona para música.",
+    "SCROBBLING_CONNECT_HINT": "Conectar abre Last.fm en una pestaña nueva. Tras aprobar allí, vuelve aquí y pulsa Actualizar.",
+    "LISTENBRAINZ_DISABLED": "El reenvío a ListenBrainz está desactivado en los ajustes de Subsonic.",
+    "LASTFM_DISABLED": "El reenvío a Last.fm está desactivado en los ajustes de Subsonic."
   },
   "LABEL": {
     "EXPAND_COLLAPSE": "Expandir o contraer",
@@ -1629,6 +1662,8 @@
     "KODI": "Kodi",
     "LANGUAGE": "Idioma",
     "LIBRARY": "Biblioteca local",
+    "MUSIC_LIBRARY": "Biblioteca de música",
+    "DIRECTORIES": "Directorios",
     "LIBRARY_CONFIG": "Biblioteca",
     "LIBRARIES": "Bibliotecas",
     "LIST": "Lista",
@@ -1729,6 +1764,8 @@
     "MODEL_NUMBER": "Número de modelo",
     "MOVIE": "Película",
     "MOVIE_CATEGORY": "Categoría de películas",
+    "MUSIC_CATEGORY": "Categoría de música",
+    "MUSIC": "Música",
     "MSG_KIND_AUTH_PERMISSION_DENIED": "Permiso denegado",
     "MSG_KIND_AUTH_SIGN_IN_FAILED": "Autenticación fallida",
     "MSG_KIND_AUTH_SIGN_IN_SUCCEEDED": "Autenticación correcta",
@@ -2249,7 +2286,8 @@
     "STRM": "strm",
     "STRM_PROPS": "Propiedades",
     "SUBMIT": "Enviar",
-    "SUPPORTED_EXTENSIONS": "Extensiones soportadas",
+    "SUPPORTED_VOD_EXTENSIONS": "Extensiones de video compatibles",
+    "SUPPORTED_AUDIO_EXTENSIONS": "Extensiones de audio compatibles",
     "TARGET": "Destino",
     "TARGETS": "Destinos",
     "TECH": "Técnico",
@@ -2871,7 +2909,28 @@
     "PLUGIN_IMPORT_STEP_COMPILE": "Compilar",
     "PLUGIN_IMPORT_STEP_INSTALL": "Instalar",
     "PLUGIN_IMPORT_STEP_RELOAD": "Recargar",
-    "MSG_KIND_JOB_ALERT": "Alerta de tarea"
+    "MSG_KIND_JOB_ALERT": "Alerta de tarea",
+    "SUBSONIC_CONFIG": "API de música Subsonic",
+    "SUBSONIC_PASSWORD": "Contraseña de la API de música",
+    "LEGACY_PLAINTEXT_AUTH": "Autenticación heredada en texto plano",
+    "IGNORED_ARTICLES": "Artículos ignorados",
+    "TRANSCODING": "Transcodificación",
+    "MAX_TRANSCODES": "Transcodificaciones máx.",
+    "LISTENBRAINZ": "ListenBrainz",
+    "LISTENBRAINZ_API_URL": "URL de la API de ListenBrainz",
+    "LISTENBRAINZ_TOKEN": "Token de ListenBrainz",
+    "LASTFM": "Last.fm",
+    "LASTFM_API_KEY": "Clave de API de Last.fm",
+    "LASTFM_API_SECRET": "Secreto de API de Last.fm",
+    "LASTFM_USERNAME": "Nombre de usuario de Last.fm",
+    "MUSIC_SCROBBLING": "Scrobbling de música",
+    "CONNECT_LASTFM": "Conectar Last.fm",
+    "DISCONNECT_LASTFM": "Desconectar Last.fm",
+    "GENERATE": "Generar",
+    "CONFIGURED": "Configurado",
+    "NOT_CONFIGURED": "No configurado",
+    "CONNECTED": "Conectado",
+    "NOT_CONNECTED": "No conectado"
   },
   "MESSAGES": {
     "CLIPBOARD_NOT_SUPPORTED": "Portapapeles no compatible.\nSu navegador o el contexto actual no permite el acceso al portapapeles.\nUtilice HTTPS o localhost.",
@@ -3316,7 +3375,16 @@
     "PLUGIN_IMPORT_RELOADING": "Recargando complementos...",
     "PLUGIN_IMPORT_READY_FOR_REVIEW": "Paquete verificado, listo para revisar",
     "PLUGIN_IMPORT_FINISHED": "Finalizado",
-    "PLUGIN_APPROVING": "Aprobando complemento..."
+    "PLUGIN_APPROVING": "Aprobando complemento...",
+    "SCROBBLING_LOAD_FAILED": "No se pudo cargar el estado de scrobbling.",
+    "SCROBBLING_SAVE_FAILED": "No se pudo guardar el token de ListenBrainz.",
+    "SCROBBLING_SAVED": "Token de ListenBrainz guardado.",
+    "SCROBBLING_CLEARED": "Token de ListenBrainz borrado.",
+    "SCROBBLING_TOKEN_REQUIRED": "Introduce primero un token de ListenBrainz.",
+    "SCROBBLING_CONNECT_FAILED": "No se pudo iniciar la conexión con Last.fm.",
+    "SCROBBLING_DISCONNECT_FAILED": "No se pudo desconectar Last.fm.",
+    "SCROBBLING_DISCONNECTED": "Last.fm desconectado.",
+    "SUBSONIC_PASSWORD_GENERATE_FAILED": "No se pudo generar la contraseña de música. El generador aleatorio seguro del navegador no está disponible; introduce una contraseña manualmente."
   },
   "SETUP": {
     "DESC": {
@@ -3387,6 +3455,7 @@
   "SOURCE_EDITOR": {
     "BRICK_InputMediaServer": "Servidor multimedia",
     "BRICK_InputLibrary": "Biblioteca",
+    "BRICK_InputMusicLibrary": "Biblioteca de música",
     "BRICK_InputM3u": "M3u",
     "BRICK_InputStaged": "Por etapas",
     "BRICK_InputPlugin": "Plugin",

@@ -241,6 +241,10 @@ pub(super) struct TargetReplacement {
     staged_mapping: PathBuf,
     token: uuid::fmt::Simple,
     export_ownership_lock: Option<FileWriteGuard>,
+    /// Target storage path of the staged music catalog, set when
+    /// `stage_music_tracks` staged one. Its failed-publication mark
+    /// clears only inside the commit that publishes the catalog.
+    music_catalog_target: Option<PathBuf>,
 }
 
 /// The processing layer renders a plugin output here before the repository publishes it.
@@ -300,7 +304,8 @@ impl TargetReplacement {
             .into_iter()
             .collect::<io::Result<Vec<_>>>()
             .map_err(|error| Self::error(&target_name, error))?;
-            let replacement = Self { files, staged_mapping, token, export_ownership_lock: None };
+            let replacement =
+                Self { files, staged_mapping, token, export_ownership_lock: None, music_catalog_target: None };
             for (published, staging) in [(&mapping_path, &replacement.staged_mapping), (&index, &staged_index)] {
                 match std::fs::copy(published, staging) {
                     Ok(_) => {}
@@ -480,7 +485,7 @@ impl TargetReplacement {
         };
         let target_name = target.name.clone();
         let state = state.cloned();
-        let Self { mut files, export_ownership_lock, .. } = replacement;
+        let Self { mut files, export_ownership_lock, music_catalog_target, .. } = replacement;
         // The same task owns every guard until both disk publication and cache swap are complete.
         tokio::task::spawn_blocking(move || {
             let mut publication = deadline.as_deref().map(TargetReplacementDeadline::try_begin).transpose()?;
@@ -488,6 +493,14 @@ impl TargetReplacement {
                 let _guards = (publication_locks, category_view, locks, groups, export_ownership_lock);
                 let cache = new_cache;
                 publish_prepared_target_file_replacements(&mut files, &mode)?;
+                // The staged catalog committed with the outputs, so an
+                // earlier failed ordinary publication no longer poisons
+                // this target. The clear runs inside the commit, while
+                // the publication guards are still held; a rollback
+                // returns before this point and clears nothing.
+                if let Some(music_target) = &music_catalog_target {
+                    crate::clear_target_music_catalog_failure(music_target);
+                }
                 if let Some((mut cache, storage)) = cache {
                     cache.insert(target_name.clone(), storage);
                 }
@@ -508,6 +521,34 @@ impl TargetReplacement {
         .map_err(|err| error(&err))?
         .map_err(|err| error(&err))
     }
+    /// Stages the music catalog as one of the replaced files, so it
+    /// publishes in the same transaction as the outputs. A staging
+    /// failure leaves the published catalog untouched.
+    pub(super) fn stage_music_tracks(&mut self, target_path: &Path, track_ids: &[String]) -> Result<(), TuliproxError> {
+        use std::io::Write;
+
+        let published = crate::get_target_music_tracks_file_path(target_path);
+        let bytes = crate::storage::serialize_target_music_tracks(track_ids)?;
+        let staged = TargetFileReplacement::staged_file(&published, self.token);
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let write_result = options.open(staged.staging_path()).and_then(|mut file| file.write_all(&bytes));
+        write_result.map_err(|err| {
+            TuliproxError::RepositoryStorage(format!(
+                "Failed to stage target music tracks {}: {err}",
+                published.display()
+            ))
+        })?;
+        self.music_catalog_target = Some(target_path.to_path_buf());
+        self.files.push(staged);
+        Ok(())
+    }
+
     async fn stage_epg(
         &mut self,
         target: &ConfigTarget,

@@ -3,6 +3,8 @@ mod metadata;
 mod metadata_iterator;
 mod metadata_resolver;
 mod metadata_storage;
+mod music;
+pub mod music_index;
 mod nfo_reader;
 mod processor;
 mod scanner;
@@ -15,6 +17,10 @@ pub use metadata::*;
 pub use metadata_iterator::*;
 pub use metadata_resolver::*;
 pub use metadata_storage::*;
+pub use music::*;
+pub use music_index::{
+    track_id, AlbumListQuery, AlbumListType, MusicIndex, MusicIndexHolder, MusicScanDir, RebuildGuard,
+};
 pub use nfo_reader::*;
 pub use processor::*;
 pub use scanner::*;

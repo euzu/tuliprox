@@ -1323,3 +1323,221 @@ async fn replace_target_contents_deadline_rejects_late_publication() {
     assert_eq!(cached_target_signature(&state, &target.name).await, before);
     assert_eq!(std::fs::read(&vod_path).unwrap(), categories);
 }
+
+#[tokio::test]
+async fn ordinary_persist_publishes_the_music_catalog_with_the_outputs() {
+    let directory = tempdir().unwrap();
+    let app = app_config_in(directory.path());
+    let target = m3u_test_target("selected", "catalog.m3u");
+    let group = target_group(XtreamCluster::Live, 1, "one");
+    let options = TargetPlaylistPersistOptions {
+        music_track_ids: Some(vec!["tr-b".to_string(), "tr-a".to_string()]),
+        ..Default::default()
+    };
+    persist_playlist(&app, &mut [group], None, &target, None, options).await.unwrap();
+
+    let target_path = directory.path().join("selected");
+    let loaded = crate::load_target_music_tracks(&target_path).await.unwrap().expect("music catalog published");
+    assert_eq!(loaded, ["tr-a", "tr-b"]);
+}
+
+#[tokio::test]
+async fn replacement_persist_publishes_the_music_catalog_with_the_outputs() {
+    let directory = tempdir().unwrap();
+    let app = app_config_in(directory.path());
+    let target = m3u_test_target("selected", "catalog.m3u");
+    let group = target_group(XtreamCluster::Live, 1, "one");
+    let options = TargetPlaylistPersistOptions {
+        replace_target_contents: true,
+        music_track_ids: Some(vec!["tr-a".to_string()]),
+        ..Default::default()
+    };
+    persist_playlist(&app, &mut [group], None, &target, None, options).await.unwrap();
+
+    let target_path = directory.path().join("selected");
+    let loaded = crate::load_target_music_tracks(&target_path).await.unwrap().expect("music catalog published");
+    assert_eq!(loaded, ["tr-a"]);
+}
+
+#[tokio::test]
+async fn music_catalog_write_failure_fails_the_persist_and_serves_no_stale_set() {
+    let directory = tempdir().unwrap();
+    let app = app_config_in(directory.path());
+    let target = m3u_test_target("selected", "catalog.m3u");
+    let target_path = directory.path().join("selected");
+    let with_ids = |ids: &[&str]| TargetPlaylistPersistOptions {
+        music_track_ids: Some(ids.iter().map(std::string::ToString::to_string).collect()),
+        ..Default::default()
+    };
+    persist_playlist(&app, &mut [target_group(XtreamCluster::Live, 1, "one")], None, &target, None, with_ids(&["old"]))
+        .await
+        .unwrap();
+    assert_eq!(crate::load_target_music_tracks(&target_path).await.unwrap(), Some(vec!["old".to_string()]));
+
+    // A directory at the catalog path makes the atomic write fail after
+    // the outputs are published. The run must report the failure and no
+    // stale readable catalog may remain.
+    let catalog_file = crate::get_target_music_tracks_file_path(&target_path);
+    fs::remove_file(&catalog_file).unwrap();
+    fs::create_dir(&catalog_file).unwrap();
+    let errors = persist_playlist(
+        &app,
+        &mut [target_group(XtreamCluster::Live, 1, "one")],
+        None,
+        &target,
+        None,
+        with_ids(&["new"]),
+    )
+    .await
+    .unwrap_err();
+    assert!(errors.iter().any(|error| error.to_string().contains("music tracks")), "{errors:?}");
+    assert_eq!(
+        crate::load_target_music_tracks(&target_path).await.unwrap(),
+        None,
+        "no stale readable catalog remains after the failed publication"
+    );
+}
+
+#[tokio::test]
+async fn replacement_clears_music_failure_mark_only_on_commit_with_a_catalog() {
+    let directory = tempdir().unwrap();
+    let app = app_config_in(directory.path());
+    let target = m3u_test_target("selected", "catalog.m3u");
+    let target_path = directory.path().join("selected");
+    let catalog_file = crate::get_target_music_tracks_file_path(&target_path);
+    let with_ids = |ids: &[&str]| TargetPlaylistPersistOptions {
+        music_track_ids: Some(ids.iter().map(std::string::ToString::to_string).collect()),
+        ..Default::default()
+    };
+    let one_group = || vec![target_group(XtreamCluster::Live, 1, "one")];
+
+    // Publish an initial catalog, then poison the target with a
+    // failed ordinary publication (write and stale removal both fail
+    // against the directory at the catalog path).
+    persist_playlist(&app, &mut one_group(), None, &target, None, with_ids(&["old"])).await.unwrap();
+    let committed_bytes = fs::read(&catalog_file).unwrap();
+    assert!(!crate::target_music_catalog_publication_failed(&target_path));
+    fs::remove_file(&catalog_file).unwrap();
+    fs::create_dir(&catalog_file).unwrap();
+    persist_playlist(&app, &mut one_group(), None, &target, None, with_ids(&["blocked"])).await.unwrap_err();
+    assert!(crate::target_music_catalog_publication_failed(&target_path), "both writes failed: target poisoned");
+    fs::remove_dir(&catalog_file).unwrap();
+    fs::write(&catalog_file, &committed_bytes).unwrap();
+    assert_eq!(crate::load_target_music_tracks(&target_path).await.unwrap(), None, "poisoned: stale set not served");
+
+    // A failed replacement with a staged catalog rolls back: the
+    // mark stays and the committed catalog bytes stay untouched.
+    let replacing = TargetPlaylistPersistOptions { replace_target_contents: true, ..with_ids(&["new"]) };
+    let errors = persist_playlist_with_mode(
+        &app,
+        &mut one_group(),
+        None,
+        &target,
+        None,
+        replacing,
+        TargetPersistenceMode::FailEmptyReplacementAt(crate::TargetEmptyReplacementFailure::Publication),
+    )
+    .await
+    .unwrap_err();
+    assert!(errors[0].message().contains("injected"), "{errors:?}");
+    assert!(crate::target_music_catalog_publication_failed(&target_path), "a rollback clears nothing");
+    assert_eq!(fs::read(&catalog_file).unwrap(), committed_bytes);
+
+    // A successful replacement without a music catalog also keeps
+    // the mark: only a committed catalog clears it.
+    let without_music = TargetPlaylistPersistOptions { replace_target_contents: true, ..Default::default() };
+    persist_playlist(&app, &mut one_group(), None, &target, None, without_music).await.unwrap();
+    assert!(crate::target_music_catalog_publication_failed(&target_path), "no catalog staged: mark stays");
+
+    // A successful replacement with a catalog clears the mark inside
+    // the commit and serves the new set.
+    let replacing = TargetPlaylistPersistOptions { replace_target_contents: true, ..with_ids(&["final"]) };
+    persist_playlist(&app, &mut one_group(), None, &target, None, replacing).await.unwrap();
+    assert!(!crate::target_music_catalog_publication_failed(&target_path), "committed catalog clears the mark");
+    assert_eq!(crate::load_target_music_tracks(&target_path).await.unwrap(), Some(vec!["final".to_string()]));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn failed_music_publication_in_a_read_only_directory_serves_no_stale_set() {
+    use std::os::unix::fs::PermissionsExt;
+    let directory = tempdir().unwrap();
+    let target_path = directory.path().join("selected");
+    tokio::fs::create_dir_all(&target_path).await.unwrap();
+    crate::save_target_music_tracks(&target_path, &["old".to_string()]).await.unwrap();
+    assert_eq!(crate::load_target_music_tracks(&target_path).await.unwrap(), Some(vec!["old".to_string()]));
+
+    // Both the catalog write and the stale removal fail here, so the
+    // old file stays on disk unreadable as a write target but still
+    // readable. The reader must not serve it.
+    fs::set_permissions(&target_path, fs::Permissions::from_mode(0o500)).unwrap();
+    if fs::write(target_path.join("probe"), b"x").is_ok() {
+        let _ = fs::remove_file(target_path.join("probe"));
+        fs::set_permissions(&target_path, fs::Permissions::from_mode(0o700)).unwrap();
+        return;
+    }
+    let err = crate::publish_target_music_tracks(&target_path, &["new".to_string()]).await;
+    assert!(err.is_err(), "a read-only directory fails the publication");
+    assert_eq!(
+        crate::load_target_music_tracks(&target_path).await.unwrap(),
+        None,
+        "the stale set is not served after the failed publication"
+    );
+
+    fs::set_permissions(&target_path, fs::Permissions::from_mode(0o700)).unwrap();
+    crate::publish_target_music_tracks(&target_path, &["new".to_string()]).await.unwrap();
+    assert_eq!(
+        crate::load_target_music_tracks(&target_path).await.unwrap(),
+        Some(vec!["new".to_string()]),
+        "a successful write clears the failure marker"
+    );
+}
+
+/// Atomic write ops whose rename always fails, so the publish error
+/// path runs while the old catalog file stays in place and readable.
+struct FailingRenameOps;
+
+impl tuliprox_core::utils::AtomicWriteOps for FailingRenameOps {
+    async fn write_temp(
+        &self,
+        tmp: &std::path::Path,
+        content: &[u8],
+    ) -> Result<(), tuliprox_core::utils::AtomicWriteError> {
+        tokio::fs::write(tmp, content).await.map_err(|err| {
+            tuliprox_core::utils::AtomicWriteError::new(tuliprox_core::utils::AtomicWriteStage::WriteTemp, err)
+        })
+    }
+
+    fn rename(
+        &self,
+        _tmp: &std::path::Path,
+        _final_path: &std::path::Path,
+    ) -> impl std::future::Future<Output = Result<(), tuliprox_core::utils::AtomicWriteError>> {
+        std::future::ready(Err(tuliprox_core::utils::AtomicWriteError::new(
+            tuliprox_core::utils::AtomicWriteStage::Rename,
+            std::io::Error::other("rename injection"),
+        )))
+    }
+}
+
+#[tokio::test]
+async fn failed_music_publication_removes_the_readable_old_catalog() {
+    let directory = tempdir().unwrap();
+    let target_path = directory.path().join("selected");
+    tokio::fs::create_dir_all(&target_path).await.unwrap();
+    crate::save_target_music_tracks(&target_path, &["old".to_string()]).await.unwrap();
+    assert_eq!(crate::load_target_music_tracks(&target_path).await.unwrap(), Some(vec!["old".to_string()]));
+
+    // The rename fails while the old catalog stays readable: the
+    // publication must error and remove the stale set fail-closed.
+    let err =
+        crate::storage::publish_target_music_tracks_with_ops(&target_path, &["new".to_string()], &FailingRenameOps)
+            .await
+            .expect_err("a failed rename fails the publication");
+    assert!(err.to_string().contains("music tracks"), "{err}");
+    assert_eq!(
+        crate::load_target_music_tracks(&target_path).await.unwrap(),
+        None,
+        "the old set no longer loads after the failed publication"
+    );
+}

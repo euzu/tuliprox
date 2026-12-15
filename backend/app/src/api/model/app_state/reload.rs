@@ -37,6 +37,8 @@ async fn update_target_caches(app_state: &Arc<AppState>, target_changes: Option<
         for target in target_changes.values() {
             match target.status {
                 TargetStatus::Old => {
+                    app_state.music_target_catalogs.remove(&target.name);
+                    app_state.music_views.remove(&target.name);
                     to_remove.push(target.name.clone());
                 }
                 TargetStatus::New // Normally, a new target shouldn't require any updates, but attempting to load it does no harm.
@@ -73,6 +75,9 @@ pub async fn update_app_state_config_with_sources(
     let updates = app_state.set_config_with_sources(config, sources_override).await?;
     apply_job_settings(app_state);
     restart_services(app_state, &updates);
+    if updates.flags.contains(UpdateChangesFlags::MusicIndex) {
+        app_state.spawn_music_index_rebuild();
+    }
     Ok(())
 }
 
@@ -170,6 +175,7 @@ fn cancel_services(app_state: &Arc<AppState>, changes: &UpdateChanges) {
         recordings,
         hls_cache: cancel_tokens.hls_cache.clone(),
         failover_groups: cancel_tokens.failover_groups.clone(),
+        subsonic: cancel_tokens.subsonic.clone(),
     };
 
     app_state.cancel_tokens.store(Arc::new(tokens));
@@ -289,6 +295,12 @@ impl AppState {
         if old_storage_dir != storage_dir {
             // A derived index describes the playlist files of the previous storage directory.
             self.playlists.clear_item_indexes();
+            // The Subsonic user state store stays bound to the directory
+            // it started with; its files move to the new one only after
+            // a restart.
+            log::warn!(
+                "Storage directory changed from {old_storage_dir} to {storage_dir}: Subsonic music state stays in the old directory until the next restart"
+            );
         }
         let geoip_reload_needed =
             changes.flags.contains(UpdateChangesFlags::Geoip) || (use_geoip && old_storage_dir != storage_dir);
@@ -392,5 +404,32 @@ impl AppState {
         if let Err(rejection) = self.system_jobs.submit_imdb_update(source) {
             log::warn!("The IMDb ratings download was not queued: {}", rejection.message());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        super::change_detection::{UpdateChanges, UpdateChangesFlags, UpdateChangesFlagsSet},
+        cancel_services,
+    };
+    use crate::{api::model::create_test_app_state, model::Config};
+
+    #[tokio::test]
+    async fn cancel_services_keeps_the_subsonic_token() {
+        let state = create_test_app_state(Config::default());
+        let subsonic_before = state.cancel_tokens.load().subsonic.clone();
+        let scheduler_before = state.cancel_tokens.load().scheduler.clone();
+        let mut flags = UpdateChangesFlagsSet::new();
+        flags.set(UpdateChangesFlags::Scheduler);
+        let changes = UpdateChanges { flags, targets: None };
+        cancel_services(&state, &changes);
+        assert!(scheduler_before.is_cancelled(), "scheduler token rotated");
+        assert!(!subsonic_before.is_cancelled(), "subsonic token not cancelled by a scheduler reload");
+        subsonic_before.cancel();
+        assert!(
+            state.cancel_tokens.load().subsonic.is_cancelled(),
+            "the loaded subsonic token is the same token as before the reload"
+        );
     }
 }

@@ -110,6 +110,7 @@ fn runtime_config_to_dto(config: &Config) -> ConfigDto {
         mcp: config.mcp.as_ref().map(shared::model::McpConfigDto::from),
         plugins: config.plugins.as_ref().map(shared::model::PluginsConfigDto::from),
         jobs: (!config.jobs.is_default()).then(|| config.jobs.clone()),
+        subsonic: config.subsonic.as_ref().map(shared::model::SubsonicConfigDto::from),
     }
 }
 
@@ -149,12 +150,14 @@ fn library_config_to_dto(config: &LibraryConfig) -> LibraryConfigDto {
             .map(|directory| shared::model::LibraryScanDirectoryDto {
                 enabled: directory.enabled,
                 path: directory.path.clone(),
+                name: directory.name.clone(),
                 content_type: directory.content_type,
                 recursive: directory.recursive,
                 follow_symlinks: directory.follow_symlinks,
             })
             .collect(),
-        supported_extensions: config.supported_extensions.clone(),
+        supported_vod_extensions: config.supported_vod_extensions.clone(),
+        supported_audio_extensions: config.supported_audio_extensions.clone(),
         metadata: LibraryMetadataConfigDto {
             read_existing: LibraryMetadataReadConfigDto {
                 kodi: config.metadata.read_existing.kodi,
@@ -167,6 +170,7 @@ fn library_config_to_dto(config: &LibraryConfig) -> LibraryConfigDto {
         playlist: LibraryPlaylistConfigDto {
             movie_category: config.playlist.movie_category.to_string(),
             series_category: config.playlist.series_category.to_string(),
+            music_category: config.playlist.music_category.to_string(),
         },
         thumbnails: ThumbnailConfigDto {
             enabled: config.thumbnails.enabled,

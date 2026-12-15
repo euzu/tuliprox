@@ -2,13 +2,13 @@ use crate::{
     api::{
         api_utils::{internal_server_error, try_unwrap_body},
         auth_middleware::permission_layer,
-        config_file::ConfigFile,
+        config_file::{ConfigFile, CONFIG_SOURCES_SAVE_LOCK},
         model::AppState,
     },
     auth::AuthBearer,
     config_loader::{
         persist_messaging_templates, plans_file_path, prepare_sources_batch, prepare_users,
-        read_api_proxy_file_with_templates, read_plans_file, save_plans,
+        read_api_proxy_file_with_templates_allowing_duplicate_subsonic_passwords, read_plans_file, save_plans,
     },
     iptv::xtream::{get_xtream_stream_url_base, xtream_login},
     model::{
@@ -28,8 +28,9 @@ use shared::{
     error::TuliproxError,
     model::{
         permission::{Permission, PermissionSet},
-        ApiProxyConfigDto, ApiProxyServerInfoDto, ConfigDto, ConfigTargetDto, ConfigType, EventMessage,
-        InputFetchMethod, PlansConfigDto, PlaylistUpdateScopeDto, SourcesConfigDto, XtreamLoginRequest,
+        resolve_scan_directory_names_lenient, ApiProxyConfigDto, ApiProxyServerInfoDto, ConfigDto, ConfigTargetDto,
+        ConfigType, EventMessage, InputFetchMethod, LibraryDirectoryInfoDto, PlansConfigDto, PlaylistUpdateScopeDto,
+        SourcesConfigDto, XtreamLoginRequest,
     },
     utils::{
         parse_provider_scheme_url_parts, HEADER_CONFIG_API_PROXY_REVISION, HEADER_CONFIG_MAIN_REVISION,
@@ -114,14 +115,57 @@ async fn snapshot_template_file(
     Ok(Some((path, content)))
 }
 
+/// The live scan directories before a sources save syncs them from
+/// the persisted config. `None` means the live config had no library
+/// block.
+fn capture_live_scan_directories(app_state: &Arc<AppState>) -> Option<Vec<tuliprox_core::model::LibraryScanDirectory>> {
+    app_state.app_config.config.load().library.as_ref().map(|library| library.scan_directories.clone())
+}
+
+/// Puts the captured live scan directories back, as part of the
+/// sources rollback. The sources reload that follows validates
+/// against the live snapshot, so the restored roots and the restored
+/// sources file agree again.
+fn restore_live_scan_directories(
+    app_state: &Arc<AppState>,
+    previous: Option<&[tuliprox_core::model::LibraryScanDirectory]>,
+) {
+    app_state.app_config.config.rcu(|current| {
+        let mut next = (**current).clone();
+        match previous {
+            Some(directories) => {
+                if let Some(library) = next.library.as_mut() {
+                    library.scan_directories = directories.to_vec();
+                } else {
+                    let mut library =
+                        tuliprox_core::model::LibraryConfig::from(&shared::model::LibraryConfigDto::default());
+                    library.scan_directories = directories.to_vec();
+                    next.library = Some(library);
+                }
+            }
+            None => next.library = None,
+        }
+        Arc::new(next)
+    });
+}
+
 async fn roll_back_sources_after_update_failure(
     app_state: &Arc<AppState>,
     sources_file_path: &Path,
     original_sources_file: Option<&[u8]>,
     template_snapshot: Option<(&Path, Option<&[u8]>)>,
+    previous_scan_directories: Option<Vec<tuliprox_core::model::LibraryScanDirectory>>,
     update_err: &TuliproxError,
 ) -> axum::response::Response {
     error!("Failed to complete sources configuration update: {update_err}");
+    // The live roots go back first, before any fallible disk step: a
+    // failed file restore must not leave the synced roots live, or a
+    // retry would find them already equal to the persisted ones and
+    // skip the rebuild. The rebuild runs over the restored roots, so
+    // a build that captured the synced roots is followed by one that
+    // publishes the restored state.
+    restore_live_scan_directories(app_state, previous_scan_directories.as_deref());
+    app_state.spawn_music_index_rebuild();
     if let Err(rollback_err) = restore_sources_file(sources_file_path, original_sources_file).await {
         error!("Failed to roll back source.yml after target bouquet mutation failure: {rollback_err}");
         return (
@@ -270,7 +314,14 @@ fn sanitize_target_identity_only(target: &ConfigTargetDto) -> ConfigTargetDto {
     ConfigTargetDto { id: target.id, name: target.name.clone(), ..Default::default() }
 }
 
-fn filter_app_config_by_permissions(app_config: &mut shared::model::AppConfigDto, permissions: Option<PermissionSet>) {
+fn filter_app_config_by_permissions(
+    app_config: &mut shared::model::AppConfigDto,
+    permissions: Option<PermissionSet>,
+    live_subsonic_enabled: bool,
+) {
+    // The flag mirrors the running service, not the saved file. The
+    // saved block stays for the config editor.
+    app_config.subsonic_enabled = live_subsonic_enabled;
     // Unconditional: `config.yml` goes out in full to anyone with
     // `ConfigRead`, which included the Telegram bot token, the Pushover
     // credentials and any `Authorization` header on the REST channel.
@@ -279,6 +330,34 @@ fn filter_app_config_by_permissions(app_config: &mut shared::model::AppConfigDto
     if let Some(messaging) = app_config.config.messaging.as_mut() {
         messaging.redact_secrets();
     }
+    // Same unconditional rule for the Last.fm credentials: a literal
+    // value is masked, an `${env:VAR}` reference stays visible.
+    if let Some(subsonic) = app_config.config.subsonic.as_mut() {
+        subsonic.scrobbling.lastfm.redact_secrets();
+    }
+    // The source editor selects scan directories by name, so a
+    // `SourceRead` holder gets the names (and content types) even
+    // when the config itself stays masked. Paths never ride along.
+    // Without web auth every caller may read the config, so the
+    // names ride along like with `SourceRead`.
+    let can_read_directories = match &permissions {
+        None => true,
+        Some(permissions) => permissions.contains(Permission::SourceRead),
+    };
+    if can_read_directories {
+        app_config.library_directories = app_config.config.library.as_ref().map_or_else(Vec::new, |library| {
+            let names = resolve_scan_directory_names_lenient(&library.scan_directories);
+            library
+                .scan_directories
+                .iter()
+                .zip(names)
+                .map(|(dir, name)| LibraryDirectoryInfoDto { name, content_type: dir.content_type })
+                .collect()
+        });
+    } else {
+        app_config.library_directories.clear();
+    }
+
     if let Some(permissions) = permissions {
         if !permissions.contains(Permission::ConfigRead) {
             app_config.config = ConfigDto::default();
@@ -336,6 +415,183 @@ async fn intern_save_config_main(file_path: &str, backup_dir: &str, cfg: &Config
     None
 }
 
+/// The existing inputs must still find every directory they select
+/// in the proposed library config. Names come from the same DTO
+/// conversion the loader uses, derived names included. The inputs
+/// come from the persisted sources file, not the live snapshot: with
+/// hot reload off the snapshot can lag the file, and only the file
+/// pair must stay loadable.
+async fn validate_library_input_directories(app_state: &Arc<AppState>, cfg: &ConfigDto) -> Result<(), TuliproxError> {
+    let proposed = cfg
+        .library
+        .as_ref()
+        .map(|dto| {
+            // Resolve env references like the file readers do, so an
+            // incoming placeholder name or path matches the resolved
+            // selection of a persisted input. The dto that gets
+            // saved keeps the placeholder.
+            let mut dto = dto.clone();
+            for dir in &mut dto.scan_directories {
+                dir.name.clone_from(&tuliprox_core::utils::resolve_env_var(&dir.name));
+                dir.path.clone_from(&tuliprox_core::utils::resolve_env_var(&dir.path));
+            }
+            tuliprox_core::model::LibraryConfig::from(&dto).scan_directories
+        })
+        .unwrap_or_default();
+    let inputs = persisted_source_inputs(app_state).await?;
+    tuliprox_core::model::validate_input_directories(&inputs, &proposed)
+}
+
+/// True only when the path is confirmed missing. A present path
+/// and a failed probe both count as not missing, so a caller falls
+/// back to the live snapshot only on a confirmed missing file; a
+/// permission or traversal error rejects instead.
+async fn confirmed_missing(path: &Path) -> bool { matches!(tokio::fs::try_exists(path).await, Ok(false)) }
+
+/// The inputs of the sources file on disk, read with the same
+/// `${env:...}` resolution the config loader uses, so an env-named
+/// selection matches a literal directory name. The file is parsed
+/// without preparing it: only the inputs' names and directory
+/// selections are needed here, and preparing would reject target
+/// filters that use templates from `template.yml`, which this read
+/// does not supply. The directory selections still get the prepare
+/// trim-and-drop-empty normalization, so an untrimmed selection
+/// matches the directory name it meant. Falls back to the live snapshot only when the
+/// file is confirmed missing, so a first save before any sources
+/// file was written keeps the old behavior. Any other read or
+/// parse failure rejects the save: judging against a lagging
+/// snapshot could persist a pair the next load refuses.
+async fn persisted_source_inputs(
+    app_state: &Arc<AppState>,
+) -> Result<Vec<Arc<tuliprox_core::model::ConfigInput>>, TuliproxError> {
+    let sources_file = app_state.app_config.paths.load().sources_file_path.clone();
+    if !sources_file.is_empty() {
+        match crate::config_loader::parse_sources_file_from_path(Path::new(&sources_file), true).await {
+            Ok(mut dto) => {
+                for input in &mut dto.inputs {
+                    input.normalize_directories();
+                }
+                return Ok(dto.inputs.iter().map(tuliprox_core::model::ConfigInput::from).map(Arc::new).collect());
+            }
+            Err(err) => {
+                if !confirmed_missing(Path::new(&sources_file)).await {
+                    // Never rewrite the counterpart; reject and
+                    // leave both files unchanged.
+                    return Err(TuliproxError::Config(format!(
+                        "Failed to read the persisted sources file '{sources_file}': {err}"
+                    )));
+                }
+            }
+        }
+    }
+    Ok(app_state.app_config.sources.load().inputs.clone())
+}
+
+/// The directory names of the incoming sources must exist in the
+/// persisted main config, not only in the live snapshot (see
+/// [`validate_library_input_directories`]).
+async fn validate_sources_against_persisted_config(
+    app_state: &Arc<AppState>,
+    sources: &SourcesConfigDto,
+) -> Result<(), TuliproxError> {
+    let persisted = persisted_library_scan_directories(app_state).await?;
+    let inputs: Vec<Arc<tuliprox_core::model::ConfigInput>> = sources
+        .inputs
+        .iter()
+        .map(|dto| {
+            // The validation copy resolves env references with the
+            // same resolver the file readers use, so a placeholder
+            // selection matches the directory it names on load. The
+            // dto that gets saved keeps the placeholder.
+            let mut dto = dto.clone();
+            for name in &mut dto.directories {
+                *name = tuliprox_core::utils::resolve_env_var(name);
+            }
+            dto.normalize_directories();
+            Arc::new(tuliprox_core::model::ConfigInput::from(&dto))
+        })
+        .collect();
+    tuliprox_core::model::validate_input_directories(&inputs, &persisted)
+}
+
+/// The scan directories of the main config file on disk, read with
+/// the same `${env:...}` resolution the config loader uses, with
+/// the same missing-only fallback and reject-on-error rule as
+/// [`persisted_source_inputs`].
+async fn persisted_library_scan_directories(
+    app_state: &Arc<AppState>,
+) -> Result<Vec<tuliprox_core::model::LibraryScanDirectory>, TuliproxError> {
+    let config_file = app_state.app_config.paths.load().config_file_path.clone();
+    if !config_file.is_empty() {
+        let read_path = config_file.clone();
+        // The env-resolving reader is the one `read_config_file`
+        // runs with `resolve_env` set; the file itself is only read.
+        let failure =
+            match tokio::task::spawn_blocking(move || crate::config_loader::read_config_file(&read_path, true, false))
+                .await
+            {
+                Ok(Ok(dto)) => {
+                    // The runtime copy gets the same preparation as at
+                    // startup; the persisted DTO keeps its relative
+                    // paths. Preparing a disabled library leaves the
+                    // raw paths, exactly as startup does.
+                    let mut library = dto.library.as_ref().map(tuliprox_core::model::LibraryConfig::from);
+                    if let Some(library) = library.as_mut() {
+                        // Resolve the persisted DTO's own storage
+                        // directory with the startup home/default
+                        // rules: with hot reload off the live snapshot
+                        // can still carry the previous directory.
+                        let home_path = app_state.app_config.paths.load().home_path.clone();
+                        let storage_dir = tuliprox_core::model::resolve_storage_directory(
+                            dto.storage_dir.as_deref().unwrap_or_default(),
+                            &home_path,
+                        );
+                        library.prepare(&storage_dir)?;
+                    }
+                    return Ok(library.map_or_else(Vec::new, |library| library.scan_directories));
+                }
+                Ok(Err(err)) => Some(err.to_string()),
+                Err(join_err) => Some(join_err.to_string()),
+            };
+        if let Some(message) = failure {
+            if !confirmed_missing(Path::new(&config_file)).await {
+                return Err(TuliproxError::Config(format!(
+                    "Failed to read the persisted config file '{config_file}': {message}"
+                )));
+            }
+        }
+    }
+    let config = app_state.app_config.config.load();
+    Ok(config.library.as_ref().map_or_else(Vec::new, |library| library.scan_directories.clone()))
+}
+
+/// Points the live scan directories at the persisted ones when the
+/// persisted main config is ahead of the live snapshot (hot reload
+/// off). The sources reload validates against the live snapshot, so
+/// without this a sources save that selects a just-added directory
+/// passes the persisted check above and then rolls back anyway.
+async fn sync_live_scan_directories_from_persisted(app_state: &Arc<AppState>) -> Result<bool, TuliproxError> {
+    let persisted = persisted_library_scan_directories(app_state).await?;
+    let live = app_state.app_config.config.load();
+    let live_directories: &[tuliprox_core::model::LibraryScanDirectory] =
+        live.library.as_ref().map_or(&[], |library| library.scan_directories.as_slice());
+    if live_directories == persisted.as_slice() {
+        return Ok(false);
+    }
+    app_state.app_config.config.rcu(|current| {
+        let mut next = (**current).clone();
+        if let Some(library) = next.library.as_mut() {
+            library.scan_directories.clone_from(&persisted);
+        } else {
+            let mut library = tuliprox_core::model::LibraryConfig::from(&shared::model::LibraryConfigDto::default());
+            library.scan_directories.clone_from(&persisted);
+            next.library = Some(library);
+        }
+        Arc::new(next)
+    });
+    Ok(true)
+}
+
 /// Decide what an incoming config does to the recording block.
 ///
 /// Counting the queue is the root check: an entry only exists while a
@@ -374,6 +630,60 @@ fn restore_written_plugin_lists(incoming: &mut ConfigDto, written: &ConfigDto) {
     let plugins = incoming.plugins.get_or_insert_with(Default::default);
     plugins.repositories.clone_from(&written.repositories);
     plugins.plugins.clone_from(&written.plugins);
+}
+
+/// Put the written scrobbling values over the env-resolved copy for
+/// reading: an `${env:VAR}` reference stays a reference on the page,
+/// so a later save cannot write the resolved value into `config.yml`.
+/// Literal credentials arrive resolved and the permission filter
+/// masks them right after.
+fn restore_written_scrobbling(incoming: &mut ConfigDto, written: &ConfigDto) {
+    let (Some(incoming), Some(written)) = (incoming.subsonic.as_mut(), written.subsonic.as_ref()) else {
+        return;
+    };
+    if is_env_reference(written.scrobbling.listenbrainz.api_url.trim()) {
+        incoming.scrobbling.listenbrainz.api_url.clone_from(&written.scrobbling.listenbrainz.api_url);
+    }
+    for (incoming_value, written_value) in [
+        (&mut incoming.scrobbling.lastfm.api_key, &written.scrobbling.lastfm.api_key),
+        (&mut incoming.scrobbling.lastfm.api_secret, &written.scrobbling.lastfm.api_secret),
+    ] {
+        if let Some(written_secret) = written_value {
+            if is_env_reference(written_secret.trim()) {
+                *incoming_value = Some(written_secret.clone());
+            }
+        }
+    }
+}
+
+/// Restores stored scrobbling secrets on a save where the page sends
+/// them back masked, and keeps a written `${env:VAR}` reference when
+/// a client echoes its resolved value back. A genuinely edited value
+/// passes through untouched.
+fn restore_subsonic_secrets_from_written(incoming: &mut ConfigDto, written: &ConfigDto) {
+    let (Some(incoming), Some(written)) = (incoming.subsonic.as_mut(), written.subsonic.as_ref()) else {
+        return;
+    };
+    let url = &mut incoming.scrobbling.listenbrainz.api_url;
+    if is_env_reference(written.scrobbling.listenbrainz.api_url.trim())
+        && *url == tuliprox_core::utils::resolve_env_var(&written.scrobbling.listenbrainz.api_url)
+    {
+        url.clone_from(&written.scrobbling.listenbrainz.api_url);
+    }
+    for (incoming_value, written_value) in [
+        (&mut incoming.scrobbling.lastfm.api_key, &written.scrobbling.lastfm.api_key),
+        (&mut incoming.scrobbling.lastfm.api_secret, &written.scrobbling.lastfm.api_secret),
+    ] {
+        let Some(written_secret) = written_value else {
+            continue;
+        };
+        let echoes_resolved = is_env_reference(written_secret.trim())
+            && incoming_value.as_deref() == Some(tuliprox_core::utils::resolve_env_var(written_secret).as_str());
+        let sends_mask = incoming_value.as_deref().is_some_and(|value| value.trim() == shared::model::REDACTED_SECRET);
+        if echoes_resolved || sends_mask {
+            *incoming_value = Some(written_secret.clone());
+        }
+    }
 }
 
 fn is_env_reference(text: &str) -> bool {
@@ -526,6 +836,7 @@ async fn save_config_main(
         (paths.config_file_path.clone(), config.get_backup_dir().to_string())
     };
 
+    let _save_lock = app_state.app_config.file_locks.write_lock_str(CONFIG_SOURCES_SAVE_LOCK).await;
     let _lock = app_state.app_config.file_locks.write_lock(Path::new(&file_path)).await;
     let current_revision = match read_file_revision(&file_path).await {
         Ok(revision) => revision,
@@ -557,7 +868,10 @@ async fn save_config_main(
         match tokio::task::spawn_blocking(move || crate::config_loader::read_config_file(&read_path, false, false))
             .await
         {
-            Ok(Ok(written)) => restore_written_plugin_lists(&mut cfg, &written),
+            Ok(Ok(written)) => {
+                restore_written_plugin_lists(&mut cfg, &written);
+                restore_subsonic_secrets_from_written(&mut cfg, &written);
+            }
             Ok(Err(err)) => {
                 error!("Failed to read config.yml '{file_path}': {err}");
                 return internal_server_error!();
@@ -569,6 +883,21 @@ async fn save_config_main(
         }
     }
 
+    // A mask with no stored value to restore from must not be
+    // written over the file as if it were the credential.
+    let lastfm_masked_without_stored = cfg.subsonic.as_ref().is_some_and(|subsonic| {
+        let lastfm = &subsonic.scrobbling.lastfm;
+        [&lastfm.api_key, &lastfm.api_secret]
+            .iter()
+            .any(|value| value.as_deref().is_some_and(|secret| secret.trim() == shared::model::REDACTED_SECRET))
+    });
+    if lastfm_masked_without_stored {
+        return (axum::http::StatusCode::BAD_REQUEST, axum::Json(json!({
+            "error": "subsonic.scrobbling.lastfm secret was sent redacted without a stored value; please re-enter the secret"
+        })))
+        .into_response();
+    }
+
     if let Err(err) = cfg.prepare(false) {
         return (axum::http::StatusCode::BAD_REQUEST, axum::Json(json!({"error": err.to_string()}))).into_response();
     }
@@ -576,7 +905,26 @@ async fn save_config_main(
         return (axum::http::StatusCode::BAD_REQUEST, axum::Json(json!({"error": "Invalid content"}))).into_response();
     }
     {
-        let next_config = crate::model::Config::from(&cfg);
+        // Validate a copy with `${env:VAR}` references resolved, the
+        // same way the file reader resolves them. The saved copy
+        // keeps the references as written.
+        let mut validation_cfg = cfg.clone();
+        if let Some(subsonic) = validation_cfg.subsonic.as_mut() {
+            let api_url = tuliprox_core::utils::resolve_env_var(&subsonic.scrobbling.listenbrainz.api_url);
+            subsonic.scrobbling.listenbrainz.api_url = api_url;
+            for secret in [&mut subsonic.scrobbling.lastfm.api_key, &mut subsonic.scrobbling.lastfm.api_secret] {
+                if let Some(value) = secret.as_mut() {
+                    *value = tuliprox_core::utils::resolve_env_var(value);
+                }
+            }
+        }
+        let next_config = crate::model::Config::from(&validation_cfg);
+        if let Some(subsonic) = next_config.subsonic.as_ref() {
+            if let Err(err) = subsonic.prepare() {
+                return (axum::http::StatusCode::BAD_REQUEST, axum::Json(json!({"error": err.to_string()})))
+                    .into_response();
+            }
+        }
         let sources = app_state.app_config.sources.load();
         if let Err(err) = crate::model::ProxyAssignments::from_config(&next_config, &sources, true) {
             return (axum::http::StatusCode::BAD_REQUEST, axum::Json(json!({"error": err.to_string()})))
@@ -588,6 +936,10 @@ async fn save_config_main(
         return (axum::http::StatusCode::CONFLICT, axum::Json(json!({"error": refusal.to_string()}))).into_response();
     }
     if let Err(err) = validate_library_paths_from_dto(&cfg) {
+        (axum::http::StatusCode::BAD_REQUEST, axum::Json(json!({"error": err.to_string()}))).into_response()
+    } else if let Err(err) = validate_library_input_directories(&app_state, &cfg).await {
+        // Renaming or removing a directory an input selects must not
+        // persist: the next config load would reject the sources.
         (axum::http::StatusCode::BAD_REQUEST, axum::Json(json!({"error": err.to_string()}))).into_response()
     } else {
         if let Err(err) = persist_messaging_templates(&app_state.app_config, &mut cfg).await {
@@ -647,6 +999,7 @@ async fn save_config_sources(
     axum::extract::Json(mut sources): axum::extract::Json<SourcesConfigDto>,
 ) -> impl axum::response::IntoResponse + Send {
     let sources_file_path = app_state.app_config.paths.load().sources_file_path.clone();
+    let _save_lock = app_state.app_config.file_locks.write_lock_str(CONFIG_SOURCES_SAVE_LOCK).await;
     let _source_lock = app_state.app_config.file_locks.write_lock(Path::new(&sources_file_path)).await;
     let _bouquet_mutation_lock =
         app_state.app_config.file_locks.write_lock_str(tuliprox_repository::TARGET_BOUQUET_MUTATION_LOCK).await;
@@ -688,6 +1041,10 @@ async fn save_config_sources(
     }) {
         error!("Failed to merge sources secrets: {err}");
         return (axum::http::StatusCode::BAD_REQUEST, axum::Json(json!({"error": err}))).into_response();
+    }
+
+    if let Err(err) = validate_sources_against_persisted_config(&app_state, &sources).await {
+        return (axum::http::StatusCode::BAD_REQUEST, axum::Json(json!({"error": err.to_string()}))).into_response();
     }
 
     let templates_to_persist =
@@ -737,6 +1094,28 @@ async fn save_config_sources(
         }
     }
 
+    // The reload validates against the live snapshot: bring its scan
+    // directories to the persisted state first, or a directory the
+    // persisted check just accepted would fail here and roll back.
+    // The previous roots ride along into every rollback below, so a
+    // failed save leaves the live roots as they were and a retry
+    // syncs (and rebuilds the music index) again.
+    let previous_scan_directories = capture_live_scan_directories(&app_state);
+    let scan_directories_synced = match sync_live_scan_directories_from_persisted(&app_state).await {
+        Ok(changed) => changed,
+        Err(sync_err) => {
+            return roll_back_sources_after_update_failure(
+                &app_state,
+                Path::new(&sources_file_path),
+                original_sources_file.as_deref(),
+                template_snapshot.as_ref().map(|(path, content)| (Path::new(path), content.as_deref())),
+                previous_scan_directories.clone(),
+                &sync_err,
+            )
+            .await;
+        }
+    };
+
     // Reload before deleting bouquets so a failed reload can restore the persisted
     // configuration without having touched target-local state.
     if let Err(reload_err) = ConfigFile::load_sources(&app_state).await {
@@ -745,6 +1124,7 @@ async fn save_config_sources(
             Path::new(&sources_file_path),
             original_sources_file.as_deref(),
             template_snapshot.as_ref().map(|(path, content)| (Path::new(path), content.as_deref())),
+            previous_scan_directories.clone(),
             &reload_err,
         )
         .await;
@@ -757,9 +1137,17 @@ async fn save_config_sources(
             Path::new(&sources_file_path),
             original_sources_file.as_deref(),
             template_snapshot.as_ref().map(|(path, content)| (Path::new(path), content.as_deref())),
+            previous_scan_directories.clone(),
             &mutation_err,
         )
         .await;
+    }
+
+    // A sync that changed the live scan roots only takes effect for
+    // music once the index rebuilds over them; the source reload has
+    // succeeded by now, so the rebuild can run.
+    if scan_directories_synced {
+        app_state.spawn_music_index_rebuild();
     }
 
     app_state.active_provider.update_config(&app_state.app_config);
@@ -795,7 +1183,10 @@ async fn get_config_api_proxy_config_common(
             return internal_server_error!();
         }
     };
-    match read_api_proxy_file_with_templates(
+    // Duplicate-tolerant on purpose: the UI must load the users that
+    // carry a pre-existing duplicate so an admin can repair them.
+    // Saves stay strict through the candidate validation.
+    match read_api_proxy_file_with_templates_allowing_duplicate_subsonic_passwords(
         api_proxy_file_path.as_str(),
         true,
         app_state.app_config.api_proxy.load().as_ref().and_then(|config| config.templates.as_deref()),
@@ -868,10 +1259,25 @@ async fn save_config_api_proxy_config(
     };
 
     // Full-config validation: catches duplicate server names, duplicate usernames/tokens
-    // and users referencing missing servers, which per-row validate() cannot see
+    // and users referencing missing servers, which per-row validate() cannot see.
+    // The DTO pass tolerates a duplicate the live config already carries;
+    // the candidate validation below decides with the repair rule.
     let stored_plans = updated_api_proxy.plans.clone();
     let mut updated_api_proxy_dto = ApiProxyConfigDto::from(&updated_api_proxy);
-    if let Err(err) = updated_api_proxy_dto.prepare_with_templates(updated_api_proxy.templates.as_deref()) {
+    if let Err(err) = updated_api_proxy_dto
+        .prepare_with_templates_allowing_duplicate_subsonic_passwords(updated_api_proxy.templates.as_deref())
+    {
+        return (axum::http::StatusCode::BAD_REQUEST, axum::Json(json!({"error": err.to_string()}))).into_response();
+    }
+
+    // Plans live in plans.yml, so re-inject them (the DTO round-trip drops them).
+    let mut stored_api_proxy =
+        ApiProxyConfig::from_dto_with_templates(&updated_api_proxy_dto, updated_api_proxy.templates.clone());
+    stored_api_proxy.set_plans(stored_plans);
+
+    // Validate before persistence: a rejected candidate leaves the
+    // file and the live config untouched.
+    if let Err(err) = app_state.app_config.validate_api_proxy_candidate(&stored_api_proxy) {
         return (axum::http::StatusCode::BAD_REQUEST, axum::Json(json!({"error": err.to_string()}))).into_response();
     }
 
@@ -880,11 +1286,11 @@ async fn save_config_api_proxy_config(
             .into_response();
     }
     // Persist succeeded — now update in‑memory state with the prepared config.
-    // Plans live in plans.yml, so re-inject them (the DTO round-trip drops them).
-    let mut stored_api_proxy =
-        ApiProxyConfig::from_dto_with_templates(&updated_api_proxy_dto, updated_api_proxy.templates.clone());
-    stored_api_proxy.set_plans(stored_plans);
-    app_state.app_config.api_proxy.store(Some(Arc::new(stored_api_proxy)));
+    if let Err(err) = app_state.app_config.set_api_proxy(stored_api_proxy) {
+        return (axum::http::StatusCode::INTERNAL_SERVER_ERROR, axum::Json(json!({"error": err.to_string()})))
+            .into_response();
+    }
+    app_state.subsonic_users.sync_from_config(&app_state.app_config);
 
     let updated_revision = match read_file_revision(&api_proxy_file_path).await {
         Ok(revision) => revision,
@@ -974,6 +1380,7 @@ async fn get_config_common(app_state: &Arc<AppState>, permissions: Option<Permis
     match read_result {
         Ok(mut app_config) => {
             restore_written_plugin_lists(&mut app_config.config, &written);
+            restore_written_scrobbling(&mut app_config.config, &written);
             if let Ok(written_sources) =
                 crate::config_loader::read_sources_file_from_path(Path::new(&sources_file_path), false, false, None)
                     .await
@@ -999,7 +1406,9 @@ async fn get_config_common(app_state: &Arc<AppState>, permissions: Option<Permis
             } else {
                 let loaded_scope = app_state.app_config.sources.load().playlist_update_scope();
                 let scope_matches = matches_playlist_scope(&app_config.sources, &loaded_scope);
-                filter_app_config_by_permissions(&mut app_config, permissions);
+                let live_subsonic_enabled =
+                    app_state.app_config.config.load().subsonic.as_ref().is_some_and(|subsonic| subsonic.enabled);
+                filter_app_config_by_permissions(&mut app_config, permissions, live_subsonic_enabled);
                 let has_visible_targets = app_config.sources.sources.iter().any(|source| !source.targets.is_empty());
                 let mut response = axum::response::Json(app_config).into_response();
                 if scope_matches && has_visible_targets {
@@ -1258,24 +1667,44 @@ async fn save_config_plans(
     if let Err(err) = req_plans.prepare() {
         return (StatusCode::BAD_REQUEST, axum::Json(json!({"error": err.to_string()}))).into_response();
     }
-    let (plans_path_str, backup_dir) = {
+    let (api_proxy_file_path, plans_path_str, backup_dir) = {
         let paths = app_state.app_config.paths.load();
         let config = app_state.app_config.config.load();
         (
+            paths.api_proxy_file_path.clone(),
             plans_file_path(paths.api_proxy_file_path.as_str()).to_string_lossy().to_string(),
             config.get_backup_dir().to_string(),
         )
     };
+    // Lock order is api-proxy first, then plans. Holding the api-proxy
+    // mutation lock from the candidate build through the publication
+    // keeps a concurrent user save or delete from publishing in
+    // between and getting overwritten by this save.
+    let _api_proxy_lock = app_state.app_config.file_locks.write_lock(Path::new(&api_proxy_file_path)).await;
     let _lock = app_state.app_config.file_locks.write_lock(Path::new(&plans_path_str)).await;
-    if let Err(err) = save_plans(&plans_path_str, &backup_dir, &req_plans).await {
-        return (StatusCode::INTERNAL_SERVER_ERROR, axum::Json(json!({"error": err.to_string()}))).into_response();
-    }
-    // Re-resolve users against the new plans without a restart.
-    if let Some(api_proxy) = app_state.app_config.api_proxy.load().as_deref() {
+    // Re-resolve users against the new plans without a restart. Build
+    // and validate the candidate before the plans file is written, so
+    // a rejection leaves persistence and the live config untouched.
+    // Plans do not touch music passwords, so a duplicate carried from
+    // startup passes the repair rule and cannot fail the save.
+    let updated = app_state.app_config.api_proxy.load().as_deref().map(|api_proxy| {
         let mut updated = api_proxy.clone();
         let plans = req_plans.plans.iter().map(|plan| Arc::new(UserPlan::from(plan))).collect();
         updated.set_plans(plans);
-        app_state.app_config.api_proxy.store(Some(Arc::new(updated)));
+        updated
+    });
+    if let Some(updated) = &updated {
+        if let Err(err) = app_state.app_config.validate_api_proxy_candidate(updated) {
+            return (StatusCode::BAD_REQUEST, axum::Json(json!({"error": err.to_string()}))).into_response();
+        }
+    }
+    if let Err(err) = save_plans(&plans_path_str, &backup_dir, &req_plans).await {
+        return (StatusCode::INTERNAL_SERVER_ERROR, axum::Json(json!({"error": err.to_string()}))).into_response();
+    }
+    if let Some(updated) = updated {
+        if let Err(err) = app_state.app_config.set_api_proxy(updated) {
+            return (StatusCode::INTERNAL_SERVER_ERROR, axum::Json(json!({"error": err.to_string()}))).into_response();
+        }
     }
     StatusCode::OK.into_response()
 }
@@ -1647,6 +2076,1722 @@ mod tests {
         assert_origin_timeout_config_contract(&app, &file, &dto, &router).await;
     }
 
+    #[tokio::test]
+    async fn save_config_main_rejects_an_invalid_subsonic_block_before_writing() {
+        use axum::{
+            body::{to_bytes, Body},
+            http::Request,
+        };
+        use tower::ServiceExt;
+        let temp = tempfile::tempdir().unwrap();
+        let file = temp.path().join("config.yml");
+        let config = crate::model::Config {
+            backup_dir: Some(temp.path().join("backup").to_string_lossy().into_owned()),
+            ..Default::default()
+        };
+        let app = crate::api::model::create_test_app_state(config);
+        let mut paths = app.app_config.paths.load_full().as_ref().clone();
+        paths.home_path = temp.path().to_string_lossy().into_owned();
+        paths.config_path.clone_from(&paths.home_path);
+        paths.storage_path.clone_from(&paths.home_path);
+        paths.config_file_path = file.to_string_lossy().into_owned();
+        app.app_config.paths.store(Arc::new(paths));
+        let mut dto = ConfigDto::default();
+        dto.api.host = "127.0.0.1".to_string();
+        dto.api.port = 18942;
+        dto.storage_dir = Some(temp.path().to_string_lossy().into_owned());
+        dto.backup_dir = Some(temp.path().join("backup").to_string_lossy().into_owned());
+        tokio::fs::write(&file, serde_saphyr::to_string(&dto).unwrap()).await.unwrap();
+        let before = tokio::fs::read(&file).await.unwrap();
+        let router = axum::Router::new()
+            .route("/config/main", axum::routing::post(super::save_config_main))
+            .with_state(Arc::clone(&app));
+
+        let mut body = serde_json::to_value(&dto).unwrap();
+        body["subsonic"] = serde_json::json!({ "enabled": true, "max_transcodes": 0 });
+        let revision = super::read_file_revision(file.to_str().unwrap()).await.unwrap();
+        let response = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/config/main")
+                    .header("content-type", "application/json")
+                    .header(HEADER_IF_MATCH, revision)
+                    .body(Body::from(serde_json::to_vec(&body).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "a zero transcode cap must answer 400");
+        let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        assert!(String::from_utf8_lossy(&bytes).contains("max_transcodes"), "{}", String::from_utf8_lossy(&bytes));
+        assert_eq!(tokio::fs::read(&file).await.unwrap(), before, "the invalid config must not be written");
+    }
+
+    #[tokio::test]
+    async fn save_config_main_rejects_renaming_a_selected_library_directory() {
+        use axum::{
+            body::{to_bytes, Body},
+            http::Request,
+        };
+        use shared::model::{InputType, LibraryConfigDto, LibraryContentType, LibraryScanDirectoryDto};
+        use tower::ServiceExt;
+
+        let temp = tempfile::tempdir().unwrap();
+        let media = temp.path().join("media");
+        tokio::fs::create_dir_all(&media).await.unwrap();
+        let file = temp.path().join("config.yml");
+        let directory = |name: &str| LibraryScanDirectoryDto {
+            path: media.to_string_lossy().into_owned(),
+            name: name.to_string(),
+            content_type: LibraryContentType::Music,
+            ..LibraryScanDirectoryDto::default()
+        };
+        let live_library = crate::model::LibraryConfig::from(&LibraryConfigDto {
+            enabled: true,
+            scan_directories: vec![directory("music")],
+            ..LibraryConfigDto::default()
+        });
+        let config = crate::model::Config {
+            backup_dir: Some(temp.path().join("backup").to_string_lossy().into_owned()),
+            library: Some(live_library),
+            ..Default::default()
+        };
+        let app = crate::api::model::create_test_app_state(config);
+        let music_input = Arc::new(crate::model::ConfigInput {
+            name: Arc::from("musicin"),
+            input_type: InputType::MusicLibrary,
+            directories: vec![Arc::from("music")],
+            ..crate::model::ConfigInput::default()
+        });
+        app.app_config
+            .set_sources(crate::model::SourcesConfig { inputs: vec![music_input], ..Default::default() })
+            .expect("live input selects the live directory name");
+        let mut paths = app.app_config.paths.load_full().as_ref().clone();
+        paths.home_path = temp.path().to_string_lossy().into_owned();
+        paths.config_path.clone_from(&paths.home_path);
+        paths.storage_path.clone_from(&paths.home_path);
+        paths.config_file_path = file.to_string_lossy().into_owned();
+        app.app_config.paths.store(Arc::new(paths));
+
+        let dto = |name: &str| {
+            let mut dto = ConfigDto::default();
+            dto.api.host = "127.0.0.1".to_string();
+            dto.api.port = 18943;
+            dto.storage_dir = Some(temp.path().to_string_lossy().into_owned());
+            dto.backup_dir = Some(temp.path().join("backup").to_string_lossy().into_owned());
+            dto.library = Some(LibraryConfigDto {
+                enabled: true,
+                scan_directories: vec![directory(name)],
+                ..LibraryConfigDto::default()
+            });
+            dto
+        };
+        tokio::fs::write(&file, serde_saphyr::to_string(&dto("jazz")).unwrap()).await.unwrap();
+        let before = tokio::fs::read(&file).await.unwrap();
+        let router = axum::Router::new()
+            .route("/config/main", axum::routing::post(super::save_config_main))
+            .with_state(Arc::clone(&app));
+        let post = |body: serde_json::Value| {
+            let router = router.clone();
+            let file = file.clone();
+            async move {
+                let revision = super::read_file_revision(file.to_str().unwrap()).await.unwrap();
+                router
+                    .oneshot(
+                        Request::builder()
+                            .method("POST")
+                            .uri("/config/main")
+                            .header("content-type", "application/json")
+                            .header(HEADER_IF_MATCH, revision)
+                            .body(Body::from(serde_json::to_vec(&body).unwrap()))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap()
+            }
+        };
+
+        // Renaming the directory the input selects must be rejected
+        // before anything is written: the next config load would fail.
+        let response = post(serde_json::to_value(dto("jazz")).unwrap()).await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let text = String::from_utf8_lossy(&bytes);
+        assert!(text.contains("Input 'musicin'"), "{text}");
+        assert!(text.contains("unknown library directory 'music'"), "{text}");
+        assert_eq!(tokio::fs::read(&file).await.unwrap(), before, "a rejected rename writes nothing");
+
+        // Keeping the selected name saves fine.
+        let response = post(serde_json::to_value(dto("music")).unwrap()).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let stored = tokio::fs::read_to_string(&file).await.unwrap();
+        assert!(stored.contains("music"), "{stored}");
+    }
+
+    #[tokio::test]
+    async fn save_config_main_checks_the_persisted_sources_not_the_live_snapshot() {
+        use axum::{
+            body::{to_bytes, Body},
+            http::Request,
+        };
+        use shared::model::{
+            ConfigInputDto, InputType, LibraryConfigDto, LibraryContentType, LibraryScanDirectoryDto, SourcesConfigDto,
+        };
+        use tower::ServiceExt;
+
+        let temp = tempfile::tempdir().unwrap();
+        let media = temp.path().join("media");
+        tokio::fs::create_dir_all(&media).await.unwrap();
+        let file = temp.path().join("config.yml");
+        let sources_file = temp.path().join("source.yml");
+        let directory = |name: &str| LibraryScanDirectoryDto {
+            path: media.to_string_lossy().into_owned(),
+            name: name.to_string(),
+            content_type: LibraryContentType::Music,
+            ..LibraryScanDirectoryDto::default()
+        };
+        let live_library = crate::model::LibraryConfig::from(&LibraryConfigDto {
+            enabled: true,
+            scan_directories: vec![directory("music")],
+            ..LibraryConfigDto::default()
+        });
+        let config = crate::model::Config {
+            backup_dir: Some(temp.path().join("backup").to_string_lossy().into_owned()),
+            library: Some(live_library),
+            ..Default::default()
+        };
+        let app = crate::api::model::create_test_app_state(config);
+        // The live snapshot selects no directory, but the persisted
+        // sources file does. A main save that renames the directory
+        // must be judged against the file on disk, or the next load
+        // of the pair fails.
+        assert!(app.app_config.sources.load().inputs.is_empty());
+        let mut paths = app.app_config.paths.load_full().as_ref().clone();
+        paths.home_path = temp.path().to_string_lossy().into_owned();
+        paths.config_path.clone_from(&paths.home_path);
+        paths.storage_path.clone_from(&paths.home_path);
+        paths.config_file_path = file.to_string_lossy().into_owned();
+        paths.sources_file_path = sources_file.to_string_lossy().into_owned();
+        app.app_config.paths.store(Arc::new(paths));
+        let persisted_sources = SourcesConfigDto {
+            inputs: vec![ConfigInputDto {
+                name: Arc::from("musicin"),
+                input_type: InputType::MusicLibrary,
+                directories: vec!["music".to_string()],
+                ..ConfigInputDto::default()
+            }],
+            ..SourcesConfigDto::default()
+        };
+        tokio::fs::write(&sources_file, serde_saphyr::to_string(&persisted_sources).unwrap()).await.unwrap();
+
+        let dto = |name: &str| {
+            let mut dto = ConfigDto::default();
+            dto.api.host = "127.0.0.1".to_string();
+            dto.api.port = 18944;
+            dto.storage_dir = Some(temp.path().to_string_lossy().into_owned());
+            dto.backup_dir = Some(temp.path().join("backup").to_string_lossy().into_owned());
+            dto.library = Some(LibraryConfigDto {
+                enabled: true,
+                scan_directories: vec![directory(name)],
+                ..LibraryConfigDto::default()
+            });
+            dto
+        };
+        tokio::fs::write(&file, serde_saphyr::to_string(&dto("music")).unwrap()).await.unwrap();
+        let before = tokio::fs::read(&file).await.unwrap();
+        let router = axum::Router::new()
+            .route("/config/main", axum::routing::post(super::save_config_main))
+            .with_state(Arc::clone(&app));
+        let post = |body: serde_json::Value| {
+            let router = router.clone();
+            let file = file.clone();
+            async move {
+                let revision = super::read_file_revision(file.to_str().unwrap()).await.unwrap();
+                router
+                    .oneshot(
+                        Request::builder()
+                            .method("POST")
+                            .uri("/config/main")
+                            .header("content-type", "application/json")
+                            .header(HEADER_IF_MATCH, revision)
+                            .body(Body::from(serde_json::to_vec(&body).unwrap()))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap()
+            }
+        };
+
+        let response = post(serde_json::to_value(dto("jazz")).unwrap()).await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "renaming a persisted-selected directory is rejected");
+        let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let text = String::from_utf8_lossy(&bytes);
+        assert!(text.contains("Input 'musicin'"), "{text}");
+        assert_eq!(tokio::fs::read(&file).await.unwrap(), before, "a rejected rename writes nothing");
+
+        let response = post(serde_json::to_value(dto("music")).unwrap()).await;
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn save_config_main_ignores_external_template_use_in_persisted_sources() {
+        use axum::{
+            body::{to_bytes, Body},
+            http::Request,
+        };
+        use shared::model::{LibraryConfigDto, LibraryContentType, LibraryScanDirectoryDto};
+        use tower::ServiceExt;
+
+        let temp = tempfile::tempdir().unwrap();
+        let media = temp.path().join("media");
+        tokio::fs::create_dir_all(&media).await.unwrap();
+        let file = temp.path().join("config.yml");
+        let sources_file = temp.path().join("source.yml");
+        let template_file = temp.path().join("template.yml");
+        let directory = |name: &str| LibraryScanDirectoryDto {
+            path: media.to_string_lossy().into_owned(),
+            name: name.to_string(),
+            content_type: LibraryContentType::Music,
+            ..LibraryScanDirectoryDto::default()
+        };
+        let live_library = crate::model::LibraryConfig::from(&LibraryConfigDto {
+            enabled: true,
+            scan_directories: vec![directory("music")],
+            ..LibraryConfigDto::default()
+        });
+        let config = crate::model::Config {
+            backup_dir: Some(temp.path().join("backup").to_string_lossy().into_owned()),
+            library: Some(live_library),
+            ..Default::default()
+        };
+        let app = crate::api::model::create_test_app_state(config);
+        let mut paths = app.app_config.paths.load_full().as_ref().clone();
+        paths.home_path = temp.path().to_string_lossy().into_owned();
+        paths.config_path.clone_from(&paths.home_path);
+        paths.storage_path.clone_from(&paths.home_path);
+        paths.config_file_path = file.to_string_lossy().into_owned();
+        paths.sources_file_path = sources_file.to_string_lossy().into_owned();
+        paths.template_file_path = Some(template_file.to_string_lossy().into_owned());
+        app.app_config.paths.store(Arc::new(paths));
+
+        // The persisted target filter uses a template that only the
+        // external template file defines. Preparing the persisted
+        // sources without that file rejects it, but the main save only
+        // needs the inputs and their directory selections.
+        tokio::fs::write(&template_file, "templates:\n  - name: EXTONLY\n    value: 'Name ~ \"x\"'\n").await.unwrap();
+        tokio::fs::write(
+            &sources_file,
+            "inputs:\n  - name: musicin\n    type: music_library\n    directories: [music]\nsources:\n  - inputs: [musicin]\n    targets:\n      - name: music-target\n        filter: \"!EXTONLY!\"\n        output:\n          - type: m3u\n",
+        )
+        .await
+        .unwrap();
+
+        let dto = |name: &str| {
+            let mut dto = ConfigDto::default();
+            dto.api.host = "127.0.0.1".to_string();
+            dto.api.port = 18944;
+            dto.storage_dir = Some(temp.path().to_string_lossy().into_owned());
+            dto.backup_dir = Some(temp.path().join("backup").to_string_lossy().into_owned());
+            dto.library = Some(LibraryConfigDto {
+                enabled: true,
+                scan_directories: vec![directory(name)],
+                ..LibraryConfigDto::default()
+            });
+            dto
+        };
+        tokio::fs::write(&file, serde_saphyr::to_string(&dto("music")).unwrap()).await.unwrap();
+        let router = axum::Router::new()
+            .route("/config/main", axum::routing::post(super::save_config_main))
+            .with_state(Arc::clone(&app));
+        let post = |body: serde_json::Value| {
+            let router = router.clone();
+            let file = file.clone();
+            async move {
+                let revision = super::read_file_revision(file.to_str().unwrap()).await.unwrap();
+                router
+                    .oneshot(
+                        Request::builder()
+                            .method("POST")
+                            .uri("/config/main")
+                            .header("content-type", "application/json")
+                            .header(HEADER_IF_MATCH, revision)
+                            .body(Body::from(serde_json::to_vec(&body).unwrap()))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap()
+            }
+        };
+
+        let response = post(serde_json::to_value(dto("music")).unwrap()).await;
+        assert_eq!(
+            response.status(),
+            StatusCode::OK,
+            "a main save is not rejected by template use in the persisted sources"
+        );
+
+        // The directory check still runs on the parsed inputs:
+        // renaming the selected directory stays rejected.
+        let response = post(serde_json::to_value(dto("jazz")).unwrap()).await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "renaming the selected directory is rejected");
+        let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let text = String::from_utf8_lossy(&bytes);
+        assert!(text.contains("unknown library directory 'music'"), "{text}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn persisted_counterparts_reject_when_the_parent_dir_is_untraversable() {
+        use shared::model::{LibraryConfigDto, LibraryContentType, LibraryScanDirectoryDto};
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = tempfile::tempdir().unwrap();
+        let media = temp.path().join("media");
+        tokio::fs::create_dir_all(&media).await.unwrap();
+        let sealed = temp.path().join("sealed");
+        tokio::fs::create_dir_all(&sealed).await.unwrap();
+        tokio::fs::write(sealed.join("source.yml"), "inputs: []\nsources: []\n").await.unwrap();
+        let directory = LibraryScanDirectoryDto {
+            path: media.to_string_lossy().into_owned(),
+            name: "live".to_string(),
+            content_type: LibraryContentType::Music,
+            ..LibraryScanDirectoryDto::default()
+        };
+        let persisted_dto = ConfigDto {
+            backup_dir: Some(temp.path().join("backup").to_string_lossy().into_owned()),
+            library: Some(LibraryConfigDto {
+                enabled: true,
+                scan_directories: vec![directory.clone()],
+                ..LibraryConfigDto::default()
+            }),
+            ..ConfigDto::default()
+        };
+        tokio::fs::write(sealed.join("config.yml"), serde_saphyr::to_string(&persisted_dto).unwrap()).await.unwrap();
+
+        let live_library = crate::model::LibraryConfig::from(&LibraryConfigDto {
+            enabled: true,
+            scan_directories: vec![directory],
+            ..LibraryConfigDto::default()
+        });
+        let config = crate::model::Config {
+            backup_dir: Some(temp.path().join("backup").to_string_lossy().into_owned()),
+            library: Some(live_library),
+            ..Default::default()
+        };
+        let app = crate::api::model::create_test_app_state(config);
+        let mut paths = app.app_config.paths.load_full().as_ref().clone();
+        paths.home_path = temp.path().to_string_lossy().into_owned();
+        paths.config_path.clone_from(&paths.home_path);
+        paths.storage_path.clone_from(&paths.home_path);
+        paths.config_file_path = sealed.join("config.yml").to_string_lossy().into_owned();
+        paths.sources_file_path = sealed.join("source.yml").to_string_lossy().into_owned();
+        app.app_config.paths.store(Arc::new(paths));
+
+        std::fs::set_permissions(&sealed, std::fs::Permissions::from_mode(0o000)).expect("seal the parent dir");
+        if std::fs::read(sealed.join("source.yml")).is_ok() {
+            // Permitted to read anyway (for example as root): nothing to prove.
+            std::fs::set_permissions(&sealed, std::fs::Permissions::from_mode(0o700)).expect("restore access");
+            return;
+        }
+
+        let err = super::persisted_source_inputs(&app)
+            .await
+            .expect_err("an untraversable sources parent rejects instead of using the live snapshot");
+        assert!(err.to_string().contains("Failed to read"), "{err}");
+        let err = super::persisted_library_scan_directories(&app)
+            .await
+            .expect_err("an untraversable config parent rejects instead of using the live snapshot");
+        assert!(err.to_string().contains("Failed to read"), "{err}");
+
+        std::fs::set_permissions(&sealed, std::fs::Permissions::from_mode(0o700)).expect("restore access");
+
+        // A confirmed missing counterpart still falls back to the
+        // live snapshot in both directions.
+        let mut paths = app.app_config.paths.load_full().as_ref().clone();
+        paths.config_file_path = temp.path().join("missing-config.yml").to_string_lossy().into_owned();
+        paths.sources_file_path = temp.path().join("missing-source.yml").to_string_lossy().into_owned();
+        app.app_config.paths.store(Arc::new(paths));
+        let inputs = super::persisted_source_inputs(&app).await.expect("a missing sources file falls back");
+        assert_eq!(inputs.len(), 0, "the live snapshot has no inputs in this fixture");
+        let dirs = super::persisted_library_scan_directories(&app).await.expect("a missing config file falls back");
+        let names: Vec<&str> = dirs.iter().map(|dir| dir.name.as_str()).collect();
+        assert_eq!(names, vec!["live"], "the fallback returns the live scan directories");
+    }
+
+    #[tokio::test]
+    async fn persisted_library_scan_directories_prepares_relative_roots_against_storage_dir() {
+        use shared::model::{ConfigDto, LibraryConfigDto, LibraryScanDirectoryDto};
+
+        let temp = tempfile::tempdir().unwrap();
+        let storage = temp.path().join("storage");
+        let media = storage.join("media");
+        tokio::fs::create_dir_all(&media).await.unwrap();
+        let expected = std::fs::canonicalize(&media).unwrap().to_string_lossy().into_owned();
+
+        let persisted_dto = ConfigDto {
+            storage_dir: Some(storage.to_string_lossy().into_owned()),
+            library: Some(LibraryConfigDto {
+                enabled: true,
+                scan_directories: vec![LibraryScanDirectoryDto {
+                    path: "media".to_string(),
+                    name: "music".to_string(),
+                    ..LibraryScanDirectoryDto::default()
+                }],
+                ..LibraryConfigDto::default()
+            }),
+            ..ConfigDto::default()
+        };
+        let config_file = temp.path().join("config.yml");
+        tokio::fs::write(&config_file, serde_saphyr::to_string(&persisted_dto).unwrap()).await.unwrap();
+
+        let config = crate::model::Config {
+            storage_dir: storage.to_string_lossy().into_owned(),
+            library: Some(crate::model::LibraryConfig::from(&LibraryConfigDto {
+                enabled: true,
+                scan_directories: vec![LibraryScanDirectoryDto {
+                    path: expected.clone(),
+                    name: "music".to_string(),
+                    ..LibraryScanDirectoryDto::default()
+                }],
+                ..LibraryConfigDto::default()
+            })),
+            ..Default::default()
+        };
+        let app = crate::api::model::create_test_app_state(config);
+        let mut paths = app.app_config.paths.load_full().as_ref().clone();
+        paths.config_file_path = config_file.to_string_lossy().into_owned();
+        app.app_config.paths.store(Arc::new(paths));
+
+        let dirs = super::persisted_library_scan_directories(&app).await.expect("persisted dirs load");
+        assert_eq!(dirs.len(), 1);
+        assert_eq!(dirs[0].path, expected, "a relative persisted root resolves under the persisted storage dir");
+        assert_eq!(dirs[0].name, "music");
+    }
+
+    #[tokio::test]
+    async fn persisted_library_scan_directories_resolves_against_persisted_storage_dir() {
+        use shared::model::{ConfigDto, LibraryConfigDto, LibraryScanDirectoryDto};
+
+        let temp = tempfile::tempdir().unwrap();
+        let new_storage = temp.path().join("new-storage");
+        let media = new_storage.join("media");
+        tokio::fs::create_dir_all(&media).await.unwrap();
+        let expected = std::fs::canonicalize(&media).unwrap().to_string_lossy().into_owned();
+
+        let persisted_dto = ConfigDto {
+            storage_dir: Some(new_storage.to_string_lossy().into_owned()),
+            library: Some(LibraryConfigDto {
+                enabled: true,
+                scan_directories: vec![LibraryScanDirectoryDto {
+                    path: "media".to_string(),
+                    name: "music".to_string(),
+                    ..LibraryScanDirectoryDto::default()
+                }],
+                ..LibraryConfigDto::default()
+            }),
+            ..ConfigDto::default()
+        };
+        let config_file = temp.path().join("config.yml");
+        tokio::fs::write(&config_file, serde_saphyr::to_string(&persisted_dto).unwrap()).await.unwrap();
+
+        // The live storage dir still points at the old location,
+        // where no media directory exists.
+        let config = crate::model::Config {
+            storage_dir: temp.path().join("old-storage").to_string_lossy().into_owned(),
+            ..Default::default()
+        };
+        let app = crate::api::model::create_test_app_state(config);
+        let mut paths = app.app_config.paths.load_full().as_ref().clone();
+        paths.config_file_path = config_file.to_string_lossy().into_owned();
+        paths.home_path = temp.path().to_string_lossy().into_owned();
+        app.app_config.paths.store(Arc::new(paths));
+
+        let dirs = super::persisted_library_scan_directories(&app).await.expect("persisted dirs load");
+        assert_eq!(dirs.len(), 1);
+        assert_eq!(dirs[0].path, expected, "a relative persisted root resolves under the persisted storage dir");
+        assert_eq!(dirs[0].name, "music");
+    }
+
+    #[tokio::test]
+    async fn save_config_sources_checks_the_persisted_config_not_the_live_snapshot() {
+        use axum::response::IntoResponse;
+        use shared::model::{
+            ConfigInputDto, InputType, LibraryConfigDto, LibraryContentType, LibraryScanDirectoryDto, SourcesConfigDto,
+        };
+
+        let temp = tempfile::tempdir().unwrap();
+        let media = temp.path().join("media");
+        tokio::fs::create_dir_all(&media).await.unwrap();
+        let config_file = temp.path().join("config.yml");
+        let sources_file = temp.path().join("source.yml");
+        let directory = |name: &str| LibraryScanDirectoryDto {
+            path: media.to_string_lossy().into_owned(),
+            name: name.to_string(),
+            content_type: LibraryContentType::Music,
+            ..LibraryScanDirectoryDto::default()
+        };
+        let live_library = crate::model::LibraryConfig::from(&LibraryConfigDto {
+            enabled: true,
+            scan_directories: vec![directory("music"), directory("jazz")],
+            ..LibraryConfigDto::default()
+        });
+        let config = crate::model::Config {
+            backup_dir: Some(temp.path().join("backup").to_string_lossy().into_owned()),
+            library: Some(live_library),
+            ..Default::default()
+        };
+        let app = crate::api::model::create_test_app_state(config);
+        let mut paths = app.app_config.paths.load_full().as_ref().clone();
+        paths.home_path = temp.path().to_string_lossy().into_owned();
+        paths.config_path.clone_from(&paths.home_path);
+        paths.storage_path.clone_from(&paths.home_path);
+        paths.config_file_path = config_file.to_string_lossy().into_owned();
+        paths.sources_file_path = sources_file.to_string_lossy().into_owned();
+        app.app_config.paths.store(Arc::new(paths));
+
+        // The persisted config knows only the jazz directory, while
+        // the live snapshot still knows music too (hot reload off).
+        let persisted_dto = ConfigDto {
+            backup_dir: Some(temp.path().join("backup").to_string_lossy().into_owned()),
+            library: Some(LibraryConfigDto {
+                enabled: true,
+                scan_directories: vec![directory("jazz")],
+                ..LibraryConfigDto::default()
+            }),
+            ..ConfigDto::default()
+        };
+        tokio::fs::write(&config_file, serde_saphyr::to_string(&persisted_dto).unwrap()).await.unwrap();
+
+        let initial_sources = SourcesConfigDto {
+            inputs: vec![ConfigInputDto {
+                name: Arc::from("input1"),
+                input_type: InputType::Library,
+                ..ConfigInputDto::default()
+            }],
+            sources: vec![shared::model::ConfigSourceDto {
+                inputs: vec![Arc::from("input1")],
+                targets: vec![shared::model::ConfigTargetDto {
+                    id: 1,
+                    name: "target_1".to_string(),
+                    output: vec![shared::model::TargetOutputDto::M3u(shared::model::M3uTargetOutputDto::default())],
+                    ..Default::default()
+                }],
+            }],
+            ..SourcesConfigDto::default()
+        };
+        tokio::fs::write(&sources_file, serde_saphyr::to_string(&initial_sources).unwrap()).await.unwrap();
+        super::ConfigFile::load_sources(&app).await.unwrap();
+        let before = tokio::fs::read(&sources_file).await.unwrap();
+
+        let mut updated_sources = initial_sources;
+        updated_sources.inputs[0].directories = vec!["music".to_string()];
+        let rev = super::read_file_revision(sources_file.to_str().unwrap()).await.unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert(HEADER_IF_MATCH, HeaderValue::from_str(&rev).unwrap());
+        let response =
+            super::save_config_sources(axum::extract::State(Arc::clone(&app)), headers, axum::Json(updated_sources))
+                .await;
+        assert_eq!(
+            response.into_response().status(),
+            StatusCode::BAD_REQUEST,
+            "selecting a directory the persisted config does not have is rejected"
+        );
+        assert_eq!(tokio::fs::read(&sources_file).await.unwrap(), before, "a rejected sources save writes nothing");
+    }
+
+    #[tokio::test]
+    async fn save_config_sources_rebuilds_the_music_index_when_the_sync_changes_roots() {
+        use axum::response::IntoResponse;
+        use shared::model::{
+            ConfigInputDto, InputType, LibraryConfigDto, LibraryContentType, LibraryScanDirectoryDto, SourcesConfigDto,
+        };
+
+        let temp = tempfile::tempdir().unwrap();
+        let media = temp.path().join("media");
+        tokio::fs::create_dir_all(&media).await.unwrap();
+        let config_file = temp.path().join("config.yml");
+        let sources_file = temp.path().join("source.yml");
+        let directory = |name: &str| LibraryScanDirectoryDto {
+            path: media.to_string_lossy().into_owned(),
+            name: name.to_string(),
+            content_type: LibraryContentType::Music,
+            ..LibraryScanDirectoryDto::default()
+        };
+        let live_library = crate::model::LibraryConfig::from(&LibraryConfigDto {
+            enabled: true,
+            scan_directories: vec![directory("music"), directory("jazz")],
+            ..LibraryConfigDto::default()
+        });
+        let config = crate::model::Config {
+            backup_dir: Some(temp.path().join("backup").to_string_lossy().into_owned()),
+            library: Some(live_library),
+            ..Default::default()
+        };
+        let app = crate::api::model::create_test_app_state(config);
+        let mut paths = app.app_config.paths.load_full().as_ref().clone();
+        paths.home_path = temp.path().to_string_lossy().into_owned();
+        paths.config_path.clone_from(&paths.home_path);
+        paths.storage_path.clone_from(&paths.home_path);
+        paths.config_file_path = config_file.to_string_lossy().into_owned();
+        paths.sources_file_path = sources_file.to_string_lossy().into_owned();
+        app.app_config.paths.store(Arc::new(paths));
+
+        // The persisted config knows only the jazz directory (hot reload off).
+        let persisted_dto = ConfigDto {
+            backup_dir: Some(temp.path().join("backup").to_string_lossy().into_owned()),
+            library: Some(LibraryConfigDto {
+                enabled: true,
+                scan_directories: vec![directory("jazz")],
+                ..LibraryConfigDto::default()
+            }),
+            ..ConfigDto::default()
+        };
+        tokio::fs::write(&config_file, serde_saphyr::to_string(&persisted_dto).unwrap()).await.unwrap();
+
+        let initial_sources = SourcesConfigDto {
+            inputs: vec![ConfigInputDto {
+                name: Arc::from("input1"),
+                input_type: InputType::Library,
+                ..ConfigInputDto::default()
+            }],
+            sources: vec![shared::model::ConfigSourceDto {
+                inputs: vec![Arc::from("input1")],
+                targets: vec![shared::model::ConfigTargetDto {
+                    id: 1,
+                    name: "target_1".to_string(),
+                    output: vec![shared::model::TargetOutputDto::M3u(shared::model::M3uTargetOutputDto::default())],
+                    ..Default::default()
+                }],
+            }],
+            ..SourcesConfigDto::default()
+        };
+        tokio::fs::write(&sources_file, serde_saphyr::to_string(&initial_sources).unwrap()).await.unwrap();
+        super::ConfigFile::load_sources(&app).await.unwrap();
+
+        let built_before = app.music_index.built_at_ms();
+        let mut updated_sources = initial_sources;
+        updated_sources.inputs[0].directories = vec!["jazz".to_string()];
+        let rev = super::read_file_revision(sources_file.to_str().unwrap()).await.unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert(HEADER_IF_MATCH, HeaderValue::from_str(&rev).unwrap());
+        let response =
+            super::save_config_sources(axum::extract::State(Arc::clone(&app)), headers, axum::Json(updated_sources))
+                .await;
+        assert_eq!(response.into_response().status(), StatusCode::OK, "selecting the persisted directory passes");
+
+        let live = app.app_config.config.load();
+        let live_names: Vec<&str> = live
+            .library
+            .as_ref()
+            .map_or_else(Vec::new, |library| library.scan_directories.iter().map(|dir| dir.name.as_str()).collect());
+        assert_eq!(live_names, vec!["jazz"], "the sync publishes only the persisted roots");
+
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            if app.music_index.built_at_ms() != built_before {
+                break;
+            }
+            assert!(tokio::time::Instant::now() < deadline, "the music index rebuild runs after the sync");
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn save_config_sources_restores_live_scan_roots_when_the_reload_fails() {
+        use axum::response::IntoResponse;
+        use shared::model::{
+            ConfigInputDto, InputType, LibraryConfigDto, LibraryContentType, LibraryScanDirectoryDto, SourcesConfigDto,
+        };
+
+        let temp = tempfile::tempdir().unwrap();
+        let media = temp.path().join("media");
+        tokio::fs::create_dir_all(media.join("music")).await.unwrap();
+        tokio::fs::create_dir_all(media.join("jazz")).await.unwrap();
+        let config_file = temp.path().join("config.yml");
+        let sources_file = temp.path().join("source.yml");
+        // Each directory name owns its own path, so a track under
+        // jazz is visible only while the jazz root is live.
+        let directory = |name: &str| LibraryScanDirectoryDto {
+            path: media.join(name).to_string_lossy().into_owned(),
+            name: name.to_string(),
+            content_type: LibraryContentType::Music,
+            ..LibraryScanDirectoryDto::default()
+        };
+        let live_library = crate::model::LibraryConfig::from(&LibraryConfigDto {
+            enabled: true,
+            scan_directories: vec![directory("music")],
+            ..LibraryConfigDto::default()
+        });
+        let config = crate::model::Config {
+            backup_dir: Some(temp.path().join("backup").to_string_lossy().into_owned()),
+            storage_dir: temp.path().to_string_lossy().into_owned(),
+            subsonic: Some(crate::model::SubsonicConfig { enabled: true, ..Default::default() }),
+            library: Some(live_library),
+            ..Default::default()
+        };
+        let app = crate::api::model::create_test_app_state(config);
+        let mut paths = app.app_config.paths.load_full().as_ref().clone();
+        paths.home_path = temp.path().to_string_lossy().into_owned();
+        paths.config_path.clone_from(&paths.home_path);
+        paths.storage_path.clone_from(&paths.home_path);
+        paths.config_file_path = config_file.to_string_lossy().into_owned();
+        paths.sources_file_path = sources_file.to_string_lossy().into_owned();
+        app.app_config.paths.store(Arc::new(paths));
+
+        // One catalog track, reachable only under the jazz root.
+        let jazz_track_path = media.join("jazz").join("Artist").join("Album").join("01 - Song.mp3");
+        let jazz_track_id = crate::library::track_id(&jazz_track_path.to_string_lossy()).to_string();
+        {
+            let storage_path = crate::library::resolve_metadata_storage_path(None, temp.path().to_str().unwrap());
+            let storage = crate::library::MetadataStorage::new(storage_path);
+            storage.initialize().await.unwrap();
+            let entry = crate::library::MetadataCacheEntry::new(
+                jazz_track_path.to_string_lossy().into_owned(),
+                10,
+                1,
+                crate::library::MediaMetadata::Music(crate::library::MusicMetadata {
+                    title: "Song".to_string(),
+                    artist: "Artist".to_string(),
+                    album: "Album".to_string(),
+                    ..crate::library::MusicMetadata::default()
+                }),
+            );
+            storage.store(&entry).await.unwrap();
+        }
+
+        // The persisted config knows only the jazz directory (hot reload off).
+        let persisted_dto = ConfigDto {
+            backup_dir: Some(temp.path().join("backup").to_string_lossy().into_owned()),
+            library: Some(LibraryConfigDto {
+                enabled: true,
+                scan_directories: vec![directory("jazz")],
+                ..LibraryConfigDto::default()
+            }),
+            ..ConfigDto::default()
+        };
+        tokio::fs::write(&config_file, serde_saphyr::to_string(&persisted_dto).unwrap()).await.unwrap();
+
+        let initial_sources = SourcesConfigDto {
+            inputs: vec![ConfigInputDto {
+                name: Arc::from("input1"),
+                input_type: InputType::Library,
+                ..ConfigInputDto::default()
+            }],
+            sources: vec![shared::model::ConfigSourceDto {
+                inputs: vec![Arc::from("input1")],
+                targets: vec![shared::model::ConfigTargetDto {
+                    id: 1,
+                    name: "target_1".to_string(),
+                    output: vec![shared::model::TargetOutputDto::M3u(shared::model::M3uTargetOutputDto::default())],
+                    ..Default::default()
+                }],
+            }],
+            ..SourcesConfigDto::default()
+        };
+        tokio::fs::write(&sources_file, serde_saphyr::to_string(&initial_sources).unwrap()).await.unwrap();
+        super::ConfigFile::load_sources(&app).await.unwrap();
+        let original_sources = tokio::fs::read(&sources_file).await.unwrap();
+
+        // A regular file at the bouquet dir makes the bouquet
+        // mutation fail after the reload, when the save removes the
+        // only target.
+        let bouquet_dir = temp.path().join("bouquets");
+        tokio::fs::write(&bouquet_dir, b"blocked").await.unwrap();
+
+        let live_names = |app: &Arc<crate::api::model::AppState>| -> Vec<String> {
+            let live = app.app_config.config.load();
+            live.library
+                .as_ref()
+                .map_or_else(Vec::new, |library| library.scan_directories.iter().map(|dir| dir.name.clone()).collect())
+        };
+        let mut updated_sources = initial_sources;
+        updated_sources.inputs[0].directories = vec!["jazz".to_string()];
+        updated_sources.sources = Vec::new();
+        let save = |app: Arc<crate::api::model::AppState>,
+                    sources_file: std::path::PathBuf,
+                    payload: SourcesConfigDto| async move {
+            let rev = super::read_file_revision(sources_file.to_str().unwrap()).await.unwrap();
+            let mut headers = HeaderMap::new();
+            headers.insert(HEADER_IF_MATCH, HeaderValue::from_str(&rev).unwrap());
+            super::save_config_sources(axum::extract::State(app), headers, axum::Json(payload)).await.into_response()
+        };
+        let built_before = app.music_index.built_at_ms();
+        let response = save(Arc::clone(&app), sources_file.clone(), updated_sources.clone()).await;
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR, "a failing reload rejects the save");
+        assert_eq!(
+            tokio::fs::read(&sources_file).await.unwrap(),
+            original_sources,
+            "the rollback restores the sources file"
+        );
+        assert_eq!(live_names(&app), vec!["music".to_string()], "the rollback restores the previous live scan roots");
+
+        // Wait for the rollback build itself: it runs over the
+        // restored music root, so the jazz track stays invisible
+        // and no later timestamp change can be mistaken for it.
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            if app.music_index.built_at_ms() != built_before {
+                break;
+            }
+            assert!(tokio::time::Instant::now() < deadline, "the rollback rebuild runs");
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let rollback_built_at = app.music_index.built_at_ms();
+        assert_ne!(rollback_built_at, built_before, "the rollback build published");
+        assert_eq!(app.music_index.load().track_count(), 0, "the rollback index holds no jazz track");
+        assert!(
+            app.music_index.load().track(&jazz_track_id).is_none(),
+            "the jazz track is invisible under the restored roots"
+        );
+
+        // With the bouquet dir readable again, the retry syncs the
+        // roots anew and must publish an index that actually
+        // contains the jazz track, the retry-only root's track.
+        tokio::fs::remove_file(&bouquet_dir).await.unwrap();
+        tokio::fs::create_dir_all(&bouquet_dir).await.unwrap();
+        let response = save(app.clone(), sources_file.clone(), updated_sources).await;
+        assert_eq!(response.status(), StatusCode::OK, "the retry succeeds: {response:?}");
+        assert_eq!(live_names(&app), vec!["jazz".to_string()], "the retry publishes the persisted roots");
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let index = app.music_index.load();
+            if app.music_index.built_at_ms() != rollback_built_at && index.track(&jazz_track_id).is_some() {
+                break;
+            }
+            assert!(tokio::time::Instant::now() < deadline, "the retry rebuild publishes the jazz track");
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let index = app.music_index.load();
+        assert_eq!(index.track_count(), 1, "the retry index holds exactly the jazz track");
+        let track = index.track(&jazz_track_id).expect("the jazz track is visible after the retry");
+        assert_eq!(track.title.as_ref(), "Song");
+        assert_eq!(track.path.as_ref(), jazz_track_path.to_str().expect("utf8 track path"));
+    }
+
+    #[tokio::test]
+    async fn config_reload_waits_for_the_sources_save_lock() {
+        let temp = tempfile::tempdir().unwrap();
+        let config_file = temp.path().join("config.yml");
+        let storage_a = temp.path().join("storage-a");
+        let storage_b = temp.path().join("storage-b");
+        let mut dto = ConfigDto {
+            storage_dir: Some(storage_a.to_string_lossy().into_owned()),
+            backup_dir: Some(temp.path().join("backup").to_string_lossy().into_owned()),
+            ..Default::default()
+        };
+        tokio::fs::write(&config_file, serde_saphyr::to_string(&dto).unwrap()).await.unwrap();
+        let app = crate::api::model::create_test_app_state(crate::model::Config::default());
+        let mut paths = app.app_config.paths.load_full().as_ref().clone();
+        paths.home_path = temp.path().to_string_lossy().into_owned();
+        paths.config_path.clone_from(&paths.home_path);
+        paths.storage_path.clone_from(&paths.home_path);
+        paths.config_file_path = config_file.to_string_lossy().into_owned();
+        paths.sources_file_path = temp.path().join("source.yml").to_string_lossy().into_owned();
+        app.app_config.paths.store(Arc::new(paths));
+        super::ConfigFile::Config.reload(&config_file, &app).await.unwrap();
+        assert_eq!(app.app_config.config.load().storage_dir, storage_a.to_string_lossy().into_owned());
+
+        dto.storage_dir = Some(storage_b.to_string_lossy().into_owned());
+        tokio::fs::write(&config_file, serde_saphyr::to_string(&dto).unwrap()).await.unwrap();
+        let save_lock = app.app_config.file_locks.write_lock_str(super::CONFIG_SOURCES_SAVE_LOCK).await;
+        let reload_app = Arc::clone(&app);
+        let reload_path = config_file.clone();
+        let mut reload = tokio::spawn(async move { super::ConfigFile::Config.reload(&reload_path, &reload_app).await });
+        let finished_while_locked = tokio::time::timeout(std::time::Duration::from_secs(2), &mut reload).await.is_ok();
+        assert!(!finished_while_locked, "the config reload must wait for the sources save lock");
+        assert_eq!(
+            app.app_config.config.load().storage_dir,
+            storage_a.to_string_lossy().into_owned(),
+            "no newer publication lands while the save lock is held"
+        );
+        drop(save_lock);
+        reload.await.unwrap().unwrap();
+        assert_eq!(app.app_config.config.load().storage_dir, storage_b.to_string_lossy().into_owned());
+        app.cancel_tokens.load().file_watch.cancel();
+    }
+
+    #[tokio::test]
+    async fn rollback_restores_live_roots_and_rebuilds_when_disk_restore_fails() {
+        use shared::model::{LibraryConfigDto, LibraryContentType, LibraryScanDirectoryDto};
+
+        let temp = tempfile::tempdir().unwrap();
+        let media = temp.path().join("media");
+        tokio::fs::create_dir_all(&media).await.unwrap();
+        let directory = |name: &str| LibraryScanDirectoryDto {
+            path: media.to_string_lossy().into_owned(),
+            name: name.to_string(),
+            content_type: LibraryContentType::Music,
+            ..LibraryScanDirectoryDto::default()
+        };
+        let live_library = crate::model::LibraryConfig::from(&LibraryConfigDto {
+            enabled: true,
+            scan_directories: vec![directory("jazz")],
+            ..LibraryConfigDto::default()
+        });
+        let config = crate::model::Config {
+            storage_dir: temp.path().to_string_lossy().into_owned(),
+            backup_dir: Some(temp.path().join("backup").to_string_lossy().into_owned()),
+            library: Some(live_library),
+            ..Default::default()
+        };
+        let app = crate::api::model::create_test_app_state(config);
+        let previous_library = crate::model::LibraryConfig::from(&LibraryConfigDto {
+            enabled: true,
+            scan_directories: vec![directory("music"), directory("jazz")],
+            ..LibraryConfigDto::default()
+        });
+        let previous = previous_library.scan_directories.clone();
+
+        // A regular file as the parent makes the disk restore fail.
+        let blocked_parent = temp.path().join("blocked-file");
+        tokio::fs::write(&blocked_parent, b"not a directory").await.unwrap();
+        let sources_path = blocked_parent.join("source.yml");
+
+        let built_before = app.music_index.built_at_ms();
+        let update_err = shared::error::TuliproxError::Config("save failed".to_string());
+        let response = super::roll_back_sources_after_update_failure(
+            &app,
+            &sources_path,
+            Some(b"new source content\n"),
+            None,
+            Some(previous),
+            &update_err,
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let live = app.app_config.config.load();
+        let live_names: Vec<&str> = live
+            .library
+            .as_ref()
+            .map_or_else(Vec::new, |library| library.scan_directories.iter().map(|dir| dir.name.as_str()).collect());
+        assert_eq!(
+            live_names,
+            vec!["music", "jazz"],
+            "the live roots are restored before the failing disk rollback step"
+        );
+        drop(live);
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            if app.music_index.built_at_ms() != built_before {
+                break;
+            }
+            assert!(tokio::time::Instant::now() < deadline, "the rollback queues a music index rebuild");
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    }
+
+    #[test]
+    fn config_filter_redacts_lastfm_secrets_and_keeps_env_references() {
+        use shared::model::{
+            LastFmConfigDto, ListenBrainzConfigDto, ScrobblingConfigDto, SubsonicConfigDto, REDACTED_SECRET,
+        };
+
+        let with_secrets = |api_key: Option<String>, api_secret: Option<String>| AppConfigDto {
+            config: ConfigDto {
+                subsonic: Some(SubsonicConfigDto {
+                    enabled: true,
+                    scrobbling: ScrobblingConfigDto {
+                        listenbrainz: ListenBrainzConfigDto::default(),
+                        lastfm: LastFmConfigDto { enabled: true, api_key, api_secret },
+                    },
+                    ..SubsonicConfigDto::default()
+                }),
+                ..ConfigDto::default()
+            },
+            ..AppConfigDto::default()
+        };
+
+        let mut literal = with_secrets(Some("key-123".to_string()), Some("secret-456".to_string()));
+        filter_app_config_by_permissions(&mut literal, None, true);
+        let lastfm = &literal.config.subsonic.as_ref().expect("subsonic block").scrobbling.lastfm;
+        assert_eq!(lastfm.api_key.as_deref(), Some(REDACTED_SECRET));
+        assert_eq!(lastfm.api_secret.as_deref(), Some(REDACTED_SECRET));
+
+        let mut referenced =
+            with_secrets(Some("${env:NC1_LFM_KEY}".to_string()), Some("${env:NC1_LFM_SECRET}".to_string()));
+        filter_app_config_by_permissions(&mut referenced, None, true);
+        let lastfm = &referenced.config.subsonic.as_ref().expect("subsonic block").scrobbling.lastfm;
+        assert_eq!(lastfm.api_key.as_deref(), Some("${env:NC1_LFM_KEY}"));
+        assert_eq!(lastfm.api_secret.as_deref(), Some("${env:NC1_LFM_SECRET}"));
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn save_config_main_accepts_lastfm_env_references_and_restores_a_redacted_secret() {
+        use axum::{
+            body::{to_bytes, Body},
+            http::Request,
+        };
+        use shared::model::{
+            LastFmConfigDto, ListenBrainzConfigDto, ScrobblingConfigDto, SubsonicConfigDto, REDACTED_SECRET,
+        };
+        use tower::ServiceExt;
+
+        std::env::set_var("NC1_LFM_KEY", "env-key-value");
+        std::env::set_var("NC1_LFM_SECRET", "env-secret-value");
+        std::env::set_var("NC1_LB_URL", "https://lb.example.test");
+        let temp = tempfile::tempdir().unwrap();
+        let file = temp.path().join("config.yml");
+        let config = crate::model::Config {
+            backup_dir: Some(temp.path().join("backup").to_string_lossy().into_owned()),
+            ..Default::default()
+        };
+        let app = crate::api::model::create_test_app_state(config);
+        let mut paths = app.app_config.paths.load_full().as_ref().clone();
+        paths.home_path = temp.path().to_string_lossy().into_owned();
+        paths.config_path.clone_from(&paths.home_path);
+        paths.storage_path.clone_from(&paths.home_path);
+        paths.config_file_path = file.to_string_lossy().into_owned();
+        app.app_config.paths.store(Arc::new(paths));
+        let subsonic = |api_key: &str, api_secret: &str| SubsonicConfigDto {
+            enabled: true,
+            scrobbling: ScrobblingConfigDto {
+                listenbrainz: ListenBrainzConfigDto { enabled: true, api_url: "${env:NC1_LB_URL}".to_string() },
+                lastfm: LastFmConfigDto {
+                    enabled: true,
+                    api_key: Some(api_key.to_string()),
+                    api_secret: Some(api_secret.to_string()),
+                },
+            },
+            ..SubsonicConfigDto::default()
+        };
+        let dto_with = |subsonic: SubsonicConfigDto| {
+            let mut dto = ConfigDto::default();
+            dto.api.host = "127.0.0.1".to_string();
+            dto.api.port = 18946;
+            dto.storage_dir = Some(temp.path().to_string_lossy().into_owned());
+            dto.backup_dir = Some(temp.path().join("backup").to_string_lossy().into_owned());
+            dto.subsonic = Some(subsonic);
+            dto
+        };
+        let router = axum::Router::new()
+            .route("/config/main", axum::routing::post(super::save_config_main))
+            .with_state(Arc::clone(&app));
+        let post = |body: serde_json::Value| {
+            let router = router.clone();
+            let file = file.clone();
+            async move {
+                let revision = super::read_file_revision(file.to_str().unwrap()).await.unwrap();
+                let response = router
+                    .oneshot(
+                        Request::builder()
+                            .method("POST")
+                            .uri("/config/main")
+                            .header("content-type", "application/json")
+                            .header(HEADER_IF_MATCH, revision)
+                            .body(Body::from(serde_json::to_vec(&body).unwrap()))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                let status = response.status();
+                let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+                (status, String::from_utf8_lossy(&bytes).into_owned())
+            }
+        };
+
+        // The documented env references validate once resolved on a
+        // copy and stay unresolved in the written file.
+        let referenced = dto_with(subsonic("${env:NC1_LFM_KEY}", "${env:NC1_LFM_SECRET}"));
+        tokio::fs::write(&file, serde_saphyr::to_string(&referenced).unwrap()).await.unwrap();
+        let (status, text) = post(serde_json::to_value(&referenced).unwrap()).await;
+        let saved_referenced = tokio::fs::read_to_string(&file).await.unwrap();
+
+        // A mask echoed back by the page restores the stored literal
+        // instead of writing the mask over it.
+        let literal = dto_with(subsonic("literal-key", "literal-secret"));
+        tokio::fs::write(&file, serde_saphyr::to_string(&literal).unwrap()).await.unwrap();
+        let masked = dto_with(subsonic(REDACTED_SECRET, REDACTED_SECRET));
+        let (masked_status, masked_text) = post(serde_json::to_value(&masked).unwrap()).await;
+        let saved_literal = tokio::fs::read_to_string(&file).await.unwrap();
+
+        std::env::remove_var("NC1_LFM_KEY");
+        std::env::remove_var("NC1_LFM_SECRET");
+        std::env::remove_var("NC1_LB_URL");
+
+        assert_eq!(status, StatusCode::OK, "env references must validate: {text}");
+        assert!(
+            saved_referenced.contains("${env:NC1_LFM_SECRET}"),
+            "the placeholder stays written: {saved_referenced}"
+        );
+        assert!(!saved_referenced.contains("env-secret-value"), "the resolved secret stays out: {saved_referenced}");
+        assert!(!saved_referenced.contains("env-key-value"), "the resolved key stays out: {saved_referenced}");
+        assert_eq!(masked_status, StatusCode::OK, "a redacted echo must save: {masked_text}");
+        assert!(saved_literal.contains("literal-secret"), "the stored secret is restored: {saved_literal}");
+        assert!(!saved_literal.contains(REDACTED_SECRET), "the mask is never written: {saved_literal}");
+    }
+
+    #[tokio::test]
+    async fn save_config_sources_succeeds_when_the_persisted_config_adds_a_directory() {
+        use axum::response::IntoResponse;
+        use shared::model::{
+            ConfigInputDto, InputType, LibraryConfigDto, LibraryContentType, LibraryScanDirectoryDto, SourcesConfigDto,
+        };
+
+        let temp = tempfile::tempdir().unwrap();
+        let media = temp.path().join("media");
+        tokio::fs::create_dir_all(&media).await.unwrap();
+        let config_file = temp.path().join("config.yml");
+        let sources_file = temp.path().join("source.yml");
+        let directory = |name: &str| LibraryScanDirectoryDto {
+            path: media.to_string_lossy().into_owned(),
+            name: name.to_string(),
+            content_type: LibraryContentType::Music,
+            ..LibraryScanDirectoryDto::default()
+        };
+        // The live snapshot lags the persisted config (hot reload
+        // off): live knows only music, the file also knows jazz.
+        let live_library = crate::model::LibraryConfig::from(&LibraryConfigDto {
+            enabled: true,
+            scan_directories: vec![directory("music")],
+            ..LibraryConfigDto::default()
+        });
+        let config = crate::model::Config {
+            backup_dir: Some(temp.path().join("backup").to_string_lossy().into_owned()),
+            library: Some(live_library),
+            ..Default::default()
+        };
+        let app = crate::api::model::create_test_app_state(config);
+        let mut paths = app.app_config.paths.load_full().as_ref().clone();
+        paths.home_path = temp.path().to_string_lossy().into_owned();
+        paths.config_path.clone_from(&paths.home_path);
+        paths.storage_path.clone_from(&paths.home_path);
+        paths.config_file_path = config_file.to_string_lossy().into_owned();
+        paths.sources_file_path = sources_file.to_string_lossy().into_owned();
+        app.app_config.paths.store(Arc::new(paths));
+
+        let persisted_dto = ConfigDto {
+            backup_dir: Some(temp.path().join("backup").to_string_lossy().into_owned()),
+            library: Some(LibraryConfigDto {
+                enabled: true,
+                scan_directories: vec![directory("music"), directory("jazz")],
+                ..LibraryConfigDto::default()
+            }),
+            ..ConfigDto::default()
+        };
+        tokio::fs::write(&config_file, serde_saphyr::to_string(&persisted_dto).unwrap()).await.unwrap();
+
+        let initial_sources = SourcesConfigDto {
+            inputs: vec![ConfigInputDto {
+                name: Arc::from("musicin"),
+                input_type: InputType::MusicLibrary,
+                ..ConfigInputDto::default()
+            }],
+            ..SourcesConfigDto::default()
+        };
+        tokio::fs::write(&sources_file, serde_saphyr::to_string(&initial_sources).unwrap()).await.unwrap();
+        super::ConfigFile::load_sources(&app).await.unwrap();
+
+        let mut updated_sources = initial_sources;
+        updated_sources.inputs[0].directories = vec!["jazz".to_string()];
+        let rev = super::read_file_revision(sources_file.to_str().unwrap()).await.unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert(HEADER_IF_MATCH, HeaderValue::from_str(&rev).unwrap());
+        let response =
+            super::save_config_sources(axum::extract::State(Arc::clone(&app)), headers, axum::Json(updated_sources))
+                .await;
+        let status = response.into_response().status();
+        let saved = tokio::fs::read_to_string(&sources_file).await.unwrap();
+        assert_eq!(status, StatusCode::OK, "a directory from the persisted config saves: {saved}");
+        assert!(saved.contains("jazz"), "the saved sources keep the new input: {saved}");
+        let live_inputs = app.app_config.sources.load();
+        assert_eq!(live_inputs.inputs.len(), 1);
+        let live_directories: Vec<&str> = live_inputs.inputs[0].directories.iter().map(AsRef::as_ref).collect();
+        assert_eq!(live_directories, vec!["jazz"], "the new sources go live instead of rolling back");
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn save_config_main_resolves_env_in_persisted_sources_and_rejects_an_unreadable_one() {
+        use axum::{
+            body::{to_bytes, Body},
+            http::Request,
+        };
+        use shared::model::{
+            ConfigInputDto, InputType, LibraryConfigDto, LibraryContentType, LibraryScanDirectoryDto, SourcesConfigDto,
+        };
+        use tower::ServiceExt;
+
+        std::env::set_var("TULIPROX_TEST_CR6_MAIN_DIR", "music");
+        let temp = tempfile::tempdir().unwrap();
+        let media = temp.path().join("media");
+        tokio::fs::create_dir_all(&media).await.unwrap();
+        let file = temp.path().join("config.yml");
+        let sources_file = temp.path().join("source.yml");
+        let directory = |name: &str| LibraryScanDirectoryDto {
+            path: media.to_string_lossy().into_owned(),
+            name: name.to_string(),
+            content_type: LibraryContentType::Music,
+            ..LibraryScanDirectoryDto::default()
+        };
+        let live_library = crate::model::LibraryConfig::from(&LibraryConfigDto {
+            enabled: true,
+            scan_directories: vec![directory("music")],
+            ..LibraryConfigDto::default()
+        });
+        let config = crate::model::Config {
+            backup_dir: Some(temp.path().join("backup").to_string_lossy().into_owned()),
+            library: Some(live_library),
+            ..Default::default()
+        };
+        let app = crate::api::model::create_test_app_state(config);
+        let mut paths = app.app_config.paths.load_full().as_ref().clone();
+        paths.home_path = temp.path().to_string_lossy().into_owned();
+        paths.config_path.clone_from(&paths.home_path);
+        paths.storage_path.clone_from(&paths.home_path);
+        paths.config_file_path = file.to_string_lossy().into_owned();
+        paths.sources_file_path = sources_file.to_string_lossy().into_owned();
+        app.app_config.paths.store(Arc::new(paths));
+        // The persisted selection names the directory through an env
+        // placeholder; only the env-resolved read can match it.
+        let persisted_sources = SourcesConfigDto {
+            inputs: vec![ConfigInputDto {
+                name: Arc::from("musicin"),
+                input_type: InputType::MusicLibrary,
+                directories: vec!["${env:TULIPROX_TEST_CR6_MAIN_DIR}".to_string()],
+                ..ConfigInputDto::default()
+            }],
+            ..SourcesConfigDto::default()
+        };
+        tokio::fs::write(&sources_file, serde_saphyr::to_string(&persisted_sources).unwrap()).await.unwrap();
+
+        let dto = |name: &str| {
+            let mut dto = ConfigDto::default();
+            dto.api.host = "127.0.0.1".to_string();
+            dto.api.port = 18945;
+            dto.storage_dir = Some(temp.path().to_string_lossy().into_owned());
+            dto.backup_dir = Some(temp.path().join("backup").to_string_lossy().into_owned());
+            dto.library = Some(LibraryConfigDto {
+                enabled: true,
+                scan_directories: vec![directory(name)],
+                ..LibraryConfigDto::default()
+            });
+            dto
+        };
+        tokio::fs::write(&file, serde_saphyr::to_string(&dto("music")).unwrap()).await.unwrap();
+        let router = axum::Router::new()
+            .route("/config/main", axum::routing::post(super::save_config_main))
+            .with_state(Arc::clone(&app));
+        let post = |body: serde_json::Value| {
+            let router = router.clone();
+            let file = file.clone();
+            async move {
+                let revision = super::read_file_revision(file.to_str().unwrap()).await.unwrap();
+                router
+                    .oneshot(
+                        Request::builder()
+                            .method("POST")
+                            .uri("/config/main")
+                            .header("content-type", "application/json")
+                            .header(HEADER_IF_MATCH, revision)
+                            .body(Body::from(serde_json::to_vec(&body).unwrap()))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap()
+            }
+        };
+
+        let response = post(serde_json::to_value(dto("music")).unwrap()).await;
+        assert_eq!(response.status(), StatusCode::OK, "the env-resolved selection matches the kept directory name");
+
+        let response = post(serde_json::to_value(dto("jazz")).unwrap()).await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "renaming the resolved directory is rejected");
+        let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let text = String::from_utf8_lossy(&bytes);
+        assert!(text.contains("unknown library directory 'music'"), "{text}");
+
+        // An unreadable counterpart rejects the save instead of
+        // falling back to the live snapshot, and writes nothing.
+        tokio::fs::write(&sources_file, "inputs: [unclosed\n").await.unwrap();
+        let before = tokio::fs::read(&file).await.unwrap();
+        let response = post(serde_json::to_value(dto("jazz")).unwrap()).await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "an unreadable sources file rejects the main save");
+        let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let text = String::from_utf8_lossy(&bytes);
+        assert!(text.contains("Failed to read"), "{text}");
+        assert_eq!(tokio::fs::read(&file).await.unwrap(), before, "a rejected save writes nothing");
+
+        // A confirmed missing counterpart still falls back to the
+        // live snapshot (which selects no directory here).
+        tokio::fs::remove_file(&sources_file).await.unwrap();
+        let response = post(serde_json::to_value(dto("jazz")).unwrap()).await;
+        assert_eq!(response.status(), StatusCode::OK, "a missing sources file keeps the live fallback");
+        std::env::remove_var("TULIPROX_TEST_CR6_MAIN_DIR");
+    }
+
+    #[tokio::test]
+    async fn save_config_sources_resolves_env_in_persisted_config_and_rejects_an_unreadable_one() {
+        use shared::model::{
+            ConfigInputDto, InputType, LibraryConfigDto, LibraryContentType, LibraryScanDirectoryDto, SourcesConfigDto,
+        };
+
+        std::env::set_var("TULIPROX_TEST_CR6_SOURCES_DIR", "jazz");
+        let temp = tempfile::tempdir().unwrap();
+        let media = temp.path().join("media");
+        tokio::fs::create_dir_all(&media).await.unwrap();
+        let config_file = temp.path().join("config.yml");
+        let sources_file = temp.path().join("source.yml");
+        let directory = |name: &str| LibraryScanDirectoryDto {
+            path: media.to_string_lossy().into_owned(),
+            name: name.to_string(),
+            content_type: LibraryContentType::Music,
+            ..LibraryScanDirectoryDto::default()
+        };
+        let live_library = crate::model::LibraryConfig::from(&LibraryConfigDto {
+            enabled: true,
+            scan_directories: vec![directory("music"), directory("jazz")],
+            ..LibraryConfigDto::default()
+        });
+        let config = crate::model::Config {
+            backup_dir: Some(temp.path().join("backup").to_string_lossy().into_owned()),
+            library: Some(live_library),
+            ..Default::default()
+        };
+        let app = crate::api::model::create_test_app_state(config);
+        let mut paths = app.app_config.paths.load_full().as_ref().clone();
+        paths.home_path = temp.path().to_string_lossy().into_owned();
+        paths.config_path.clone_from(&paths.home_path);
+        paths.storage_path.clone_from(&paths.home_path);
+        paths.config_file_path = config_file.to_string_lossy().into_owned();
+        paths.sources_file_path = sources_file.to_string_lossy().into_owned();
+        app.app_config.paths.store(Arc::new(paths));
+
+        // The persisted directory name rides on an env placeholder.
+        let persisted_dto = ConfigDto {
+            backup_dir: Some(temp.path().join("backup").to_string_lossy().into_owned()),
+            library: Some(LibraryConfigDto {
+                enabled: true,
+                scan_directories: vec![directory("${env:TULIPROX_TEST_CR6_SOURCES_DIR}")],
+                ..LibraryConfigDto::default()
+            }),
+            ..ConfigDto::default()
+        };
+        tokio::fs::write(&config_file, serde_saphyr::to_string(&persisted_dto).unwrap()).await.unwrap();
+
+        let sources_with = |selection: &str| SourcesConfigDto {
+            inputs: vec![ConfigInputDto {
+                name: Arc::from("musicin"),
+                input_type: InputType::MusicLibrary,
+                directories: vec![selection.to_string()],
+                ..ConfigInputDto::default()
+            }],
+            ..SourcesConfigDto::default()
+        };
+        super::validate_sources_against_persisted_config(&app, &sources_with("jazz"))
+            .await
+            .expect("the env-resolved directory name matches the selection");
+        let err = super::validate_sources_against_persisted_config(&app, &sources_with("music"))
+            .await
+            .expect_err("the persisted config knows only the resolved jazz directory");
+        assert!(err.to_string().contains("unknown library directory 'music'"), "{err}");
+
+        tokio::fs::write(&config_file, "library: [unclosed\n").await.unwrap();
+        let err = super::validate_sources_against_persisted_config(&app, &sources_with("jazz"))
+            .await
+            .expect_err("an unreadable config counterpart rejects instead of using the live snapshot");
+        assert!(err.to_string().contains("Failed to read"), "{err}");
+
+        tokio::fs::remove_file(&config_file).await.unwrap();
+        super::validate_sources_against_persisted_config(&app, &sources_with("jazz"))
+            .await
+            .expect("a missing config file keeps the live fallback");
+        std::env::remove_var("TULIPROX_TEST_CR6_SOURCES_DIR");
+        let _ = sources_file;
+    }
+
+    #[tokio::test]
+    async fn save_config_sources_resolves_env_in_incoming_selection() {
+        use shared::model::{
+            ConfigInputDto, InputType, LibraryConfigDto, LibraryContentType, LibraryScanDirectoryDto, SourcesConfigDto,
+        };
+
+        std::env::set_var("TULIPROX_TEST_CR9_DIR", "jazz");
+        let temp = tempfile::tempdir().unwrap();
+        let media = temp.path().join("media");
+        tokio::fs::create_dir_all(&media).await.unwrap();
+        let config_file = temp.path().join("config.yml");
+        let directory = LibraryScanDirectoryDto {
+            path: media.to_string_lossy().into_owned(),
+            name: "jazz".to_string(),
+            content_type: LibraryContentType::Music,
+            ..LibraryScanDirectoryDto::default()
+        };
+        let live_library = crate::model::LibraryConfig::from(&LibraryConfigDto {
+            enabled: true,
+            scan_directories: vec![directory.clone()],
+            ..LibraryConfigDto::default()
+        });
+        let config = crate::model::Config {
+            backup_dir: Some(temp.path().join("backup").to_string_lossy().into_owned()),
+            library: Some(live_library),
+            ..Default::default()
+        };
+        let app = crate::api::model::create_test_app_state(config);
+        let mut paths = app.app_config.paths.load_full().as_ref().clone();
+        paths.home_path = temp.path().to_string_lossy().into_owned();
+        paths.config_path.clone_from(&paths.home_path);
+        paths.storage_path.clone_from(&paths.home_path);
+        paths.config_file_path = config_file.to_string_lossy().into_owned();
+        app.app_config.paths.store(Arc::new(paths));
+
+        let persisted_dto = ConfigDto {
+            backup_dir: Some(temp.path().join("backup").to_string_lossy().into_owned()),
+            library: Some(LibraryConfigDto {
+                enabled: true,
+                scan_directories: vec![directory],
+                ..LibraryConfigDto::default()
+            }),
+            ..ConfigDto::default()
+        };
+        tokio::fs::write(&config_file, serde_saphyr::to_string(&persisted_dto).unwrap()).await.unwrap();
+
+        // The incoming selection carries an env placeholder, as a
+        // hand-written source.yml can. Validation resolves it in the
+        // copy it checks; the saved dto keeps the placeholder.
+        let sources = SourcesConfigDto {
+            inputs: vec![ConfigInputDto {
+                name: Arc::from("musicin"),
+                input_type: InputType::MusicLibrary,
+                directories: vec![" ${env:TULIPROX_TEST_CR9_DIR} ".to_string()],
+                ..ConfigInputDto::default()
+            }],
+            ..SourcesConfigDto::default()
+        };
+        super::validate_sources_against_persisted_config(&app, &sources)
+            .await
+            .expect("the resolved selection matches the configured directory");
+        assert_eq!(sources.inputs[0].directories, vec![" ${env:TULIPROX_TEST_CR9_DIR} ".to_string()]);
+
+        std::env::set_var("TULIPROX_TEST_CR9_DIR", "other");
+        let err = super::validate_sources_against_persisted_config(&app, &sources)
+            .await
+            .expect_err("a selection resolving elsewhere stays rejected");
+        assert!(err.to_string().contains("unknown library directory 'other'"), "{err}");
+        std::env::remove_var("TULIPROX_TEST_CR9_DIR");
+    }
+
+    #[tokio::test]
+    async fn validate_library_directories_resolves_env_in_the_incoming_config() {
+        use shared::model::{
+            ConfigInputDto, InputType, LibraryConfigDto, LibraryContentType, LibraryScanDirectoryDto, SourcesConfigDto,
+        };
+
+        std::env::set_var("TULIPROX_TEST_NC2_NAME", "music");
+        let temp = tempfile::tempdir().unwrap();
+        let media = temp.path().join("media");
+        tokio::fs::create_dir_all(&media).await.unwrap();
+        std::env::set_var("TULIPROX_TEST_NC2_PATH", media.to_string_lossy().into_owned());
+        let sources_file = temp.path().join("source.yml");
+        let config = crate::model::Config {
+            backup_dir: Some(temp.path().join("backup").to_string_lossy().into_owned()),
+            ..Default::default()
+        };
+        let app = crate::api::model::create_test_app_state(config);
+        let mut paths = app.app_config.paths.load_full().as_ref().clone();
+        paths.sources_file_path = sources_file.to_string_lossy().into_owned();
+        app.app_config.paths.store(Arc::new(paths));
+        let persisted_sources = SourcesConfigDto {
+            inputs: vec![ConfigInputDto {
+                name: Arc::from("musicin"),
+                input_type: InputType::MusicLibrary,
+                directories: vec!["music".to_string(), "media".to_string()],
+                ..ConfigInputDto::default()
+            }],
+            ..SourcesConfigDto::default()
+        };
+        tokio::fs::write(&sources_file, serde_saphyr::to_string(&persisted_sources).unwrap()).await.unwrap();
+
+        let cfg = ConfigDto {
+            library: Some(LibraryConfigDto {
+                enabled: true,
+                scan_directories: vec![
+                    LibraryScanDirectoryDto {
+                        path: media.to_string_lossy().into_owned(),
+                        name: "${env:TULIPROX_TEST_NC2_NAME}".to_string(),
+                        content_type: LibraryContentType::Music,
+                        ..LibraryScanDirectoryDto::default()
+                    },
+                    LibraryScanDirectoryDto {
+                        path: "${env:TULIPROX_TEST_NC2_PATH}".to_string(),
+                        name: String::new(),
+                        content_type: LibraryContentType::Music,
+                        ..LibraryScanDirectoryDto::default()
+                    },
+                ],
+                ..LibraryConfigDto::default()
+            }),
+            ..ConfigDto::default()
+        };
+        super::validate_library_input_directories(&app, &cfg)
+            .await
+            .expect("env references in the incoming directories resolve before validation");
+        std::env::remove_var("TULIPROX_TEST_NC2_NAME");
+        std::env::remove_var("TULIPROX_TEST_NC2_PATH");
+    }
+
+    #[tokio::test]
+    async fn persisted_sources_directory_selection_is_trimmed_before_validation() {
+        use shared::model::{
+            ConfigInputDto, InputType, LibraryConfigDto, LibraryContentType, LibraryScanDirectoryDto, SourcesConfigDto,
+        };
+
+        let temp = tempfile::tempdir().unwrap();
+        let media = temp.path().join("media");
+        tokio::fs::create_dir_all(&media).await.unwrap();
+        let config_file = temp.path().join("config.yml");
+        let sources_file = temp.path().join("source.yml");
+        let directory = LibraryScanDirectoryDto {
+            path: media.to_string_lossy().into_owned(),
+            name: "music".to_string(),
+            content_type: LibraryContentType::Music,
+            ..LibraryScanDirectoryDto::default()
+        };
+        let live_library = crate::model::LibraryConfig::from(&LibraryConfigDto {
+            enabled: true,
+            scan_directories: vec![directory.clone()],
+            ..LibraryConfigDto::default()
+        });
+        let config = crate::model::Config {
+            backup_dir: Some(temp.path().join("backup").to_string_lossy().into_owned()),
+            library: Some(live_library),
+            ..Default::default()
+        };
+        let app = crate::api::model::create_test_app_state(config);
+        let mut paths = app.app_config.paths.load_full().as_ref().clone();
+        paths.home_path = temp.path().to_string_lossy().into_owned();
+        paths.config_path.clone_from(&paths.home_path);
+        paths.storage_path.clone_from(&paths.home_path);
+        paths.config_file_path = config_file.to_string_lossy().into_owned();
+        paths.sources_file_path = sources_file.to_string_lossy().into_owned();
+        app.app_config.paths.store(Arc::new(paths));
+
+        let persisted_dto = ConfigDto {
+            backup_dir: Some(temp.path().join("backup").to_string_lossy().into_owned()),
+            library: Some(LibraryConfigDto {
+                enabled: true,
+                scan_directories: vec![directory],
+                ..LibraryConfigDto::default()
+            }),
+            ..ConfigDto::default()
+        };
+        tokio::fs::write(&config_file, serde_saphyr::to_string(&persisted_dto).unwrap()).await.unwrap();
+
+        // The persisted sources file holds an untrimmed selection
+        // with an empty entry, as a hand edit can leave it. The
+        // parse-only read applies the prepare normalization, so the
+        // selection matches the directory name exactly.
+        let sources_dto = SourcesConfigDto {
+            inputs: vec![ConfigInputDto {
+                name: Arc::from("musicin"),
+                input_type: InputType::MusicLibrary,
+                directories: vec![" music ".to_string(), String::new()],
+                ..ConfigInputDto::default()
+            }],
+            ..SourcesConfigDto::default()
+        };
+        tokio::fs::write(&sources_file, serde_saphyr::to_string(&sources_dto).unwrap()).await.unwrap();
+
+        let inputs = super::persisted_source_inputs(&app).await.expect("persisted sources read");
+        assert_eq!(inputs.len(), 1);
+        let names: Vec<&str> = inputs[0].directories.iter().map(AsRef::as_ref).collect();
+        assert_eq!(names, vec!["music"], "the parse-only read trims selections and drops empty entries");
+
+        super::validate_sources_against_persisted_config(&app, &sources_dto)
+            .await
+            .expect("an untrimmed incoming selection matches after normalization");
+    }
+
+    #[test]
+    fn filter_app_config_exposes_library_directory_names_without_config_read() {
+        use shared::model::{LibraryConfigDto, LibraryContentType, LibraryDirectoryInfoDto, LibraryScanDirectoryDto};
+
+        let dto = |path: &str, name: &str, content_type: LibraryContentType| LibraryScanDirectoryDto {
+            path: path.to_string(),
+            name: name.to_string(),
+            content_type,
+            ..LibraryScanDirectoryDto::default()
+        };
+        let mut app_config = AppConfigDto {
+            config: ConfigDto {
+                storage_dir: Some(String::from("storage")),
+                library: Some(LibraryConfigDto {
+                    scan_directories: vec![
+                        dto("/secret/media", "", LibraryContentType::Music),
+                        dto("/films", "films", LibraryContentType::Movie),
+                    ],
+                    ..LibraryConfigDto::default()
+                }),
+                ..ConfigDto::default()
+            },
+            ..AppConfigDto::default()
+        };
+
+        filter_app_config_by_permissions(&mut app_config, Some(Permission::SourceRead.into()), false);
+
+        assert!(app_config.config.library.is_none(), "the config stays masked without ConfigRead");
+        assert!(app_config.config.storage_dir.is_none());
+        assert_eq!(
+            app_config.library_directories,
+            [
+                LibraryDirectoryInfoDto { name: "media".to_string(), content_type: LibraryContentType::Music },
+                LibraryDirectoryInfoDto { name: "films".to_string(), content_type: LibraryContentType::Movie },
+            ]
+        );
+
+        let mut unauthorized = AppConfigDto {
+            config: ConfigDto {
+                library: Some(LibraryConfigDto {
+                    scan_directories: vec![dto("/secret/media", "", LibraryContentType::Music)],
+                    ..LibraryConfigDto::default()
+                }),
+                ..ConfigDto::default()
+            },
+            ..AppConfigDto::default()
+        };
+        filter_app_config_by_permissions(&mut unauthorized, Some(Permission::UserRead.into()), false);
+        assert!(unauthorized.library_directories.is_empty(), "names need SourceRead");
+    }
+
+    #[test]
+    fn library_directory_names_are_listed_without_web_auth() {
+        use shared::model::{LibraryConfigDto, LibraryContentType, LibraryDirectoryInfoDto, LibraryScanDirectoryDto};
+
+        let dto = |path: &str, name: &str, content_type: LibraryContentType| LibraryScanDirectoryDto {
+            path: path.to_string(),
+            name: name.to_string(),
+            content_type,
+            ..LibraryScanDirectoryDto::default()
+        };
+        let mut app_config = AppConfigDto {
+            config: ConfigDto {
+                library: Some(LibraryConfigDto {
+                    scan_directories: vec![
+                        dto("/secret/media", "", LibraryContentType::Music),
+                        dto("/films", "films", LibraryContentType::Movie),
+                    ],
+                    ..LibraryConfigDto::default()
+                }),
+                ..ConfigDto::default()
+            },
+            ..AppConfigDto::default()
+        };
+
+        filter_app_config_by_permissions(&mut app_config, None, false);
+
+        assert_eq!(
+            app_config.library_directories,
+            [
+                LibraryDirectoryInfoDto { name: "media".to_string(), content_type: LibraryContentType::Music },
+                LibraryDirectoryInfoDto { name: "films".to_string(), content_type: LibraryContentType::Movie },
+            ]
+        );
+        assert!(app_config.config.library.is_some(), "the no-auth listing keeps the config itself");
+    }
+
     async fn assert_origin_timeout_config_contract(
         app: &Arc<crate::api::model::AppState>,
         file: &std::path::Path,
@@ -1762,9 +3907,11 @@ mod tests {
             mappings: None,
             templates: Some(TemplateDefinitionDto::default()),
             api_proxy: Some(make_test_api_proxy()),
+            subsonic_enabled: false,
+            library_directories: Vec::new(),
         };
 
-        filter_app_config_by_permissions(&mut app_config, Some(permissions));
+        filter_app_config_by_permissions(&mut app_config, Some(permissions), false);
 
         assert_eq!(app_config.config.storage_dir.as_deref(), Some("storage"));
         assert_eq!(app_config.sources, SourcesConfigDto::default());
@@ -1864,9 +4011,11 @@ mod tests {
             mappings: None,
             templates: Some(TemplateDefinitionDto::default()),
             api_proxy: Some(make_test_api_proxy()),
+            subsonic_enabled: false,
+            library_directories: Vec::new(),
         };
 
-        filter_app_config_by_permissions(&mut app_config, Some(permissions));
+        filter_app_config_by_permissions(&mut app_config, Some(permissions), false);
 
         assert_eq!(app_config.config.storage_dir, None);
         assert_eq!(app_config.sources.inputs.len(), 0);
@@ -1897,6 +4046,51 @@ mod tests {
         assert_eq!(api_proxy.server[0].name, "main");
         assert_eq!(api_proxy.server[0].host.len(), 0);
         assert_eq!(api_proxy.user.len(), 1);
+    }
+
+    #[test]
+    fn filter_app_config_exposes_subsonic_enabled_without_config_read() {
+        let permissions: PermissionSet = Permission::UserRead.into();
+        let mut app_config = AppConfigDto {
+            config: ConfigDto {
+                storage_dir: Some(String::from("storage")),
+                subsonic: Some(shared::model::SubsonicConfigDto {
+                    enabled: true,
+                    ..shared::model::SubsonicConfigDto::default()
+                }),
+                ..ConfigDto::default()
+            },
+            ..AppConfigDto::default()
+        };
+
+        filter_app_config_by_permissions(&mut app_config, Some(permissions), true);
+
+        assert_eq!(app_config.config.storage_dir, None, "config stays masked without ConfigRead");
+        assert!(app_config.config.subsonic.is_none(), "the subsonic block stays masked without ConfigRead");
+        let body = serde_json::to_value(&app_config).expect("app config should serialize");
+        assert_eq!(body["subsonic_enabled"], serde_json::json!(true));
+    }
+
+    #[test]
+    fn filter_app_config_subsonic_enabled_comes_from_the_live_config() {
+        let saved_on = |enabled: bool| AppConfigDto {
+            config: ConfigDto {
+                subsonic: Some(shared::model::SubsonicConfigDto {
+                    enabled,
+                    ..shared::model::SubsonicConfigDto::default()
+                }),
+                ..ConfigDto::default()
+            },
+            ..AppConfigDto::default()
+        };
+
+        let mut running_off = saved_on(true);
+        filter_app_config_by_permissions(&mut running_off, Some(Permission::UserRead.into()), false);
+        assert!(!running_off.subsonic_enabled, "the saved block must not set the live flag");
+
+        let mut running_on = saved_on(false);
+        filter_app_config_by_permissions(&mut running_on, Some(Permission::UserRead.into()), true);
+        assert!(running_on.subsonic_enabled, "the live flag must not wait for the saved block");
     }
 
     #[test]
@@ -2254,5 +4448,241 @@ mod tests {
         assert_eq!(returned.server.len(), 1);
         assert_eq!(returned.server[0].name, "default");
         assert_eq!(returned.user.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn api_proxy_reload_with_unreadable_user_db_keeps_published_users_and_music_state(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        use crate::{
+            api::{config_file::ConfigFile, model::create_test_app_state},
+            model::Config,
+        };
+        use shared::model::{ProxyUserCredentialsDto, TargetUserDto};
+
+        let dir = tempfile::tempdir()?;
+        let api_proxy_file = dir.path().join("api-proxy.yml");
+        std::fs::write(
+            &api_proxy_file,
+            "server:\n  - name: main\n    protocol: http\n    host: localhost\n    port: 8901\n    timezone: UTC\n    message: ''\n    path: /\nuser:\n  - target: main\n    credentials:\n      - username: alice\n        password: alicepass\n",
+        )?;
+        std::fs::write(dir.path().join("source.yml"), "inputs: []\nsources: []\n")?;
+        std::fs::write(dir.path().join("api_user.db"), b"garbage bytes that are not a user database".repeat(64))?;
+
+        let app_state = create_test_app_state(Config {
+            storage_dir: dir.path().join("storage").to_string_lossy().into_owned(),
+            backup_dir: Some(dir.path().join("backup").to_string_lossy().into_owned()),
+            ..Default::default()
+        });
+        {
+            let mut paths = (**app_state.app_config.paths.load()).clone();
+            paths.config_path = dir.path().to_string_lossy().into_owned();
+            paths.api_proxy_file_path = api_proxy_file.to_string_lossy().into_owned();
+            paths.sources_file_path = dir.path().join("source.yml").to_string_lossy().into_owned();
+            app_state.app_config.paths.store(Arc::new(paths));
+        }
+        let published_dto = ApiProxyConfigDto {
+            user: vec![TargetUserDto {
+                target: "main".to_string(),
+                credentials: vec![
+                    ProxyUserCredentialsDto {
+                        username: "alice".to_string(),
+                        password: "alicepass".to_string(),
+                        music_id: Some("alice-id".to_string()),
+                        ..Default::default()
+                    },
+                    ProxyUserCredentialsDto {
+                        username: "bob".to_string(),
+                        password: "bobpass".to_string(),
+                        music_id: Some("bob-id".to_string()),
+                        ..Default::default()
+                    },
+                ],
+            }],
+            ..Default::default()
+        };
+        app_state.app_config.set_api_proxy(crate::model::ApiProxyConfig::from(&published_dto))?;
+        app_state.subsonic_users.seed_accounts_for_test(&[("alice", Some("alice-id")), ("bob", Some("bob-id"))]);
+        app_state
+            .subsonic_users
+            .update("music:bob-id", |data| {
+                data.starred.insert("song-1".to_string(), 100);
+                Ok(())
+            })
+            .await?;
+        app_state.subsonic_users.flush_user("music:bob-id").await?;
+
+        let result = ConfigFile::ApiProxy.reload(&api_proxy_file, &app_state).await;
+
+        assert!(result.is_err(), "reload must fail on an unreadable user db: {result:?}");
+        let published = app_state.app_config.api_proxy.load();
+        let mut usernames: Vec<String> = published
+            .as_ref()
+            .map(|config| {
+                config
+                    .user
+                    .iter()
+                    .flat_map(|target| target.credentials.iter().map(|cred| cred.username.clone()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        usernames.sort();
+        assert_eq!(usernames, vec!["alice".to_string(), "bob".to_string()]);
+        let kept = app_state.subsonic_users.snapshot("music:bob-id").await?;
+        assert_eq!(kept.starred.get("song-1"), Some(&100), "bob music state stays after a rejected reload");
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn plans_save_racing_user_delete_never_republishes_deleted_user() -> Result<(), Box<dyn std::error::Error>> {
+        use crate::{api::model::create_test_app_state, auth::create_jwt_web_user, model::Config};
+        use axum::{
+            body::{to_bytes, Body},
+            http::Request,
+            Router,
+        };
+        use shared::model::{
+            Permission, PlansConfigDto, ProxyUserCredentialsDto, UserId, UserPlanDto, WebAuthConfigDto, WebUiConfigDto,
+        };
+        use std::time::Duration;
+        use tower::ServiceExt;
+
+        let dir = tempfile::tempdir()?;
+        let backup_dir = dir.path().join("backup");
+        std::fs::create_dir_all(&backup_dir)?;
+        let web_ui = WebUiConfigDto {
+            auth: Some(WebAuthConfigDto {
+                enabled: true,
+                issuer: "plans-race-test".to_owned(),
+                secret: "plans-race-test-secret".to_owned(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let config = Config {
+            web_ui: Some((&web_ui).into()),
+            backup_dir: Some(backup_dir.to_string_lossy().into_owned()),
+            storage_dir: dir.path().to_string_lossy().into_owned(),
+            ..Default::default()
+        };
+        let web_auth = config.web_ui.as_ref().unwrap().auth.as_ref().unwrap();
+        let admin = create_jwt_web_user(
+            web_auth,
+            "admin",
+            Permission::UserWrite | Permission::ConfigWrite,
+            0,
+            UserId::from("web:admin"),
+        )?;
+
+        let app_state = create_test_app_state(config);
+        let api_proxy_file = dir.path().join("api-proxy.yml");
+        std::fs::write(&api_proxy_file, b"")?;
+        {
+            let mut paths = (**app_state.app_config.paths.load()).clone();
+            paths.config_path = dir.path().to_string_lossy().into_owned();
+            paths.api_proxy_file_path = api_proxy_file.to_string_lossy().into_owned();
+            app_state.app_config.paths.store(Arc::new(paths));
+        }
+        let published_dto = ApiProxyConfigDto {
+            user: vec![TargetUserDto {
+                target: "main".to_string(),
+                credentials: vec![
+                    ProxyUserCredentialsDto {
+                        username: "alice".to_string(),
+                        password: "alicepass".to_string(),
+                        ui_enabled: true,
+                        ..Default::default()
+                    },
+                    ProxyUserCredentialsDto {
+                        username: "bob".to_string(),
+                        password: "bobpass".to_string(),
+                        ui_enabled: true,
+                        ..Default::default()
+                    },
+                ],
+            }],
+            ..Default::default()
+        };
+        app_state.app_config.set_api_proxy(crate::model::ApiProxyConfig::from(&published_dto))?;
+
+        let user_router =
+            crate::api::endpoints::v1_api_user::v1_api_user_register_with_permissions(Router::new(), &app_state);
+        let config_router = super::v1_api_config_register_with_permissions(&app_state);
+        let router = user_router.merge(config_router).with_state(app_state.clone());
+
+        let plans_path = crate::config_loader::plans_file_path(&api_proxy_file.to_string_lossy());
+        let plans_guard = app_state.app_config.file_locks.write_lock(&plans_path).await;
+
+        let plans_body = serde_json::to_string(&PlansConfigDto {
+            plans: vec![UserPlanDto { name: "pro".to_string(), ..Default::default() }],
+        })?;
+        let plans_router = router.clone();
+        let plans_admin = admin.clone();
+        let plans_task = tokio::spawn(async move {
+            plans_router
+                .oneshot(
+                    Request::builder()
+                        .method("PUT")
+                        .uri("/config/plans")
+                        .header("Authorization", format!("Bearer {plans_admin}"))
+                        .header("Content-Type", "application/json")
+                        .body(Body::from(plans_body))
+                        .expect("plans request builds"),
+                )
+                .await
+        });
+        // The plans save must reach the plans lock through the api-proxy
+        // lock: while this task holds the plans lock, the api-proxy lock
+        // stays taken by the waiting save.
+        let locks = &app_state.app_config.file_locks;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while locks.try_write_lock(&api_proxy_file).await.is_ok() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("plans save must hold the api-proxy lock while it waits for the plans lock");
+
+        let delete_router = router.clone();
+        let delete_admin = admin.clone();
+        let delete_task = tokio::spawn(async move {
+            delete_router
+                .oneshot(
+                    Request::builder()
+                        .method("DELETE")
+                        .uri("/user/main/bob")
+                        .header("Authorization", format!("Bearer {delete_admin}"))
+                        .body(Body::empty())
+                        .expect("delete request builds"),
+                )
+                .await
+        });
+        drop(plans_guard);
+
+        let plans_response = tokio::time::timeout(Duration::from_secs(10), plans_task)
+            .await
+            .expect("plans save finished")
+            .expect("plans request runs")?;
+        assert_eq!(plans_response.status(), StatusCode::OK);
+        let _ = to_bytes(plans_response.into_body(), 1024).await?;
+        let delete_response = tokio::time::timeout(Duration::from_secs(10), delete_task)
+            .await
+            .expect("user delete finished")
+            .expect("delete request runs")?;
+        assert_eq!(delete_response.status(), StatusCode::OK);
+        let _ = to_bytes(delete_response.into_body(), 1024).await?;
+
+        let published = app_state.app_config.api_proxy.load();
+        let published = published.as_ref().expect("published api proxy stays");
+        let mut usernames: Vec<String> = published
+            .user
+            .iter()
+            .flat_map(|target| target.credentials.iter().map(|cred| cred.username.clone()))
+            .collect();
+        usernames.sort();
+        assert_eq!(usernames, vec!["alice".to_string()], "the deleted user never comes back");
+        let plan_names: Vec<String> = published.plans.iter().map(|plan| plan.name.clone()).collect();
+        assert_eq!(plan_names, vec!["pro".to_string()], "the plans save still applies");
+        Ok(())
     }
 }

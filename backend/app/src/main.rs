@@ -632,9 +632,11 @@ fn library_processor_from_app_config(app_config: &Arc<AppConfig>) -> Option<Libr
             }),
         )
     };
+    let scan_inputs = <Arc<ArcSwap<SourcesConfig>> as Access<SourcesConfig>>::load(&app_config.sources).inputs.clone();
     Some(
         LibraryProcessor::new(library_config.clone(), config.metadata_update.as_ref(), client, &config.storage_dir)
-            .with_tool_probes(probes),
+            .with_tool_probes(probes)
+            .with_scan_inputs(&scan_inputs),
     )
 }
 

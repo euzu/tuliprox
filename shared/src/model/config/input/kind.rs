@@ -30,6 +30,7 @@ pub enum InputType {
     Stalker,
     StalkerBatch,
     Library,
+    MusicLibrary,
     Emby,
     Jellyfin,
     Plex,
@@ -88,7 +89,9 @@ impl InputType {
             Self::M3u | Self::Xtream | Self::M3uBatch | Self::XtreamBatch | Self::Stalker | Self::StalkerBatch
         )
     }
-    pub fn is_library(&self) -> bool { matches!(self, Self::Library) }
+    /// True for the local catalog inputs (`library` and `music_library`).
+    pub fn is_library(&self) -> bool { matches!(self, Self::Library | Self::MusicLibrary) }
+    pub fn is_music_library(&self) -> bool { matches!(self, Self::MusicLibrary) }
     pub fn is_media_server(&self) -> bool { matches!(self, Self::Emby | Self::Jellyfin | Self::Plex | Self::Silo) }
     pub fn is_batch(&self) -> bool { matches!(self, Self::M3uBatch | Self::XtreamBatch | Self::StalkerBatch) }
     pub fn is_staged(&self) -> bool { matches!(self, Self::Staged) }
@@ -119,7 +122,7 @@ impl InputType {
                 requires_provider_connection_for_probe: true,
                 served_on_custom_provider_endpoint: true,
             },
-            Self::Library => InputCapabilities {
+            Self::Library | Self::MusicLibrary => InputCapabilities {
                 persistence: InputPersistence::Library,
                 requires_provider_connection_for_probe: false,
                 served_on_custom_provider_endpoint: false,
@@ -205,6 +208,23 @@ impl InputFetchMethod {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn input_type_music_library_roundtrips_and_shares_library_capabilities() {
+        assert_eq!(serde_json::to_string(&InputType::MusicLibrary).unwrap(), "\"music_library\"");
+        assert_eq!(serde_json::from_str::<InputType>("\"music_library\"").unwrap(), InputType::MusicLibrary);
+        assert_eq!(serde_saphyr::to_string(&InputType::MusicLibrary).unwrap().trim(), "music_library");
+        assert_eq!(serde_saphyr::from_str::<InputType>("music_library").unwrap(), InputType::MusicLibrary);
+        assert_eq!(InputType::MusicLibrary.to_string(), "music_library");
+        assert_eq!(InputType::MusicLibrary.as_ref(), "music_library");
+        assert_eq!("music_library".parse::<InputType>().unwrap(), InputType::MusicLibrary);
+        assert!(InputType::MusicLibrary.is_library());
+        assert!(InputType::MusicLibrary.is_music_library());
+        assert!(!InputType::Library.is_music_library());
+        assert_eq!(InputType::MusicLibrary.capabilities(), InputType::Library.capabilities());
+        assert_eq!(InputType::MusicLibrary.persistence(), InputPersistence::Library);
+        assert!(!InputType::MusicLibrary.uses_standard_input_url());
+    }
 
     #[test]
     fn input_type_silo_roundtrips_json_and_yaml() {

@@ -395,6 +395,14 @@ pub(crate) struct StoredApiUserV8 {
     pub filter: Option<String>,
     #[serde(with = "crate::user_repository::named_player_features")]
     pub player_features: Option<shared::model::PlayerFeaturesDto>,
+    // Trailing slot for the music password. Older 22-field rows decode
+    // with None here; see StoredProxyUserCredentials.
+    #[serde(default)]
+    pub subsonic_password: Option<String>,
+    // Trailing slot for the stable music id. Older 23-field rows
+    // decode with None here.
+    #[serde(default)]
+    pub music_id: Option<String>,
 }
 
 impl StoredApiUserV8 {
@@ -422,6 +430,8 @@ impl StoredApiUserV8 {
             plan: v7.plan,
             filter: v7.filter,
             player_features: None,
+            subsonic_password: None,
+            music_id: None,
         }
     }
 
@@ -436,10 +446,10 @@ impl StoredApiUserV8 {
     pub(crate) fn from_v1(v1: &StoredApiUserV1) -> Self { Self::from_v7(StoredApiUserV7::from_v1(v1)) }
 }
 
-// The persisted credentials and the V8 layout carry the same 22 fields, so a
+// The persisted credentials and the V8 layout carry the same 24 fields, so a
 // recovery snapshot converts without a `MessagePack` round trip.
 impl From<&StoredProxyUserCredentials> for StoredApiUserV8 {
-    /// Copies all 22 stored fields; both types share the V8 layout.
+    /// Copies all 24 stored fields; both types share the V8 layout.
     fn from(stored: &StoredProxyUserCredentials) -> Self {
         Self {
             target: stored.target.clone(),
@@ -464,6 +474,8 @@ impl From<&StoredProxyUserCredentials> for StoredApiUserV8 {
             plan: stored.plan.clone(),
             filter: stored.filter.clone(),
             player_features: stored.player_features.clone(),
+            subsonic_password: stored.subsonic_password.clone(),
+            music_id: stored.music_id.clone(),
         }
     }
 }
@@ -506,7 +518,7 @@ pub(crate) fn classify_user_record(value: Value) -> io::Result<UserRecordDecode>
             return decode_record(Value::Array(fields))
                 .map(|user: StoredApiUserV7| UserRecordDecode::Complete(StoredApiUserV8::from_v7(user)))
         }
-        22 => return decode_record(Value::Array(fields)).map(UserRecordDecode::Complete),
+        22..=24 => return decode_record(Value::Array(fields)).map(UserRecordDecode::Complete),
         _ => return Err(invalid("stored user record has an unsupported field count")),
     }
     let trailing = fields.split_off(18);
@@ -590,6 +602,10 @@ pub(crate) struct ApiUserRecovery {
     pub filter: Option<String>,
     #[serde(default)]
     pub player_features: Option<shared::model::PlayerFeaturesDto>,
+    #[serde(default)]
+    pub subsonic_password: Option<String>,
+    #[serde(default)]
+    pub music_id: Option<String>,
 }
 
 impl From<&StoredApiUserV8> for ApiUserRecovery {
@@ -617,6 +633,8 @@ impl From<&StoredApiUserV8> for ApiUserRecovery {
             plan: v8.plan.clone(),
             filter: v8.filter.clone(),
             player_features: v8.player_features.clone(),
+            subsonic_password: v8.subsonic_password.clone(),
+            music_id: v8.music_id.clone(),
         }
     }
 }
@@ -646,6 +664,8 @@ impl From<&ApiUserRecovery> for StoredApiUserV8 {
             plan: recovery.plan.clone(),
             filter: recovery.filter.clone(),
             player_features: recovery.player_features.clone(),
+            subsonic_password: recovery.subsonic_password.clone(),
+            music_id: recovery.music_id.clone(),
         }
     }
 }
@@ -675,6 +695,8 @@ impl From<&StoredApiUserV7> for ApiUserRecovery {
             plan: v7.plan.clone(),
             filter: v7.filter.clone(),
             player_features: None,
+            subsonic_password: None,
+            music_id: None,
         }
     }
 }
@@ -704,6 +726,8 @@ impl From<&StoredProxyUserCredentials> for ApiUserRecovery {
             plan: stored.plan.clone(),
             filter: stored.filter.clone(),
             player_features: stored.player_features.clone(),
+            subsonic_password: stored.subsonic_password.clone(),
+            music_id: stored.music_id.clone(),
         }
     }
 }
@@ -733,6 +757,8 @@ impl From<&ApiUserRecovery> for StoredProxyUserCredentials {
             plan: recovery.plan.clone(),
             filter: recovery.filter.clone(),
             player_features: recovery.player_features.clone(),
+            subsonic_password: recovery.subsonic_password.clone(),
+            music_id: recovery.music_id.clone(),
         }
     }
 }
@@ -1081,13 +1107,19 @@ mod tests {
         };
         let mut v8_record = StoredApiUserV8::from_v7(v7_record.clone());
         v8_record.player_features = Some(features_dto.clone());
+        v8_record.subsonic_password = Some("not-a-real-music-password".to_string());
+        v8_record.music_id = Some("music-id-1".to_string());
 
         let arr_13 = user_to_value_array(&v1_record);
         let arr_14 = user_to_value_array(&v2_record);
         let arr_15 = user_to_value_array(&v3_record);
         let arr_17 = user_to_value_array(&v4_record);
         let arr_21 = user_to_value_array(&v7_record);
-        let arr_22 = user_to_value_array(&v8_record);
+        let arr_24 = user_to_value_array(&v8_record);
+        let mut arr_23 = arr_24.clone();
+        arr_23.pop();
+        let mut arr_22 = arr_23.clone();
+        arr_22.pop();
 
         assert_eq!(arr_13.len(), 13);
         assert_eq!(arr_14.len(), 14);
@@ -1095,6 +1127,8 @@ mod tests {
         assert_eq!(arr_17.len(), 17);
         assert_eq!(arr_21.len(), 21);
         assert_eq!(arr_22.len(), 22);
+        assert_eq!(arr_23.len(), 23);
+        assert_eq!(arr_24.len(), 24);
 
         assert!(matches!(classify_user_record(Value::Array(arr_13)), Ok(UserRecordDecode::Complete(_))));
         assert!(matches!(classify_user_record(Value::Array(arr_14)), Ok(UserRecordDecode::Complete(_))));
@@ -1109,12 +1143,33 @@ mod tests {
             }
             other => panic!("expected Complete for 21 fields, got {other:?}"),
         }
+        match classify_user_record(Value::Array(arr_24)) {
+            Ok(UserRecordDecode::Complete(user)) => {
+                assert_eq!(user.network_access, Some(network_dto.clone()));
+                assert_eq!(user.plan.as_deref(), Some("gold"));
+                assert_eq!(user.filter.as_deref(), Some("Group ~ \"DE.*\""));
+                assert_eq!(user.player_features, Some(features_dto.clone()));
+                assert_eq!(user.subsonic_password.as_deref(), Some("not-a-real-music-password"));
+                assert_eq!(user.music_id.as_deref(), Some("music-id-1"));
+            }
+            other => panic!("expected Complete for 24 fields, got {other:?}"),
+        }
+        match classify_user_record(Value::Array(arr_23)) {
+            Ok(UserRecordDecode::Complete(user)) => {
+                assert_eq!(user.player_features, Some(features_dto.clone()));
+                assert_eq!(user.subsonic_password.as_deref(), Some("not-a-real-music-password"));
+                assert_eq!(user.music_id, None, "23-field rows decode without a music id");
+            }
+            other => panic!("expected Complete for 23 fields, got {other:?}"),
+        }
         match classify_user_record(Value::Array(arr_22)) {
             Ok(UserRecordDecode::Complete(user)) => {
                 assert_eq!(user.network_access, Some(network_dto));
                 assert_eq!(user.plan.as_deref(), Some("gold"));
                 assert_eq!(user.filter.as_deref(), Some("Group ~ \"DE.*\""));
                 assert_eq!(user.player_features, Some(features_dto));
+                assert_eq!(user.subsonic_password, None);
+                assert_eq!(user.music_id, None);
             }
             other => panic!("expected Complete for 22 fields, got {other:?}"),
         }
@@ -1218,8 +1273,8 @@ mod tests {
             classify_user_record(Value::Array(arr_20_null_string)).expect_err("20 fields [Null, String] must fail");
         assert!(!err.to_string().contains(&password), "error message leaked password: {err}");
 
-        // Unsupported counts (12, 16, 23) -> Err
-        for count in [12, 16, 23] {
+        // Unsupported counts (12, 16, 25) -> Err
+        for count in [12, 16, 25] {
             let mut fields = arr_18_base.clone();
             fields.resize(count, Value::Null);
             let err = classify_user_record(Value::Array(fields)).expect_err("unsupported count must fail");
@@ -1352,6 +1407,7 @@ mod matrix {
 
     fn v8() -> StoredApiUserV8 {
         StoredApiUserV8 {
+            subsonic_password: Some("not-a-real-music-password".to_string()),
             player_features: Some(shared::model::PlayerFeaturesDto {
                 source_switch: Some(true),
                 joinable_streams: Some(true),
@@ -1511,6 +1567,13 @@ mod matrix {
                 if user.filter != expected_filter {
                     failures.push(format!("{label}: filter became {:?}, expected {expected_filter:?}", user.filter));
                 }
+                let expected_music_password = (value_version >= 8).then(|| "not-a-real-music-password".to_string());
+                if user.subsonic_password != expected_music_password {
+                    failures.push(format!(
+                        "{label}: subsonic_password became {:?}, expected {expected_music_password:?}",
+                        user.subsonic_password
+                    ));
+                }
             }
         }
         assert!(failures.is_empty(), "{} of 21 matrix cases failed:\n{}", failures.len(), failures.join("\n"));
@@ -1660,6 +1723,32 @@ mod matrix {
             "adoption happens once; later opens must find a tracked database"
         );
         assert_eq!(repository.load()?.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn api_user_recovery_matrix_music_password_survives_migration_and_journal_reopen() -> io::Result<()> {
+        let dir = tempdir()?;
+        let db_path = dir.path().join(storage_const::API_USER_DB_FILE);
+        let guard_path = startup_migration::user_db_merge_guard_path(dir.path());
+        write_value_version(&db_path, 3, 8)?;
+        let _ = startup_migration::migrate_user_db_schema(&db_path, &guard_path)?;
+
+        let (mut repository, _) = super::ApiUserRepository::open(&db_path, dir.path())?;
+        let users = repository.load()?;
+        assert_eq!(users.len(), 1);
+        assert_eq!(users[0].1.subsonic_password.as_deref(), Some("not-a-real-music-password"));
+
+        let (mut reopened, _) = super::ApiUserRepository::open(&db_path, dir.path())?;
+        let users = reopened.load()?;
+        assert_eq!(users.len(), 1);
+        assert_eq!(users[0].1.subsonic_password.as_deref(), Some("not-a-real-music-password"));
+
+        let _ = super::ApiUserRepository::rebuild_from_history(&db_path, dir.path())?;
+        let (mut rebuilt, _) = super::ApiUserRepository::open(&db_path, dir.path())?;
+        let users = rebuilt.load()?;
+        assert_eq!(users.len(), 1);
+        assert_eq!(users[0].1.subsonic_password.as_deref(), Some("not-a-real-music-password"));
         Ok(())
     }
 

@@ -6,7 +6,9 @@
 //! sits below both. The trait is what lets them keep that dependency direction and still
 //! answer the dispatcher in one shape.
 use super::{
-    library::download_library_playlist, stalker::download_stalker_playlist, stalker_refresh::StalkerRefreshMode,
+    library::{download_library_playlist, download_music_library_playlist},
+    stalker::download_stalker_playlist,
+    stalker_refresh::StalkerRefreshMode,
 };
 use crate::{metadata_sink::MetadataUpdateSink, parser::xmltv::TVGuide, processor::PlaylistProcessingContext};
 use shared::{
@@ -67,6 +69,19 @@ impl PlaylistProvider for LibraryProvider {
 
     async fn fetch(&self, request: &PlaylistFetchRequest<'_>) -> PlaylistFetch {
         let (groups, errors) = download_library_playlist(request.client, request.app_config, request.input).await;
+        PlaylistFetch::groups(groups).with_errors(errors)
+    }
+}
+
+/// Local music library tracks from the same catalog the video library reads.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct MusicLibraryProvider;
+
+impl PlaylistProvider for MusicLibraryProvider {
+    fn name(&self) -> &'static str { "music_library" }
+
+    async fn fetch(&self, request: &PlaylistFetchRequest<'_>) -> PlaylistFetch {
+        let (groups, errors) = download_music_library_playlist(request.client, request.app_config, request.input).await;
         PlaylistFetch::groups(groups).with_errors(errors)
     }
 }
@@ -167,7 +182,7 @@ impl<E: EventSink + Clone + 'static, M: MetadataUpdateSink, P: PluginHost> EpgPr
 
 #[cfg(test)]
 mod tests {
-    use super::{download_media_server_playlist, MediaServerProvider};
+    use super::{download_media_server_playlist, LibraryProvider, MediaServerProvider, MusicLibraryProvider};
     use shared::{error::ErrorKind, model::InputType};
     use tuliprox_core::model::ConfigInput;
     use tuliprox_iptv::provider::PlaylistProvider;
@@ -185,6 +200,12 @@ mod tests {
             assert_eq!(errors[0].kind(), ErrorKind::Download, "{input_type:?}");
             assert!(errors[0].message().contains("media_server"), "{}", errors[0].message());
         }
+    }
+
+    #[test]
+    fn library_providers_are_named_after_their_input_types() {
+        assert_eq!(LibraryProvider.name(), "library");
+        assert_eq!(MusicLibraryProvider.name(), "music_library");
     }
 
     #[test]

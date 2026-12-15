@@ -135,7 +135,7 @@ impl PlaybackKind {
         let is_dash = extension.is_some_and(|ext| ext.eq_ignore_ascii_case(DASH_EXT));
         match item_type {
             PlaylistItemType::Catchup => Self::Catchup,
-            PlaylistItemType::Video | PlaylistItemType::LocalVideo => Self::Vod,
+            PlaylistItemType::Video | PlaylistItemType::LocalVideo | PlaylistItemType::LocalAudio => Self::Vod,
             PlaylistItemType::Series
             | PlaylistItemType::SeriesInfo
             | PlaylistItemType::LocalSeries

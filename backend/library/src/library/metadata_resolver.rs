@@ -56,12 +56,15 @@ impl MetadataResolver {
         debug!("Resolving metadata for: {group}");
 
         // Select the representative file and any metadata already attached to it.
+        // Music tracks never resolve here: processing builds them from
+        // embedded tags and folder names without any network lookup.
         let (is_movie, Some(file), metadata) = (match group {
             MediaGroup::Movie { file, metadata } => (true, Some(file), metadata.as_ref()),
             MediaGroup::Series { show_key: _, episodes } => {
                 let episode = episodes.first()?;
                 (false, Some(&episode.file), episode.metadata.as_ref())
             }
+            MediaGroup::Track { .. } => return None,
         }) else {
             return None;
         };
@@ -247,13 +250,18 @@ mod tests {
         LibraryConfig {
             enabled: true,
             scan_directories: vec![],
-            supported_extensions: vec![],
+            supported_vod_extensions: vec![],
+            supported_audio_extensions: vec![],
             metadata: LibraryMetadataConfig {
                 read_existing: LibraryMetadataReadConfig { kodi: true, jellyfin: true, plex: true },
                 fallback_to_filename: fallback_filename,
                 formats: vec![],
             },
-            playlist: LibraryPlaylistConfig { movie_category: "Movies".intern(), series_category: "Series".intern() },
+            playlist: LibraryPlaylistConfig {
+                movie_category: "Movies".intern(),
+                series_category: "Series".intern(),
+                music_category: "Music".intern(),
+            },
             thumbnails: tuliprox_core::model::ThumbnailConfig { enabled: false, width: 320, height: 180 },
         }
     }
@@ -278,9 +286,11 @@ mod tests {
             file_path: format!("/test/{name}"),
             file_name: name.to_string(),
             extension: "mkv".to_string(),
+            is_audio: false,
             size_bytes: 1024,
             modified_timestamp: 0,
             content_type: shared::model::LibraryContentType::Auto,
+            relative_folders: Vec::new(),
         }
     }
 
@@ -302,6 +312,7 @@ mod tests {
         let file = create_test_file("The.Matrix.1999.1080p.mkv");
         let metadata = match MediaClassifier::classify(&file, &mut std::collections::HashMap::new()) {
             MediaClassification::Movie { metadata, .. } | MediaClassification::Series { metadata, .. } => metadata,
+            MediaClassification::Music { .. } => panic!("Did not expect Music classification"),
             MediaClassification::Recording { .. } => panic!("Did not expect Recording classification"),
         };
         let group = MediaGroup::Movie { file, metadata: Box::new(metadata) };
@@ -364,6 +375,7 @@ mod tests {
         let file = create_test_file("343jfkjh4789dkjfh934z3.Movie.mkv");
         let metadata = match MediaClassifier::classify(&file, &mut std::collections::HashMap::new()) {
             MediaClassification::Movie { metadata, .. } | MediaClassification::Series { metadata, .. } => metadata,
+            MediaClassification::Music { .. } => panic!("Did not expect Music classification"),
             MediaClassification::Recording { .. } => panic!("Did not expect Recording classification"),
         };
         let group = MediaGroup::Movie { file, metadata: Box::new(metadata) };

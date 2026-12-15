@@ -276,6 +276,7 @@ pub fn csv_read_inputs_from_reader(
         InputType::XtreamBatch | InputType::Xtream => InputType::XtreamBatch,
         InputType::Stalker | InputType::StalkerBatch => InputType::StalkerBatch,
         InputType::Library => InputType::Library,
+        InputType::MusicLibrary => InputType::MusicLibrary,
         InputType::Emby
         | InputType::Jellyfin
         | InputType::Silo

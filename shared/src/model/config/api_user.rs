@@ -5,6 +5,12 @@ use crate::{
     utils::{deserialize_timestamp, is_blank_optional_string},
 };
 
+/// Prefix of the music state keys of accounts that carry a music
+/// id. A username may start with it: it then only collides when
+/// another account carries the id behind the prefix, and duplicate
+/// startup accounts lose their music state access instead.
+pub const MUSIC_STATE_KEY_PREFIX: &str = "music:";
+
 #[derive(Debug, Copy, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
 pub enum UserConnectionPermission {
     Exhausted,
@@ -57,6 +63,15 @@ pub struct ProxyUserCredentialsDto {
     pub filter: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub player_features: Option<crate::model::PlayerFeaturesDto>,
+    /// Optional music-only password. When set, the music API accepts
+    /// only it; it never grants IPTV access.
+    #[serde(default, skip_serializing_if = "is_blank_optional_string")]
+    pub subsonic_password: Option<String>,
+    /// Stable per-account id that keys the music user state. Accounts
+    /// get a generated id at startup or on save; without one they have
+    /// no music state access.
+    #[serde(default, skip_serializing_if = "is_blank_optional_string")]
+    pub music_id: Option<String>,
 }
 
 impl ProxyUserCredentialsDto {
@@ -102,6 +117,14 @@ impl ProxyUserCredentialsDto {
         if let Some(filter) = &self.filter {
             let trimmed = filter.trim();
             self.filter = if trimmed.is_empty() { None } else { Some(trimmed.to_string()) };
+        }
+        if let Some(password) = &self.subsonic_password {
+            let trimmed = password.trim();
+            self.subsonic_password = if trimmed.is_empty() { None } else { Some(trimmed.to_string()) };
+        }
+        if let Some(music_id) = &self.music_id {
+            let trimmed = music_id.trim();
+            self.music_id = if trimmed.is_empty() { None } else { Some(trimmed.to_string()) };
         }
     }
 
@@ -172,6 +195,8 @@ impl Default for ProxyUserCredentialsDto {
             plan: None,
             filter: None,
             player_features: None,
+            subsonic_password: None,
+            music_id: None,
         }
     }
 }
@@ -347,5 +372,101 @@ mod tests {
         user.player_features =
             Some(crate::model::PlayerFeaturesDto { max_free_shared_joins: Some(0), ..Default::default() });
         assert!(user.prepare().is_err());
+    }
+
+    #[test]
+    fn subsonic_password_is_trimmed_and_blank_becomes_none() {
+        let mut user = ProxyUserCredentialsDto {
+            username: "alice".to_string(),
+            password: "secret".to_string(),
+            subsonic_password: Some("  pass-123  ".to_string()),
+            ..Default::default()
+        };
+        user.prepare().expect("prepare");
+        assert_eq!(user.subsonic_password.as_deref(), Some("pass-123"));
+
+        user.subsonic_password = Some("   ".to_string());
+        user.prepare().expect("prepare blank key");
+        assert_eq!(user.subsonic_password, None);
+    }
+
+    #[test]
+    fn subsonic_password_round_trips_and_is_omitted_when_unset() {
+        let user = ProxyUserCredentialsDto {
+            username: "alice".to_string(),
+            password: "secret".to_string(),
+            subsonic_password: Some("pass-123".to_string()),
+            ..Default::default()
+        };
+        let json = serde_json::to_string(&user).expect("serialize");
+        assert!(json.contains("\"subsonic_password\":\"pass-123\""));
+        let parsed: ProxyUserCredentialsDto = serde_json::from_str(&json).expect("deserialize");
+        assert_eq!(parsed.subsonic_password.as_deref(), Some("pass-123"));
+
+        let bare = ProxyUserCredentialsDto {
+            username: "bob".to_string(),
+            password: "secret".to_string(),
+            ..Default::default()
+        };
+        let bare_json = serde_json::to_string(&bare).expect("serialize bare");
+        assert!(!bare_json.contains("subsonic_password"));
+    }
+
+    #[test]
+    fn music_id_is_trimmed_blank_becomes_none_and_round_trips() {
+        let mut user = ProxyUserCredentialsDto {
+            username: "alice".to_string(),
+            password: "secret".to_string(),
+            music_id: Some("  abc123  ".to_string()),
+            ..Default::default()
+        };
+        user.prepare().expect("prepare");
+        assert_eq!(user.music_id.as_deref(), Some("abc123"));
+
+        user.music_id = Some("   ".to_string());
+        user.prepare().expect("prepare blank id");
+        assert_eq!(user.music_id, None);
+
+        user.music_id = Some("abc123".to_string());
+        let json = serde_json::to_string(&user).expect("serialize");
+        assert!(json.contains("\"music_id\":\"abc123\""));
+        let parsed: ProxyUserCredentialsDto = serde_json::from_str(&json).expect("deserialize");
+        assert_eq!(parsed.music_id.as_deref(), Some("abc123"));
+
+        let bare = ProxyUserCredentialsDto {
+            username: "bob".to_string(),
+            password: "secret".to_string(),
+            ..Default::default()
+        };
+        let bare_json = serde_json::to_string(&bare).expect("serialize bare");
+        assert!(!bare_json.contains("music_id"));
+        let bare: ProxyUserCredentialsDto =
+            serde_json::from_str(r#"{"username":"carol","password":"secret"}"#).expect("row without music id");
+        assert_eq!(bare.music_id, None);
+    }
+
+    #[test]
+    fn prepare_and_validate_accept_username_with_music_prefix() {
+        let mut user = ProxyUserCredentialsDto {
+            username: "music:evil".to_string(),
+            password: "secret".to_string(),
+            ..Default::default()
+        };
+        assert!(user.prepare().is_ok(), "an existing music: username must keep loading");
+        assert_eq!(user.username, "music:evil");
+        assert!(user.validate().is_ok(), "an existing music: username must stay valid");
+    }
+
+    #[test]
+    fn prepare_accepts_music_without_colon() {
+        for username in ["music", "musician"] {
+            let mut user = ProxyUserCredentialsDto {
+                username: username.to_string(),
+                password: "secret".to_string(),
+                ..Default::default()
+            };
+            assert!(user.prepare().is_ok(), "{username} must stay allowed");
+            assert_eq!(user.username, username);
+        }
     }
 }

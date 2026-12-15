@@ -7,7 +7,7 @@ use crate::{
             failover_group::{handle_stream_failure_for_group, resolve_playback_source},
             force_provider_stream_response, get_session_reservation_ttl_secs, get_user_target,
             get_user_target_by_credentials, is_running_playback, is_seekable_media_request, is_session_based_playback,
-            is_stream_share_enabled, local_stream_response, maintenance_rejection_response, redirect_response,
+            is_stream_share_enabled, local_stream_response_guarded, maintenance_rejection_response, redirect_response,
             reentry_suppressed_response, resolve_initial_stalker_playback_url, resource_proxy_response,
             resource_redirect_or_proxy, separate_number_and_remainder, should_allow_exhausted_shared_reconnect,
             stream_response_with_provider_handle, try_option_bad_request, try_result_bad_request, try_result_not_found,
@@ -325,6 +325,8 @@ pub(in crate::api) async fn m3u_api_stream_loaded_dedicated(
 
     if pli.item_type.is_local() {
         let playback_session_token = create_session_fingerprint(fingerprint, &user.username, virtual_id.get(), false);
+        let transition_guard =
+            app_state.active_users.acquire_playback_transition(&user.username, &playback_session_token).await;
         let user_session =
             app_state.active_users.get_and_update_user_session(&user.username, &playback_session_token).await;
         let playback_id = crate::api::api_utils::effective_playback_id_for_user(
@@ -350,7 +352,7 @@ pub(in crate::api) async fn m3u_api_stream_loaded_dedicated(
             return StreamPlaybackOutcome::failure(reentry_suppressed_response(), FailureClass::Capacity);
         }
         return StreamPlaybackOutcome::success(
-            local_stream_response(
+            local_stream_response_guarded(
                 fingerprint,
                 app_state,
                 pli.to_stream_channel(target.id),
@@ -363,6 +365,7 @@ pub(in crate::api) async fn m3u_api_stream_loaded_dedicated(
                 Some(playback_session_token.as_str()),
                 Some(request_class),
                 true,
+                transition_guard,
             )
             .await
             .into_response(),

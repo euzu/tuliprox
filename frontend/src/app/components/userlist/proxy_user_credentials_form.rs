@@ -279,6 +279,30 @@ where
     form_state.dispatch(UserFormAction::PlayerFeatures(opt));
 }
 
+/// URL-safe alphabet for generated music passwords. It has exactly 64
+/// symbols, so a random byte maps onto it without rejection sampling.
+const SUBSONIC_PASSWORD_ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+const SUBSONIC_PASSWORD_LEN: usize = 24;
+
+fn subsonic_password_from_bytes(bytes: &[u8]) -> String {
+    bytes
+        .iter()
+        .take(SUBSONIC_PASSWORD_LEN)
+        .map(|byte| SUBSONIC_PASSWORD_ALPHABET[usize::from(byte & 63)] as char)
+        .collect()
+}
+
+/// A fresh music password from the browser crypto RNG. Returns `None`
+/// when the crypto API is unavailable or refuses the call; a password
+/// must never come from a non-cryptographic RNG.
+fn generate_subsonic_password() -> Option<String> {
+    let mut bytes = [0u8; SUBSONIC_PASSWORD_LEN];
+    let crypto_ok = web_sys::window()
+        .and_then(|window| window.crypto().ok())
+        .is_some_and(|crypto| crypto.get_random_values_with_u8_array(&mut bytes).is_ok());
+    crypto_ok.then(|| subsonic_password_from_bytes(&bytes))
+}
+
 generate_form_reducer!(
     state: UserFormState { form: ProxyUserCredentialsDto },
     action_name: UserFormAction,
@@ -302,6 +326,7 @@ generate_form_reducer!(
         Priority => priority: i8,
         SoftPriority => soft_priority: i8,
         PlayerFeatures => player_features: Option<PlayerFeaturesDto>,
+        SubsonicPassword => subsonic_password: Option<String>,
     }
 );
 
@@ -781,6 +806,14 @@ pub fn ProxyUserCredentialsForm(props: &ProxyUserCredentialsFormProps) -> Html {
         });
     });
 
+    let form_state_music = form_state.clone();
+    let on_select_music = Callback::from(move |(_, selections): (String, DropDownSelection)| {
+        let val = parse_tri_state_selection(&selections);
+        update_user_player_features(&form_state_music, move |f| {
+            f.music = val;
+        });
+    });
+
     let form_state_private_recordings = form_state.clone();
     let on_select_private_recordings = Callback::from(move |(_, selections): (String, DropDownSelection)| {
         let val = parse_tri_state_selection(&selections);
@@ -834,10 +867,32 @@ pub fn ProxyUserCredentialsForm(props: &ProxyUserCredentialsFormProps) -> Html {
         |(val, t)| build_tri_state_options(*val, &t.t("LABEL.INHERIT"), &t.t("LABEL.ENABLED"), &t.t("LABEL.DISABLED")),
     );
 
+    let music_options =
+        use_memo((form_state.data().player_features.as_ref().and_then(|f| f.music), translate.clone()), |(val, t)| {
+            build_tri_state_options(*val, &t.t("LABEL.INHERIT"), &t.t("LABEL.ENABLED"), &t.t("LABEL.DISABLED"))
+        });
+
     let user_recording_options = use_memo(
         (form_state.data().player_features.as_ref().and_then(|f| f.recording), translate.clone()),
         |(val, t)| build_recording_options(*val, true, |k| t.t(k)),
     );
+    let form_state_subsonic_password = form_state.clone();
+    let subsonic_password_services = service_ctx.clone();
+    let subsonic_password_translate = translate.clone();
+    let on_generate_subsonic_password = Callback::from(move |_: String| match generate_subsonic_password() {
+        Some(password) => {
+            form_state_subsonic_password.dispatch(UserFormAction::SubsonicPassword(Some(password)));
+        }
+        None => {
+            subsonic_password_services
+                .toastr
+                .error(subsonic_password_translate.t("MESSAGES.SUBSONIC_PASSWORD_GENERATE_FAILED"));
+        }
+    });
+    let form_state_clear_subsonic_password = form_state.clone();
+    let on_clear_subsonic_password = Callback::from(move |_: String| {
+        form_state_clear_subsonic_password.dispatch(UserFormAction::SubsonicPassword(None));
+    });
     let plan_features = active_plan.and_then(|p| p.player_features.as_ref());
     let user_features = form_state.data().player_features.as_ref();
     html! {
@@ -936,6 +991,42 @@ pub fn ProxyUserCredentialsForm(props: &ProxyUserCredentialsFormProps) -> Html {
             }
             </NoSubmitForm>
             { edit_field_text_option!(form_state,  translate.t("LABEL.TOKEN"), token, UserFormAction::Token, true) }
+            <div class="tp__form-field tp__form-field__text">
+                <div class="tp__proxy-user-credentials-form__subsonic-password">
+                    <Input
+                        label={Some(translate.t("LABEL.SUBSONIC_PASSWORD"))}
+                        name="subsonic_password"
+                        field_id={Some("PROXY_USER_CREDENTIALS.SUBSONIC_PASSWORD".to_string())}
+                        hidden={true}
+                        hint_key={Some("PROXY_USER_CREDENTIALS.SUBSONIC_PASSWORD".to_string())}
+                        value={form_state.data().subsonic_password.clone().unwrap_or_default()}
+                        on_change={{
+                            let form_state = form_state.clone();
+                            Callback::from(move |value: String| {
+                                let next = (!value.trim().is_empty()).then_some(value);
+                                form_state.dispatch(UserFormAction::SubsonicPassword(next));
+                            })
+                        }}
+                    />
+                    <div class="tp__proxy-user-credentials-form__subsonic-password-actions">
+                        <TextButton
+                            class="primary"
+                            name="generate_subsonic_password"
+                            icon="Refresh"
+                            title={translate.t("LABEL.GENERATE")}
+                            onclick={on_generate_subsonic_password.clone()}
+                        />
+                        <TextButton
+                            class="secondary"
+                            name="clear_subsonic_password"
+                            icon="Clear"
+                            title={translate.t("LABEL.CLEAR")}
+                            onclick={on_clear_subsonic_password.clone()}
+                        />
+                    </div>
+                </div>
+                <p class="tp__proxy-user-credentials-form__hint">{ translate.t("INFO.SUBSONIC_PASSWORD_HINT") }</p>
+            </div>
             { config_field_child!(translate.t("LABEL.PROXY"), "PROXY_USER_CREDENTIALS.PROXY", {
                html! {
                     <div>
@@ -1315,6 +1406,19 @@ pub fn ProxyUserCredentialsForm(props: &ProxyUserCredentialsFormProps) -> Html {
                 },
                 &|k| translate.t(k),
             ) }
+            { render_player_feature_field(
+                translate.t("LABEL.MUSIC"),
+                plan_feature_hint(plan_features.and_then(|f| f.music), user_features.and_then(|f| f.music), |v| {
+                    translate.t(if v { "LABEL.ENABLED" } else { "LABEL.DISABLED" })
+                }),
+                PlayerFeatureControl::Select {
+                    field_id: "PROXY_USER_CREDENTIALS.PLAYER_MUSIC",
+                    name: "player_music",
+                    options: music_options.clone(),
+                    on_select: on_select_music.clone(),
+                },
+                &|k| translate.t(k),
+            ) }
           </div>
           <div class="tp__proxy-user-credentials-form__toolbar tp__form-page__toolbar">
              <TextButton class="secondary" name="cancel_user"
@@ -1575,5 +1679,36 @@ mod tests {
             plan_feature_hint(None, user.player_features.as_ref().and_then(|f| f.private_recordings), to_label),
             None
         );
+    }
+
+    #[test]
+    fn generated_music_password_has_24_url_safe_chars() {
+        let bytes: Vec<u8> = (0u16..24).map(|value| (value * 37 % 256) as u8).collect();
+        let password = subsonic_password_from_bytes(&bytes);
+        assert_eq!(password.len(), 24);
+        assert!(password.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '-' || ch == '_'));
+        assert_eq!(subsonic_password_from_bytes(&[0u8; 24]), "AAAAAAAAAAAAAAAAAAAAAAAA");
+        assert_eq!(subsonic_password_from_bytes(&[0xffu8; 24]), "________________________");
+    }
+
+    #[test]
+    fn user_player_features_music_retained_and_plan_hint() {
+        let mut user = ProxyUserCredentialsDto {
+            username: "testuser".to_string(),
+            password: "testpass".to_string(),
+            player_features: Some(PlayerFeaturesDto { music: Some(true), ..Default::default() }),
+            ..ProxyUserCredentialsDto::default()
+        };
+        assert!(user.prepare().is_ok());
+        assert_eq!(user.player_features.as_ref().and_then(|f| f.music), Some(true));
+
+        let to_label = |v: bool| String::from(if v { "enabled" } else { "disabled" });
+        let plan_feat = PlayerFeaturesDto { music: Some(true), ..Default::default() };
+        assert_eq!(plan_feature_hint(plan_feat.music, None, to_label), Some(("enabled".to_string(), true)));
+        assert_eq!(
+            plan_feature_hint(plan_feat.music, user.player_features.as_ref().and_then(|f| f.music), to_label),
+            Some(("enabled".to_string(), false))
+        );
+        assert_eq!(plan_feature_hint(None, user.player_features.as_ref().and_then(|f| f.music), to_label), None);
     }
 }

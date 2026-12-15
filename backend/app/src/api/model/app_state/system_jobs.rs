@@ -142,22 +142,26 @@ impl JobExecutor for LibraryScanExecutor {
         };
         // Held for the scan, so a playlist update's library rescan skips instead of overlapping.
         let _permit = app_state.playlist_updates.update_guard.acquire_library_lock().await;
+        // Build the plan only after the lock: inputs changed while this
+        // job waited must be the ones the scan follows.
+        let consumption = {
+            let sources = app_state.app_config.sources.load();
+            tuliprox_library::library::consumption_from_inputs(&sources.inputs, &lib_config.scan_directories)
+        };
         let client = app_state.http_clients.default.load().as_ref().clone();
         let options = crate::api::tasks::LibraryScanTaskOptions {
             force_rescan: job.force_rescan,
             message_prefix: job.message_prefix,
             storage_dir,
+            consumption: Some(consumption),
         };
-        match crate::api::tasks::run_library_scan(
-            &app_state.event_manager,
-            lib_config,
-            metadata_update,
-            client,
-            options,
-        )
-        .await
-        {
+        let _scan_guard = app_state.music_index.scan_started_guard();
+        let scan_result =
+            crate::api::tasks::run_library_scan(&app_state.event_manager, lib_config, metadata_update, client, options)
+                .await;
+        match scan_result {
             Ok(result) => {
+                app_state.spawn_music_index_rebuild();
                 let outcome = JobOutcome::succeeded();
                 match serde_json::to_value(result) {
                     Ok(value) => outcome.with_result(value),

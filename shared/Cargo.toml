@@ -10,7 +10,7 @@ workspace = true
 [dependencies]
 aes.workspace = true
 ciborium = "0.2.2"
-hex = "0.4.3"
+hex.workspace = true
 serde.workspace = true
 rmp-serde.workspace = true
 regex.workspace = true

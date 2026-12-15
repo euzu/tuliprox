@@ -129,9 +129,7 @@ async fn playlist_resolve_vod_info<E: EventSink + Clone + 'static, M: MetadataUp
     resolve_options: ResolveOptions,
     do_probe: bool,
 ) {
-    let filter = |pli: &PlaylistItem| {
-        pli.header.xtream_cluster == XtreamCluster::Video && pli.header.item_type == PlaylistItemType::Video
-    };
+    let filter = vod_resolve_candidate;
 
     let resolve_tmdb_enabled = fpl.input.has_flag(ConfigInputFlags::ResolveTmdb);
     let resolve_tmdb_rating = resolve_tmdb_enabled
@@ -159,6 +157,14 @@ async fn playlist_resolve_vod_info<E: EventSink + Clone + 'static, M: MetadataUp
         )
         .await;
     }
+}
+
+/// Items the VOD resolve pipeline may enrich (provider info, TMDB,
+/// probe). Music tracks share the video cluster for output, but they
+/// never trigger movie metadata resolution: only plain `Video`
+/// items qualify, exactly as before `LocalAudio` existed.
+fn vod_resolve_candidate(pli: &PlaylistItem) -> bool {
+    pli.header.xtream_cluster == XtreamCluster::Video && pli.header.item_type == PlaylistItemType::Video
 }
 
 fn video_properties_from_provider_info(
@@ -1661,5 +1667,28 @@ mod provider_info_tests {
         let properties = video_properties_from_provider_info(&content, None).expect("provider answer parses");
 
         assert_eq!(properties.details.as_ref().and_then(|details| details.release_date.as_deref()), Some("2020"));
+    }
+}
+
+#[cfg(test)]
+mod resolve_gate_tests {
+    use super::vod_resolve_candidate;
+    use shared::model::{PlaylistItem, PlaylistItemHeader, PlaylistItemType, XtreamCluster};
+
+    fn item(item_type: PlaylistItemType, cluster: XtreamCluster) -> PlaylistItem {
+        PlaylistItem {
+            header: PlaylistItemHeader { item_type, xtream_cluster: cluster, ..PlaylistItemHeader::default() },
+        }
+    }
+
+    #[test]
+    fn only_plain_video_items_enter_vod_resolution() {
+        assert!(vod_resolve_candidate(&item(PlaylistItemType::Video, XtreamCluster::Video)));
+        // Music tracks sit in the video cluster but must never trigger
+        // provider info fetches, TMDB lookups or resolve probes.
+        assert!(!vod_resolve_candidate(&item(PlaylistItemType::LocalAudio, XtreamCluster::Video)));
+        assert!(!vod_resolve_candidate(&item(PlaylistItemType::LocalVideo, XtreamCluster::Video)));
+        assert!(!vod_resolve_candidate(&item(PlaylistItemType::Series, XtreamCluster::Video)));
+        assert!(!vod_resolve_candidate(&item(PlaylistItemType::Video, XtreamCluster::Live)));
     }
 }

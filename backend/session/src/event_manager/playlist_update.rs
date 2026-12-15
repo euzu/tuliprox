@@ -157,6 +157,7 @@ mod tests {
             files_added: 1,
             files_updated: 2,
             files_removed: 3,
+            files_skipped: 0,
             errors: 4,
         });
         manager.send_event(EventMessage::PlaylistUpdateProgress(own.clone()));

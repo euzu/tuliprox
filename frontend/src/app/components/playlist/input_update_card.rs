@@ -977,7 +977,7 @@ fn input_content(
                             )}
                         </dl>
                     }
-                    if view.source_type == shared::model::InputType::Library {
+                    if matches!(view.source_type, shared::model::InputType::Library | shared::model::InputType::MusicLibrary) {
                         {library_update_details::library_details(view, &translate)}
                     } else if view.cluster_results.is_empty() {
                         <section class="tp__playlist-update-view__cluster-detail">

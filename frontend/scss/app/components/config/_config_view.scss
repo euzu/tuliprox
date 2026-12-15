@@ -266,8 +266,16 @@
   &__info {
     display: flex;
     flex-flow: row;
+    align-items: flex-start;
+    gap: var(--gap-small);
     color: var(--warn-color);
     fill: currentColor;
+
+    .svg-icon {
+      flex: 0 0 auto;
+      min-width: 1.3rem;
+      height: 1.3rem;
+    }
 
     span {
       white-space: wrap;

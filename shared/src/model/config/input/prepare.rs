@@ -47,6 +47,7 @@ impl ConfigInputDto {
                 }
             }
             InputType::Library => InputType::Library,
+            InputType::MusicLibrary => InputType::MusicLibrary,
             InputType::Emby => InputType::Emby,
             InputType::Jellyfin => InputType::Jellyfin,
             InputType::Plex => InputType::Plex,
@@ -151,6 +152,7 @@ impl ConfigInputDto {
             | InputType::Stalker
             | InputType::StalkerBatch
             | InputType::Library
+            | InputType::MusicLibrary
             | InputType::Staged
             | InputType::Plugin => {}
         }
@@ -214,6 +216,32 @@ impl ConfigInputDto {
         } else if !self.plugin_config.is_empty() {
             return Err(TuliproxError::ConfigInput(format!(
                 "plugin_config is only allowed for input type plugin, not {} (input: {})",
+                self.input_type, self.name
+            )));
+        }
+        Ok(())
+    }
+
+    /// Trims the selected scan directory names and drops empty and
+    /// duplicate entries, without the library-type check. Parse-only
+    /// readers that skip full preparation apply the same
+    /// normalization before they validate the selections.
+    pub fn normalize_directories(&mut self) {
+        let mut seen = HashSet::new();
+        self.directories.retain_mut(|name| {
+            let trimmed = name.trim().to_string();
+            *name = trimmed;
+            !name.is_empty() && seen.insert(name.clone())
+        });
+    }
+
+    /// Trims and deduplicates the selected scan directory names. Only the
+    /// `library` and `music_library` inputs read scan directories.
+    pub(super) fn prepare_directories(&mut self) -> Result<(), TuliproxError> {
+        self.normalize_directories();
+        if !self.directories.is_empty() && !self.input_type.is_library() {
+            return Err(TuliproxError::ConfigInput(format!(
+                "directories is only supported for library and music_library inputs, not {} (input: {})",
                 self.input_type, self.name
             )));
         }
@@ -329,6 +357,7 @@ impl ConfigInputDto {
         self.url = self.url.trim().to_string();
         self.normalize_input_type_from_batch_url();
         self.validate_plugin_self()?;
+        self.prepare_directories()?;
         if let Some(options) = self.options.as_ref() {
             if options.disable_hls_streaming && !self.input_type.is_xtream() {
                 return Err(TuliproxError::ConfigInput(format!(
@@ -473,7 +502,7 @@ impl ConfigInputDto {
 
     pub fn prepare_epg(&mut self, include_computed: bool) -> Result<(), TuliproxError> {
         if let Some(mut epg) = self.epg.take() {
-            if self.input_type == InputType::Library {
+            if self.input_type.is_library() {
                 warn!("EPG is not supported for library inputs {}, skipping", self.name);
                 self.epg = None;
                 return Ok(());
@@ -574,6 +603,54 @@ mod plugin_input_tests {
             input_type: InputType::Plugin,
             plugin: plugin.map(Internable::intern),
             ..ConfigInputDto::default()
+        }
+    }
+
+    #[test]
+    fn music_library_input_prepares_without_url_and_drops_epg() {
+        let mut dto = ConfigInputDto {
+            name: "music".intern(),
+            input_type: InputType::MusicLibrary,
+            epg: Some(crate::model::EpgConfigDto {
+                sources: Some(vec![crate::model::EpgSourceDto {
+                    url: "https://example.invalid/guide.xml".to_string(),
+                    ..crate::model::EpgSourceDto::default()
+                }]),
+                ..crate::model::EpgConfigDto::default()
+            }),
+            ..ConfigInputDto::default()
+        };
+        prepare(&mut dto).expect("music_library prepares without url or credentials");
+        assert_eq!(dto.input_type, InputType::MusicLibrary);
+        dto.prepare_epg(false).expect("epg preparation runs");
+        assert!(dto.epg.is_none(), "epg is not supported for music_library inputs");
+    }
+
+    #[test]
+    fn directories_are_rejected_for_non_library_inputs() {
+        let mut dto = ConfigInputDto {
+            name: "movies".intern(),
+            input_type: InputType::M3u,
+            url: "https://example.invalid/list.m3u".to_string(),
+            directories: vec!["movies".to_string()],
+            ..ConfigInputDto::default()
+        };
+        let err = prepare(&mut dto).unwrap_err();
+        assert!(err.to_string().contains("directories is only supported"), "{err}");
+        assert!(err.to_string().contains("movies"), "{err}");
+    }
+
+    #[test]
+    fn directories_are_trimmed_and_deduplicated_for_library_inputs() {
+        for input_type in [InputType::Library, InputType::MusicLibrary] {
+            let mut dto = ConfigInputDto {
+                name: "local".intern(),
+                input_type,
+                directories: vec![" movies ".to_string(), String::new(), "movies".to_string(), "music".to_string()],
+                ..ConfigInputDto::default()
+            };
+            prepare(&mut dto).expect("library input prepares with directories");
+            assert_eq!(dto.directories, vec!["movies", "music"]);
         }
     }
 

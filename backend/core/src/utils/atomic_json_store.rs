@@ -80,6 +80,33 @@ fn replace_file_windows(source: &Path, target: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Like [`RealAtomicWriteOps`], but the temp file is created with mode
+/// 0600 on unix, before any secret bytes are written. The rename keeps
+/// that mode on the final file.
+pub struct OwnerOnlyAtomicWriteOps;
+
+impl AtomicWriteOps for OwnerOnlyAtomicWriteOps {
+    async fn write_temp(&self, tmp: &Path, content: &[u8]) -> Result<(), AtomicWriteError> {
+        #[cfg(unix)]
+        {
+            use tokio::io::AsyncWriteExt as _;
+            let mut options = fs::OpenOptions::new();
+            options.write(true).create_new(true).mode(0o600);
+            let mut file =
+                options.open(tmp).await.map_err(|e| AtomicWriteError::new(AtomicWriteStage::WriteTemp, e))?;
+            file.write_all(content).await.map_err(|e| AtomicWriteError::new(AtomicWriteStage::WriteTemp, e))?;
+            file.flush().await.map_err(|e| AtomicWriteError::new(AtomicWriteStage::WriteTemp, e))?;
+            return Ok(());
+        }
+        #[allow(unreachable_code)]
+        fs::write(tmp, content).await.map_err(|e| AtomicWriteError::new(AtomicWriteStage::WriteTemp, e))
+    }
+
+    async fn rename(&self, tmp: &Path, final_path: &Path) -> Result<(), AtomicWriteError> {
+        RealAtomicWriteOps.rename(tmp, final_path).await
+    }
+}
+
 impl AtomicWriteOps for RealAtomicWriteOps {
     async fn write_temp(&self, tmp: &Path, content: &[u8]) -> Result<(), AtomicWriteError> {
         fs::write(tmp, content).await.map_err(|e| AtomicWriteError::new(AtomicWriteStage::WriteTemp, e))
@@ -125,6 +152,26 @@ pub fn tmp_path_for(final_path: &Path) -> PathBuf {
     }
 }
 
+/// Removes the temp file on drop. A write future dropped mid-write
+/// (shutdown timeout, abort) still drops this guard, so no secret
+/// temp copy stays behind. The owner disarms the guard after a
+/// successful rename, so the drop never removes the destination.
+struct TempFileGuard {
+    path: Option<PathBuf>,
+}
+
+impl TempFileGuard {
+    fn disarm(&mut self) { self.path = None; }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if let Some(path) = &self.path {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
 /// Atomic write with caller-supplied filesystem ops and unique temp path.
 pub async fn write_file_atomic_with_ops<O: AtomicWriteOps>(
     final_path: &Path,
@@ -146,16 +193,20 @@ async fn write_file_atomic_with_parent_mode<O: AtomicWriteOps>(
         }
     }
     let tmp = create_unique_temp_path(final_path);
-    let result = async {
-        ops.write_temp(&tmp, content).await?;
-        ops.sync_file(&tmp).await?;
-        ops.rename(&tmp, final_path).await?;
-        if let Some(parent) = final_path.parent() {
-            ops.sync_parent(parent).await?;
-        }
-        Ok(())
+    let mut temp_guard = TempFileGuard { path: Some(tmp.clone()) };
+    let mut result = ops.write_temp(&tmp, content).await;
+    if result.is_ok() {
+        result = ops.sync_file(&tmp).await;
     }
-    .await;
+    if result.is_ok() {
+        result = ops.rename(&tmp, final_path).await;
+    }
+    if result.is_ok() {
+        temp_guard.disarm();
+        if let Some(parent) = final_path.parent() {
+            result = ops.sync_parent(parent).await;
+        }
+    }
 
     if result.is_err() {
         let _ = fs::remove_file(&tmp).await;
@@ -166,6 +217,12 @@ async fn write_file_atomic_with_parent_mode<O: AtomicWriteOps>(
 /// Atomic write for bytes using production filesystem ops.
 pub async fn write_file_atomic(final_path: &Path, content: &[u8]) -> std::io::Result<()> {
     write_file_atomic_with_ops(final_path, content, &RealAtomicWriteOps).await.map_err(std::io::Error::from)
+}
+
+/// Atomic write for bytes that keeps the file owner-only (0600 on unix).
+/// For files that hold secrets such as tokens or session keys.
+pub async fn write_file_atomic_owner_only(final_path: &Path, content: &[u8]) -> std::io::Result<()> {
+    write_file_atomic_with_ops(final_path, content, &OwnerOnlyAtomicWriteOps).await.map_err(std::io::Error::from)
 }
 
 /// Atomic write for UTF-8 text using production filesystem ops.
@@ -202,9 +259,17 @@ pub async fn write_json_atomic_with_ops_to_tmp<O: AtomicWriteOps>(
     content: &[u8],
     ops: &O,
 ) -> Result<(), AtomicWriteError> {
+    if tmp == final_path {
+        return Err(AtomicWriteError::new(
+            AtomicWriteStage::WriteTemp,
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "temp path must differ from destination"),
+        ));
+    }
+    let mut temp_guard = TempFileGuard { path: Some(tmp.to_path_buf()) };
     ops.write_temp(tmp, content).await?;
     ops.sync_file(tmp).await?;
     ops.rename(tmp, final_path).await?;
+    temp_guard.disarm();
     if let Some(parent) = final_path.parent() {
         ops.sync_parent(parent).await?;
     }
@@ -312,6 +377,22 @@ mod tests {
         assert_eq!(read, content);
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn write_file_atomic_owner_only_creates_mode_0600() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = TempDir::new().expect("tempdir");
+        let final_path = dir.path().join("secrets.json");
+        write_file_atomic_owner_only(&final_path, b"secret").await.expect("owner-only write");
+        let mode = std::fs::metadata(&final_path).expect("metadata").permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        assert_eq!(tokio::fs::read(&final_path).await.expect("read"), b"secret");
+        // A rewrite replaces the file and keeps the owner-only mode.
+        write_file_atomic_owner_only(&final_path, b"secret2").await.expect("owner-only rewrite");
+        let mode = std::fs::metadata(&final_path).expect("metadata").permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+
     #[tokio::test]
     async fn write_text_file_atomic_round_trip() {
         let dir = TempDir::new().expect("tempdir");
@@ -388,6 +469,71 @@ mod tests {
         assert_eq!(ops.sync_file_calls.load(Ordering::SeqCst), 1);
         assert_eq!(ops.rename_calls.load(Ordering::SeqCst), 1);
         assert_eq!(ops.sync_parent_calls.load(Ordering::SeqCst), 1);
+    }
+
+    struct StallingOps {
+        entered: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl AtomicWriteOps for StallingOps {
+        async fn write_temp(&self, tmp: &Path, content: &[u8]) -> Result<(), AtomicWriteError> {
+            tokio::fs::write(tmp, content).await.map_err(|e| AtomicWriteError::new(AtomicWriteStage::WriteTemp, e))?;
+            self.entered.store(true, Ordering::SeqCst);
+            std::future::pending::<()>().await;
+            Ok(())
+        }
+
+        fn rename(
+            &self,
+            _tmp: &Path,
+            _final_path: &Path,
+        ) -> impl std::future::Future<Output = Result<(), AtomicWriteError>> + Send {
+            std::future::ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn dropped_write_future_removes_the_temp_file() {
+        let dir = TempDir::new().expect("tempdir");
+        let final_path = dir.path().join("store_state.json");
+        let entered = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let ops = Arc::new(StallingOps { entered: Arc::clone(&entered) });
+        let target = final_path.clone();
+        let handle = tokio::spawn(async move { write_json_atomic_with_ops(&target, b"x", ops.as_ref()).await });
+        // The temp write runs on the blocking pool, so a loaded test run
+        // needs real time here, not a fixed number of yields.
+        let started = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while !entered.load(Ordering::SeqCst) {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await;
+        assert!(started.is_ok(), "write started");
+        handle.abort();
+        let _ = handle.await;
+        for _ in 0..20 {
+            tokio::task::yield_now().await;
+        }
+        let leftovers: Vec<PathBuf> = std::fs::read_dir(dir.path())
+            .expect("read dir")
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .filter(|path| path.file_name().is_some_and(|name| name.to_string_lossy().contains(".tmp-")))
+            .collect();
+        assert_eq!(leftovers.len(), 0, "dropped future leaves no temp file: {leftovers:?}");
+    }
+
+    #[tokio::test]
+    async fn tmp_path_equal_to_destination_is_rejected_before_writing() {
+        let dir = TempDir::new().expect("tempdir");
+        let final_path = dir.path().join("store_state.json");
+        std::fs::write(&final_path, b"original").expect("seed destination");
+        let ops = make_ops(None);
+        let result = write_json_atomic_with_ops_to_tmp(&final_path, &final_path, b"replacement", ops.as_ref()).await;
+        let err = result.expect_err("tmp equal to destination must fail");
+        assert_eq!(err.stage, AtomicWriteStage::WriteTemp);
+        assert_eq!(ops.write_temp_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(std::fs::read(&final_path).expect("destination stays"), b"original");
     }
 
     #[tokio::test]

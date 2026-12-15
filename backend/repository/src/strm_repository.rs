@@ -219,7 +219,7 @@ fn extract_item_info(pli: &mut PlaylistItem, use_metadata: bool) -> StrmItemInfo
 
             (ep_title, Some(final_series_name), release_date, series_release_date, added, tmdb_id, season, episode)
         }
-        PlaylistItemType::Video | PlaylistItemType::LocalVideo => {
+        PlaylistItemType::Video | PlaylistItemType::LocalVideo | PlaylistItemType::LocalAudio => {
             let (metadata_title, release_date, added, tmdb_id) = match header.additional_properties.as_ref() {
                 None => (None, None, None, None),
                 Some(props) => (
@@ -338,6 +338,7 @@ fn filter_strm_item(pli: &PlaylistItem) -> bool {
         PlaylistItemType::Live
             | PlaylistItemType::Video
             | PlaylistItemType::LocalVideo
+            | PlaylistItemType::LocalAudio
             | PlaylistItemType::Series
             | PlaylistItemType::LocalSeries
     )
@@ -449,7 +450,7 @@ fn format_for_kodi(
     let mut dir_path = PathBuf::new();
 
     match strm_item_info.item_type {
-        PlaylistItemType::Video | PlaylistItemType::LocalVideo => {
+        PlaylistItemType::Video | PlaylistItemType::LocalVideo | PlaylistItemType::LocalAudio => {
             let folder_name = format!("{}{}", parts.base_name, parts.id_string);
             let mut final_filename = parts.base_name;
 
@@ -508,7 +509,7 @@ fn format_for_emby(
     let mut dir_path = PathBuf::new();
 
     match strm_item_info.item_type {
-        PlaylistItemType::Video | PlaylistItemType::LocalVideo => {
+        PlaylistItemType::Video | PlaylistItemType::LocalVideo | PlaylistItemType::LocalAudio => {
             // Emby prefers the ID in the filename for movies, folder optional
             let folder_name = parts.base_name.clone(); // Folder name does not contain the ID usually, but can
             let mut final_filename = format!("{}{}", parts.base_name, parts.id_string);
@@ -574,7 +575,7 @@ fn format_for_jellyfin(
     let mut dir_path = PathBuf::new();
 
     match strm_item_info.item_type {
-        PlaylistItemType::Video | PlaylistItemType::LocalVideo => {
+        PlaylistItemType::Video | PlaylistItemType::LocalVideo | PlaylistItemType::LocalAudio => {
             // Jellyfin requirement: file name MUST start with parent folder name to detect versions
             let folder_name = format!("{}{}", parts.base_name, parts.id_string);
             let mut final_filename = folder_name.clone();

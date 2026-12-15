@@ -39,7 +39,11 @@ pub(in crate::api::endpoints::hls_api::tests) fn test_app_config() -> Arc<AppCon
         ..Default::default()
     };
     Arc::new(AppConfig {
-        config: Arc::new(ArcSwap::from_pointee(Config { custom_stream_response_enabled: true, ..Default::default() })),
+        config: Arc::new(ArcSwap::from_pointee(Config {
+            custom_stream_response_enabled: true,
+            storage_dir: crate::api::model::test_storage_dir(),
+            ..Default::default()
+        })),
         sources: Arc::new(ArcSwap::from_pointee(SourcesConfig::default())),
         hdhomerun: Arc::new(ArcSwapOption::empty()),
         plugins: Arc::default(),
@@ -318,6 +322,7 @@ pub(in crate::api::endpoints::hls_api::tests) fn test_app_state_with_config_and_
     let cancel_tokens = CancelTokens::default();
     let metadata_manager = Arc::new(MetadataUpdateManager::new(cancel_tokens.metadata.clone()));
 
+    let subsonic_users = crate::api::model::SubsonicUserState::for_app_config(&app_config, None);
     Arc::new(AppState {
         recording: crate::api::model::RecordingState::new(
             Arc::new(crate::api::model::RecordingQueue::new()),
@@ -362,6 +367,11 @@ pub(in crate::api::endpoints::hls_api::tests) fn test_app_state_with_config_and_
         playlists: Arc::new(PlaylistStorageState::new()),
         geoip,
         metadata_manager,
+        music_index: Arc::new(tuliprox_library::library::MusicIndexHolder::new()),
+        music_target_catalogs: Arc::new(crate::api::model::MusicTargetCatalogs::new()),
+        music_views: Arc::new(crate::api::model::MusicViewCache::new()),
+        subsonic_transcodes: Arc::new(crate::api::model::TranscodeGate::new()),
+        subsonic_users,
         auth: crate::api::model::AuthState::for_tests(),
         jobs: tuliprox_jobs::JobRegistry::new(),
         system_jobs: crate::api::model::SystemJobs::unavailable(),

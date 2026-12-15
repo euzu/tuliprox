@@ -412,7 +412,9 @@ impl std::fmt::Display for Leaf {
                     field,
                     match item_type {
                         PlaylistItemType::Live => Filter::LIVE,
-                        PlaylistItemType::Video | PlaylistItemType::LocalVideo => Filter::MOVIE,
+                        PlaylistItemType::Video | PlaylistItemType::LocalVideo | PlaylistItemType::LocalAudio => {
+                            Filter::MOVIE
+                        }
                         PlaylistItemType::Series
                         | PlaylistItemType::SeriesInfo
                         | PlaylistItemType::LocalSeries

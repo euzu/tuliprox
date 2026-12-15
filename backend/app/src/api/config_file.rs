@@ -20,8 +20,16 @@ use std::{
     path::{Path, PathBuf},
     sync::Arc,
 };
+#[cfg(test)]
+use tuliprox_core::model::ApiProxyConfig;
 use tuliprox_core::{model::FailoverOverrides, utils::FailoverSource};
 use tuliprox_repository::{load_failover_snapshot, reload_failover_snapshot};
+
+/// One lock for the main config save, the sources save and the
+/// watcher reloads that publish a config or sources snapshot: each
+/// validates against the other's persisted candidate, so they must
+/// not interleave.
+pub(crate) const CONFIG_SOURCES_SAVE_LOCK: &str = "config:sources:save";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ConfigFile {
@@ -79,6 +87,12 @@ impl PublishedFailover {
     }
 
     fn restore(&self, app_state: &Arc<AppState>) { app_state.app_config.failover.store(Arc::clone(&self.previous)); }
+}
+
+/// All usernames of one published api-proxy config, in config order.
+#[cfg(test)]
+fn published_usernames(api_proxy: &ApiProxyConfig) -> Vec<String> {
+    api_proxy.user.iter().flat_map(|target| target.credentials.iter().map(|user| user.username.clone())).collect()
 }
 
 /// Targets whose failover section was added, removed or edited (different etag) between two snapshots, sorted.
@@ -224,7 +238,9 @@ impl ConfigFile {
         if let Some(current) = app_state.app_config.api_proxy.load_full() {
             let mut config = (*current).clone();
             config.set_templates(templates.map(Arc::from));
-            app_state.app_config.set_api_proxy(config)?;
+            // Only the templates change here; a duplicate music password
+            // carried over from startup must not fail the reload.
+            app_state.app_config.set_api_proxy_at_startup(config)?;
         }
         Ok(())
     }
@@ -315,9 +331,30 @@ impl ConfigFile {
     // -----------------------------------------------------------------
 
     async fn load_api_proxy(app_state: &Arc<AppState>) -> Result<(), TuliproxError> {
+        // The read, the publication and the music account sync run
+        // under the same api-proxy mutation lock the user endpoints
+        // use, so a reload cannot interleave with a user save or
+        // delete between reading the file and publishing it.
+        let api_proxy_file_path = {
+            let paths = app_state.app_config.paths.load();
+            paths.api_proxy_file_path.clone()
+        };
+        let _lock = app_state.app_config.file_locks.write_lock(Path::new(&api_proxy_file_path)).await;
         match crate::config_loader::read_api_proxy_config(&app_state.app_config, true).await {
             Ok(Some(api_proxy)) => {
+                // Validate before anything changes, so a rejected
+                // candidate leaves the live config and music state
+                // untouched.
+                app_state.app_config.validate_api_proxy_candidate(&api_proxy)?;
                 app_state.app_config.set_api_proxy(api_proxy)?;
+                // Point the music state store at the published
+                // accounts: kept keys keep their state (also across
+                // a password change or a rename with the same music
+                // id), removed keys fail closed, a removed legacy
+                // account has its file moved aside, and a new account
+                // under an old name reads only its own key. Nothing
+                // is deleted on a reload.
+                app_state.subsonic_users.sync_from_config(&app_state.app_config);
                 let paths = app_state.app_config.paths.load();
                 info!("Loaded Api Proxy File: {:?}", paths.api_proxy_file_path);
             }
@@ -534,6 +571,18 @@ impl ConfigFile {
         // restart.
         tuliprox_messaging::channels::invalidate();
         tuliprox_messaging::render::invalidate_cache();
+        // A reload that publishes a config or sources snapshot takes
+        // the same lock as the config and sources saves, so a save
+        // (and its rollback) never interleaves with a newer watcher
+        // publication. The save handlers call the load functions
+        // directly while holding the lock, so they do not pass here.
+        let _save_lock =
+            if matches!(self, ConfigFile::Config | ConfigFile::Template | ConfigFile::Sources | ConfigFile::SourceFile)
+            {
+                Some(app_state.app_config.file_locks.write_lock_str(CONFIG_SOURCES_SAVE_LOCK).await)
+            } else {
+                None
+            };
         match self {
             ConfigFile::ApiProxy => {
                 ConfigFile::load_api_proxy(app_state).await?;
@@ -565,7 +614,7 @@ impl ConfigFile {
 
 #[cfg(test)]
 mod tests {
-    use super::{changed_override_targets, refresh_forced_targets, ConfigFile};
+    use super::{changed_override_targets, published_usernames, refresh_forced_targets, ConfigFile};
     use crate::{
         api::model::{create_test_app_state, AppState, EventMessage},
         model::{Config, ConfigSource, ConfigTarget, ProcessTargets, SourcesConfig},
@@ -980,6 +1029,331 @@ mod tests {
         assert!(
             clients_for(&app_state.http_clients, &crate::model::ProxySelection::Named(Arc::from("proxy_old"))).is_ok()
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn api_proxy_reload_removes_deleted_users_and_added_music_id_user_starts_empty(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let storage = dir.path().join("storage");
+        std::fs::create_dir_all(&storage)?;
+        let api_proxy_yml = dir.path().join("api-proxy.yml");
+        let sources_yml = dir.path().join("source.yml");
+        std::fs::write(&sources_yml, "inputs: []\nsources: []\n")?;
+        let server_yaml =
+            "server:\n  - name: default\n    protocol: http\n    host: localhost\n    port: 8901\n    timezone: UTC\n    message: ''\n    path: /\n";
+        std::fs::write(
+            &api_proxy_yml,
+            format!(
+                "{server_yaml}user:\n  - target: Main\n    credentials:\n      - username: alice\n        password: p1\n        music_id: alice-id-1\n      - username: bob\n        password: p2\n        music_id: bob-id-1\n"
+            ),
+        )?;
+
+        let app_state = create_test_app_state(Config {
+            storage_dir: storage.to_string_lossy().into_owned(),
+            backup_dir: Some(dir.path().join("backup").to_string_lossy().into_owned()),
+            ..Default::default()
+        });
+        {
+            let mut paths = (*app_state.app_config.paths.load_full()).clone();
+            paths.config_path = dir.path().to_string_lossy().into_owned();
+            paths.config_file_path = dir.path().join("config.yml").to_string_lossy().into_owned();
+            paths.sources_file_path = sources_yml.to_string_lossy().into_owned();
+            paths.api_proxy_file_path = api_proxy_yml.to_string_lossy().into_owned();
+            app_state.app_config.paths.store(Arc::new(paths));
+        }
+        ConfigFile::ApiProxy.reload(&api_proxy_yml, &app_state).await?;
+
+        for key in ["music:alice-id-1", "music:bob-id-1"] {
+            app_state
+                .subsonic_users
+                .update(key, |data| {
+                    data.starred.insert("song-1".to_string(), 100);
+                    Ok(())
+                })
+                .await?;
+            app_state.subsonic_users.flush_user(key).await?;
+        }
+        // Bob was deleted through the API (sync drops his entry and
+        // the endpoint deletes his state file) while the published
+        // config still lists him, and Carol is a name with no
+        // configured account yet.
+        app_state.subsonic_users.seed_accounts_for_test(&[("alice", Some("alice-id-1"))]);
+        app_state.subsonic_users.delete_state_for_key("music:bob-id-1").await;
+        let bob_file = storage
+            .join("subsonic")
+            .join("users")
+            .join(format!("{}.json", hex::encode(blake3::hash(b"music:bob-id-1").as_bytes())));
+        assert!(!bob_file.exists(), "the API delete simulation removed bob state file");
+        // Stale state of an earlier account with Carol's name sits on disk.
+        let carol_file = storage
+            .join("subsonic")
+            .join("users")
+            .join(format!("{}.json", hex::encode(blake3::hash(b"carol").as_bytes())));
+        if let Some(parent) = carol_file.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let stale_carol = crate::api::model::UserStateData {
+            username: "carol".to_string(),
+            version: 9,
+            starred: std::collections::HashMap::from([("song-old".to_string(), 100)]),
+            listenbrainz_token: Some("lb-old".to_string()),
+            lastfm: Some(crate::api::model::LastFmSessionData {
+                session_key: "lf-old".to_string(),
+                username: "lfcarol".to_string(),
+            }),
+            ..crate::api::model::UserStateData::default()
+        };
+        std::fs::write(&carol_file, serde_json::to_vec(&stale_carol)?)?;
+        let alice_file = storage
+            .join("subsonic")
+            .join("users")
+            .join(format!("{}.json", hex::encode(blake3::hash(b"music:alice-id-1").as_bytes())));
+        assert!(alice_file.exists(), "alice state file written");
+
+        // Alice leaves the file, Bob stays with a new password, Carol arrives.
+        std::fs::write(
+            &api_proxy_yml,
+            format!(
+                "{server_yaml}user:\n  - target: Main\n    credentials:\n      - username: bob\n        password: p2new\n        music_id: bob-id-1\n      - username: carol\n        password: p3\n        music_id: carol-id-1\n"
+            ),
+        )?;
+        ConfigFile::ApiProxy.reload(&api_proxy_yml, &app_state).await?;
+
+        assert!(
+            app_state.subsonic_users.snapshot("music:alice-id-1").await.is_err(),
+            "removed user is unconfigured after the reload"
+        );
+        assert!(alice_file.exists(), "the removed account id-keyed file stays on disk");
+        let bob = app_state.subsonic_users.snapshot("music:bob-id-1").await?;
+        assert!(bob.starred.is_empty(), "the deleted user state file is gone, so bob restarts empty");
+        assert!(carol_file.exists(), "the stale username-keyed carol file stays on disk, unreachable at the reload");
+        let carol = app_state.subsonic_users.snapshot("music:carol-id-1").await?;
+        assert!(carol.starred.is_empty(), "added user starts with empty state");
+        assert_eq!(carol.listenbrainz_token, None, "added user sees no stale ListenBrainz token");
+        assert!(carol.lastfm.is_none(), "added user sees no stale Last.fm session");
+
+        // Alice returns under the same music id: her retained state
+        // file loads again, because removal never deletes files.
+        std::fs::write(
+            &api_proxy_yml,
+            format!(
+                "{server_yaml}user:\n  - target: Main\n    credentials:\n      - username: alice\n        password: p1new\n        music_id: alice-id-1\n      - username: bob\n        password: p2new\n        music_id: bob-id-1\n      - username: carol\n        password: p3\n        music_id: carol-id-1\n"
+            ),
+        )?;
+        ConfigFile::ApiProxy.reload(&api_proxy_yml, &app_state).await?;
+        let alice = app_state.subsonic_users.snapshot("music:alice-id-1").await?;
+        assert_eq!(alice.starred.get("song-1"), Some(&100), "re-added user with the same id keeps retained state");
+        assert_eq!(alice.listenbrainz_token, None, "re-added user sees no stale token");
+        Ok(())
+    }
+
+    const RELOAD_SERVER_YAML: &str =
+        "server:\n  - name: default\n    protocol: http\n    host: localhost\n    port: 8901\n    timezone: UTC\n    message: ''\n    path: /\n";
+
+    fn reload_users_yaml(names: &[&str]) -> String {
+        use std::fmt::Write as _;
+        let mut yaml = format!("{RELOAD_SERVER_YAML}user:\n  - target: Main\n    credentials:\n");
+        for name in names {
+            let _ =
+                write!(yaml, "      - username: {name}\n        password: pw-{name}\n        music_id: {name}-id-1\n");
+        }
+        yaml
+    }
+
+    fn reload_users_yaml_without_ids(names: &[&str]) -> String {
+        use std::fmt::Write as _;
+        let mut yaml = format!("{RELOAD_SERVER_YAML}user:\n  - target: Main\n    credentials:\n");
+        for name in names {
+            let _ = write!(yaml, "      - username: {name}\n        password: pw-{name}\n");
+        }
+        yaml
+    }
+
+    fn reload_test_app_state(
+        dir: &tempfile::TempDir,
+        storage: &Path,
+        api_proxy_yml: &Path,
+        sources_yml: &Path,
+    ) -> Arc<AppState> {
+        let app_state = create_test_app_state(Config {
+            storage_dir: storage.to_string_lossy().into_owned(),
+            backup_dir: Some(dir.path().join("backup").to_string_lossy().into_owned()),
+            ..Default::default()
+        });
+        {
+            let mut paths = (*app_state.app_config.paths.load_full()).clone();
+            paths.config_path = dir.path().to_string_lossy().into_owned();
+            paths.config_file_path = dir.path().join("config.yml").to_string_lossy().into_owned();
+            paths.sources_file_path = sources_yml.to_string_lossy().into_owned();
+            paths.api_proxy_file_path = api_proxy_yml.to_string_lossy().into_owned();
+            app_state.app_config.paths.store(Arc::new(paths));
+        }
+        app_state
+    }
+
+    fn reload_state_file(storage: &Path, key: &str) -> std::path::PathBuf {
+        storage
+            .join("subsonic")
+            .join("users")
+            .join(format!("{}.json", hex::encode(blake3::hash(key.as_bytes()).as_bytes())))
+    }
+
+    fn write_stale_state(path: &Path, username: &str) -> Result<(), Box<dyn std::error::Error>> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let stale = crate::api::model::UserStateData {
+            username: username.to_string(),
+            version: 9,
+            starred: std::collections::HashMap::from([("song-old".to_string(), 100)]),
+            listenbrainz_token: Some("lb-old".to_string()),
+            ..crate::api::model::UserStateData::default()
+        };
+        std::fs::write(path, serde_json::to_vec(&stale)?)?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn api_proxy_reload_added_music_id_user_starts_empty() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let storage = dir.path().join("storage");
+        std::fs::create_dir_all(&storage)?;
+        let api_proxy_yml = dir.path().join("api-proxy.yml");
+        let sources_yml = dir.path().join("source.yml");
+        std::fs::write(&sources_yml, "inputs: []\nsources: []\n")?;
+        std::fs::write(&api_proxy_yml, reload_users_yaml(&["alice", "bob"]))?;
+        let app_state = reload_test_app_state(&dir, &storage, &api_proxy_yml, &sources_yml);
+        ConfigFile::ApiProxy.reload(&api_proxy_yml, &app_state).await?;
+        app_state
+            .subsonic_users
+            .update("music:alice-id-1", |data| {
+                data.starred.insert("song-1".to_string(), 100);
+                Ok(())
+            })
+            .await?;
+        app_state.subsonic_users.flush_user("music:alice-id-1").await?;
+        let alice_file = reload_state_file(&storage, "music:alice-id-1");
+        let carol_file = reload_state_file(&storage, "carol");
+        write_stale_state(&carol_file, "carol")?;
+
+        let mut with_carol = reload_users_yaml(&["bob"]);
+        with_carol.push_str("      - username: carol\n        password: pw-carol\n        music_id: carol-id-1\n");
+        std::fs::write(&api_proxy_yml, with_carol)?;
+        ConfigFile::ApiProxy.reload(&api_proxy_yml, &app_state).await?;
+
+        assert!(app_state.subsonic_users.snapshot("music:alice-id-1").await.is_err(), "removed user is unconfigured");
+        assert!(alice_file.exists(), "the removed account file stays on disk at the reload");
+        assert!(carol_file.exists(), "the stale username-keyed carol file stays on disk at the reload");
+        let carol = app_state.subsonic_users.snapshot("music:carol-id-1").await?;
+        assert!(carol.starred.is_empty(), "added music id user starts empty: {:?}", carol.starred);
+        assert_eq!(carol.listenbrainz_token, None, "added music id user sees no stale token");
+        app_state
+            .subsonic_users
+            .update("music:carol-id-1", |data| {
+                data.starred.insert("song-new".to_string(), 100);
+                Ok(())
+            })
+            .await?;
+        let carol = app_state.subsonic_users.snapshot("music:carol-id-1").await?;
+        assert_eq!(carol.starred.get("song-new"), Some(&100), "a write after the reload survives");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn api_proxy_reload_never_sweeps_an_unconfigured_username_path() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let storage = dir.path().join("storage");
+        std::fs::create_dir_all(&storage)?;
+        let api_proxy_yml = dir.path().join("api-proxy.yml");
+        let sources_yml = dir.path().join("source.yml");
+        std::fs::write(&sources_yml, "inputs: []\nsources: []\n")?;
+        std::fs::write(&api_proxy_yml, reload_users_yaml(&["alice", "bob"]))?;
+        let app_state = reload_test_app_state(&dir, &storage, &api_proxy_yml, &sources_yml);
+        ConfigFile::ApiProxy.reload(&api_proxy_yml, &app_state).await?;
+
+        // Carol arrives with her own music id. A directory sits at
+        // her unconfigured username-keyed path: the reload publishes her,
+        // serves her id-keyed state, and leaves the obstruction
+        // exactly where it is. A reload never sweeps files.
+        let carol_file = reload_state_file(&storage, "carol");
+        std::fs::create_dir_all(&carol_file)?;
+        let mut with_carol = reload_users_yaml(&["alice", "bob"]);
+        with_carol.push_str("      - username: carol\n        password: pw-carol\n        music_id: carol-id-1\n");
+        std::fs::write(&api_proxy_yml, with_carol)?;
+        ConfigFile::ApiProxy.reload(&api_proxy_yml, &app_state).await?;
+        let published = app_state.app_config.api_proxy.load();
+        let names = published.as_ref().map_or_else(Vec::new, |proxy| published_usernames(proxy));
+        assert_eq!(
+            names,
+            vec!["alice".to_string(), "bob".to_string(), "carol".to_string()],
+            "the reload publishes carol"
+        );
+        assert!(carol_file.is_dir(), "the unconfigured username-keyed path is untouched by the reload");
+        let carol = app_state.subsonic_users.snapshot("music:carol-id-1").await?;
+        assert!(carol.starred.is_empty(), "carol serves her own id-keyed state: {:?}", carol.starred);
+
+        // Clearing the obstruction and reloading again still
+        // deletes nothing: a stale file at the username-keyed path remains.
+        std::fs::remove_dir_all(&carol_file)?;
+        std::fs::write(&carol_file, b"{}")?;
+        ConfigFile::ApiProxy.reload(&api_proxy_yml, &app_state).await?;
+        assert!(carol_file.exists(), "a later reload still sweeps nothing");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn api_proxy_reload_added_users_without_music_id_have_no_music_state(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let storage = dir.path().join("storage");
+        std::fs::create_dir_all(&storage)?;
+        let api_proxy_yml = dir.path().join("api-proxy.yml");
+        let sources_yml = dir.path().join("source.yml");
+        std::fs::write(&sources_yml, "inputs: []\nsources: []\n")?;
+        std::fs::write(&api_proxy_yml, reload_users_yaml_without_ids(&["alice"]))?;
+        let app_state = reload_test_app_state(&dir, &storage, &api_proxy_yml, &sources_yml);
+        ConfigFile::ApiProxy.reload(&api_proxy_yml, &app_state).await?;
+
+        // Files keyed by username alone sit on disk for the accounts
+        // added below. Hand-written accounts without a music id publish
+        // on reload but get no music state access, and the reload moves
+        // no music state files.
+        let mut bob_file = None;
+        for name in ["bob", "dave"] {
+            let path = reload_state_file(&storage, name);
+            write_stale_state(&path, name)?;
+            if name == "bob" {
+                bob_file = Some(path);
+            }
+        }
+        let carol_file = reload_state_file(&storage, "carol");
+        std::fs::create_dir_all(&carol_file)?;
+        std::fs::write(&api_proxy_yml, reload_users_yaml_without_ids(&["alice", "bob", "carol", "dave"]))?;
+        ConfigFile::ApiProxy.reload(&api_proxy_yml, &app_state).await?;
+        let published = app_state.app_config.api_proxy.load();
+        let names = published.as_ref().map_or_else(Vec::new, |proxy| published_usernames(proxy));
+        assert_eq!(
+            names,
+            vec!["alice".to_string(), "bob".to_string(), "carol".to_string(), "dave".to_string()],
+            "the reload publishes every added user"
+        );
+        for name in ["alice", "bob", "carol", "dave"] {
+            assert_eq!(
+                app_state.subsonic_users.key_for_username(name),
+                None,
+                "added user {name} has no music state key without a music id"
+            );
+            assert!(
+                app_state.subsonic_users.snapshot(name).await.is_err(),
+                "added user {name} loads no music state without a music id"
+            );
+        }
+        let listing = app_state.subsonic_users.disk_snapshots().await;
+        assert!(listing.is_empty(), "username-keyed files stay out of the listing: {listing:?}");
+        assert!(bob_file.expect("bob file path").exists(), "the reload leaves the username-keyed file on disk");
+        assert!(carol_file.is_dir(), "the directory at the username path is untouched by the reload");
         Ok(())
     }
 }

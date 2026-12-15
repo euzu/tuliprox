@@ -202,6 +202,8 @@ mod staged_overlay;
 
 mod support;
 
+mod music_tracks;
+
 mod overrides;
 
 use self::support::{

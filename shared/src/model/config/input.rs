@@ -178,6 +178,10 @@ pub struct ConfigInputDto {
     pub plugin_config: Map<String, Value>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub managed_channels: Vec<crate::model::PluginRef>,
+    /// Scan directory names this input reads. Only valid for `library`
+    /// and `music_library` inputs; empty means every scan directory.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub directories: Vec<String>,
 }
 
 /// `true` when `map` has no entries; a `skip_serializing_if` helper.
@@ -217,6 +221,7 @@ impl Default for ConfigInputDto {
             plugin: None,
             plugin_config: Map::new(),
             managed_channels: Vec::new(),
+            directories: Vec::new(),
         }
     }
 }

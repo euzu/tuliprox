@@ -2,6 +2,369 @@
 
 ## Unreleased
 
+- **Music user state is keyed by a stable per-account `music_id`, assigned at startup.** Accounts created through
+  the API or the Web UI always get a generated id (a request id is ignored), updates keep the stored id or assign
+  one when the account has none yet, and at startup every account without one gets a generated id filled into the
+  store that owns it (`api-proxy.yml` or the user DB) after user DB recovery and the store merge, without touching
+  any other field or row and without moving any state file. When both stores hold the same account, an existing id
+  from either side wins. An account that still has no id (a failed persist, or hand-written config added at reload)
+  has no music state access until the next startup or an API save assigns one; the music API answers not authorized
+  and logs the account name, while IPTV access is unaffected; reloads assign no missing music ids and move no music
+  state files, though they may still write other config files (for example a migrated `plans.yml`). Rewritten config
+  files (for example `api-proxy.yml` at startup) are replaced atomically and keep the permissions of the file they replace; a new file is owner-only (0600
+  on unix). State
+  files are never
+  swept automatically: a removed account's id-keyed file stays on disk unreachable behind its random id, and only an
+  explicit API delete removes the state file and sidecars after in-flight writes drained (best effort, so a
+  successful delete does not guarantee the file is gone, and skipped while another account still carries the same
+  id). Two accounts that share one `music_id` still publish at startup but lose their music access until fixed;
+  saves and reloads reject duplicates. A username starting with `music:` is just a username. The former
+  `accepted_users.json` registry and its cleanup markers are gone: the store syncs the configured accounts at
+  startup and after every reload, create, update and delete, and listings only show configured accounts under their
+  current username.
+
+- **Failed sources saves and mixed-kind scans keep live and catalog state exact.** A config hot reload now takes
+  the same save lock as a sources save, so a reload cannot publish a newer library between a save's scan-root
+  sync and its rollback. A rollback restores the previous live scan roots before the file restore and rebuilds
+  the music index over them, also when the file restore fails. A processing or delete failure keeps the
+  fingerprint pending of every directory covering the failed path that either catalogs the failed kind or
+  still holds the unresolved old row (for a series row, every directory covering any of its stored episode
+  paths), and an unreadable folder cover or lyrics
+  candidate no longer blocks the other sidecar's update.
+
+- **Shared-path scans and music folder ids stay per directory and per user.** A
+  music directory node inside overlapping folders keeps its id when another folder gains its first track, so a
+  saved folder id keeps working. A scan directory that no enabled input selects keeps its pending classification
+  fingerprint without sending a completed sibling's unchanged files through metadata resolution on every scan,
+  and a processing failure only keeps the fingerprint of directories that reach the failed file pending, so a
+  non-recursive sibling on the same path can still complete. An unreadable lyrics candidate keeps its stored
+  path for its own track even when a sibling track read the folder first.
+
+- **Music streams, catalog views and playlist reads keep the served snapshot exact.** A transcoded stream now
+  hands the checked track file itself to ffmpeg on stdin, so a file swapped in during the admission waits can
+  no longer redirect the transcode to a fifo or another file, and seeking for a time offset keeps working.
+  A music view build that mixes an older index with a newer target catalog now serves the loaded catalog
+  instead of a cached view that is newer only on the index side, and every request reads its index and view
+  from one snapshot. `getPlaylists` answers not authorized when the account is deleted while the call runs,
+  instead of returning the deleted account's playlists.
+
+- **Persisted scan roots stay prepared on a sources save with hot reload off.** A sources save that syncs scan
+  directories from a persisted `config.yml` with hot reload off now prepares relative roots against the persisted
+  storage directory resolved with the startup home/default rules, restores the previous live roots when the save
+  rolls back (so a retry
+  syncs and rebuilds again), and rebuilds the music index after the successful reload when the sync changed the
+  roots, so newly enabled roots serve their tracks without waiting for another rebuild. The duplicate music
+  password error now names the user that newly joins the group instead of an existing member.
+
+- **Library scans keep shared-path directories, overlapping music folders and sidecars exact.** Two scan
+  directories on one path now track their classification fingerprints per directory name, so disabling one
+  directory and changing its `content_type` no longer reprocesses the unchanged files of its enabled sibling on
+  every scan, while the disabled directory keeps its pending reclassification for when it is enabled again.
+  Overlapping music folders keep separate directory nodes per folder tree, so a non-recursive folder inside a
+  recursive one no longer lists the nested subfolder, and paths used by one folder keep their existing ids. A
+  stored folder cover is retired when a clean lookup finds no folder cover, even when the scan root moved below
+  the folder the cover came from; embedded covers stay untouched. A folder-cover or lyrics candidate that
+  cannot be checked (for example a followed symlink whose target returns an error) now fails that listing and
+  keeps the stored sidecar metadata instead of clearing it, and sidecar discovery takes the same equally deep
+  scan directory as serving.
+
+- **Last.fm connect popups and ListenBrainz token clearing keep per-click ownership exact.** A second connect
+  click now closes the first popup instead of orphaning it, and a stale connect completion closes only its own
+  popup, so the active popup still hands off to Last.fm. The handed-off popup drops its opener link before it
+  navigates to Last.fm. A ListenBrainz token typed after a save or clear click is no longer cleared by that
+  request's completion. The music docs now state that the Last.fm callback stores the session, that each
+  scrobble queue holds 1000 jobs, that Last.fm skips tracks of 30 seconds or shorter, and that
+  `transcodeOffset` appears only when transcoding is enabled.
+
+- **Music account recreation, api-proxy reloads and scrobble retries keep per-user state exact.** A disk listing scan that races deleting and
+  recreating a music account no longer lands in the listing cache or serves the earlier account's playlists under the recreated name. An api-proxy
+  hot reload now clears the state of an added user before publishing the config and retires removed users after it, so a newly added account cannot
+  read a same-named earlier account's stars, playlists or tokens, and a write made right after publication cannot be wiped by the reload. Reads and
+  updates that race a retirement now fail as retired instead of landing on the retired entry, calls for a retired name no longer leave an unloaded
+  entry behind, and a pending-delete retry finishes only the delete generation it started, never a newer failed retirement or creation. A late music
+  view build for an older index or catalog no longer replaces the newer cached view or stamps stale data as the newest revision. `POST
+  /api/v1/config/main` now resolves `${env:...}` references in an incoming scan directory name and path before it checks the persisted inputs, and
+  `GET /api/v1/config` returns `library_directories` with web auth disabled as well as with `SourceRead`. Each scrobble provider now caps its retry
+  queue at the channel capacity and drops further retries with a rate-limited warning, so a failing provider can no longer grow the retry heap
+  without bound.
+
+- **Last.fm credentials, duplicate music passwords, sequential config saves and music catalog caching stay exact.**
+  `GET /api/v1/config` now masks a literal `subsonic.scrobbling.lastfm` key and secret and keeps `${env:...}`
+  references visible as written, so a config save can no longer copy a resolved secret into `config.yml` or
+  overwrite the stored credential with the mask; `POST /api/v1/config/main` accepts the documented env
+  references (it validates a resolved copy and writes the references unchanged). Repairing a duplicate music
+  password group of three or more users works again: moving or deleting one member publishes, while a user who
+  newly joins a duplicate group is still rejected. Saving `source.yml` after a scan directory was added to
+  `config.yml` with hot reload off no longer rolls the sources save back: the live scan directories first
+  take the persisted state. A music catalog read that races a target run no longer caches the new ids under
+  the missing-file stamp, so a later fail-closed removal serves an empty catalog instead of stale tracks.
+
+- **Subsonic album lists, starred lists, callbacks and stream telemetry keep visible-track values exact.**
+  The `frequent`, `recent`, `starred` and `highest` album lists now break score ties with the sort name of the
+  album as rebuilt from the visible tracks, so a hidden track sort tag no longer orders a restricted album.
+  `getStarred` and `getStarred2` with a `musicFolderId` now also keep starred track-only artists (for example a
+  guest artist on a compilation) whose visible tracks in that folder credit them, matching search. Behind
+  several proxies the Last.fm callback now takes the first `X-Forwarded-Host` and `X-Forwarded-Proto` entry
+  instead of the whole comma-joined value, so the redirect keeps the client-facing host and scheme. Subsonic
+  audio streams register as local audio in the active-stream telemetry and stream history. The music API docs
+  now state the cover art `Cache-Control: private, no-cache` the server sends.
+
+- **Subsonic read endpoints fence the authenticated account incarnation and keep private annotations private.**
+  A request that authenticated before an account was deleted and recreated under the same username now answers
+  not authorized (error 50) on the read endpoints as well, instead of serving the recreated account's playlists,
+  bookmarks, play queue, stars or ratings; `getPlaylists` also fails when the caller's own state file cannot be
+  read instead of silently omitting the caller's playlists. `getNowPlaying` entries now carry the requesting
+  user's own stars, ratings and play counts, never the playing user's. A playlist listing never serves a cached
+  disk copy of an owner whose state loaded in memory since that copy was scanned, so a playlist made private or
+  deleted in memory stays hidden. A custom rejection video served because a user's connections are exhausted
+  keeps its video content type, cache control and body on `stream` and `download`, instead of being saved as the
+  requested audio file. `setRating` for a playlist id checks the playlist inside the same write as the rating.
+  A track file replaced by a directory or a fifo now answers like an unknown id on `stream` and `download` and
+  never blocks or reaches ffmpeg, matching `HEAD`.
+
+- **Library scans keep disc-named roots, shared paths, and sidecar rules exact.** A scan directory named like
+  a disc folder (for example `disk1`) no longer resolves album folders and folder covers above the directory,
+  so two such directories no longer share one embedded-cover entry. A movie rebuilt from a stored music or
+  series row no longer carries that row's thumbnail, scan directories that share one path now track
+  classification changes of every directory on the path, a failed listing in a non-recursive directory no
+  longer freezes a healthy nested directory below it, and folder-cover and lyrics sidecars count only regular
+  files under the deciding directory's symlink rule. Music search and album lists with a visible-track set and
+  a folder filter now match albums and artists by their visible tracks in that folder only.
+
+- **Library inputs and the music index respect the `recursive` flag of a scan directory.** A non-recursive
+  directory now emits and indexes only the files directly inside it, instead of every file below it, so a
+  nested directory selected by another input or disabled in the config no longer leaks into this input, a
+  target, or the `MusicIndex`. The `library` input also ignores `recording` directories, and a stale series
+  row now leaves when one episode was deleted and the remaining episodes were reclassified into movie or
+  music rows. A manual library rescan additionally aborts the target rebuild when the main config changed
+  during the scan, and a cancelled music index rebuild no longer blocks later rebuilds.
+
+- **Library scans keep removals exact after failed listings, deferred series, and non-UTF-8 aliases.** A failed
+  `recording` scan directory no longer freezes an ordinary directory on the same path, so deleted ordinary
+  files still prune while the recording failure still counts as a scan error. A deferred series group whose
+  stored episode vanished from a consumed, unfrozen directory, or is now discovered only as a track or movie
+  instead of a series episode, now counts as a scan error, so a manual rescan
+  does not rebuild targets from a stale episode. The non-UTF-8 skipped count survives a failed root listing,
+  a non-UTF-8 directory symlink no longer blocks its representable target directory and no longer counts as a
+  skipped file, and a manual library
+  rescan aborts the target rebuild when the sources changed during the scan. The local library docs state
+  that a clean scan after a freeze applies removals only for rows that are no longer protected.
+
+- **Library scan retention, series deferral, and non-UTF-8 file handling stay deterministic.** Ordinary catalog
+  retention and classification fingerprints now count only `auto`, `movie`, `series`, and `music` scan
+  directories, so an enabled `recording` (DVR) directory on a shared path keeps DVR discovery active without
+  deleting cached rows from a disabled or unconsumed ordinary directory. Series reconciliation plans connected
+  components of scanned series groups and their stored owner rows before any write, deferring the entire
+  component regardless of group order whenever any involved owner or group is protected, and counts deferred
+  series groups holding new or changed episodes as scan errors so manual target rebuilds do not run on an
+  incomplete catalog. Media files whose path is not valid UTF-8 are skipped during discovery with one lossy
+  warning per file and counted in `files_skipped` instead of storing lossy paths, and the local library docs
+  clarify that a clean scan after a frozen-directory kind change retires the old row only once the old kind is
+  no longer protected.
+
+- **Library scans preserve protected rows across frozen roots, series merges, and DVR directories.** Below a
+  frozen scan directory (failed listing), a readable file that changed kind now writes under a fresh id and
+  keeps the stored row of the old kind until the next clean scan retires it, while same-kind updates still
+  continue in place. Merging stored series rows defers when any owner row is protected by an unconsumed kind or
+  a frozen directory, preventing duplicate series rows for the same episode until a scan consumes all involved
+  kinds. `recording` (DVR) directories stay separate from `auto`, `movie`, `series`, and `music` root winner
+  selection so an overlapping DVR directory no longer hides ordinary library items, and the local library docs
+  describe overlapping-directory protection and failure exceptions explicitly.
+
+- **Library scans retire rows of a kind the directory excludes.** A directory `content_type` of `music`, `movie`,
+  `series`, or `recording` now retires stored rows of the excluded kind in the next scan: a replacement row
+  continues under the same id, a stale row without a replacement is removed, and the directory fingerprint can
+  complete. Only a kind the `content_type` allows but no enabled input consumes stays protected beside its
+  replacement, as before.
+
+- **Library scans keep unconsumed rows and count every failed removal.** A failed removal of a superseded
+  catalog row counts as a scan error in every scan mode, so the standalone library scan task reports it and
+  the next scan retries it. Scan consumption follows the directory `content_type` everywhere: a `music`
+  directory never counts as covering video and a `movie`, `series`, or `recording` directory never counts as
+  covering music, so a scan that builds one kind keeps the stored rows of the other kind beside their
+  replacements instead of deleting them. Overlapping scan directories now catalog a file once per path as
+  reached, so a symlink and its target under different directories keep both entries; the same path reached
+  through several directories still resolves to the innermost directory, with the first configured directory
+  winning at equal depth. Cleaning up orphaned catalog rows reports an unreadable row inside an existing
+  catalog instead of reading it as an empty catalog.
+
+- **Library scan coverage and thumbnail cleanup follow the scanned files exactly.** A thumbnail stays when any
+  remaining catalog row cannot be read after a row delete. When a file changes kind between the video and audio
+  lists while the old kind stays unconsumed, the replacement row writes under a new id and the old row stays
+  until a scan consumes both kinds again. Scan consumption coverage follows reachability, so a non-recursive
+  directory no longer counts as covering files in its subdirectories. Overlapping scan directories discover each
+  file once, from the deepest directory. The local library docs state that a sources save keeps an `${env:...}`
+  directory placeholder only when the request contains it, and that the Web UI source editor currently sends
+  resolved names.
+
+- **Library scans and config saves stay exact after a reclassification.** A sources save now resolves `${env:...}`
+  references in the incoming `directories` selection before validating it (the saved file keeps the placeholder), so
+  a selection that names a configured directory through an env variable is accepted. In a library scan, a file path
+  that a retained series row and a track or movie row share now continues the row of the kind the scan builds,
+  instead of writing a new row on every scan; a series row whose episodes all became tracks leaves only when video
+  is consumed for its directory in that scan, so a music-only scan keeps it until a video consumer runs. Deleting a
+  catalog row reports only unlink failures: when the deleted row has thumbnail references the scan keeps them if
+  the reference listing fails, and skips the listing when it has none.
+
+- **Library scans reclassify a directory once after a classification change and freeze it after a failed listing.**
+  Each scan directory stores a fingerprint of the extension lists and its `content_type`; when the fingerprint
+  changes, the next scan re-derives every file of that directory under the current lists instead of dropping its
+  catalog entries first, and later scans are incremental again. A stale row leaves only after its replacement
+  row was written, a row whose re-derivation fails stays, and the new fingerprint is stored only after a
+  complete scan of every media kind the directory involves, so an unconsumed kind, a frozen directory or a
+  processing error retries on the next scan. A directory with any failed listing in a scan reports an error and stays
+  completely unchanged for that scan (new files and changed movie or track files still write); the next clean
+  scan applies the removals. A failed-publication mark of a music catalog now clears inside the replacement
+  commit that publishes the catalog, while the publication guards are held, instead of after it.
+
+- **Catalog storage failures keep the previous state instead of reading as empty.** A catalog delete propagates
+  every failure except a missing file, a failed listing of the catalog directory is an error for the music index
+  rebuild, the library scan and the thumbnail sweep (unreadable single entries in a listed directory still skip
+  with a log line), and a music catalog read done while a failed-publication mark stood is served uncached
+  instead of being stored as a clean empty set. The parse-only directory check of a config save trims persisted
+  input directory selections like the full prepare does, so an untrimmed entry matches its directory name.
+
+- **Config saves, the music catalog and library scans stay exact under failures.** A main config save no longer
+  fails because a persisted target filter uses a template from `template.yml`: the directory check reads the
+  persisted sources with env resolution but without preparing them. Both config saves now fall back to the
+  running config only when the counterpart file is confirmed missing; an unreadable counterpart (for example
+  behind an untraversable directory) rejects the save. A music catalog read that finishes after a failed
+  publication of its target is refused instead of serving the stale ids. A failed removal of a superseded
+  catalog row after a series write counts as a scan error, so a manual library update no longer rebuilds
+  targets from an incompletely reconciled catalog; the next scan retries the removal. The local library docs
+  now state that disabling a nested scan directory does not stop serving its files through an enabled parent
+  directory.
+
+- **Series scans reconcile each series in one step.** When the first episode of a series is deleted or moves
+  to the audio list, the series keeps its id with the remaining episodes and the moved file gets its own id,
+  instead of the two sharing one catalog entry. Episodes below a failed directory listing stay in the series
+  from every earlier row a merge brings together, and drop out once a successful listing shows them absent,
+  with the catalog counts following. A superseded series or per-file row is removed only after the merged
+  series is written, and a failed removal is retried on the next scan.
+
+- **Media roots, config saves and the music catalog stay consistent.** Stream, download and HEAD in the music
+  API and the shared local-file handler now use one root set of enabled scan directories only, so a disabled
+  nested directory no longer makes the raw stream fail while HEAD answers. The main config save and the sources
+  save resolve `${env:...}` placeholders in the saved counterpart file before checking directory names, and
+  reject the save when that file exists but cannot be read instead of trusting the running config. A music
+  catalog read that an invalidation overtakes retries once under the new generation and never serves the stale
+  ids. When a catalog write and the removal of the old catalog both fail, the target serves an empty music set
+  until the next successful write instead of the stale one. A series id now follows the input config: an input
+  with a directory selection always uses an id derived from the series and the input name, and an input without
+  a selection keeps the series id.
+
+- **Library symlinks, series rebuilds and config saves are hardened.** Music API stream and download serve a
+  file linked into a `follow_symlinks: true` scan directory again (the authorized link path now goes to the
+  shared local-file handler, which checks the link path against the roots and uses the resolved path only as
+  file identity); a track file replaced by a fifo no longer blocks the open. The main config save and the
+  sources save now run under one shared lock and validate library directory names against each other's
+  persisted file, so concurrent saves cannot persist a pair the next load rejects. Restricted album search
+  sorts by the album name of the viewer's target. When an extension moves between the video and audio lists,
+  a rebuilt series now removes the superseded per-file rows of all its episodes, and a series rebuild keeps
+  episodes below a directory whose listing failed. Two library inputs selecting different directories of one
+  series now publish two series entries (one per input) instead of overwriting each other in Xtream outputs.
+
+- **Music API views stay exact under target filtering.** Album names, sort names and album search in `getAlbum`,
+  `getSong` and `search3` now come from the visible tracks of the album, so a track outside the target no longer
+  labels the album. `getPlayQueue` omits the playback position while the saved current track is hidden, like
+  `getPlayQueueByIndex`. `getIndexes` stamps identify the exact index and target catalog pair, so a change of
+  either side is reported. An unreadable target music catalog is no longer cached as empty, so the next request
+  retries the read. Library files under a `follow_symlinks: false` scan directory now open with `O_NOFOLLOW`
+  after the root check, so a symlink swapped in afterwards cannot redirect a read, a cover or a stream. The
+  music API docs note the `updatePlaylist` index limit: `songIndexToRemove` counts the entries visible at update
+  time.
+- **Library scans, directory selection and target storage are hardened.** A scan whose discovery of a directory
+  fails (unreadable, I/O error or missing) logs the failed path once and keeps the catalog entries below it
+  instead of deleting them; only files a successful listing shows as absent are removed. Moving an extension
+  between the video and audio lists reclassifies unchanged files on the next scan. A `library` input now filters
+  a series episode by episode against its directories (the series is rebuilt from the remaining episodes and
+  dropped only when none remain), and both library inputs honor the directory `content_type`: `music_library`
+  reads `music` and `auto` directories only, `library` never reads `music`-only directories. Saving the library
+  config now rejects renaming or removing a scan directory that an input still selects, instead of persisting a
+  config the next load rejects. Target names that map to the same storage directory (for example `a b` and
+  `a_b`) are rejected with an error naming both targets. A failed write of a target music catalog now removes
+  the old catalog (the music API serves an empty set instead of stale access) and fails the run, and the catalog
+  publishes inside the same protected publication as the outputs. Users with source editor access but without
+  config read access now get the scan directory names in the input form. Scheduled library scans build their
+  consumption plan after acquiring the library lock, so input changes while waiting are honored.
+
+- **Library VOD and audio extensions are configured in two lists.** `supported_vod_extensions` (default `mp4`,
+  `mkv`, `avi`, `mov`, `ts`, `m4v`, `webm`) replaces the single list for video files, and
+  `supported_audio_extensions` (default `mp3`, `flac`, `m4a`, `aac`, `ogg`, `oga`, `opus`, `wav`, `wma`, `aiff`,
+  `ape`, `wv`) carries the music extensions. The old key `supported_extensions` still loads as an alias of the
+  VOD list, and new files are written with the new key. Known audio extensions found in an older config's VOD
+  list are removed with a warning that names them; they are not added to a custom audio list automatically. An
+  extension in both lists is a config error. The Web UI library config shows both lists, and the runtime config
+  report lists both.
+
+- **Music API aggregates, lists and stamps read the visible tracks only.** Artist album lists and the credited
+  album artists of an album now come from the tracks of the user's target, so an album whose first track sits
+  outside the target no longer credits that track's album artist. Album lists (`byYear`, `byGenre`, folder and
+  the other kinds) and the search folder filter read the year, genres, folders and dates of the visible
+  tracks only. `getIndexes` also reports a change when only the target catalog changed, and `getScanStatus`
+  counts the visible tracks of the target.
+
+- **New input type `music_library` puts music tracks into targets.** A `music_library` input reads the same
+  local catalog as the `library` input and emits only the music tracks, while `library` keeps emitting only
+  movies and series. Each track becomes a playlist item (title, `Artist - Title` name, album artist group with
+  the new `library.playlist.music_category` fallback defaulting to `Music`, genres, year) that streams the local
+  file like a movie item, so target filters, mapping and sorting see the usual fields, for example
+  `Genre ~ "Jazz"` or `Url ~ "/music/kids/.*"`. The album name stays in the item description; filter albums by
+  folder path, for example `Url ~ ".*/Kind of Blue/.*"`. Attach the input to a target to place its tracks in
+  that target's M3U, Xtream or STRM outputs; leave it out and the target gets no music. The Web UI source
+  editor offers the new type with the same form and rescan action as `library`.
+
+- **Library scan directories carry names, and inputs select their directories.** Each
+  `library.scan_directories` entry has an optional unique `name` (default: the last path component,
+  de-duplicated with a numeric suffix). A `library` or `music_library` input can list `directories: [name, ...]`
+  to emit only the files under those directories; without the list it emits every enabled directory as before.
+  Scans now catalog only what enabled inputs consume: a directory used only by video inputs catalogs only video
+  files, one used only by music inputs only audio files, and a directory no enabled input uses is not scanned.
+  Skipping only skips work: its catalog entries (and those of an unconsumed kind) stay untouched, and a
+  directory that gains a consumer again gets the normal incremental scan. Only a force rescan or a directory
+  removed from `library.scan_directories` removes entries like a deleted directory. Music folders in the music
+  API carry the directory name. The Web UI library config has a name field per
+  directory, and the input editor shows a directory multi-select for `library` and `music_library` inputs.
+
+- **Library inputs with no enabled directory emit nothing, and rejected source saves change nothing.** A
+  `library` or `music_library` input whose selected directories are all disabled (or, without a selection,
+  when no scan directory is enabled) now emits no items instead of the whole catalog; the catalog entries
+  stay untouched, so re-enabling a directory restores them. Source saves and reloads are validated before
+  they go live, so an invalid candidate (for example an unknown directory name) returns an error and the
+  previous sources stay active. The update card of a `music_library` input no longer shows the empty video
+  catalog counts, and the directory selector in the input editor has an explanation text.
+
+- **The music API serves each user the music of the user's target.** Browse, search and list answers (folders,
+  indexes, artists, albums, genres, random and genre songs, search and the starred lists) hold only the tracks
+  of the target that carries a `music_library` input for the user, split by that target's filters (for example
+  `Genre ~ "Jazz"` or a directory-limited input). Album song counts and durations, artist album counts and genre
+  counts come from the visible tracks only, so an album with 2 of 3 tracks in the target shows `songCount` 2. A
+  target without music gives empty lists. Every endpoint that takes an id (song, album, artist and directory ids in
+  browsing, streaming, download, cover art, lyrics, stars, ratings, scrobbles, playlist and play-queue saves,
+  bookmarks, similar and top songs) answers an invisible id exactly like an unknown one (error 70, the same HTTP
+  status as an unknown id on binary routes) and stores nothing for it. Starred lists, playlist counts and durations,
+  play queues, bookmarks and now-playing hide tracks outside the target without deleting them, public playlists are
+  filtered by the viewer's target, and hidden entries reappear unchanged when the target carries them again.
+
+- **Your local music library now has a Subsonic/OpenSubsonic API.** Scan a directory with `content_type: music`
+  (or `auto`), enable the new `subsonic:` block in `config.yml`, and give a user the `music` player feature, and
+  music clients such as Symfonium, Feishin, Tempo and Amperfy can browse and stream the library from the Tuliprox
+  base URL under `/rest`: ID3 and folder browsing, search, lists, cover art, lyrics (embedded text and `.lrc`
+  sidecars), Range streaming, and ffmpeg transcoding for clients that ask for another format or bit rate.
+  Playlists, stars, ratings, play counts, play queues and bookmarks are kept per user, and scrobbles can be
+  forwarded to ListenBrainz or Last.fm. Sign-in uses the usual Subsonic token auth; an optional per-user music
+  password (`subsonic_password`) can be set so the music API accepts only it and it never grants IPTV access, and
+  plain-text `p=` auth stays off unless `legacy_plaintext_auth` is enabled. Music reaches M3U and Xtream outputs
+  only through a `music_library` input attached to a target. See [Music API](docs/src/configuration/music-api.md).
+  Downgrade note: stored user records gain a field for the music password, and older versions cannot read them
+  after this update.
+
+- Music password and Subsonic config saves are validated before they are stored: a duplicate
+  `subsonic_password` is refused on user and api-proxy saves, and an enabled `subsonic:` block with a zero
+  transcode cap, incomplete Last.fm secrets, or an unusable ListenBrainz URL is refused on the main config
+  save. A server that already has a duplicate music password still starts; apiKey auth stays off for that
+  value until it is fixed.
+
 - **Manual account exclusions are kept.** An excluded account now stores why it is excluded:
   `account_disabled_reason: manual` on the root account, on an alias, or in the optional batch CSV
   column of the same name. Panel renewals and credential updates clear only automatic exclusions

@@ -11,7 +11,7 @@ use super::{
         finalize_input_telemetry, input_telemetry_for_fetch, is_cluster_input, merge_alias_quality_telemetry,
         persist_finalized_cluster_snapshots,
     },
-    CacheStatusScope, InputDownloadResult, InputRunOutcome, LibraryProvider, MediaServerProvider,
+    CacheStatusScope, InputDownloadResult, InputRunOutcome, LibraryProvider, MediaServerProvider, MusicLibraryProvider,
     PendingInputStatusUpdate, PlaylistDownloadResult, PlaylistProcessingContext, PlaylistUpdateExecutionRef,
     StalkerProvider, PIPELINE_TRANSPARENCY_CLUSTERS,
 };
@@ -175,6 +175,7 @@ async fn playlist_download_from_input<E: EventSink, P: PluginHost>(
             StalkerProvider::new(stalker_refresh_mode, !config.disk_based_processing).fetch(&request).await
         }
         InputType::Library => LibraryProvider.fetch(&request).await,
+        InputType::MusicLibrary => MusicLibraryProvider.fetch(&request).await,
         InputType::Plex | InputType::Emby | InputType::Jellyfin | InputType::Silo => {
             MediaServerProvider.fetch(&request).await
         }
@@ -526,7 +527,7 @@ async fn download_input_with_policy<E: EventSink + Clone + 'static, M: MetadataU
         )));
     }
     let apply_staged_overlay = should_apply_staged_overlay(&playlist_download_result);
-    let authoritative_library = input.input_type == InputType::Library
+    let authoritative_library = matches!(input.input_type, InputType::Library | InputType::MusicLibrary)
         && playlist_download_result.download_err.is_empty()
         && !playlist_download_result.partial;
     let mut accepted_empty_clusters = forced_empty_cluster_flags(&playlist_download_result.force_updates);
@@ -534,34 +535,35 @@ async fn download_input_with_policy<E: EventSink + Clone + 'static, M: MetadataU
         && playlist_download_result.downloaded_playlist.is_empty()
         && !playlist_download_result.persisted;
 
-    let (mut playlist, mut error) = if input.input_type == InputType::Library && !authoritative_library {
-        // A failed catalog read must not replace an existing Library input with an empty tree.
-        (MemoryPlaylistSource::default().into_source(), None)
-    } else if let Some(preloaded) = preloaded_playlist {
-        preloaded
-    } else if playlist_download_result.was_cached
-        || playlist_download_result.persisted
-        || reuse_persisted_after_quality_rejection
-    {
-        let load_res = load_stored_input_playlist(&ctx.config, &ctx.plugins, input).await;
-        match load_res {
-            Ok(pl_source) => (pl_source, None),
-            Err(e) => (MemoryPlaylistSource::default().into_source(), Some(e)),
-        }
-    } else {
-        debug!("Persisting input '{}' playlist", input.name);
-        let (pl, err) = persist_input_playlist_with_options(
-            &ctx.config,
-            input,
-            std::mem::take(&mut playlist_download_result.downloaded_playlist),
-            InputPlaylistPersistOptions {
-                accepted_empty_clusters,
-                persistence: plugin_persistence_override(&ctx.plugins, input),
-            },
-        )
-        .await;
-        (MemoryPlaylistSource::new(pl).into_source(), err)
-    };
+    let (mut playlist, mut error) =
+        if matches!(input.input_type, InputType::Library | InputType::MusicLibrary) && !authoritative_library {
+            // A failed catalog read must not replace an existing library input with an empty tree.
+            (MemoryPlaylistSource::default().into_source(), None)
+        } else if let Some(preloaded) = preloaded_playlist {
+            preloaded
+        } else if playlist_download_result.was_cached
+            || playlist_download_result.persisted
+            || reuse_persisted_after_quality_rejection
+        {
+            let load_res = load_stored_input_playlist(&ctx.config, &ctx.plugins, input).await;
+            match load_res {
+                Ok(pl_source) => (pl_source, None),
+                Err(e) => (MemoryPlaylistSource::default().into_source(), Some(e)),
+            }
+        } else {
+            debug!("Persisting input '{}' playlist", input.name);
+            let (pl, err) = persist_input_playlist_with_options(
+                &ctx.config,
+                input,
+                std::mem::take(&mut playlist_download_result.downloaded_playlist),
+                InputPlaylistPersistOptions {
+                    accepted_empty_clusters,
+                    persistence: plugin_persistence_override(&ctx.plugins, input),
+                },
+            )
+            .await;
+            (MemoryPlaylistSource::new(pl).into_source(), err)
+        };
 
     playlist = filter_skipped_clusters_from_source(playlist, input);
 

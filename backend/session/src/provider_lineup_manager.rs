@@ -1564,6 +1564,7 @@ mod tests {
             plugin: None,
             plugin_options: Vec::new(),
             managed_channels: Vec::new(),
+            directories: Vec::new(),
             origin: tuliprox_core::model::InputOrigin::Configured,
             account_disabled_reason: None,
         }

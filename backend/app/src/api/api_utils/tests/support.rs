@@ -521,6 +521,11 @@ pub(in crate::api::api_utils::tests) fn create_test_app_state_for_config(app_cfg
     // A config reload in one test must not point the process temp dir at that test's removed storage dir.
     static DISABLE_TEMP_DIR_OVERRIDE: std::sync::Once = std::sync::Once::new();
     DISABLE_TEMP_DIR_OVERRIDE.call_once(|| std::env::set_var("TULIPROX_DISABLE_TEMP_DIR_OVERRIDE", "1"));
+    if app_cfg.config.load().storage_dir.trim().is_empty() {
+        let mut config = (**app_cfg.config.load()).clone();
+        config.storage_dir = crate::api::model::test_storage_dir();
+        app_cfg.config.store(Arc::new(config));
+    }
     let event_manager = Arc::new(EventManager::new());
     let active_provider = Arc::new(ActiveProviderManager::new(&app_cfg, &event_manager));
     let shared_stream_manager = Arc::new(SharedStreamManager::new(Arc::clone(&active_provider)));
@@ -545,6 +550,7 @@ pub(in crate::api::api_utils::tests) fn create_test_app_state_for_config(app_cfg
 
     let playlists = Arc::new(PlaylistStorageState::new());
 
+    let subsonic_users = crate::api::model::SubsonicUserState::for_app_config(&app_cfg, None);
     Arc::new(AppState {
         recording: crate::api::model::RecordingState::new(
             Arc::new(crate::api::model::RecordingQueue::new()),
@@ -572,6 +578,11 @@ pub(in crate::api::api_utils::tests) fn create_test_app_state_for_config(app_cfg
         playlists,
         geoip,
         metadata_manager,
+        music_index: Arc::new(tuliprox_library::library::MusicIndexHolder::new()),
+        music_target_catalogs: Arc::new(crate::api::model::MusicTargetCatalogs::new()),
+        music_views: Arc::new(crate::api::model::MusicViewCache::new()),
+        subsonic_transcodes: Arc::new(crate::api::model::TranscodeGate::new()),
+        subsonic_users,
         auth: crate::api::model::AuthState::for_tests(),
         jobs: tuliprox_jobs::JobRegistry::new(),
         system_jobs: crate::api::model::SystemJobs::unavailable(),
@@ -725,5 +736,7 @@ pub(in crate::api::api_utils::tests) fn user_with_network_access(
         t_has_invalid_filter: false,
         player_features: tuliprox_core::model::PlayerFeatures::default(),
         raw_player_features: None,
+        subsonic_password: None,
+        music_id: None,
     }
 }

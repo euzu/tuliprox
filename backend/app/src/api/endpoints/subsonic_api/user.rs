@@ -1,0 +1,1231 @@
+//! Per-user endpoints: playlists, stars, ratings, scrobble, now
+//! playing, the play queue and bookmarks.
+//!
+//! Handlers read tracks through the view of the requesting target:
+//! writers reject invisible ids like unknown ones, readers skip
+//! invisible entries and counts, and the stored ids stay untouched.
+//! Validation runs before every store commit, so a rejected change
+//! leaves the state unchanged.
+
+use super::{
+    browsing::folder_filter,
+    model::{
+        album_child, album_id3, artist_entry, artist_id3, iso_utc, track_child_view, AlbumId3, Annotations, Artist,
+        ArtistId3, Child,
+    },
+    response::{SubsonicError, SubsonicResult},
+    SubsonicRequest,
+};
+use crate::api::model::{
+    ensure_bookmark_room, ensure_comment_len, ensure_name_len, ensure_playlist_entries, ensure_playlist_room,
+    ensure_queue_entries, BookmarkData, MusicView, NowPlayingEntry, PlaylistData, ScrobbleEvent, UserStateData,
+    UserStateError,
+};
+use serde::Serialize;
+use serde_json::Value;
+use std::collections::HashSet;
+use tuliprox_library::library::music_index::{MusicAlbum, MusicArtist, MusicIndex, MusicTrack};
+
+fn payload<T: Serialize>(value: T) -> SubsonicResult<Value> { serde_json::to_value(value).map_err(SubsonicError::from) }
+
+fn empty_value() -> Value { Value::Object(serde_json::Map::new()) }
+
+/// Store errors answer with a fixed generic message; the detail
+/// stays in the server log. Limit messages hold no server path, so
+/// they keep reaching the client.
+fn store_error(err: UserStateError) -> SubsonicError {
+    match err {
+        UserStateError::NotFound => SubsonicError::not_found(),
+        // The account incarnation that authenticated is gone, so the
+        // credentials no longer authorize this write.
+        UserStateError::Stale | UserStateError::Retired => SubsonicError::not_authorized(),
+        UserStateError::Limit(message) => SubsonicError::generic(message),
+        other @ UserStateError::Io(_) => {
+            log::warn!("Subsonic user state failed: {other}");
+            SubsonicError::generic("Internal server error")
+        }
+    }
+}
+
+/// The current unix time in milliseconds.
+pub(super) fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |duration| i64::try_from(duration.as_millis()).unwrap_or(i64::MAX))
+}
+
+fn username(req: &SubsonicRequest) -> SubsonicResult<String> {
+    req.user.clone().map(|user| user.username).ok_or_else(SubsonicError::not_authorized)
+}
+
+/// The incarnation epoch captured at authentication. Every write of
+/// this request commits against it at the store boundary, so a
+/// write that resumes after the account was retired and recreated
+/// cannot land on the new account.
+fn auth_epoch(req: &SubsonicRequest) -> SubsonicResult<u64> {
+    req.user.as_ref().map(|user| user.epoch).ok_or_else(SubsonicError::not_authorized)
+}
+
+/// The effective state key captured at authentication. Every store
+/// write of this request addresses this key, so a write that resumes
+/// after the account was deleted and recreated cannot land on the
+/// new account.
+fn auth_key(req: &SubsonicRequest) -> SubsonicResult<String> {
+    req.user.as_ref().map(|user| user.key.clone()).ok_or_else(SubsonicError::not_authorized)
+}
+
+fn required_param<'a>(req: &'a SubsonicRequest, name: &str) -> SubsonicResult<&'a str> {
+    req.params.get(name).ok_or_else(|| SubsonicError::missing_parameter(name))
+}
+
+/// The stored state of the requesting user, only for the
+/// incarnation that authenticated. A recreated account under the
+/// same name answers not authorized instead of its private state.
+pub(super) async fn own_snapshot(req: &SubsonicRequest) -> SubsonicResult<UserStateData> {
+    let Some(user) = &req.user else { return Err(SubsonicError::not_authorized()) };
+    match req.state.subsonic_users.read_if_epoch(&user.key, user.epoch, Clone::clone).await {
+        Ok(Some(data)) => Ok(data),
+        Ok(None) => Err(SubsonicError::not_authorized()),
+        Err(err) => Err(store_error(err)),
+    }
+}
+
+fn iso_ms(ms: i64) -> Option<String> { iso_utc(ms.div_euclid(1000)) }
+
+fn play_count(stat_count: u64) -> Option<i64> { i64::try_from(stat_count).ok() }
+
+fn rating_as_f64(rating: Option<i64>) -> Option<f64> { rating.map(|value| f64::from(u8::try_from(value).unwrap_or(0))) }
+
+/// Annotations of one track for the given user state.
+pub(super) fn track_annotations(data: &UserStateData, track: &MusicTrack) -> Annotations {
+    let id = track.id.as_ref();
+    let stat = data.plays.get(id);
+    let rating = data.ratings.get(id).copied();
+    Annotations {
+        starred: data.starred.get(id).and_then(|ms| iso_ms(*ms)),
+        played: stat.and_then(|stat| iso_ms(stat.last_ms)),
+        user_rating: rating,
+        average_rating: rating_as_f64(rating),
+        play_count: stat.and_then(|stat| play_count(stat.count)),
+    }
+}
+
+/// Annotations of one album. Play count sums the album tracks and the
+/// played date is their latest play.
+pub(super) fn album_annotations(data: &UserStateData, index: &MusicIndex, album: &MusicAlbum) -> Annotations {
+    let id = album.id.as_ref();
+    let mut total: u64 = 0;
+    let mut last_ms: Option<i64> = None;
+    for track_id in &album.track_ids {
+        if let Some(track) = index.tracks().get(*track_id) {
+            if let Some(stat) = data.plays.get(track.id.as_ref()) {
+                total = total.saturating_add(stat.count);
+                last_ms = Some(last_ms.map_or(stat.last_ms, |current| current.max(stat.last_ms)));
+            }
+        }
+    }
+    let rating = data.ratings.get(id).copied();
+    Annotations {
+        starred: data.starred.get(id).and_then(|ms| iso_ms(*ms)),
+        played: last_ms.and_then(iso_ms),
+        user_rating: rating,
+        average_rating: rating_as_f64(rating),
+        play_count: (total > 0).then(|| play_count(total)).flatten(),
+    }
+}
+
+/// Annotations of one artist. The average rating mirrors the own rating
+/// in this single-user view.
+pub(super) fn artist_annotations(data: &UserStateData, artist: &MusicArtist) -> Annotations {
+    let id = artist.id.as_ref();
+    let rating = data.ratings.get(id).copied();
+    Annotations {
+        starred: data.starred.get(id).and_then(|ms| iso_ms(*ms)),
+        played: None,
+        user_rating: rating,
+        average_rating: rating_as_f64(rating),
+        play_count: None,
+    }
+}
+
+/// Star and rating annotations for one plain id, used for directories.
+pub(super) fn id_annotations(data: &UserStateData, id: &str) -> Annotations {
+    let rating = data.ratings.get(id).copied();
+    Annotations {
+        starred: data.starred.get(id).and_then(|ms| iso_ms(*ms)),
+        played: None,
+        user_rating: rating,
+        average_rating: rating_as_f64(rating),
+        play_count: None,
+    }
+}
+
+/// Track ids of the entries visible to the viewer, in order.
+/// Invisible entries stay stored; readers only skip them here.
+pub(super) fn visible_entry_ids(view: &MusicView, entries: &[String]) -> Vec<String> {
+    entries.iter().filter(|id| view.track_visible(id.as_str())).cloned().collect()
+}
+
+fn visible_tracks<'a>(view: &'a MusicView, entries: &[String]) -> Vec<&'a MusicTrack> {
+    visible_entry_ids(view, entries).iter().filter_map(|id| view.track_by_id(id.as_str())).collect()
+}
+
+/// Whether a now playing entry still runs at `now_ms`: it expires one
+/// track duration plus a minute after its start.
+pub(super) fn now_playing_live(entry: &NowPlayingEntry, duration_secs: Option<u32>, now_ms: i64) -> bool {
+    let after_ms = i64::from(duration_secs.unwrap_or(0)).saturating_add(60).saturating_mul(1000);
+    now_ms < entry.started_ms.saturating_add(after_ms)
+}
+
+/// The expiry of a now playing entry started at `started_ms`: one
+/// track duration (when known) plus the grace minute, the same span
+/// `now_playing_live` checks.
+fn now_playing_expiry(started_ms: i64, duration_secs: Option<u32>) -> i64 {
+    let after_ms = i64::from(duration_secs.unwrap_or(0)).saturating_add(60).saturating_mul(1000);
+    started_ms.saturating_add(after_ms)
+}
+
+async fn all_user_states(req: &SubsonicRequest) -> Vec<(String, UserStateData)> {
+    let store = &req.state.subsonic_users;
+    let mut result = Vec::new();
+    let mut seen = HashSet::new();
+    for name in store.usernames() {
+        // A user whose file cannot load stays out of this listing; the
+        // disk pass below can still surface the state from its file.
+        let Some(key) = store.key_for_username(&name) else { continue };
+        if let Ok(data) = store.snapshot(&key).await {
+            seen.insert(name.clone());
+            result.push((name, data));
+        }
+    }
+    for (name, data) in store.disk_snapshots_cached().await {
+        // The listing cache can hold an owner whose account left the
+        // config after the scan. Drop it here, at use time. An owner
+        // loaded since the scan keeps its in-memory state
+        // authoritative over the cached disk copy, like in
+        // playlist_owner below.
+        let Some(key) = store.key_for_username(&name) else { continue };
+        if store.is_loaded(&key) {
+            continue;
+        }
+        if seen.insert(name.clone()) {
+            result.push((name, data));
+        }
+    }
+    result
+}
+
+async fn playlist_owner(req: &SubsonicRequest, playlist_id: &str) -> Option<(String, PlaylistData)> {
+    if let Some(found) = req.state.subsonic_users.find_playlist_owner(playlist_id) {
+        return Some(found);
+    }
+    // The disk fallback only serves owners whose state is not loaded.
+    // A loaded owner without the playlist is authoritative: its disk
+    // copy can lag the in-memory state.
+    for (owner, data) in req.state.subsonic_users.disk_snapshots_cached().await {
+        let Some(key) = req.state.subsonic_users.key_for_username(&owner) else { continue };
+        if req.state.subsonic_users.is_loaded(&key) {
+            continue;
+        }
+        if let Some(playlist) = data.playlists.iter().find(|playlist| playlist.id == playlist_id) {
+            return Some((owner, playlist.clone()));
+        }
+    }
+    None
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PlaylistWire {
+    id: String,
+    name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    comment: Option<String>,
+    owner: String,
+    public: bool,
+    song_count: u64,
+    duration: u64,
+    created: Option<String>,
+    changed: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PlaylistWithSongsWire {
+    #[serde(flatten)]
+    playlist: PlaylistWire,
+    #[serde(rename = "entry", skip_serializing_if = "Vec::is_empty")]
+    entries: Vec<Child>,
+}
+
+fn playlist_wire(view: &MusicView, playlist: &PlaylistData, owner: &str) -> PlaylistWire {
+    let tracks = visible_tracks(view, &playlist.entries);
+    PlaylistWire {
+        id: playlist.id.clone(),
+        name: playlist.name.clone(),
+        comment: playlist.comment.clone(),
+        owner: owner.to_string(),
+        public: playlist.public,
+        song_count: u64::try_from(tracks.len()).unwrap_or(u64::MAX),
+        duration: tracks.iter().map(|track| u64::from(track.duration_secs.unwrap_or(0))).sum(),
+        created: iso_ms(playlist.created_ms),
+        changed: iso_ms(playlist.changed_ms),
+    }
+}
+
+fn playlist_with_songs(
+    view: &MusicView,
+    playlist: &PlaylistData,
+    owner: &str,
+    ann_data: &UserStateData,
+) -> PlaylistWithSongsWire {
+    PlaylistWithSongsWire {
+        playlist: playlist_wire(view, playlist, owner),
+        entries: visible_tracks(view, &playlist.entries)
+            .iter()
+            .map(|track| track_child_view(view, track, Some(&track_annotations(ann_data, track))))
+            .collect(),
+    }
+}
+
+#[derive(Serialize)]
+struct PlaylistsPayload {
+    playlists: PlaylistsBody,
+}
+
+#[derive(Serialize)]
+struct PlaylistsBody {
+    #[serde(rename = "playlist", skip_serializing_if = "Vec::is_empty")]
+    playlists: Vec<PlaylistWire>,
+}
+
+#[derive(Serialize)]
+struct PlaylistPayload {
+    playlist: PlaylistWithSongsWire,
+}
+
+fn song_ids_exist(req: &SubsonicRequest, ids: &[String]) -> SubsonicResult<()> {
+    for id in ids {
+        if !req.view.track_visible(id.as_str()) {
+            return Err(SubsonicError::not_found());
+        }
+    }
+    Ok(())
+}
+
+pub async fn get_playlists(req: SubsonicRequest) -> SubsonicResult<Value> {
+    let name = username(&req)?;
+    if let Some(other) = req.params.get("username") {
+        if !other.eq_ignore_ascii_case(&name) {
+            return Err(SubsonicError::not_authorized());
+        }
+    }
+    // The own state loads epoch-checked first, so a state read
+    // error fails this call instead of silently dropping the own
+    // playlists. Other owners contribute public playlists only.
+    let own = own_snapshot(&req).await?;
+    let mut playlists: Vec<PlaylistWire> =
+        own.playlists.iter().map(|playlist| playlist_wire(&req.view, playlist, &name)).collect();
+    for (owner, data) in all_user_states(&req).await {
+        if owner == name {
+            continue;
+        }
+        for playlist in &data.playlists {
+            if playlist.public {
+                playlists.push(playlist_wire(&req.view, playlist, &owner));
+            }
+        }
+    }
+    // The listing await can outlive the account: when the
+    // incarnation changed meanwhile, the copied own playlists
+    // belong to a deleted account and the call answers not
+    // authorized instead of serving them. The recheck reads no
+    // state out, so it clones nothing.
+    let epoch = auth_epoch(&req)?;
+    let key = auth_key(&req)?;
+    match req.state.subsonic_users.read_if_epoch(&key, epoch, |_| ()).await {
+        Ok(Some(())) => {}
+        Ok(None) => return Err(SubsonicError::not_authorized()),
+        Err(err) => return Err(store_error(err)),
+    }
+    payload(PlaylistsPayload { playlists: PlaylistsBody { playlists } })
+}
+
+pub async fn get_playlist(req: SubsonicRequest) -> SubsonicResult<Value> {
+    let name = username(&req)?;
+    let id = required_param(&req, "id")?;
+    let ann_data = own_snapshot(&req).await?;
+    if let Some(playlist) = ann_data.playlists.iter().find(|playlist| playlist.id == id) {
+        return payload(PlaylistPayload { playlist: playlist_with_songs(&req.view, playlist, &name, &ann_data) });
+    }
+    if let Some((owner, playlist)) = playlist_owner(&req, id).await {
+        if playlist.public {
+            return payload(PlaylistPayload { playlist: playlist_with_songs(&req.view, &playlist, &owner, &ann_data) });
+        }
+    }
+    Err(SubsonicError::not_found())
+}
+
+pub async fn create_playlist(req: SubsonicRequest) -> SubsonicResult<Value> {
+    let name = username(&req)?;
+    let epoch = auth_epoch(&req)?;
+    let key = auth_key(&req)?;
+    let song_ids: Vec<String> = req.params.get_all("songId").iter().copied().map(ToString::to_string).collect();
+    ensure_playlist_entries(song_ids.len()).map_err(store_error)?;
+    song_ids_exist(&req, &song_ids)?;
+    let now = now_ms();
+    if let Some(playlist_id) = req.params.get("playlistId").filter(|id| !id.is_empty()) {
+        let playlist_id = playlist_id.to_string();
+        let rename = req.params.get("name").filter(|value| !value.is_empty()).map(str::to_string);
+        if let Some(rename) = &rename {
+            ensure_name_len(rename).map_err(store_error)?;
+        }
+        let replaced = req
+            .state
+            .subsonic_users
+            .update_if_epoch(&key, epoch, |data| {
+                let playlist = data
+                    .playlists
+                    .iter_mut()
+                    .find(|playlist| playlist.id == playlist_id)
+                    .ok_or(UserStateError::NotFound)?;
+                if let Some(rename) = &rename {
+                    playlist.name.clone_from(rename);
+                }
+                playlist.entries.clone_from(&song_ids);
+                playlist.changed_ms = now;
+                // The answer snapshot comes from inside the commit,
+                // so no second read can miss or cross incarnations.
+                Ok((playlist.clone(), data.clone()))
+            })
+            .await;
+        let (playlist, data) = match replaced {
+            Ok(pair) => pair,
+            Err(UserStateError::NotFound) => {
+                if playlist_owner(&req, &playlist_id).await.is_some() {
+                    return Err(SubsonicError::not_authorized());
+                }
+                return Err(SubsonicError::not_found());
+            }
+            Err(err) => return Err(store_error(err)),
+        };
+        return payload(PlaylistPayload { playlist: playlist_with_songs(&req.view, &playlist, &name, &data) });
+    }
+    let playlist_name = req
+        .params
+        .get("name")
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| SubsonicError::missing_parameter("name"))?;
+    ensure_name_len(playlist_name).map_err(store_error)?;
+    let playlist = PlaylistData {
+        id: format!("pl-{}", uuid::Uuid::new_v4()),
+        name: playlist_name.to_string(),
+        comment: None,
+        public: false,
+        created_ms: now,
+        changed_ms: now,
+        entries: song_ids,
+    };
+    let (created, data) = req
+        .state
+        .subsonic_users
+        .update_if_epoch(&key, epoch, |data| {
+            ensure_playlist_room(data.playlists.len())?;
+            ensure_playlist_entries(playlist.entries.len())?;
+            data.playlists.push(playlist.clone());
+            // The answer snapshot comes from inside the commit, so
+            // no second read can miss or cross incarnations.
+            Ok((playlist.clone(), data.clone()))
+        })
+        .await
+        .map_err(store_error)?;
+    payload(PlaylistPayload { playlist: playlist_with_songs(&req.view, &created, &name, &data) })
+}
+
+fn parse_bool(value: &str, name: &str) -> SubsonicResult<bool> {
+    if value.eq_ignore_ascii_case("true") {
+        Ok(true)
+    } else if value.eq_ignore_ascii_case("false") {
+        Ok(false)
+    } else {
+        Err(SubsonicError::generic(format!("invalid parameter '{name}': expected boolean, got '{value}'")))
+    }
+}
+
+pub async fn update_playlist(req: SubsonicRequest) -> SubsonicResult<Value> {
+    let epoch = auth_epoch(&req)?;
+    let key = auth_key(&req)?;
+    let playlist_id = required_param(&req, "playlistId")?.to_string();
+    let rename = req.params.get("name").filter(|value| !value.is_empty()).map(str::to_string);
+    if let Some(rename) = &rename {
+        ensure_name_len(rename).map_err(store_error)?;
+    }
+    let comment = req.params.get("comment").map(str::to_string);
+    if let Some(comment) = &comment {
+        ensure_comment_len(comment).map_err(store_error)?;
+    }
+    let public = match req.params.get("public") {
+        Some(value) => Some(parse_bool(value, "public")?),
+        None => None,
+    };
+    let adds: Vec<String> = req.params.get_all("songIdToAdd").iter().copied().map(ToString::to_string).collect();
+    song_ids_exist(&req, &adds)?;
+    let mut removals: Vec<usize> = Vec::new();
+    for raw in req.params.get_all("songIndexToRemove") {
+        let index: usize = raw.parse().map_err(|_| {
+            SubsonicError::generic(format!("invalid parameter 'songIndexToRemove': expected integer, got '{raw}'"))
+        })?;
+        removals.push(index);
+    }
+    removals.sort_unstable_by(|a, b| b.cmp(a));
+    removals.dedup();
+    let view = std::sync::Arc::clone(&req.view);
+    let now = now_ms();
+    let result = req
+        .state
+        .subsonic_users
+        .update_if_epoch(&key, epoch, |data| {
+            let playlist = data
+                .playlists
+                .iter_mut()
+                .find(|playlist| playlist.id == playlist_id)
+                .ok_or(UserStateError::NotFound)?;
+            // Indices address the entries the viewer sees; hidden
+            // tracks stay stored and keep their stored slots.
+            let visible_positions: Vec<usize> = playlist
+                .entries
+                .iter()
+                .enumerate()
+                .filter(|(_, id)| view.track_visible(id.as_str()))
+                .map(|(position, _)| position)
+                .collect();
+            let mut stored_removals: Vec<usize> =
+                removals.iter().filter_map(|visible| visible_positions.get(*visible).copied()).collect();
+            stored_removals.sort_unstable_by(|a, b| b.cmp(a));
+            stored_removals.dedup();
+            ensure_playlist_entries(playlist.entries.len() - stored_removals.len() + adds.len())?;
+            for position in stored_removals {
+                if position < playlist.entries.len() {
+                    playlist.entries.remove(position);
+                }
+            }
+            if let Some(rename) = &rename {
+                playlist.name.clone_from(rename);
+            }
+            if let Some(comment) = &comment {
+                playlist.comment = if comment.is_empty() { None } else { Some(comment.clone()) };
+            }
+            if let Some(public) = public {
+                playlist.public = public;
+            }
+            playlist.entries.extend(adds.iter().cloned());
+            playlist.changed_ms = now;
+            Ok(())
+        })
+        .await;
+    match result {
+        Ok(()) => Ok(empty_value()),
+        Err(UserStateError::NotFound) => {
+            if playlist_owner(&req, &playlist_id).await.is_some() {
+                Err(SubsonicError::not_authorized())
+            } else {
+                Err(SubsonicError::not_found())
+            }
+        }
+        Err(err) => Err(store_error(err)),
+    }
+}
+
+pub async fn delete_playlist(req: SubsonicRequest) -> SubsonicResult<Value> {
+    let epoch = auth_epoch(&req)?;
+    let key = auth_key(&req)?;
+    let id = required_param(&req, "id")?.to_string();
+    let removed = req
+        .state
+        .subsonic_users
+        .update_if_epoch(&key, epoch, |data| {
+            let before = data.playlists.len();
+            data.playlists.retain(|playlist| playlist.id != id);
+            Ok(data.playlists.len() != before)
+        })
+        .await
+        .map_err(store_error)?;
+    if removed {
+        return Ok(empty_value());
+    }
+    if playlist_owner(&req, &id).await.is_some() {
+        Err(SubsonicError::not_authorized())
+    } else {
+        Err(SubsonicError::not_found())
+    }
+}
+
+fn star_ids(req: &SubsonicRequest) -> Vec<String> {
+    let mut ids: Vec<String> = req.params.get_all("id").iter().copied().map(ToString::to_string).collect();
+    ids.extend(req.params.get_all("albumId").iter().copied().map(ToString::to_string));
+    ids.extend(req.params.get_all("artistId").iter().copied().map(ToString::to_string));
+    ids
+}
+
+/// Starred lists only ever show tracks, albums and artists, so a
+/// directory id can never be starred. Ratings keep the directory
+/// case, because directory answers carry them.
+async fn set_star(req: &SubsonicRequest, star: bool) -> SubsonicResult<Value> {
+    let ids = star_ids(req);
+    if ids.is_empty() {
+        return Err(SubsonicError::missing_parameter("id"));
+    }
+    // One unknown or invisible id rejects the whole call before
+    // anything changes.
+    if star && ids.iter().any(|id| !req.entity_visible(id.as_str())) {
+        return Err(SubsonicError::not_found());
+    }
+    let known: Vec<String> = ids.into_iter().filter(|id| req.entity_visible(id.as_str())).collect();
+    let epoch = auth_epoch(req)?;
+    let key = auth_key(req)?;
+    let now = now_ms();
+    req.state
+        .subsonic_users
+        .update_if_epoch(&key, epoch, |data| {
+            if star {
+                for id in &known {
+                    data.starred.insert(id.clone(), now);
+                }
+            } else {
+                for id in &known {
+                    data.starred.remove(id);
+                }
+            }
+            Ok(())
+        })
+        .await
+        .map_err(store_error)?;
+    Ok(empty_value())
+}
+
+pub async fn star(req: SubsonicRequest) -> SubsonicResult<Value> { set_star(&req, true).await }
+
+pub async fn unstar(req: SubsonicRequest) -> SubsonicResult<Value> {
+    // Unknown and invisible ids stay unstarred without an error,
+    // like the reference; invisible ids keep their stored star, so
+    // hiding a track never deletes it.
+    set_star(&req, false).await
+}
+
+fn starred_sorted(data: &UserStateData) -> Vec<(String, i64)> {
+    let mut starred: Vec<(String, i64)> = data.starred.iter().map(|(id, ms)| (id.clone(), *ms)).collect();
+    starred.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    starred
+}
+
+fn folder_matches(folder: Option<u32>, wanted: Option<u32>) -> bool { wanted.is_none_or(|id| folder == Some(id)) }
+
+/// Whether a starred artist belongs to the wanted folder: it owns
+/// a visible album in the folder, or a visible track in the folder
+/// credits it. Track-only artists own no album, so their track
+/// credits decide, like in search.
+fn starred_artist_in_folder(req: &SubsonicRequest, artist: &MusicArtist, wanted: u32) -> bool {
+    let own_album = artist.album_ids.iter().filter_map(|album_id| req.view.album_by_index(*album_id)).any(|album| {
+        album.in_music_folder(wanted)
+            || album.track_ids.iter().any(|track_id| {
+                req.index.tracks().get(*track_id).is_some_and(|track| track.music_folder_id == Some(wanted))
+            })
+    });
+    own_album
+        || req.view.visible_track_indices().iter().any(|idx| {
+            let track = &req.index.tracks()[*idx];
+            track.music_folder_id == Some(wanted)
+                && track
+                    .artist_ids
+                    .iter()
+                    .chain(track.album_artist_ids.iter())
+                    .any(|artist_id| req.index.artists()[*artist_id].id.as_ref() == artist.id.as_ref())
+        })
+}
+
+#[derive(Serialize)]
+struct StarredPayload {
+    starred: StarredBody,
+}
+
+#[derive(Serialize)]
+struct StarredBody {
+    #[serde(rename = "artist", skip_serializing_if = "Vec::is_empty")]
+    artists: Vec<Artist>,
+    #[serde(rename = "album", skip_serializing_if = "Vec::is_empty")]
+    albums: Vec<Child>,
+    #[serde(rename = "song", skip_serializing_if = "Vec::is_empty")]
+    songs: Vec<Child>,
+}
+
+pub async fn get_starred(req: SubsonicRequest) -> SubsonicResult<Value> {
+    let folder_id = folder_filter(&req)?;
+    let data = own_snapshot(&req).await?;
+    let mut artists = Vec::new();
+    let mut albums = Vec::new();
+    let mut songs = Vec::new();
+    for (id, _) in starred_sorted(&data) {
+        if let Some(track) = req.view.track_by_id(&id) {
+            if folder_matches(track.music_folder_id, folder_id) {
+                songs.push(track_child_view(&req.view, track, Some(&track_annotations(&data, track))));
+            }
+        } else if let Some(album) = req.view.album_by_id(&id) {
+            if folder_id.is_none_or(|wanted| album.in_music_folder(wanted)) {
+                albums.push(album_child(&req.index, album, Some(&album_annotations(&data, &req.index, album))));
+            }
+        } else if let Some(artist) = req.view.artist_by_id(&id) {
+            let in_folder = folder_id.is_none_or(|wanted| starred_artist_in_folder(&req, artist, wanted));
+            if in_folder {
+                artists.push(artist_entry(artist, Some(&artist_annotations(&data, artist))));
+            }
+        }
+    }
+    payload(StarredPayload { starred: StarredBody { artists, albums, songs } })
+}
+
+#[derive(Serialize)]
+struct Starred2Payload {
+    starred2: Starred2Body,
+}
+
+#[derive(Serialize)]
+struct Starred2Body {
+    #[serde(rename = "artist", skip_serializing_if = "Vec::is_empty")]
+    artists: Vec<ArtistId3>,
+    #[serde(rename = "album", skip_serializing_if = "Vec::is_empty")]
+    albums: Vec<AlbumId3>,
+    #[serde(rename = "song", skip_serializing_if = "Vec::is_empty")]
+    songs: Vec<Child>,
+}
+
+pub async fn get_starred2(req: SubsonicRequest) -> SubsonicResult<Value> {
+    let folder_id = folder_filter(&req)?;
+    let data = own_snapshot(&req).await?;
+    let mut artists = Vec::new();
+    let mut albums = Vec::new();
+    let mut songs = Vec::new();
+    for (id, _) in starred_sorted(&data) {
+        if let Some(track) = req.view.track_by_id(&id) {
+            if folder_matches(track.music_folder_id, folder_id) {
+                songs.push(track_child_view(&req.view, track, Some(&track_annotations(&data, track))));
+            }
+        } else if let Some(album) = req.view.album_by_id(&id) {
+            if folder_id.is_none_or(|wanted| album.in_music_folder(wanted)) {
+                albums.push(album_id3(&req.index, album, Some(&album_annotations(&data, &req.index, album))));
+            }
+        } else if let Some(artist) = req.view.artist_by_id(&id) {
+            let in_folder = folder_id.is_none_or(|wanted| starred_artist_in_folder(&req, artist, wanted));
+            if in_folder {
+                artists.push(artist_id3(artist, Some(&artist_annotations(&data, artist))));
+            }
+        }
+    }
+    payload(Starred2Payload { starred2: Starred2Body { artists, albums, songs } })
+}
+
+pub async fn set_rating(req: SubsonicRequest) -> SubsonicResult<Value> {
+    let id = required_param(&req, "id")?.to_string();
+    let raw = required_param(&req, "rating")?;
+    // The parameter is present here (required_param above); a value
+    // that does not parse or is out of range is a generic error.
+    // Only a missing rating answers with error 10.
+    let rating: i64 = raw
+        .parse()
+        .map_err(|_| SubsonicError::generic("invalid parameter 'rating': expected integer between 0 and 5"))?;
+    if !(0..=5).contains(&rating) {
+        return Err(SubsonicError::generic("invalid parameter 'rating': expected integer between 0 and 5"));
+    }
+    // The playlist check runs inside the commit, so a delete that
+    // lands before the commit cannot leave an orphaned rating.
+    let is_catalog_entity = req.entity_visible(&id) || req.view.dir_visible(&id);
+    let epoch = auth_epoch(&req)?;
+    let key = auth_key(&req)?;
+    req.state
+        .subsonic_users
+        .update_if_epoch(&key, epoch, |data| {
+            if !is_catalog_entity && !data.playlists.iter().any(|playlist| playlist.id == id) {
+                return Err(UserStateError::NotFound);
+            }
+            if rating == 0 {
+                data.ratings.remove(&id);
+            } else {
+                data.ratings.insert(id.clone(), rating);
+            }
+            Ok(())
+        })
+        .await
+        .map_err(store_error)?;
+    Ok(empty_value())
+}
+
+fn parse_scrobble_time(raw: &str) -> SubsonicResult<i64> {
+    raw.parse::<i64>()
+        .map_err(|_| SubsonicError::generic(format!("invalid parameter 'time': expected integer, got '{raw}'")))
+}
+
+pub async fn scrobble(req: SubsonicRequest) -> SubsonicResult<Value> {
+    let name = username(&req)?;
+    let auth_epoch = auth_epoch(&req)?;
+    let key = auth_key(&req)?;
+    let ids: Vec<String> = req.params.get_all("id").iter().copied().map(ToString::to_string).collect();
+    if ids.is_empty() {
+        return Err(SubsonicError::missing_parameter("id"));
+    }
+    let times: Vec<i64> =
+        req.params.get_all("time").iter().map(|raw| parse_scrobble_time(raw)).collect::<SubsonicResult<Vec<_>>>()?;
+    if !times.is_empty() && times.len() != ids.len() {
+        return Err(SubsonicError::generic(format!(
+            "Wrong number of timestamps: {}, should be {}",
+            times.len(),
+            ids.len()
+        )));
+    }
+    let submission = match req.params.get("submission") {
+        None => true,
+        Some(value) if value.eq_ignore_ascii_case("true") => true,
+        Some(value) if value.eq_ignore_ascii_case("false") => false,
+        Some(value) => {
+            return Err(SubsonicError::generic(format!(
+                "invalid parameter 'submission': expected boolean, got '{value}'"
+            )))
+        }
+    };
+    // One unknown or invisible id rejects the whole call before
+    // anything counts, in both submission modes.
+    if ids.iter().any(|id| !req.view.track_visible(id.as_str())) {
+        return Err(SubsonicError::not_found());
+    }
+    let client = req.params.get("c").unwrap_or_default().to_string();
+    let now = now_ms();
+    let played_at = |index: usize| if times.is_empty() { now } else { times[index] };
+    if submission {
+        let mut known: Vec<(String, i64)> = Vec::new();
+        for (index, id) in ids.iter().enumerate() {
+            if req.view.track_visible(id.as_str()) {
+                known.push((id.clone(), played_at(index)));
+            }
+        }
+        // The commit runs only for the incarnation that authenticated.
+        req.state
+            .subsonic_users
+            .update_if_epoch(&key, auth_epoch, |data| {
+                for (id, at) in &known {
+                    let stat = data.plays.entry(id.clone()).or_default();
+                    stat.count = stat.count.saturating_add(1);
+                    stat.last_ms = stat.last_ms.max(*at);
+                }
+                Ok(())
+            })
+            .await
+            .map_err(store_error)?;
+        // A submission counts the play and forwards the scrobble; it
+        // does not set now playing. Only the submission=false branch
+        // below updates the now playing list.
+        for (id, at) in &known {
+            req.state.subsonic_users.fire_scrobble(&ScrobbleEvent {
+                key: key.clone(),
+                username: name.clone(),
+                track_id: id.clone(),
+                played_at_ms: *at,
+                submission: true,
+                epoch: auth_epoch,
+            });
+        }
+    } else if let Some(first) = ids.first() {
+        if let Some(track) = req.view.track_by_id(first.as_str()) {
+            // The authenticated incarnation travels with the update;
+            // insertion drops it when the user was retired meanwhile.
+            let expires_at_ms = now_playing_expiry(now, track.duration_secs);
+            req.state.subsonic_users.set_now_playing(NowPlayingEntry {
+                key: key.clone(),
+                username: name.clone(),
+                track_id: first.clone(),
+                client: client.clone(),
+                player_id: 0,
+                started_ms: now,
+                expires_at_ms,
+                epoch: auth_epoch,
+            });
+            req.state.subsonic_users.fire_scrobble(&ScrobbleEvent {
+                key: key.clone(),
+                username: name.clone(),
+                track_id: first.clone(),
+                played_at_ms: played_at(0),
+                submission: false,
+                epoch: auth_epoch,
+            });
+        }
+    }
+    Ok(empty_value())
+}
+
+#[derive(Serialize)]
+struct NowPlayingPayload {
+    #[serde(rename = "nowPlaying")]
+    now_playing: NowPlayingBody,
+}
+
+#[derive(Serialize)]
+struct NowPlayingBody {
+    #[serde(rename = "entry", skip_serializing_if = "Vec::is_empty")]
+    entries: Vec<NowPlayingWire>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct NowPlayingWire {
+    #[serde(flatten)]
+    child: Child,
+    username: String,
+    minutes_ago: i64,
+    player_id: i64,
+    player_name: String,
+}
+
+pub async fn get_now_playing(req: SubsonicRequest) -> SubsonicResult<Value> {
+    // Annotations are the requesting user own state, never the
+    // playing user state. Entries still show only for the current
+    // incarnation of the playing user.
+    let viewer = own_snapshot(&req).await?;
+    let now = now_ms();
+    let mut entries = Vec::new();
+    for entry in req.state.subsonic_users.now_playing_entries() {
+        // Only entries of configured accounts in their captured
+        // incarnation show, under the account current username.
+        let Some(username) = req.state.subsonic_users.username_for_key(&entry.key) else { continue };
+        if entry.epoch != req.state.subsonic_users.epoch(&entry.key) {
+            continue;
+        }
+        let Some(track) = req.view.track_by_id(&entry.track_id) else { continue };
+        if !now_playing_live(&entry, track.duration_secs, now) {
+            continue;
+        }
+        let minutes_ago = (now - entry.started_ms).div_euclid(60_000).max(0);
+        entries.push(NowPlayingWire {
+            child: track_child_view(&req.view, track, Some(&track_annotations(&viewer, track))),
+            username,
+            minutes_ago,
+            player_id: entry.player_id,
+            player_name: entry.client.clone(),
+        });
+    }
+    entries.reverse();
+    payload(NowPlayingPayload { now_playing: NowPlayingBody { entries } })
+}
+
+fn queue_position(req: &SubsonicRequest) -> SubsonicResult<i64> {
+    match req.params.get("position") {
+        None => Ok(0),
+        Some(raw) => {
+            let position: i64 = raw.parse().map_err(|_| {
+                SubsonicError::generic(format!("invalid parameter 'position': expected integer, got '{raw}'"))
+            })?;
+            if position < 0 {
+                return Err(SubsonicError::generic("position must not be negative".to_string()));
+            }
+            Ok(position)
+        }
+    }
+}
+
+fn queue_entries(req: &SubsonicRequest) -> Vec<String> {
+    req.params.get_all("id").iter().copied().map(ToString::to_string).collect()
+}
+
+fn cleared_queue(client: &str, now: i64) -> crate::api::model::QueueData {
+    crate::api::model::QueueData {
+        entries: Vec::new(),
+        current: None,
+        current_index: None,
+        position_ms: 0,
+        changed_ms: now,
+        changed_by: client.to_string(),
+    }
+}
+
+async fn save_queue(req: &SubsonicRequest, by_index: bool) -> SubsonicResult<Value> {
+    let entries = queue_entries(req);
+    ensure_queue_entries(entries.len()).map_err(store_error)?;
+    // One unknown or invisible id rejects the whole save before
+    // anything is stored; an empty save still clears the queue.
+    if entries.iter().any(|id| !req.view.track_visible(id.as_str())) {
+        return Err(SubsonicError::not_found());
+    }
+    let position_ms = queue_position(req)?;
+    let client = req.params.get("c").unwrap_or_default().to_string();
+    let now = now_ms();
+    let queue = if entries.is_empty() {
+        cleared_queue(&client, now)
+    } else if by_index {
+        let raw = required_param(req, "currentIndex")?;
+        let current_index: usize = raw.parse().map_err(|_| {
+            SubsonicError::generic(format!("invalid parameter 'currentIndex': expected integer, got '{raw}'"))
+        })?;
+        if current_index >= entries.len() {
+            return Err(SubsonicError::generic(format!(
+                "currentIndex {current_index} is out of range for {} entries",
+                entries.len()
+            )));
+        }
+        crate::api::model::QueueData {
+            current: Some(entries[current_index].clone()),
+            current_index: Some(current_index),
+            entries,
+            position_ms,
+            changed_ms: now,
+            changed_by: client,
+        }
+    } else {
+        // The spec makes `current` optional: without it the queue
+        // has no current song.
+        let current = req.params.get("current").filter(|value| !value.is_empty()).map(str::to_string);
+        if let Some(current_id) = &current {
+            if !entries.contains(current_id) {
+                return Err(SubsonicError::generic("current song is not in the play queue".to_string()));
+            }
+        }
+        let current_index = current.as_ref().and_then(|current_id| entries.iter().position(|id| id == current_id));
+        crate::api::model::QueueData {
+            current,
+            current_index,
+            entries,
+            position_ms,
+            changed_ms: now,
+            changed_by: client,
+        }
+    };
+    let epoch = auth_epoch(req)?;
+    let key = auth_key(req)?;
+    req.state
+        .subsonic_users
+        .update_if_epoch(&key, epoch, |data| {
+            data.play_queue = queue.clone();
+            Ok(())
+        })
+        .await
+        .map_err(store_error)?;
+    Ok(empty_value())
+}
+
+/// The queue entries visible to the viewer, with annotations of
+/// the queue owner. Hidden entries stay stored.
+fn queue_children(view: &MusicView, queue: &crate::api::model::QueueData, data: &UserStateData) -> Vec<Child> {
+    visible_tracks(view, &queue.entries)
+        .iter()
+        .map(|track| track_child_view(view, track, Some(&track_annotations(data, track))))
+        .collect()
+}
+
+/// Index of the current entry inside the entries visible to the
+/// viewer. Only a saved current that is visible counts: with no
+/// saved current, or a current that is hidden or gone, the queue
+/// has no current index (and the caller omits the position too,
+/// instead of pairing it with another track).
+fn visible_current_index(view: &MusicView, queue: &crate::api::model::QueueData) -> Option<usize> {
+    // A saved raw index that still points at the saved current song
+    // maps to its visible rank, so a song queued twice keeps the
+    // second slot instead of falling back to the first match.
+    if let Some(raw_index) = queue.current_index {
+        if let Some(raw_id) = queue.entries.get(raw_index) {
+            if queue.current.as_ref().is_none_or(|current| current == raw_id) {
+                view.track_by_id(raw_id.as_str())?;
+                return Some(queue.entries[..raw_index].iter().filter(|id| view.track_visible(id.as_str())).count());
+            }
+        }
+    }
+    let visible_ids: Vec<&String> = queue.entries.iter().filter(|id| view.track_visible(id.as_str())).collect();
+    if let Some(current) = &queue.current {
+        return visible_ids.iter().position(|id| *id == current);
+    }
+    let current = queue.current_index?;
+    let raw_id = queue.entries.get(current)?;
+    view.track_by_id(raw_id.as_str())?;
+    visible_ids.iter().position(|id| *id == raw_id)
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PlayQueueWire {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    current: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    position: Option<i64>,
+    username: String,
+    changed: Option<String>,
+    changed_by: String,
+    #[serde(rename = "entry", skip_serializing_if = "Vec::is_empty")]
+    entries: Vec<Child>,
+}
+
+#[derive(Serialize)]
+struct PlayQueuePayload {
+    #[serde(rename = "playQueue")]
+    play_queue: PlayQueueWire,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PlayQueueByIndexWire {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    current_index: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    position: Option<i64>,
+    username: String,
+    changed: Option<String>,
+    changed_by: String,
+    #[serde(rename = "entry", skip_serializing_if = "Vec::is_empty")]
+    entries: Vec<Child>,
+}
+
+#[derive(Serialize)]
+struct PlayQueueByIndexPayload {
+    #[serde(rename = "playQueueByIndex")]
+    play_queue: PlayQueueByIndexWire,
+}
+
+pub async fn save_play_queue(req: SubsonicRequest) -> SubsonicResult<Value> { save_queue(&req, false).await }
+
+pub async fn save_play_queue_by_index(req: SubsonicRequest) -> SubsonicResult<Value> { save_queue(&req, true).await }
+
+pub async fn get_play_queue(req: SubsonicRequest) -> SubsonicResult<Value> {
+    let name = username(&req)?;
+    let data = own_snapshot(&req).await?;
+    let queue = &data.play_queue;
+    let entries = queue_children(&req.view, queue, &data);
+    let current = queue.current.clone().filter(|current| entries.iter().any(|entry| &entry.id == current));
+    payload(PlayQueuePayload {
+        play_queue: PlayQueueWire {
+            current,
+            // Same rule as the by-index queue: the stored offset
+            // belongs to the saved current, so it shows only with a
+            // visible current.
+            position: visible_current_index(&req.view, queue).map(|_| queue.position_ms),
+            username: name,
+            changed: iso_ms(queue.changed_ms),
+            changed_by: queue.changed_by.clone(),
+            entries,
+        },
+    })
+}
+
+pub async fn get_play_queue_by_index(req: SubsonicRequest) -> SubsonicResult<Value> {
+    let name = username(&req)?;
+    let data = own_snapshot(&req).await?;
+    let queue = &data.play_queue;
+    let current_index = visible_current_index(&req.view, queue);
+    payload(PlayQueueByIndexPayload {
+        play_queue: PlayQueueByIndexWire {
+            current_index,
+            // The position belongs to the saved current; without a
+            // visible current there is nothing to pair it with.
+            position: current_index.map(|_| queue.position_ms),
+            username: name,
+            changed: iso_ms(queue.changed_ms),
+            changed_by: queue.changed_by.clone(),
+            entries: queue_children(&req.view, queue, &data),
+        },
+    })
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct BookmarkWire {
+    entry: Child,
+    position: i64,
+    username: String,
+    comment: String,
+    created: Option<String>,
+    changed: Option<String>,
+}
+
+#[derive(Serialize)]
+struct BookmarksPayload {
+    bookmarks: BookmarksBody,
+}
+
+#[derive(Serialize)]
+struct BookmarksBody {
+    #[serde(rename = "bookmark", skip_serializing_if = "Vec::is_empty")]
+    bookmarks: Vec<BookmarkWire>,
+}
+
+pub async fn get_bookmarks(req: SubsonicRequest) -> SubsonicResult<Value> {
+    let name = username(&req)?;
+    let data = own_snapshot(&req).await?;
+    let mut bookmarks: Vec<(&String, &BookmarkData)> = data.bookmarks.iter().collect();
+    bookmarks.sort_by(|a, b| a.1.created_ms.cmp(&b.1.created_ms).then_with(|| a.0.cmp(b.0)));
+    let mut wires = Vec::new();
+    for (id, bookmark) in bookmarks {
+        let Some(track) = req.view.track_by_id(id.as_str()) else { continue };
+        let mut entry = track_child_view(&req.view, track, Some(&track_annotations(&data, track)));
+        entry.bookmark_position = Some(bookmark.position_ms);
+        wires.push(BookmarkWire {
+            entry,
+            position: bookmark.position_ms,
+            username: name.clone(),
+            comment: bookmark.comment.clone(),
+            created: iso_ms(bookmark.created_ms),
+            changed: iso_ms(bookmark.changed_ms),
+        });
+    }
+    payload(BookmarksPayload { bookmarks: BookmarksBody { bookmarks: wires } })
+}
+
+pub async fn create_bookmark(req: SubsonicRequest) -> SubsonicResult<Value> {
+    let id = required_param(&req, "id")?.to_string();
+    let raw = required_param(&req, "position")?;
+    let position_ms: i64 = raw
+        .parse()
+        .map_err(|_| SubsonicError::generic(format!("invalid parameter 'position': expected integer, got '{raw}'")))?;
+    if position_ms < 0 {
+        return Err(SubsonicError::generic("position must not be negative".to_string()));
+    }
+    let comment = req.params.get("comment").unwrap_or_default().to_string();
+    ensure_comment_len(&comment).map_err(store_error)?;
+    if !req.view.track_visible(&id) {
+        return Err(SubsonicError::not_found());
+    }
+    let epoch = auth_epoch(&req)?;
+    let key = auth_key(&req)?;
+    let now = now_ms();
+    req.state
+        .subsonic_users
+        .update_if_epoch(&key, epoch, |data| {
+            if !data.bookmarks.contains_key(&id) {
+                ensure_bookmark_room(data.bookmarks.len())?;
+            }
+            let bookmark = data.bookmarks.entry(id.clone()).or_insert(BookmarkData {
+                position_ms,
+                comment: comment.clone(),
+                created_ms: now,
+                changed_ms: now,
+            });
+            bookmark.position_ms = position_ms;
+            bookmark.comment.clone_from(&comment);
+            bookmark.changed_ms = now;
+            Ok(())
+        })
+        .await
+        .map_err(store_error)?;
+    Ok(empty_value())
+}
+
+pub async fn delete_bookmark(req: SubsonicRequest) -> SubsonicResult<Value> {
+    let id = required_param(&req, "id")?.to_string();
+    // Unknown and invisible ids answer the same way. Only a visible
+    // track loses its bookmark, so hiding never deletes one.
+    if !req.view.track_visible(&id) {
+        return Ok(empty_value());
+    }
+    let epoch = auth_epoch(&req)?;
+    let key = auth_key(&req)?;
+    req.state
+        .subsonic_users
+        .update_if_epoch(&key, epoch, |data| {
+            data.bookmarks.remove(&id);
+            Ok(())
+        })
+        .await
+        .map_err(store_error)?;
+    Ok(empty_value())
+}

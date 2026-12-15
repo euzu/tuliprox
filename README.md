@@ -523,6 +523,9 @@ or CLI when manual control is needed.
 - Episode artwork/background integration
 - Publish local content through the same Xtream, M3U, and STRM outputs as provider content
 - Rebuild selected targets automatically after successful library rescans
+- Subsonic/OpenSubsonic music API under `/rest` for music clients (Symfonium, Feishin, Tempo, Amperfy, and others)
+over a `content_type: music` scan directory, with transcoding, cover art, lyrics, per-user playlists and stars, and
+optional ListenBrainz/Last.fm scrobbling ([Music API](docs/src/configuration/music-api.md))
 
 **Benefit:** local files and provider content can live in one catalog instead of separate client libraries and workflows.
 

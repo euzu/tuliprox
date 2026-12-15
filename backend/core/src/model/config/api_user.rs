@@ -8,7 +8,7 @@ use shared::{
         permission::{Permission, PermissionSet},
         Claims, ClusterFlags, NetworkAccessDto, PlayerFeaturesDto, PlayerRecordingLevel, ProxyType,
         ProxyUserCredentialsDto, ProxyUserStatus, RoleSet, SignInDenyReason, TargetUserDto, UserId, XtreamCluster,
-        CURRENT_PERMISSION_SCHEMA_VERSION,
+        CURRENT_PERMISSION_SCHEMA_VERSION, MUSIC_STATE_KEY_PREFIX,
     },
 };
 use std::{collections::HashMap, sync::Arc};
@@ -128,6 +128,8 @@ pub struct PlayerFeatures {
     pub api_enabled: Option<bool>,
     /// Whether the user may create private recordings and private rules.
     pub private_recordings: bool,
+    /// Whether the user may use the music API.
+    pub music: bool,
 }
 
 impl Default for PlayerFeatures {
@@ -147,6 +149,7 @@ impl Default for PlayerFeatures {
             sync: false,
             api_enabled: None,
             private_recordings: true,
+            music: false,
         }
     }
 }
@@ -237,6 +240,67 @@ pub struct ProxyUserCredentials {
     pub player_features: PlayerFeatures,
     /// Raw configured player features before plan resolution.
     pub raw_player_features: Option<PlayerFeaturesDto>,
+    /// Optional music-only password. When set, the music API accepts
+    /// only it; it never grants IPTV access.
+    pub subsonic_password: Option<String>,
+    /// Stable per-account id that keys the music user state. An
+    /// account without one has no music state access.
+    pub music_id: Option<String>,
+}
+
+/// Trims a music password; a blank value counts as unset everywhere,
+/// including values that arrive below the DTO prepare step.
+fn normalize_subsonic_password(value: Option<&String>) -> Option<String> {
+    value.map(|raw| raw.as_str().trim()).filter(|trimmed| !trimmed.is_empty()).map(str::to_string)
+}
+
+/// Trims a music id; a blank value counts as unset.
+fn normalize_music_id(value: Option<&String>) -> Option<String> { normalize_subsonic_password(value) }
+
+/// The music state key of one account: the namespaced music id.
+/// An account without a music id has no key and no music state access.
+pub fn music_state_key_for(music_id: Option<&str>) -> Option<String> {
+    music_id.map(str::trim).filter(|trimmed| !trimmed.is_empty()).map(|id| format!("{MUSIC_STATE_KEY_PREFIX}{id}"))
+}
+
+/// A fresh stable music id for one account: 128 random bits as
+/// lowercase hex. API creates and the startup id migration share
+/// this generator, so both hand out indistinguishable ids.
+pub fn generate_music_id() -> String {
+    use rand::RngExt as _;
+    let mut secret = [0u8; 16];
+    rand::rng().fill(&mut secret);
+    hex_encode(&secret)
+}
+
+/// The file stem of one music state key: the hex blake3 hash of
+/// the complete key.
+pub fn music_state_stem(key: &str) -> String { hex_encode(blake3::hash(key.as_bytes()).as_bytes()) }
+
+fn hex_encode(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut encoded = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        encoded.push(HEX[(byte >> 4) as usize] as char);
+        encoded.push(HEX[(byte & 0x0f) as usize] as char);
+    }
+    encoded
+}
+
+/// Music state keys that more than one account maps to, each with
+/// the usernames behind it in encounter order. Only accounts with a
+/// music id have a key, so only a duplicated id collides here.
+pub fn duplicate_music_state_keys(target_users: &[TargetUser]) -> HashMap<String, Vec<String>> {
+    let mut by_key: HashMap<String, Vec<String>> = HashMap::new();
+    for target_user in target_users {
+        for user in &target_user.credentials {
+            if let Some(key) = user.music_state_key() {
+                by_key.entry(key).or_default().push(user.username.clone());
+            }
+        }
+    }
+    by_key.retain(|_, usernames| usernames.len() > 1);
+    by_key
 }
 
 macros::from_impl!(ProxyUserCredentials);
@@ -277,6 +341,8 @@ impl From<&ProxyUserCredentialsDto> for ProxyUserCredentials {
             t_has_invalid_filter: false,
             player_features: PlayerFeatures::default(),
             raw_player_features: dto.player_features.clone(),
+            subsonic_password: normalize_subsonic_password(dto.subsonic_password.as_ref()),
+            music_id: normalize_music_id(dto.music_id.as_ref()),
         }
     }
 }
@@ -306,6 +372,8 @@ impl From<&ProxyUserCredentials> for ProxyUserCredentialsDto {
             plan: instance.plan.clone(),
             filter: instance.filter.clone(),
             player_features: instance.raw_player_features.clone(),
+            subsonic_password: normalize_subsonic_password(instance.subsonic_password.as_ref()),
+            music_id: normalize_music_id(instance.music_id.as_ref()),
         }
     }
 }
@@ -346,6 +414,7 @@ fn resolve_player_features(
     let sync = pick!(sync).unwrap_or(default.sync);
     let api_enabled = pick!(api_enabled);
     let private_recordings = pick!(private_recordings).unwrap_or(default.private_recordings);
+    let music = pick!(music).unwrap_or(default.music);
 
     PlayerFeatures {
         source_switch,
@@ -362,6 +431,7 @@ fn resolve_player_features(
         sync,
         api_enabled,
         private_recordings,
+        music,
     }
 }
 
@@ -467,6 +537,14 @@ impl ProxyUserCredentials {
         self.username.eq(username) && crate::utils::constant_time_eq(self.password.as_bytes(), password.as_bytes())
     }
 
+    /// The trimmed music id, when this account carries one. A blank
+    /// stored value counts as unset.
+    pub fn normalized_music_id(&self) -> Option<String> { normalize_music_id(self.music_id.as_ref()) }
+
+    /// The key of this account's music state: the namespaced music
+    /// id, or none when the account carries no music id.
+    pub fn music_state_key(&self) -> Option<String> { music_state_key_for(self.music_id.as_deref()) }
+
     #[inline]
     pub fn has_permissions(&self, app_config: &AppConfig) -> bool {
         self.permission_denied_reason(app_config).is_none()
@@ -535,6 +613,9 @@ impl Drop for ProxyUserCredentials {
         if let Some(mut token) = self.token.take() {
             token.zeroize();
         }
+        if let Some(mut subsonic_password) = self.subsonic_password.take() {
+            subsonic_password.zeroize();
+        }
     }
 }
 
@@ -594,6 +675,88 @@ mod tests {
         ] {
             assert_eq!(SignInDenyReason::from(&deny), expected, "{deny:?}");
         }
+    }
+
+    #[test]
+    fn music_state_key_comes_from_the_id_only() {
+        let no_id_dto = ProxyUserCredentialsDto { username: "alice".to_string(), ..Default::default() };
+        let no_id = ProxyUserCredentials::from(&no_id_dto);
+        assert_eq!(no_id.music_state_key(), None);
+        assert_eq!(no_id.normalized_music_id(), None);
+
+        let with_id_dto = ProxyUserCredentialsDto {
+            username: "alice".to_string(),
+            music_id: Some("  abc123  ".to_string()),
+            ..Default::default()
+        };
+        let with_id = ProxyUserCredentials::from(&with_id_dto);
+        assert_eq!(with_id.normalized_music_id().as_deref(), Some("abc123"));
+        assert_eq!(with_id.music_state_key().as_deref(), Some("music:abc123"));
+
+        let blank_dto = ProxyUserCredentialsDto {
+            username: "bob".to_string(),
+            music_id: Some("   ".to_string()),
+            ..Default::default()
+        };
+        let blank = ProxyUserCredentials::from(&blank_dto);
+        assert_eq!(blank.music_state_key(), None);
+
+        assert_eq!(music_state_key_for(Some("id-1")).as_deref(), Some("music:id-1"));
+        assert_eq!(music_state_key_for(Some("  id-1  ")).as_deref(), Some("music:id-1"));
+        assert_eq!(music_state_key_for(None), None);
+        assert_eq!(music_state_key_for(Some("   ")), None);
+
+        let dto = ProxyUserCredentialsDto::from(&with_id);
+        assert_eq!(dto.music_id.as_deref(), Some("abc123"));
+        let back = ProxyUserCredentials::from(&dto);
+        assert_eq!(back.music_state_key().as_deref(), Some("music:abc123"));
+    }
+
+    #[test]
+    fn generated_music_ids_are_128_bit_lowercase_hex_and_unique() {
+        let first = super::generate_music_id();
+        let second = super::generate_music_id();
+        assert_eq!(first.len(), 32);
+        assert!(first.chars().all(|ch| ch.is_ascii_hexdigit() && !ch.is_ascii_uppercase()), "{first}");
+        assert_ne!(first, second);
+    }
+
+    #[test]
+    fn music_state_stem_is_the_blake3_hex_of_the_complete_key() {
+        // The hash input is the complete effective key, prefix included.
+        use std::fmt::Write as _;
+        let mut expected = String::new();
+        for byte in blake3::hash(b"music:abc123").as_bytes() {
+            let _ = write!(expected, "{byte:02x}");
+        }
+        assert_eq!(super::music_state_stem("music:abc123"), expected);
+        assert_eq!(super::music_state_stem("music:abc123").len(), 64);
+        assert_ne!(super::music_state_stem("music:abc123"), super::music_state_stem("abc123"));
+    }
+
+    #[test]
+    fn duplicate_music_state_keys_find_duplicated_ids_only() {
+        let make = |username: &str, music_id: Option<&str>| {
+            let dto = ProxyUserCredentialsDto {
+                username: username.to_string(),
+                music_id: music_id.map(str::to_string),
+                ..Default::default()
+            };
+            Arc::new(ProxyUserCredentials::from(&dto))
+        };
+        let users = vec![TargetUser {
+            target: "main".to_string(),
+            credentials: vec![
+                make("alice", Some("shared")),
+                make("mallory", Some(" shared ")),
+                make("music:shared", None),
+                make("bob", Some("bob-id")),
+                make("carol", None),
+            ],
+        }];
+        let duplicates = super::duplicate_music_state_keys(&users);
+        assert_eq!(duplicates.len(), 1, "{duplicates:?}");
+        assert_eq!(duplicates["music:shared"], vec!["alice".to_string(), "mallory".to_string()]);
     }
 
     #[test]
@@ -682,6 +845,7 @@ mod tests {
                 sync: Some(false),
                 api_enabled: None,
                 private_recordings: Some(true),
+                music: None,
             }),
             ..Default::default()
         };
@@ -707,6 +871,7 @@ mod tests {
                 sync: Some(true),
                 api_enabled: None,
                 private_recordings: Some(true),
+                music: None,
             }),
             ..Default::default()
         };
@@ -729,6 +894,7 @@ mod tests {
                 sync: true,
                 api_enabled: None,
                 private_recordings: true,
+                music: false,
             }
         );
     }
@@ -752,6 +918,7 @@ mod tests {
                 sync: Some(true),
                 api_enabled: None,
                 private_recordings: Some(true),
+                music: None,
             }),
             ..Default::default()
         };
@@ -784,6 +951,7 @@ mod tests {
                 sync: true,
                 api_enabled: None,
                 private_recordings: true,
+                music: false,
             }
         );
     }
@@ -820,6 +988,7 @@ mod tests {
                 sync: false,
                 api_enabled: None,
                 private_recordings: true,
+                music: false,
             }
         );
         assert_eq!(user.player_features, PlayerFeatures::default());
@@ -1098,5 +1267,99 @@ mod tests {
         });
         user.resolve_plan(&plans);
         assert!(!user.player_features.private_recordings, "user false overrides an unset plan");
+    }
+
+    #[test]
+    fn player_features_music_defaults_off_and_inherits_plan() {
+        assert!(!PlayerFeatures::default().music);
+
+        let plan_dto = UserPlanDto {
+            name: "plan_music".to_string(),
+            player_features: Some(PlayerFeaturesDto { music: Some(true), ..Default::default() }),
+            ..Default::default()
+        };
+        let mut plans = HashMap::new();
+        plans.insert("plan_music".to_string(), Arc::new(UserPlan::from(&plan_dto)));
+
+        let mut inheriting = ProxyUserCredentials::from(&ProxyUserCredentialsDto {
+            username: "u_music_inherit".to_string(),
+            password: "p".to_string(),
+            plan: Some("plan_music".to_string()),
+            ..Default::default()
+        });
+        inheriting.resolve_plan(&plans);
+        assert!(inheriting.player_features.music);
+
+        let mut overriding = ProxyUserCredentials::from(&ProxyUserCredentialsDto {
+            username: "u_music_override".to_string(),
+            password: "p".to_string(),
+            plan: Some("plan_music".to_string()),
+            player_features: Some(PlayerFeaturesDto { music: Some(false), ..Default::default() }),
+            ..Default::default()
+        });
+        overriding.resolve_plan(&plans);
+        assert!(!overriding.player_features.music);
+
+        let mut plain = ProxyUserCredentials::from(&ProxyUserCredentialsDto {
+            username: "u_music_plain".to_string(),
+            password: "p".to_string(),
+            ..Default::default()
+        });
+        plain.resolve_plan(&HashMap::new());
+        assert!(!plain.player_features.music);
+    }
+
+    #[test]
+    fn subsonic_password_round_trips_through_domain() {
+        let dto = ProxyUserCredentialsDto {
+            username: "u_key".to_string(),
+            password: "p".to_string(),
+            subsonic_password: Some("pass-123".to_string()),
+            ..Default::default()
+        };
+        let domain = ProxyUserCredentials::from(&dto);
+        assert_eq!(domain.subsonic_password.as_deref(), Some("pass-123"));
+        let back = ProxyUserCredentialsDto::from(&domain);
+        assert_eq!(back.subsonic_password.as_deref(), Some("pass-123"));
+    }
+
+    #[test]
+    fn domain_conversion_trims_subsonic_password_and_maps_blank_to_none() {
+        for (raw, expected) in [("  pass-123  ", Some("pass-123")), ("   ", None), ("", None)] {
+            let dto = ProxyUserCredentialsDto {
+                username: "u_key".to_string(),
+                password: "p".to_string(),
+                subsonic_password: Some(raw.to_string()),
+                ..Default::default()
+            };
+            let domain = ProxyUserCredentials::from(&dto);
+            assert_eq!(domain.subsonic_password.as_deref(), expected, "dto value {raw:?}");
+        }
+        let mut domain = ProxyUserCredentials::from(&ProxyUserCredentialsDto {
+            username: "u_key".to_string(),
+            password: "p".to_string(),
+            ..Default::default()
+        });
+        domain.subsonic_password = Some("   ".to_string());
+        assert_eq!(ProxyUserCredentialsDto::from(&domain).subsonic_password, None);
+        domain.subsonic_password = Some("  pass-123  ".to_string());
+        assert_eq!(ProxyUserCredentialsDto::from(&domain).subsonic_password.as_deref(), Some("pass-123"));
+    }
+
+    #[test]
+    fn drop_clears_the_music_password_like_the_token() {
+        let mut credentials = std::mem::ManuallyDrop::new(ProxyUserCredentials::from(&ProxyUserCredentialsDto {
+            username: "u_key".to_string(),
+            password: "p".to_string(),
+            token: Some("tok-123".to_string()),
+            subsonic_password: Some("pass-123".to_string()),
+            ..Default::default()
+        }));
+        // SAFETY: the ManuallyDrop wrapper keeps the allocation alive and
+        // stops a second drop; the fields under test are left as None by
+        // the drop implementation.
+        unsafe { std::ptr::drop_in_place(&raw mut *credentials) };
+        assert_eq!(credentials.token, None);
+        assert_eq!(credentials.subsonic_password, None, "drop must clear the music password");
     }
 }

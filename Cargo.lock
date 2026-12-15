@@ -2825,6 +2825,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8863b587001c1b9a8a4e36008cebc6b3612cb1226fe2de94858e06092687b608"
 
 [[package]]
+name = "md-5"
+version = "0.11.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "69b6441f590336821bb897fb28fc622898ccceb1d6cea3fde5ea86b090c4de98"
+dependencies = [
+ "cfg-if",
+ "digest 0.11.3",
+]
+
+[[package]]
 name = "memchr"
 version = "2.8.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5182,6 +5192,7 @@ dependencies = [
  "env_logger",
  "fastrand 2.5.0",
  "futures",
+ "hex",
  "http-body-util",
  "hyper",
  "hyper-util",
@@ -5191,6 +5202,7 @@ dependencies = [
  "log",
  "lol_html",
  "lru",
+ "md-5",
  "mime",
  "mime_guess",
  "notify",
@@ -5240,6 +5252,7 @@ dependencies = [
  "tuliprox-repository",
  "tuliprox-session",
  "url",
+ "uuid",
  "vergen",
  "windows-sys 0.61.2",
 ]
@@ -5493,6 +5506,7 @@ dependencies = [
 name = "tuliprox-library"
 version = "3.3.240"
 dependencies = [
+ "arc-swap",
  "blake3",
  "bytes",
  "chrono",

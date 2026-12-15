@@ -363,6 +363,8 @@ pub fn PlansView() -> Html {
 
     let handle_sync_change = make_feature_toggle_handler(&dialog_form, |f, val| f.sync = val);
 
+    let handle_music_change = make_feature_toggle_handler(&dialog_form, |f, val| f.music = val);
+
     let handle_private_recordings_change =
         make_feature_toggle_handler_with_default(&dialog_form, true, |f, val| f.private_recordings = val);
 
@@ -689,6 +691,14 @@ pub fn PlansView() -> Html {
                                 <ToggleSwitch
                                     value={dialog_form.player_features.as_ref().and_then(|f| f.sync).unwrap_or(false)}
                                     on_change={handle_sync_change.clone()}
+                                />
+                            }
+                        }) }
+                        { config_field_child!(translate.t("LABEL.MUSIC"), "USER_PLAN.MUSIC", {
+                            html! {
+                                <ToggleSwitch
+                                    value={dialog_form.player_features.as_ref().and_then(|f| f.music).unwrap_or(false)}
+                                    on_change={handle_music_change.clone()}
                                 />
                             }
                         }) }

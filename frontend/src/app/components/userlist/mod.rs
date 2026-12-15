@@ -5,6 +5,7 @@ mod page;
 mod proxy_type_input;
 mod proxy_type_view;
 mod proxy_user_credentials_form;
+mod scrobbling_dialog;
 mod user_status;
 mod user_table;
 mod userlist_view;

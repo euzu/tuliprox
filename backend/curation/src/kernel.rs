@@ -101,6 +101,8 @@ pub enum CurationRunOutcome {
 impl CurationMediaKind {
     const fn from_playlist_item_type(item_type: PlaylistItemType) -> Option<Self> {
         match item_type {
+            // LocalAudio counts as video for output clustering, but it is
+            // music: curation matches movies and series only.
             PlaylistItemType::Video | PlaylistItemType::LocalVideo => Some(Self::Movie),
             PlaylistItemType::SeriesInfo | PlaylistItemType::LocalSeriesInfo => Some(Self::Series),
             _ => None,
@@ -134,7 +136,9 @@ impl CurationMediaScope {
 
     fn includes_playlist_item(self, item_type: PlaylistItemType) -> bool {
         match self {
-            Self::Movies => item_type.is_video(),
+            // Music tracks never enter movie curation, although
+            // `is_video()` includes them for the VOD cluster.
+            Self::Movies => item_type.is_video() && !item_type.is_audio(),
             Self::Series => item_type.is_series_info(),
             Self::Both => matches!(
                 item_type,
@@ -568,6 +572,22 @@ mod tests {
         EpisodeStreamProperties, PlaylistItemHeader, SeriesStreamProperties, StreamProperties, VideoStreamProperties,
         VirtualId,
     };
+
+    #[test]
+    fn local_audio_never_enters_movie_curation() {
+        use shared::model::PlaylistItemType;
+
+        assert_eq!(CurationMediaKind::from_playlist_item_type(PlaylistItemType::LocalAudio), None);
+        assert_eq!(
+            CurationMediaKind::from_playlist_item_type(PlaylistItemType::LocalVideo),
+            Some(CurationMediaKind::Movie)
+        );
+        for scope in [CurationMediaScope::Movies, CurationMediaScope::Series, CurationMediaScope::Both] {
+            assert!(!scope.includes_playlist_item(PlaylistItemType::LocalAudio), "{scope:?}");
+        }
+        assert!(CurationMediaScope::Movies.includes_playlist_item(PlaylistItemType::LocalVideo));
+        assert!(CurationMediaScope::Movies.includes_playlist_item(PlaylistItemType::Video));
+    }
 
     #[test]
     fn title_normalization_and_year_extraction_preserve_existing_rules() {

@@ -51,6 +51,7 @@ pub fn uses_direct_body_idle_timeout(stream_channel: &StreamChannel) -> bool {
             PlaylistItemType::Video
                 | PlaylistItemType::Series
                 | PlaylistItemType::LocalVideo
+                | PlaylistItemType::LocalAudio
                 | PlaylistItemType::LocalSeries
         )
 }

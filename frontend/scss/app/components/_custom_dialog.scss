@@ -73,6 +73,50 @@
     padding: var(--dialog-padding);
     border-radius: var(--border-radius);
   }
+
+  &.tp__scrobbling-dialog {
+    min-width: min(size.$confirm-dialog-min-width, 90vw);
+    max-width: min(size.$content-dialog-max-width, 90vw);
+    max-height: 80vh;
+    box-sizing: border-box;
+    padding: var(--padding-default);
+    gap: var(--gap-large);
+    border-radius: var(--border-radius);
+  }
+}
+
+.tp__scrobbling-dialog {
+  &__body {
+    display: flex;
+    flex-direction: column;
+    gap: var(--gap-large);
+    overflow-y: auto;
+  }
+
+  &__section {
+    display: flex;
+    flex-direction: column;
+    gap: var(--gap-small);
+
+    h3 {
+      margin: 0;
+      font-size: var(--font-size-md);
+      color: var(--text-color);
+    }
+  }
+
+  &__actions {
+    display: flex;
+    justify-content: flex-end;
+    gap: var(--gap-default);
+    margin-top: var(--gap-small);
+  }
+
+  &__note {
+    font-size: var(--font-size-sm);
+    color: var(--modest-text-color);
+    margin: var(--gap-small) 0 0;
+  }
 }
 
 /* Animation for dialog appearance */

@@ -44,6 +44,8 @@ pub struct InputProps {
     pub max_length: Option<u32>,
     #[prop_or_default]
     pub readonly: bool,
+    #[prop_or_default]
+    pub disabled: bool,
 }
 
 #[component]
@@ -75,8 +77,9 @@ pub fn Input(props: &InputProps) -> Html {
     let handle_oninput = {
         let ontext_clone = props.on_change.clone();
         let readonly = props.readonly;
+        let disabled = props.disabled;
         Callback::from(move |event: InputEvent| {
-            if readonly {
+            if readonly || disabled {
                 return;
             }
             if let Some(input) = event.target_dyn_into::<web_sys::HtmlInputElement>() {
@@ -109,7 +112,7 @@ pub fn Input(props: &InputProps) -> Html {
                 placeholder={props.placeholder.clone()}
                 required={props.required}
                 readonly={props.readonly}
-                disabled={props.readonly && props.input_type.as_deref() == Some("color")}
+                disabled={props.disabled || (props.readonly && props.input_type.as_deref() == Some("color"))}
                 aria-label={aria_label}
                 aria-required={props.required.then(|| "true".to_string())}
                 aria-invalid={props.error.as_ref().map(|_| "true".to_string())}

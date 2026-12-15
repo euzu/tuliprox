@@ -40,6 +40,8 @@ pub(in crate::api) mod recording_api;
 pub(in crate::api) mod recording_media_api;
 pub(in crate::api) mod stream_failover_api;
 mod stream_history_api;
+pub(in crate::api) mod subsonic_api;
+pub(in crate::api) mod subsonic_scrobbling_api;
 pub(in crate::api) mod target_bouquet_api;
 mod user_api;
 pub(in crate::api) mod v1_api;

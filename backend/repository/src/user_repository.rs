@@ -50,6 +50,15 @@ pub(crate) struct StoredProxyUserCredentials {
     pub filter: Option<String>,
     #[serde(default, with = "named_player_features")]
     pub player_features: Option<shared::model::PlayerFeaturesDto>,
+    // Appended last: MessagePack encodes fields positionally, so the
+    // trailing slot stays readable for rows written before this field.
+    // No skip attribute: a skipped field would shift the array length.
+    #[serde(default)]
+    pub subsonic_password: Option<String>,
+    // Appended last for the same reason: rows written before this
+    // field decode with a missing trailing slot as None.
+    #[serde(default)]
+    pub music_id: Option<String>,
 }
 
 /// Stores `player_features` as a keyed map instead of a positional `MessagePack` array.
@@ -73,6 +82,15 @@ pub(crate) mod named_player_features {
             .map_err(serde::de::Error::custom)
     }
 }
+
+/// Trims a music password; a blank value counts as unset, so a stored
+/// blank can never act as a secret below the DTO layer.
+fn normalize_subsonic_password(value: Option<&String>) -> Option<String> {
+    value.map(|raw| raw.as_str().trim()).filter(|trimmed| !trimmed.is_empty()).map(str::to_string)
+}
+
+/// Trims a music id; a blank value counts as unset.
+fn normalize_music_id(value: Option<&String>) -> Option<String> { normalize_subsonic_password(value) }
 
 impl StoredProxyUserCredentials {
     fn from(proxy: &ProxyUserCredentials, target_name: &str) -> Self {
@@ -100,6 +118,8 @@ impl StoredProxyUserCredentials {
             plan: proxy.plan.clone(),
             filter: proxy.filter.clone(),
             player_features: proxy.raw_player_features.clone(),
+            subsonic_password: normalize_subsonic_password(proxy.subsonic_password.as_ref()),
+            music_id: normalize_music_id(proxy.music_id.as_ref()),
         }
     }
 
@@ -142,6 +162,8 @@ impl StoredProxyUserCredentials {
             t_has_invalid_filter: false,
             player_features: tuliprox_core::model::PlayerFeatures::default(),
             raw_player_features: stored.player_features.clone(),
+            subsonic_password: normalize_subsonic_password(stored.subsonic_password.as_ref()),
+            music_id: normalize_music_id(stored.music_id.as_ref()),
         }
     }
 }
@@ -183,7 +205,17 @@ fn add_target_user_to_user_tree(
 ) {
     for target_user in target_users {
         for user in &target_user.credentials {
-            let store_user: StoredProxyUserCredentials = StoredProxyUserCredentials::from(user, &target_user.target);
+            let mut store_user: StoredProxyUserCredentials =
+                StoredProxyUserCredentials::from(user, &target_user.target);
+            // A row without a music id never overwrites a stored id:
+            // the startup merge keeps the identity already in the tree.
+            if normalize_music_id(store_user.music_id.as_ref()).is_none() {
+                let existing_id =
+                    user_tree.query(&user.username).and_then(|stored| normalize_music_id(stored.music_id.as_ref()));
+                if let Some(music_id) = existing_id {
+                    store_user.music_id = Some(music_id);
+                }
+            }
             user_tree.insert(user.username.clone(), store_user);
         }
     }
@@ -262,6 +294,49 @@ pub async fn store_api_user(cfg: &AppConfig, target_users: &[TargetUser]) -> Res
     })
     .await
     .map_err(|err| Error::other(format!("Failed to store user db: {err}")))?;
+    drop(write_lock);
+    result
+}
+
+/// Sets `music_id` only on stored rows that have none, matched by
+/// target and username. Every other field and row stays untouched,
+/// and a row that already carries an id keeps it. Returns the final
+/// `(target, username, music_id)` for each assignment whose row
+/// exists; assignments without a stored row come back missing.
+pub async fn set_missing_music_ids(
+    cfg: &AppConfig,
+    assignments: &[(String, String, String)],
+) -> Result<Vec<(String, String, String)>, Error> {
+    let path = get_api_user_db_path(cfg);
+    let write_lock = cfg.file_locks.write_lock(&path).await;
+    let cfg_for_open = cfg.clone();
+    let assignments = assignments.to_vec();
+    let result = task::spawn_blocking(move || -> Result<Vec<(String, String, String)>, Error> {
+        let mut repository = open_api_user_repository(&cfg_for_open)?;
+        let mut entries = repository.load()?;
+        let wanted: HashMap<(&str, &str), &str> = assignments
+            .iter()
+            .map(|(target, username, music_id)| ((target.as_str(), username.as_str()), music_id.as_str()))
+            .collect();
+        let mut applied: Vec<(String, String, String)> = Vec::new();
+        let mut changed = false;
+        for (username, stored) in &mut entries {
+            let Some(music_id) = wanted.get(&(stored.target.as_str(), username.as_str())) else { continue };
+            if let Some(existing) = normalize_music_id(stored.music_id.as_ref()) {
+                applied.push((stored.target.clone(), username.clone(), existing));
+            } else {
+                stored.music_id = Some((*music_id).to_string());
+                applied.push((stored.target.clone(), username.clone(), (*music_id).to_string()));
+                changed = true;
+            }
+        }
+        if changed {
+            repository.commit(entries)?;
+        }
+        Ok(applied)
+    })
+    .await
+    .map_err(|err| Error::other(format!("Failed to set music ids: {err}")))?;
     drop(write_lock);
     result
 }
@@ -701,7 +776,242 @@ mod tests {
             t_has_invalid_filter: false,
             player_features: tuliprox_core::model::PlayerFeatures::default(),
             raw_player_features: None,
+            subsonic_password: None,
+            music_id: None,
         }
+    }
+
+    #[test]
+    fn stored_credentials_round_trip_subsonic_password_positionally() {
+        let mut credential = make_test_credential("keyuser", ProxyUserStatus::Active);
+        credential.subsonic_password = Some("pass-123".to_string());
+        credential.music_id = Some("id-123".to_string());
+        let stored = StoredProxyUserCredentials::from(&credential, "target_a");
+        assert_eq!(stored.subsonic_password.as_deref(), Some("pass-123"));
+        assert_eq!(stored.music_id.as_deref(), Some("id-123"));
+
+        let encoded = rmp_serde::to_vec(&stored).expect("encode stored credentials");
+        let decoded: StoredProxyUserCredentials = rmp_serde::from_slice(&encoded).expect("decode stored credentials");
+        assert_eq!(decoded.username, "keyuser");
+        assert_eq!(decoded.subsonic_password.as_deref(), Some("pass-123"));
+        assert_eq!(decoded.music_id.as_deref(), Some("id-123"));
+
+        let restored = StoredProxyUserCredentials::to(&decoded);
+        assert_eq!(restored.subsonic_password.as_deref(), Some("pass-123"));
+        assert_eq!(restored.music_id.as_deref(), Some("id-123"));
+    }
+
+    #[test]
+    fn stored_credentials_decode_row_without_music_id() {
+        #[derive(serde::Serialize)]
+        struct LegacyStoredProxyUserCredentials {
+            target: String,
+            username: String,
+            password: String,
+            token: Option<String>,
+            proxy: ProxyType,
+            server: Option<String>,
+            epg_timeshift: Option<String>,
+            epg_request_timeshift: Option<String>,
+            created_at: Option<i64>,
+            exp_date: Option<i64>,
+            max_connections: Option<u32>,
+            status: Option<ProxyUserStatus>,
+            output_clusters: ClusterFlags,
+            ui_enabled: bool,
+            comment: Option<String>,
+            priority: Option<i8>,
+            soft_connections: Option<u16>,
+            soft_priority: Option<i8>,
+            #[serde(default)]
+            network_access: Option<shared::model::NetworkAccessDto>,
+            #[serde(default)]
+            plan: Option<String>,
+            #[serde(default)]
+            filter: Option<String>,
+            #[serde(default, with = "crate::user_repository::named_player_features")]
+            player_features: Option<shared::model::PlayerFeaturesDto>,
+            subsonic_password: Option<String>,
+        }
+
+        let legacy = LegacyStoredProxyUserCredentials {
+            target: "target_a".to_string(),
+            username: "alice".to_string(),
+            password: "secret".to_string(),
+            token: None,
+            proxy: ProxyType::Reverse(None),
+            server: None,
+            epg_timeshift: None,
+            epg_request_timeshift: None,
+            created_at: None,
+            exp_date: None,
+            max_connections: Some(3),
+            status: Some(ProxyUserStatus::Active),
+            output_clusters: ClusterFlags::all(),
+            ui_enabled: true,
+            comment: None,
+            priority: None,
+            soft_connections: None,
+            soft_priority: None,
+            network_access: None,
+            plan: Some("premium".to_string()),
+            filter: None,
+            player_features: None,
+            subsonic_password: Some("pass-123".to_string()),
+        };
+
+        let encoded = rmp_serde::to_vec(&legacy).expect("encode legacy row");
+        let decoded: StoredProxyUserCredentials =
+            rmp_serde::from_slice(&encoded).expect("decode legacy row without music_id");
+        assert_eq!(decoded.music_id, None, "missing trailing field decodes as None");
+        assert_eq!(decoded.subsonic_password.as_deref(), Some("pass-123"));
+        assert_eq!(decoded.username, "alice");
+        assert_eq!(decoded.plan.as_deref(), Some("premium"));
+
+        let restored = StoredProxyUserCredentials::to(&decoded);
+        assert_eq!(restored.music_id, None);
+        assert_eq!(restored.subsonic_password.as_deref(), Some("pass-123"));
+    }
+
+    #[tokio::test]
+    async fn set_missing_music_ids_fills_only_blank_rows_and_keeps_other_fields() {
+        let dir = tempdir().expect("tempdir");
+        let paths = ConfigPaths { config_path: dir.path().to_string_lossy().into_owned(), ..empty_paths() };
+        let cfg = app_config_from(Config::default(), paths, None);
+        let mut alice = make_test_credential("alice", ProxyUserStatus::Active);
+        alice.password = "alicepass".to_string();
+        let mut bob = make_test_credential("bob", ProxyUserStatus::Active);
+        bob.password = "bobpass".to_string();
+        bob.music_id = Some("bob-id".to_string());
+        let users = vec![TargetUser { target: "main".to_string(), credentials: vec![Arc::new(alice), Arc::new(bob)] }];
+        store_api_user(&cfg, &users).await.expect("seed user db");
+
+        let assignments = vec![
+            ("main".to_string(), "alice".to_string(), "alice-new-id".to_string()),
+            ("main".to_string(), "bob".to_string(), "bob-other-id".to_string()),
+            ("main".to_string(), "missing".to_string(), "missing-id".to_string()),
+        ];
+        let mut applied = set_missing_music_ids(&cfg, &assignments).await.expect("set missing music ids");
+        applied.sort();
+        assert_eq!(
+            applied,
+            vec![
+                ("main".to_string(), "alice".to_string(), "alice-new-id".to_string()),
+                ("main".to_string(), "bob".to_string(), "bob-id".to_string()),
+            ],
+            "only existing rows come back, and a stored id wins over the assignment"
+        );
+
+        let stored = load_api_user(&cfg).await.expect("user db loads");
+        let stored_alice = stored
+            .iter()
+            .flat_map(|target| target.credentials.iter())
+            .find(|cred| cred.username == "alice")
+            .expect("alice in db");
+        assert_eq!(stored_alice.music_id.as_deref(), Some("alice-new-id"));
+        assert_eq!(stored_alice.password, "alicepass", "every other field stays untouched");
+        assert_eq!(stored_alice.token.as_deref(), Some("Test"), "every other field stays untouched");
+        let stored_bob = stored
+            .iter()
+            .flat_map(|target| target.credentials.iter())
+            .find(|cred| cred.username == "bob")
+            .expect("bob in db");
+        assert_eq!(stored_bob.music_id.as_deref(), Some("bob-id"), "a stored id is never overwritten");
+        assert_eq!(stored_bob.password, "bobpass");
+    }
+
+    #[test]
+    fn stored_conversions_trim_subsonic_password_and_map_blank_to_none() {
+        let mut credential = make_test_credential("keyuser", ProxyUserStatus::Active);
+        credential.subsonic_password = Some("  pass-123  ".to_string());
+        let stored = StoredProxyUserCredentials::from(&credential, "target_a");
+        assert_eq!(stored.subsonic_password.as_deref(), Some("pass-123"));
+        assert_eq!(StoredProxyUserCredentials::to(&stored).subsonic_password.as_deref(), Some("pass-123"));
+
+        let mut stored_blank = stored.clone();
+        stored_blank.subsonic_password = Some("   ".to_string());
+        assert_eq!(StoredProxyUserCredentials::to(&stored_blank).subsonic_password, None);
+
+        credential.subsonic_password = Some(String::new());
+        assert_eq!(StoredProxyUserCredentials::from(&credential, "target_a").subsonic_password, None);
+        credential.subsonic_password = Some("   ".to_string());
+        assert_eq!(StoredProxyUserCredentials::from(&credential, "target_a").subsonic_password, None);
+    }
+
+    #[test]
+    fn stored_credentials_decode_row_without_subsonic_password() {
+        #[derive(serde::Serialize)]
+        struct LegacyStoredProxyUserCredentials {
+            target: String,
+            username: String,
+            password: String,
+            token: Option<String>,
+            proxy: ProxyType,
+            server: Option<String>,
+            epg_timeshift: Option<String>,
+            epg_request_timeshift: Option<String>,
+            created_at: Option<i64>,
+            exp_date: Option<i64>,
+            max_connections: Option<u32>,
+            status: Option<ProxyUserStatus>,
+            output_clusters: ClusterFlags,
+            ui_enabled: bool,
+            comment: Option<String>,
+            priority: Option<i8>,
+            soft_connections: Option<u16>,
+            soft_priority: Option<i8>,
+            #[serde(default)]
+            network_access: Option<shared::model::NetworkAccessDto>,
+            #[serde(default)]
+            plan: Option<String>,
+            #[serde(default)]
+            filter: Option<String>,
+            #[serde(default, with = "crate::user_repository::named_player_features")]
+            player_features: Option<shared::model::PlayerFeaturesDto>,
+        }
+
+        let legacy = LegacyStoredProxyUserCredentials {
+            target: "target_a".to_string(),
+            username: "alice".to_string(),
+            password: "secret".to_string(),
+            token: Some("tok-1".to_string()),
+            proxy: ProxyType::Reverse(None),
+            server: Some("default".to_string()),
+            epg_timeshift: None,
+            epg_request_timeshift: None,
+            created_at: None,
+            exp_date: Some(1_672_705_545),
+            max_connections: Some(3),
+            status: Some(ProxyUserStatus::Active),
+            output_clusters: ClusterFlags::all(),
+            ui_enabled: true,
+            comment: Some("note".to_string()),
+            priority: Some(-2),
+            soft_connections: Some(2),
+            soft_priority: Some(-3),
+            network_access: None,
+            plan: Some("premium".to_string()),
+            filter: Some("filter-raw".to_string()),
+            player_features: Some(shared::model::PlayerFeaturesDto { api_enabled: Some(true), ..Default::default() }),
+        };
+
+        let encoded = rmp_serde::to_vec(&legacy).expect("encode legacy row");
+        let decoded: StoredProxyUserCredentials =
+            rmp_serde::from_slice(&encoded).expect("decode legacy row without subsonic_password");
+        assert_eq!(decoded.subsonic_password, None);
+        assert_eq!(decoded.music_id, None);
+        assert_eq!(decoded.target, "target_a");
+        assert_eq!(decoded.username, "alice");
+        assert_eq!(decoded.password, "secret");
+        assert_eq!(decoded.token.as_deref(), Some("tok-1"));
+        assert_eq!(decoded.plan.as_deref(), Some("premium"));
+        assert_eq!(decoded.filter.as_deref(), Some("filter-raw"));
+        assert_eq!(decoded.status, Some(ProxyUserStatus::Active));
+        assert_eq!(decoded.player_features.as_ref().and_then(|features| features.api_enabled), Some(true));
+
+        let restored = StoredProxyUserCredentials::to(&decoded);
+        assert_eq!(restored.username, "alice");
+        assert_eq!(restored.subsonic_password, None);
     }
 
     #[tokio::test]

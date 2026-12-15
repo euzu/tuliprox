@@ -1,10 +1,11 @@
 use crate::app::components::config::config_page::ConfigForm;
 use shared::{
-    defaults::is_default_supported_library_extensions,
+    defaults::{is_default_supported_audio_extensions, is_default_supported_vod_extensions},
     error::TuliproxError,
     model::{
-        ConfigDto, HdHomeRunConfigDto, JobsConfigDto, LibraryConfigDto, LibraryMetadataConfigDto,
-        LibraryPlaylistConfigDto, McpConfigDto, ThumbnailConfigDto, WebUiConfigDto,
+        default_listenbrainz_api_url, ConfigDto, HdHomeRunConfigDto, JobsConfigDto, LibraryConfigDto,
+        LibraryMetadataConfigDto, LibraryPlaylistConfigDto, McpConfigDto, SubsonicConfigDto, ThumbnailConfigDto,
+        WebUiConfigDto,
     },
 };
 
@@ -21,7 +22,10 @@ macro_rules! set_config_field {
 
 fn is_library_toggle_only_update(cfg: &LibraryConfigDto) -> bool {
     cfg.scan_directories.is_empty()
-        && (cfg.supported_extensions.is_empty() || is_default_supported_library_extensions(&cfg.supported_extensions))
+        && (cfg.supported_vod_extensions.is_empty()
+            || is_default_supported_vod_extensions(&cfg.supported_vod_extensions))
+        && (cfg.supported_audio_extensions.is_empty()
+            || is_default_supported_audio_extensions(&cfg.supported_audio_extensions))
         && cfg.metadata == LibraryMetadataConfigDto::default()
         && cfg.playlist == LibraryPlaylistConfigDto::default()
         && cfg.thumbnails == ThumbnailConfigDto::default()
@@ -38,6 +42,23 @@ fn update_hdhomerun_field(config: &mut ConfigDto, mut hdhr_cfg: HdHomeRunConfigD
 
 pub(crate) fn update_mcp_field(config: &mut ConfigDto, mcp_cfg: McpConfigDto) {
     config.mcp = if mcp_cfg == McpConfigDto::default() { None } else { Some(mcp_cfg) };
+}
+
+/// Stores the music API settings; a form left on every default is stored as absent.
+/// A blank `ListenBrainz` API URL falls back to the default, and the
+/// `Last.fm` key and secret are stored trimmed (blank counts as unset).
+pub(crate) fn update_subsonic_field(config: &mut ConfigDto, mut subsonic_cfg: SubsonicConfigDto) {
+    let listenbrainz = &mut subsonic_cfg.scrobbling.listenbrainz;
+    let api_url = listenbrainz.api_url.trim().to_string();
+    listenbrainz.api_url = if api_url.is_empty() { default_listenbrainz_api_url().to_string() } else { api_url };
+    let lastfm = &mut subsonic_cfg.scrobbling.lastfm;
+    for secret in [&mut lastfm.api_key, &mut lastfm.api_secret] {
+        if let Some(value) = secret.as_deref() {
+            let trimmed = value.trim().to_string();
+            *secret = if trimmed.is_empty() { None } else { Some(trimmed) };
+        }
+    }
+    config.subsonic = if subsonic_cfg.is_empty() { None } else { Some(subsonic_cfg) };
 }
 
 /// Stores the job queue settings; a form left on every default is stored as absent.
@@ -158,6 +179,7 @@ pub fn update_config(config: &mut ConfigDto, forms: Vec<ConfigForm>) {
             ConfigForm::IpCheck(_, mut ipcheck_cfg) => set_config_field!(config, ipcheck_cfg, ipcheck),
             ConfigForm::Mcp(_, mcp_cfg) => update_mcp_field(config, mcp_cfg),
             ConfigForm::Library(_, library_cfg) => update_library_field(config, library_cfg),
+            ConfigForm::Subsonic(_, subsonic_cfg) => update_subsonic_field(config, subsonic_cfg),
             ConfigForm::FailoverGroups(_, failover_groups_cfg) => {
                 config.failover_groups = (!failover_groups_cfg.is_default()).then_some(failover_groups_cfg);
             }
@@ -182,7 +204,7 @@ mod tests {
         HdHomeRunDeviceConfigDto, JobLaneConfigDto, JobsConfigDto, LibraryConfigDto, LibraryScanDirectoryDto,
         McpConfigDto, MessagingConfigDto, MetadataUpdateConfigDto, ProxyConfigDto, RecordingConfigDto,
         RecordingDiskConfigDto, RecordingNotificationConfigDto, RecordingQuotaConfigDto, RecordingRetentionConfigDto,
-        StreamInfoConfigDto, VideoConfigDto, WebAuthConfigDto, WebUiConfigDto,
+        StreamInfoConfigDto, SubsonicConfigDto, VideoConfigDto, WebAuthConfigDto, WebUiConfigDto,
     };
 
     #[test]
@@ -339,6 +361,28 @@ mod tests {
         assert!(result.is_err(), "a limit below the minimum must be rejected");
         let Err(error) = result else { return };
         assert!(error.to_string().contains("max_response_bytes"));
+    }
+
+    #[test]
+    fn update_config_subsonic_default_form_clears_block() {
+        let mut config = ConfigDto {
+            subsonic: Some(SubsonicConfigDto { enabled: true, ..SubsonicConfigDto::default() }),
+            ..ConfigDto::default()
+        };
+
+        update_config(&mut config, vec![ConfigForm::Subsonic(true, SubsonicConfigDto::default())]);
+
+        assert!(config.subsonic.is_none(), "a form left on the defaults must be stored as absent");
+    }
+
+    #[test]
+    fn update_config_subsonic_changed_form_is_stored() {
+        let subsonic = SubsonicConfigDto { enabled: true, max_transcodes: 2, ..SubsonicConfigDto::default() };
+        let mut config = ConfigDto::default();
+
+        update_config(&mut config, vec![ConfigForm::Subsonic(true, subsonic.clone())]);
+
+        assert_eq!(config.subsonic, Some(subsonic));
     }
 
     #[test]
@@ -922,5 +966,47 @@ mod tests {
         assert!(result.is_err(), "invalid recording config must be rejected");
         let Err(error) = result else { return };
         assert!(error.to_string().contains("default_pre_roll_secs (2) must not exceed max_pre_roll_secs (1)"));
+    }
+
+    #[test]
+    fn update_subsonic_field_trims_scrobbling_values_and_restores_a_blank_api_url() {
+        use shared::model::{
+            default_listenbrainz_api_url, LastFmConfigDto, ListenBrainzConfigDto, ScrobblingConfigDto,
+        };
+        let mut config = ConfigDto::default();
+        let subsonic = SubsonicConfigDto {
+            enabled: true,
+            scrobbling: ScrobblingConfigDto {
+                listenbrainz: ListenBrainzConfigDto { enabled: true, api_url: "   ".to_string() },
+                lastfm: LastFmConfigDto {
+                    enabled: true,
+                    api_key: Some("  key-123  ".to_string()),
+                    api_secret: Some("  secret-123  ".to_string()),
+                },
+            },
+            ..SubsonicConfigDto::default()
+        };
+        super::update_subsonic_field(&mut config, subsonic);
+        let stored = config.subsonic.expect("an enabled subsonic block should be stored");
+        assert_eq!(stored.scrobbling.listenbrainz.api_url, default_listenbrainz_api_url());
+        assert_eq!(stored.scrobbling.lastfm.api_key.as_deref(), Some("key-123"));
+        assert_eq!(stored.scrobbling.lastfm.api_secret.as_deref(), Some("secret-123"));
+
+        let mut config = ConfigDto::default();
+        let subsonic = SubsonicConfigDto {
+            enabled: true,
+            scrobbling: ScrobblingConfigDto {
+                listenbrainz: ListenBrainzConfigDto {
+                    enabled: true,
+                    api_url: "  https://example.test/lb  ".to_string(),
+                },
+                lastfm: LastFmConfigDto { enabled: false, api_key: Some("   ".to_string()), api_secret: None },
+            },
+            ..SubsonicConfigDto::default()
+        };
+        super::update_subsonic_field(&mut config, subsonic);
+        let stored = config.subsonic.expect("an enabled subsonic block should be stored");
+        assert_eq!(stored.scrobbling.listenbrainz.api_url, "https://example.test/lb");
+        assert_eq!(stored.scrobbling.lastfm.api_key, None);
     }
 }

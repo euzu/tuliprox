@@ -8,6 +8,67 @@ use crate::{
 use serde_json::json;
 
 #[test]
+fn prepare_normalizes_uppercase_vod_default_extensions() {
+    let mut cfg = ConfigDto {
+        library: Some(crate::model::LibraryConfigDto {
+            supported_vod_extensions: ["MP4", "MKV", "AVI", "MOV", "TS", "M4V", "WEBM"].map(str::to_string).to_vec(),
+            ..crate::model::LibraryConfigDto::default()
+        }),
+        ..ConfigDto::default()
+    };
+    cfg.prepare(false).expect("prepare should succeed");
+    let library = cfg.library.expect("library present");
+    assert_eq!(library.supported_vod_extensions, crate::defaults::default_supported_vod_extensions());
+    assert_eq!(library.supported_audio_extensions, crate::defaults::default_supported_audio_extensions());
+}
+
+#[test]
+fn prepare_dot_only_extensions_become_defaults() {
+    let mut cfg = ConfigDto {
+        library: Some(crate::model::LibraryConfigDto {
+            supported_vod_extensions: vec![".".to_string()],
+            supported_audio_extensions: vec![".".to_string()],
+            ..crate::model::LibraryConfigDto::default()
+        }),
+        ..ConfigDto::default()
+    };
+    cfg.prepare(false).expect("prepare should succeed");
+    let library = cfg.library.expect("library present");
+    assert_eq!(library.supported_vod_extensions, crate::defaults::default_supported_vod_extensions());
+    assert_eq!(library.supported_audio_extensions, crate::defaults::default_supported_audio_extensions());
+}
+
+#[test]
+fn prepare_removes_audio_extensions_from_the_vod_list() {
+    let mut cfg = ConfigDto {
+        library: Some(crate::model::LibraryConfigDto {
+            supported_vod_extensions: vec![" .MP3 ".to_string(), "MKV".to_string()],
+            supported_audio_extensions: vec![" FLAC ".to_string()],
+            ..crate::model::LibraryConfigDto::default()
+        }),
+        ..ConfigDto::default()
+    };
+    cfg.prepare(false).expect("prepare should succeed");
+    let library = cfg.library.expect("library present");
+    assert_eq!(library.supported_vod_extensions, vec!["mkv".to_string()]);
+    assert_eq!(library.supported_audio_extensions, vec!["flac".to_string()]);
+}
+
+#[test]
+fn prepare_rejects_an_extension_in_both_library_lists() {
+    let mut cfg = ConfigDto {
+        library: Some(crate::model::LibraryConfigDto {
+            supported_vod_extensions: vec!["xyz".to_string()],
+            supported_audio_extensions: vec!["xyz".to_string()],
+            ..crate::model::LibraryConfigDto::default()
+        }),
+        ..ConfigDto::default()
+    };
+    let err = cfg.prepare(false).expect_err("overlap must fail");
+    assert!(err.to_string().contains("'xyz'"), "{err}");
+}
+
+#[test]
 fn default_uses_connect_timeout_default_value() {
     let cfg = ConfigDto::default();
     assert_eq!(cfg.connect_timeout_secs, default_connect_timeout_secs());
@@ -449,4 +510,41 @@ fn named_proxies_skip_serializing_when_absent() {
     assert!(val.get("inputs").is_none());
     assert!(val.get("aliases").is_none());
     assert!(val.get("providers").is_none());
+}
+
+#[test]
+fn subsonic_block_is_absent_by_default_and_round_trips_when_set() {
+    let cfg = ConfigDto::default();
+    assert_eq!(cfg.subsonic, None);
+    let val = serde_json::to_value(&cfg).expect("serialize ConfigDto");
+    assert!(val.get("subsonic").is_none());
+
+    let enabled = ConfigDto {
+        subsonic: Some(crate::model::SubsonicConfigDto {
+            enabled: true,
+            legacy_plaintext_auth: true,
+            ..crate::model::SubsonicConfigDto::default()
+        }),
+        ..ConfigDto::default()
+    };
+    let json = serde_json::to_string(&enabled).expect("serialize enabled config");
+    let parsed: ConfigDto = serde_json::from_str(&json).expect("deserialize enabled config");
+    assert_eq!(
+        parsed.subsonic,
+        Some(crate::model::SubsonicConfigDto {
+            enabled: true,
+            legacy_plaintext_auth: true,
+            ..crate::model::SubsonicConfigDto::default()
+        })
+    );
+}
+
+#[test]
+fn subsonic_block_parses_from_yaml_shape() {
+    let yaml = "api:\n  host: 127.0.0.1\n  port: 8080\n  web_root: ./web\nsubsonic:\n  enabled: true\n";
+    let parsed: ConfigDto = serde_saphyr::from_str(yaml).expect("parse yaml config");
+    assert_eq!(
+        parsed.subsonic,
+        Some(crate::model::SubsonicConfigDto { enabled: true, ..crate::model::SubsonicConfigDto::default() })
+    );
 }

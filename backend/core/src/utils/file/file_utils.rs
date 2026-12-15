@@ -301,6 +301,11 @@ pub fn prepare_persist_path(file_name: &str, date_prefix: &str) -> PathBuf {
     std::path::PathBuf::from(persist_filename)
 }
 
+/// The storage directory name of a target: every space becomes an
+/// underscore. Two target names that normalize to the same value
+/// share one storage directory, so config validation rejects them.
+pub fn normalize_target_storage_name(target_name: &str) -> String { target_name.replace(' ', "_") }
+
 pub fn get_file_path(wd: &str, path: Option<PathBuf>) -> Option<PathBuf> {
     path.and_then(|p| {
         if p.is_relative() {

@@ -11,6 +11,10 @@ use crate::{
             rbac_api::{rbac_api_register, rbac_api_register_unprotected},
             recording_api::{recording_api_register, recording_availability_register, recording_enabled_layer},
             recording_media_api::recording_media_api_register,
+            subsonic_scrobbling_api::{
+                subsonic_lastfm_callback_register, subsonic_scrobbling_api_register,
+                subsonic_scrobbling_api_register_with_permissions,
+            },
             target_bouquet_api::{
                 target_bouquet_api_register_unprotected, target_bouquet_api_register_with_permissions,
             },
@@ -191,6 +195,9 @@ pub fn v1_api_register(
     web_ui_path: &str,
 ) -> axum::Router<Arc<AppState>> {
     let public_router = v1_api_playlist_register_public(axum::Router::new());
+    // The Last.fm callback answers a browser coming back from
+    // last.fm, so it never sits behind the admin auth layers.
+    let public_router = public_router.merge(subsonic_lastfm_callback_register(axum::Router::new()));
 
     let system_read = axum::routing::Router::new()
         .route("/status", axum::routing::get(status))
@@ -230,6 +237,7 @@ pub fn v1_api_register(
             .merge(target_bouquet_api_register_with_permissions(app_state))
             .merge(failover_api_register_with_permissions(app_state))
             .merge(super::jobs_api::jobs_api_register_with_permissions(app_state))
+            .merge(subsonic_scrobbling_api_register_with_permissions(axum::routing::Router::new(), app_state))
             .merge(super::maintenance_api::maintenance_api_register_with_permissions(app_state))
             .merge(super::plugins_api::plugins_api_register_with_permissions(app_state))
             .merge(super::plugins_rpc_api::plugins_rpc_api_register_with_permissions(app_state))
@@ -257,6 +265,7 @@ pub fn v1_api_register(
             .merge(target_bouquet_api_register_unprotected())
             .merge(failover_api_register_unprotected())
             .merge(super::jobs_api::jobs_api_register_unprotected())
+            .merge(subsonic_scrobbling_api_register(axum::routing::Router::new()))
             .merge(super::maintenance_api::maintenance_api_register_unprotected())
             .merge(super::plugins_api::plugins_api_register_unprotected())
             .merge(super::plugins_rpc_api::plugins_rpc_api_register_unprotected())
@@ -636,5 +645,116 @@ mod tests {
         assert_eq!(clean.active_user_connections, 0);
         assert_eq!(clean.active_user_streams, [] as [shared::model::StreamInfo; 0]);
         assert_eq!(clean.active_provider_connections.unwrap_or_default().values().sum::<usize>(), 0);
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn lastfm_callback_and_scrobbling_permissions_through_v1_mount() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::TempDir::new()?;
+        let mut config = config_with_recording_and_web_auth(true);
+        config.storage_dir = dir.path().to_string_lossy().into_owned();
+        let web_auth = config.web_ui.as_ref().and_then(|ui| ui.auth.as_ref()).cloned().ok_or("web auth present")?;
+        let reader = create_jwt_web_user(
+            &web_auth,
+            "reader",
+            Permission::UserRead.into(),
+            0,
+            shared::model::UserId::from("web:reader"),
+        )?;
+        let writer = create_jwt_web_user(
+            &web_auth,
+            "writer",
+            Permission::UserWrite.into(),
+            0,
+            shared::model::UserId::from("web:writer"),
+        )?;
+        let app_state = create_test_app_state(config);
+        let api_proxy_dto = shared::model::ApiProxyConfigDto {
+            user: vec![shared::model::TargetUserDto {
+                target: "main".to_string(),
+                credentials: vec![shared::model::ProxyUserCredentialsDto {
+                    username: "alice".to_string(),
+                    password: "pass".to_string(),
+                    music_id: Some("alice-id".to_string()),
+                    ui_enabled: true,
+                    ..Default::default()
+                }],
+            }],
+            ..Default::default()
+        };
+        app_state.app_config.set_api_proxy(crate::model::ApiProxyConfig::from(&api_proxy_dto))?;
+        app_state.subsonic_users.seed_accounts_for_test(&[("alice", Some("alice-id"))]);
+        app_state.subsonic_users.store_lastfm_pending(
+            "tok-v1".to_string(),
+            "music:alice-id".to_string(),
+            "alice".to_string(),
+            i64::MAX / 4,
+            0,
+            app_state.subsonic_users.epoch("music:alice-id"),
+        );
+        let router = v1_api_register(true, &app_state, "/admin").with_state(std::sync::Arc::clone(&app_state));
+
+        let response = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("HEAD")
+                    .uri("/admin/api/v1/subsonic/lastfm/callback?token=tok-v1")
+                    .body(Body::empty())?,
+            )
+            .await?;
+        assert_eq!(response.status(), StatusCode::METHOD_NOT_ALLOWED, "HEAD through the v1 mount");
+        assert!(
+            app_state.subsonic_users.take_lastfm_pending("tok-v1").is_some(),
+            "HEAD through the v1 mount keeps the pending token"
+        );
+
+        let response = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/admin/api/v1/subsonic/users/alice/scrobbling")
+                    .body(Body::empty())?,
+            )
+            .await?;
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+
+        let response = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/admin/api/v1/subsonic/users/alice/scrobbling")
+                    .header("Authorization", format!("Bearer {reader}"))
+                    .body(Body::empty())?,
+            )
+            .await?;
+        assert_eq!(response.status(), StatusCode::OK);
+
+        let response = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/admin/api/v1/subsonic/users/alice/scrobbling")
+                    .header("Authorization", format!("Bearer {writer}"))
+                    .body(Body::empty())?,
+            )
+            .await?;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+
+        let response = router
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri("/admin/api/v1/subsonic/users/alice/scrobbling/listenbrainz")
+                    .header("Authorization", format!("Bearer {writer}"))
+                    .header("Content-Type", "application/json")
+                    .body(Body::from("{\"token\":null}"))?,
+            )
+            .await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        Ok(())
     }
 }

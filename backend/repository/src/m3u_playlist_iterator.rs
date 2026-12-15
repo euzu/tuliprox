@@ -56,7 +56,7 @@ fn build_rewritten_url(
             | PlaylistItemType::LiveUnknown
             | PlaylistItemType::LiveHls
             | PlaylistItemType::LiveDash => "live",
-            PlaylistItemType::Video | PlaylistItemType::LocalVideo => "movie",
+            PlaylistItemType::Video | PlaylistItemType::LocalVideo | PlaylistItemType::LocalAudio => "movie",
             PlaylistItemType::Series
             | PlaylistItemType::SeriesInfo
             | PlaylistItemType::LocalSeries

@@ -804,7 +804,9 @@ pub(crate) async fn execute_pipe_with_insertions<'a, P: PluginHost>(
             duplicates_removed += 1;
             return false;
         }
-        if is_m3u {
+        // Local audio keeps its file url in `input_url`: the target music
+        // catalog derives track ids from it after mapping may rewrite `url`.
+        if is_m3u || item.header.item_type.is_audio() {
             item.header.freeze_input_url();
         }
         if is_memory {

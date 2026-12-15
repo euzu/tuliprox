@@ -667,6 +667,7 @@ mod tests {
             config: Arc::new(ArcSwap::from_pointee(Config {
                 user_access_control: true,
                 custom_stream_response_enabled: true,
+                storage_dir: crate::api::model::test_storage_dir(),
                 ..Config::default()
             })),
             sources: Arc::new(ArcSwap::from_pointee(sources)),
@@ -727,6 +728,7 @@ mod tests {
             recordings: CancellationToken::new(),
             hls_cache: CancellationToken::new(),
             failover_groups: tokio_util::sync::CancellationToken::new(),
+            subsonic: CancellationToken::new(),
         };
         let metadata_manager = Arc::new(MetadataUpdateManager::new(tokens.metadata.clone()));
 
@@ -739,7 +741,7 @@ mod tests {
                     crate::api::model::create_test_maintenance(""),
                 ),
             ),
-            app_config: app_cfg,
+            app_config: Arc::clone(&app_cfg),
             http_clients: Arc::new(crate::model::HttpClients::unconfigured().expect("unconfigured http clients")),
             cache: Arc::new(ArcSwapOption::default()),
             shared_stream_manager,
@@ -754,6 +756,11 @@ mod tests {
             playlists: Arc::new(PlaylistStorageState::new()),
             geoip,
             metadata_manager,
+            music_index: Arc::new(tuliprox_library::library::MusicIndexHolder::new()),
+            music_target_catalogs: Arc::new(crate::api::model::MusicTargetCatalogs::new()),
+            music_views: Arc::new(crate::api::model::MusicViewCache::new()),
+            subsonic_transcodes: Arc::new(crate::api::model::TranscodeGate::new()),
+            subsonic_users: crate::api::model::SubsonicUserState::for_app_config(&app_cfg, None),
             auth: crate::api::model::AuthState::for_tests(),
             jobs: tuliprox_jobs::JobRegistry::new(),
             system_jobs: crate::api::model::SystemJobs::unavailable(),

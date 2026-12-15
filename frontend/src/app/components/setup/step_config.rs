@@ -82,6 +82,7 @@ pub fn ConfigStep(props: &ConfigStepProps) -> Html {
                 ConfigForm::Library(_, _) => setup_ctx.config_forms.slots.library.as_ref(),
                 ConfigForm::FailoverGroups(_, _) => setup_ctx.config_forms.slots.failover_groups.as_ref(),
                 ConfigForm::Jobs(_, _) => setup_ctx.config_forms.slots.jobs.as_ref(),
+                ConfigForm::Subsonic(_, _) => setup_ctx.config_forms.slots.subsonic.as_ref(),
             };
             if current_slot == Some(&form_data) {
                 return;

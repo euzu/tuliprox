@@ -186,7 +186,7 @@ pub fn build_input_update_run_views(
 
             InputUpdateRunView {
                 library_catalog: None,
-                library_scan_result: (card.input_type == InputType::Library)
+                library_scan_result: matches!(card.input_type, InputType::Library | InputType::MusicLibrary)
                     .then(|| runtime.library_scan_result().cloned())
                     .flatten(),
                 input_id: card.input_id,
@@ -818,6 +818,7 @@ mod tests {
             files_added: 3,
             files_updated: 2,
             files_removed: 1,
+            files_skipped: 0,
             errors: 0,
         };
         let project = |state: &PlaylistUpdateCardStatuses| {
