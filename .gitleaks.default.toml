@@ -60,6 +60,8 @@ regexes = [
     '''^A1B2C3D4E5F60718293A4B5C6D7E8F90$''',
     # Synthetic web authentication and testkit fixtures
     '''^0123456789abcdef0123456789abcdef$''',
+    # Synthetic media token in the log sanitizer tests
+    '''^0123456789abcdef$''',
     # CRC32 field access is code, not a credential
     '''^locator\.serialized_key_crc32$''',
     # Expected ciphertext in the deterministic encryption test
