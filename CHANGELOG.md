@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- **The Web UI music player has a now playing view with lyrics and a reorderable queue.** The cover or the expand
+  button in the player bar opens a drawer with the large cover, artist and album links, shared transport and seek
+  controls, and tabs for the track summary, lyrics, up next and technical info. Synced lyrics highlight and
+  auto-scroll with the playback position (pausing auto-scroll for four seconds after a manual scroll) and seek on
+  click; the queue reorders by dragging or Alt+Arrow keys, rows can be removed, and upcoming tracks can be cleared.
+  The dominant cover color accents the drawer and the album and artist heroes. The random album sort now keeps one
+  seeded shuffle across pages, a songs double-click queues the following songs across pages, and the browser back
+  button leaves music detail pages.
+
 - **The Web UI music tab is the full browse UI.** The placeholder rows give way to a sub-navigation (left column
   on wide screens, scrollable chip row on narrow ones) over Home, Search, Albums, Artists, Songs, Genres and
   Playlists, with album, artist, genre and playlist detail pages inside the tab behind a back button and

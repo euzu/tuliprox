@@ -48,17 +48,17 @@ pub struct PlayerSnapshot {
 
 impl PlayerSnapshot {
     #[must_use]
+    pub fn seek_aria_value_text(&self) -> String {
+        format!("{} / {}", format_track_time(self.position_secs), format_track_time(self.effective_duration_secs()))
+    }
+
+    #[must_use]
     pub fn effective_duration_secs(&self) -> f64 {
         if self.duration_secs > 0.0 {
             self.duration_secs
         } else {
             self.current_track.as_ref().and_then(|track| track.duration_secs).map_or(0.0, |secs| secs as f64)
         }
-    }
-
-    #[must_use]
-    pub fn seek_aria_value_text(&self) -> String {
-        format!("{} / {}", format_track_time(self.position_secs), format_track_time(self.effective_duration_secs()))
     }
 }
 
@@ -459,6 +459,52 @@ impl MusicPlayerEngine {
     /// Moves a queue entry and persists the new order.
     pub fn move_in_queue(&self, from: usize, to: usize) {
         if self.state.borrow_mut().queue.move_track(from, to) {
+            self.state.borrow_mut().loading_next = false;
+            self.state.borrow_mut().preload = None;
+            self.notify(PlayerEvent::Queue);
+            self.schedule_queue_sync();
+        }
+    }
+
+    /// Removes one queue entry. Removing the current track loads
+    /// the track that slid into its place with the playing state
+    /// kept; removing the only track stops playback.
+    pub fn remove_from_queue(&self, index: usize) {
+        let (removed, was_current, was_playing, now_empty) = {
+            let mut state = self.state.borrow_mut();
+            let was_current = state.queue.current_index() == Some(index);
+            let was_playing = state.playing;
+            let removed = state.queue.remove_at(index).is_some();
+            (removed, was_current, was_playing, state.queue.is_empty())
+        };
+        if !removed {
+            return;
+        }
+        {
+            let mut state = self.state.borrow_mut();
+            state.loading_next = false;
+            state.preload = None;
+            if was_current && now_empty {
+                state.playing = false;
+                state.pending_play = false;
+                if let Some(audio) = state.current_audio.clone() {
+                    let _ = audio.pause();
+                }
+            }
+        }
+        self.notify(PlayerEvent::Queue);
+        if was_current {
+            self.notify(PlayerEvent::Track);
+            if !now_empty {
+                self.load_current_track(was_playing, None);
+            }
+        }
+        self.schedule_queue_sync();
+    }
+
+    /// Drops every track after the current one.
+    pub fn clear_upcoming(&self) {
+        if self.state.borrow_mut().queue.clear_upcoming() > 0 {
             self.state.borrow_mut().loading_next = false;
             self.state.borrow_mut().preload = None;
             self.notify(PlayerEvent::Queue);

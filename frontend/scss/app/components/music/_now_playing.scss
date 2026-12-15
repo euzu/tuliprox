@@ -1,0 +1,251 @@
+@use '../../../size' as size;
+
+// The now playing drawer: a full-height panel at the inline end
+// of the screen. The accent variable is set on the panel from the
+// cover average and mixed into theme colors only here and on the
+// album and artist heroes.
+.tp__custom-dialog-backdrop:has(.tp__music-now-playing-dialog) {
+  justify-content: flex-end;
+  align-items: stretch;
+  padding-top: 0;
+}
+
+.tp__music-now-playing-dialog {
+  width: min(size.$music-now-playing-width, 100vw);
+  max-width: 100vw;
+  height: 100%;
+  max-height: 100%;
+  border-radius: 0;
+  box-sizing: border-box;
+}
+
+.tp__music-now-playing {
+  display: flex;
+  flex-flow: column nowrap;
+  gap: var(--gap-large);
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  padding: var(--padding-default);
+  box-sizing: border-box;
+  color: var(--text-color);
+  background: linear-gradient(
+    to bottom,
+    color-mix(in srgb, var(--music-accent, var(--theme-brand-primary)) 22%, var(--card-background-color)),
+    var(--card-background-color) 60%
+  );
+
+  .tp__range-slider {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .tp__range-slider__value {
+    display: none;
+  }
+
+  &__header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--gap-default);
+    flex: none;
+  }
+
+  &__header-title {
+    font-weight: bold;
+    font-size: var(--font-size-md);
+  }
+
+  &__hint {
+    margin: 0;
+    color: var(--modest-text-color);
+  }
+
+  &__tabs {
+    display: flex;
+    gap: var(--gap-small);
+    flex-wrap: wrap;
+    flex: none;
+    border-bottom: 1px solid var(--card-border-color);
+  }
+
+  &__tab {
+    padding: var(--padding-small) var(--padding-default);
+    border: 0;
+    border-bottom: 2px solid transparent;
+    margin-bottom: -1px;
+    background: none;
+    color: var(--modest-text-color);
+    font: inherit;
+    font-weight: bold;
+    cursor: pointer;
+
+    &--active {
+      color: var(--text-color);
+      border-bottom-color: var(--music-accent, var(--theme-brand-primary));
+    }
+
+    &:focus-visible {
+      outline: 2px solid var(--theme-palette-border-focus);
+      outline-offset: 2px;
+    }
+  }
+
+  &__panel {
+    display: flex;
+    flex-flow: column nowrap;
+    gap: var(--gap-default);
+    flex: 1 1 auto;
+    min-height: 0;
+
+    &--lyrics {
+      min-height: 12rem;
+    }
+  }
+
+  &__cover {
+    width: min(20rem, 75vw);
+    align-self: center;
+  }
+
+  &__title {
+    margin: 0;
+    font-size: var(--font-size-xl);
+    text-align: center;
+    overflow-wrap: anywhere;
+  }
+
+  &__links {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: center;
+    gap: var(--gap-small);
+    align-items: baseline;
+  }
+
+  &__link {
+    justify-content: center;
+    padding-inline: var(--padding-mini);
+  }
+
+  &__link-text {
+    color: var(--modest-text-color);
+  }
+
+  &__meta {
+    margin: 0;
+    text-align: center;
+    color: var(--modest-text-color);
+  }
+
+  &__seek {
+    flex: none;
+  }
+
+  &__controls-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: center;
+    gap: var(--gap-default);
+  }
+
+  &__volume-wrap {
+    margin-inline-start: auto;
+  }
+
+  &__lyrics {
+    flex: 1 1 auto;
+    min-height: 0;
+    overflow-y: auto;
+    padding: var(--padding-small);
+    border: 1px solid var(--card-border-color);
+    border-radius: var(--border-radius);
+    background-color: var(--card-background-color);
+    scroll-behavior: smooth;
+
+    &:focus-visible {
+      outline: 2px solid var(--theme-palette-border-focus);
+      outline-offset: 1px;
+    }
+  }
+
+  &__lyrics-synced {
+    display: flex;
+    flex-flow: column nowrap;
+    gap: var(--gap-micro);
+  }
+
+  &__lyric-line {
+    justify-content: flex-start;
+    text-align: start;
+    white-space: normal;
+    overflow-wrap: anywhere;
+    padding: var(--padding-small) var(--padding-default);
+    color: var(--modest-text-color);
+    font-size: var(--font-size-md);
+    line-height: 1.5;
+
+    &--active {
+      color: var(--text-color);
+      font-weight: bold;
+      background-color: color-mix(in srgb, var(--music-accent, var(--theme-brand-primary)) 20%, transparent);
+    }
+
+    &:focus-visible {
+      outline: 2px solid var(--theme-palette-border-focus);
+      outline-offset: 1px;
+    }
+  }
+
+  &__lyrics-plain {
+    line-height: 1.6;
+    overflow-wrap: anywhere;
+
+    p {
+      margin: 0 0 var(--gap-small);
+    }
+  }
+
+  &__info {
+    margin: 0;
+    display: flex;
+    flex-flow: column nowrap;
+  }
+
+  &__info-row {
+    display: flex;
+    justify-content: space-between;
+    gap: var(--gap-large);
+    padding: var(--padding-small) 0;
+    border-bottom: 1px solid var(--card-border-color);
+  }
+
+  &__info-label {
+    color: var(--modest-text-color);
+  }
+
+  &__info-value {
+    margin: 0;
+    text-align: end;
+    overflow-wrap: anywhere;
+  }
+
+  @media (max-width: size.$mobile-breakpoint) {
+    padding: var(--padding-small);
+
+    &__cover {
+      width: min(16rem, 80vw);
+    }
+
+    &__volume-wrap {
+      margin-inline-start: 0;
+    }
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    &__lyrics {
+      scroll-behavior: auto;
+    }
+  }
+}

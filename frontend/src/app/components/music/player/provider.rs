@@ -3,22 +3,49 @@ use super::{
     queue::{player_key_action, PlayerKeyAction},
 };
 use crate::hooks::{is_text_input_focused, use_key_down, use_service_context};
-use std::rc::Rc;
+use std::{cell::RefCell, rc::Rc};
 use yew::prelude::*;
 
-/// The player engine as context value. Identity is the wrapped
-/// engine, so the context stays equal across renders.
+/// Navigation of the music tab, registered by the tab so the
+/// player bar and the now playing view can open detail pages.
+#[derive(Clone)]
+pub struct MusicNavCallbacks {
+    pub open_album: Callback<(String, String)>,
+    pub open_artist: Callback<(String, String)>,
+}
+
+/// The player engine as context value, plus the now playing
+/// visibility shared between the bar and the music tab. Identity
+/// is the wrapped engine and the open flag, so consumers only
+/// re-render when the panel opens or closes.
 #[derive(Clone)]
 pub struct MusicPlayerContext {
     engine: Rc<MusicPlayerEngine>,
+    now_playing_open: bool,
+    set_now_playing_open: Callback<bool>,
+    nav: Rc<RefCell<Option<MusicNavCallbacks>>>,
 }
 
 impl MusicPlayerContext {
     pub fn engine(&self) -> Rc<MusicPlayerEngine> { self.engine.clone() }
+
+    pub fn now_playing_open(&self) -> bool { self.now_playing_open }
+
+    pub fn set_now_playing_open(&self, open: bool) { self.set_now_playing_open.emit(open); }
+
+    /// Registers the navigation callbacks of the music tab.
+    pub fn register_nav(&self, callbacks: MusicNavCallbacks) { *self.nav.borrow_mut() = Some(callbacks); }
+
+    /// Drops the registered navigation callbacks on unmount.
+    pub fn clear_nav(&self) { *self.nav.borrow_mut() = None; }
+
+    pub fn nav_callbacks(&self) -> Option<MusicNavCallbacks> { self.nav.borrow().clone() }
 }
 
 impl PartialEq for MusicPlayerContext {
-    fn eq(&self, other: &Self) -> bool { Rc::ptr_eq(&self.engine, &other.engine) }
+    fn eq(&self, other: &Self) -> bool {
+        Rc::ptr_eq(&self.engine, &other.engine) && self.now_playing_open == other.now_playing_open
+    }
 }
 
 impl Eq for MusicPlayerContext {}
@@ -38,7 +65,18 @@ pub struct MusicPlayerProviderProps {
 pub fn MusicPlayerProvider(props: &MusicPlayerProviderProps) -> Html {
     let services = use_service_context();
     let engine = use_state(|| Rc::new(MusicPlayerEngine::new(Rc::clone(&services.music))));
-    let context = use_memo((), |()| MusicPlayerContext { engine: (*engine).clone() });
+    let now_playing_open = use_state(|| false);
+    let nav = use_state(|| Rc::new(RefCell::new(None::<MusicNavCallbacks>)));
+    let set_now_playing_open = {
+        let now_playing_open = now_playing_open.clone();
+        Callback::from(move |open: bool| now_playing_open.set(open))
+    };
+    let context = MusicPlayerContext {
+        engine: (*engine).clone(),
+        now_playing_open: *now_playing_open,
+        set_now_playing_open,
+        nav: (*nav).clone(),
+    };
 
     {
         let restore_engine = (*engine).clone();
@@ -66,17 +104,21 @@ pub fn MusicPlayerProvider(props: &MusicPlayerProviderProps) -> Html {
     }
 
     html! {
-        <ContextProvider<MusicPlayerContext> context={(*context).clone()}>
+        <ContextProvider<MusicPlayerContext> context={context}>
             { for props.children.iter() }
         </ContextProvider<MusicPlayerContext>>
     }
 }
 
+/// The shared player context of the surrounding music provider.
+#[hook]
+pub fn use_music_player_context() -> MusicPlayerContext {
+    use_context::<MusicPlayerContext>().expect("Music player provider not found")
+}
+
 /// The shared player engine of the surrounding music provider.
 #[hook]
-pub fn use_music_player() -> Rc<MusicPlayerEngine> {
-    use_context::<MusicPlayerContext>().expect("Music player provider not found").engine()
-}
+pub fn use_music_player() -> Rc<MusicPlayerEngine> { use_music_player_context().engine() }
 
 /// Re-render counter that rises on every engine event. Components
 /// read a fresh snapshot after the counter changes and the

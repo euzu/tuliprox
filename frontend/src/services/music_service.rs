@@ -52,6 +52,13 @@ fn encode_query_value(value: &str) -> String {
 
 fn paging_query(offset: usize, limit: usize) -> String { format!("offset={offset}&limit={limit}") }
 
+/// The album list query. A random sort carries its seed so every
+/// page shuffles the same order.
+pub fn albums_query(sort: &str, offset: usize, limit: usize, seed: Option<u64>) -> String {
+    let seed_part = seed.map_or_else(String::new, |seed| format!("&seed={seed}"));
+    format!("sort={}&{}{seed_part}", encode_query_value(sort), paging_query(offset, limit))
+}
+
 /// Replaces the size of a DTO cover URL, which carries size 300.
 /// A URL without a size parameter stays unchanged.
 pub fn cover_url_with_size(cover_url: &str, size: u32) -> String {
@@ -103,8 +110,9 @@ impl MusicService {
         sort: &str,
         offset: usize,
         limit: usize,
+        seed: Option<u64>,
     ) -> Result<Option<MusicPageDto<MusicAlbumDto>>, Error> {
-        let url = format!("{}?sort={}&{}", self.path("albums"), encode_query_value(sort), paging_query(offset, limit));
+        let url = format!("{}?{}", self.path("albums"), albums_query(sort, offset, limit, seed));
         request_get::<MusicPageDto<MusicAlbumDto>>(&url, None, None).await.inspect_err(|err| error!("{err}"))
     }
 
@@ -335,6 +343,13 @@ mod tests {
             "/stream/tr?token=a&time_offset=42"
         );
         assert_eq!(media_url_with_param("/stream/tr", "format", "m p3"), "/stream/tr?format=m%20p3");
+    }
+
+    #[test]
+    fn albums_query_carries_the_seed_only_when_given() {
+        assert_eq!(albums_query("name", 0, 100, None), "sort=name&offset=0&limit=100");
+        assert_eq!(albums_query("random", 100, 100, Some(42)), "sort=random&offset=100&limit=100&seed=42");
+        assert_eq!(albums_query("random", 0, 100, Some(0)), "sort=random&offset=0&limit=100&seed=0");
     }
 
     #[test]

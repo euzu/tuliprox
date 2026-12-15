@@ -1,10 +1,14 @@
 use serde::{Deserialize, Serialize};
 
-/// One page of music items plus the total before paging.
+/// One page of music items plus the total before paging. Only the
+/// random album sort carries `seed`, so the next page asks for the
+/// same shuffle; every other page leaves it out.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MusicPageDto<T: PartialEq> {
     pub items: Vec<T>,
     pub total: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seed: Option<u64>,
 }
 
 /// Error body of the music JSON API: `{ "error": "<code>" }`.
@@ -306,9 +310,17 @@ mod tests {
 
     #[test]
     fn page_and_error_dtos_use_items_total_and_error_names() {
-        let page = MusicPageDto { items: vec!["a".to_string(), "b".to_string()], total: 5 };
+        let page = MusicPageDto { items: vec!["a".to_string(), "b".to_string()], total: 5, seed: None };
         let json = serde_json::to_string(&page).expect("serialize page");
-        assert_eq!(json, "{\"items\":[\"a\",\"b\"],\"total\":5}");
+        assert_eq!(json, "{\"items\":[\"a\",\"b\"],\"total\":5}", "pages without a seed omit the field");
+        let seeded: MusicPageDto<String> =
+            serde_json::from_str("{\"items\":[],\"total\":0,\"seed\":42}").expect("seeded page parses");
+        assert_eq!(seeded.seed, Some(42));
+        assert_eq!(
+            serde_json::to_string(&MusicPageDto::<String> { items: Vec::new(), total: 0, seed: Some(42) })
+                .expect("serialize seeded page"),
+            "{\"items\":[],\"total\":0,\"seed\":42}"
+        );
         let error = MusicErrorDto { error: "not_found".to_string() };
         assert_eq!(serde_json::to_string(&error).expect("serialize error"), "{\"error\":\"not_found\"}");
     }

@@ -141,6 +141,20 @@ impl SeekCoalescer {
     pub fn due_at_ms(&self) -> i64 { self.due_at_ms }
 }
 
+/// The move target of one queue row for Alt+ArrowUp and
+/// Alt+ArrowDown. Without Alt, at both ends, and outside the
+/// queue there is no move.
+pub fn alt_move_target(index: usize, key: &str, alt: bool, len: usize) -> Option<usize> {
+    if !alt || len == 0 || index >= len {
+        return None;
+    }
+    match key {
+        "ArrowUp" if index > 0 => Some(index - 1),
+        "ArrowDown" if index + 1 < len => Some(index + 1),
+        _ => None,
+    }
+}
+
 /// Formats a playback position as `m:ss`, or `h:mm:ss` from one hour.
 pub fn format_track_time(secs: f64) -> String {
     if !secs.is_finite() || secs <= 0.0 {
@@ -265,6 +279,40 @@ impl MusicQueue {
             });
         }
         true
+    }
+
+    /// Removes one track. Removing the current track makes the
+    /// next one current, or the previous one at the end; removing
+    /// an earlier track shifts the current index down with its
+    /// track. An empty queue ends currentless.
+    pub fn remove_at(&mut self, index: usize) -> Option<MusicTrackDto> {
+        if index >= self.tracks.len() {
+            return None;
+        }
+        let removed = self.tracks.remove(index);
+        self.current_index = match self.current_index {
+            Some(_current) if self.tracks.is_empty() => None,
+            Some(current) if current == index => Some(index.min(self.tracks.len() - 1)),
+            Some(current) if index < current => Some(current - 1),
+            Some(current) => Some(current),
+            None => (!self.tracks.is_empty()).then_some(0),
+        };
+        Some(removed)
+    }
+
+    /// Drops every track after the current one and returns how
+    /// many went. Everything up to and including the current
+    /// track stays.
+    pub fn clear_upcoming(&mut self) -> usize {
+        let Some(current) = self.current_index else {
+            let removed = self.tracks.len();
+            self.tracks.clear();
+            return removed;
+        };
+        let keep = (current + 1).min(self.tracks.len());
+        let removed = self.tracks.len() - keep;
+        self.tracks.truncate(keep);
+        removed
     }
 
     /// The index after the current track, without moving to it.
@@ -443,6 +491,85 @@ mod tests {
         assert!(!queue.move_track(0, 3));
         assert!(!queue.move_track(9, 0));
         assert_eq!(ids(&queue), ["b", "a", "c"]);
+    }
+
+    #[test]
+    fn move_track_to_both_ends_keeps_the_current_index_on_its_track() {
+        let mut queue = queue_with(&["a", "b", "c", "d"], 1);
+        assert!(queue.move_track(0, 3), "move the head to the tail");
+        assert_eq!(ids(&queue), ["b", "c", "d", "a"]);
+        assert_eq!(queue.current_index(), Some(0), "current b slid down one");
+
+        let mut queue = queue_with(&["a", "b", "c", "d"], 2);
+        assert!(queue.move_track(3, 0), "move the tail to the head");
+        assert_eq!(ids(&queue), ["d", "a", "b", "c"]);
+        assert_eq!(queue.current_index(), Some(3), "current c slid up one");
+
+        let mut queue = queue_with(&["a", "b", "c", "d"], 0);
+        assert!(queue.move_track(0, 3), "move the current track itself");
+        assert_eq!(ids(&queue), ["b", "c", "d", "a"]);
+        assert_eq!(queue.current_index(), Some(3), "the current index follows its track");
+
+        let mut queue = queue_with(&["a", "b", "c", "d"], 3);
+        assert!(queue.move_track(3, 0));
+        assert_eq!(queue.current_index(), Some(0));
+    }
+
+    #[test]
+    fn remove_at_keeps_the_current_track_or_advances_past_it() {
+        let mut queue = queue_with(&["a", "b", "c", "d"], 1);
+        assert_eq!(queue.remove_at(0).map(|track| track.id), Some("a".to_string()));
+        assert_eq!(ids(&queue), ["b", "c", "d"]);
+        assert_eq!(queue.current_index(), Some(0), "current b shifted down");
+
+        let mut queue = queue_with(&["a", "b", "c", "d"], 1);
+        assert_eq!(queue.remove_at(1).map(|track| track.id), Some("b".to_string()));
+        assert_eq!(ids(&queue), ["a", "c", "d"]);
+        assert_eq!(queue.current_index(), Some(1), "next track c becomes current");
+        assert_eq!(queue.current_track().map(|track| track.id.as_str()), Some("c"));
+
+        let mut queue = queue_with(&["a", "b", "c", "d"], 3);
+        assert!(queue.remove_at(3).is_some());
+        assert_eq!(queue.current_index(), Some(2), "removing the last current falls back to the previous");
+
+        let mut queue = queue_with(&["a", "b", "c"], 0);
+        assert!(queue.remove_at(2).is_some());
+        assert_eq!(queue.current_index(), Some(0), "removing after the current leaves it in place");
+        assert_eq!(queue.remove_at(9), None, "out of range removes nothing");
+        assert_eq!(ids(&queue), ["a", "b"]);
+
+        let mut queue = queue_with(&["a"], 0);
+        assert!(queue.remove_at(0).is_some());
+        assert_eq!(queue.current_index(), None, "the only track removed ends currentless");
+        assert!(queue.is_empty());
+    }
+
+    #[test]
+    fn clear_upcoming_drops_only_tracks_after_the_current_one() {
+        let mut queue = queue_with(&["a", "b", "c", "d"], 1);
+        assert_eq!(queue.clear_upcoming(), 2);
+        assert_eq!(ids(&queue), ["a", "b"], "played and current tracks stay");
+        assert_eq!(queue.current_index(), Some(1));
+        assert_eq!(queue.clear_upcoming(), 0, "nothing upcoming left to drop");
+
+        let mut queue = queue_with(&["a", "b"], 1);
+        assert_eq!(queue.clear_upcoming(), 0, "the last track has nothing after it");
+        assert_eq!(ids(&queue), ["a", "b"]);
+
+        let mut empty = MusicQueue::new();
+        assert_eq!(empty.clear_upcoming(), 0);
+    }
+
+    #[test]
+    fn alt_move_target_only_moves_inside_the_queue_with_alt() {
+        assert_eq!(alt_move_target(2, "ArrowUp", true, 5), Some(1));
+        assert_eq!(alt_move_target(2, "ArrowDown", true, 5), Some(3));
+        assert_eq!(alt_move_target(0, "ArrowUp", true, 5), None, "the head cannot move up");
+        assert_eq!(alt_move_target(4, "ArrowDown", true, 5), None, "the tail cannot move down");
+        assert_eq!(alt_move_target(2, "ArrowUp", false, 5), None, "plain arrows do not reorder");
+        assert_eq!(alt_move_target(2, "ArrowLeft", true, 5), None);
+        assert_eq!(alt_move_target(5, "ArrowDown", true, 5), None, "outside the queue");
+        assert_eq!(alt_move_target(0, "ArrowDown", true, 0), None, "empty queue");
     }
 
     #[test]

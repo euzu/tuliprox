@@ -147,6 +147,80 @@ impl Default for RouteStack {
     fn default() -> Self { Self::new(MusicSection::Home) }
 }
 
+/// What a back action should do: walk the browser history, which
+/// answers with a `popstate` that pops the route, or pop the
+/// route stack directly when no pushed entry waits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BackAction {
+    BrowserHistory,
+    RouteStack,
+}
+
+/// Bookkeeping of the browser history entries a detail page
+/// pushed. Opening a detail page pushes one entry; arriving back
+/// through the browser consumes one and pops the route. Stack
+/// only navigations (section change, breadcrumb jump) reset the
+/// count, because their entries can no longer be told apart.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct HistoryBookkeeper {
+    pushed: usize,
+}
+
+impl HistoryBookkeeper {
+    pub fn new() -> Self { Self::default() }
+
+    /// Entries pushed for detail pages currently on the stack.
+    #[cfg(test)]
+    pub const fn pushed(&self) -> usize { self.pushed }
+
+    /// Records one detail opening. Returns true when a history
+    /// entry must be pushed: the stack grew past its section.
+    pub fn on_detail_opened(&mut self, depth_before: usize, depth_after: usize) -> bool {
+        if depth_after > depth_before {
+            self.pushed += 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Records one browser back arrival. Returns true when the
+    /// route stack should pop one entry; at zero pushed entries
+    /// the arrival belongs to an earlier navigation and the
+    /// stack stays.
+    pub fn on_popstate(&mut self) -> bool {
+        if self.pushed > 0 {
+            self.pushed -= 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// The back action for the in-app back button. With a pushed
+    /// entry the browser walk does the pop through `on_popstate`.
+    pub const fn internal_back(&self) -> BackAction {
+        if self.pushed > 0 {
+            BackAction::BrowserHistory
+        } else {
+            BackAction::RouteStack
+        }
+    }
+
+    /// Forgets every pushed entry after a stack only navigation.
+    pub fn reset(&mut self) { self.pushed = 0; }
+}
+
+/// Maximum queue length a songs double-click builds across pages.
+pub const SONGS_QUEUE_CAP: usize = 500;
+
+/// The follow-up queue of a songs double-click: the clicked song
+/// and every song after it in the current sort order, capped.
+/// `start` is the global offset of the clicked song.
+pub fn queue_from_offset(tracks: &[MusicTrackDto], start: usize) -> Vec<MusicTrackDto> {
+    tracks.iter().skip(start).take(SONGS_QUEUE_CAP).cloned().collect()
+}
+
 /// Server sort ids of the album list with their label keys, in select order.
 pub const ALBUM_SORTS: [(&str, &str); 6] = [
     ("name", "LABEL.MUSIC_BROWSE_SORT_NAME"),

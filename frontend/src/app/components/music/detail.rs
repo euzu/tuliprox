@@ -13,14 +13,50 @@ use crate::{
     hooks::use_service_context,
     i18n::use_translation,
     model::DialogResult,
-    services::{STAR_KIND_ALBUM, STAR_KIND_ARTIST},
+    services::{cover_url_with_size, STAR_KIND_ALBUM, STAR_KIND_ARTIST},
 };
 use shared::model::{
     MusicAlbumDetailDto, MusicArtistDetailDto, MusicGenreDetailDto, MusicPlaylistDetailDto,
     MusicPlaylistUpdateRequestDto, MusicTrackDto,
 };
 use std::rc::Rc;
+use web_sys::HtmlElement;
 use yew::{platform::spawn_local, prelude::*};
+
+/// Sets the artwork accent variable on the hero panel from the
+/// cover average. Without a cover or on failure the theme accent
+/// shows through the CSS fallback.
+#[hook]
+fn use_hero_accent(cover_url: Option<String>) -> NodeRef {
+    let node_ref = use_node_ref();
+    {
+        let node_ref = node_ref.clone();
+        use_effect_with(cover_url, move |cover_url| {
+            match cover_url.as_deref().filter(|url| !url.is_empty()) {
+                Some(url) => {
+                    let sampled = cover_url_with_size(url, 128);
+                    let node_ref = node_ref.clone();
+                    super::player::accent::load_accent_color(
+                        &sampled,
+                        super::player::accent::page_is_dark(),
+                        Rc::new(move |rgb| {
+                            if let Some(element) = node_ref.cast::<HtmlElement>() {
+                                super::player::accent::apply_accent(&element, rgb);
+                            }
+                        }),
+                    );
+                }
+                None => {
+                    if let Some(element) = node_ref.cast::<HtmlElement>() {
+                        super::player::accent::apply_accent(&element, None);
+                    }
+                }
+            }
+            || ()
+        });
+    }
+    node_ref
+}
 
 fn meta_line(parts: Vec<String>) -> String {
     parts.into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join(" - ")
@@ -70,6 +106,7 @@ pub fn AlbumPage(props: &AlbumPageProps) -> Html {
         let retry = retry.clone();
         Callback::from(move |()| retry.set(*retry + 1))
     };
+    let hero_ref = use_hero_accent((*detail).as_ref().and_then(|loaded| loaded.album.cover_url.clone()));
 
     let Some(detail) = (*detail).clone() else {
         if *failed {
@@ -154,7 +191,7 @@ pub fn AlbumPage(props: &AlbumPageProps) -> Html {
 
     html! {
         <div class="tp__music-tab__page">
-            <div class="tp__music-tab__hero">
+            <div class="tp__music-tab__hero tp__music-tab__hero--accent" ref={hero_ref}>
                 <CoverImage cover_url={album.cover_url.clone()} size={COVER_SIZE_LARGE} class="tp__music-tab__hero-cover" />
                 <div class="tp__music-tab__hero-text">
                     <h1 class="tp__music-tab__hero-title" title={album.name.clone()}>{ &album.name }</h1>
@@ -217,6 +254,8 @@ pub fn ArtistPage(props: &ArtistPageProps) -> Html {
         Callback::from(move |()| retry.set(*retry + 1))
     };
 
+    let hero_ref = use_hero_accent((*detail).as_ref().and_then(|loaded| loaded.artist.cover_url.clone()));
+
     let Some(detail) = (*detail).clone() else {
         if *failed {
             return html! {
@@ -245,7 +284,7 @@ pub fn ArtistPage(props: &ArtistPageProps) -> Html {
 
     html! {
         <div class="tp__music-tab__page">
-            <div class="tp__music-tab__hero">
+            <div class="tp__music-tab__hero tp__music-tab__hero--accent" ref={hero_ref}>
                 <CoverImage cover_url={artist.cover_url.clone()} size={COVER_SIZE_LARGE} round=true class="tp__music-tab__hero-cover" />
                 <div class="tp__music-tab__hero-text">
                     <h1 class="tp__music-tab__hero-title" title={artist.name.clone()}>{ &artist.name }</h1>

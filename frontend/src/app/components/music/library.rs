@@ -2,8 +2,8 @@ use super::{
     cards::{AlbumCard, ArtistCard, CoverImage, GenreCard, ShelfHeading, SkeletonCards, SkeletonRows},
     menus::TextInputDialog,
     model::{
-        album_sort_label_key, format_duration_secs, page_count, page_offset, PageWindow, ALBUM_SORTS,
-        LIBRARY_PAGE_LIMIT,
+        album_sort_label_key, format_duration_secs, page_count, page_offset, queue_from_offset, PageWindow,
+        ALBUM_SORTS, LIBRARY_PAGE_LIMIT,
     },
     music_tab::MusicPageProps,
     track_table::{TrackPagedTable, ARTIST_COLUMN_INDEX},
@@ -92,6 +92,7 @@ pub fn AlbumsPage(props: &AlbumsPageProps) -> Html {
     let loading = use_state(|| false);
     let failed = use_state(|| false);
     let sort = use_state(|| "name".to_string());
+    let seed = use_state(|| None::<u64>);
 
     let start_load: Rc<dyn Fn()> = {
         let service = Rc::clone(&services.music);
@@ -100,6 +101,8 @@ pub fn AlbumsPage(props: &AlbumsPageProps) -> Html {
         let loading = loading.clone();
         let failed = failed.clone();
         let sort = (*sort).clone();
+        let seed_value = *seed;
+        let seed_state = seed.clone();
         Rc::new(move || {
             if !window.can_load(*loading) {
                 return;
@@ -112,10 +115,14 @@ pub fn AlbumsPage(props: &AlbumsPageProps) -> Html {
             let loading = loading.clone();
             let failed = failed.clone();
             let sort = sort.clone();
+            let seed_state = seed_state.clone();
             spawn_local(async move {
-                let page = fetch_page(service.get_albums(&sort, offset, LIBRARY_PAGE_LIMIT).await);
+                let page = fetch_page(service.get_albums(&sort, offset, LIBRARY_PAGE_LIMIT, seed_value).await);
                 match page {
                     Some(page) => {
+                        if let Some(returned_seed) = page.seed {
+                            seed_state.set(Some(returned_seed));
+                        }
                         let count = page.items.len();
                         let mut next_items = (**items).clone();
                         next_items.extend(page.items);
@@ -140,10 +147,12 @@ pub fn AlbumsPage(props: &AlbumsPageProps) -> Html {
         let items = items.clone();
         let window = window.clone();
         let failed = failed.clone();
+        let seed = seed.clone();
         use_effect_with((*sort).clone(), move |_| {
             items.set(Rc::new(Vec::new()));
             window.set(PageWindow::new());
             failed.set(false);
+            seed.set(None);
             start_load();
             || ()
         });
@@ -444,6 +453,36 @@ pub fn SongsPage(props: &SongsPageProps) -> Html {
         })
     };
 
+    let engine = super::player::provider::use_music_player();
+    let on_play_from_offset = {
+        let service = Rc::clone(&services.music);
+        let engine = engine.clone();
+        let sort_state = sort.clone();
+        let items_state = items.clone();
+        let page_state = page.clone();
+        let page_size_state = page_size.clone();
+        Callback::from(move |offset: usize| {
+            let service = service.clone();
+            let engine = engine.clone();
+            let sort_value = (*sort_state).clone();
+            let visible = (*items_state).clone();
+            let in_page = offset.saturating_sub(page_offset(*page_state, *page_size_state));
+            spawn_local(async move {
+                match service.get_songs(&sort_value, offset, 500).await {
+                    Ok(Some(fetched)) if !fetched.items.is_empty() => {
+                        let queue = queue_from_offset(&fetched.items, 0);
+                        engine.play_now(queue, 0);
+                    }
+                    _ => {
+                        if !visible.is_empty() {
+                            engine.play_now((*visible).clone(), in_page.min(visible.len() - 1));
+                        }
+                    }
+                }
+            });
+        })
+    };
+
     let total_pages = page_count(*total, *page_size);
     let on_retry = {
         let page_state = page.clone();
@@ -483,6 +522,7 @@ pub fn SongsPage(props: &SongsPageProps) -> Html {
                     on_open_album={props.on_open_album.clone()}
                     on_open_artist={props.on_open_artist.clone()}
                     on_sort={on_sort}
+                    on_play_from_offset={Some(on_play_from_offset.clone())}
                 />
             }
         </div>

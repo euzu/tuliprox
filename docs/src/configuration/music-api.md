@@ -485,11 +485,13 @@ Playlists; album, artist, genre and playlist detail pages open inside the tab wi
   300, hover play button), and the top genres as chips into their genre pages. Without music the page explains
   that a music library is needed; without play history it explains that the shelves fill in after the first plays.
 * **Albums** is a responsive grid of album cards (cover 300, lazy loaded) with a sort select (name, artist, year,
-  recent, frequent, random). **Artists** is a name-sorted grid of round artist cards; the cover comes from the
-  first album. Both load the next hundred entries as you scroll.
+  recent, frequent, random). The random sort keeps one shuffle across pages: the first random page answers with
+  a `seed`, and every following page sends it back as `seed=` until the sort changes.
+  **Artists** is a name-sorted grid of round artist cards; the cover comes from the first album. Both load the
+  next hundred entries as you scroll.
 * **Songs** is the shared paged track table (action menu, number, title with small cover, artist, album,
-  duration, plays, star). A double-click plays the song with its page as the queue; the title and artist sorts
-  run on the server.
+  duration, plays, star). A double-click plays the clicked song and queues the songs that follow it in the
+  current sort order, fetched across pages up to 500 songs; the title and artist sorts run on the server.
 * **Genres** lists genre cards with song and album counts. A genre page shows its albums and its songs.
 * **Playlists** lists your own playlists and the public playlists of other users, with a new-playlist action. A
   playlist page shows a cover mosaic of the first four covers, the owner, track count and duration, Play and
@@ -504,6 +506,33 @@ with tracks grouped by disc on multi-disc albums; artist pages add Play and Shuf
 your play counts, up to ten) above the albums grid. Search debounces input by 250 ms, drops stale answers, shows
 Songs, Albums and Artists sections, and plays the first song hit on Enter. Covers are lazy loaded in fixed square
 boxes at sizes 128 (rows and tiles), 300 (cards) and 600 (detail heroes), so grids do not shift while loading.
+
+#### Now playing, lyrics and queue
+
+Clicking the cover in the player bar, or its expand button, opens the now playing view: a full-height drawer at
+the inline end of the screen with the large cover (size 600), the title, artist and album links, seek and
+transport controls, volume and the star. Escape or the close button leaves it, focus stays inside while it is
+open and returns to the opener afterwards. The drawer and the album and artist heroes take an accent color
+averaged from the current cover in the browser; it is mixed into theme colors with `color-mix()`, its lightness
+is clamped for the dark or light theme, and the theme accent shows when sampling fails.
+
+The view has four tabs. **Now playing** shows the cover and controls. **Lyrics** reads `GET /me/music/lyrics/{id}`:
+synced lines from a timed `.lrc` sidecar highlight at the engine position (with the sidecar offset applied) and
+scroll to the center unless you scrolled within the last four seconds; clicking a synced line seeks there, and
+plain lines show as text. **Up next** is the play queue: click a row to play it, drag rows to reorder, remove a
+row, or clear everything after the current track; focus a row and press Alt+ArrowUp or Alt+ArrowDown to move it
+by keyboard. The player bar queue panel is the same list. **Info** lists format, bitrate, duration, year, genre
+and play count. The browser back button leaves detail pages: opening one pushes a history entry and backing out
+pops it.
+
+| Key | Action |
+| :--- | :--- |
+| `Space` | Play or pause |
+| `Shift+ArrowRight` / `Shift+ArrowLeft` | Next or previous track |
+| `ArrowRight` / `ArrowLeft` | Seek five seconds forward or back (repeated presses add up) |
+| `M` | Mute or unmute |
+| `Alt+ArrowUp` / `Alt+ArrowDown` on a focused queue row | Move the row up or down |
+| `Escape` in the now playing view | Close the view |
 
 ### Media URLs and playback
 

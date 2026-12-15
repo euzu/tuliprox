@@ -195,10 +195,19 @@ struct TrackTableContext {
     wiring: TrackTableWiring,
     engine: Rc<MusicPlayerEngine>,
     play_tracks: Rc<Vec<MusicTrackDto>>,
+    first_number: usize,
+    on_play_from_offset: Option<Callback<usize>>,
 }
 
 impl TrackTableContext {
     fn dblclick_callback(&self) -> Callback<Rc<TrackRow>> {
+        if let Some(callback) = &self.on_play_from_offset {
+            let callback = callback.clone();
+            let first_number = self.first_number;
+            return Callback::from(move |row: Rc<TrackRow>| {
+                callback.emit(first_number.saturating_sub(1).saturating_add(row.index));
+            });
+        }
         let engine = self.engine.clone();
         let play_tracks = self.play_tracks.clone();
         Callback::from(move |row: Rc<TrackRow>| engine.play_now((*play_tracks).clone(), row.index))
@@ -253,6 +262,8 @@ fn use_track_table_context(props: &TrackTableProps) -> TrackTableContext {
         },
         engine: engine.clone(),
         play_tracks: props.tracks.clone(),
+        first_number: props.first_number,
+        on_play_from_offset: props.on_play_from_offset.clone(),
     }
 }
 
@@ -275,6 +286,10 @@ pub struct TrackTableProps {
     pub on_remove: Option<Callback<MusicTrackDto>>,
     #[prop_or_default]
     pub on_sort: Option<Callback<Option<(usize, SortOrder)>, ()>>,
+    /// Plays from one global song offset across pages instead of
+    /// the visible page.
+    #[prop_or_default]
+    pub on_play_from_offset: Option<Callback<usize>>,
 }
 
 #[component]
@@ -304,6 +319,10 @@ pub struct TrackPagedTableProps {
     pub on_open_artist: Option<Callback<(String, String)>>,
     #[prop_or_default]
     pub on_sort: Option<Callback<Option<(usize, SortOrder)>, ()>>,
+    /// Plays from one global song offset across pages instead of
+    /// the visible page.
+    #[prop_or_default]
+    pub on_play_from_offset: Option<Callback<usize>>,
 }
 
 #[component]
@@ -316,6 +335,7 @@ pub fn TrackPagedTable(props: &TrackPagedTableProps) -> Html {
         on_open_artist: props.on_open_artist.clone(),
         on_remove: None,
         on_sort: props.on_sort.clone(),
+        on_play_from_offset: props.on_play_from_offset.clone(),
     };
     let context = use_track_table_context(&table_props);
     let definition = context.definition();

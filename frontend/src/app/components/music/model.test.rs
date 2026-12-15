@@ -335,3 +335,46 @@ fn home_emptiness_distinguishes_no_music_from_no_history() {
     };
     assert_eq!(artist.name, "Artist");
 }
+
+#[test]
+fn history_bookkeeper_pushes_on_open_and_pops_on_popstate() {
+    let mut bookkeeper = HistoryBookkeeper::new();
+    assert_eq!(bookkeeper.pushed(), 0);
+    assert_eq!(bookkeeper.internal_back(), BackAction::RouteStack);
+    assert!(!bookkeeper.on_popstate(), "no entry waits, the stack stays");
+
+    assert!(bookkeeper.on_detail_opened(1, 2), "the first detail page pushes");
+    assert_eq!(bookkeeper.pushed(), 1);
+    assert!(!bookkeeper.on_detail_opened(2, 2), "reopening the current route pushes nothing");
+    assert_eq!(bookkeeper.pushed(), 1);
+    assert!(bookkeeper.on_detail_opened(2, 3), "a stacked detail page pushes again");
+    assert_eq!(bookkeeper.pushed(), 2);
+    assert_eq!(bookkeeper.internal_back(), BackAction::BrowserHistory);
+
+    assert!(bookkeeper.on_popstate(), "browser back pops one detail page");
+    assert_eq!(bookkeeper.pushed(), 1);
+    assert!(bookkeeper.on_popstate(), "a second browser back pops the next one");
+    assert_eq!(bookkeeper.pushed(), 0);
+    assert!(!bookkeeper.on_popstate(), "further arrivals belong to earlier navigations");
+    assert_eq!(bookkeeper.internal_back(), BackAction::RouteStack);
+
+    assert!(bookkeeper.on_detail_opened(1, 2));
+    bookkeeper.reset();
+    assert_eq!(bookkeeper.pushed(), 0, "a section change forgets the pushed entries");
+    assert!(!bookkeeper.on_popstate());
+}
+
+#[test]
+fn queue_from_offset_takes_the_clicked_song_and_followers_capped() {
+    let tracks: Vec<MusicTrackDto> = (0..5).map(|index| track(&format!("tr-{index}"))).collect();
+    let queued = queue_from_offset(&tracks, 2);
+    assert_eq!(queued.iter().map(|queued| queued.id.as_str()).collect::<Vec<_>>(), ["tr-2", "tr-3", "tr-4"]);
+    assert!(queue_from_offset(&tracks, 5).is_empty(), "past the end queues nothing");
+    assert_eq!(queue_from_offset(&tracks, 0).len(), 5);
+
+    let many: Vec<MusicTrackDto> = (0..600).map(|index| track(&format!("tr-{index}"))).collect();
+    let capped = queue_from_offset(&many, 50);
+    assert_eq!(capped.len(), SONGS_QUEUE_CAP, "the queue caps at 500 songs");
+    assert_eq!(capped[0].id, "tr-50");
+    assert_eq!(capped[SONGS_QUEUE_CAP - 1].id, "tr-549");
+}

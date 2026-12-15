@@ -36,7 +36,22 @@
     align-items: center;
     gap: var(--gap-default);
     min-width: 0;
-    flex: 0 1 260px;
+    flex: 0 1 size.$music-player-identity-width;
+  }
+
+  &__cover-button {
+    display: flex;
+    flex: none;
+    padding: 0;
+    border: 0;
+    background: none;
+    cursor: pointer;
+    border-radius: var(--border-radius-small);
+
+    &:focus-visible {
+      outline: 2px solid var(--theme-palette-border-focus);
+      outline-offset: 2px;
+    }
   }
 
   &__cover {
@@ -82,35 +97,11 @@
   }
 
   &__controls {
-    display: flex;
-    align-items: center;
-    gap: var(--gap-small);
     flex: none;
   }
 
   &__optional {
     display: contents;
-  }
-
-  &__seek {
-    display: flex;
-    align-items: center;
-    gap: var(--gap-small);
-    flex: 1 1 auto;
-    min-width: 120px;
-  }
-
-  &__seek-slider {
-    flex: 1 1 auto;
-    min-width: 0;
-  }
-
-  &__time {
-    color: var(--modest-text-color);
-    font-size: var(--font-size-sm);
-    min-width: 2.75rem;
-    text-align: center;
-    font-variant-numeric: tabular-nums;
   }
 
   &__actions {
@@ -125,10 +116,6 @@
     gap: var(--gap-small);
   }
 
-  &__volume-slider {
-    width: 6.5rem;
-  }
-
   // The player sliders carry no numeric box; the time labels and
   // the slider position show the values instead.
   .tp__range-slider {
@@ -137,46 +124,6 @@
 
   .tp__range-slider__value {
     display: none;
-  }
-
-  &__queue {
-    border: 1px solid var(--card-border-color);
-    border-radius: var(--border-radius);
-    background-color: var(--input-background-color);
-    padding: var(--padding-small);
-    max-height: 40vh;
-    overflow: auto;
-    box-sizing: border-box;
-  }
-
-  &__queue-title {
-    font-weight: bold;
-    margin-bottom: var(--gap-small);
-  }
-
-  &__queue-list {
-    display: flex;
-    flex-flow: column;
-    gap: var(--gap-micro);
-
-    li {
-      display: flex;
-      align-items: center;
-      gap: var(--gap-small);
-      border-radius: var(--border-radius-small);
-      padding: 0 var(--padding-micro);
-
-      .tp__text-button {
-        flex: 1 1 auto;
-        min-width: 0;
-        justify-content: flex-start;
-      }
-    }
-  }
-
-  &__queue-row--current {
-    background-color: var(--text-button-active-background-color);
-    color: var(--text-button-active-color);
   }
 
   @media (max-width: size.$mobile-breakpoint) {
@@ -188,9 +135,135 @@
       flex: 1 1 auto;
     }
 
-    &__optional,
-    &__seek {
+    &__optional {
       display: none !important;
     }
   }
+}
+
+// Transport controls shared by the bar and the now playing view.
+// The seek row hides on phones only through the bar optional span.
+.tp__music-transport {
+  &__controls {
+    display: flex;
+    align-items: center;
+    gap: var(--gap-small);
+    flex: none;
+  }
+
+  &__seek {
+    display: flex;
+    align-items: center;
+    gap: var(--gap-small);
+    flex: 1 1 auto;
+    min-width: size.$music-player-seek-min-width;
+  }
+
+  &__seek-slider {
+    flex: 1 1 auto;
+    min-width: 0;
+  }
+
+  &__time {
+    color: var(--modest-text-color);
+    font-size: var(--font-size-sm);
+    min-width: size.$music-player-time-width;
+    text-align: center;
+    font-variant-numeric: tabular-nums;
+  }
+
+  &__volume {
+    display: flex;
+    align-items: center;
+    gap: var(--gap-small);
+  }
+
+  &__volume-slider {
+    width: size.$music-player-volume-width;
+  }
+}
+
+// The queue list shared by the bar panel and the up next tab.
+.tp__music-queue-list {
+  border: 1px solid var(--card-border-color);
+  border-radius: var(--border-radius);
+  background-color: var(--input-background-color);
+  padding: var(--padding-small);
+  max-height: 40vh;
+  overflow: auto;
+  box-sizing: border-box;
+
+  &__header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--gap-default);
+  }
+
+  &__title {
+    font-weight: bold;
+  }
+
+  &__hint {
+    margin: var(--gap-small) 0;
+    color: var(--modest-text-color);
+    font-size: var(--font-size-sm);
+  }
+
+  &__rows {
+    display: flex;
+    flex-flow: column;
+    gap: var(--gap-micro);
+    margin: 0;
+    padding: 0;
+    list-style: none;
+
+    li {
+      display: flex;
+      align-items: center;
+      gap: var(--gap-small);
+      border-radius: var(--border-radius-small);
+      padding: 0 var(--padding-micro);
+      cursor: grab;
+
+      .tp__text-button {
+        flex: 1 1 auto;
+        min-width: 0;
+        justify-content: flex-start;
+      }
+
+      &:focus-visible {
+        outline: 2px solid var(--theme-palette-border-focus);
+        outline-offset: 1px;
+      }
+    }
+  }
+
+  &__row--current {
+    background-color: var(--text-button-active-background-color);
+    color: var(--text-button-active-color);
+  }
+
+  &__row--drag-over {
+    outline: 2px dashed var(--music-accent, var(--theme-brand-primary));
+    outline-offset: -2px;
+  }
+
+  &__grip {
+    display: flex;
+    flex: none;
+    color: var(--modest-text-color);
+    cursor: grab;
+
+    svg {
+      width: 1.1rem;
+      height: 1.1rem;
+    }
+  }
+}
+
+// Directional media icons mirror in RTL layouts.
+[dir="rtl"] .tp__music-transport__controls .icon-SkipPrevious,
+[dir="rtl"] .tp__music-transport__controls .icon-SkipNext {
+  transform: scaleX(-1);
 }

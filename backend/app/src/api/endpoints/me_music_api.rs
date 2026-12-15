@@ -131,9 +131,20 @@ fn parse_sort<'a>(params: &'a Params, allowed: &[&str], default: &'a str) -> Res
     }
 }
 
+/// Parses the `seed` of a random album page. A missing seed mints
+/// a fresh one that the answer carries back, so the next page asks
+/// for the same shuffle; a malformed seed answers 400.
+#[allow(clippy::result_large_err)]
+fn parse_seed(params: &Params) -> Result<u64, Response> {
+    match params.get("seed") {
+        Some(raw) => raw.parse::<u64>().map_err(|_| bad_request("invalid_seed")),
+        None => Ok(fastrand::u64(..)),
+    }
+}
+
 /// One page slice of a full ordered list, with the pre-page total.
 fn page_of<T: Clone + PartialEq>(items: &[T], offset: usize, limit: usize) -> MusicPageDto<T> {
-    MusicPageDto { items: items.iter().skip(offset).take(limit).cloned().collect(), total: items.len() }
+    MusicPageDto { items: items.iter().skip(offset).take(limit).cloned().collect(), total: items.len(), seed: None }
 }
 
 /// The resolved music access of one request: the state key and
@@ -610,6 +621,10 @@ async fn get_albums(
         Ok(sort) => sort,
         Err(response) => return response,
     };
+    let seed = match parse_seed(&params) {
+        Ok(seed) => seed,
+        Err(response) => return response,
+    };
     let data = match load_data(&state, &access).await {
         Ok(data) => data,
         Err(response) => return response,
@@ -633,7 +648,7 @@ async fn get_albums(
                 from_year: None,
                 to_year: None,
                 genre: None,
-                seed: fastrand::u64(..),
+                seed,
             })
         }
     };
@@ -645,7 +660,8 @@ async fn get_albums(
         .filter_map(|position| view.album_by_index(*position))
         .map(|album| album_dto(view, &data, album, &ctx))
         .collect();
-    Json(MusicPageDto { items, total: page.total }).into_response()
+    let seed = (sort == "random").then_some(seed);
+    Json(MusicPageDto { items, total: page.total, seed }).into_response()
 }
 
 async fn get_album(
@@ -710,7 +726,7 @@ async fn get_artists(
         .filter_map(|position| view.artist_by_index(*position))
         .map(|artist| artist_dto(&data, artist, &ctx))
         .collect();
-    Json(MusicPageDto { items, total: page.total }).into_response()
+    Json(MusicPageDto { items, total: page.total, seed: None }).into_response()
 }
 
 /// Top tracks of one artist from the user's plays: credited
@@ -840,7 +856,7 @@ async fn get_songs(
         .filter_map(|position| index.tracks().get(*position))
         .map(|track| track_dto(view, &data, track, &ctx))
         .collect();
-    Json(MusicPageDto { items, total: page.total }).into_response()
+    Json(MusicPageDto { items, total: page.total, seed: None }).into_response()
 }
 
 async fn get_genres(
@@ -860,7 +876,7 @@ async fn get_genres(
     let mut ordered: Vec<MusicGenre> = view.genres().to_vec();
     ordered.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()).then_with(|| a.name.cmp(&b.name)));
     let page = page_of(&ordered, offset, limit);
-    Json(MusicPageDto { items: page.items.iter().map(genre_dto).collect::<Vec<_>>(), total: page.total })
+    Json(MusicPageDto { items: page.items.iter().map(genre_dto).collect::<Vec<_>>(), total: page.total, seed: None })
         .into_response()
 }
 
@@ -2483,6 +2499,61 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         assert_eq!(item_ids(&body), vec![ids.other_album.clone()]);
         assert_eq!(body["total"], 1);
+    }
+
+    #[tokio::test]
+    async fn album_random_seed_pages_are_stable_and_complete() {
+        let env = setup_env().await;
+        let ids = &env.ids;
+        let (status, full) = get(&env.state, &env.alice, "/api/v1/me/music/albums?sort=random&seed=42&limit=50").await;
+        assert_eq!(status, StatusCode::OK, "{full}");
+        assert_eq!(full["seed"], 42);
+        let full_ids = item_ids(&full);
+        assert_eq!(full_ids.len(), 3);
+
+        let (status, page_one) =
+            get(&env.state, &env.alice, "/api/v1/me/music/albums?sort=random&seed=42&offset=0&limit=2").await;
+        assert_eq!(status, StatusCode::OK, "{page_one}");
+        let (status, page_two) =
+            get(&env.state, &env.alice, "/api/v1/me/music/albums?sort=random&seed=42&offset=2&limit=2").await;
+        assert_eq!(status, StatusCode::OK, "{page_two}");
+        let page_one_ids = item_ids(&page_one);
+        let page_two_ids = item_ids(&page_two);
+        assert_eq!(page_one_ids.len(), 2);
+        assert_eq!(page_two_ids.len(), 1);
+        let mut paged = page_one_ids.clone();
+        paged.extend(page_two_ids.iter().cloned());
+        assert_eq!(paged, full_ids, "seeded pages keep the single-page order");
+        let mut union = paged.clone();
+        union.sort();
+        let mut expected = vec![ids.abbey_album.clone(), ids.middle_album.clone(), ids.zoo_album.clone()];
+        expected.sort();
+        assert_eq!(union, expected, "pages cover the full set without duplicates");
+
+        // Without a seed the answer carries a fresh one for the next page.
+        let (status, first) = get(&env.state, &env.alice, "/api/v1/me/music/albums?sort=random&offset=0&limit=2").await;
+        assert_eq!(status, StatusCode::OK, "{first}");
+        let fresh_seed = first["seed"].as_u64().expect("fresh seed in the response");
+        let (status, second) = get(
+            &env.state,
+            &env.alice,
+            &format!("/api/v1/me/music/albums?sort=random&seed={fresh_seed}&offset=2&limit=2"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{second}");
+        let mut continued = item_ids(&first);
+        continued.extend(item_ids(&second));
+        assert_eq!(continued.len(), 3);
+        union.clone_from(&continued);
+        union.sort();
+        assert_eq!(union, expected, "the returned seed continues the same shuffle");
+
+        let (status, body) = get(&env.state, &env.alice, "/api/v1/me/music/albums?sort=random&seed=nope").await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body, serde_json::json!({ "error": "invalid_seed" }));
+        let (status, body) = get(&env.state, &env.alice, "/api/v1/me/music/albums?sort=name").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(body.get("seed").is_none(), "non-random pages carry no seed: {body}");
     }
 
     #[tokio::test]
