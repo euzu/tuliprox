@@ -474,6 +474,37 @@ follows the most recent plays album by album, forgotten favourites are starred o
 60 days, and recently added follows the catalog add time. Errors answer `{ "error": "<code>" }` with 400 for bad
 parameters and 404 for unknown ids and ids outside the user's target, like the rest of the music API.
 
+### Web UI pages
+
+The Music tab of the user view browses the same catalog over this JSON API. A left sub-navigation (a horizontally
+scrollable chip row on narrow screens) switches between Home, Search, Albums, Artists, Songs, Genres and
+Playlists; album, artist, genre and playlist detail pages open inside the tab with a back button and breadcrumbs.
+
+* **Home** shows the shelves of `GET /me/music/home`: quick picks and forgotten favourites as horizontally paged
+  song grids (covers at size 128, click to play), listen again and recently added as large album cards (cover
+  300, hover play button), and the top genres as chips into their genre pages. Without music the page explains
+  that a music library is needed; without play history it explains that the shelves fill in after the first plays.
+* **Albums** is a responsive grid of album cards (cover 300, lazy loaded) with a sort select (name, artist, year,
+  recent, frequent, random). **Artists** is a name-sorted grid of round artist cards; the cover comes from the
+  first album. Both load the next hundred entries as you scroll.
+* **Songs** is the shared paged track table (action menu, number, title with small cover, artist, album,
+  duration, plays, star). A double-click plays the song with its page as the queue; the title and artist sorts
+  run on the server.
+* **Genres** lists genre cards with song and album counts. A genre page shows its albums and its songs.
+* **Playlists** lists your own playlists and the public playlists of other users, with a new-playlist action. A
+  playlist page shows a cover mosaic of the first four covers, the owner, track count and duration, Play and
+  Shuffle, and the track table. The owner can rename the playlist, toggle its public flag, delete it (with a
+  confirmation), and remove tracks from the row menu.
+
+Every track row and tile has the same action menu: Play, Play next, Add to queue, Add to playlist (your
+playlists or a new one), Star or Unstar, Go to album and Go to artist. Album and artist cards carry the matching
+subset (play, shuffle where it applies, star, and the jump to the artist). Star toggles apply optimistically and
+roll back with a toast when the server write fails. Album pages add Play, Shuffle and Star over the whole album
+with tracks grouped by disc on multi-disc albums; artist pages add Play and Shuffle over the top tracks (from
+your play counts, up to ten) above the albums grid. Search debounces input by 250 ms, drops stale answers, shows
+Songs, Albums and Artists sections, and plays the first song hit on Enter. Covers are lazy loaded in fixed square
+boxes at sizes 128 (rows and tiles), 300 (cards) and 600 (detail heroes), so grids do not shift while loading.
+
 ### Media URLs and playback
 
 Browsers cannot send the API user JWT to `<audio>` and `<img>` elements, so playback and covers use bound tokens

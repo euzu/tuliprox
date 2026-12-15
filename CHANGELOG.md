@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+- **The Web UI music tab is the full browse UI.** The placeholder rows give way to a sub-navigation (left column
+  on wide screens, scrollable chip row on narrow ones) over Home, Search, Albums, Artists, Songs, Genres and
+  Playlists, with album, artist, genre and playlist detail pages inside the tab behind a back button and
+  breadcrumbs. Home shows quick picks and forgotten favourites as horizontally paged song grids, listen again
+  and recently added as large album cards, and genres as chips, with empty states for no music yet and no
+  history yet. Albums and artists load in infinite pages of 100 behind lazy-covered cards (albums with a
+  name, artist, year, recent, frequent and random sort), songs use the shared paged track table with server
+  sorts and double-click play, and search debounces 250 ms behind a stale-response guard with Enter playing the
+  first hit. Every row and card carries the track action menu (play, play next, queue, add to playlist or a new
+  playlist, optimistic star with rollback toast, go to album and artist); album pages group tracks by disc and
+  artist pages lead with top tracks; playlist pages show the cover mosaic and, for the owner, rename, public
+  toggle, confirmed delete and track removal. The shared table component gains a double-click row callback.
+
 - **The Web UI music tab has a player shell.** API users with `capabilities.music` get a Playlist and Music tab
   switch above which the player engine runs, so playback continues across tabs. The sticky player bar shows
   cover, title, transport controls, seek and volume sliders, a star toggle and the queue panel; the Music tab

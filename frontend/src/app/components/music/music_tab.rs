@@ -1,208 +1,242 @@
-use super::player::provider::use_music_player;
-use crate::{
-    app::components::{AppIcon, IconButton},
-    hooks::use_service_context,
-    i18n::{use_translation, YewI18n},
-    services::cover_url_with_size,
+use super::{
+    detail::{AlbumPage, ArtistPage, GenrePage, PlaylistPage},
+    home::HomePage,
+    library::{AlbumsPage, ArtistsPage, GenresPage, PlaylistsPage, SongsPage},
+    menus::AddToPlaylistDialog,
+    model::{MusicRoute, MusicSection, RouteEntry, RouteStack},
+    search::SearchPage,
 };
-use shared::model::{MusicAlbumDto, MusicHomeDto, MusicTrackDto};
+use crate::{
+    app::components::{menu_item::MenuItem, Breadcrumbs, IconButton},
+    i18n::use_translation,
+};
+use shared::model::{MusicPlaylistDto, MusicTrackDto};
 use std::rc::Rc;
-use yew::{platform::spawn_local, prelude::*};
+use yew::prelude::*;
 
-/// Placeholder body of the music tab until the browse pages land:
-/// the home shelves as plain rows. Track rows play, queue the next
-/// track, or add to the queue; album rows load the album and play
-/// its first track.
+/// Navigation callbacks every browse page receives from the tab shell.
+#[derive(Properties, Clone, PartialEq)]
+pub struct MusicPageProps {
+    pub on_open_album: Callback<(String, String)>,
+    pub on_open_artist: Callback<(String, String)>,
+    pub on_open_genre: Callback<String>,
+    pub on_open_playlist: Callback<MusicPlaylistDto>,
+    pub on_add_to_playlist: Callback<MusicTrackDto>,
+}
+
+/// The music tab: a sub-navigation over the browse sections (a left
+/// column on wide screens, a scrollable chip row on narrow ones)
+/// and the open page inside it. Detail pages stack over their
+/// section with a back button and breadcrumbs; the stack lives in
+/// component state.
 #[component]
-pub fn MusicTabPlaceholder() -> Html {
+pub fn MusicTab() -> Html {
     let translate = use_translation();
-    let services = use_service_context();
-    let engine = use_music_player();
-    let home = use_state(|| None::<Rc<MusicHomeDto>>);
-    let failed = use_state(|| false);
+    let stack = use_state(RouteStack::default);
+    let add_track = use_state(|| None::<MusicTrackDto>);
 
-    {
-        let home = home.clone();
-        let failed = failed.clone();
-        let music = Rc::clone(&services.music);
-        use_effect_with((), move |()| {
-            spawn_local(async move {
-                match music.get_home().await {
-                    Ok(Some(dto)) => home.set(Some(dto)),
-                    _ => failed.set(true),
-                }
-            });
-        });
-    }
+    let go_section = {
+        let stack = stack.clone();
+        Callback::from(move |section: MusicSection| {
+            let mut next = (*stack).clone();
+            next.go_section(section);
+            stack.set(next);
+        })
+    };
 
-    let Some(home) = (*home).clone() else {
-        let label = if *failed { translate.t("LABEL.MUSIC_LOAD_FAILED") } else { translate.t("LABEL.MUSIC_LOADING") };
-        return html! { <div class="tp__music-tab"><p>{ label }</p></div> };
+    let open_album = {
+        let stack = stack.clone();
+        Callback::from(move |(album_id, album_name): (String, String)| {
+            let mut next = (*stack).clone();
+            next.open(RouteEntry::detail(MusicRoute::Album(album_id), album_name));
+            stack.set(next);
+        })
+    };
+
+    let open_artist = {
+        let stack = stack.clone();
+        Callback::from(move |(artist_id, artist_name): (String, String)| {
+            let mut next = (*stack).clone();
+            next.open(RouteEntry::detail(MusicRoute::Artist(artist_id), artist_name));
+            stack.set(next);
+        })
+    };
+
+    let open_genre = {
+        let stack = stack.clone();
+        Callback::from(move |name: String| {
+            let mut next = (*stack).clone();
+            next.open(RouteEntry::detail(MusicRoute::Genre(name.clone()), name));
+            stack.set(next);
+        })
+    };
+
+    let open_playlist = {
+        let stack = stack.clone();
+        Callback::from(move |playlist: MusicPlaylistDto| {
+            let mut next = (*stack).clone();
+            next.open(RouteEntry::detail(MusicRoute::Playlist(playlist.id.clone()), playlist.name.clone()));
+            stack.set(next);
+        })
+    };
+
+    let add_to_playlist = {
+        let add_track = add_track.clone();
+        Callback::from(move |track: MusicTrackDto| add_track.set(Some(track)))
+    };
+
+    let page_props = MusicPageProps {
+        on_open_album: open_album.clone(),
+        on_open_artist: open_artist.clone(),
+        on_open_genre: open_genre.clone(),
+        on_open_playlist: open_playlist.clone(),
+        on_add_to_playlist: add_to_playlist.clone(),
+    };
+
+    let current = stack.current().clone();
+    let current_section = current.section();
+
+    let on_nav_click = {
+        let go_section = go_section.clone();
+        Callback::from(move |(name, _event): (String, MouseEvent)| {
+            if let Some(section) = MusicSection::ALL.iter().find(|section| section.id() == name) {
+                go_section.emit(*section);
+            }
+        })
+    };
+
+    let on_back = {
+        let stack = stack.clone();
+        Callback::from(move |_: (String, MouseEvent)| {
+            let mut next = (*stack).clone();
+            if next.back() {
+                stack.set(next);
+            }
+        })
+    };
+
+    let on_crumb_click = {
+        let stack = stack.clone();
+        Callback::from(move |(_name, index): (String, usize)| {
+            let mut next = (*stack).clone();
+            next.jump_to(index);
+            stack.set(next);
+        })
+    };
+
+    let crumb_items: Rc<Vec<String>> = Rc::new(
+        stack
+            .entries()
+            .iter()
+            .map(|entry| match &entry.route {
+                MusicRoute::Section(section) => translate.t(section.label_key()),
+                MusicRoute::Album(_) => entry_title_or(&entry.title, translate.t("LABEL.MUSIC_BROWSE_ALBUMS")),
+                MusicRoute::Artist(_) => entry_title_or(&entry.title, translate.t("LABEL.MUSIC_BROWSE_ARTISTS")),
+                MusicRoute::Genre(_) => entry_title_or(&entry.title, translate.t("LABEL.MUSIC_GENRES")),
+                MusicRoute::Playlist(_) => entry_title_or(&entry.title, translate.t("LABEL.PLAYLISTS")),
+            })
+            .collect(),
+    );
+
+    let detail_header = if stack.depth() > 1 {
+        html! {
+            <div class="tp__music-tab__detail-header">
+                <IconButton
+                    name="music-back"
+                    icon="ChevronLeft"
+                    hint={translate.t("LABEL.BACK")}
+                    aria_label={translate.t("LABEL.BACK")}
+                    onclick={on_back}
+                />
+                <Breadcrumbs items={crumb_items} onclick={on_crumb_click} />
+            </div>
+        }
+    } else {
+        html! {}
+    };
+
+    let page = match &current {
+        MusicRoute::Section(MusicSection::Home) => html! { <HomePage page_props={page_props.clone()} /> },
+        MusicRoute::Section(MusicSection::Search) => html! { <SearchPage page_props={page_props.clone()} /> },
+        MusicRoute::Section(MusicSection::Albums) => html! { <AlbumsPage page_props={page_props.clone()} /> },
+        MusicRoute::Section(MusicSection::Artists) => html! { <ArtistsPage page_props={page_props.clone()} /> },
+        MusicRoute::Section(MusicSection::Songs) => html! { <SongsPage page_props={page_props.clone()} /> },
+        MusicRoute::Section(MusicSection::Genres) => html! { <GenresPage page_props={page_props.clone()} /> },
+        MusicRoute::Section(MusicSection::Playlists) => html! { <PlaylistsPage page_props={page_props.clone()} /> },
+        MusicRoute::Album(album_id) => {
+            html! { <AlbumPage album_id={album_id.clone()} page_props={page_props.clone()} /> }
+        }
+        MusicRoute::Artist(artist_id) => {
+            html! { <ArtistPage artist_id={artist_id.clone()} page_props={page_props.clone()} /> }
+        }
+        MusicRoute::Genre(name) => html! { <GenrePage genre_name={name.clone()} page_props={page_props.clone()} /> },
+        MusicRoute::Playlist(playlist_id) => {
+            let on_deleted = {
+                let stack = stack.clone();
+                Callback::from(move |()| {
+                    let mut next = (*stack).clone();
+                    if !next.back() {
+                        next.go_section(MusicSection::Playlists);
+                    }
+                    stack.set(next);
+                })
+            };
+            html! { <PlaylistPage playlist_id={playlist_id.clone()} {on_deleted} page_props={page_props.clone()} /> }
+        }
+    };
+
+    let add_dialog = match &*add_track {
+        Some(track) => {
+            let add_track = add_track.clone();
+            html! {
+                <AddToPlaylistDialog
+                    track={track.clone()}
+                    on_close={Callback::from(move |()| add_track.set(None))}
+                />
+            }
+        }
+        None => html! {},
     };
 
     html! {
         <div class="tp__music-tab">
-            { track_shelf(&translate.t("LABEL.MUSIC_QUICK_PICKS"), &home.quick_picks, &engine, &translate) }
-            { album_shelf(&translate.t("LABEL.MUSIC_LISTEN_AGAIN"), &home.listen_again, &services.music, &engine, &translate) }
-            { track_shelf(&translate.t("LABEL.MUSIC_FORGOTTEN_FAVOURITES"), &home.forgotten_favourites, &engine, &translate) }
-            { album_shelf(&translate.t("LABEL.MUSIC_RECENTLY_ADDED"), &home.recently_added, &services.music, &engine, &translate) }
-            { genre_shelf(&translate.t("LABEL.MUSIC_GENRES"), &home.genres.iter().map(|genre| genre.name.clone()).collect::<Vec<String>>()) }
+            <nav class="tp__music-tab__nav" aria-label={translate.t("LABEL.MUSIC")}>
+                { for MusicSection::ALL.iter().map(|section| html! {
+                    <MenuItem
+                        key={section.id()}
+                        name={section.id().to_string()}
+                        label={translate.t(section.label_key())}
+                        icon={section_icon(*section).to_string()}
+                        class={if *section == current_section { "active" } else { "" }}
+                        onclick={on_nav_click.clone()}
+                    />
+                }) }
+            </nav>
+            <main class="tp__music-tab__main">
+                { detail_header }
+                { page }
+            </main>
+            { add_dialog }
         </div>
     }
 }
 
-fn track_shelf(
-    title: &str,
-    tracks: &[MusicTrackDto],
-    engine: &Rc<super::player::engine::MusicPlayerEngine>,
-    translate: &YewI18n,
-) -> Html {
-    if tracks.is_empty() {
-        return html! {};
-    }
-    let shelf: Vec<MusicTrackDto> = tracks.to_vec();
-    html! {
-        <section class="tp__music-tab__shelf">
-            <h2>{ title.to_string() }</h2>
-            { for shelf.iter().enumerate().map(|(index, track)| {
-                let engine_play = engine.clone();
-                let shelf_play = shelf.clone();
-                let engine_next = engine.clone();
-                let engine_add = engine.clone();
-                let track_next = track.clone();
-                let track_add = track.clone();
-                let subtitle = track_subtitle(track);
-                html! {
-                    <div class="tp__music-tab__row" key={format!("{}-{index}", track.id)}>
-                        { row_cover(track) }
-                        <span class="tp__music-tab__row-text">
-                            <span class="tp__music-tab__row-title">{ &track.title }</span>
-                            <span class="tp__music-tab__row-artist">{ subtitle }</span>
-                        </span>
-                        <IconButton
-                            name={format!("play-{index}")}
-                            icon="Play"
-                            hint={translate.t("LABEL.MUSIC_PLAY")}
-                            aria_label={translate.t("LABEL.MUSIC_PLAY")}
-                            onclick={Callback::from(move |_: (String, MouseEvent)| engine_play.play_now(shelf_play.clone(), index))}
-                        />
-                        <IconButton
-                            name={format!("next-{index}")}
-                            icon="SkipNext"
-                            hint={translate.t("LABEL.MUSIC_PLAY_NEXT")}
-                            aria_label={translate.t("LABEL.MUSIC_PLAY_NEXT")}
-                            onclick={Callback::from(move |_: (String, MouseEvent)| engine_next.play_next(track_next.clone()))}
-                        />
-                        <IconButton
-                            name={format!("add-{index}")}
-                            icon="PlaylistAdd"
-                            hint={translate.t("LABEL.MUSIC_ADD_TO_QUEUE")}
-                            aria_label={translate.t("LABEL.MUSIC_ADD_TO_QUEUE")}
-                            onclick={Callback::from(move |_: (String, MouseEvent)| engine_add.add_to_queue(track_add.clone()))}
-                        />
-                    </div>
-                }
-            }) }
-        </section>
-    }
-}
-
-fn album_shelf(
-    title: &str,
-    albums: &[MusicAlbumDto],
-    service: &Rc<crate::services::MusicService>,
-    engine: &Rc<super::player::engine::MusicPlayerEngine>,
-    translate: &YewI18n,
-) -> Html {
-    if albums.is_empty() {
-        return html! {};
-    }
-    html! {
-        <section class="tp__music-tab__shelf">
-            <h2>{ title.to_string() }</h2>
-            { for albums.iter().map(|album| {
-                let service = service.clone();
-                let engine = engine.clone();
-                let album_id = album.id.clone();
-                let label = album_subtitle(album);
-                html! {
-                    <div class="tp__music-tab__row" key={album.id.clone()}>
-                        { album_cover(album) }
-                        <span class="tp__music-tab__row-text">
-                            <span class="tp__music-tab__row-title">{ &album.name }</span>
-                            <span class="tp__music-tab__row-artist">{ label }</span>
-                        </span>
-                        <IconButton
-                            name={format!("album-{}", album.id)}
-                            icon="Play"
-                            hint={translate.t("LABEL.MUSIC_PLAY")}
-                            aria_label={translate.t("LABEL.MUSIC_PLAY")}
-                            onclick={Callback::from(move |_: (String, MouseEvent)| {
-                                let service = service.clone();
-                                let engine = engine.clone();
-                                let album_id = album_id.clone();
-                                spawn_local(async move {
-                                    if let Ok(Some(detail)) = service.get_album(&album_id).await {
-                                        if !detail.tracks.is_empty() {
-                                            engine.play_now(detail.tracks.clone(), 0);
-                                        }
-                                    }
-                                });
-                            })}
-                        />
-                    </div>
-                }
-            }) }
-        </section>
-    }
-}
-
-fn genre_shelf(title: &str, genres: &[String]) -> Html {
-    if genres.is_empty() {
-        return html! {};
-    }
-    html! {
-        <section class="tp__music-tab__shelf">
-            <h2>{ title.to_string() }</h2>
-            <div class="tp__music-tab__genres">
-                { for genres.iter().map(|genre| html! { <span class="tp__music-tab__genre" key={genre.clone()}>{ genre.clone() }</span> }) }
-            </div>
-        </section>
-    }
-}
-
-fn row_cover(track: &MusicTrackDto) -> Html {
-    match track.cover_url.as_deref() {
-        Some(cover_url) => {
-            html! { <img class="tp__music-tab__cover" src={cover_url_with_size(cover_url, 128)} alt="" /> }
-        }
-        None => {
-            html! { <span class="tp__music-tab__cover tp__music-tab__cover--empty" aria-hidden="true"><AppIcon name="Music" /></span> }
-        }
-    }
-}
-
-fn album_cover(album: &MusicAlbumDto) -> Html {
-    match album.cover_url.as_deref() {
-        Some(cover_url) => {
-            html! { <img class="tp__music-tab__cover" src={cover_url_with_size(cover_url, 128)} alt="" /> }
-        }
-        None => {
-            html! { <span class="tp__music-tab__cover tp__music-tab__cover--empty" aria-hidden="true"><AppIcon name="Music" /></span> }
-        }
-    }
-}
-
-fn track_subtitle(track: &MusicTrackDto) -> String {
-    let artist = track.artist.as_deref().unwrap_or_default();
-    let album = track.album.as_deref().unwrap_or_default();
-    if artist.is_empty() {
-        album.to_string()
-    } else if album.is_empty() {
-        artist.to_string()
+fn entry_title_or(title: &str, fallback: String) -> String {
+    if title.is_empty() {
+        fallback
     } else {
-        format!("{artist} - {album}")
+        title.to_string()
     }
 }
 
-fn album_subtitle(album: &MusicAlbumDto) -> String { album.artist.clone().unwrap_or_default() }
+const fn section_icon(section: MusicSection) -> &'static str {
+    match section {
+        MusicSection::Home => "Clock",
+        MusicSection::Search => "Search",
+        MusicSection::Albums => "Record",
+        MusicSection::Artists => "User",
+        MusicSection::Songs => "Headphones",
+        MusicSection::Genres => "Music",
+        MusicSection::Playlists => "Playlist",
+    }
+}

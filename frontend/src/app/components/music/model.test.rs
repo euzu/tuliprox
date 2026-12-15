@@ -1,0 +1,337 @@
+use super::*;
+use shared::model::{MusicAlbumDto, MusicArtistDto, MusicGenreDto};
+
+fn track(id: &str) -> MusicTrackDto {
+    MusicTrackDto {
+        id: id.to_string(),
+        title: format!("Title {id}"),
+        artist: Some("Artist".to_string()),
+        album: Some("Album".to_string()),
+        album_id: Some("al-1".to_string()),
+        artist_id: Some("ar-1".to_string()),
+        duration_secs: Some(180),
+        track_no: Some(1),
+        disc_no: Some(1),
+        year: Some(2001),
+        genre: Some("Rock".to_string()),
+        starred: false,
+        rating: 0,
+        play_count: 0,
+        cover_id: Some("al-1".to_string()),
+        suffix: Some("mp3".to_string()),
+        content_type: Some("audio/mpeg".to_string()),
+        bitrate: Some(320),
+        cover_url: None,
+    }
+}
+
+fn track_with(id: &str, disc_no: Option<u32>, cover_url: Option<&str>, duration_secs: Option<u64>) -> MusicTrackDto {
+    let mut dto = track(id);
+    dto.disc_no = disc_no;
+    dto.cover_url = cover_url.map(str::to_string);
+    dto.duration_secs = duration_secs;
+    dto
+}
+
+fn album(id: &str) -> MusicAlbumDto {
+    MusicAlbumDto {
+        id: id.to_string(),
+        name: format!("Album {id}"),
+        artist: Some("Artist".to_string()),
+        artist_id: Some("ar-1".to_string()),
+        cover_id: Some(id.to_string()),
+        song_count: 1,
+        duration_secs: 180,
+        year: Some(2001),
+        genre: Some("Rock".to_string()),
+        created_ms: 0,
+        compilation: false,
+        starred: false,
+        rating: 0,
+        play_count: 0,
+        cover_url: None,
+    }
+}
+
+fn home_with(
+    quick_picks: Vec<MusicTrackDto>,
+    listen_again: Vec<MusicAlbumDto>,
+    recently_added: Vec<MusicAlbumDto>,
+    genres: Vec<MusicGenreDto>,
+) -> MusicHomeDto {
+    MusicHomeDto { quick_picks, listen_again, forgotten_favourites: Vec::new(), recently_added, genres }
+}
+
+#[test]
+fn route_stack_opens_details_backs_and_jumps() {
+    let mut stack = RouteStack::new(MusicSection::Home);
+    assert_eq!(stack.current(), &MusicRoute::Section(MusicSection::Home));
+    assert_eq!(stack.depth(), 1);
+    assert!(!stack.back(), "the section root has nowhere to go back to");
+    assert_eq!(stack.depth(), 1);
+
+    stack.open(RouteEntry::detail(MusicRoute::Album("al-1".to_string()), "Album al-1".to_string()));
+    stack.open(RouteEntry::detail(MusicRoute::Artist("ar-1".to_string()), "Artist".to_string()));
+    assert_eq!(stack.depth(), 3);
+    assert_eq!(stack.current(), &MusicRoute::Artist("ar-1".to_string()));
+    assert_eq!(stack.current().section(), MusicSection::Artists);
+
+    stack.open(RouteEntry::detail(MusicRoute::Artist("ar-1".to_string()), "Artist".to_string()));
+    assert_eq!(stack.depth(), 3, "opening the current route again stays");
+
+    assert!(stack.back());
+    assert_eq!(stack.current(), &MusicRoute::Album("al-1".to_string()));
+
+    stack.open(RouteEntry::detail(MusicRoute::Playlist("pl-1".to_string()), "Mix".to_string()));
+    stack.jump_to(0);
+    assert_eq!(stack.depth(), 1);
+    assert_eq!(stack.current(), &MusicRoute::Section(MusicSection::Home));
+
+    stack.jump_to(9);
+    assert_eq!(stack.depth(), 1, "an out-of-range jump keeps the stack");
+
+    stack.go_section(MusicSection::Songs);
+    assert_eq!(stack.current(), &MusicRoute::Section(MusicSection::Songs));
+    assert_eq!(stack.entries().len(), 1);
+}
+
+#[test]
+fn section_ids_and_label_keys_cover_every_section_once() {
+    let ids: Vec<&str> = MusicSection::ALL.iter().map(|section| section.id()).collect();
+    assert_eq!(ids, ["home", "search", "albums", "artists", "songs", "genres", "playlists"]);
+    for section in MusicSection::ALL {
+        assert!(section.label_key().starts_with("LABEL."), "{}", section.id());
+    }
+    assert_eq!(MusicRoute::Album("al-1".to_string()).section(), MusicSection::Albums);
+    assert_eq!(MusicRoute::Genre("Rock".to_string()).section(), MusicSection::Genres);
+    assert!(!MusicRoute::Section(MusicSection::Home).is_detail());
+    assert!(MusicRoute::Playlist("pl-1".to_string()).is_detail());
+}
+
+#[test]
+fn album_sort_labels_match_the_server_values() {
+    assert_eq!(album_sort_label_key("name"), Some("LABEL.MUSIC_BROWSE_SORT_NAME"));
+    assert_eq!(album_sort_label_key("frequent"), Some("LABEL.MUSIC_BROWSE_SORT_FREQUENT"));
+    assert_eq!(album_sort_label_key("random"), Some("LABEL.MUSIC_BROWSE_SORT_RANDOM"));
+    assert_eq!(album_sort_label_key("bogus"), None);
+    assert_eq!(ALBUM_SORTS.len(), 6);
+}
+
+#[test]
+fn duration_formatting_covers_zero_minutes_and_hours() {
+    assert_eq!(format_duration_secs(None), "");
+    assert_eq!(format_duration_secs(Some(0)), "0:00");
+    assert_eq!(format_duration_secs(Some(59)), "0:59");
+    assert_eq!(format_duration_secs(Some(60)), "1:00");
+    assert_eq!(format_duration_secs(Some(600)), "10:00");
+    assert_eq!(format_duration_secs(Some(3599)), "59:59");
+    assert_eq!(format_duration_secs(Some(3600)), "1:00:00");
+    assert_eq!(format_duration_secs(Some(3661)), "1:01:01");
+    assert_eq!(format_duration_secs(Some(36_000)), "10:00:00");
+
+    let tracks = vec![track_with("tr-1", None, None, Some(90)), track_with("tr-2", None, None, None)];
+    assert_eq!(total_duration_secs(&tracks), 90);
+    assert_eq!(total_duration_secs(&[]), 0);
+}
+
+#[test]
+fn track_subtitle_drops_missing_parts() {
+    let mut dto = track("tr-1");
+    assert_eq!(track_subtitle(&dto), "Artist - Album");
+    dto.album = None;
+    assert_eq!(track_subtitle(&dto), "Artist");
+    dto.artist = None;
+    dto.album = Some("Album".to_string());
+    assert_eq!(track_subtitle(&dto), "Album");
+    dto.album = None;
+    assert_eq!(track_subtitle(&dto), "");
+}
+
+#[test]
+fn disc_grouping_keeps_first_seen_order_and_track_order() {
+    let tracks = vec![
+        track_with("tr-1", Some(1), None, None),
+        track_with("tr-2", Some(1), None, None),
+        track_with("tr-3", Some(2), None, None),
+        track_with("tr-4", Some(1), None, None),
+        track_with("tr-5", None, None, None),
+    ];
+    let groups = group_tracks_by_disc(&tracks);
+    assert_eq!(groups.len(), 3);
+    assert_eq!(groups[0].disc_no, Some(1));
+    let disc_one: Vec<&str> = groups[0].tracks.iter().map(|track| track.id.as_str()).collect();
+    assert_eq!(disc_one, ["tr-1", "tr-2", "tr-4"]);
+    assert_eq!(groups[1].disc_no, Some(2));
+    assert_eq!(groups[2].disc_no, None);
+    assert!(spans_multiple_discs(&tracks));
+
+    let single_disc = vec![track_with("tr-1", Some(1), None, None)];
+    assert!(!spans_multiple_discs(&single_disc));
+    assert!(!spans_multiple_discs(&[]));
+    assert_eq!(group_tracks_by_disc(&[]).len(), 0);
+}
+
+#[test]
+fn mosaic_picks_the_first_distinct_covers_up_to_the_maximum() {
+    let tracks = vec![
+        track_with("tr-1", None, Some("c1"), None),
+        track_with("tr-2", None, None, None),
+        track_with("tr-3", None, Some("c1"), None),
+        track_with("tr-4", None, Some("c2"), None),
+        track_with("tr-5", None, Some("c3"), None),
+        track_with("tr-6", None, Some("c4"), None),
+        track_with("tr-7", None, Some("c5"), None),
+    ];
+    assert_eq!(mosaic_cover_urls(&tracks, 4), ["c1", "c2", "c3", "c4"]);
+    assert_eq!(mosaic_cover_urls(&tracks, 0).len(), 0);
+    assert_eq!(mosaic_cover_urls(&[], 4).len(), 0);
+    assert_eq!(mosaic_cover_urls(&tracks[1..2], 4).len(), 0, "a track without a cover contributes none");
+    let two = vec![track_with("tr-1", None, Some("c1"), None), track_with("tr-2", None, Some(""), None)];
+    assert_eq!(mosaic_cover_urls(&two, 4), ["c1"], "an empty cover url counts as no cover");
+}
+
+#[test]
+fn page_window_advances_by_received_items_without_gaps() {
+    let mut window = PageWindow::new();
+    assert_eq!(window.next_offset(), 0);
+    assert!(window.has_more(), "before the first page more may exist");
+    assert!(window.can_load(false));
+    assert!(!window.can_load(true), "a load in flight blocks the next page");
+
+    assert!(window.append(LIBRARY_PAGE_LIMIT, 230));
+    assert_eq!(window.next_offset(), 100);
+    assert_eq!(window.loaded(), 100);
+    assert!(window.append(LIBRARY_PAGE_LIMIT, 230));
+    assert_eq!(window.next_offset(), 200);
+    assert!(!window.append(30, 230), "the last page ends the list");
+    assert_eq!(window.next_offset(), 230);
+    assert!(!window.has_more());
+    assert!(!window.can_load(false));
+
+    window.reset();
+    assert_eq!(window.next_offset(), 0);
+    assert!(window.has_more());
+}
+
+#[test]
+fn page_window_short_and_empty_pages_never_skip_or_loop() {
+    let mut window = PageWindow::new();
+    assert!(window.append(40, 90), "a short page continues at the received count");
+    assert_eq!(window.next_offset(), 40);
+    assert!(!window.append(50, 90), "reaching the reported total ends the list");
+    assert_eq!(window.next_offset(), 90);
+    assert!(!window.has_more());
+
+    let mut empty = PageWindow::new();
+    assert!(!empty.append(0, 500), "an empty page ends the list even when the total claims more");
+    assert_eq!(empty.next_offset(), 0);
+    assert!(!empty.can_load(false));
+
+    let mut exact = PageWindow::new();
+    assert!(!exact.append(100, 100), "one exact page fills the total");
+}
+
+#[test]
+fn page_count_and_offset_are_exact() {
+    assert_eq!(page_count(0, 50), 0);
+    assert_eq!(page_count(1, 50), 1);
+    assert_eq!(page_count(50, 50), 1);
+    assert_eq!(page_count(51, 50), 2);
+    assert_eq!(page_count(230, 100), 3);
+    assert_eq!(page_count(10, 0), 0);
+    assert_eq!(page_offset(1, 50), 0);
+    assert_eq!(page_offset(2, 50), 50);
+    assert_eq!(page_offset(3, 100), 200);
+    assert_eq!(page_offset(0, 50), 0);
+}
+
+#[test]
+fn search_guard_only_accepts_the_latest_generation() {
+    let mut guard = SearchGuard::new();
+    assert!(!guard.is_current(0));
+    let first = guard.begin();
+    assert_eq!(first, 1);
+    assert!(guard.is_current(first));
+    let second = guard.begin();
+    assert_eq!(second, 2);
+    assert!(!guard.is_current(first), "the stale first answer must drop");
+    assert!(guard.is_current(second));
+    guard.invalidate();
+    assert!(!guard.is_current(second), "invalidation drops the in-flight answer");
+    assert!(!guard.is_current(0));
+}
+
+#[test]
+fn star_overrides_toggle_confirm_and_rollback() {
+    let mut stars = StarOverrides::new();
+    assert!(stars.is_empty());
+    assert!(!stars.effective("tr-1", false));
+    assert!(stars.toggle("tr-1", false), "the optimistic toggle flips at once");
+    assert!(stars.effective("tr-1", false));
+    assert!(!stars.is_empty());
+
+    stars.clear("tr-1");
+    assert!(!stars.effective("tr-1", false), "rollback returns to the server value");
+
+    assert!(stars.toggle("tr-1", false));
+    stars.clear("tr-1");
+    assert!(stars.effective("tr-1", true), "after confirm the caller's server value carries the new state");
+
+    assert!(!stars.toggle("tr-1", true), "toggling a starred item unstars it optimistically");
+    stars.set("tr-2", true);
+    assert!(stars.effective("tr-2", false));
+    assert!(!stars.effective("tr-3", false), "other items keep their server value");
+}
+
+#[test]
+fn shuffled_tracks_keep_every_track_once_and_are_seed_stable() {
+    let tracks: Vec<MusicTrackDto> = (0..8).map(|index| track(&format!("tr-{index}"))).collect();
+    let first = shuffled_tracks(&tracks, 42);
+    let second = shuffled_tracks(&tracks, 42);
+    assert_eq!(first, second, "the same seed gives the same order");
+    let mut ids: Vec<&str> = first.iter().map(|track| track.id.as_str()).collect();
+    ids.sort_unstable();
+    let expected: Vec<String> = (0..8).map(|index| format!("tr-{index}")).collect();
+    let expected_refs: Vec<&str> = expected.iter().map(String::as_str).collect();
+    assert_eq!(ids, expected_refs, "every track stays exactly once");
+
+    assert_eq!(shuffled_tracks(&[], 7).len(), 0);
+    let single = vec![track("tr-1")];
+    assert_eq!(shuffled_tracks(&single, 0), single);
+    assert_eq!(shuffled_tracks(&tracks, 0), shuffled_tracks(&tracks, 0x9E37_79B9_7F4A_7C15));
+}
+
+#[test]
+fn home_emptiness_distinguishes_no_music_from_no_history() {
+    let empty = home_with(vec![], vec![], vec![], vec![]);
+    assert!(!home_has_music(&empty));
+    assert!(!home_has_history(&empty));
+
+    let added_only = home_with(vec![], vec![], vec![album("al-1")], vec![]);
+    assert!(home_has_music(&added_only));
+    assert!(!home_has_history(&added_only));
+
+    let with_history = home_with(vec![track("tr-1")], vec![], vec![], vec![]);
+    assert!(home_has_music(&with_history));
+    assert!(home_has_history(&with_history));
+
+    let genre_only = home_with(
+        vec![],
+        vec![],
+        vec![],
+        vec![MusicGenreDto { name: "Rock".to_string(), song_count: 3, album_count: 1 }],
+    );
+    assert!(home_has_music(&genre_only));
+    assert!(!home_has_history(&genre_only));
+
+    let artist = MusicArtistDto {
+        id: "ar-1".to_string(),
+        name: "Artist".to_string(),
+        cover_id: None,
+        album_count: 1,
+        starred: false,
+        rating: 0,
+        cover_url: None,
+    };
+    assert_eq!(artist.name, "Artist");
+}

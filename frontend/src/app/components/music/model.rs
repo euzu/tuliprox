@@ -1,0 +1,401 @@
+use shared::model::{MusicHomeDto, MusicTrackDto};
+use std::collections::HashMap;
+
+/// Page size of the infinite-scroll library lists.
+pub const LIBRARY_PAGE_LIMIT: usize = 100;
+/// Cover size of song and card thumbnails in the browse pages.
+pub const COVER_SIZE_SMALL: u32 = 128;
+/// Cover size of the large album and playlist cards.
+pub const COVER_SIZE_CARD: u32 = 300;
+/// Cover size of the detail page heroes.
+pub const COVER_SIZE_LARGE: u32 = 600;
+
+/// One top-level section of the music tab.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MusicSection {
+    Home,
+    Search,
+    Albums,
+    Artists,
+    Songs,
+    Genres,
+    Playlists,
+}
+
+impl MusicSection {
+    pub const ALL: [Self; 7] =
+        [Self::Home, Self::Search, Self::Albums, Self::Artists, Self::Songs, Self::Genres, Self::Playlists];
+
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::Home => "home",
+            Self::Search => "search",
+            Self::Albums => "albums",
+            Self::Artists => "artists",
+            Self::Songs => "songs",
+            Self::Genres => "genres",
+            Self::Playlists => "playlists",
+        }
+    }
+
+    pub const fn label_key(self) -> &'static str {
+        match self {
+            Self::Home => "LABEL.MUSIC_BROWSE_HOME",
+            Self::Search => "LABEL.SEARCH",
+            Self::Albums => "LABEL.MUSIC_BROWSE_ALBUMS",
+            Self::Artists => "LABEL.MUSIC_BROWSE_ARTISTS",
+            Self::Songs => "LABEL.MUSIC_BROWSE_SONGS",
+            Self::Genres => "LABEL.MUSIC_GENRES",
+            Self::Playlists => "LABEL.PLAYLISTS",
+        }
+    }
+}
+
+/// One page of the music tab: a section, or a detail page inside it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MusicRoute {
+    Section(MusicSection),
+    Album(String),
+    Artist(String),
+    Genre(String),
+    Playlist(String),
+}
+
+impl MusicRoute {
+    /// The section the route belongs to, for the sub-navigation highlight.
+    pub const fn section(&self) -> MusicSection {
+        match self {
+            Self::Section(section) => *section,
+            Self::Album(_) => MusicSection::Albums,
+            Self::Artist(_) => MusicSection::Artists,
+            Self::Genre(_) => MusicSection::Genres,
+            Self::Playlist(_) => MusicSection::Playlists,
+        }
+    }
+
+    #[cfg(test)]
+    pub fn is_detail(&self) -> bool { !matches!(self, Self::Section(_)) }
+}
+
+/// One stack entry. The title feeds the breadcrumbs; section entries
+/// keep it empty and take their label from the section instead.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RouteEntry {
+    pub route: MusicRoute,
+    pub title: String,
+}
+
+impl RouteEntry {
+    pub fn section(section: MusicSection) -> Self { Self { route: MusicRoute::Section(section), title: String::new() } }
+
+    pub fn detail(route: MusicRoute, title: String) -> Self { Self { route, title } }
+}
+
+/// The navigation stack of the music tab. The bottom entry is always
+/// a section; detail pages stack on top of it. The back button pops
+/// one entry, a breadcrumb click truncates to that entry, and a
+/// sub-navigation click restarts at the chosen section.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RouteStack {
+    entries: Vec<RouteEntry>,
+}
+
+impl RouteStack {
+    pub fn new(section: MusicSection) -> Self { Self { entries: vec![RouteEntry::section(section)] } }
+
+    pub fn current(&self) -> &MusicRoute {
+        static HOME: MusicRoute = MusicRoute::Section(MusicSection::Home);
+        self.entries.last().map_or(&HOME, |entry| &entry.route)
+    }
+
+    pub fn depth(&self) -> usize { self.entries.len() }
+
+    pub fn entries(&self) -> &[RouteEntry] { &self.entries }
+
+    /// Opens a section as the new root, dropping any detail pages.
+    pub fn go_section(&mut self, section: MusicSection) {
+        self.entries.clear();
+        self.entries.push(RouteEntry::section(section));
+    }
+
+    /// Pushes a detail page unless the same route is already current.
+    pub fn open(&mut self, entry: RouteEntry) {
+        if self.current() != &entry.route {
+            self.entries.push(entry);
+        }
+    }
+
+    /// Pops one entry. Returns false at the section root.
+    pub fn back(&mut self) -> bool {
+        if self.entries.len() > 1 {
+            self.entries.pop();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Truncates the stack so the entry at `index` becomes current.
+    pub fn jump_to(&mut self, index: usize) {
+        if index < self.entries.len() {
+            self.entries.truncate(index.saturating_add(1));
+        }
+    }
+}
+
+impl Default for RouteStack {
+    fn default() -> Self { Self::new(MusicSection::Home) }
+}
+
+/// Server sort ids of the album list with their label keys, in select order.
+pub const ALBUM_SORTS: [(&str, &str); 6] = [
+    ("name", "LABEL.MUSIC_BROWSE_SORT_NAME"),
+    ("artist", "LABEL.MUSIC_BROWSE_SORT_ARTIST"),
+    ("year", "LABEL.MUSIC_BROWSE_SORT_YEAR"),
+    ("recent", "LABEL.MUSIC_BROWSE_SORT_RECENT"),
+    ("frequent", "LABEL.MUSIC_BROWSE_SORT_FREQUENT"),
+    ("random", "LABEL.MUSIC_BROWSE_SORT_RANDOM"),
+];
+
+/// The label key of an album sort id, or none for an unknown id.
+pub fn album_sort_label_key(sort: &str) -> Option<&'static str> {
+    ALBUM_SORTS.iter().find(|(id, _)| *id == sort).map(|(_, key)| *key)
+}
+
+/// Formats a duration as `m:ss`, or `h:mm:ss` from one hour on. An
+/// unknown duration stays empty so table cells stay blank.
+pub fn format_duration_secs(duration_secs: Option<u64>) -> String {
+    match duration_secs {
+        None => String::new(),
+        Some(total) => {
+            let hours = total / 3600;
+            let minutes = (total % 3600) / 60;
+            let seconds = total % 60;
+            if hours > 0 {
+                format!("{hours}:{minutes:02}:{seconds:02}")
+            } else {
+                format!("{minutes}:{seconds:02}")
+            }
+        }
+    }
+}
+
+/// Total duration of a track list in seconds; unknown durations count zero.
+pub fn total_duration_secs(tracks: &[MusicTrackDto]) -> u64 {
+    tracks.iter().filter_map(|track| track.duration_secs).sum()
+}
+
+/// The `artist - album` subtitle of a track, with missing parts dropped.
+pub fn track_subtitle(track: &MusicTrackDto) -> String {
+    let artist = track.artist.as_deref().unwrap_or_default();
+    let album = track.album.as_deref().unwrap_or_default();
+    if artist.is_empty() {
+        album.to_string()
+    } else if album.is_empty() {
+        artist.to_string()
+    } else {
+        format!("{artist} - {album}")
+    }
+}
+
+/// One disc of an album track list, in first-seen disc order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiscGroup {
+    pub disc_no: Option<u32>,
+    pub tracks: Vec<MusicTrackDto>,
+}
+
+/// Groups tracks by disc number, keeping the order of first
+/// appearance and the track order inside each disc.
+pub fn group_tracks_by_disc(tracks: &[MusicTrackDto]) -> Vec<DiscGroup> {
+    let mut groups: Vec<DiscGroup> = Vec::new();
+    for track in tracks {
+        match groups.iter_mut().find(|group| group.disc_no == track.disc_no) {
+            Some(group) => group.tracks.push(track.clone()),
+            None => groups.push(DiscGroup { disc_no: track.disc_no, tracks: vec![track.clone()] }),
+        }
+    }
+    groups
+}
+
+/// Whether the list spans more than one disc group.
+pub fn spans_multiple_discs(tracks: &[MusicTrackDto]) -> bool { group_tracks_by_disc(tracks).len() > 1 }
+
+/// The cover URLs of a playlist mosaic: the first distinct covers of
+/// its tracks, at most `max_covers`.
+pub fn mosaic_cover_urls(tracks: &[MusicTrackDto], max_covers: usize) -> Vec<String> {
+    let mut covers: Vec<String> = Vec::new();
+    for track in tracks {
+        if covers.len() >= max_covers {
+            break;
+        }
+        if let Some(url) = track.cover_url.as_ref().filter(|url| !url.is_empty()) {
+            if !covers.contains(url) {
+                covers.push(url.clone());
+            }
+        }
+    }
+    covers
+}
+
+/// Bookkeeping of one infinite-scroll list: how many items the
+/// loaded pages hold against the server total. The next request
+/// starts at the loaded count, so pages never overlap or skip, even
+/// when a page comes back short.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PageWindow {
+    loaded: usize,
+    total: Option<usize>,
+    ended: bool,
+}
+
+impl PageWindow {
+    pub fn new() -> Self { Self::default() }
+
+    /// The offset of the next page request.
+    pub const fn next_offset(&self) -> usize { self.loaded }
+
+    /// Items loaded so far.
+    #[cfg(test)]
+    pub const fn loaded(&self) -> usize { self.loaded }
+
+    /// Whether more items wait on the server. Before the first page
+    /// the total is unknown, so more may exist.
+    pub fn has_more(&self) -> bool { !self.ended && self.total.is_none_or(|total| self.loaded < total) }
+
+    /// Whether the next page may load now: nothing is in flight and
+    /// the server still holds items.
+    pub fn can_load(&self, loading: bool) -> bool { !loading && self.has_more() }
+
+    /// Records one loaded page and returns whether more items remain.
+    /// An empty page always ends the list, even when the reported
+    /// total still claims items.
+    pub fn append(&mut self, page_items: usize, total: usize) -> bool {
+        self.loaded = self.loaded.saturating_add(page_items);
+        self.total = Some(total);
+        if page_items == 0 {
+            self.ended = true;
+        }
+        page_items > 0 && self.has_more()
+    }
+
+    /// Drops the loaded pages, for example after a sort change.
+    #[cfg(test)]
+    pub fn reset(&mut self) { *self = Self::default(); }
+}
+
+/// The page count of a paged table: zero items stay at zero pages.
+pub fn page_count(total_items: u64, page_size: u16) -> u32 {
+    if total_items == 0 || page_size == 0 {
+        return 0;
+    }
+    let page_size = u64::from(page_size);
+    (total_items.div_ceil(page_size)).min(u64::from(u32::MAX)) as u32
+}
+
+/// The 0-based offset of a 1-based page number.
+pub fn page_offset(page: u32, page_size: u16) -> usize {
+    (u64::from(page.saturating_sub(1)) * u64::from(page_size)) as usize
+}
+
+/// Generation guard of the debounced search: every new request
+/// takes the next generation, and only the latest generation may
+/// apply its result, so a slow earlier answer never overwrites a
+/// newer one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct SearchGuard {
+    generation: u64,
+}
+
+impl SearchGuard {
+    pub const fn new() -> Self { Self { generation: 0 } }
+
+    /// Takes the next generation for a new request.
+    pub fn begin(&mut self) -> u64 {
+        self.generation = self.generation.wrapping_add(1).max(1);
+        self.generation
+    }
+
+    /// Whether `generation` still belongs to the latest request.
+    pub const fn is_current(&self, generation: u64) -> bool { generation != 0 && generation == self.generation }
+
+    /// Invalidates every in-flight request, for example on a cleared query.
+    pub fn invalidate(&mut self) { self.begin(); }
+}
+
+/// Optimistic star overlays on top of the server values: a toggle
+/// flips the shown state at once, confirm drops the overlay once
+/// the server agrees, and rollback drops it after a failed request.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct StarOverrides {
+    values: HashMap<String, bool>,
+}
+
+impl StarOverrides {
+    pub fn new() -> Self { Self::default() }
+
+    /// The shown star state of one item.
+    pub fn effective(&self, id: &str, server_starred: bool) -> bool {
+        self.values.get(id).copied().unwrap_or(server_starred)
+    }
+
+    /// Flips the shown state of one item and returns the new value.
+    pub fn toggle(&mut self, id: &str, server_starred: bool) -> bool {
+        let next = !self.effective(id, server_starred);
+        self.values.insert(id.to_string(), next);
+        next
+    }
+
+    /// Sets the shown state of one item, for example after a server answer.
+    #[cfg(test)]
+    pub fn set(&mut self, id: &str, starred: bool) { self.values.insert(id.to_string(), starred); }
+
+    /// Drops the overlay of one item; the server value shows again.
+    pub fn clear(&mut self, id: &str) { self.values.remove(id); }
+
+    #[cfg(test)]
+    pub fn is_empty(&self) -> bool { self.values.is_empty() }
+}
+
+/// A shuffled copy of a track list. The seed keeps the order stable
+/// for one call site and testable; seeds of zero take a fixed nonzero
+/// mixer constant so the sequence never degenerates.
+pub fn shuffled_tracks(tracks: &[MusicTrackDto], mut seed: u64) -> Vec<MusicTrackDto> {
+    let mut shuffled = tracks.to_vec();
+    if shuffled.len() < 2 {
+        return shuffled;
+    }
+    if seed == 0 {
+        seed = 0x9E37_79B9_7F4A_7C15;
+    }
+    let mut next = move || {
+        // xorshift64star step
+        seed ^= seed >> 12;
+        seed ^= seed << 25;
+        seed ^= seed >> 27;
+        seed.wrapping_mul(0x2545_F491_4F6C_DD1D)
+    };
+    for index in (1..shuffled.len()).rev() {
+        let other = (next() % (index as u64 + 1)) as usize;
+        shuffled.swap(index, other);
+    }
+    shuffled
+}
+
+/// Whether the home aggregation holds any music at all.
+pub fn home_has_music(home: &MusicHomeDto) -> bool {
+    !home.quick_picks.is_empty()
+        || !home.listen_again.is_empty()
+        || !home.forgotten_favourites.is_empty()
+        || !home.recently_added.is_empty()
+        || !home.genres.is_empty()
+}
+
+/// Whether the user has a play history behind the home shelves.
+pub fn home_has_history(home: &MusicHomeDto) -> bool {
+    !home.quick_picks.is_empty() || !home.listen_again.is_empty() || !home.forgotten_favourites.is_empty()
+}
+
+#[cfg(test)]
+#[path = "model.test.rs"]
+mod tests;

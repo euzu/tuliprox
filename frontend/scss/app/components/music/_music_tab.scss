@@ -1,84 +1,660 @@
+@use '../../../size' as size;
+
+// The music tab: sub-navigation column beside the page on wide
+// screens, a horizontal chip row on narrow ones. Detail pages stack
+// inside the tab with breadcrumbs over the content.
 .tp__music-tab {
   display: flex;
-  flex-flow: column;
   gap: var(--gap-large);
   width: 100%;
+  min-height: 100%;
   box-sizing: border-box;
   padding: var(--padding-default);
 
-  &__shelf {
+  &__nav {
+    flex: 0 0 12.5rem;
     display: flex;
-    flex-flow: column;
+    flex-flow: column nowrap;
+    gap: var(--gap-small);
+    align-self: flex-start;
+    position: sticky;
+    top: var(--gap-default);
 
-    h2 {
-      margin-bottom: var(--gap-small);
-    }
-  }
+    .tp__menu-item {
+      width: 100%;
+      box-sizing: border-box;
 
-  &__row {
-    display: flex;
-    align-items: center;
-    gap: var(--gap-default);
-    padding: var(--padding-small);
-    border-bottom: 1px solid var(--card-border-color);
-    box-sizing: border-box;
-  }
-
-  &__cover {
-    width: 2.75rem;
-    height: 2.75rem;
-    flex: none;
-    object-fit: cover;
-    border-radius: var(--border-radius-small);
-
-    &--empty {
-      display: flex;
-      align-items: center;
-      justify-content: center;
-      background-color: var(--input-background-color);
-      color: var(--modest-text-color);
-
-      svg {
-        width: 1.25rem;
-        height: 1.25rem;
+      &.active {
+        background-color: var(--text-button-active-background-color);
+        color: var(--text-button-active-color);
+        fill: var(--text-button-active-color);
       }
     }
   }
 
-  &__row-text {
-    display: flex;
-    flex-flow: column;
+  &__main {
     flex: 1 1 auto;
+    min-width: 0;
+    display: flex;
+    flex-flow: column nowrap;
+    gap: var(--gap-large);
+  }
+
+  &__page {
+    display: flex;
+    flex-flow: column nowrap;
+    gap: var(--gap-large);
     min-width: 0;
   }
 
-  &__row-title {
-    font-weight: bold;
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
+  &__detail-header {
+    display: flex;
+    align-items: center;
+    gap: var(--gap-default);
+    flex-wrap: wrap;
   }
 
-  &__row-artist {
+  &__shelf {
+    display: flex;
+    flex-flow: column nowrap;
+    gap: var(--gap-default);
+    min-width: 0;
+  }
+
+  &__shelf-title {
+    margin: 0;
+    font-size: var(--font-size-xl);
+    color: var(--text-color);
+  }
+
+  &__hint,
+  &__count-hint,
+  &__loading-hint {
+    margin: 0;
+    color: var(--modest-text-color);
+    font-size: var(--font-size-sm);
+  }
+
+  &__toolbar-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--gap-default);
+    flex-wrap: wrap;
+  }
+
+  &__sort {
+    display: flex;
+    align-items: center;
+    gap: var(--gap-small);
+    color: var(--text-color);
+  }
+
+  // Song grids: tiles flow down the configured number of rows and
+  // across, one visible page at a time.
+  &__grid-wrap {
+    min-width: 0;
+  }
+
+  &__grid-buttons {
+    display: flex;
+    justify-content: flex-end;
+    gap: var(--gap-small);
+    margin-bottom: var(--gap-small);
+  }
+
+  &__track-grid {
+    display: grid;
+    grid-auto-flow: column;
+    grid-auto-columns: 10.5rem;
+    grid-template-rows: repeat(var(--music-grid-rows, 4), auto);
+    gap: var(--gap-default);
+    overflow-x: auto;
+    padding-bottom: var(--gap-small);
+    scroll-snap-type: x proximity;
+    scrollbar-width: thin;
+  }
+
+  &__tile {
+    display: flex;
+    flex-flow: column nowrap;
+    gap: var(--gap-small);
+    min-width: 0;
+    scroll-snap-align: start;
+  }
+
+  &__tile-cover,
+  &__album-cover {
+    position: relative;
+    min-width: 0;
+  }
+
+  &__tile-play {
+    position: absolute;
+    right: var(--gap-small);
+    bottom: var(--gap-small);
+    z-index: 2;
+    opacity: 0;
+    transition: opacity 120ms ease-in-out;
+
+    .tp__icon-button {
+      background-color: var(--card-background-color);
+      border: 1px solid var(--card-border-color);
+      border-radius: 50%;
+    }
+  }
+
+  &__tile-menu {
+    position: absolute;
+    top: var(--gap-small);
+    right: var(--gap-small);
+    z-index: 2;
+    opacity: 0;
+    transition: opacity 120ms ease-in-out;
+
+    .tp__icon-button {
+      background-color: var(--card-background-color);
+      border: 1px solid var(--card-border-color);
+      border-radius: 50%;
+    }
+  }
+
+  &__tile:hover &__tile-play,
+  &__tile:focus-within &__tile-play,
+  &__tile:hover &__tile-menu,
+  &__tile:focus-within &__tile-menu,
+  &__album-card:hover &__tile-play,
+  &__album-card:focus-within &__tile-play,
+  &__album-card:hover &__tile-menu,
+  &__album-card:focus-within &__tile-menu {
+    opacity: 1;
+  }
+
+  @media (hover: none) {
+    &__tile-play,
+    &__tile-menu {
+      opacity: 0.9;
+    }
+  }
+
+  &__tile-title {
+    justify-content: flex-start;
+    max-width: 100%;
+    min-width: 0;
+    padding-inline: var(--padding-mini);
+    color: var(--text-color);
+    font-weight: bold;
+    text-align: left;
+
+    span {
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+  }
+
+  &__tile-subtitle {
     color: var(--modest-text-color);
     font-size: var(--font-size-sm);
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
+    padding-inline: var(--padding-mini);
   }
 
-  &__genres {
+  // Covers keep a square box before the image loads (no layout shift).
+  &__cover-box {
+    display: block;
+    width: 100%;
+    aspect-ratio: 1;
+    border-radius: var(--border-radius);
+    overflow: hidden;
+    background-color: var(--input-background-color);
+    box-sizing: border-box;
+
+    img {
+      display: block;
+      width: 100%;
+      height: 100%;
+      object-fit: cover;
+    }
+
+    &__empty {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      width: 100%;
+      height: 100%;
+      color: var(--modest-text-color);
+
+      svg {
+        width: 2rem;
+        height: 2rem;
+      }
+    }
+
+    &--round {
+      border-radius: 50%;
+    }
+  }
+
+  &__track-cover {
+    width: 2.5rem;
+    flex: none;
+    border-radius: var(--border-radius-small);
+  }
+
+  // Album card scrollers and grids.
+  &__card-scroller {
+    display: flex;
+    gap: var(--gap-large);
+    overflow-x: auto;
+    padding-bottom: var(--gap-small);
+    scrollbar-width: thin;
+
+    > .tp__music-tab__album-card {
+      flex: 0 0 11rem;
+      width: 11rem;
+    }
+  }
+
+  &__card-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(10.5rem, 1fr));
+    gap: var(--gap-large);
+    min-width: 0;
+  }
+
+  &__album-card {
+    display: flex;
+    flex-flow: column nowrap;
+    gap: var(--gap-small);
+    min-width: 0;
+  }
+
+  &__artist-card {
+    display: flex;
+    flex-flow: column nowrap;
+    gap: var(--gap-small);
+    min-width: 0;
+    text-align: center;
+
+    .tp__music-tab__tile-title {
+      justify-content: center;
+      text-align: center;
+    }
+  }
+
+  &__artist-menu {
+    display: flex;
+    justify-content: center;
+  }
+
+  &__genre-card {
+    display: flex;
+    flex-flow: column nowrap;
+    gap: var(--gap-small);
+    min-width: 0;
+    padding: var(--padding-default);
+    border: 1px solid var(--card-border-color);
+    border-radius: var(--border-radius);
+    background-color: var(--card-background-color);
+    box-sizing: border-box;
+  }
+
+  &__genre-open {
+    justify-content: flex-start;
+    max-width: 100%;
+    min-width: 0;
+    color: var(--text-color);
+    font-weight: bold;
+
+    span {
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+  }
+
+  &__genre-chips {
     display: flex;
     flex-flow: row wrap;
     gap: var(--gap-small);
   }
 
-  &__genre {
+  &__genre-chip {
     padding: var(--tag-padding);
     border: 1px solid var(--card-border-color);
     border-radius: var(--tag-border-radius);
     background-color: var(--card-background-color);
     color: var(--text-color);
     font-size: var(--font-size-sm);
+  }
+
+  &__badge {
+    color: var(--modest-text-color);
+    font-size: var(--font-size-xs);
+    padding-inline: var(--padding-mini);
+  }
+
+  &__sentinel {
+    height: 1px;
+  }
+
+  &__load-more {
+    display: flex;
+    justify-content: center;
+  }
+
+  // Detail heroes.
+  &__hero {
+    display: flex;
+    gap: var(--gap-larger);
+    align-items: flex-start;
+    flex-wrap: wrap;
+
+    &--compact {
+      gap: 0;
+    }
+  }
+
+  &__cover-box.tp__music-tab__hero-cover {
+    width: 12rem;
+    flex: none;
+  }
+
+  &__hero-text {
+    flex: 1 1 14rem;
+    min-width: 0;
+    display: flex;
+    flex-flow: column nowrap;
+    gap: var(--gap-small);
+  }
+
+  &__hero-title {
+    margin: 0;
+    font-size: var(--font-size-xl);
+    color: var(--text-color);
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  &__hero-link {
+    justify-content: flex-start;
+    padding-inline: 0;
+    max-width: 100%;
+
+    span {
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+  }
+
+  &__hero-meta {
+    margin: 0;
+    color: var(--modest-text-color);
+  }
+
+  &__hero-actions {
+    display: flex;
+    align-items: center;
+    gap: var(--gap-small);
+    flex-wrap: wrap;
+    margin-top: var(--gap-small);
+  }
+
+  &__mosaic {
+    display: grid;
+    gap: var(--gap-micro);
+    width: 12rem;
+    flex: none;
+
+    .tp__music-tab__cover-box {
+      border-radius: var(--border-radius-small);
+    }
+
+    &--2,
+    &--3,
+    &--4 {
+      grid-template-columns: 1fr 1fr;
+    }
+
+    &--3 > *:last-child {
+      grid-column: span 2;
+    }
+  }
+
+  &__disc-group {
+    display: flex;
+    flex-flow: column nowrap;
+    gap: var(--gap-small);
+    min-width: 0;
+  }
+
+  &__disc-title {
+    margin: 0;
+    color: var(--modest-text-color);
+    font-size: var(--font-size-md);
+    font-weight: bold;
+  }
+
+  // Track table cells.
+  &__cell {
+    white-space: nowrap;
+    color: var(--text-color);
+  }
+
+  &__cell-ellipsis {
+    display: block;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    color: var(--text-color);
+  }
+
+  &__cell-link {
+    justify-content: flex-start;
+    max-width: 100%;
+    min-width: 0;
+    padding-inline: var(--padding-micro);
+    color: var(--text-color);
+
+    span {
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+  }
+
+  &__track-title-cell {
+    display: flex;
+    align-items: center;
+    gap: var(--gap-default);
+    min-width: 0;
+  }
+
+  &__star--active {
+    color: var(--theme-brand-primary);
+    fill: var(--theme-brand-primary);
+  }
+
+  &__danger {
+    color: var(--error-color);
+  }
+
+  // Skeletons: theme-token shimmer in the shape of the coming content.
+  &__skeleton-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(10.5rem, 1fr));
+    gap: var(--gap-large);
+  }
+
+  &__skeleton-box {
+    aspect-ratio: 1;
+    border-radius: var(--border-radius);
+    background: linear-gradient(
+      100deg,
+      var(--input-background-color) 40%,
+      var(--card-border-color) 50%,
+      var(--input-background-color) 60%
+    );
+    background-size: 200% 100%;
+    animation: tp-music-shimmer 1.4s linear infinite;
+
+    &--round {
+      border-radius: 50%;
+    }
+
+    &--small {
+      width: 2.5rem;
+      height: 2.5rem;
+      flex: none;
+    }
+  }
+
+  &__skeleton-line {
+    height: 0.8rem;
+    width: 60%;
+    margin-top: var(--gap-small);
+    border-radius: var(--border-radius-small);
+    background: linear-gradient(
+      100deg,
+      var(--input-background-color) 40%,
+      var(--card-border-color) 50%,
+      var(--input-background-color) 60%
+    );
+    background-size: 200% 100%;
+    animation: tp-music-shimmer 1.4s linear infinite;
+
+    &--wide {
+      width: 85%;
+    }
+  }
+
+  &__skeleton-rows {
+    display: flex;
+    flex-flow: column nowrap;
+    gap: var(--gap-default);
+  }
+
+  &__skeleton-row {
+    display: flex;
+    align-items: center;
+    gap: var(--gap-default);
+  }
+
+  &__skeleton-lines {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-flow: column nowrap;
+    gap: var(--gap-micro);
+
+    .tp__music-tab__skeleton-line {
+      margin-top: 0;
+    }
+  }
+
+  // Dialogs.
+  &__dialog-body {
+    display: flex;
+    flex-flow: column nowrap;
+    gap: var(--gap-default);
+    min-width: 0;
+  }
+
+  &__dialog-hint {
+    margin: 0;
+    color: var(--modest-text-color);
+  }
+
+  &__dialog-list {
+    display: flex;
+    flex-flow: column nowrap;
+    gap: var(--gap-small);
+    max-height: 16rem;
+    overflow-y: auto;
+  }
+
+  &__dialog-playlist {
+    justify-content: flex-start;
+    border: 1px solid var(--card-border-color);
+    border-radius: var(--border-radius-small);
+    padding: var(--padding-small);
+    color: var(--text-color);
+    text-align: left;
+  }
+
+  &__dialog-new {
+    display: flex;
+    gap: var(--gap-default);
+    align-items: flex-end;
+
+    > :first-child {
+      flex: 1;
+      min-width: 0;
+    }
+  }
+
+  &__search-field {
+    display: flex;
+    flex-flow: column nowrap;
+    gap: var(--gap-small);
+    max-width: 32rem;
+    width: 100%;
+  }
+
+  @media (max-width: size.$mobile-breakpoint) {
+    flex-direction: column;
+    padding: var(--padding-small);
+
+    &__nav {
+      flex: none;
+      flex-flow: row nowrap;
+      width: 100%;
+      overflow-x: auto;
+      position: static;
+      padding-bottom: var(--gap-small);
+      scrollbar-width: thin;
+
+      .tp__menu-item {
+        flex: none;
+        width: auto;
+        white-space: nowrap;
+      }
+    }
+
+    &__cover-box.tp__music-tab__hero-cover,
+    &__mosaic {
+      width: 8.5rem;
+    }
+
+    &__track-grid {
+      grid-auto-columns: 8.5rem;
+    }
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    &__skeleton-box,
+    &__skeleton-line {
+      animation: none;
+    }
+
+    &__tile-play,
+    &__tile-menu {
+      transition: none;
+    }
+  }
+}
+
+@keyframes tp-music-shimmer {
+  from {
+    background-position: 200% 0;
+  }
+
+  to {
+    background-position: -200% 0;
   }
 }

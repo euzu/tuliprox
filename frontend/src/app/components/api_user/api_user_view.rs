@@ -4,8 +4,8 @@ use crate::{
         loading_indicator::BusyIndicator,
         music::player::{MusicPlayerBar, MusicPlayerProvider},
         theme::Theme,
-        AppIcon, ErrorBoundary, IconButton, LanguagePicker, MusicTabPlaceholder, TabItem, TabSet, ThemePicker,
-        ToastrView, WebsocketStatus,
+        AppIcon, ErrorBoundary, IconButton, LanguagePicker, MusicTab, TabItem, TabSet, ThemePicker, ToastrView,
+        WebsocketStatus,
     },
     hooks::use_service_context,
     i18n::use_translation,
@@ -72,7 +72,7 @@ pub fn ApiUserView() -> Html {
                 icon: "Music".to_string(),
                 children: html! {
                     <ErrorBoundary name={translate.t("LABEL.MUSIC")}>
-                        <MusicTabPlaceholder />
+                        <MusicTab />
                     </ErrorBoundary>
                 },
                 active_class: None,

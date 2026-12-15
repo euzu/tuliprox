@@ -47,6 +47,9 @@ pub struct TableProps<T: PartialEq + Clone + 'static> {
     /// Makes whole rows clickable (hover highlight, pointer) and reports the clicked item.
     #[prop_or_default]
     pub on_row_click: Option<Callback<Rc<T>>>,
+    /// Reports a double-clicked row, for example to play the item.
+    #[prop_or_default]
+    pub on_row_dblclick: Option<Callback<Rc<T>>>,
     /// Row key (as produced by `row_key`) of the row to highlight as selected.
     #[prop_or_default]
     pub selected_row_key: Option<AttrValue>,
@@ -58,13 +61,14 @@ pub struct TableProps<T: PartialEq + Clone + 'static> {
 /// Row interaction options of a [`Table`]; empty for read-only tables.
 struct RowInteraction<'a, T> {
     on_click: Option<&'a Callback<Rc<T>>>,
+    on_dblclick: Option<&'a Callback<Rc<T>>>,
     selected_key: Option<&'a AttrValue>,
     row_reorder: Option<&'a TableRowReorder>,
 }
 
 #[cfg(test)]
 impl<T> RowInteraction<'_, T> {
-    const NONE: Self = Self { on_click: None, selected_key: None, row_reorder: None };
+    const NONE: Self = Self { on_click: None, on_dblclick: None, selected_key: None, row_reorder: None };
 }
 
 fn has_table_items<T: PartialEq + Clone + 'static>(items: &Option<Rc<Vec<Rc<T>>>>) -> bool {
@@ -128,6 +132,7 @@ pub fn Table<T: PartialEq + Clone + 'static>(props: &TableProps<T>) -> Html {
             translate.t("LABEL.NO_CONTENT"),
             &RowInteraction {
                 on_click: props.on_row_click.as_ref(),
+                on_dblclick: props.on_row_dblclick.as_ref(),
                 selected_key: props.selected_row_key.as_ref(),
                 row_reorder: props.row_reorder.as_ref(),
             },
@@ -157,13 +162,18 @@ fn table_markup<T: PartialEq + Clone + 'static>(
                       let item = Rc::clone(item);
                       Callback::from(move |_: MouseEvent| on_click.emit(Rc::clone(&item)))
                   });
+                  let ondblclick = rows.on_dblclick.map(|on_dblclick| {
+                      let on_dblclick = on_dblclick.clone();
+                      let item = Rc::clone(item);
+                      Callback::from(move |_: MouseEvent| on_dblclick.emit(Rc::clone(&item)))
+                  });
                   let class = classes!(
-                      onclick.is_some().then_some("tp__table__row--clickable"),
+                      (onclick.is_some() || ondblclick.is_some()).then_some("tp__table__row--clickable"),
                       selected.then_some("tp__table__row--selected"),
                       moving.then_some("tp__table__row--moving"),
                   );
                   let row = html! {
-                      <tr key={key.as_str()} {class} {onclick}>
+                      <tr key={key.as_str()} {class} {onclick} {ondblclick}>
                           {
                               for visible.iter().copied().map(|col_index| {
                                   html!{
