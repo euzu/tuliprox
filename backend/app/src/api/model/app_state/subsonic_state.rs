@@ -43,6 +43,7 @@ pub const MAX_NOW_PLAYING_PER_USER: usize = 100;
 pub const MAX_NOW_PLAYING_TOTAL: usize = 1000;
 pub const MAX_NAME_CHARS: usize = 256;
 pub const MAX_COMMENT_CHARS: usize = 1024;
+pub const MAX_RECENT_PLAYS: usize = 1500;
 const FLUSH_DELAY: std::time::Duration = std::time::Duration::from_secs(2);
 /// How long one disk listing stays reusable. Writes in this process
 /// land in loaded memory first, so a short listing cache only delays
@@ -155,6 +156,22 @@ pub struct UserStateData {
     /// only when the attempt it was bound to still equals this value.
     #[serde(default)]
     pub lastfm_auth_attempt: u64,
+    /// Counted plays, oldest first, capped at `MAX_RECENT_PLAYS`.
+    /// Each entry serializes as a compact `[track_id, played_at_ms]`
+    /// array.
+    #[serde(default)]
+    pub recent_plays: Vec<(String, i64)>,
+}
+
+impl UserStateData {
+    /// Append one counted play and drop the oldest entries past the cap.
+    pub fn record_recent_play(&mut self, track_id: &str, played_at_ms: i64) {
+        self.recent_plays.push((track_id.to_string(), played_at_ms));
+        if self.recent_plays.len() > MAX_RECENT_PLAYS {
+            let excess = self.recent_plays.len() - MAX_RECENT_PLAYS;
+            self.recent_plays.drain(..excess);
+        }
+    }
 }
 
 impl fmt::Debug for UserStateData {
@@ -171,6 +188,7 @@ impl fmt::Debug for UserStateData {
             .field("listenbrainz_token", &self.listenbrainz_token.as_ref().map(|_| "<redacted>"))
             .field("lastfm", &self.lastfm)
             .field("lastfm_auth_attempt", &self.lastfm_auth_attempt)
+            .field("recent_plays", &self.recent_plays)
             .finish()
     }
 }
@@ -3033,5 +3051,37 @@ mod tests {
         assert_eq!(listing[0].0, "alice");
         assert_eq!(listing[0].1.playlists[0].id, "pl-alice");
         assert!(ghost_path.exists(), "listing alone deletes nothing");
+    }
+
+    #[test]
+    fn recent_plays_serialize_as_compact_arrays() {
+        let mut data = UserStateData { username: "alice".to_string(), ..UserStateData::default() };
+        data.record_recent_play("song-1", 1000);
+        let encoded = serde_json::to_string(&data).expect("state json");
+        assert!(encoded.contains("\"recent_plays\":[[\"song-1\",1000]]"), "compact arrays: {encoded}");
+    }
+
+    #[test]
+    fn recent_plays_cap_keeps_the_newest_in_order() {
+        let mut data = UserStateData::default();
+        for index in 0..1505_i64 {
+            data.record_recent_play(&format!("track-{index}"), index);
+        }
+        assert_eq!(data.recent_plays.len(), 1500);
+        assert_eq!(data.recent_plays.first(), Some(&("track-5".to_string(), 5)));
+        assert_eq!(data.recent_plays.last(), Some(&("track-1504".to_string(), 1504)));
+    }
+
+    #[tokio::test]
+    async fn state_file_without_recent_plays_loads_with_an_empty_list() {
+        let dir = TempDir::new().expect("temp dir");
+        let store = test_store(dir.path());
+        let path = user_file(dir.path(), "music:alice");
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("users dir");
+        std::fs::write(&path, br#"{"username":"alice","version":3,"starred":{"song-9":900}}"#).expect("state file");
+        let loaded = store.snapshot("music:alice").await.expect("old file loads");
+        assert_eq!(loaded.version, 3);
+        assert_eq!(loaded.starred.get("song-9"), Some(&900));
+        assert!(loaded.recent_plays.is_empty(), "missing field loads empty: {:?}", loaded.recent_plays);
     }
 }

@@ -813,6 +813,7 @@ pub async fn scrobble(req: SubsonicRequest) -> SubsonicResult<Value> {
                     let stat = data.plays.entry(id.clone()).or_default();
                     stat.count = stat.count.saturating_add(1);
                     stat.last_ms = stat.last_ms.max(*at);
+                    data.record_recent_play(id, *at);
                 }
                 Ok(())
             })

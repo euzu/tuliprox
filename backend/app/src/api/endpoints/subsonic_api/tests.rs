@@ -2541,6 +2541,38 @@ async fn scrobble_now_playing_counts_and_hook() {
 }
 
 #[tokio::test]
+async fn scrobble_submission_appends_recent_plays_and_now_playing_does_not() {
+    let dir = tempfile::TempDir::new().expect("temp dir");
+    let (state, fixture) = state_with_fixture_in(Some(dir.path()));
+    let auth = auth_query("alice", "musicpass");
+    let alpha = fixture.track_id("Alpha Song");
+    let beta = fixture.track_id("Beta Song");
+
+    let (_, body) = call(
+        &state,
+        Method::GET,
+        &format!("/rest/scrobble?f=json&id={alpha}&submission=false&c=PhoneApp&{auth}"),
+        None,
+    )
+    .await;
+    assert_eq!(status_field(&body), "ok");
+    let data = state.subsonic_users.snapshot("music:alice-id").await.expect("snapshot");
+    assert!(data.recent_plays.is_empty(), "now playing must not append: {:?}", data.recent_plays);
+
+    let (_, body) =
+        call(&state, Method::GET, &format!("/rest/scrobble?f=json&id={alpha}&time=1000&{auth}"), None).await;
+    assert_eq!(status_field(&body), "ok");
+    let data = state.subsonic_users.snapshot("music:alice-id").await.expect("snapshot");
+    assert_eq!(data.recent_plays, vec![(alpha.clone(), 1000)]);
+    assert_eq!(data.plays.get(&alpha).map(|stat| stat.count), Some(1));
+
+    let (_, body) = call(&state, Method::GET, &format!("/rest/scrobble?f=json&id={beta}&time=2000&{auth}"), None).await;
+    assert_eq!(status_field(&body), "ok");
+    let data = state.subsonic_users.snapshot("music:alice-id").await.expect("snapshot");
+    assert_eq!(data.recent_plays, vec![(alpha, 1000), (beta, 2000)]);
+}
+
+#[tokio::test]
 async fn scrobble_keeps_the_epoch_captured_at_authentication() {
     let dir = tempfile::TempDir::new().expect("temp dir");
     let (state, fixture) = state_with_fixture_in(Some(dir.path()));

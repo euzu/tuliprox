@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- **Music play history is kept for the upcoming Web UI home.** Counted plays now also record a bounded
+  recent-plays history next to the play count; there is no user-visible endpoint for it yet.
+
 - **Music user state is keyed by a stable per-account `music_id`, assigned at startup.** Accounts created through
   the API or the Web UI always get a generated id (a request id is ignored), updates keep the stored id or assign
   one when the account has none yet, and at startup every account without one gets a generated id filled into the
