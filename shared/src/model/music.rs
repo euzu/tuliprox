@@ -12,9 +12,12 @@ pub struct MusicPageDto<T: PartialEq> {
 }
 
 /// Error body of the music JSON API: `{ "error": "<code>" }`.
+/// Rate limit answers also carry `retry_after_secs`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MusicErrorDto {
     pub error: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_after_secs: Option<u64>,
 }
 
 /// One track of the user's music catalog. `cover_id` is the album id
@@ -99,6 +102,7 @@ pub struct MusicPlaylistDto {
     pub created_ms: i64,
     pub changed_ms: i64,
     pub cover_url: Option<String>,
+    pub source_url: Option<String>,
 }
 
 /// One playlist with its visible tracks in playlist order.
@@ -243,6 +247,52 @@ pub struct MusicScrobbleRequestDto {
     pub time_ms: Option<i64>,
 }
 
+/// Import body of `POST /import/spotify`: a pasted Spotify playlist
+/// or album link. `preview` answers the match result without saving;
+/// `playlist_name` overrides the source name on a save.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct MusicSpotifyImportRequestDto {
+    #[serde(default)]
+    pub link: String,
+    #[serde(default)]
+    pub preview: bool,
+    #[serde(default)]
+    pub playlist_name: Option<String>,
+}
+
+/// One matched import entry: the catalog track plus its index in
+/// the source track list.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MusicSpotifyMatchedDto {
+    #[serde(flatten)]
+    pub track: MusicTrackDto,
+    pub index: usize,
+}
+
+/// One unmatched import entry, as read from the source.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MusicSpotifyMissingDto {
+    pub index: usize,
+    pub title: String,
+    pub artists: Vec<String>,
+    pub duration_ms: Option<u64>,
+}
+
+/// Answer of `POST /import/spotify`: the source name and kind, the
+/// counts, and the matched and missing entries in source order.
+/// `playlist_id` stays unset for previews.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MusicSpotifyImportResponseDto {
+    pub name: String,
+    pub kind: String,
+    pub total: usize,
+    pub found: usize,
+    pub truncated: bool,
+    pub playlist_id: Option<String>,
+    pub matched: Vec<MusicSpotifyMatchedDto>,
+    pub missing: Vec<MusicSpotifyMissingDto>,
+}
+
 /// The home aggregation: ranked shelves for the music home page.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MusicHomeDto {
@@ -321,7 +371,87 @@ mod tests {
                 .expect("serialize seeded page"),
             "{\"items\":[],\"total\":0,\"seed\":42}"
         );
-        let error = MusicErrorDto { error: "not_found".to_string() };
+        let error = MusicErrorDto { error: "not_found".to_string(), retry_after_secs: None };
         assert_eq!(serde_json::to_string(&error).expect("serialize error"), "{\"error\":\"not_found\"}");
+        let limited = MusicErrorDto { error: "rate_limited".to_string(), retry_after_secs: Some(7) };
+        assert_eq!(
+            serde_json::to_string(&limited).expect("serialize limited error"),
+            "{\"error\":\"rate_limited\",\"retry_after_secs\":7}"
+        );
+        let legacy: MusicErrorDto = serde_json::from_str("{\"error\":\"not_found\"}").expect("legacy error parses");
+        assert_eq!(legacy.retry_after_secs, None);
+    }
+
+    #[test]
+    fn spotify_import_dtos_roundtrip_exactly() {
+        let request: MusicSpotifyImportRequestDto =
+            serde_json::from_str("{\"link\":\"https://open.spotify.com/playlist/x\",\"preview\":true}")
+                .expect("preview body parses");
+        assert!(request.preview);
+        assert_eq!(request.playlist_name, None);
+        let bare: MusicSpotifyImportRequestDto = serde_json::from_str("{}").expect("empty body parses");
+        assert_eq!(bare, MusicSpotifyImportRequestDto { link: String::new(), preview: false, playlist_name: None });
+
+        let track = MusicTrackDto {
+            id: "tr-1".to_string(),
+            title: "Song".to_string(),
+            artist: Some("Artist".to_string()),
+            album: None,
+            album_id: None,
+            artist_id: None,
+            duration_secs: Some(180),
+            track_no: None,
+            disc_no: None,
+            year: None,
+            genre: None,
+            starred: false,
+            rating: 0,
+            play_count: 0,
+            cover_id: None,
+            suffix: Some("mp3".to_string()),
+            content_type: Some("audio/mpeg".to_string()),
+            bitrate: None,
+            cover_url: None,
+        };
+        let response = MusicSpotifyImportResponseDto {
+            name: "Mix".to_string(),
+            kind: "playlist".to_string(),
+            total: 2,
+            found: 1,
+            truncated: false,
+            playlist_id: None,
+            matched: vec![MusicSpotifyMatchedDto { track, index: 0 }],
+            missing: vec![MusicSpotifyMissingDto {
+                index: 1,
+                title: "Gone".to_string(),
+                artists: vec!["Someone".to_string()],
+                duration_ms: Some(61_000),
+            }],
+        };
+        let json = serde_json::to_string(&response).expect("serialize import response");
+        assert!(json.contains("\"matched\":[{\"id\":\"tr-1\""), "matched track flattens: {json}");
+        assert!(json.contains("\"index\":0"), "matched index present: {json}");
+        assert!(json.contains("\"playlist_id\":null"), "preview carries no playlist id: {json}");
+        let back: MusicSpotifyImportResponseDto = serde_json::from_str(&json).expect("response parses back");
+        assert_eq!(response, back);
+
+        let playlist = MusicPlaylistDto {
+            id: "pl-1".to_string(),
+            name: "Mix".to_string(),
+            comment: None,
+            owner: "alice".to_string(),
+            public: false,
+            song_count: 1,
+            duration_secs: 180,
+            created_ms: 1,
+            changed_ms: 2,
+            cover_url: None,
+            source_url: Some("https://open.spotify.com/playlist/abc".to_string()),
+        };
+        let json = serde_json::to_string(&playlist).expect("serialize playlist");
+        assert!(
+            json.ends_with("\"source_url\":\"https://open.spotify.com/playlist/abc\"}"),
+            "source url trails: {json}"
+        );
     }
 }

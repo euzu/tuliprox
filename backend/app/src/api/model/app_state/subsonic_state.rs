@@ -79,6 +79,8 @@ pub struct PlaylistData {
     pub changed_ms: i64,
     #[serde(default)]
     pub entries: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_url: Option<String>,
 }
 
 /// The saved play queue of one user.
@@ -2381,6 +2383,7 @@ mod tests {
                     created_ms: 1,
                     changed_ms: 2,
                     entries: vec!["song-1".to_string()],
+                    source_url: None,
                 });
                 Ok(())
             })
@@ -3095,6 +3098,7 @@ mod tests {
                     created_ms: 1,
                     changed_ms: 2,
                     entries: Vec::new(),
+                    source_url: None,
                 }],
                 ..UserStateData::default()
             };

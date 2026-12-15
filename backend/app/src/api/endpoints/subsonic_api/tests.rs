@@ -3009,6 +3009,7 @@ async fn get_playlists_disk_pass_skips_owner_loaded_mid_call() {
                     created_ms: 1,
                     changed_ms: 1,
                     entries: vec![alpha.clone()],
+                    source_url: None,
                 });
                 Ok(())
             })
@@ -3518,6 +3519,7 @@ async fn deleted_owner_playlist_stays_out_of_the_stale_disk_listing_cache() {
                     created_ms: 1,
                     changed_ms: 2,
                     entries: Vec::new(),
+                    source_url: None,
                 }],
                 ..Default::default()
             },
@@ -3582,6 +3584,7 @@ async fn listings_show_only_configured_accounts() {
                 created_ms: 1,
                 changed_ms: 2,
                 entries: Vec::new(),
+                source_url: None,
             }],
             ..Default::default()
         };

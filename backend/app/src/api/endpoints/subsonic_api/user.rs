@@ -425,6 +425,7 @@ pub async fn create_playlist(req: SubsonicRequest) -> SubsonicResult<Value> {
         created_ms: now,
         changed_ms: now,
         entries: song_ids,
+        source_url: None,
     };
     let (created, data) = req
         .state

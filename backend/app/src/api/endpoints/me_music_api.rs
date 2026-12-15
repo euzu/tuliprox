@@ -33,7 +33,12 @@ use crate::{
     api::{
         auth_middleware::ApiUserContext,
         model::{
-            ensure_name_len, ensure_playlist_entries, AppState, MusicView, PlaylistData, UserStateData, UserStateError,
+            ensure_name_len, ensure_playlist_entries, ensure_playlist_room,
+            music_import::{
+                embed_url, parse_embed_page, parse_spotify_link, CatalogTrack, EmbedFetchError, HttpEmbedFetcher,
+                MatchIndex, ParseError, SpotifyEmbedFetcher, SpotifyTrack,
+            },
+            AppState, MusicView, PlaylistData, UserStateData, UserStateError,
         },
     },
     auth::{
@@ -47,7 +52,7 @@ use crate::{
 };
 use axum::{
     body::Body,
-    extract::{rejection::JsonRejection, ConnectInfo, OriginalUri, Path, Query, Request, State},
+    extract::{rejection::JsonRejection, ConnectInfo, Extension, OriginalUri, Path, Query, Request, State},
     http::{header, HeaderMap, HeaderValue, Method, StatusCode, Uri},
     response::{IntoResponse, Response},
     routing::MethodFilter,
@@ -59,6 +64,7 @@ use shared::{
         MusicGenreDto, MusicHomeDto, MusicLyricsDto, MusicLyricsLineDto, MusicPageDto, MusicPlaylistCreateRequestDto,
         MusicPlaylistDetailDto, MusicPlaylistDto, MusicPlaylistTracksRequestDto, MusicPlaylistUpdateRequestDto,
         MusicQueueDto, MusicQueueResponseDto, MusicRatingRequestDto, MusicScrobbleRequestDto, MusicSearchDto,
+        MusicSpotifyImportRequestDto, MusicSpotifyImportResponseDto, MusicSpotifyMatchedDto, MusicSpotifyMissingDto,
         MusicStreamUrlDto, MusicTrackDto,
     },
     utils::sanitize_sensitive_info,
@@ -67,6 +73,7 @@ use std::{
     collections::{HashMap, HashSet},
     net::SocketAddr,
     sync::Arc,
+    time::Instant,
 };
 use tuliprox_library::library::music_index::{
     AlbumListQuery, AlbumListType, MusicAlbum, MusicArtist, MusicGenre, MusicTrack, SearchQuery,
@@ -84,7 +91,19 @@ const HOME_GENRES_CAP: usize = 12;
 type Params = HashMap<String, String>;
 
 fn error_response(status: StatusCode, code: &str) -> Response {
-    (status, Json(MusicErrorDto { error: code.to_string() })).into_response()
+    (status, Json(MusicErrorDto { error: code.to_string(), retry_after_secs: None })).into_response()
+}
+
+/// 429 answer carrying the wait in the body and the `Retry-After`
+/// header, like the stream switch cooldown answers.
+fn too_many_requests(retry_after_secs: u64) -> Response {
+    let mut response = (
+        StatusCode::TOO_MANY_REQUESTS,
+        Json(MusicErrorDto { error: "rate_limited".to_string(), retry_after_secs: Some(retry_after_secs) }),
+    )
+        .into_response();
+    response.headers_mut().insert(header::RETRY_AFTER, HeaderValue::from(retry_after_secs));
+    response
 }
 
 fn bad_request(code: &str) -> Response { error_response(StatusCode::BAD_REQUEST, code) }
@@ -435,6 +454,7 @@ fn playlist_dto(view: &MusicView, playlist: &PlaylistData, owner: &str, ctx: &Co
         created_ms: playlist.created_ms,
         changed_ms: playlist.changed_ms,
         cover_url,
+        source_url: playlist.source_url.clone(),
     }
 }
 
@@ -1432,6 +1452,191 @@ async fn delete_playlist(
     }
 }
 
+/// The catalog tracks the import matcher runs against: the visible
+/// tracks of the request view, with artist and album artist names
+/// resolved from the index.
+fn import_catalog_tracks(view: &MusicView) -> Vec<CatalogTrack> {
+    let index = view.index();
+    view.visible_track_indices()
+        .iter()
+        .filter_map(|&position| {
+            let track = index.tracks().get(position)?;
+            let artist_name = |ids: &[usize]| {
+                ids.first()
+                    .and_then(|artist_id| index.artists().get(*artist_id))
+                    .map_or_else(String::new, |artist| artist.name.to_string())
+            };
+            Some(CatalogTrack {
+                id: track.id.to_string(),
+                title: track.title.to_string(),
+                artist: artist_name(&track.artist_ids),
+                album_artist: artist_name(&track.album_artist_ids),
+                duration_secs: track.duration_secs,
+            })
+        })
+        .collect()
+}
+
+/// Matches every source track against the visible catalog in source
+/// order. Answers the matched DTOs, the missing source entries, and
+/// the playlist entries (matched twice stays twice).
+fn spotify_import_matches(
+    view: &MusicView,
+    data: &UserStateData,
+    ctx: &CoverCtx,
+    tracks: &[SpotifyTrack],
+) -> (Vec<MusicSpotifyMatchedDto>, Vec<MusicSpotifyMissingDto>, Vec<String>) {
+    let match_index = MatchIndex::build(&import_catalog_tracks(view));
+    let mut matched: Vec<MusicSpotifyMatchedDto> = Vec::new();
+    let mut missing: Vec<MusicSpotifyMissingDto> = Vec::new();
+    let mut entries: Vec<String> = Vec::new();
+    for (source_index, track) in tracks.iter().enumerate() {
+        let catalog_track = match_index.best_match(track).and_then(|found| view.track_by_id(&found.id));
+        match catalog_track {
+            Some(catalog_track) => {
+                entries.push(catalog_track.id.to_string());
+                matched.push(MusicSpotifyMatchedDto {
+                    track: track_dto(view, data, catalog_track, ctx),
+                    index: source_index,
+                });
+            }
+            None => missing.push(MusicSpotifyMissingDto {
+                index: source_index,
+                title: track.title.clone(),
+                artists: track.artists.clone(),
+                duration_ms: track.duration_ms,
+            }),
+        }
+    }
+    (matched, missing, entries)
+}
+
+/// Saves one import as a normal playlist under the access incarnation.
+/// A playlist that already carries the same `source_url` keeps its id,
+/// name and public flag and only takes the new entries.
+#[allow(clippy::result_large_err)]
+async fn save_spotify_playlist(
+    state: &Arc<AppState>,
+    access: &MusicAccess,
+    name: &str,
+    source_url: &str,
+    entries: &[String],
+) -> Result<PlaylistData, Response> {
+    if let Err(err) = ensure_name_len(name) {
+        return Err(store_error_response(err));
+    }
+    let now = now_ms();
+    let name = name.to_string();
+    let source_url = source_url.to_string();
+    let result = state
+        .subsonic_users
+        .update_if_epoch(&access.key, access.epoch, |data| {
+            if let Some(existing) =
+                data.playlists.iter_mut().find(|playlist| playlist.source_url.as_deref() == Some(source_url.as_str()))
+            {
+                ensure_playlist_entries(entries.len())?;
+                existing.entries = entries.to_vec();
+                existing.changed_ms = now;
+                return Ok(existing.clone());
+            }
+            ensure_playlist_room(data.playlists.len())?;
+            ensure_playlist_entries(entries.len())?;
+            let playlist = PlaylistData {
+                id: format!("pl-{}", uuid::Uuid::new_v4()),
+                name: name.clone(),
+                comment: None,
+                public: false,
+                created_ms: now,
+                changed_ms: now,
+                entries: entries.to_vec(),
+                source_url: Some(source_url.clone()),
+            };
+            data.playlists.push(playlist.clone());
+            Ok(playlist)
+        })
+        .await;
+    result.map_err(store_error_response)
+}
+
+/// Imports a public Spotify playlist or album into the music of the
+/// requesting user. The link parses first (400 on a bad link), then
+/// the per-user limit answers 429, then one embed page fetch runs
+/// (502 upstream, too large, or schema changed). Every source track
+/// matches against the visible catalog in source order; a preview
+/// saves nothing, a save writes a normal playlist (replacing the
+/// entries of an earlier import of the same link).
+async fn post_spotify_import(
+    State(state): State<Arc<AppState>>,
+    api_user: ApiUserContext,
+    fetcher: Option<Extension<Arc<dyn SpotifyEmbedFetcher>>>,
+    OriginalUri(uri): OriginalUri,
+    body: Result<Json<MusicSpotifyImportRequestDto>, JsonRejection>,
+) -> Response {
+    let body = match json_body(body) {
+        Ok(body) => body,
+        Err(response) => return response,
+    };
+    let reference = match parse_spotify_link(&body.link) {
+        Ok(reference) => reference,
+        Err(ParseError::InvalidLink) => return bad_request("invalid_link"),
+        Err(ParseError::InvalidId) => return bad_request("invalid_id"),
+        Err(ParseError::UnsupportedKind) => return bad_request("unsupported_kind"),
+    };
+    let access = match resolve_access(&state, &api_user).await {
+        Ok(access) => access,
+        Err(response) => return response,
+    };
+    if let Err(retry_after_secs) = state.auth.spotify_import_limiter.check(&access.key, Instant::now()) {
+        return too_many_requests(retry_after_secs);
+    }
+    let fetcher: Arc<dyn SpotifyEmbedFetcher> = match fetcher {
+        Some(Extension(fetcher)) => fetcher,
+        None => Arc::new(HttpEmbedFetcher::new(Arc::clone(&state.http_clients))),
+    };
+    let page = match fetcher.fetch_embed(&embed_url(&reference)).await {
+        Ok(page) => page,
+        Err(EmbedFetchError::TooLarge) => return error_response(StatusCode::BAD_GATEWAY, "too_large"),
+        Err(EmbedFetchError::Upstream) => return error_response(StatusCode::BAD_GATEWAY, "upstream"),
+    };
+    let Ok(collection) = parse_embed_page(&page) else {
+        return error_response(StatusCode::BAD_GATEWAY, "schema_changed");
+    };
+    let data = match load_data(&state, &access).await {
+        Ok(data) => data,
+        Err(response) => return response,
+    };
+    let ctx = CoverCtx::new(&state, &access, &uri);
+    let view = &access.view;
+    let (matched, missing, entries) = spotify_import_matches(view, &data, &ctx, &collection.tracks);
+    let mut playlist_id: Option<String> = None;
+    if !body.preview {
+        let source_url = format!("https://open.spotify.com/{}/{}", reference.kind.as_str(), reference.id);
+        let fallback_name = format!("Spotify {}", reference.kind.as_str());
+        let name = body.playlist_name.filter(|name| !name.is_empty()).unwrap_or_else(|| {
+            if collection.name.is_empty() {
+                fallback_name
+            } else {
+                collection.name.clone()
+            }
+        });
+        match save_spotify_playlist(&state, &access, &name, &source_url, &entries).await {
+            Ok(playlist) => playlist_id = Some(playlist.id),
+            Err(response) => return response,
+        }
+    }
+    Json(MusicSpotifyImportResponseDto {
+        name: collection.name,
+        kind: reference.kind.as_str().to_string(),
+        total: collection.tracks.len(),
+        found: matched.len(),
+        truncated: collection.truncated,
+        playlist_id,
+        matched,
+        missing,
+    })
+    .into_response()
+}
+
 /// The raw queue position of the saved current entry. A saved
 /// index that still points at the saved current wins, so a track
 /// queued twice keeps its slot; a mismatched pair trusts the
@@ -1884,6 +2089,7 @@ pub fn me_music_api_router() -> Router<Arc<AppState>> {
         .route("/playlists", axum::routing::post(post_playlist))
         .route("/playlists/{id}", axum::routing::put(put_playlist).delete(delete_playlist))
         .route("/playlists/{id}/tracks", axum::routing::post(post_playlist_tracks))
+        .route("/import/spotify", axum::routing::post(post_spotify_import))
         .route("/queue", axum::routing::get(get_queue).put(put_queue))
         .route("/now-playing/{id}", axum::routing::post(post_now_playing))
         .route("/scrobble/{id}", axum::routing::post(post_scrobble))
@@ -2379,6 +2585,7 @@ mod tests {
                     created_ms: 1_000,
                     changed_ms: 2_000,
                     entries: vec![abbey_one.clone(), other.clone(), zulu.clone()],
+                    source_url: None,
                 });
                 data.playlists.push(PlaylistData {
                     id: "pl-alice-public".to_string(),
@@ -2388,6 +2595,7 @@ mod tests {
                     created_ms: 3_000,
                     changed_ms: 4_000,
                     entries: vec![alpha.clone()],
+                    source_url: None,
                 });
                 Ok(())
             })
@@ -2404,6 +2612,7 @@ mod tests {
                     created_ms: 5_000,
                     changed_ms: 6_000,
                     entries: vec![other_kept.clone(), abbey_one_kept],
+                    source_url: None,
                 });
                 data.playlists.push(PlaylistData {
                     id: "pl-private".to_string(),
@@ -2413,6 +2622,7 @@ mod tests {
                     created_ms: 7_000,
                     changed_ms: 8_000,
                     entries: vec![other_kept],
+                    source_url: None,
                 });
                 Ok(())
             })
@@ -3574,5 +3784,386 @@ mod tests {
         let (status, queue) = get(&env.state, &env.alice, "/api/v1/me/music/queue").await;
         assert_eq!(status, StatusCode::OK, "{queue}");
         assert_queue(&queue, &[], None, 0);
+    }
+
+    /// Fetcher double answering one canned embed result and recording
+    /// every requested URL, so import tests never touch the network.
+    struct FakeEmbedFetcher {
+        result: std::sync::Mutex<Result<String, EmbedFetchError>>,
+        seen: std::sync::Mutex<Vec<String>>,
+    }
+
+    impl FakeEmbedFetcher {
+        fn new(result: Result<String, EmbedFetchError>) -> Self {
+            Self { result: std::sync::Mutex::new(result), seen: std::sync::Mutex::new(Vec::new()) }
+        }
+
+        fn set(&self, result: Result<String, EmbedFetchError>) { *self.result.lock().expect("result lock") = result; }
+
+        fn seen_urls(&self) -> Vec<String> { self.seen.lock().expect("seen lock").clone() }
+    }
+
+    impl SpotifyEmbedFetcher for FakeEmbedFetcher {
+        fn fetch_embed(
+            &self,
+            url: &str,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<String, EmbedFetchError>> + Send + '_>> {
+            self.seen.lock().expect("seen lock").push(url.to_string());
+            let result = self.result.lock().expect("result lock").clone();
+            Box::pin(async move { result })
+        }
+    }
+
+    fn import_router(state: &Arc<AppState>, fake: &Arc<FakeEmbedFetcher>) -> axum::Router {
+        let fetcher: Arc<dyn SpotifyEmbedFetcher> = fake.clone();
+        crate::api::endpoints::me_player_api::me_player_api_register("")
+            .layer(axum::extract::Extension(fetcher))
+            .layer(axum::extract::connect_info::MockConnectInfo(SocketAddr::from(([127, 0, 0, 1], 12345))))
+            .with_state(Arc::clone(state))
+    }
+
+    async fn import_call(
+        state: &Arc<AppState>,
+        fake: &Arc<FakeEmbedFetcher>,
+        token: &str,
+        body: serde_json::Value,
+    ) -> (StatusCode, HeaderMap, serde_json::Value) {
+        let request = Request::builder()
+            .method("POST")
+            .uri("/api/v1/me/music/import/spotify")
+            .header("Authorization", format!("Bearer {token}"))
+            .header("Content-Type", "application/json")
+            .body(Body::from(body.to_string()))
+            .expect("request builds");
+        let response = import_router(state, fake).oneshot(request).await.expect("router answers");
+        let status = response.status();
+        let headers = response.headers().clone();
+        let bytes = to_bytes(response.into_body(), 10_000_000).await.expect("body reads");
+        let value = serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null);
+        (status, headers, value)
+    }
+
+    /// One embed page with the given name, kind and (title, subtitle,
+    /// duration ms) tracks.
+    fn spotify_page(name: &str, kind: &str, tracks: &[(&str, &str, u64)]) -> String {
+        let list: Vec<serde_json::Value> = tracks
+            .iter()
+            .map(|(title, subtitle, duration)| {
+                serde_json::json!({ "title": title, "subtitle": subtitle, "duration": duration })
+            })
+            .collect();
+        let doc = serde_json::json!({
+            "props": {"pageProps": {"state": {"data": {"entity": {"name": name, "type": kind, "trackList": list}}}}}
+        });
+        format!(r#"<html><head><script id="__NEXT_DATA__" type="application/json">{doc}</script></head></html>"#)
+    }
+
+    const IMPORT_PLAYLIST_ID: &str = "0123456789ABCDEFGHIJKL";
+    const IMPORT_PLAYLIST_LINK: &str = "https://open.spotify.com/playlist/0123456789ABCDEFGHIJKL?si=xyz";
+    const IMPORT_PLAYLIST_EMBED: &str = "https://open.spotify.com/embed/playlist/0123456789ABCDEFGHIJKL";
+    const IMPORT_PLAYLIST_SOURCE: &str = "https://open.spotify.com/playlist/0123456789ABCDEFGHIJKL";
+
+    async fn alice_playlists(env: &Env) -> Vec<PlaylistData> {
+        env.state.subsonic_users.snapshot("music:alice-id").await.expect("alice state").playlists
+    }
+
+    #[tokio::test]
+    async fn spotify_import_bad_links_answer_400_without_fetch_or_budget() {
+        let env = setup_env().await;
+        let fake = Arc::new(FakeEmbedFetcher::new(Ok(spotify_page("Mix", "playlist", &[]))));
+        let cases: Vec<(String, &str)> = vec![
+            (format!("https://example.com/playlist/{IMPORT_PLAYLIST_ID}"), "invalid_link"),
+            ("https://open.spotify.com/playlist/short".to_string(), "invalid_id"),
+            (format!("https://open.spotify.com/track/{IMPORT_PLAYLIST_ID}"), "unsupported_kind"),
+        ];
+        for (link, code) in cases {
+            let (status, _, body) =
+                import_call(&env.state, &fake, &env.alice, serde_json::json!({ "link": link, "preview": true })).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{code}: {body}");
+            assert_eq!(body, serde_json::json!({ "error": code }));
+        }
+        assert!(fake.seen_urls().is_empty(), "bad links never fetch: {:?}", fake.seen_urls());
+        // A bad link spends no rate budget: the next valid call passes.
+        let (status, _, body) = import_call(
+            &env.state,
+            &fake,
+            &env.alice,
+            serde_json::json!({ "link": IMPORT_PLAYLIST_LINK, "preview": true }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+
+    #[tokio::test]
+    async fn spotify_import_second_call_within_ten_seconds_answers_429() {
+        let env = setup_env().await;
+        let fake = Arc::new(FakeEmbedFetcher::new(Ok(spotify_page(
+            "Mix",
+            "playlist",
+            &[("Abbey One", "Alpha Artist", 100_000)],
+        ))));
+        let (status, _, body) = import_call(
+            &env.state,
+            &fake,
+            &env.alice,
+            serde_json::json!({ "link": IMPORT_PLAYLIST_LINK, "preview": true }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let (status, headers, body) = import_call(
+            &env.state,
+            &fake,
+            &env.alice,
+            serde_json::json!({ "link": IMPORT_PLAYLIST_LINK, "preview": true }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{body}");
+        assert_eq!(body, serde_json::json!({ "error": "rate_limited", "retry_after_secs": 10 }));
+        assert_eq!(header_text(&headers, "retry-after").as_deref(), Some("10"));
+        assert_eq!(fake.seen_urls(), vec![IMPORT_PLAYLIST_EMBED.to_string()], "the 429 call never fetches");
+    }
+
+    #[tokio::test]
+    async fn spotify_import_fetch_and_schema_errors_answer_502() {
+        let env = setup_env().await;
+        let fake = Arc::new(FakeEmbedFetcher::new(Err(EmbedFetchError::Upstream)));
+        let cases: Vec<(Result<String, EmbedFetchError>, &str)> = vec![
+            (Err(EmbedFetchError::Upstream), "upstream"),
+            (Err(EmbedFetchError::TooLarge), "too_large"),
+            (Ok("<html><body>no data here</body></html>".to_string()), "schema_changed"),
+        ];
+        for (result, code) in cases {
+            fake.set(result);
+            env.state.auth.spotify_import_limiter.clear_for_test("music:alice-id");
+            let (status, _, body) = import_call(
+                &env.state,
+                &fake,
+                &env.alice,
+                serde_json::json!({ "link": IMPORT_PLAYLIST_LINK, "preview": true }),
+            )
+            .await;
+            assert_eq!(status, StatusCode::BAD_GATEWAY, "{code}: {body}");
+            assert_eq!(body, serde_json::json!({ "error": code }));
+        }
+    }
+    #[tokio::test]
+    async fn spotify_import_preview_is_exact_per_target_and_saves_nothing() {
+        let env = setup_env().await;
+        let fake = Arc::new(FakeEmbedFetcher::new(Ok(spotify_page(
+            "Morning Mix",
+            "playlist",
+            &[
+                ("Abbey One", "Alpha Artist", 100_000),
+                ("Missing Song", "Nobody", 50_000),
+                ("Other Song", "Other Artist", 80_000),
+                ("Abbey One", "Alpha Artist", 100_000),
+            ],
+        ))));
+        let (status, _, body) = import_call(
+            &env.state,
+            &fake,
+            &env.alice,
+            serde_json::json!({ "link": IMPORT_PLAYLIST_LINK, "preview": true }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["name"], "Morning Mix");
+        assert_eq!(body["kind"], "playlist");
+        assert_eq!(body["total"], 4);
+        assert_eq!(body["found"], 2);
+        assert_eq!(body["truncated"], false);
+        assert_eq!(body["playlist_id"], serde_json::Value::Null);
+        assert_eq!(body["matched"].as_array().expect("matched array").len(), 2);
+        assert_eq!(body["matched"][0]["index"], 0);
+        assert_eq!(body["matched"][0]["id"], env.ids.abbey_one);
+        assert_eq!(body["matched"][0]["title"], "Abbey One");
+        assert_eq!(body["matched"][1]["index"], 3, "a track matched twice stays twice");
+        assert_eq!(body["matched"][1]["id"], env.ids.abbey_one);
+        assert_eq!(
+            body["missing"],
+            serde_json::json!([
+                { "index": 1, "title": "Missing Song", "artists": ["Nobody"], "duration_ms": 50000 },
+                { "index": 2, "title": "Other Song", "artists": ["Other Artist"], "duration_ms": 80000 },
+            ])
+        );
+        assert_eq!(fake.seen_urls(), vec![IMPORT_PLAYLIST_EMBED.to_string()]);
+        let stored = alice_playlists(&env).await;
+        assert_eq!(stored.len(), 2, "a preview saves nothing");
+        assert!(stored.iter().all(|playlist| playlist.source_url.is_none()));
+
+        // Mallory sees the other target: only the other-target track matches.
+        let (status, _, body) = import_call(
+            &env.state,
+            &fake,
+            &env.mallory,
+            serde_json::json!({ "link": IMPORT_PLAYLIST_LINK, "preview": true }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["found"], 1);
+        assert_eq!(body["matched"][0]["index"], 2);
+        assert_eq!(body["matched"][0]["id"], env.ids.other);
+        let missing_indexes: Vec<u64> = body["missing"]
+            .as_array()
+            .expect("missing array")
+            .iter()
+            .map(|entry| entry["index"].as_u64().expect("missing index"))
+            .collect();
+        assert_eq!(missing_indexes, vec![0, 1, 3]);
+    }
+
+    #[tokio::test]
+    async fn spotify_import_save_creates_one_playlist_in_source_order() {
+        let env = setup_env().await;
+        let fake = Arc::new(FakeEmbedFetcher::new(Ok(spotify_page(
+            "Morning Mix",
+            "playlist",
+            &[
+                ("Abbey One", "Alpha Artist", 100_000),
+                ("Missing Song", "Nobody", 50_000),
+                ("Abbey One", "Alpha Artist", 100_000),
+                ("Middle Song", "Solo", 90_000),
+            ],
+        ))));
+        let (status, _, body) = import_call(
+            &env.state,
+            &fake,
+            &env.alice,
+            serde_json::json!({ "link": IMPORT_PLAYLIST_LINK, "preview": false, "playlist_name": "My Import" }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["total"], 4);
+        assert_eq!(body["found"], 3);
+        let playlist_id = body["playlist_id"].as_str().expect("saved playlist id").to_string();
+        let stored = alice_playlists(&env).await;
+        assert_eq!(stored.len(), 3, "exactly one playlist was created");
+        let saved = stored.iter().find(|playlist| playlist.id == playlist_id).expect("saved playlist stored");
+        assert_eq!(saved.name, "My Import");
+        assert!(!saved.public);
+        assert_eq!(
+            saved.entries,
+            vec![env.ids.abbey_one.clone(), env.ids.abbey_one.clone(), env.ids.middle.clone()],
+            "entries keep source order and duplicates"
+        );
+        assert_eq!(saved.source_url.as_deref(), Some(IMPORT_PLAYLIST_SOURCE));
+        let (status, detail) = get(&env.state, &env.alice, &format!("/api/v1/me/music/playlists/{playlist_id}")).await;
+        assert_eq!(status, StatusCode::OK, "{detail}");
+        assert_eq!(detail["source_url"], IMPORT_PLAYLIST_SOURCE);
+        let track_ids: Vec<String> = detail["tracks"]
+            .as_array()
+            .expect("detail tracks")
+            .iter()
+            .map(|track| track["id"].as_str().expect("track id").to_string())
+            .collect();
+        assert_eq!(track_ids, saved.entries);
+    }
+
+    #[tokio::test]
+    async fn spotify_import_reimport_replaces_entries_and_keeps_id_name_public() {
+        let env = setup_env().await;
+        let fake = Arc::new(FakeEmbedFetcher::new(Ok(spotify_page(
+            "First Page",
+            "playlist",
+            &[("Abbey One", "Alpha Artist", 100_000)],
+        ))));
+        let (status, _, body) = import_call(
+            &env.state,
+            &fake,
+            &env.alice,
+            serde_json::json!({ "link": IMPORT_PLAYLIST_LINK, "preview": false, "playlist_name": "First Name" }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let playlist_id = body["playlist_id"].as_str().expect("saved playlist id").to_string();
+
+        let (status, body) = call_jwt(
+            &env.state,
+            &env.alice,
+            "PUT",
+            &format!("/api/v1/me/music/playlists/{playlist_id}"),
+            Some(serde_json::json!({ "public": true })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["public"], true);
+
+        fake.set(Ok(spotify_page(
+            "Second Page",
+            "playlist",
+            &[("Middle Song", "Solo", 90_000), ("Abbey Two", "Alpha Artist", 110_000)],
+        )));
+        env.state.auth.spotify_import_limiter.clear_for_test("music:alice-id");
+        let (status, _, body) = import_call(
+            &env.state,
+            &fake,
+            &env.alice,
+            serde_json::json!({ "link": IMPORT_PLAYLIST_LINK, "preview": false, "playlist_name": "Other Name" }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["playlist_id"], playlist_id, "re-import keeps the playlist id");
+        assert_eq!(body["name"], "Second Page");
+        let stored = alice_playlists(&env).await;
+        assert_eq!(stored.len(), 3, "re-import creates no second playlist");
+        let saved = stored.iter().find(|playlist| playlist.id == playlist_id).expect("kept playlist stored");
+        assert_eq!(saved.name, "First Name", "re-import keeps the name");
+        assert!(saved.public, "re-import keeps the public flag");
+        assert_eq!(saved.entries, vec![env.ids.middle.clone(), env.ids.abbey_two.clone()]);
+        assert_eq!(saved.source_url.as_deref(), Some(IMPORT_PLAYLIST_SOURCE));
+    }
+
+    #[tokio::test]
+    async fn spotify_import_album_creates_a_playlist() {
+        let env = setup_env().await;
+        let fake = Arc::new(FakeEmbedFetcher::new(Ok(spotify_page(
+            "Blue in Green",
+            "album",
+            &[("Abbey One", "Alpha Artist", 100_000)],
+        ))));
+        let (status, _, body) = import_call(
+            &env.state,
+            &fake,
+            &env.alice,
+            serde_json::json!({ "link": "spotify:album:ZYXWVUTSRQPONMLKJIHGFE", "preview": false }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["kind"], "album");
+        assert_eq!(body["name"], "Blue in Green");
+        let playlist_id = body["playlist_id"].as_str().expect("saved playlist id").to_string();
+        assert_eq!(fake.seen_urls(), vec!["https://open.spotify.com/embed/album/ZYXWVUTSRQPONMLKJIHGFE".to_string()]);
+        let stored = alice_playlists(&env).await;
+        let saved = stored.iter().find(|playlist| playlist.id == playlist_id).expect("album playlist stored");
+        assert_eq!(saved.name, "Blue in Green");
+        assert_eq!(saved.entries, vec![env.ids.abbey_one.clone()]);
+        assert_eq!(saved.source_url.as_deref(), Some("https://open.spotify.com/album/ZYXWVUTSRQPONMLKJIHGFE"));
+    }
+
+    #[tokio::test]
+    async fn spotify_import_truncated_flag_passes_through() {
+        let env = setup_env().await;
+        let mut owned: Vec<(String, String, u64)> =
+            vec![("Abbey One".to_string(), "Alpha Artist".to_string(), 100_000)];
+        for index in 1..100 {
+            owned.push((format!("Filler {index}"), "Nobody".to_string(), 1000));
+        }
+        let tracks: Vec<(&str, &str, u64)> =
+            owned.iter().map(|(title, artist, duration)| (title.as_str(), artist.as_str(), *duration)).collect();
+        let fake = Arc::new(FakeEmbedFetcher::new(Ok(spotify_page("Big Mix", "playlist", &tracks))));
+        let (status, _, body) = import_call(
+            &env.state,
+            &fake,
+            &env.alice,
+            serde_json::json!({ "link": IMPORT_PLAYLIST_LINK, "preview": true }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["total"], 100);
+        assert_eq!(body["found"], 1);
+        assert_eq!(body["truncated"], true);
+        assert_eq!(body["missing"].as_array().expect("missing array").len(), 99);
+        assert_eq!(body["missing"][0]["index"], 1);
+        assert_eq!(body["missing"][98]["index"], 99);
     }
 }

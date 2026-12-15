@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- **A public Spotify playlist or album can be imported into the music library.** `POST /api/v1/me/music/import/spotify`
+  reads the track list of the pasted link from its public embed page (no Spotify account needed, one fetch per import),
+  matches every track against the user's own target catalog, and answers the found tracks with their source position
+  plus the missing ones. A preview saves nothing; a save writes a normal playlist (albums too) that stores the canonical
+  `source_url`, and importing the same link again replaces its entries while keeping id, name and public flag. Imports
+  are limited to one per 10 seconds and 20 per hour per user (429 with `retry_after_secs`); bad links answer 400 and
+  fetch or schema failures answer 502. Embed pages list at most 100 tracks, reported through `truncated`.
+
 - **The Web UI music player has a now playing view with lyrics and a reorderable queue.** The cover or the expand
   button in the player bar opens a drawer with the large cover, artist and album links, shared transport and seek
   controls, and tabs for the track summary, lyrics, up next and technical info. Synced lyrics highlight and

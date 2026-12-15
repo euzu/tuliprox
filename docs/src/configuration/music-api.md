@@ -468,11 +468,39 @@ number answers 400, a larger limit clamps to 500) and answer `{ "items": [...], 
 | `GET /api/v1/me/music/playlists/{id}` | Playlist with its visible tracks | - |
 | `GET /api/v1/me/music/search?q=` | Songs, albums and artists per section, each section one page | - |
 | `GET /api/v1/me/music/lyrics/{track_id}` | Synced lines when a timed `.lrc` sidecar exists, else plain lines | - |
+| `POST /api/v1/me/music/import/spotify` | Import a public Spotify playlist or album into a playlist of the user | - |
 
 Home ranking reads the recorded play history: quick picks weight each play with a two-week half-life, listen again
 follows the most recent plays album by album, forgotten favourites are starred or often played tracks idle for
 60 days, and recently added follows the catalog add time. Errors answer `{ "error": "<code>" }` with 400 for bad
 parameters and 404 for unknown ids and ids outside the user's target, like the rest of the music API.
+
+### Spotify import
+
+`POST /api/v1/me/music/import/spotify` takes a JSON body `{ "link": "...", "preview": true, "playlist_name": "..." }`
+(`playlist_name` is optional). The link is a public Spotify playlist or album link (`open.spotify.com` URL or
+`spotify:` URI); track, artist and other links answer 400. No Spotify account is needed and nothing is downloaded
+from Spotify except the track list: the server reads the one public embed page of the link (through the configured
+proxy when one is set, with a 15 second timeout and a 2 MiB size cap). Embed pages list at most 100 tracks; a
+longer source answers with `truncated: true` and only the first 100 tracks are considered.
+
+Every source track is matched against the tracks visible to the user (the user's own target catalog): the cleaned
+title must match and one of the listed artists must match the track or album artist, with the duration as a
+tie-breaker. Tracks outside the user's target never match. The answer carries `name`, `kind` (`playlist` or
+`album`), `total`, `found`, `truncated` and `playlist_id`, plus `matched` (the catalog track DTO with its source
+`index`) and `missing` (source `index`, title, artists and duration) in source order; a track matched twice stays
+twice.
+
+With `preview: true` nothing is saved and `playlist_id` stays null. Otherwise the matches become a normal playlist
+of the user (an album import creates a playlist too), named `playlist_name` or the Spotify name. The playlist
+stores the canonical `source_url` (`https://open.spotify.com/<kind>/<id>`), which the Web UI playlist DTO exposes
+as `source_url`; Subsonic answers do not carry it. Importing the same link again replaces the entries of that
+playlist and keeps its id, name and public flag.
+
+One import per user per 10 seconds and 20 per hour are allowed; more answers 429 with `retry_after_secs` in the
+body and a `Retry-After` header. Bad links answer 400 (`invalid_link`, `invalid_id` or `unsupported_kind`), and
+fetch failures answer 502 (`upstream`, `too_large` past the size cap, or `schema_changed` when the embed page no
+longer matches the expected shape).
 
 ### Web UI pages
 

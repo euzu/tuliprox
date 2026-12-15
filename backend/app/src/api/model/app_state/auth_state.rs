@@ -21,6 +21,10 @@ pub struct AuthState {
     /// Held here rather than in a process-wide static, so the window belongs to
     /// this server state and dies with it.
     pub player_rpc_windows: crate::api::model::PlayerRpcWindows,
+    /// Import windows of the Spotify import route, per music state key.
+    ///
+    /// Held here for the same reason as the call windows above.
+    pub spotify_import_limiter: super::music_import::SpotifyImportLimiter,
 }
 
 impl AuthState {
@@ -29,6 +33,7 @@ impl AuthState {
             login_throttle: crate::auth::LoginThrottle::new(),
             token_revocations,
             player_rpc_windows: crate::api::model::PlayerRpcWindows::new(),
+            spotify_import_limiter: super::music_import::SpotifyImportLimiter::new(),
         }
     }
 
