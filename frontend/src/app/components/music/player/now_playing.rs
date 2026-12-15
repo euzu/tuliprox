@@ -6,7 +6,7 @@ use super::{
     transport::{SeekBar, TransportButtons, VolumeControl},
 };
 use crate::{
-    app::components::{CustomDialog, IconButton, TextButton},
+    app::components::{CustomDialog, IconButton, ImageButton, TextButton},
     hooks::use_service_context,
     i18n::use_translation,
     services::cover_url_with_size,
@@ -193,15 +193,20 @@ pub fn NowPlaying(props: &NowPlayingProps) -> Html {
                 let tab_state = tab.clone();
                 let value = *tab_value;
                 html! {
-                    <button
-                        type="button"
-                        role="tab"
+                    <ImageButton
                         key={value.label_key()}
-                        class={classes!("tp__music-now-playing__tab", (*tab == value).then_some("tp__music-now-playing__tab--active"))}
-                        aria-selected={(*tab == value).to_string()}
-                        aria-controls={format!("music-now-playing-panel-{}", value.label_key())}
+                        class={if *tab == value {
+                            "tp__music-now-playing__tab tp__music-now-playing__tab--active".to_string()
+                        } else {
+                            "tp__music-now-playing__tab".to_string()
+                        }}
+                        role={Some("tab".to_string())}
+                        aria_selected={Some(*tab == value)}
+                        aria_controls={Some(format!("music-now-playing-panel-{}", value.label_key()))}
                         onclick={Callback::from(move |_| tab_state.set(value))}
-                    >{ translate.t(value.label_key()) }</button>
+                    >
+                        { Html::from(translate.t(value.label_key())) }
+                    </ImageButton>
                 }
             }) }
         </div>

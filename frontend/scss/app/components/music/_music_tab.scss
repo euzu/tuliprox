@@ -84,6 +84,13 @@
     flex-wrap: wrap;
   }
 
+  &__toolbar-actions {
+    display: flex;
+    align-items: center;
+    gap: var(--gap-default);
+    flex-wrap: wrap;
+  }
+
   &__sort {
     display: flex;
     align-items: center;
@@ -607,6 +614,107 @@
       flex: 1;
       min-width: 0;
     }
+  }
+
+  // Spotify import dialog.
+  &__import-actions {
+    display: flex;
+    align-items: center;
+    gap: var(--gap-default);
+    flex-wrap: wrap;
+  }
+
+  &__import-countdown {
+    color: var(--modest-text-color);
+  }
+
+  &__import-error {
+    margin: 0;
+    color: var(--theme-brand-danger);
+  }
+
+  &__import-warning {
+    margin: 0;
+    color: var(--theme-brand-warning);
+  }
+
+  &__import-result {
+    display: flex;
+    flex-flow: column nowrap;
+    gap: var(--gap-default);
+    min-width: 0;
+  }
+
+  &__import-section {
+    border: 1px solid var(--card-border-color);
+    border-radius: var(--border-radius-small);
+
+    .tp__collapse-panel__header {
+      color: var(--text-color);
+      font-weight: 600;
+      padding: var(--padding-small);
+
+      &:hover {
+        color: var(--text-color);
+      }
+    }
+
+    .tp__collapse-panel__body {
+      padding: 0 var(--padding-small) var(--padding-small);
+    }
+  }
+
+  &__import-section-actions {
+    margin-top: var(--gap-small);
+  }
+
+  &__import-list {
+    list-style: none;
+    margin: var(--gap-small) 0 0;
+    padding: 0;
+    display: flex;
+    flex-flow: column nowrap;
+    gap: var(--gap-small);
+    max-height: 16rem;
+    overflow-y: auto;
+  }
+
+  &__import-row {
+    display: flex;
+    align-items: center;
+    gap: var(--gap-default);
+    min-width: 0;
+
+    .tp__music-tab__cover-box {
+      width: 2.5rem;
+      flex: none;
+    }
+  }
+
+  &__import-title {
+    flex: 1 1 40%;
+    min-width: 0;
+    font-weight: 500;
+    color: var(--text-color);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  &__import-artist {
+    flex: 1 1 30%;
+    min-width: 0;
+    color: var(--modest-text-color);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  &__import-index,
+  &__import-duration {
+    flex: none;
+    color: var(--modest-text-color);
+    font-variant-numeric: tabular-nums;
   }
 
   &__search-field {

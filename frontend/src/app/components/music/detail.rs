@@ -6,6 +6,7 @@ use super::{
         COVER_SIZE_CARD, COVER_SIZE_LARGE, COVER_SIZE_SMALL,
     },
     music_tab::MusicPageProps,
+    spotify_import::SpotifyImportDialog,
     track_table::TrackTable,
 };
 use crate::{
@@ -448,6 +449,7 @@ pub fn PlaylistPage(props: &PlaylistPageProps) -> Html {
     let failed = use_state(|| false);
     let retry = use_state(|| 0u32);
     let renaming = use_state(|| false);
+    let reimporting = use_state(|| false);
     let busy = use_state(|| false);
     let username = services.auth.get_username();
 
@@ -660,6 +662,39 @@ pub fn PlaylistPage(props: &PlaylistPageProps) -> Html {
         Callback::from(move |()| renaming.set(false))
     };
 
+    let open_reimport = {
+        let reimporting = reimporting.clone();
+        Callback::from(move |_: String| reimporting.set(true))
+    };
+    let close_reimport = {
+        let reimporting = reimporting.clone();
+        Callback::from(move |()| reimporting.set(false))
+    };
+    let on_reimport_saved = {
+        let reimporting = reimporting.clone();
+        let retry = retry.clone();
+        Callback::from(move |_playlist_id: String| {
+            reimporting.set(false);
+            retry.set(*retry + 1);
+        })
+    };
+
+    let reimport_dialog = if *reimporting && is_owner {
+        match &playlist.source_url {
+            Some(source_url) if !source_url.is_empty() => html! {
+                <SpotifyImportDialog
+                    initial_link={Some(source_url.clone())}
+                    hide_name={true}
+                    on_close={close_reimport.clone()}
+                    on_saved={on_reimport_saved.clone()}
+                />
+            },
+            _ => html! {},
+        }
+    } else {
+        html! {}
+    };
+
     let rename_dialog = if *renaming && is_owner {
         html! {
             <TextInputDialog
@@ -706,6 +741,9 @@ pub fn PlaylistPage(props: &PlaylistPageProps) -> Html {
                         <TextButton name="playlist-play" icon="Play" class="primary" title={translate.t("LABEL.MUSIC_PLAY")} onclick={play} />
                         <TextButton name="playlist-shuffle" icon="Shuffle" class="secondary" title={translate.t("LABEL.MUSIC_SHUFFLE")} onclick={shuffle} />
                         if is_owner {
+                            if playlist.source_url.as_ref().is_some_and(|url| !url.is_empty()) {
+                                <TextButton name="playlist-reimport" icon="Refresh" class="secondary" title={translate.t("LABEL.MUSIC_IMPORT_REIMPORT")} onclick={open_reimport} />
+                            }
                             <TextButton name="playlist-rename" icon="Edit" class="secondary" title={translate.t("LABEL.MUSIC_BROWSE_RENAME_PLAYLIST")} onclick={open_rename} />
                             <TextButton
                                 name="playlist-public"
@@ -732,6 +770,7 @@ pub fn PlaylistPage(props: &PlaylistPageProps) -> Html {
                 />
             }
             { rename_dialog }
+            { reimport_dialog }
         </div>
     }
 }

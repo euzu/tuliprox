@@ -6,6 +6,7 @@ use super::{
         ALBUM_SORTS, LIBRARY_PAGE_LIMIT,
     },
     music_tab::MusicPageProps,
+    spotify_import::SpotifyImportDialog,
     track_table::{TrackPagedTable, ARTIST_COLUMN_INDEX},
 };
 use crate::{
@@ -662,6 +663,7 @@ pub fn PlaylistsPage(props: &PlaylistsPageProps) -> Html {
     let playlists = use_state(|| None::<Rc<Vec<MusicPlaylistDto>>>);
     let failed = use_state(|| false);
     let creating = use_state(|| false);
+    let importing = use_state(|| false);
     let retry = use_state(|| 0u32);
     let username = services.auth.get_username();
 
@@ -704,6 +706,50 @@ pub fn PlaylistsPage(props: &PlaylistsPageProps) -> Html {
             creating.set(false);
             retry.set(*retry + 1);
         })
+    };
+
+    let open_import = {
+        let importing = importing.clone();
+        Callback::from(move |_: String| importing.set(true))
+    };
+
+    let close_import = {
+        let importing = importing.clone();
+        Callback::from(move |()| importing.set(false))
+    };
+
+    let on_import_saved = {
+        let service = Rc::clone(&services.music);
+        let toastr = Rc::clone(&services.toastr);
+        let translate = translate.clone();
+        let retry = retry.clone();
+        let on_open_playlist = props.on_open_playlist.clone();
+        Callback::from(move |playlist_id: String| {
+            let service = service.clone();
+            let toastr = toastr.clone();
+            let translate = translate.clone();
+            let retry = retry.clone();
+            let on_open_playlist = on_open_playlist.clone();
+            spawn_local(async move {
+                if let Ok(Some(detail)) = service.get_playlist(&playlist_id).await {
+                    on_open_playlist.emit(detail.playlist.clone());
+                } else {
+                    toastr.error(translate.t("LABEL.MUSIC_BROWSE_PLAYLIST_FAILED"));
+                    retry.set(*retry + 1);
+                }
+            });
+        })
+    };
+
+    let import_dialog = if *importing {
+        html! {
+            <SpotifyImportDialog
+                on_close={close_import.clone()}
+                on_saved={on_import_saved.clone()}
+            />
+        }
+    } else {
+        html! {}
     };
 
     let create_dialog = if *creating {
@@ -791,16 +837,26 @@ pub fn PlaylistsPage(props: &PlaylistsPageProps) -> Html {
         <div class="tp__music-tab__page">
             <div class="tp__music-tab__toolbar-row">
                 <ShelfHeading title={translate.t("LABEL.PLAYLISTS")} />
-                <TextButton
-                    name="music-new-playlist"
-                    icon="Add"
-                    class="primary"
-                    title={translate.t("LABEL.MUSIC_BROWSE_NEW_PLAYLIST")}
-                    onclick={open_create}
-                />
+                <div class="tp__music-tab__toolbar-actions">
+                    <TextButton
+                        name="music-import-spotify"
+                        icon="Download"
+                        class="secondary"
+                        title={translate.t("LABEL.MUSIC_IMPORT_SPOTIFY")}
+                        onclick={open_import}
+                    />
+                    <TextButton
+                        name="music-new-playlist"
+                        icon="Add"
+                        class="primary"
+                        title={translate.t("LABEL.MUSIC_BROWSE_NEW_PLAYLIST")}
+                        onclick={open_create}
+                    />
+                </div>
             </div>
             { body }
             { create_dialog }
+            { import_dialog }
         </div>
     }
 }

@@ -5,7 +5,7 @@ use super::{
     transport::{SeekBar, TransportButtons, VolumeControl},
 };
 use crate::{
-    app::components::{AppIcon, IconButton},
+    app::components::{AppIcon, IconButton, ImageButton},
     i18n::use_translation,
     services::cover_url_with_size,
 };
@@ -117,9 +117,14 @@ pub fn MusicPlayerBar() -> Html {
                 }
                 <div class="tp__music-player-bar__main">
                     <div class="tp__music-player-bar__identity">
-                        <button type="button" class="tp__music-player-bar__cover-button" aria-label={open_label.clone()} title={open_label.clone()} onclick={open_now_playing}>
+                        <ImageButton
+                            class="tp__music-player-bar__cover-button"
+                            aria_label={Some(open_label.clone())}
+                            title={Some(open_label.clone())}
+                            onclick={open_now_playing}
+                        >
                             { cover_image(&track) }
-                        </button>
+                        </ImageButton>
                         <div class="tp__music-player-bar__track" aria-live="polite" aria-atomic="true">
                             <span class="tp__music-player-bar__title">{ &track.title }</span>
                             <span class="tp__music-player-bar__artist">{ subtitle }</span>

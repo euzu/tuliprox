@@ -502,6 +502,16 @@ body and a `Retry-After` header. Bad links answer 400 (`invalid_link`, `invalid_
 fetch failures answer 502 (`upstream`, `too_large` past the size cap, or `schema_changed` when the embed page no
 longer matches the expected shape).
 
+In the Web UI, the Music tab Playlists page has an "Import from Spotify" button next to the new-playlist action.
+The dialog takes the pasted link and an optional playlist name (empty keeps the name from Spotify). Preview shows
+how many of the source tracks were found, the matching tracks with their source position, and the missing ones
+(title, artists, duration) with a button that copies the missing list to the clipboard; a truncated source says so
+above the lists. "Save playlist" then performs the import and opens the new playlist. A playlist that carries a
+Spotify `source_url` shows a "Re-import" action on its page instead: the dialog opens with that link prefilled and
+without the name field, and "Update playlist" replaces the entries of the same playlist from the current source
+content, keeping its id, name and public flag. A rate-limit answer keeps Preview and Save disabled behind a
+countdown until the wait is over.
+
 ### Web UI pages
 
 The Music tab of the user view browses the same catalog over this JSON API. A left sub-navigation (a horizontally
@@ -521,10 +531,11 @@ Playlists; album, artist, genre and playlist detail pages open inside the tab wi
   duration, plays, star). A double-click plays the clicked song and queues the songs that follow it in the
   current sort order, fetched across pages up to 500 songs; the title and artist sorts run on the server.
 * **Genres** lists genre cards with song and album counts. A genre page shows its albums and its songs.
-* **Playlists** lists your own playlists and the public playlists of other users, with a new-playlist action. A
-  playlist page shows a cover mosaic of the first four covers, the owner, track count and duration, Play and
-  Shuffle, and the track table. The owner can rename the playlist, toggle its public flag, delete it (with a
-  confirmation), and remove tracks from the row menu.
+* **Playlists** lists your own playlists and the public playlists of other users, with new-playlist and
+  import-from-Spotify actions (see Spotify import above). A playlist page shows a cover mosaic of the first
+  four covers, the owner, track count and duration, Play and Shuffle, and the track table. The owner can rename
+  the playlist, toggle its public flag, delete it (with a confirmation), remove tracks from the row menu, and
+  re-import a playlist that carries a Spotify source link.
 
 Every track row and tile has the same action menu: Play, Play next, Add to queue, Add to playlist (your
 playlists or a new one), Star or Unstar, Go to album and Go to artist. Album and artist cards carry the matching

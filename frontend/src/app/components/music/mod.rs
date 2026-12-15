@@ -6,6 +6,7 @@ pub mod menus;
 pub mod model;
 pub mod player;
 pub mod search;
+pub mod spotify_import;
 pub mod track_table;
 
 mod music_tab;

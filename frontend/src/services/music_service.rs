@@ -1,15 +1,16 @@
 use crate::{
     error::Error,
-    services::{get_base_href, request_delete, request_get, request_post, request_put},
+    services::{get_base_href, request_delete, request_get, request_post, request_post_raw, request_put, RawResponse},
 };
 use log::error;
 use shared::{
     model::{
-        MusicAlbumDetailDto, MusicAlbumDto, MusicArtistDetailDto, MusicArtistDto, MusicGenreDetailDto, MusicGenreDto,
-        MusicHomeDto, MusicLyricsDto, MusicPageDto, MusicPlaylistCreateRequestDto, MusicPlaylistDetailDto,
-        MusicPlaylistDto, MusicPlaylistTracksRequestDto, MusicPlaylistUpdateRequestDto, MusicQueueDto,
-        MusicQueueResponseDto, MusicRatingRequestDto, MusicScrobbleRequestDto, MusicSearchDto, MusicStreamUrlDto,
-        MusicTrackDto, PlayerCapabilitiesDto,
+        MusicAlbumDetailDto, MusicAlbumDto, MusicArtistDetailDto, MusicArtistDto, MusicErrorDto, MusicGenreDetailDto,
+        MusicGenreDto, MusicHomeDto, MusicLyricsDto, MusicPageDto, MusicPlaylistCreateRequestDto,
+        MusicPlaylistDetailDto, MusicPlaylistDto, MusicPlaylistTracksRequestDto, MusicPlaylistUpdateRequestDto,
+        MusicQueueDto, MusicQueueResponseDto, MusicRatingRequestDto, MusicScrobbleRequestDto, MusicSearchDto,
+        MusicSpotifyImportRequestDto, MusicSpotifyImportResponseDto, MusicStreamUrlDto, MusicTrackDto,
+        PlayerCapabilitiesDto,
     },
     utils::concat_path_leading_slash,
 };
@@ -76,6 +77,38 @@ pub fn cover_url_with_size(cover_url: &str, size: u32) -> String {
 pub fn media_url_with_param(url: &str, name: &str, value: &str) -> String {
     let separator = if url.contains('?') { '&' } else { '?' };
     format!("{url}{separator}{name}={}", encode_query_value(value))
+}
+
+/// Why a Spotify import call failed: the server answered with an
+/// error code (plus the wait hint of a rate limit), or no usable
+/// answer arrived at all.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MusicImportError {
+    Api { code: String, retry_after_secs: Option<u64> },
+    Transport,
+}
+
+impl std::fmt::Display for MusicImportError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Api { code, .. } => write!(f, "music import failed: {code}"),
+            Self::Transport => f.write_str("music import failed: no response"),
+        }
+    }
+}
+
+/// Maps the raw answer of the Spotify import route: a 200 carries
+/// the import result, any other status carries the music error
+/// body. An answer outside that contract counts as a transport
+/// failure, so callers show the generic message.
+fn import_outcome(response: &RawResponse) -> Result<MusicSpotifyImportResponseDto, MusicImportError> {
+    if response.status == 200 {
+        return serde_json::from_str(&response.body).map_err(|_| MusicImportError::Transport);
+    }
+    match serde_json::from_str::<MusicErrorDto>(&response.body) {
+        Ok(dto) => Err(MusicImportError::Api { code: dto.error, retry_after_secs: dto.retry_after_secs }),
+        Err(_) => Err(MusicImportError::Transport),
+    }
 }
 
 /// Client for the music JSON API of the signed-in API user. Every
@@ -274,6 +307,23 @@ impl MusicService {
         request_delete::<serde_json::Value>(&url, None, None).await.inspect_err(|err| error!("{err}")).map(|_| ())
     }
 
+    /// Imports a public Spotify playlist or album, or previews the
+    /// match result when `body.preview` is set. Runs through the raw
+    /// request helper so the error code and the rate limit wait of
+    /// the music error body survive.
+    pub async fn import_spotify(
+        &self,
+        body: &MusicSpotifyImportRequestDto,
+    ) -> Result<MusicSpotifyImportResponseDto, MusicImportError> {
+        match request_post_raw(&self.path("import/spotify"), body).await {
+            Ok(raw) => import_outcome(&raw).inspect_err(|err| error!("{err}")),
+            Err(err) => {
+                error!("{err}");
+                Err(MusicImportError::Transport)
+            }
+        }
+    }
+
     pub async fn get_queue(&self) -> Result<Option<Rc<MusicQueueResponseDto>>, Error> {
         request_get::<Rc<MusicQueueResponseDto>>(&self.path("queue"), None, None)
             .await
@@ -356,5 +406,45 @@ mod tests {
     fn paging_query_uses_offset_and_limit_names() {
         assert_eq!(paging_query(50, 500), "offset=50&limit=500");
         assert_eq!(paging_query(0, 50), "offset=0&limit=50");
+    }
+
+    fn raw(status: u16, body: &str) -> RawResponse { RawResponse { status, body: body.to_string() } }
+
+    #[test]
+    fn import_outcome_reads_the_result_of_a_200_answer() {
+        let body = "{\"name\":\"Mix\",\"kind\":\"playlist\",\"total\":2,\"found\":1,\"truncated\":false,\
+            \"playlist_id\":null,\"matched\":[],\"missing\":[{\"index\":1,\"title\":\"Gone\",\
+            \"artists\":[\"Band\"],\"duration_ms\":65000}]}";
+        let result = import_outcome(&raw(200, body)).expect("200 answer parses");
+        assert_eq!(result.name, "Mix");
+        assert_eq!(result.kind, "playlist");
+        assert_eq!(result.total, 2);
+        assert_eq!(result.found, 1);
+        assert_eq!(result.playlist_id, None);
+        assert_eq!(result.missing.len(), 1);
+        assert_eq!(result.missing[0].title, "Gone");
+    }
+
+    #[test]
+    fn import_outcome_keeps_the_error_code_and_the_rate_limit_wait() {
+        assert_eq!(
+            import_outcome(&raw(400, "{\"error\":\"invalid_id\"}")),
+            Err(MusicImportError::Api { code: "invalid_id".to_string(), retry_after_secs: None })
+        );
+        assert_eq!(
+            import_outcome(&raw(429, "{\"error\":\"rate_limited\",\"retry_after_secs\":10}")),
+            Err(MusicImportError::Api { code: "rate_limited".to_string(), retry_after_secs: Some(10) })
+        );
+        assert_eq!(
+            import_outcome(&raw(502, "{\"error\":\"schema_changed\"}")),
+            Err(MusicImportError::Api { code: "schema_changed".to_string(), retry_after_secs: None })
+        );
+    }
+
+    #[test]
+    fn import_outcome_counts_answers_outside_the_contract_as_transport_failures() {
+        assert_eq!(import_outcome(&raw(200, "not json")), Err(MusicImportError::Transport));
+        assert_eq!(import_outcome(&raw(502, "<html>bad gateway</html>")), Err(MusicImportError::Transport));
+        assert_eq!(import_outcome(&raw(500, "")), Err(MusicImportError::Transport));
     }
 }

@@ -40,18 +40,7 @@
   }
 
   &__cover-button {
-    display: flex;
     flex: none;
-    padding: 0;
-    border: 0;
-    background: none;
-    cursor: pointer;
-    border-radius: var(--border-radius-small);
-
-    &:focus-visible {
-      outline: 2px solid var(--theme-palette-border-focus);
-      outline-offset: 2px;
-    }
   }
 
   &__cover {
