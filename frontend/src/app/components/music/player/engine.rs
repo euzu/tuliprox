@@ -1,13 +1,17 @@
 use super::{
     super::model::SearchGuard,
     queue::{
-        format_track_time, should_scrobble, HeardTracker, MusicQueue, QueueSyncDebouncer, QueueSyncGate, SeekCoalescer,
-        PRELOAD_REMAINING_SECS, QUEUE_SYNC_DEBOUNCE_MS, SEEK_COALESCE_MS,
+        format_track_time, should_scrobble, HeardTracker, MusicQueue, QueueSyncDebouncer, QueueSyncGate, RestoreGuard,
+        SeekCoalescer, PRELOAD_REMAINING_SECS, QUEUE_SYNC_DEBOUNCE_MS, SEEK_COALESCE_MS,
     },
 };
 use crate::services::{cover_url_with_size, media_url_with_param, MusicService, STAR_KIND_TRACK};
+use futures::{future::Either, FutureExt};
 use gloo_storage::{LocalStorage, Storage};
-use gloo_timers::callback::{Interval, Timeout};
+use gloo_timers::{
+    callback::{Interval, Timeout},
+    future::TimeoutFuture,
+};
 use log::warn;
 use shared::model::{MusicScrobbleRequestDto, MusicTrackDto};
 use std::{
@@ -23,6 +27,11 @@ pub const VOLUME_STORAGE_KEY: &str = "tuliprox.music.volume";
 const TICK_MS: u32 = 250;
 const TRANSCODE_FORMAT: &str = "mp3";
 const RESTART_THRESHOLD_SECS: f64 = 3.0;
+/// Deadline of one queue PUT, body read included: a stalled save
+/// releases the sync gate after it instead of blocking later saves.
+pub const QUEUE_PUT_TIMEOUT_MS: u32 = 10_000;
+/// Delay before a failed queue restore retries.
+const RESTORE_RETRY_MS: u32 = 5_000;
 
 /// Coarse player changes a subscriber can react to. Position ticks
 /// arrive on their own event at most four times per second.
@@ -49,7 +58,10 @@ pub struct PlayerSnapshot {
     pub volume: f64,
     pub muted: bool,
     pub shuffle: bool,
-    pub queue_limit_exceeded: bool,
+    /// Sequence of queue-limit rejections: rises on every rejected
+    /// edit, so the bar toasts once per rejection instead of
+    /// watching a boolean a clear can hide a second rejection in.
+    pub queue_limit_notice: u64,
 }
 
 impl PlayerSnapshot {
@@ -127,6 +139,97 @@ fn stored_volume() -> f64 { LocalStorage::get::<f64>(VOLUME_STORAGE_KEY).map_or(
 
 fn now_ms() -> i64 { js_sys::Date::now() as i64 }
 
+/// Monotonic milliseconds for one-shot timer deadlines. Browser
+/// timers run on this clock, so a wall-clock step cannot strand
+/// due work; API timestamps keep using [`now_ms`].
+fn elapsed_ms() -> i64 {
+    let now = window()
+        .and_then(|window| window.performance())
+        .map_or_else(js_sys::Date::now, |performance| performance.now());
+    if now.is_finite() && now > 0.0 {
+        now as i64
+    } else {
+        0
+    }
+}
+
+/// The next queue-limit notice sequence value. Zero stays
+/// reserved for "no rejection yet", even across a wrap.
+fn next_queue_limit_notice(previous: u64) -> u64 {
+    let next = previous.wrapping_add(1);
+    if next == 0 {
+        1
+    } else {
+        next
+    }
+}
+
+/// The `time_offset` value of a transcoded stream: the same
+/// numbered seconds the position display adds, fraction included,
+/// so stream and display cannot disagree by a rounded second.
+fn time_offset_param(secs: f64) -> String {
+    if !secs.is_finite() || secs <= 0.0 {
+        return "0".to_string();
+    }
+    let text = format!("{secs:.3}");
+    text.trim_end_matches('0').trim_end_matches('.').to_string()
+}
+
+/// What a media error of the current source does next.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MediaErrorAction {
+    /// Nothing to recover: no stream is loaded.
+    Ignore,
+    /// Mint a fresh URL once and resume playing.
+    Remint,
+    /// Recovery is spent: stop, keep the position, and let the
+    /// next explicit Play mint a fresh URL.
+    Exhausted,
+}
+
+fn media_error_action(remint_used: bool, has_stream: bool) -> MediaErrorAction {
+    if !has_stream {
+        MediaErrorAction::Ignore
+    } else if remint_used {
+        MediaErrorAction::Exhausted
+    } else {
+        MediaErrorAction::Remint
+    }
+}
+
+/// Where one seek lands while its source state is known.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SeekDest {
+    /// Move the loaded audio element directly.
+    Direct,
+    /// Reload a transcoded stream at the seek target.
+    TranscodeReload,
+    /// Store the target for the pending source generation; the
+    /// seek applies when that source installs or loads metadata.
+    PendingStore,
+}
+
+fn seek_destination(is_transcode: bool, has_stream: bool, source_current: bool) -> SeekDest {
+    if is_transcode && has_stream && source_current {
+        SeekDest::TranscodeReload
+    } else if !source_current {
+        SeekDest::PendingStore
+    } else {
+        SeekDest::Direct
+    }
+}
+
+/// The seek a reminted stream resumes at: the latest seek stored
+/// while the mint ran, else the position saved at the error.
+fn effective_remint_seek(saved_position: f64, pending_seek: Option<f64>) -> f64 {
+    pending_seek.unwrap_or(saved_position)
+}
+
+/// Whether an accepted Play Next retires older play intents: only
+/// when it starts playback on an empty queue. Inserting into a
+/// running queue leaves pending selections alone.
+fn play_next_begins_intent(was_empty: bool, accepted: bool) -> bool { was_empty && accepted }
+
 #[derive(Debug, Clone)]
 struct PreloadedNext {
     track_id: String,
@@ -170,7 +273,8 @@ struct EngineState {
     next_listener_id: usize,
     dom_closures: Vec<Closure<dyn FnMut(Event)>>,
     media_closures: Vec<Closure<dyn FnMut(JsValue)>>,
-    restored: bool,
+    restore_guard: RestoreGuard,
+    restore_retry: Option<Timeout>,
     queue_snapshot: Rc<Vec<MusicTrackDto>>,
     queue_revision: u64,
     play_intents: SearchGuard,
@@ -178,7 +282,7 @@ struct EngineState {
     heard: HeardTracker,
     transcode_offset_secs: f64,
     source_generation: u64,
-    queue_limit_exceeded: bool,
+    queue_limit_notice: u64,
 }
 
 /// The music player engine. It owns the two audio elements and the
@@ -226,7 +330,8 @@ impl MusicPlayerEngine {
             next_listener_id: 1,
             dom_closures: Vec::new(),
             media_closures: Vec::new(),
-            restored: false,
+            restore_guard: RestoreGuard::new(),
+            restore_retry: None,
             queue_snapshot: Rc::new(Vec::new()),
             queue_revision: 0,
             play_intents: SearchGuard::new(),
@@ -234,7 +339,7 @@ impl MusicPlayerEngine {
             heard: HeardTracker::new(),
             transcode_offset_secs: 0.0,
             source_generation: 0,
-            queue_limit_exceeded: false,
+            queue_limit_notice: 0,
         }));
         let engine = Self { state: state.clone(), service: service.clone() };
         engine.attach_audio_events();
@@ -283,7 +388,7 @@ impl MusicPlayerEngine {
             volume: if state.muted { 0.0 } else { state.volume },
             muted: state.muted,
             shuffle: state.queue.is_shuffle(),
-            queue_limit_exceeded: state.queue_limit_exceeded,
+            queue_limit_notice: state.queue_limit_notice,
         }
     }
 
@@ -315,14 +420,14 @@ impl MusicPlayerEngine {
     }
 
     /// Flags that an edit exceeded the server queue limit, for the
-    /// player bar to toast once. The queue itself stays unchanged.
+    /// player bar to toast once per rejection. The queue itself
+    /// stays unchanged.
     fn flag_queue_limit(&self) {
-        self.state.borrow_mut().queue_limit_exceeded = true;
+        let mut state = self.state.borrow_mut();
+        state.queue_limit_notice = next_queue_limit_notice(state.queue_limit_notice);
+        drop(state);
         self.notify(PlayerEvent::Queue);
     }
-
-    /// Clears the queue limit flag after the bar consumed it.
-    pub fn clear_queue_limit_notice(&self) { self.state.borrow_mut().queue_limit_exceeded = false; }
 
     /// Takes the next player-wide play intent. Async play requests
     /// capture theirs at click time and may only replace the queue
@@ -381,16 +486,24 @@ impl MusicPlayerEngine {
 
     /// Marks the queue for the debounced server write. The timeout
     /// restarts with every change, so a burst writes only once and
-    /// always with the newest snapshot.
+    /// always with the newest snapshot. Deadlines run on the
+    /// monotonic clock the browser timers use.
     fn schedule_queue_sync(&self) {
         {
             let mut state = self.state.borrow_mut();
             let dto = state.queue.to_dto(Self::position_ms_locked(&state));
-            state.debouncer.schedule(dto, now_ms());
+            state.debouncer.schedule(dto, elapsed_ms());
         }
+        self.arm_queue_sync_timer(QUEUE_SYNC_DEBOUNCE_MS.max(0));
+    }
+
+    /// Arms the queue-sync timer for one delay. A flush that finds
+    /// its snapshot not due yet rearms for the remaining time
+    /// instead of dropping the pending save.
+    fn arm_queue_sync_timer(&self, delay_ms: i64) {
         let weak: Weak<RefCell<EngineState>> = Rc::downgrade(&self.state);
         let service = self.service.clone();
-        let timeout = Timeout::new(u32::try_from(QUEUE_SYNC_DEBOUNCE_MS).unwrap_or(2000), move || {
+        let timeout = Timeout::new(u32::try_from(delay_ms).unwrap_or(2000), move || {
             if let Some(engine) = Self::upgrade(&weak, &service) {
                 engine.flush_queue_sync();
             }
@@ -407,16 +520,40 @@ impl MusicPlayerEngine {
     }
 
     fn flush_queue_sync(&self) {
-        let snapshot = self.state.borrow_mut().debouncer.take_due(now_ms());
-        let Some(snapshot) = snapshot else { return };
+        let snapshot = self.state.borrow_mut().debouncer.take_due(elapsed_ms());
+        let Some(snapshot) = snapshot else {
+            let rearms = {
+                let state = self.state.borrow();
+                state.debouncer.pending().is_some()
+            };
+            if rearms {
+                let remaining = {
+                    let state = self.state.borrow();
+                    state.debouncer.due_at_ms().saturating_sub(elapsed_ms()).max(0)
+                };
+                self.arm_queue_sync_timer(remaining);
+            }
+            return;
+        };
         let Some(first) = self.state.borrow_mut().sync_gate.try_start(snapshot) else { return };
         let service = self.service.clone();
         let engine = self.clone();
         spawn_local(async move {
             let mut current = first;
             loop {
-                if let Err(err) = service.put_queue(&current).await {
-                    warn!("music queue sync failed: {err}");
+                // The deadline covers the response body read: when
+                // it expires the pending future drops, the gate
+                // releases, and the newest snapshot can still send.
+                {
+                    let put = service.put_queue(&current).fuse();
+                    let deadline = TimeoutFuture::new(QUEUE_PUT_TIMEOUT_MS).fuse();
+                    futures::pin_mut!(put);
+                    futures::pin_mut!(deadline);
+                    match futures::future::select(put, deadline).await {
+                        Either::Left((Ok(_), _)) => {}
+                        Either::Left((Err(err), _)) => warn!("music queue sync failed: {err}"),
+                        Either::Right(((), _)) => warn!("music queue sync timed out after {QUEUE_PUT_TIMEOUT_MS} ms"),
+                    }
                 }
                 match engine.state.borrow_mut().sync_gate.finish() {
                     Some(next) => current = next,
@@ -505,7 +642,7 @@ impl MusicPlayerEngine {
                 state.transcode_offset_secs = if transcode { state.pending_seek.unwrap_or(0.0) } else { 0.0 };
                 state.source_generation = generation;
                 let src = match (transcode, state.pending_seek) {
-                    (true, Some(seek)) => media_url_with_param(&stream.url, "time_offset", &format!("{seek:.0}")),
+                    (true, Some(seek)) => media_url_with_param(&stream.url, "time_offset", &time_offset_param(seek)),
                     _ => stream.url.clone(),
                 };
                 if let Some(audio) = state.current_audio.clone() {
@@ -618,15 +755,19 @@ impl MusicPlayerEngine {
     /// track becomes current and starts playing. Returns false at
     /// the server queue limit, leaving the queue unchanged.
     pub fn play_next(&self, track: MusicTrackDto) -> bool {
-        let was_empty = self.state.borrow().queue.is_empty();
-        let accepted = {
+        let (was_empty, accepted) = {
             let mut state = self.state.borrow_mut();
-            if state.queue.play_next(track).is_some() {
+            let was_empty = state.queue.is_empty();
+            let accepted = state.queue.play_next(track).is_some();
+            if accepted {
                 Self::touch_queue_locked(&mut state);
-                true
-            } else {
-                false
+                if play_next_begins_intent(was_empty, true) {
+                    // Starting playback on the empty queue is a
+                    // fresh selection: older async plays retire.
+                    state.play_intents.begin();
+                }
             }
+            (was_empty, accepted)
         };
         if !accepted {
             self.flag_queue_limit();
@@ -889,13 +1030,15 @@ impl MusicPlayerEngine {
 
     /// Seeks to a position in seconds. Transcoded playback reloads
     /// the stream with `time_offset`; regular playback moves the
-    /// audio position directly. A direct seek drops any coalescing
-    /// keyboard burst still waiting.
+    /// audio position directly. While the source generation is
+    /// still pending, the seek stores its target for that
+    /// generation instead of moving a stale element. A direct
+    /// seek drops any coalescing keyboard burst still waiting.
     pub fn seek_to(&self, secs: f64) {
         if !secs.is_finite() {
             return;
         }
-        let (target, is_transcode, has_stream, was_playing) = {
+        let (target, dest, was_playing) = {
             let mut state = self.state.borrow_mut();
             state.seek_coalescer.cancel();
             state.seek_base = None;
@@ -903,13 +1046,25 @@ impl MusicPlayerEngine {
             state.position_preview = false;
             let target = clamp_seek_target(secs, seek_duration_locked(&state));
             state.heard.sync(target);
-            (target, state.current_is_transcode, state.current_stream_url.is_some(), state.playing)
+            let dest = seek_destination(
+                state.current_is_transcode,
+                state.current_stream_url.is_some(),
+                Self::source_is_current(&state),
+            );
+            if dest == SeekDest::PendingStore {
+                state.pending_seek = Some(target);
+            }
+            state.position_secs = target;
+            (target, dest, state.playing)
         };
-        self.state.borrow_mut().position_secs = target;
-        if is_transcode && has_stream {
-            self.load_current_track(was_playing, Some(target));
-        } else if let Some(audio) = self.state.borrow().current_audio.clone() {
-            audio.set_current_time(target);
+        match dest {
+            SeekDest::TranscodeReload => self.load_current_track(was_playing, Some(target)),
+            SeekDest::Direct => {
+                if let Some(audio) = self.state.borrow().current_audio.clone() {
+                    audio.set_current_time(target);
+                }
+            }
+            SeekDest::PendingStore => {}
         }
         self.notify(PlayerEvent::Position);
         self.schedule_queue_sync();
@@ -928,7 +1083,7 @@ impl MusicPlayerEngine {
             if opening {
                 state.seek_base = Some(state.position_secs);
             }
-            state.seek_coalescer.push(delta_secs, now_ms());
+            state.seek_coalescer.push(delta_secs, elapsed_ms());
             let base = state.seek_base.unwrap_or(state.position_secs);
             let pending = state.seek_coalescer.pending_delta();
             let duration = seek_duration_locked(&state);
@@ -942,10 +1097,13 @@ impl MusicPlayerEngine {
         }
     }
 
-    fn schedule_seek_flush(&self) {
+    fn schedule_seek_flush(&self) { self.arm_seek_flush_timer(SEEK_COALESCE_MS.max(0)); }
+
+    /// Arms the seek-flush timer for one delay.
+    fn arm_seek_flush_timer(&self, delay_ms: i64) {
         let weak: Weak<RefCell<EngineState>> = Rc::downgrade(&self.state);
         let service = self.service.clone();
-        let timeout = Timeout::new(u32::try_from(SEEK_COALESCE_MS).unwrap_or(400), move || {
+        let timeout = Timeout::new(u32::try_from(delay_ms).unwrap_or(400), move || {
             if let Some(engine) = Self::upgrade(&weak, &service) {
                 engine.flush_coalesced_seek();
             }
@@ -955,10 +1113,18 @@ impl MusicPlayerEngine {
 
     /// Seeks once to the end of a coalesced keyboard burst. A
     /// burst that cancels out needs no seek: playback never moved.
+    /// A burst that is not due yet rearms for its remaining time.
     fn flush_coalesced_seek(&self) {
         let (base, delta) = {
             let mut state = self.state.borrow_mut();
-            let Some(delta) = state.seek_coalescer.take_due(now_ms()) else { return };
+            let Some(delta) = state.seek_coalescer.take_due(elapsed_ms()) else {
+                if state.seek_coalescer.is_active() {
+                    let remaining = state.seek_coalescer.due_at_ms().saturating_sub(elapsed_ms()).max(0);
+                    drop(state);
+                    self.arm_seek_flush_timer(remaining);
+                }
+                return;
+            };
             (state.seek_base.take(), delta)
         };
         if delta == 0.0 {
@@ -1042,29 +1208,44 @@ impl MusicPlayerEngine {
     /// Restores the saved queue once, paused at the saved position.
     /// The queue response carries the visible tracks and the
     /// remapped current index, so restoring needs no catalog scan.
+    /// A failed request stays retryable (bounded by the restore
+    /// guard) instead of settling the mount on an empty queue; a
+    /// successful empty answer settles it like any success.
     pub fn restore(&self) {
-        if self.state.borrow().restored {
-            return;
-        }
-        let revision_at_start = {
+        let (attempt, revision_at_start) = {
             let mut state = self.state.borrow_mut();
-            state.restored = true;
-            state.queue_revision
+            match state.restore_guard.begin() {
+                Some(attempt) => (attempt, state.queue_revision),
+                None => return,
+            }
         };
         let service = self.service.clone();
         let engine = self.clone();
         spawn_local(async move {
             let saved = match service.get_queue().await {
-                Ok(Some(queue)) if !queue.tracks.is_empty() => queue,
-                _ => return,
+                Ok(saved) => saved,
+                Err(err) => {
+                    warn!("music queue restore failed: {err}");
+                    let retry = engine.state.borrow_mut().restore_guard.fail(attempt);
+                    if retry {
+                        engine.arm_restore_retry();
+                    }
+                    return;
+                }
+            };
+            let Some(saved) = saved.filter(|saved| !saved.tracks.is_empty()) else {
+                let _ = engine.state.borrow_mut().restore_guard.succeed(attempt);
+                return;
             };
             let queue = MusicQueue::restore(&saved);
             if queue.is_empty() {
+                let _ = engine.state.borrow_mut().restore_guard.succeed(attempt);
                 return;
             }
             let position_secs = if saved.position_ms > 0 { saved.position_ms as f64 / 1000.0 } else { 0.0 };
             {
                 let mut state = engine.state.borrow_mut();
+                let _ = state.restore_guard.succeed(attempt);
                 if state.queue_revision != revision_at_start {
                     // The user already changed the queue while the
                     // saved one was loading; never restore over it.
@@ -1080,6 +1261,18 @@ impl MusicPlayerEngine {
             engine.notify(PlayerEvent::Track);
             engine.load_current_track(false, (position_secs > 0.0).then_some(position_secs));
         });
+    }
+
+    /// Arms one delayed restore retry after a failed attempt.
+    fn arm_restore_retry(&self) {
+        let weak: Weak<RefCell<EngineState>> = Rc::downgrade(&self.state);
+        let service = self.service.clone();
+        let timeout = Timeout::new(RESTORE_RETRY_MS, move || {
+            if let Some(engine) = Self::upgrade(&weak, &service) {
+                engine.restore();
+            }
+        });
+        self.state.borrow_mut().restore_retry = Some(timeout);
     }
 
     /// One position tick: refreshes the position from the audio
@@ -1260,7 +1453,9 @@ impl MusicPlayerEngine {
             let mut state = self.state.borrow_mut();
             let moved = state.queue.advance_next().is_some();
             if moved {
-                state.play_intents.begin();
+                // A natural track end is no user selection: a
+                // pending play intent stays current and may still
+                // replace this advance when its answer lands.
                 Self::touch_queue_locked(&mut state);
                 let next_id = Self::current_track_locked(&state).map(|track| track.id);
                 let preloaded = state.preload.take().filter(|preload| Some(&preload.track_id) == next_id.as_ref());
@@ -1274,6 +1469,12 @@ impl MusicPlayerEngine {
                     state.current_is_transcode = preload.is_transcode;
                     state.transcode_offset_secs = 0.0;
                     state.heard.reset();
+                    // The old track's keyboard seek burst dies
+                    // with it: its timer must not seek this track.
+                    state.seek_coalescer.cancel();
+                    state.seek_base = None;
+                    state.seek_timeout = None;
+                    state.position_preview = false;
                     state.remint_used = false;
                     state.pending_seek = None;
                     state.pending_play = true;
@@ -1318,15 +1519,37 @@ impl MusicPlayerEngine {
     /// A media error mints the stream URL one more time and resumes
     /// at the previous position. Browsers hide the HTTP status of an
     /// audio error, so the event itself is the 401 or 403 signal.
+    /// When the one remint is spent, playback stops at the last
+    /// position with the failed URL cleared, so the next explicit
+    /// Play mints a fresh URL instead of replaying the dead source.
     fn on_error(&self, fired: &HtmlAudioElement) {
         let (track, generation, saved_position, is_transcode) = {
             let mut state = self.state.borrow_mut();
-            if !is_current_audio(&state, fired)
-                || !Self::source_is_current(&state)
-                || state.remint_used
-                || state.current_stream_url.is_none()
-            {
+            if !is_current_audio(&state, fired) || !Self::source_is_current(&state) {
                 return;
+            }
+            match media_error_action(state.remint_used, state.current_stream_url.is_some()) {
+                MediaErrorAction::Ignore => return,
+                MediaErrorAction::Exhausted => {
+                    let from_audio = fired.current_time();
+                    if from_audio.is_finite() && from_audio > 0.0 {
+                        state.position_secs = effective_position(from_audio, state.transcode_offset_secs);
+                    }
+                    state.playing = false;
+                    state.pending_play = false;
+                    state.current_stream_url = None;
+                    state.current_is_transcode = false;
+                    state.remint_used = false;
+                    state.transcode_offset_secs = 0.0;
+                    state.pending_seek = None;
+                    Self::stop_current_audio_locked(&mut state);
+                    drop(state);
+                    self.update_media_session();
+                    self.notify(PlayerEvent::Playback);
+                    self.notify(PlayerEvent::Track);
+                    return;
+                }
+                MediaErrorAction::Remint => {}
             }
             let Some(track) = Self::current_track_locked(&state) else { return };
             state.remint_used = true;
@@ -1361,11 +1584,14 @@ impl MusicPlayerEngine {
                 {
                     return;
                 }
+                // The latest seek stored while this mint ran wins
+                // over the position saved at the error.
+                let effective_seek = effective_remint_seek(saved_position, state.pending_seek);
                 state.current_stream_url = Some(stream.url.clone());
-                state.transcode_offset_secs = if is_transcode { saved_position } else { 0.0 };
+                state.transcode_offset_secs = if is_transcode { effective_seek } else { 0.0 };
                 state.source_generation = generation;
                 let src = if is_transcode {
-                    media_url_with_param(&stream.url, "time_offset", &format!("{saved_position:.0}"))
+                    media_url_with_param(&stream.url, "time_offset", &time_offset_param(effective_seek))
                 } else {
                     stream.url.clone()
                 };
@@ -1376,7 +1602,7 @@ impl MusicPlayerEngine {
                 // Keep the latest playback intent: a pause pressed
                 // while this mint was pending stays paused, and an
                 // untouched pending_play still resumes.
-                state.pending_seek = Some(saved_position);
+                state.pending_seek = Some(effective_seek);
             }
             engine.notify(PlayerEvent::Position);
         });
@@ -1577,7 +1803,7 @@ mod tests {
             volume: 1.0,
             muted: false,
             shuffle: false,
-            queue_limit_exceeded: false,
+            queue_limit_notice: 0,
         };
         assert_eq!(snapshot.effective_duration_secs(), 0.0);
         assert_eq!(snapshot.seek_aria_value_text(), "1:05 / 0:00");
@@ -1604,5 +1830,57 @@ mod tests {
         assert_eq!(accepted_stream_duration(false, f64::NAN), None);
         assert_eq!(accepted_stream_duration(false, 0.0), None);
         assert_eq!(accepted_stream_duration(false, -1.0), None);
+    }
+
+    #[test]
+    fn queue_limit_notices_count_up_and_wrap_past_zero() {
+        assert_eq!(next_queue_limit_notice(0), 1);
+        assert_eq!(next_queue_limit_notice(1), 2);
+        assert_eq!(next_queue_limit_notice(41), 42);
+        assert_eq!(next_queue_limit_notice(u64::MAX), 1, "a wrapped notice never reads as no notice");
+    }
+
+    #[test]
+    fn transcode_offset_param_keeps_the_fraction_of_the_display_position() {
+        assert_eq!(time_offset_param(1.9), "1.9");
+        assert_eq!(time_offset_param(2.0), "2");
+        assert_eq!(time_offset_param(0.0), "0");
+        assert_eq!(time_offset_param(12.25), "12.25");
+        assert_eq!(time_offset_param(12.3456), "12.346");
+        assert_eq!(time_offset_param(-3.0), "0", "a negative offset clamps to the start");
+        assert_eq!(time_offset_param(f64::NAN), "0");
+    }
+
+    #[test]
+    fn media_errors_remint_once_then_stop_with_the_url_cleared() {
+        assert_eq!(media_error_action(false, true), MediaErrorAction::Remint);
+        assert_eq!(media_error_action(true, true), MediaErrorAction::Exhausted);
+        assert_eq!(media_error_action(false, false), MediaErrorAction::Ignore);
+        assert_eq!(media_error_action(true, false), MediaErrorAction::Ignore);
+    }
+
+    #[test]
+    fn seeks_during_a_pending_source_wait_for_the_new_generation() {
+        assert_eq!(seek_destination(false, true, true), SeekDest::Direct);
+        assert_eq!(seek_destination(true, true, true), SeekDest::TranscodeReload);
+        assert_eq!(seek_destination(false, false, false), SeekDest::PendingStore);
+        assert_eq!(seek_destination(true, true, false), SeekDest::PendingStore);
+        assert_eq!(seek_destination(false, true, false), SeekDest::PendingStore);
+        assert_eq!(seek_destination(true, false, true), SeekDest::Direct);
+        assert_eq!(effective_remint_seek(10.0, Some(30.0)), 30.0, "the latest seek wins over the saved one");
+        assert_eq!(effective_remint_seek(10.0, None), 10.0);
+    }
+
+    #[test]
+    fn queue_put_deadline_is_exact_and_releases_the_gate() {
+        assert_eq!(QUEUE_PUT_TIMEOUT_MS, 10_000);
+    }
+
+    #[test]
+    fn play_next_on_an_empty_queue_retires_older_intents() {
+        assert!(play_next_begins_intent(true, true));
+        assert!(!play_next_begins_intent(false, true), "inserting into a queue keeps older intents");
+        assert!(!play_next_begins_intent(true, false), "a rejected insert retires nothing");
+        assert!(!play_next_begins_intent(false, false));
     }
 }

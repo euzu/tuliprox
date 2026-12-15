@@ -266,24 +266,28 @@ fn star_overrides_toggle_confirm_and_rollback() {
     let mut stars = StarOverrides::new();
     assert!(stars.is_empty());
     assert!(!stars.effective("tr-1", false));
-    assert!(stars.toggle("tr-1", false), "the optimistic toggle flips at once");
-    assert!(stars.effective("tr-1", false));
+    stars.set("tr-1", !stars.effective("tr-1", false));
+    assert!(stars.effective("tr-1", false), "the optimistic toggle flips at once");
     assert!(!stars.is_empty());
 
-    stars.clear("tr-1");
+    stars.restore("tr-1", None);
     assert!(!stars.effective("tr-1", false), "rollback returns to the server value");
 
-    assert!(stars.toggle("tr-1", false));
+    stars.set("tr-1", true);
     stars.confirm("tr-1", true);
     assert!(stars.effective("tr-1", false), "a confirmed toggle stays visible over the stale server value");
-    assert!(!stars.toggle("tr-1", false), "the next toggle unstars the confirmed value");
+    stars.set("tr-1", !stars.effective("tr-1", false));
+    assert!(!stars.effective("tr-1", false), "the next toggle unstars the confirmed value");
     stars.confirm("tr-1", false);
     assert!(!stars.effective("tr-1", false));
-    assert!(stars.toggle("tr-1", true), "toggling the confirmed unstarred value stars again");
-    stars.rollback("tr-1");
-    assert!(!stars.effective("tr-1", false), "rollback returns to the server value");
+    stars.set("tr-1", !stars.effective("tr-1", false));
+    assert!(stars.effective("tr-1", false), "toggling the confirmed unstarred value stars again");
+    stars.restore("tr-1", Some(false));
+    assert!(!stars.effective("tr-1", false), "rollback returns to the prior value");
 
-    assert!(!stars.toggle("tr-1", true), "toggling a starred item unstars it optimistically");
+    stars.restore("tr-1", None);
+    stars.set("tr-1", !stars.effective("tr-1", true));
+    assert!(!stars.effective("tr-1", true), "toggling a starred item unstars it optimistically");
     stars.set("tr-2", true);
     assert!(stars.effective("tr-2", false));
     assert!(!stars.effective("tr-3", false), "other items keep their server value");
@@ -400,4 +404,68 @@ fn loaded_page_key_binds_rows_numbers_and_offsets_to_their_request() {
     let first = LoadedPageKey { page: 1, page_size: 50, sort: "artist".to_string() };
     assert_eq!(first.first_number(), 1);
     assert_eq!(first.offset_in_page(0), 0);
+}
+
+#[test]
+fn star_failure_restores_the_value_from_before_this_toggle() {
+    let mut stars = StarOverrides::new();
+    assert_eq!(stars.prior_value("tr-1"), None, "no override exists before the first toggle");
+    stars.set("tr-1", !stars.effective("tr-1", false));
+    assert!(stars.effective("tr-1", false));
+    stars.confirm("tr-1", true);
+    let prior = stars.prior_value("tr-1");
+    assert_eq!(prior, Some(true));
+    stars.set("tr-1", !stars.effective("tr-1", false));
+    assert!(!stars.effective("tr-1", false), "the second toggle unstars optimistically");
+    stars.restore("tr-1", prior);
+    assert!(stars.effective("tr-1", false), "a failed unstar restores the confirmed star");
+
+    let mut plain = StarOverrides::new();
+    plain.set("tr-1", true);
+    plain.restore("tr-1", None);
+    assert!(!plain.effective("tr-1", false), "without a prior override the server value shows again");
+}
+
+#[test]
+fn stale_star_completion_never_overwrites_the_newer_entry() {
+    let mut stars = StarOverrides::new();
+    let first_gen = stars.next_generation("tr-1");
+    assert_eq!(first_gen, 1);
+    stars.set("tr-1", !stars.effective("tr-1", false));
+    assert!(stars.effective("tr-1", false));
+    let second_gen = stars.next_generation("tr-1");
+    assert_eq!(second_gen, 2);
+    assert!(!stars.is_current_generation("tr-1", first_gen));
+    assert!(stars.is_current_generation("tr-1", second_gen));
+    stars.set("tr-1", !stars.effective("tr-1", false));
+    assert!(!stars.effective("tr-1", false), "the second toggle unstars");
+
+    assert!(stars.confirm_if_current("tr-1", second_gen, false), "the newer completion applies");
+    assert!(!stars.confirm_if_current("tr-1", first_gen, true), "the older completion is dropped");
+    assert!(!stars.effective("tr-1", false), "the newer unstar stays in place");
+
+    stars.set("tr-2", true);
+    let gen_a = stars.next_generation("tr-1");
+    assert_eq!(gen_a, 3);
+    assert!(!stars.restore_if_current("tr-1", first_gen, Some(true)), "a stale rollback is dropped");
+    assert!(!stars.effective("tr-1", false));
+    assert!(stars.restore_if_current("tr-1", gen_a, Some(true)), "the current rollback applies");
+    assert!(stars.effective("tr-1", false), "the current entry restores its prior value");
+    assert!(stars.effective("tr-2", false), "an unrelated entry survives every completion");
+}
+
+#[test]
+fn reselecting_the_failed_page_retries_instead_of_staying_put() {
+    assert_eq!(page_change_action(2, true, 2), PageChangeAction::Retry);
+    assert_eq!(page_change_action(2, true, 3), PageChangeAction::Select(3));
+    assert_eq!(page_change_action(2, true, 1), PageChangeAction::Select(1));
+    assert_eq!(page_change_action(2, false, 2), PageChangeAction::Select(2));
+    assert_eq!(page_change_action(1, true, 1), PageChangeAction::Retry);
+}
+
+#[test]
+fn songs_sort_state_follows_the_server_sort() {
+    assert_eq!(song_sort_state("artist", 3, 2), Some((3, SortOrder::Asc)));
+    assert_eq!(song_sort_state("title", 3, 2), Some((2, SortOrder::Asc)));
+    assert_eq!(song_sort_state("recent", 3, 2), Some((2, SortOrder::Asc)));
 }

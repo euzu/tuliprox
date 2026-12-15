@@ -1,6 +1,6 @@
 use super::{
     engine::MusicPlayerEngine,
-    queue::{player_key_action, PlayerKeyAction},
+    queue::{player_key_action_with_modifiers, PlayerKeyAction},
 };
 use crate::hooks::{is_interactive_target, use_key_down, use_service_context};
 use std::{cell::RefCell, rc::Rc};
@@ -91,7 +91,17 @@ pub fn MusicPlayerProvider(props: &MusicPlayerProviderProps) -> Html {
             if is_interactive_target(event) {
                 return;
             }
-            let Some(action) = player_key_action(&event.key(), event.shift_key()) else { return };
+            let has_track = key_engine.snapshot().current_track.is_some();
+            let Some(action) = player_key_action_with_modifiers(
+                &event.key(),
+                event.shift_key(),
+                event.alt_key(),
+                event.ctrl_key(),
+                event.meta_key(),
+                has_track,
+            ) else {
+                return;
+            };
             event.prevent_default();
             match action {
                 PlayerKeyAction::TogglePlay => key_engine.toggle_play_pause(),

@@ -472,7 +472,9 @@ number answers 400, a larger limit clamps to 500) and answer `{ "items": [...], 
 
 Stream and cover URLs keep a configured `web_ui.path` prefix (for example `/me/musicbox/api/v1/music/...`), also
 when the prefix itself contains `/me/music`. Updating a playlist with `track_ids` replaces the visible tracks and
-keeps the stored entries the user cannot currently see in place.
+keeps the stored entries the user cannot currently see: a hidden entry takes the place after its nearest
+surviving visible predecessor in the submitted list, or the front when none survives. For example, the stored
+playlist `[A, hidden, B]` updated with `[B, A]` becomes `[B, A, hidden]`, because B moved ahead of A.
 
 Home ranking reads the recorded play history: quick picks weight each play with a two-week half-life, listen again
 follows the most recent plays album by album, forgotten favourites are starred or often played tracks idle for
@@ -490,10 +492,12 @@ longer source answers with `truncated: true` and only the first 100 tracks are c
 
 Every source track is matched against the tracks visible to the user (the user's own target catalog): the cleaned
 title must match and one of the listed artists must match the track or album artist, with the duration as a
-tie-breaker. A track whose listed artists do not match stays missing and is never saved under a different artist;
-only a source track without usable artist names can fall back to a unique exact title within two seconds of
-duration. An embed page without a track list answers `schema_changed` instead of importing an empty playlist, and
-`truncated` counts the raw embed rows, so an untitled row at the cap still warns that later tracks may be missing.
+tie-breaker. Title and artist matching is fuzzy, not exact: small spelling differences still match, so a source
+track listed under "Jonas Brothers" can match a catalog track by "Jonas Brother" and is then saved under the
+catalog artist name. A track whose listed artists do not match fuzzily stays missing; only a source track
+without usable artist names can fall back to a unique exact title within two seconds of duration. An embed
+page without a track list answers `schema_changed` instead of importing an empty playlist, and `truncated`
+counts the raw embed rows, so an untitled row at the cap still warns that later tracks may be missing.
 Tracks outside the user's target never match. The answer carries `name`, `kind` (`playlist` or
 `album`), `total`, `found`, `truncated` and `playlist_id`, plus `matched` (the catalog track DTO with its source
 `index`) and `missing` (source `index`, title, artists and duration) in source order; a track matched twice stays

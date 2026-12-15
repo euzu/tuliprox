@@ -56,6 +56,10 @@ pub struct TableProps<T: PartialEq + Clone + 'static> {
     /// Enables pointer and keyboard row reordering on `<tbody>` when provided.
     #[prop_or_default]
     pub row_reorder: Option<TableRowReorder>,
+    /// Controlled sort state: the outer `Some` makes the caller own
+    /// the indicator, so it survives unmounts while a page loads.
+    #[prop_or_default]
+    pub controlled_sort: Option<Option<(usize, SortOrder)>>,
 }
 
 /// Row interaction options of a [`Table`]; empty for read-only tables.
@@ -82,8 +86,12 @@ pub fn Table<T: PartialEq + Clone + 'static>(props: &TableProps<T>) -> Html {
 
     let translate = use_translation();
 
-    // Local sort state: None = neutral; Some((col, order)) = sorted column and order
+    // Sort state: the caller's controlled value when given, else
+    // the local one. None = neutral; Some((col, order)) = sorted
+    // column and order.
     let sort_state = use_state::<Option<(usize, SortOrder)>, _>(|| None);
+    let effective_sort = props.controlled_sort.unwrap_or(*sort_state);
+    let controlled = props.controlled_sort.is_some();
 
     let on_header_click = {
         let sort_state = sort_state.clone();
@@ -93,13 +101,15 @@ pub fn Table<T: PartialEq + Clone + 'static>(props: &TableProps<T>) -> Html {
             if !columns.get(col_index).is_some_and(|column| column.sortable) {
                 return;
             }
-            let state = match *sort_state {
+            let state = match effective_sort {
                 Some((c, SortOrder::Asc)) if c == col_index => Some((col_index, SortOrder::Desc)),
                 Some((c, SortOrder::Desc)) if c == col_index => None,
                 _ => Some((col_index, SortOrder::Asc)),
             };
 
-            sort_state.set(state);
+            if !controlled {
+                sort_state.set(state);
+            }
             on_sort.emit(state);
         })
     };
@@ -115,8 +125,10 @@ pub fn Table<T: PartialEq + Clone + 'static>(props: &TableProps<T>) -> Html {
         let sort_state = sort_state.clone();
         let on_sort = on_sort.clone();
         use_effect_with(visible.clone(), move |visible| {
-            if sort_state.is_some_and(|(index, _)| !visible.contains(&index)) {
-                sort_state.set(None);
+            if effective_sort.is_some_and(|(index, _)| !visible.contains(&index)) {
+                if !controlled {
+                    sort_state.set(None);
+                }
                 on_sort.emit(None);
             }
             || ()
@@ -127,7 +139,7 @@ pub fn Table<T: PartialEq + Clone + 'static>(props: &TableProps<T>) -> Html {
         {table_markup(
             &props.definition,
             &visible,
-            *sort_state,
+            effective_sort,
             on_header_click,
             translate.t("LABEL.NO_CONTENT"),
             &RowInteraction {

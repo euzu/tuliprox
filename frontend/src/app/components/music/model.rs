@@ -1,4 +1,4 @@
-use shared::model::{MusicHomeDto, MusicTrackDto};
+use shared::model::{MusicHomeDto, MusicTrackDto, SortOrder};
 use std::collections::HashMap;
 
 /// Page size of the infinite-scroll library lists.
@@ -425,13 +425,44 @@ impl SearchGuard {
     pub fn invalidate(&mut self) { self.begin(); }
 }
 
+/// What a songs page change does next: show the newly selected
+/// page, or load the selected one again when its last load failed
+/// and the page number did not move.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PageChangeAction {
+    Select(u32),
+    Retry,
+}
+
+/// Maps a page selection against the selected page and its failed
+/// state. Reselecting the failed page retries the load, because
+/// the request effect would not run for an unchanged page.
+pub fn page_change_action(selected_page: u32, failed: bool, next_page: u32) -> PageChangeAction {
+    if failed && next_page == selected_page {
+        PageChangeAction::Retry
+    } else {
+        PageChangeAction::Select(next_page)
+    }
+}
+
+/// The sort indicator of the songs table for one server sort: the
+/// artist column for the artist sort, the title column otherwise.
+/// The server sorts ascending, so the indicator stays ascending
+/// while its column follows the sort the rows were loaded with.
+pub fn song_sort_state(sort: &str, artist_column: usize, title_column: usize) -> Option<(usize, SortOrder)> {
+    let column = if sort == "artist" { artist_column } else { title_column };
+    Some((column, SortOrder::Asc))
+}
+
 /// Optimistic star overlays on top of the server values: a toggle
 /// flips the shown state at once, confirm keeps the confirmed value
 /// until the DTO reflects it, and rollback drops the overlay after
-/// a failed request.
+/// a failed request. Each item carries a generation, so a slow
+/// older answer never overwrites a newer toggle of the same item.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct StarOverrides {
     values: HashMap<String, bool>,
+    generations: HashMap<String, u64>,
 }
 
 impl StarOverrides {
@@ -442,13 +473,6 @@ impl StarOverrides {
         self.values.get(id).copied().unwrap_or(server_starred)
     }
 
-    /// Flips the shown state of one item and returns the new value.
-    pub fn toggle(&mut self, id: &str, server_starred: bool) -> bool {
-        let next = !self.effective(id, server_starred);
-        self.values.insert(id.to_string(), next);
-        next
-    }
-
     /// Sets the shown state of one item, for example after a server answer.
     pub fn set(&mut self, id: &str, starred: bool) { self.values.insert(id.to_string(), starred); }
 
@@ -457,12 +481,62 @@ impl StarOverrides {
     /// the shown state back and repeat the same request next time.
     pub fn confirm(&mut self, id: &str, starred: bool) { self.set(id, starred); }
 
-    /// Drops the overlay of one item after a failed request; the
-    /// server value shows again.
-    pub fn rollback(&mut self, id: &str) { self.clear(id); }
+    /// The overlay value of one item before a toggle, if any.
+    /// A failed toggle restores exactly this state.
+    pub fn prior_value(&self, id: &str) -> Option<bool> { self.values.get(id).copied() }
 
-    /// Drops the overlay of one item; the server value shows again.
-    pub fn clear(&mut self, id: &str) { self.values.remove(id); }
+    /// Restores the state from before a failed toggle: the prior
+    /// overlay when one existed, no overlay otherwise.
+    pub fn restore(&mut self, id: &str, prior: Option<bool>) {
+        match prior {
+            Some(value) => {
+                self.values.insert(id.to_string(), value);
+            }
+            None => {
+                self.values.remove(id);
+            }
+        }
+    }
+
+    /// Takes the next generation of one item for a new toggle.
+    pub fn next_generation(&mut self, id: &str) -> u64 {
+        let next = self.generations.get(id).copied().unwrap_or(0).wrapping_add(1).max(1);
+        self.generations.insert(id.to_string(), next);
+        next
+    }
+
+    /// Whether a completion still belongs to the latest toggle
+    /// of one item.
+    pub fn is_current_generation(&self, id: &str, generation: u64) -> bool {
+        generation != 0 && self.generations.get(id).copied() == Some(generation)
+    }
+
+    /// Confirms one item only while its generation is current, so
+    /// an older answer cannot overwrite a newer toggle. Returns
+    /// whether the entry applied.
+    pub fn confirm_if_current(&mut self, id: &str, generation: u64, starred: bool) -> bool {
+        if self.is_current_generation(id, generation) {
+            self.confirm(id, starred);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// The current generation of one item, zero before its
+    /// first toggle.
+    pub fn generation(&self, id: &str) -> u64 { self.generations.get(id).copied().unwrap_or(0) }
+
+    /// Restores one item only while its generation is current.
+    /// Returns whether the entry applied.
+    pub fn restore_if_current(&mut self, id: &str, generation: u64, prior: Option<bool>) -> bool {
+        if self.is_current_generation(id, generation) {
+            self.restore(id, prior);
+            true
+        } else {
+            false
+        }
+    }
 
     #[cfg(test)]
     pub fn is_empty(&self) -> bool { self.values.is_empty() }

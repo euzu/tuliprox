@@ -1,5 +1,6 @@
 use super::{Table, TableDefinition};
 use crate::{app::components::AppIcon, i18n::use_translation};
+use shared::model::SortOrder;
 use std::rc::Rc;
 use wasm_bindgen::JsCast;
 use yew::prelude::*;
@@ -91,6 +92,9 @@ pub struct PagedTableProps<T: PartialEq + Clone + 'static> {
     /// Row key of the row to highlight as selected (see `Table`).
     #[prop_or_default]
     pub selected_row_key: Option<AttrValue>,
+    /// Controlled sort state (see `Table`).
+    #[prop_or_default]
+    pub controlled_sort: Option<Option<(usize, SortOrder)>>,
 }
 
 #[component]
@@ -108,6 +112,7 @@ pub fn PagedTable<T: PartialEq + Clone + 'static>(props: &PagedTableProps<T>) ->
         on_row_click,
         on_row_dblclick,
         selected_row_key,
+        controlled_sort,
     } = props.clone();
 
     let translate = use_translation();
@@ -160,7 +165,7 @@ pub fn PagedTable<T: PartialEq + Clone + 'static>(props: &PagedTableProps<T>) ->
 
     html! {
         <div class="tp__paged-table">
-            <Table<T> {definition} {on_row_click} {on_row_dblclick} {selected_row_key} />
+            <Table<T> {definition} {on_row_click} {on_row_dblclick} {selected_row_key} {controlled_sort} />
             if total_items > 0 {
                 <div class="tp__paged-table__controls">
                     <div class="tp__paged-table__paging-info">

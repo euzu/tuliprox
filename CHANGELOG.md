@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- **Music star toggles, the songs page, and the player recover from failed or out-of-order updates.** A failed
+  star toggle restores the state from before that toggle, a slow older star answer no longer overwrites a newer
+  toggle of the same track, the songs sort indicator now follows the loaded sort across page loads, and Next on
+  the songs page retries a page whose load failed. In the player, a stream that fails again after its one
+  automatic remint stops at the last position so Play mints a fresh URL, seeks during a pending stream load
+  apply to the new stream, every queue-limit rejection shows its own notice, a failed queue restore retries
+  instead of leaving an empty queue, browser shortcuts stay untouched while no track is loaded or a modifier
+  chord is pressed, and a stalled queue save no longer blocks later saves. Transcoded seeks now send the same
+  fractional offset the player shows.
+
 - **The music player and browse pages discard stale answers instead of applying them.** A slow album or artist
   request no longer replaces a queue the user has since started, a sort or page change no longer shows the previous
   page under the new numbers (and Songs retry reloads the selected page), and detail pages ignore answers for a

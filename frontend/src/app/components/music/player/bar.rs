@@ -31,14 +31,12 @@ pub fn MusicPlayerBar() -> Html {
     let snapshot = engine.snapshot();
     let services = use_service_context();
     {
-        let engine = engine.clone();
         let toastr = Rc::clone(&services.toastr);
         let translate = translate.clone();
-        let exceeded = snapshot.queue_limit_exceeded;
-        use_effect_with(exceeded, move |exceeded| {
-            if *exceeded {
+        let notice = snapshot.queue_limit_notice;
+        use_effect_with(notice, move |notice| {
+            if *notice != 0 {
                 toastr.error(translate.t("LABEL.MUSIC_QUEUE_LIMIT"));
-                engine.clear_queue_limit_notice();
             }
             || ()
         });

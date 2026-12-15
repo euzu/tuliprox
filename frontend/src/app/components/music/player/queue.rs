@@ -128,18 +128,97 @@ pub enum PlayerKeyAction {
     ToggleMute,
 }
 
-/// Maps a key press to a player action. Shift turns the arrow keys
-/// into track changes; plain arrows seek by five seconds.
-pub fn player_key_action(key: &str, shift: bool) -> Option<PlayerKeyAction> {
+/// Maps a key press to a player action with its modifiers and the
+/// loaded-track state. Alt, Ctrl, and Meta chords stay with the
+/// browser, and playback keys stay unhandled while no track is
+/// loaded, so neither blocks scrolling or browser navigation.
+/// Mute needs no track. Shift turns the arrow keys into track
+/// changes; plain arrows seek by five seconds.
+pub fn player_key_action_with_modifiers(
+    key: &str,
+    shift: bool,
+    alt: bool,
+    ctrl: bool,
+    meta: bool,
+    has_track: bool,
+) -> Option<PlayerKeyAction> {
+    if alt || ctrl || meta {
+        return None;
+    }
     match key {
-        " " | "Spacebar" => Some(PlayerKeyAction::TogglePlay),
-        "ArrowLeft" if shift => Some(PlayerKeyAction::PreviousTrack),
-        "ArrowRight" if shift => Some(PlayerKeyAction::NextTrack),
-        "ArrowLeft" => Some(PlayerKeyAction::SeekBySecs(-5)),
-        "ArrowRight" => Some(PlayerKeyAction::SeekBySecs(5)),
+        " " | "Spacebar" if has_track => Some(PlayerKeyAction::TogglePlay),
+        "ArrowLeft" if shift && has_track => Some(PlayerKeyAction::PreviousTrack),
+        "ArrowRight" if shift && has_track => Some(PlayerKeyAction::NextTrack),
+        "ArrowLeft" if has_track => Some(PlayerKeyAction::SeekBySecs(-5)),
+        "ArrowRight" if has_track => Some(PlayerKeyAction::SeekBySecs(5)),
         "m" | "M" => Some(PlayerKeyAction::ToggleMute),
         _ => None,
     }
+}
+
+/// Most failed queue restore attempts before the engine stops:
+/// a transient failure retries a few times, a permanent one
+/// leaves the empty queue alone instead of looping forever.
+pub const MAX_RESTORE_FAILURES: u32 = 3;
+
+/// One-shot guard of the queue restore: one attempt in flight at
+/// a time, a failed attempt retryable a bounded number of times,
+/// and a successful answer (empty or not) settles the guard.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RestoreGuard {
+    generation: u64,
+    in_flight: Option<u64>,
+    done: bool,
+    failures: u32,
+}
+
+impl RestoreGuard {
+    pub fn new() -> Self { Self::default() }
+
+    /// Takes the next attempt while none runs and none settled.
+    pub fn begin(&mut self) -> Option<u64> {
+        if self.done || self.in_flight.is_some() {
+            return None;
+        }
+        self.generation = self.generation.wrapping_add(1).max(1);
+        self.in_flight = Some(self.generation);
+        Some(self.generation)
+    }
+
+    /// Settles the guard after a successful answer.
+    pub fn succeed(&mut self, generation: u64) -> bool {
+        if self.in_flight == Some(generation) {
+            self.in_flight = None;
+            self.done = true;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Settles one failed attempt. Returns whether another
+    /// attempt may run within the failure bound.
+    pub fn fail(&mut self, generation: u64) -> bool {
+        if self.in_flight != Some(generation) {
+            return false;
+        }
+        self.in_flight = None;
+        self.failures = self.failures.saturating_add(1);
+        if self.failures >= MAX_RESTORE_FAILURES {
+            self.done = true;
+            false
+        } else {
+            true
+        }
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub fn is_done(&self) -> bool { self.done }
+
+    #[cfg(test)]
+    #[must_use]
+    pub fn is_in_flight(&self) -> bool { self.in_flight.is_some() }
 }
 
 /// The latest queue snapshot waiting for its debounced server write.
@@ -168,11 +247,9 @@ impl QueueSyncDebouncer {
         }
     }
 
-    #[cfg(test)]
     #[must_use]
     pub fn pending(&self) -> Option<&MusicQueueDto> { self.pending.as_ref() }
 
-    #[cfg(test)]
     #[must_use]
     pub fn due_at_ms(&self) -> i64 { self.due_at_ms }
 }
@@ -230,7 +307,6 @@ impl SeekCoalescer {
     #[must_use]
     pub fn is_active(&self) -> bool { self.active }
 
-    #[cfg(test)]
     #[must_use]
     pub fn due_at_ms(&self) -> i64 { self.due_at_ms }
 }
@@ -826,14 +902,15 @@ mod tests {
 
     #[test]
     fn keyboard_actions_and_time_format_use_exact_values() {
-        assert_eq!(player_key_action(" ", false), Some(PlayerKeyAction::TogglePlay));
-        assert_eq!(player_key_action("ArrowLeft", true), Some(PlayerKeyAction::PreviousTrack));
-        assert_eq!(player_key_action("ArrowRight", true), Some(PlayerKeyAction::NextTrack));
-        assert_eq!(player_key_action("ArrowLeft", false), Some(PlayerKeyAction::SeekBySecs(-5)));
-        assert_eq!(player_key_action("ArrowRight", false), Some(PlayerKeyAction::SeekBySecs(5)));
-        assert_eq!(player_key_action("m", false), Some(PlayerKeyAction::ToggleMute));
-        assert_eq!(player_key_action("M", true), Some(PlayerKeyAction::ToggleMute));
-        assert_eq!(player_key_action("x", false), None);
+        let plain = |key: &str, shift: bool| player_key_action_with_modifiers(key, shift, false, false, false, true);
+        assert_eq!(plain(" ", false), Some(PlayerKeyAction::TogglePlay));
+        assert_eq!(plain("ArrowLeft", true), Some(PlayerKeyAction::PreviousTrack));
+        assert_eq!(plain("ArrowRight", true), Some(PlayerKeyAction::NextTrack));
+        assert_eq!(plain("ArrowLeft", false), Some(PlayerKeyAction::SeekBySecs(-5)));
+        assert_eq!(plain("ArrowRight", false), Some(PlayerKeyAction::SeekBySecs(5)));
+        assert_eq!(plain("m", false), Some(PlayerKeyAction::ToggleMute));
+        assert_eq!(plain("M", true), Some(PlayerKeyAction::ToggleMute));
+        assert_eq!(plain("x", false), None);
 
         assert_eq!(format_track_time(0.0), "0:00");
         assert_eq!(format_track_time(-3.0), "0:00");
@@ -913,5 +990,73 @@ mod tests {
         }
         assert_eq!(full.heard_secs(), 4.0, "a fully played four second track hears four seconds");
         assert!(should_scrobble(full.heard_secs(), Some(4)));
+    }
+
+    #[test]
+    fn modifier_chords_and_trackless_keys_never_become_player_actions() {
+        let with_track = |key: &str, shift: bool, alt: bool, ctrl: bool, meta: bool| {
+            player_key_action_with_modifiers(key, shift, alt, ctrl, meta, true)
+        };
+        assert_eq!(with_track("ArrowLeft", false, true, false, false), None, "Alt+Left stays browser Back");
+        assert_eq!(with_track("ArrowRight", true, true, false, false), None, "Alt+Shift+Right stays ignored");
+        assert_eq!(with_track("ArrowLeft", false, false, true, false), None, "Ctrl+Left stays ignored");
+        assert_eq!(with_track(" ", false, false, false, true), None, "Meta+Space stays ignored");
+        assert_eq!(with_track("m", false, true, false, false), None, "Alt+M stays ignored");
+        assert_eq!(with_track("ArrowLeft", true, false, false, false), Some(PlayerKeyAction::PreviousTrack));
+        assert_eq!(with_track("ArrowRight", false, false, false, false), Some(PlayerKeyAction::SeekBySecs(5)));
+
+        let without_track =
+            |key: &str, shift: bool| player_key_action_with_modifiers(key, shift, false, false, false, false);
+        assert_eq!(without_track(" ", false), None, "Space scrolls the page while no track is loaded");
+        assert_eq!(without_track("ArrowLeft", false), None);
+        assert_eq!(without_track("ArrowRight", true), None);
+        assert_eq!(without_track("m", false), Some(PlayerKeyAction::ToggleMute), "mute needs no track");
+    }
+
+    #[test]
+    fn a_clock_step_back_keeps_due_work_pending() {
+        let mut debouncer = QueueSyncDebouncer::new();
+        let dto = MusicQueueDto { track_ids: vec!["a".to_string()], current_index: Some(0), position_ms: 0 };
+        debouncer.schedule(dto.clone(), 10_000);
+        assert_eq!(debouncer.take_due(5_000), None, "an early reading takes nothing");
+        assert_eq!(debouncer.pending(), Some(&dto), "the snapshot stays pending for a rearm");
+        assert_eq!(debouncer.due_at_ms(), 12_000);
+        assert_eq!(debouncer.take_due(12_000), Some(dto));
+
+        let mut coalescer = SeekCoalescer::new();
+        coalescer.push(5.0, 10_000);
+        assert_eq!(coalescer.take_due(5_000), None);
+        assert!(coalescer.is_active(), "the burst stays open for a rearm");
+        assert_eq!(coalescer.pending_delta(), 5.0);
+        assert_eq!(coalescer.take_due(10_400), Some(5.0));
+    }
+
+    #[test]
+    fn restore_guard_retries_failures_and_settles_on_success() {
+        let mut guard = RestoreGuard::new();
+        assert!(!guard.is_done());
+        assert!(!guard.is_in_flight());
+        let first = guard.begin();
+        assert_eq!(first, Some(1));
+        assert_eq!(guard.begin(), None, "one restore runs at a time");
+        assert!(!guard.succeed(99), "a foreign generation settles nothing");
+        assert!(guard.fail(1), "the first failure may retry");
+        assert!(!guard.is_in_flight());
+        assert!(!guard.is_done(), "a failed restore stays retryable");
+
+        let second = guard.begin();
+        assert_eq!(second, Some(2));
+        assert!(guard.fail(2));
+        let third = guard.begin();
+        assert_eq!(third, Some(3));
+        assert!(!guard.fail(3), "the third failure stops retrying");
+        assert_eq!(guard.begin(), None, "an exhausted guard stays closed");
+
+        let mut empty_ok = RestoreGuard::new();
+        let gen = empty_ok.begin();
+        assert_eq!(gen, Some(1));
+        assert!(empty_ok.succeed(1), "a successful empty answer settles the guard");
+        assert!(empty_ok.is_done());
+        assert_eq!(empty_ok.begin(), None, "a settled guard never restarts");
     }
 }

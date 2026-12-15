@@ -2,12 +2,12 @@ use super::{
     cards::{AlbumCard, ArtistCard, CoverImage, GenreCard, ShelfHeading, SkeletonCards, SkeletonRows},
     menus::TextInputDialog,
     model::{
-        album_sort_label_key, format_duration_secs, page_count, page_offset, queue_from_offset, LoadedPageKey,
-        PageWindow, SearchGuard, ALBUM_SORTS, LIBRARY_PAGE_LIMIT,
+        album_sort_label_key, format_duration_secs, page_change_action, page_count, page_offset, queue_from_offset,
+        song_sort_state, LoadedPageKey, PageChangeAction, PageWindow, SearchGuard, ALBUM_SORTS, LIBRARY_PAGE_LIMIT,
     },
     music_tab::MusicPageProps,
     spotify_import::SpotifyImportDialog,
-    track_table::{TrackPagedTable, ARTIST_COLUMN_INDEX},
+    track_table::{TrackPagedTable, ARTIST_COLUMN_INDEX, TITLE_COLUMN_INDEX},
 };
 use crate::{
     app::components::{selection_first, DropDownOption, DropDownSelection, NoContent, Select, TextButton},
@@ -480,14 +480,30 @@ pub fn SongsPage(props: &SongsPageProps) -> Html {
 
     let on_page_change = {
         let page_state = page.clone();
-        Callback::from(move |next: u32| page_state.set(next.max(1)))
+        let failed_state = failed.clone();
+        let retry_state = retry.clone();
+        Callback::from(move |next: u32| match page_change_action(*page_state, *failed_state, next.max(1)) {
+            PageChangeAction::Retry => {
+                failed_state.set(false);
+                retry_state.set(*retry_state + 1);
+            }
+            PageChangeAction::Select(selected) => page_state.set(selected),
+        })
     };
     let on_page_size_change = {
         let page_state = page.clone();
         let page_size_state = page_size.clone();
+        let failed_state = failed.clone();
+        let retry_state = retry.clone();
         Callback::from(move |size: u16| {
-            page_size_state.set(size.max(1));
-            page_state.set(1);
+            let size = size.max(1);
+            if *failed_state && size == *page_size_state {
+                failed_state.set(false);
+                retry_state.set(*retry_state + 1);
+            } else {
+                page_size_state.set(size);
+                page_state.set(1);
+            }
         })
     };
     let on_sort = {
@@ -611,6 +627,7 @@ pub fn SongsPage(props: &SongsPageProps) -> Html {
                     on_open_album={props.on_open_album.clone()}
                     on_open_artist={props.on_open_artist.clone()}
                     on_sort={on_sort}
+                    controlled_sort={Some(song_sort_state(&display_key.sort, ARTIST_COLUMN_INDEX, TITLE_COLUMN_INDEX))}
                     on_play_from_offset={Some(on_play_from_offset.clone())}
                 />
             }

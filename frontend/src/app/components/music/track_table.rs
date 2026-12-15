@@ -1,6 +1,6 @@
 use super::{
     cards::CoverImage,
-    menus::{MusicStarButton, TrackMenuButton},
+    menus::{MusicStarButton, StarOverrideUpdate, TrackMenuButton},
     model::{format_duration_secs, StarOverrides, COVER_SIZE_SMALL},
     player::engine::MusicPlayerEngine,
 };
@@ -57,6 +57,8 @@ pub fn track_rows(tracks: &[MusicTrackDto], first_number: usize) -> Rc<Vec<Rc<Tr
 
 /// The column index of the artist column, for sort mapping.
 pub const ARTIST_COLUMN_INDEX: usize = TrackColumn::Artist as usize;
+/// The column index of the title column, for sort mapping.
+pub const TITLE_COLUMN_INDEX: usize = TrackColumn::Title as usize;
 
 struct TrackTableWiring {
     columns: Rc<Vec<TableColumn>>,
@@ -69,7 +71,7 @@ struct TrackTableWiring {
     on_remove: Option<Callback<MusicTrackDto>>,
     on_sort: Callback<Option<(usize, SortOrder)>, ()>,
     overrides: Rc<StarOverrides>,
-    on_overrides: Callback<Rc<StarOverrides>>,
+    on_overrides: Callback<StarOverrideUpdate>,
     translate: YewI18n,
 }
 
@@ -242,7 +244,11 @@ fn use_track_table_context(props: &TrackTableProps) -> TrackTableContext {
     let overrides = use_state(|| Rc::new(StarOverrides::new()));
     let on_overrides = {
         let overrides = overrides.clone();
-        Callback::from(move |next: Rc<StarOverrides>| overrides.set(next))
+        Callback::from(move |update: StarOverrideUpdate| {
+            let mut next = (**overrides).clone();
+            let _ = update(&mut next);
+            overrides.set(Rc::new(next));
+        })
     };
     let rows = use_memo((props.tracks.clone(), props.first_number), |(tracks, first_number)| {
         track_rows(tracks, *first_number)
@@ -292,6 +298,9 @@ pub struct TrackTableProps {
     /// the visible page.
     #[prop_or_default]
     pub on_play_from_offset: Option<Callback<usize>>,
+    /// Controlled sort state (see `Table`).
+    #[prop_or_default]
+    pub controlled_sort: Option<Option<(usize, SortOrder)>>,
 }
 
 #[component]
@@ -299,7 +308,8 @@ pub fn TrackTable(props: &TrackTableProps) -> Html {
     let context = use_track_table_context(props);
     let definition = context.definition();
     let on_row_dblclick = context.dblclick_callback();
-    html! { <Table<TrackRow> {definition} {on_row_dblclick} /> }
+    let controlled_sort = props.controlled_sort;
+    html! { <Table<TrackRow> {definition} {on_row_dblclick} {controlled_sort} /> }
 }
 
 /// The paged variant of the track table for the songs page. The
@@ -325,6 +335,9 @@ pub struct TrackPagedTableProps {
     /// the visible page.
     #[prop_or_default]
     pub on_play_from_offset: Option<Callback<usize>>,
+    /// Controlled sort state (see `Table`).
+    #[prop_or_default]
+    pub controlled_sort: Option<Option<(usize, SortOrder)>>,
 }
 
 #[component]
@@ -338,6 +351,7 @@ pub fn TrackPagedTable(props: &TrackPagedTableProps) -> Html {
         on_remove: None,
         on_sort: props.on_sort.clone(),
         on_play_from_offset: props.on_play_from_offset.clone(),
+        controlled_sort: props.controlled_sort,
     };
     let context = use_track_table_context(&table_props);
     let definition = context.definition();
@@ -358,6 +372,7 @@ pub fn TrackPagedTable(props: &TrackPagedTableProps) -> Html {
             has_next={props.page < total_pages}
             on_page_change={props.on_page_change.clone()}
             on_page_size_change={props.on_page_size_change.clone()}
+            controlled_sort={props.controlled_sort}
             {on_row_dblclick}
         />
     }

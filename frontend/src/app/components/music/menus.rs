@@ -24,24 +24,45 @@ pub struct StarToggleRequest {
     pub overrides: Rc<StarOverrides>,
 }
 
+/// One star-overrides update against the current overrides:
+/// mutates the live map and reports whether the entry applied.
+pub type StarOverrideUpdate = Rc<dyn Fn(&mut StarOverrides) -> bool>;
+
 /// Applies one optimistic star toggle: flips the shown state at
 /// once and writes to the server. Success confirms the new value
 /// in the overrides, so it stays visible until the DTO reflects
-/// it; failure rolls back with a toast.
-pub fn apply_star_toggle(request: StarToggleRequest, apply: impl Fn(Rc<StarOverrides>) + 'static) {
+/// it; failure restores the value from before this toggle with a
+/// toast. Both updates run against the current overrides under
+/// this toggle's per-item generation, so a slow older answer
+/// cannot overwrite a newer toggle or drop an unrelated entry.
+pub fn apply_star_toggle(request: StarToggleRequest, apply: impl Fn(StarOverrideUpdate) + 'static) {
     let StarToggleRequest { service, toastr, translate, kind, id, server_starred, overrides } = request;
-    let mut next = (*overrides).clone();
-    let optimistic = next.toggle(&id, server_starred);
-    apply(Rc::new(next.clone()));
+    let prior = overrides.prior_value(&id);
+    let optimistic = !overrides.effective(&id, server_starred);
+    let generation = overrides.generation(&id).wrapping_add(1);
+    let generation = if generation == 0 { 1 } else { generation };
+    {
+        let id = id.clone();
+        apply(Rc::new(move |current: &mut StarOverrides| {
+            current.next_generation(&id);
+            current.set(&id, optimistic);
+            true
+        }));
+    }
     spawn_local(async move {
         let result = if optimistic { service.star(kind, &id).await } else { service.unstar(kind, &id).await };
-        if result.is_ok() {
-            next.confirm(&id, optimistic);
-        } else {
-            next.rollback(&id);
-            toastr.error(translate.t("LABEL.MUSIC_BROWSE_STAR_FAILED"));
-        }
-        apply(Rc::new(next));
+        let ok = result.is_ok();
+        apply(Rc::new(move |current: &mut StarOverrides| {
+            let applied = if ok {
+                current.confirm_if_current(&id, generation, optimistic)
+            } else {
+                current.restore_if_current(&id, generation, prior)
+            };
+            if !ok && applied {
+                toastr.error(translate.t("LABEL.MUSIC_BROWSE_STAR_FAILED"));
+            }
+            applied
+        }));
     });
 }
 
@@ -56,7 +77,7 @@ pub struct MusicStarButtonProps {
     #[prop_or_default]
     pub overrides: Option<Rc<StarOverrides>>,
     #[prop_or_default]
-    pub on_overrides: Option<Callback<Rc<StarOverrides>>>,
+    pub on_overrides: Option<Callback<StarOverrideUpdate>>,
 }
 
 #[component]
@@ -91,11 +112,14 @@ pub fn MusicStarButton(props: &MusicStarButtonProps) -> Html {
                     server_starred: starred,
                     overrides: overrides.clone(),
                 },
-                move |next| {
+                move |update| {
                     if let Some(callback) = &apply_overrides {
-                        callback.emit(next.clone());
+                        callback.emit(update);
+                    } else {
+                        let mut next = (**apply_own).clone();
+                        let _ = update(&mut next);
+                        apply_own.set(Rc::new(next));
                     }
-                    apply_own.set(next);
                 },
             );
         })
@@ -199,7 +223,11 @@ pub fn TrackMenuButton(props: &TrackMenuButtonProps) -> Html {
                             server_starred: track.starred,
                             overrides: overrides.clone(),
                         },
-                        move |next| apply_overrides.set(next),
+                        move |update| {
+                            let mut next = (**apply_overrides).clone();
+                            let _ = update(&mut next);
+                            apply_overrides.set(Rc::new(next));
+                        },
                     );
                 }
                 Some("go_album") => {
@@ -352,7 +380,11 @@ pub fn AlbumMenuButton(props: &AlbumMenuButtonProps) -> Html {
                         server_starred: starred,
                         overrides: overrides.clone(),
                     },
-                    move |next| apply_overrides.set(next),
+                    move |update| {
+                        let mut next = (**apply_overrides).clone();
+                        let _ = update(&mut next);
+                        apply_overrides.set(Rc::new(next));
+                    },
                 );
             }
             Some("go_artist") => {
@@ -427,7 +459,11 @@ pub fn ArtistMenuButton(props: &ArtistMenuButtonProps) -> Html {
                         server_starred: starred,
                         overrides: overrides.clone(),
                     },
-                    move |next| apply_overrides.set(next),
+                    move |update| {
+                        let mut next = (**apply_overrides).clone();
+                        let _ = update(&mut next);
+                        apply_overrides.set(Rc::new(next));
+                    },
                 );
             }
             Some("open") => on_open_artist.emit((artist_id.clone(), artist_name.clone())),
