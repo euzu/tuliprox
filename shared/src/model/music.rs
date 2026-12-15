@@ -14,8 +14,10 @@ pub struct MusicErrorDto {
 }
 
 /// One track of the user's music catalog. `cover_id` is the album id
-/// when the album carries a cover, and stays unset otherwise. Media
-/// URLs are not part of this DTO.
+/// when the album carries a cover, and stays unset otherwise.
+/// `cover_url` carries the matching bucketed cover token URL at
+/// size 300 when a cover exists; the token does not bind the size,
+/// so other sizes come from replacing the `size` parameter.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MusicTrackDto {
     pub id: String,
@@ -36,6 +38,7 @@ pub struct MusicTrackDto {
     pub suffix: Option<String>,
     pub content_type: Option<String>,
     pub bitrate: Option<u32>,
+    pub cover_url: Option<String>,
 }
 
 /// One album of the user's music catalog, built from visible tracks.
@@ -55,6 +58,7 @@ pub struct MusicAlbumDto {
     pub starred: bool,
     pub rating: i64,
     pub play_count: u64,
+    pub cover_url: Option<String>,
 }
 
 /// One artist of the user's music catalog.
@@ -66,6 +70,7 @@ pub struct MusicArtistDto {
     pub album_count: u64,
     pub starred: bool,
     pub rating: i64,
+    pub cover_url: Option<String>,
 }
 
 /// One genre with counts from visible tracks and albums only.
@@ -89,6 +94,7 @@ pub struct MusicPlaylistDto {
     pub duration_secs: u64,
     pub created_ms: i64,
     pub changed_ms: i64,
+    pub cover_url: Option<String>,
 }
 
 /// One playlist with its visible tracks in playlist order.
@@ -152,6 +158,72 @@ pub struct MusicLyricsDto {
     pub lines: Vec<MusicLyricsLineDto>,
 }
 
+/// Bound stream URL of one track plus its lifetime in seconds. The
+/// token in the URL binds the user music key and the track id.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MusicStreamUrlDto {
+    pub url: String,
+    pub expires_in: u64,
+}
+
+/// Rating body of `PUT /rating/{id}`: an integer from 0 to 5, where
+/// 0 clears the rating.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MusicRatingRequestDto {
+    pub rating: i64,
+}
+
+/// Create body of `POST /playlists`: a name and optional track ids
+/// in playlist order.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MusicPlaylistCreateRequestDto {
+    pub name: String,
+    #[serde(default)]
+    pub track_ids: Vec<String>,
+}
+
+/// Update body of `PUT /playlists/{id}`: every field stays unset
+/// when the request does not change it; `track_ids` replaces the
+/// entries when present.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct MusicPlaylistUpdateRequestDto {
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub public: Option<bool>,
+    #[serde(default)]
+    pub track_ids: Option<Vec<String>>,
+}
+
+/// Append body of `POST /playlists/{id}/tracks`: track ids added at
+/// the end of the playlist in the given order.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct MusicPlaylistTracksRequestDto {
+    #[serde(default)]
+    pub track_ids: Vec<String>,
+}
+
+/// The saved play queue, mapped onto the Subsonic play queue so
+/// other clients resume it. `current_index` counts the shown
+/// (visible) entries and stays unset without a current song.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct MusicQueueDto {
+    #[serde(default)]
+    pub track_ids: Vec<String>,
+    #[serde(default)]
+    pub current_index: Option<usize>,
+    #[serde(default)]
+    pub position_ms: i64,
+}
+
+/// Play report body of the now-playing and scrobble routes: the
+/// play time in milliseconds, or the server time when unset.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct MusicScrobbleRequestDto {
+    #[serde(default)]
+    pub time_ms: Option<i64>,
+}
+
 /// The home aggregation: ranked shelves for the music home page.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MusicHomeDto {
@@ -187,13 +259,28 @@ mod tests {
             suffix: Some("mp3".to_string()),
             content_type: Some("audio/mpeg".to_string()),
             bitrate: Some(320),
+            cover_url: None,
         };
         let json = serde_json::to_string(&dto).expect("serialize should succeed");
         assert!(json.contains("\"cover_id\":\"al-1\""));
         assert!(json.contains("\"duration_secs\":180"));
-        assert!(!json.contains("http"), "DTO carries no media URL: {json}");
+        assert!(json.contains("\"cover_url\":null"), "cover url field trails the DTO: {json}");
+        assert!(!json.contains("http"), "DTO without a cover carries no media URL: {json}");
         let back: MusicTrackDto = serde_json::from_str(&json).expect("deserialize should succeed");
         assert_eq!(dto, back);
+    }
+
+    #[test]
+    fn write_dtos_default_the_optional_fields() {
+        let queue: MusicQueueDto = serde_json::from_str("{}").expect("empty queue body");
+        assert_eq!(queue, MusicQueueDto { track_ids: Vec::new(), current_index: None, position_ms: 0 });
+        let report: MusicScrobbleRequestDto = serde_json::from_str("{}").expect("empty report body");
+        assert_eq!(report, MusicScrobbleRequestDto { time_ms: None });
+        let update: MusicPlaylistUpdateRequestDto = serde_json::from_str("{\"public\":true}").expect("update body");
+        assert_eq!(update, MusicPlaylistUpdateRequestDto { name: None, public: Some(true), track_ids: None });
+        let stream = MusicStreamUrlDto { url: "/api/v1/music/stream/tr-1?token=abc".to_string(), expires_in: 3600 };
+        let json = serde_json::to_string(&stream).expect("serialize stream url");
+        assert_eq!(json, "{\"url\":\"/api/v1/music/stream/tr-1?token=abc\",\"expires_in\":3600}");
     }
 
     #[test]

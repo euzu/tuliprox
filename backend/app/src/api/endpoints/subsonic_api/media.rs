@@ -183,16 +183,34 @@ pub fn estimated_content_length(duration_secs: Option<u32>, bit_rate_kbps: u32, 
 
 pub async fn stream(req: SubsonicRequest) -> SubsonicResult<Response> { stream_file(req, false).await }
 
+/// Streams one track with the transcoding switch of the caller
+/// instead of the Subsonic config flag. The Web UI media route
+/// passes its own switch so playback also transcodes when the
+/// Subsonic API itself stays disabled; ffmpeg availability still
+/// applies inside the plan decision.
+pub async fn stream_with_transcoding_enabled(
+    req: SubsonicRequest,
+    transcoding_enabled: bool,
+) -> SubsonicResult<Response> {
+    stream_file_with(req, false, transcoding_enabled).await
+}
+
 pub async fn download(req: SubsonicRequest) -> SubsonicResult<Response> { stream_file(req, true).await }
 
 async fn stream_file(req: SubsonicRequest, download: bool) -> SubsonicResult<Response> {
+    let transcoding_enabled =
+        req.state.app_config.config.load().subsonic.as_ref().is_some_and(|config| config.transcoding);
+    stream_file_with(req, download, transcoding_enabled).await
+}
+
+async fn stream_file_with(req: SubsonicRequest, download: bool, transcoding_enabled: bool) -> SubsonicResult<Response> {
     let id = req.params.get("id").ok_or_else(|| SubsonicError::missing_parameter("id"))?;
     let track = req.require_visible_track(id)?.clone();
     if req.method == Method::HEAD {
         // The size comes from the opened handle, so no second
         // metadata call can race a swapped file.
         let checked_file = checked_track_file(&req.state, &track.path).await.ok_or_else(SubsonicError::not_found)?;
-        return Ok(head_track_response(&req, &track, &checked_file, download).await);
+        return Ok(head_track_response(&req, &track, &checked_file, download, transcoding_enabled).await);
     }
     let (serve_path, _checked_path, _) =
         checked_track_canonical(&req.state, &track.path).await.ok_or_else(SubsonicError::not_found)?;
@@ -200,8 +218,6 @@ async fn stream_file(req: SubsonicRequest, download: bool) -> SubsonicResult<Res
     if download {
         return Ok(serve_track_file(&req, &track, &user, true, &serve_path).await);
     }
-    let transcoding_enabled =
-        req.state.app_config.config.load().subsonic.as_ref().is_some_and(|config| config.transcoding);
     match stream_plan(&track, &stream_params(&req), transcoding_enabled) {
         StreamPlan::Raw => Ok(serve_track_file(&req, &track, &user, false, &serve_path).await),
         StreamPlan::Transcode(_) => {
@@ -245,12 +261,11 @@ async fn head_track_response(
     track: &MusicTrack,
     checked_file: &CheckedTrackFile,
     download: bool,
+    transcoding_enabled: bool,
 ) -> Response {
     if download {
         return head_raw_response(req, track, checked_file.metadata.len(), true);
     }
-    let transcoding_enabled =
-        req.state.app_config.config.load().subsonic.as_ref().is_some_and(|config| config.transcoding);
     let params = stream_params(req);
     let plan = stream_plan(track, &params, transcoding_enabled);
     if let StreamPlan::Transcode(_) = plan {

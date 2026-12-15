@@ -443,8 +443,9 @@ current username.
 
 The Web UI reads music through a JSON API under `/api/v1/me/music/*`, behind the same API user JWT as the rest of
 `/api/v1/me/*`. It is internal to the Web UI: it serves the same per-target catalog and per-user state as `/rest`,
-with the same visibility rules, and answers JSON only. DTOs carry ids and metadata but no media URLs yet; tracks
-carry a `cover_id` (the album id when the album has a cover) instead of a cover URL.
+with the same visibility rules, and answers JSON only. Track, album, artist and playlist DTOs carry a `cover_id`
+(the album id when the album has a cover) plus a `cover_url` with a bound cover token at size 300 when a cover
+exists; playback URLs come from the stream-url route below.
 
 `GET /api/v1/me/capabilities` reports `music: true` only when the `music` player feature is on, the account carries
 a `music_id`, and the user's target has a visible music catalog. Without a music id or a catalog the music routes
@@ -472,6 +473,67 @@ Home ranking reads the recorded play history: quick picks weight each play with 
 follows the most recent plays album by album, forgotten favourites are starred or often played tracks idle for
 60 days, and recently added follows the catalog add time. Errors answer `{ "error": "<code>" }` with 400 for bad
 parameters and 404 for unknown ids and ids outside the user's target, like the rest of the music API.
+
+### Media URLs and playback
+
+Browsers cannot send the API user JWT to `<audio>` and `<img>` elements, so playback and covers use bound tokens
+in the `token` query parameter instead. A token binds the user music key (`music:<music_id>`), one scope
+(stream or cover) and one track or cover id. Media URLs also carry `s`, a public subject handle of the token
+subject: the first 32 hex chars of the blake3 hash of the music key. It reveals neither the username nor the
+music id, and it lets the media routes resolve the account in one lookup and verify the token once, instead of
+trying the token against every account. A missing, malformed or unknown `s` answers 401. Because the subject is
+the music key and not the username, a deleted and recreated account with the same name but a new `music_id` gets
+a new handle and cannot reuse URLs minted for the old account. Token values in URLs are masked in log lines like
+every other query value.
+
+`GET /api/v1/me/music/tracks/{id}/stream-url` (JWT) answers `{ "url": ..., "expires_in": ... }` for one visible
+track. The stream token lives for the track duration plus 1800 seconds, clamped to between 3600 and 14400 seconds;
+`expires_in` reports that lifetime in seconds. The optional `format` and `max_bitrate` query parameters pass
+through into the returned URL. When a stream answers 401 or 403, mint a fresh URL and restore the position; the
+server allows no grace period past expiry.
+
+`GET /api/v1/music/stream/{id}` needs no JWT, only `s` and the token. It accepts `s`, `token`, `format`,
+`max_bitrate` and `time_offset` (seconds) and then serves exactly like the Subsonic `stream` endpoint: Range
+requests answer 206,
+other formats and lower bit rates transcode through ffmpeg (with `time_offset` seeking), and the normal connection
+accounting of the user applies. Transcoding follows the `subsonic.transcoding` switch when a Subsonic block
+exists; without one it stays on, and ffmpeg availability still applies.
+
+`GET /api/v1/music/cover/{id}` likewise needs only `s` and a cover token and accepts `s` and `size` (128, 300
+or 600 in the Web UI; the handler clamps sizes like `getCoverArt`). Cover tokens use 15-minute buckets: every mint inside one bucket
+yields the same token, and a token stays valid through the bucket after its mint bucket, so URLs remain cacheable
+while changing `size` keeps the same token valid. The `cover_url` values in the DTOs already carry such a token at
+size 300; replace the `size` parameter for other sizes instead of re-reading the catalog.
+
+Both media routes recheck the token owner on every request: the account must still exist, pass the same status,
+expiry and network access checks as a Subsonic stream, still hold the music key in the token, and the track or
+cover must still be visible in the user's target. Error mapping: a missing, malformed or unknown `s`, or a
+missing, wrong-scope, wrong-resource or expired token answers 401; a valid token whose user or track is no
+longer allowed answers 403; an unknown track or cover id answers 404. Success answers carry
+`Referrer-Policy: no-referrer` and `Cache-Control: private` (covers: `private, max-age=900`), so token URLs
+never leak as referrers and never enter shared caches.
+
+### Write actions
+
+The write routes run behind the JWT and commit through the same per-user state path (with the same incarnation
+fences) as the Subsonic handlers, so both APIs always show the same stars, ratings, playlists and queue:
+
+| Route | Body and answer |
+| :--- | :--- |
+| `PUT /api/v1/me/music/star/{kind}/{id}` | `kind` is `track`, `album` or `artist`; answers `{ "id", "kind", "starred": true }` |
+| `DELETE /api/v1/me/music/star/{kind}/{id}` | Same kinds; answers `starred: false` |
+| `PUT /api/v1/me/music/rating/{id}` | `{ "rating": 0..5 }` (0 clears); answers the stored rating |
+| `POST /api/v1/me/music/playlists` | `{ "name", "track_ids"? }`; answers 201 with the playlist detail |
+| `PUT /api/v1/me/music/playlists/{id}` | `{ "name"?, "public"?, "track_ids"? }` (rename, flag, replace entries); owner only |
+| `POST /api/v1/me/music/playlists/{id}/tracks` | `{ "track_ids": [...] }` appended in order; owner only |
+| `DELETE /api/v1/me/music/playlists/{id}` | Answers 204; owner only |
+| `GET /api/v1/me/music/queue` | `{ "track_ids", "current_index", "position_ms" }` of the shown (visible) entries |
+| `PUT /api/v1/me/music/queue` | Same body; stored as the Subsonic play queue so other clients resume it |
+| `POST /api/v1/me/music/now-playing/{id}` | `{ "time_ms"? }`; notes now playing without counting a play |
+| `POST /api/v1/me/music/scrobble/{id}` | `{ "time_ms"? }`; counts the play, records the history and forwards to external scrobblers |
+
+Only the playlist owner may change a playlist; another user answers 403 and an unknown playlist 404. Ids outside
+the user's target answer 404 on the write routes and store nothing, like on `/rest`.
 
 ## Scrobbling
 

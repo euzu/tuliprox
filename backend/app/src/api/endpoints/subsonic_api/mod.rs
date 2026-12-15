@@ -12,13 +12,13 @@
 //! the envelope as a JSON value, or a `SubsonicError`. Media handlers
 //! return a raw `Response` through `raw_handler` instead.
 
-mod auth;
+pub(super) mod auth;
 pub(super) mod browsing;
 pub(super) mod lyrics;
-mod media;
+pub(super) mod media;
 pub(super) mod model;
-mod params;
-mod response;
+pub(super) mod params;
+pub(super) mod response;
 mod system;
 pub(super) mod user;
 

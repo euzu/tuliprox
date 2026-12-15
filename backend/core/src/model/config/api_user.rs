@@ -277,6 +277,13 @@ pub fn generate_music_id() -> String {
 /// the complete key.
 pub fn music_state_stem(key: &str) -> String { hex_encode(blake3::hash(key.as_bytes()).as_bytes()) }
 
+/// The public subject handle of one music state key: the first
+/// 16 bytes (32 hex chars) of the key hash. Media URLs carry it
+/// as `s`, so the media routes find the account in one lookup
+/// instead of testing a token against every account. It reveals
+/// neither the username nor the music id.
+pub fn music_state_subject_handle(key: &str) -> String { music_state_stem(key)[..32].to_string() }
+
 fn hex_encode(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut encoded = String::with_capacity(bytes.len() * 2);
@@ -732,6 +739,16 @@ mod tests {
         assert_eq!(super::music_state_stem("music:abc123"), expected);
         assert_eq!(super::music_state_stem("music:abc123").len(), 64);
         assert_ne!(super::music_state_stem("music:abc123"), super::music_state_stem("abc123"));
+    }
+
+    #[test]
+    fn music_state_subject_handle_is_the_first_32_hex_chars_of_the_stem() {
+        let handle = super::music_state_subject_handle("music:abc123");
+        assert_eq!(handle.len(), 32);
+        assert_eq!(handle, super::music_state_stem("music:abc123")[..32]);
+        assert!(handle.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)), "{handle}");
+        assert_ne!(handle, super::music_state_subject_handle("music:def456"));
+        assert_ne!(handle, super::music_state_subject_handle("abc123"));
     }
 
     #[test]

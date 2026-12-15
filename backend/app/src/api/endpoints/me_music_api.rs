@@ -1,35 +1,72 @@
-//! Music browse API for the Web UI under `/api/v1/me/music/*`.
+//! Music API for the Web UI under `/api/v1/me/music/*`, plus the
+//! bound-token media routes under `/api/v1/music/*`.
 //!
 //! The routes read the same per-target music view and the same
 //! per-user music state as the Subsonic API, so a user only ever
 //! sees the music of the user's own target. Lists are server-paged
 //! with `offset` and `limit` (default 50, maximum 500); a limit of
 //! 0 or a malformed number answers 400, a limit above 500 clamps to
-//! 500. Errors answer `{ "error": "<code>" }` as JSON.
+//! 500. Errors answer `{ "error": "<code>" }` as JSON. Media URLs
+//! carry the public subject handle `s` of the user music key plus
+//! a token bound to that key and one track or cover id; the media
+//! routes resolve the handle in one lookup, verify the token once,
+//! recheck the user and the target visibility, then serve through
+//! the Subsonic media paths.
 
 use super::subsonic_api::{
+    auth::SubsonicUser,
     browsing::{user_album_list, UserAlbumList},
     lyrics::sidecar_lrc,
+    media,
     model::{album_id3, artist_id3, track_child_view},
-    user::{album_annotations, all_user_states, artist_annotations, playlist_owner, track_annotations, visible_tracks},
+    params::SubsonicParams,
+    response::{SubsonicError, SubsonicErrorCode},
+    user::{
+        album_annotations, all_user_states, artist_annotations, create_playlist as ss_create_playlist,
+        delete_playlist as ss_delete_playlist, get_play_queue_by_index as ss_get_play_queue_by_index, playlist_owner,
+        save_play_queue as ss_save_play_queue, save_play_queue_by_index as ss_save_play_queue_by_index,
+        scrobble as ss_scrobble, set_rating as ss_set_rating, star as ss_star, track_annotations, unstar as ss_unstar,
+        visible_tracks,
+    },
+    SubsonicRequest,
 };
-use crate::api::{
-    auth_middleware::ApiUserContext,
-    model::{AppState, MusicView, PlaylistData, UserStateData, UserStateError},
+use crate::{
+    api::{
+        auth_middleware::ApiUserContext,
+        model::{
+            ensure_name_len, ensure_playlist_entries, AppState, MusicView, PlaylistData, UserStateData, UserStateError,
+        },
+    },
+    auth::{
+        create_bound_access_token, create_cover_access_token, music_stream_ttl_secs, scope, verify_bound_access_token,
+        Fingerprint,
+    },
+    repository::{
+        evaluate_network_access, log_network_access_allowed_geoip_unavailable, log_network_access_denied,
+        NetworkAccessDecision,
+    },
 };
 use axum::{
-    extract::{Path, Query, State},
-    http::StatusCode,
+    body::Body,
+    extract::{rejection::JsonRejection, ConnectInfo, OriginalUri, Path, Query, Request, State},
+    http::{header, HeaderMap, HeaderValue, Method, StatusCode, Uri},
     response::{IntoResponse, Response},
+    routing::MethodFilter,
     Json, Router,
 };
-use shared::model::{
-    MusicAlbumDetailDto, MusicAlbumDto, MusicArtistDetailDto, MusicArtistDto, MusicErrorDto, MusicGenreDetailDto,
-    MusicGenreDto, MusicHomeDto, MusicLyricsDto, MusicLyricsLineDto, MusicPageDto, MusicPlaylistDetailDto,
-    MusicPlaylistDto, MusicSearchDto, MusicTrackDto,
+use shared::{
+    model::{
+        MusicAlbumDetailDto, MusicAlbumDto, MusicArtistDetailDto, MusicArtistDto, MusicErrorDto, MusicGenreDetailDto,
+        MusicGenreDto, MusicHomeDto, MusicLyricsDto, MusicLyricsLineDto, MusicPageDto, MusicPlaylistCreateRequestDto,
+        MusicPlaylistDetailDto, MusicPlaylistDto, MusicPlaylistTracksRequestDto, MusicPlaylistUpdateRequestDto,
+        MusicQueueDto, MusicRatingRequestDto, MusicScrobbleRequestDto, MusicSearchDto, MusicStreamUrlDto,
+        MusicTrackDto,
+    },
+    utils::sanitize_sensitive_info,
 };
 use std::{
     collections::{HashMap, HashSet},
+    net::SocketAddr,
     sync::Arc,
 };
 use tuliprox_library::library::music_index::{
@@ -156,10 +193,152 @@ async fn load_data(state: &AppState, access: &MusicAccess) -> Result<UserStateDa
     }
 }
 
+fn forbidden() -> Response { error_response(StatusCode::FORBIDDEN, "forbidden") }
+
+/// The media base path of one request: the part before `/me/music`
+/// in the request path plus `/music`, so minted URLs keep the
+/// server base path (for example a configured `web_ui.path`).
+fn media_base_from_path(path: &str) -> String {
+    match path.find("/me/music") {
+        Some(pos) => format!("{}/music", &path[..pos]),
+        None => "/api/v1/music".to_string(),
+    }
+}
+
+/// Percent-encodes one path segment. Unreserved bytes stay literal.
+fn encode_path_segment(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => out.push(char::from(byte)),
+            _ => {
+                use std::fmt::Write as _;
+                let _ = write!(out, "%{byte:02X}");
+            }
+        }
+    }
+    out
+}
+
+fn encode_query_value(value: &str) -> String { url::form_urlencoded::byte_serialize(value.as_bytes()).collect() }
+
+/// The values needed to mint cover URLs for one request: the token
+/// secret, the requesting user music key as token subject, its
+/// public subject handle, and the media base of the request path.
+struct CoverCtx {
+    secret: [u8; 32],
+    subject: String,
+    subject_handle: String,
+    media_base: String,
+}
+
+impl CoverCtx {
+    fn new(state: &AppState, access: &MusicAccess, uri: &Uri) -> Self {
+        Self {
+            secret: state.app_config.access_token_secret,
+            subject: access.key.clone(),
+            subject_handle: tuliprox_core::model::music_state_subject_handle(&access.key),
+            media_base: media_base_from_path(uri.path()),
+        }
+    }
+
+    /// Bucketed cover URL at size 300 for one cover id. The token
+    /// binds only the subject and the cover id, never the size, so
+    /// the UI picks other sizes by replacing `size`.
+    fn cover_url(&self, cover_id: &str) -> String {
+        let token = create_cover_access_token(&self.secret, &self.subject, cover_id);
+        format!(
+            "{}/cover/{}?s={}&size=300&token={}",
+            self.media_base,
+            encode_path_segment(cover_id),
+            self.subject_handle,
+            token
+        )
+    }
+
+    fn url_for(&self, cover_id: Option<&str>) -> Option<String> { cover_id.map(|id| self.cover_url(id)) }
+}
+
+/// Subsonic handler parameters from ordered name and value pairs.
+/// Repeated names keep their order, like the `/rest` query parsing.
+fn subsonic_params(pairs: &[(&str, &str)]) -> SubsonicParams {
+    let mut query = String::new();
+    for (name, value) in pairs {
+        if !query.is_empty() {
+            query.push('&');
+        }
+        query.push_str(&encode_query_value(name));
+        query.push('=');
+        query.push_str(&encode_query_value(value));
+    }
+    SubsonicParams::from_query_and_body(Some(&query), None)
+}
+
+/// One Subsonic handler call of the requesting JWT user, built from
+/// the same access snapshot as the browse reads. The write handlers
+/// commit through the per-user store under this key and epoch.
+fn jwt_subsonic_request(
+    state: Arc<AppState>,
+    access: &MusicAccess,
+    api_user: &ApiUserContext,
+    params: SubsonicParams,
+) -> SubsonicRequest {
+    let headers = HeaderMap::new();
+    let fingerprint = Fingerprint::from_headers_and_addr(&headers, SocketAddr::from(([127, 0, 0, 1], 0)));
+    SubsonicRequest {
+        state,
+        params,
+        user: Some(SubsonicUser {
+            username: api_user.user.username.clone(),
+            credentials: Arc::clone(&api_user.user),
+            target: Arc::clone(&api_user.target),
+            key: access.key.clone(),
+            epoch: access.epoch,
+        }),
+        index: access.view.index_arc(),
+        view: Arc::clone(&access.view),
+        headers,
+        fingerprint,
+        method: Method::GET,
+    }
+}
+
+/// Answers one Subsonic handler error as a JSON API error: unknown
+/// or invisible ids 404, a lost incarnation 403, bad parameters 400.
+fn subsonic_error_response(err: SubsonicError) -> Response {
+    let SubsonicError { code, message, .. } = err;
+    if code == SubsonicErrorCode::NotFound.code() {
+        not_found()
+    } else if code == SubsonicErrorCode::NotAuthorized.code() {
+        forbidden()
+    } else if code == SubsonicErrorCode::MissingParameter.code() {
+        bad_request("missing_parameter")
+    } else {
+        log::warn!("music write handler rejected the request: {}", sanitize_sensitive_info(&message));
+        bad_request("invalid_request")
+    }
+}
+
+/// Answers one per-user store error like the Subsonic handlers: a
+/// lost incarnation 403, a limit 400 with its message, other
+/// failures 500 without internal detail.
+fn store_error_response(err: UserStateError) -> Response {
+    match err {
+        UserStateError::NotFound => not_found(),
+        UserStateError::Stale | UserStateError::Retired => forbidden(),
+        UserStateError::Limit(message) => bad_request(&message),
+        UserStateError::Io(message) => {
+            log::warn!("music user state write failed: {}", sanitize_sensitive_info(&message));
+            error_response(StatusCode::INTERNAL_SERVER_ERROR, "internal_error")
+        }
+    }
+}
+
 /// Track DTO from the shared Subsonic conversion, so album labels,
 /// genre, artist and cover follow the view exactly like `/rest`.
-fn track_dto(view: &MusicView, data: &UserStateData, track: &MusicTrack) -> MusicTrackDto {
+fn track_dto(view: &MusicView, data: &UserStateData, track: &MusicTrack, ctx: &CoverCtx) -> MusicTrackDto {
     let child = track_child_view(view, track, Some(&track_annotations(data, track)));
+    let cover_url = ctx.url_for(child.cover_art.as_deref());
     MusicTrackDto {
         id: child.id,
         title: child.title,
@@ -179,12 +358,14 @@ fn track_dto(view: &MusicView, data: &UserStateData, track: &MusicTrack) -> Musi
         suffix: child.suffix,
         content_type: child.content_type,
         bitrate: child.bit_rate,
+        cover_url,
     }
 }
 
 /// Album DTO from the shared Subsonic conversion over the view album.
-fn album_dto(view: &MusicView, data: &UserStateData, album: &MusicAlbum) -> MusicAlbumDto {
+fn album_dto(view: &MusicView, data: &UserStateData, album: &MusicAlbum, ctx: &CoverCtx) -> MusicAlbumDto {
     let converted = album_id3(view.index(), album, Some(&album_annotations(data, view.index(), album)));
+    let cover_url = ctx.url_for(converted.cover_art.as_deref());
     MusicAlbumDto {
         id: converted.id,
         name: converted.name,
@@ -200,12 +381,14 @@ fn album_dto(view: &MusicView, data: &UserStateData, album: &MusicAlbum) -> Musi
         starred: converted.starred.is_some(),
         rating: converted.user_rating.unwrap_or(0),
         play_count: u64::try_from(converted.play_count.unwrap_or(0)).unwrap_or(0),
+        cover_url,
     }
 }
 
 /// Artist DTO from the shared Subsonic conversion over the view artist.
-fn artist_dto(data: &UserStateData, artist: &MusicArtist) -> MusicArtistDto {
+fn artist_dto(data: &UserStateData, artist: &MusicArtist, ctx: &CoverCtx) -> MusicArtistDto {
     let converted = artist_id3(artist, Some(&artist_annotations(data, artist)));
+    let cover_url = ctx.url_for(converted.cover_art.as_deref());
     MusicArtistDto {
         id: converted.id,
         name: converted.name,
@@ -213,6 +396,7 @@ fn artist_dto(data: &UserStateData, artist: &MusicArtist) -> MusicArtistDto {
         album_count: converted.album_count,
         starred: converted.starred.is_some(),
         rating: converted.user_rating.unwrap_or(0),
+        cover_url,
     }
 }
 
@@ -224,9 +408,12 @@ fn genre_dto(genre: &MusicGenre) -> MusicGenreDto {
     }
 }
 
-/// Playlist DTO with counts from visible tracks only.
-fn playlist_dto(view: &MusicView, playlist: &PlaylistData, owner: &str) -> MusicPlaylistDto {
+/// Playlist DTO with counts from visible tracks only. The cover
+/// follows the first visible track that carries one.
+fn playlist_dto(view: &MusicView, playlist: &PlaylistData, owner: &str, ctx: &CoverCtx) -> MusicPlaylistDto {
     let tracks = visible_tracks(view, &playlist.entries);
+    let cover_id = tracks.iter().find_map(|track| track_child_view(view, track, None).cover_art);
+    let cover_url = ctx.url_for(cover_id.as_deref());
     MusicPlaylistDto {
         id: playlist.id.clone(),
         name: playlist.name.clone(),
@@ -237,6 +424,7 @@ fn playlist_dto(view: &MusicView, playlist: &PlaylistData, owner: &str) -> Music
         duration_secs: tracks.iter().map(|track| u64::from(track.duration_secs.unwrap_or(0))).sum(),
         created_ms: playlist.created_ms,
         changed_ms: playlist.changed_ms,
+        cover_url,
     }
 }
 
@@ -244,8 +432,9 @@ fn track_dtos<'a>(
     view: &MusicView,
     data: &UserStateData,
     tracks: impl Iterator<Item = &'a MusicTrack>,
+    ctx: &CoverCtx,
 ) -> Vec<MusicTrackDto> {
-    tracks.map(|track| track_dto(view, data, track)).collect()
+    tracks.map(|track| track_dto(view, data, track, ctx)).collect()
 }
 
 /// Visible track index positions by track id, built once per home
@@ -354,7 +543,7 @@ fn recently_added_album_indices(view: &MusicView) -> Vec<usize> {
 }
 
 /// The home aggregation for one request at `now_ms`.
-fn home_dto(view: &MusicView, data: &UserStateData, now_ms: i64) -> MusicHomeDto {
+fn home_dto(view: &MusicView, data: &UserStateData, now_ms: i64, ctx: &CoverCtx) -> MusicHomeDto {
     let index = view.index();
     let mut genres: Vec<MusicGenre> = view.genres().to_vec();
     genres.sort_by(|a, b| {
@@ -367,34 +556,39 @@ fn home_dto(view: &MusicView, data: &UserStateData, now_ms: i64) -> MusicHomeDto
         quick_picks: quick_pick_indices(view, data, now_ms)
             .iter()
             .filter_map(|position| index.tracks().get(*position))
-            .map(|track| track_dto(view, data, track))
+            .map(|track| track_dto(view, data, track, ctx))
             .collect(),
         listen_again: listen_again_album_indices(view, data)
             .iter()
             .filter_map(|position| view.album_by_index(*position))
-            .map(|album| album_dto(view, data, album))
+            .map(|album| album_dto(view, data, album, ctx))
             .collect(),
         forgotten_favourites: forgotten_favourite_indices(view, data, now_ms)
             .iter()
             .filter_map(|position| index.tracks().get(*position))
-            .map(|track| track_dto(view, data, track))
+            .map(|track| track_dto(view, data, track, ctx))
             .collect(),
         recently_added: recently_added_album_indices(view)
             .iter()
             .filter_map(|position| view.album_by_index(*position))
-            .map(|album| album_dto(view, data, album))
+            .map(|album| album_dto(view, data, album, ctx))
             .collect(),
         genres: genres.iter().map(genre_dto).collect(),
     }
 }
 
-async fn get_home(State(state): State<Arc<AppState>>, api_user: ApiUserContext) -> Response {
+async fn get_home(
+    State(state): State<Arc<AppState>>,
+    api_user: ApiUserContext,
+    OriginalUri(uri): OriginalUri,
+) -> Response {
     let access = match resolve_access(&state, &api_user).await {
         Ok(access) => access,
         Err(response) => return response,
     };
+    let ctx = CoverCtx::new(&state, &access, &uri);
     match load_data(&state, &access).await {
-        Ok(data) => Json(home_dto(&access.view, &data, now_ms())).into_response(),
+        Ok(data) => Json(home_dto(&access.view, &data, now_ms(), &ctx)).into_response(),
         Err(response) => response,
     }
 }
@@ -402,6 +596,7 @@ async fn get_home(State(state): State<Arc<AppState>>, api_user: ApiUserContext) 
 async fn get_albums(
     State(state): State<Arc<AppState>>,
     api_user: ApiUserContext,
+    OriginalUri(uri): OriginalUri,
     Query(params): Query<Params>,
 ) -> Response {
     let access = match resolve_access(&state, &api_user).await {
@@ -444,16 +639,22 @@ async fn get_albums(
         }
     };
     let page = page_of(&ordered, offset, limit);
+    let ctx = CoverCtx::new(&state, &access, &uri);
     let items = page
         .items
         .iter()
         .filter_map(|position| view.album_by_index(*position))
-        .map(|album| album_dto(view, &data, album))
+        .map(|album| album_dto(view, &data, album, &ctx))
         .collect();
     Json(MusicPageDto { items, total: page.total }).into_response()
 }
 
-async fn get_album(State(state): State<Arc<AppState>>, api_user: ApiUserContext, Path(id): Path<String>) -> Response {
+async fn get_album(
+    State(state): State<Arc<AppState>>,
+    api_user: ApiUserContext,
+    OriginalUri(uri): OriginalUri,
+    Path(id): Path<String>,
+) -> Response {
     let access = match resolve_access(&state, &api_user).await {
         Ok(access) => access,
         Err(response) => return response,
@@ -462,14 +663,16 @@ async fn get_album(State(state): State<Arc<AppState>>, api_user: ApiUserContext,
         Ok(data) => data,
         Err(response) => return response,
     };
+    let ctx = CoverCtx::new(&state, &access, &uri);
     let view = &access.view;
     let Some(album) = view.album_by_id(&id) else { return not_found() };
     let dto = MusicAlbumDetailDto {
-        album: album_dto(view, &data, album),
+        album: album_dto(view, &data, album, &ctx),
         tracks: track_dtos(
             view,
             &data,
             album.track_ids.iter().filter_map(|position| view.index().tracks().get(*position)),
+            &ctx,
         ),
     };
     Json(dto).into_response()
@@ -478,6 +681,7 @@ async fn get_album(State(state): State<Arc<AppState>>, api_user: ApiUserContext,
 async fn get_artists(
     State(state): State<Arc<AppState>>,
     api_user: ApiUserContext,
+    OriginalUri(uri): OriginalUri,
     Query(params): Query<Params>,
 ) -> Response {
     let access = match resolve_access(&state, &api_user).await {
@@ -500,11 +704,12 @@ async fn get_artists(
         .filter(|position| view.artist_by_index(*position).is_some())
         .collect();
     let page = page_of(&ordered, offset, limit);
+    let ctx = CoverCtx::new(&state, &access, &uri);
     let items = page
         .items
         .iter()
         .filter_map(|position| view.artist_by_index(*position))
-        .map(|artist| artist_dto(&data, artist))
+        .map(|artist| artist_dto(&data, artist, &ctx))
         .collect();
     Json(MusicPageDto { items, total: page.total }).into_response()
 }
@@ -537,6 +742,7 @@ fn top_track_indices(view: &MusicView, data: &UserStateData, artist_position: us
 async fn get_artist(
     State(state): State<Arc<AppState>>,
     api_user: ApiUserContext,
+    OriginalUri(uri): OriginalUri,
     Path(id): Path<String>,
     Query(params): Query<Params>,
 ) -> Response {
@@ -557,19 +763,20 @@ async fn get_artist(
     let artist_position = view.index().artists().iter().position(|candidate| candidate.id == artist.id);
     let ordered = artist_position.map_or_else(Vec::new, |position| top_track_indices(view, &data, position));
     let page = page_of(&ordered, offset, limit);
+    let ctx = CoverCtx::new(&state, &access, &uri);
     let dto = MusicArtistDetailDto {
-        artist: artist_dto(&data, artist),
+        artist: artist_dto(&data, artist, &ctx),
         albums: artist
             .album_ids
             .iter()
             .filter_map(|position| view.album_by_index(*position))
-            .map(|album| album_dto(view, &data, album))
+            .map(|album| album_dto(view, &data, album, &ctx))
             .collect(),
         top_tracks: page
             .items
             .iter()
             .filter_map(|position| view.index().tracks().get(*position))
-            .map(|track| track_dto(view, &data, track))
+            .map(|track| track_dto(view, &data, track, &ctx))
             .collect(),
     };
     Json(dto).into_response()
@@ -578,6 +785,7 @@ async fn get_artist(
 async fn get_songs(
     State(state): State<Arc<AppState>>,
     api_user: ApiUserContext,
+    OriginalUri(uri): OriginalUri,
     Query(params): Query<Params>,
 ) -> Response {
     let access = match resolve_access(&state, &api_user).await {
@@ -626,11 +834,12 @@ async fn get_songs(
         }
     }
     let page = page_of(&ordered, offset, limit);
+    let ctx = CoverCtx::new(&state, &access, &uri);
     let items = page
         .items
         .iter()
         .filter_map(|position| index.tracks().get(*position))
-        .map(|track| track_dto(view, &data, track))
+        .map(|track| track_dto(view, &data, track, &ctx))
         .collect();
     Json(MusicPageDto { items, total: page.total }).into_response()
 }
@@ -659,6 +868,7 @@ async fn get_genres(
 async fn get_genre(
     State(state): State<Arc<AppState>>,
     api_user: ApiUserContext,
+    OriginalUri(uri): OriginalUri,
     Path(name): Path<String>,
     Query(params): Query<Params>,
 ) -> Response {
@@ -690,14 +900,20 @@ async fn get_genre(
         seed: 0,
     });
     let song_indices = view.songs_by_genre(genre.name.as_ref(), limit, offset, None);
+    let ctx = CoverCtx::new(&state, &access, &uri);
     let dto = MusicGenreDetailDto {
         genre: genre_dto(&genre),
         albums: album_indices
             .iter()
             .filter_map(|position| view.album_by_index(*position))
-            .map(|album| album_dto(view, &data, album))
+            .map(|album| album_dto(view, &data, album, &ctx))
             .collect(),
-        songs: track_dtos(view, &data, song_indices.iter().filter_map(|position| view.index().tracks().get(*position))),
+        songs: track_dtos(
+            view,
+            &data,
+            song_indices.iter().filter_map(|position| view.index().tracks().get(*position)),
+            &ctx,
+        ),
         albums_total: genre.album_count,
         songs_total: genre.song_count,
     };
@@ -707,6 +923,7 @@ async fn get_genre(
 async fn get_playlists(
     State(state): State<Arc<AppState>>,
     api_user: ApiUserContext,
+    OriginalUri(uri): OriginalUri,
     Query(params): Query<Params>,
 ) -> Response {
     let access = match resolve_access(&state, &api_user).await {
@@ -721,17 +938,18 @@ async fn get_playlists(
         Ok(data) => data,
         Err(response) => return response,
     };
+    let ctx = CoverCtx::new(&state, &access, &uri);
     let view = &access.view;
     let username = api_user.user.username.clone();
     let mut playlists: Vec<MusicPlaylistDto> =
-        data.playlists.iter().map(|playlist| playlist_dto(view, playlist, &username)).collect();
+        data.playlists.iter().map(|playlist| playlist_dto(view, playlist, &username, &ctx)).collect();
     for (owner, other) in all_user_states(&state).await {
         if owner == username {
             continue;
         }
         for playlist in &other.playlists {
             if playlist.public {
-                playlists.push(playlist_dto(view, playlist, &owner));
+                playlists.push(playlist_dto(view, playlist, &owner, &ctx));
             }
         }
     }
@@ -753,6 +971,7 @@ async fn get_playlists(
 async fn get_playlist(
     State(state): State<Arc<AppState>>,
     api_user: ApiUserContext,
+    OriginalUri(uri): OriginalUri,
     Path(id): Path<String>,
 ) -> Response {
     let access = match resolve_access(&state, &api_user).await {
@@ -763,19 +982,20 @@ async fn get_playlist(
         Ok(data) => data,
         Err(response) => return response,
     };
+    let ctx = CoverCtx::new(&state, &access, &uri);
     let view = &access.view;
     if let Some(playlist) = data.playlists.iter().find(|playlist| playlist.id == id) {
         let dto = MusicPlaylistDetailDto {
-            playlist: playlist_dto(view, playlist, &api_user.user.username),
-            tracks: track_dtos(view, &data, visible_tracks(view, &playlist.entries).into_iter()),
+            playlist: playlist_dto(view, playlist, &api_user.user.username, &ctx),
+            tracks: track_dtos(view, &data, visible_tracks(view, &playlist.entries).into_iter(), &ctx),
         };
         return Json(dto).into_response();
     }
     if let Some((owner, playlist)) = playlist_owner(&state, &id).await {
         if playlist.public {
             let dto = MusicPlaylistDetailDto {
-                playlist: playlist_dto(view, &playlist, &owner),
-                tracks: track_dtos(view, &data, visible_tracks(view, &playlist.entries).into_iter()),
+                playlist: playlist_dto(view, &playlist, &owner, &ctx),
+                tracks: track_dtos(view, &data, visible_tracks(view, &playlist.entries).into_iter(), &ctx),
             };
             return Json(dto).into_response();
         }
@@ -786,6 +1006,7 @@ async fn get_playlist(
 async fn get_search(
     State(state): State<Arc<AppState>>,
     api_user: ApiUserContext,
+    OriginalUri(uri): OriginalUri,
     Query(params): Query<Params>,
 ) -> Response {
     let access = match resolve_access(&state, &api_user).await {
@@ -815,25 +1036,27 @@ async fn get_search(
         song_count: limit,
         music_folder_id: None,
     });
+    let ctx = CoverCtx::new(&state, &access, &uri);
     let dto = MusicSearchDto {
         songs: track_dtos(
             view,
             &data,
             results.songs.items.iter().filter_map(|position| view.index().tracks().get(*position)),
+            &ctx,
         ),
         albums: results
             .albums
             .items
             .iter()
             .filter_map(|position| view.album_by_index(*position))
-            .map(|album| album_dto(view, &data, album))
+            .map(|album| album_dto(view, &data, album, &ctx))
             .collect(),
         artists: results
             .artists
             .items
             .iter()
             .filter_map(|position| view.artist_by_index(*position))
-            .map(|artist| artist_dto(&data, artist))
+            .map(|artist| artist_dto(&data, artist, &ctx))
             .collect(),
         songs_total: results.songs.total,
         albums_total: results.albums.total,
@@ -873,6 +1096,715 @@ async fn get_lyrics(
     Json(dto).into_response()
 }
 
+/// Unpacks one JSON body, or answers 400 with a fixed code.
+#[allow(clippy::result_large_err)]
+fn json_body<T>(body: Result<Json<T>, JsonRejection>) -> Result<T, Response> {
+    body.map(|Json(value)| value).map_err(|_| bad_request("invalid_body"))
+}
+
+/// Bound stream URL of one visible track. The token binds the user
+/// music key and the track id for the track duration plus 1800
+/// seconds, clamped like the player expects; `format` and
+/// `max_bitrate` pass through into the URL unchanged.
+async fn get_stream_url(
+    State(state): State<Arc<AppState>>,
+    api_user: ApiUserContext,
+    OriginalUri(uri): OriginalUri,
+    Path(id): Path<String>,
+    Query(params): Query<Params>,
+) -> Response {
+    let access = match resolve_access(&state, &api_user).await {
+        Ok(access) => access,
+        Err(response) => return response,
+    };
+    let Some(track) = access.view.track_by_id(&id) else { return not_found() };
+    let ttl = music_stream_ttl_secs(track.duration_secs.unwrap_or(0));
+    let token =
+        create_bound_access_token(&state.app_config.access_token_secret, ttl, scope::MUSIC_STREAM, &access.key, &id);
+    let subject_handle = tuliprox_core::model::music_state_subject_handle(&access.key);
+    let mut url = format!(
+        "{}/stream/{}?s={}&token={}",
+        media_base_from_path(uri.path()),
+        encode_path_segment(&id),
+        subject_handle,
+        token
+    );
+    for name in ["format", "max_bitrate"] {
+        if let Some(value) = params.get(name).filter(|value| !value.is_empty()) {
+            use std::fmt::Write as _;
+            let _ = write!(url, "&{name}={}", encode_query_value(value));
+        }
+    }
+    Json(MusicStreamUrlDto { url, expires_in: u64::from(ttl) }).into_response()
+}
+
+async fn put_star(
+    State(state): State<Arc<AppState>>,
+    api_user: ApiUserContext,
+    Path((kind, id)): Path<(String, String)>,
+) -> Response {
+    set_star_kind(state, api_user, &kind, &id, true).await
+}
+
+async fn delete_star(
+    State(state): State<Arc<AppState>>,
+    api_user: ApiUserContext,
+    Path((kind, id)): Path<(String, String)>,
+) -> Response {
+    set_star_kind(state, api_user, &kind, &id, false).await
+}
+
+/// Stars or unstars one visible track, album or artist through the
+/// Subsonic star handler, so the commit fences match `/rest`.
+async fn set_star_kind(state: Arc<AppState>, api_user: ApiUserContext, kind: &str, id: &str, star: bool) -> Response {
+    let param_name = match kind {
+        "track" => "id",
+        "album" => "albumId",
+        "artist" => "artistId",
+        _ => return bad_request("invalid_kind"),
+    };
+    let access = match resolve_access(&state, &api_user).await {
+        Ok(access) => access,
+        Err(response) => return response,
+    };
+    let params = subsonic_params(&[(param_name, id)]);
+    let request = jwt_subsonic_request(state, &access, &api_user, params);
+    let result = if star { ss_star(request).await } else { ss_unstar(request).await };
+    match result {
+        Ok(_) => Json(serde_json::json!({ "id": id, "kind": kind, "starred": star })).into_response(),
+        Err(err) => subsonic_error_response(err),
+    }
+}
+
+async fn put_rating(
+    State(state): State<Arc<AppState>>,
+    api_user: ApiUserContext,
+    Path(id): Path<String>,
+    body: Result<Json<MusicRatingRequestDto>, JsonRejection>,
+) -> Response {
+    let body = match json_body(body) {
+        Ok(body) => body,
+        Err(response) => return response,
+    };
+    if !(0..=5).contains(&body.rating) {
+        return bad_request("invalid_rating");
+    }
+    let access = match resolve_access(&state, &api_user).await {
+        Ok(access) => access,
+        Err(response) => return response,
+    };
+    let rating = body.rating.to_string();
+    let params = subsonic_params(&[("id", id.as_str()), ("rating", rating.as_str())]);
+    let request = jwt_subsonic_request(state, &access, &api_user, params);
+    match ss_set_rating(request).await {
+        Ok(_) => Json(serde_json::json!({ "id": id, "rating": body.rating })).into_response(),
+        Err(err) => subsonic_error_response(err),
+    }
+}
+
+/// Playlist detail of one own playlist from the stored state, for
+/// the write answers. Track annotations come from the freshly
+/// loaded state of the same incarnation.
+fn playlist_detail_dto(
+    access: &MusicAccess,
+    data: &UserStateData,
+    playlist: &PlaylistData,
+    username: &str,
+    ctx: &CoverCtx,
+) -> MusicPlaylistDetailDto {
+    MusicPlaylistDetailDto {
+        playlist: playlist_dto(&access.view, playlist, username, ctx),
+        tracks: track_dtos(&access.view, data, visible_tracks(&access.view, &playlist.entries).into_iter(), ctx),
+    }
+}
+
+/// The updated playlist as a detail answer, reloaded under the
+/// access incarnation after its commit.
+async fn playlist_detail_response(
+    state: &Arc<AppState>,
+    access: &MusicAccess,
+    ctx: &CoverCtx,
+    username: &str,
+    playlist: PlaylistData,
+    status: StatusCode,
+) -> Response {
+    match load_data(state, access).await {
+        Ok(data) => (status, Json(playlist_detail_dto(access, &data, &playlist, username, ctx))).into_response(),
+        Err(response) => response,
+    }
+}
+
+/// Answers one failed own-playlist commit: another owner means the
+/// caller may not change the playlist (403), no owner means the
+/// playlist does not exist (404).
+async fn playlist_not_owned_response(state: &Arc<AppState>, id: &str, err: UserStateError) -> Response {
+    match err {
+        UserStateError::NotFound => {
+            if playlist_owner(state, id).await.is_some() {
+                forbidden()
+            } else {
+                not_found()
+            }
+        }
+        other => store_error_response(other),
+    }
+}
+
+async fn post_playlist(
+    State(state): State<Arc<AppState>>,
+    api_user: ApiUserContext,
+    OriginalUri(uri): OriginalUri,
+    body: Result<Json<MusicPlaylistCreateRequestDto>, JsonRejection>,
+) -> Response {
+    let body = match json_body(body) {
+        Ok(body) => body,
+        Err(response) => return response,
+    };
+    if body.name.trim().is_empty() {
+        return bad_request("missing_name");
+    }
+    let access = match resolve_access(&state, &api_user).await {
+        Ok(access) => access,
+        Err(response) => return response,
+    };
+    let ctx = CoverCtx::new(&state, &access, &uri);
+    let mut pairs: Vec<(&str, &str)> = vec![("name", body.name.as_str())];
+    for track_id in &body.track_ids {
+        pairs.push(("songId", track_id.as_str()));
+    }
+    let params = subsonic_params(&pairs);
+    let request = jwt_subsonic_request(Arc::clone(&state), &access, &api_user, params);
+    let created = match ss_create_playlist(request).await {
+        Ok(value) => value,
+        Err(err) => return subsonic_error_response(err),
+    };
+    let Some(playlist_id) = created.pointer("/playlist/id").and_then(|value| value.as_str()).map(str::to_string) else {
+        log::warn!("music playlist create answer carries no playlist id");
+        return error_response(StatusCode::INTERNAL_SERVER_ERROR, "internal_error");
+    };
+    let data = match load_data(&state, &access).await {
+        Ok(data) => data,
+        Err(response) => return response,
+    };
+    let Some(playlist) = data.playlists.iter().find(|playlist| playlist.id == playlist_id).cloned() else {
+        return not_found();
+    };
+    let dto = playlist_detail_dto(&access, &data, &playlist, &api_user.user.username, &ctx);
+    (StatusCode::CREATED, Json(dto)).into_response()
+}
+
+async fn put_playlist(
+    State(state): State<Arc<AppState>>,
+    api_user: ApiUserContext,
+    OriginalUri(uri): OriginalUri,
+    Path(id): Path<String>,
+    body: Result<Json<MusicPlaylistUpdateRequestDto>, JsonRejection>,
+) -> Response {
+    let body = match json_body(body) {
+        Ok(body) => body,
+        Err(response) => return response,
+    };
+    let access = match resolve_access(&state, &api_user).await {
+        Ok(access) => access,
+        Err(response) => return response,
+    };
+    let ctx = CoverCtx::new(&state, &access, &uri);
+    if let Some(name) = &body.name {
+        if let Err(err) = ensure_name_len(name) {
+            return store_error_response(err);
+        }
+    }
+    if let Some(track_ids) = &body.track_ids {
+        if let Err(err) = ensure_playlist_entries(track_ids.len()) {
+            return store_error_response(err);
+        }
+        if track_ids.iter().any(|track_id| !access.view.track_visible(track_id)) {
+            return not_found();
+        }
+    }
+    let rename = body.name.filter(|name| !name.is_empty());
+    let public = body.public;
+    let entries = body.track_ids;
+    let now = now_ms();
+    let playlist_id = id.clone();
+    let result = state
+        .subsonic_users
+        .update_if_epoch(&access.key, access.epoch, |data| {
+            let playlist = data
+                .playlists
+                .iter_mut()
+                .find(|playlist| playlist.id == playlist_id)
+                .ok_or(UserStateError::NotFound)?;
+            if let Some(name) = &rename {
+                playlist.name.clone_from(name);
+            }
+            if let Some(public) = public {
+                playlist.public = public;
+            }
+            if let Some(entries) = &entries {
+                playlist.entries.clone_from(entries);
+            }
+            playlist.changed_ms = now;
+            Ok(playlist.clone())
+        })
+        .await;
+    match result {
+        Ok(playlist) => {
+            playlist_detail_response(&state, &access, &ctx, &api_user.user.username, playlist, StatusCode::OK).await
+        }
+        Err(err) => playlist_not_owned_response(&state, &id, err).await,
+    }
+}
+
+async fn post_playlist_tracks(
+    State(state): State<Arc<AppState>>,
+    api_user: ApiUserContext,
+    OriginalUri(uri): OriginalUri,
+    Path(id): Path<String>,
+    body: Result<Json<MusicPlaylistTracksRequestDto>, JsonRejection>,
+) -> Response {
+    let body = match json_body(body) {
+        Ok(body) => body,
+        Err(response) => return response,
+    };
+    let access = match resolve_access(&state, &api_user).await {
+        Ok(access) => access,
+        Err(response) => return response,
+    };
+    let ctx = CoverCtx::new(&state, &access, &uri);
+    if body.track_ids.iter().any(|track_id| !access.view.track_visible(track_id)) {
+        return not_found();
+    }
+    let additions = body.track_ids;
+    let now = now_ms();
+    let playlist_id = id.clone();
+    let result = state
+        .subsonic_users
+        .update_if_epoch(&access.key, access.epoch, |data| {
+            let playlist = data
+                .playlists
+                .iter_mut()
+                .find(|playlist| playlist.id == playlist_id)
+                .ok_or(UserStateError::NotFound)?;
+            ensure_playlist_entries(playlist.entries.len() + additions.len())?;
+            playlist.entries.extend(additions.iter().cloned());
+            playlist.changed_ms = now;
+            Ok(playlist.clone())
+        })
+        .await;
+    match result {
+        Ok(playlist) => {
+            playlist_detail_response(&state, &access, &ctx, &api_user.user.username, playlist, StatusCode::OK).await
+        }
+        Err(err) => playlist_not_owned_response(&state, &id, err).await,
+    }
+}
+
+async fn delete_playlist(
+    State(state): State<Arc<AppState>>,
+    api_user: ApiUserContext,
+    Path(id): Path<String>,
+) -> Response {
+    let access = match resolve_access(&state, &api_user).await {
+        Ok(access) => access,
+        Err(response) => return response,
+    };
+    let params = subsonic_params(&[("id", id.as_str())]);
+    let request = jwt_subsonic_request(state, &access, &api_user, params);
+    match ss_delete_playlist(request).await {
+        Ok(_) => StatusCode::NO_CONTENT.into_response(),
+        Err(err) => subsonic_error_response(err),
+    }
+}
+
+/// The saved queue as shown to the caller: visible entries with
+/// the current index and position of the Subsonic play queue.
+async fn queue_response(state: &Arc<AppState>, access: &MusicAccess, api_user: &ApiUserContext) -> Response {
+    let params = subsonic_params(&[]);
+    let request = jwt_subsonic_request(Arc::clone(state), access, api_user, params);
+    let value = match ss_get_play_queue_by_index(request).await {
+        Ok(value) => value,
+        Err(err) => return subsonic_error_response(err),
+    };
+    let queue = value.get("playQueueByIndex");
+    let track_ids = queue.and_then(|queue| queue.get("entry")).and_then(|entries| entries.as_array()).map_or_else(
+        Vec::new,
+        |entries| {
+            entries
+                .iter()
+                .filter_map(|entry| entry.get("id").and_then(|value| value.as_str()).map(str::to_string))
+                .collect()
+        },
+    );
+    let current_index = queue
+        .and_then(|queue| queue.get("currentIndex"))
+        .and_then(serde_json::Value::as_u64)
+        .and_then(|value| usize::try_from(value).ok());
+    let position_ms = queue.and_then(|queue| queue.get("position")).and_then(serde_json::Value::as_i64).unwrap_or(0);
+    Json(MusicQueueDto { track_ids, current_index, position_ms }).into_response()
+}
+
+async fn get_queue(State(state): State<Arc<AppState>>, api_user: ApiUserContext) -> Response {
+    let access = match resolve_access(&state, &api_user).await {
+        Ok(access) => access,
+        Err(response) => return response,
+    };
+    queue_response(&state, &access, &api_user).await
+}
+
+async fn put_queue(
+    State(state): State<Arc<AppState>>,
+    api_user: ApiUserContext,
+    body: Result<Json<MusicQueueDto>, JsonRejection>,
+) -> Response {
+    let body = match json_body(body) {
+        Ok(body) => body,
+        Err(response) => return response,
+    };
+    if body.position_ms < 0 {
+        return bad_request("invalid_position");
+    }
+    let access = match resolve_access(&state, &api_user).await {
+        Ok(access) => access,
+        Err(response) => return response,
+    };
+    let mut pairs: Vec<(&str, &str)> = Vec::new();
+    for track_id in &body.track_ids {
+        pairs.push(("id", track_id.as_str()));
+    }
+    let by_index = body.current_index.is_some() && !body.track_ids.is_empty();
+    let current_index = body.current_index.map(|index| index.to_string());
+    if let Some(current_index) = &current_index {
+        pairs.push(("currentIndex", current_index.as_str()));
+    }
+    let position = body.position_ms.to_string();
+    pairs.push(("position", position.as_str()));
+    let params = subsonic_params(&pairs);
+    let request = jwt_subsonic_request(Arc::clone(&state), &access, &api_user, params);
+    let saved = if by_index { ss_save_play_queue_by_index(request).await } else { ss_save_play_queue(request).await };
+    match saved {
+        Ok(_) => queue_response(&state, &access, &api_user).await,
+        Err(err) => subsonic_error_response(err),
+    }
+}
+
+async fn post_now_playing(
+    State(state): State<Arc<AppState>>,
+    api_user: ApiUserContext,
+    Path(id): Path<String>,
+    body: Result<Json<MusicScrobbleRequestDto>, JsonRejection>,
+) -> Response {
+    report_play(state, api_user, &id, body, false).await
+}
+
+async fn post_scrobble(
+    State(state): State<Arc<AppState>>,
+    api_user: ApiUserContext,
+    Path(id): Path<String>,
+    body: Result<Json<MusicScrobbleRequestDto>, JsonRejection>,
+) -> Response {
+    report_play(state, api_user, &id, body, true).await
+}
+
+/// One play report through the Subsonic scrobble handler: a
+/// submission counts the play, a now-playing note does not.
+async fn report_play(
+    state: Arc<AppState>,
+    api_user: ApiUserContext,
+    id: &str,
+    body: Result<Json<MusicScrobbleRequestDto>, JsonRejection>,
+    submission: bool,
+) -> Response {
+    let body = match json_body(body) {
+        Ok(body) => body,
+        Err(response) => return response,
+    };
+    let access = match resolve_access(&state, &api_user).await {
+        Ok(access) => access,
+        Err(response) => return response,
+    };
+    let submission_value = if submission { "true" } else { "false" };
+    let time = body.time_ms.map(|time_ms| time_ms.to_string());
+    let mut pairs: Vec<(&str, &str)> = vec![("id", id), ("submission", submission_value)];
+    if let Some(time) = &time {
+        pairs.push(("time", time.as_str()));
+    }
+    let params = subsonic_params(&pairs);
+    let request = jwt_subsonic_request(state, &access, &api_user, params);
+    match ss_scrobble(request).await {
+        Ok(_) => Json(serde_json::json!({})).into_response(),
+        Err(err) => subsonic_error_response(err),
+    }
+}
+
+/// One media error with the media response headers. Stream and
+/// cover responses never cache publicly and never send the token
+/// URL as a referrer.
+fn media_error(status: StatusCode, code: &str) -> Response {
+    let mut response = error_response(status, code);
+    let headers = response.headers_mut();
+    headers.insert(header::REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("private"));
+    response
+}
+
+/// One Subsonic media handler error as a media error: not found
+/// 404, not authorized 403, bad parameters 400.
+fn media_subsonic_error(err: SubsonicError) -> Response {
+    let SubsonicError { code, message, .. } = err;
+    if code == SubsonicErrorCode::NotFound.code() {
+        media_error(StatusCode::NOT_FOUND, "not_found")
+    } else if code == SubsonicErrorCode::NotAuthorized.code() {
+        media_error(StatusCode::FORBIDDEN, "forbidden")
+    } else if code == SubsonicErrorCode::MissingParameter.code() {
+        media_error(StatusCode::BAD_REQUEST, "missing_parameter")
+    } else {
+        log::warn!("music media handler rejected the request: {}", sanitize_sensitive_info(&message));
+        media_error(StatusCode::BAD_REQUEST, "invalid_request")
+    }
+}
+
+/// Percent-decodes one URI path segment. Query decoding differs:
+/// a plus in a path segment stays a plus.
+fn decode_path_segment(segment: &str) -> String {
+    if !segment.is_ascii() {
+        return segment.to_string();
+    }
+    let bytes = segment.as_bytes();
+    let mut decoded: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%' && index + 2 < bytes.len() {
+            if let Ok(byte) = u8::from_str_radix(&segment[index + 1..index + 3], 16) {
+                decoded.push(byte);
+                index += 3;
+                continue;
+            }
+        }
+        decoded.push(bytes[index]);
+        index += 1;
+    }
+    String::from_utf8_lossy(&decoded).into_owned()
+}
+
+/// Whether one value has the shape of a subject handle: 32
+/// lowercase hex chars. Anything else never reaches the lookup.
+fn valid_subject_handle(value: &str) -> bool {
+    value.len() == 32 && value.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+/// The user a media token resolves to, with the target view of the
+/// token subject. The subject is the music state key, so only an
+/// account that still holds that key can match; a deleted and
+/// recreated account with a new key has a new handle and never
+/// verifies its old tokens.
+struct MediaUser {
+    user: SubsonicUser,
+    view: Arc<MusicView>,
+}
+
+#[allow(clippy::result_large_err)]
+async fn resolve_media_user(
+    state: &Arc<AppState>,
+    handle: &str,
+    token: &str,
+    token_scope: &str,
+    resource: &str,
+    headers: &HeaderMap,
+    addr: SocketAddr,
+) -> Result<MediaUser, Response> {
+    let Some((key, username)) = state.subsonic_users.account_for_handle(handle) else {
+        return Err(media_error(StatusCode::UNAUTHORIZED, "unauthorized"));
+    };
+    let secret = &state.app_config.access_token_secret;
+    if !verify_bound_access_token(token, secret, token_scope, &key, resource) {
+        return Err(media_error(StatusCode::UNAUTHORIZED, "unauthorized"));
+    }
+    let Some((credentials, target)) = state.app_config.get_target_for_username(&username) else {
+        return Err(media_error(StatusCode::FORBIDDEN, "forbidden"));
+    };
+    // The token proved the subject; the account itself must still
+    // be allowed, with the same checks the Subsonic stream uses.
+    if credentials.permission_denied(&state.app_config) || !credentials.player_features.music {
+        return Err(media_error(StatusCode::FORBIDDEN, "forbidden"));
+    }
+    let fingerprint = Fingerprint::from_headers_and_addr(headers, addr);
+    let policy = state.app_config.get_geoip_unavailable_policy();
+    match evaluate_network_access(&credentials, &fingerprint.client_ip, &state.geoip, policy) {
+        NetworkAccessDecision::Allowed => {}
+        NetworkAccessDecision::AllowedGeoIpUnavailable => {
+            log_network_access_allowed_geoip_unavailable(&credentials.username, &fingerprint.client_ip);
+        }
+        NetworkAccessDecision::Denied(reason) => {
+            log_network_access_denied(&credentials.username, &fingerprint.client_ip, reason.as_str());
+            return Err(media_error(StatusCode::FORBIDDEN, "forbidden"));
+        }
+    }
+    if state.subsonic_users.blocked_usernames_for_key(&key).is_some() {
+        log::warn!(
+            "music media token denied for '{}': accounts share the music key",
+            sanitize_sensitive_info(&credentials.username)
+        );
+        return Err(media_error(StatusCode::FORBIDDEN, "forbidden"));
+    }
+    let epoch = state.subsonic_users.epoch(&key);
+    let index = state.music_index.load();
+    let view = state.music_view(&target.name, index).await;
+    let user = SubsonicUser { username: credentials.username.clone(), credentials, target, key, epoch };
+    Ok(MediaUser { user, view })
+}
+
+/// Reads the parts the media routes need from the raw request,
+/// like the Subsonic dispatch does: headers, peer address and the
+/// media id as the last path segment.
+fn media_parts(parts: &axum::http::request::Parts) -> (String, SubsonicParams, HeaderMap, Fingerprint, Method) {
+    let addr = parts
+        .extensions
+        .get::<ConnectInfo<SocketAddr>>()
+        .map_or_else(|| SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), 0), |info| info.0);
+    let fingerprint = Fingerprint::from_headers_and_addr(&parts.headers, addr);
+    let params = SubsonicParams::from_query_and_body(parts.uri.query(), None);
+    let id = decode_path_segment(parts.uri.path().rsplit('/').next().unwrap_or_default());
+    (id, params, parts.headers.clone(), fingerprint, parts.method.clone())
+}
+
+/// Builds the Subsonic request of one resolved media user.
+fn media_request(
+    state: Arc<AppState>,
+    resolved: MediaUser,
+    params: SubsonicParams,
+    headers: HeaderMap,
+    fingerprint: Fingerprint,
+    method: Method,
+) -> SubsonicRequest {
+    let index = resolved.view.index_arc();
+    SubsonicRequest {
+        state,
+        params,
+        user: Some(resolved.user),
+        index,
+        view: resolved.view,
+        headers,
+        fingerprint,
+        method,
+    }
+}
+
+async fn media_stream(state: Arc<AppState>, req: Request<Body>) -> Response {
+    let (parts, _body) = req.into_parts();
+    let (id, query, headers, fingerprint, method) = media_parts(&parts);
+    let Some(handle) = query.get("s").filter(|handle| valid_subject_handle(handle)).map(str::to_string) else {
+        return media_error(StatusCode::UNAUTHORIZED, "unauthorized");
+    };
+    let Some(token) = query.get("token").filter(|token| !token.is_empty()).map(str::to_string) else {
+        return media_error(StatusCode::UNAUTHORIZED, "unauthorized");
+    };
+    let addr = fingerprint.addr;
+    let resolved = match resolve_media_user(&state, &handle, &token, scope::MUSIC_STREAM, &id, &headers, addr).await {
+        Ok(resolved) => resolved,
+        Err(response) => return response,
+    };
+    if resolved.view.index().track(&id).is_none() {
+        return media_error(StatusCode::NOT_FOUND, "not_found");
+    }
+    if resolved.view.track_by_id(&id).is_none() {
+        return media_error(StatusCode::FORBIDDEN, "forbidden");
+    }
+    let format = query.get("format").map(str::to_string);
+    let max_bitrate = query.get("max_bitrate").map(str::to_string);
+    let time_offset = query.get("time_offset").map(str::to_string);
+    let mut pairs: Vec<(&str, &str)> = vec![("id", id.as_str())];
+    if let Some(format) = &format {
+        pairs.push(("format", format.as_str()));
+    }
+    if let Some(max_bitrate) = &max_bitrate {
+        pairs.push(("maxBitRate", max_bitrate.as_str()));
+    }
+    if let Some(time_offset) = &time_offset {
+        pairs.push(("timeOffset", time_offset.as_str()));
+    }
+    let params = subsonic_params(&pairs);
+    let transcoding_enabled = state.app_config.config.load().subsonic.as_ref().is_none_or(|config| config.transcoding);
+    let request = media_request(state, resolved, params, headers, fingerprint, method);
+    match media::stream_with_transcoding_enabled(request, transcoding_enabled).await {
+        Ok(mut response) => {
+            let headers = response.headers_mut();
+            headers.insert(header::REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
+            headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("private"));
+            response
+        }
+        Err(err) => media_subsonic_error(err),
+    }
+}
+
+async fn media_cover(state: Arc<AppState>, req: Request<Body>) -> Response {
+    let (parts, _body) = req.into_parts();
+    let (id, query, headers, fingerprint, method) = media_parts(&parts);
+    let Some(handle) = query.get("s").filter(|handle| valid_subject_handle(handle)).map(str::to_string) else {
+        return media_error(StatusCode::UNAUTHORIZED, "unauthorized");
+    };
+    let Some(token) = query.get("token").filter(|token| !token.is_empty()).map(str::to_string) else {
+        return media_error(StatusCode::UNAUTHORIZED, "unauthorized");
+    };
+    let addr = fingerprint.addr;
+    let resolved = match resolve_media_user(&state, &handle, &token, scope::MUSIC_COVER, &id, &headers, addr).await {
+        Ok(resolved) => resolved,
+        Err(response) => return response,
+    };
+    let index = resolved.view.index();
+    let known = index.album(&id).is_some()
+        || index.artist(&id).is_some()
+        || index.track(&id).is_some()
+        || index.dir(&id).is_some();
+    if !known {
+        return media_error(StatusCode::NOT_FOUND, "not_found");
+    }
+    let visible = resolved.view.album_by_id(&id).is_some()
+        || resolved.view.artist_by_id(&id).is_some()
+        || resolved.view.track_by_id(&id).is_some()
+        || resolved.view.dir_by_id(&id).is_some();
+    if !visible {
+        return media_error(StatusCode::FORBIDDEN, "forbidden");
+    }
+    let size = query.get("size").map(str::to_string);
+    let mut pairs: Vec<(&str, &str)> = vec![("id", id.as_str())];
+    if let Some(size) = &size {
+        pairs.push(("size", size.as_str()));
+    }
+    let params = subsonic_params(&pairs);
+    let request = media_request(state, resolved, params, headers, fingerprint, method);
+    match media::get_cover_art(request).await {
+        Ok(mut response) => {
+            let headers = response.headers_mut();
+            headers.insert(header::REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
+            headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("private, max-age=900"));
+            response
+        }
+        Err(err) => media_subsonic_error(err),
+    }
+}
+
+/// Registers the bound-token media routes on the given router.
+/// The routes carry `/music/...` and sit under the API prefix in
+/// the public (no JWT) router of the v1 API.
+pub fn music_media_api_register(router: Router<Arc<AppState>>) -> Router<Arc<AppState>> {
+    router
+        .route(
+            "/music/stream/{id}",
+            axum::routing::on(
+                MethodFilter::GET.or(MethodFilter::HEAD),
+                |state: State<Arc<AppState>>, req: Request<Body>| async move { media_stream(state.0, req).await },
+            ),
+        )
+        .route(
+            "/music/cover/{id}",
+            axum::routing::on(
+                MethodFilter::GET.or(MethodFilter::HEAD),
+                |state: State<Arc<AppState>>, req: Request<Body>| async move { media_cover(state.0, req).await },
+            ),
+        )
+}
+
 /// Registers the `/music` routes inside the `/me` player router.
 pub fn me_music_api_router() -> Router<Arc<AppState>> {
     Router::new()
@@ -888,6 +1820,15 @@ pub fn me_music_api_router() -> Router<Arc<AppState>> {
         .route("/playlists/{id}", axum::routing::get(get_playlist))
         .route("/search", axum::routing::get(get_search))
         .route("/lyrics/{track_id}", axum::routing::get(get_lyrics))
+        .route("/tracks/{id}/stream-url", axum::routing::get(get_stream_url))
+        .route("/star/{kind}/{id}", axum::routing::put(put_star).delete(delete_star))
+        .route("/rating/{id}", axum::routing::put(put_rating))
+        .route("/playlists", axum::routing::post(post_playlist))
+        .route("/playlists/{id}", axum::routing::put(put_playlist).delete(delete_playlist))
+        .route("/playlists/{id}/tracks", axum::routing::post(post_playlist_tracks))
+        .route("/queue", axum::routing::get(get_queue).put(put_queue))
+        .route("/now-playing/{id}", axum::routing::post(post_now_playing))
+        .route("/scrobble/{id}", axum::routing::post(post_scrobble))
 }
 
 #[cfg(test)]
@@ -904,7 +1845,7 @@ mod tests {
     };
     use axum::{
         body::{to_bytes, Body},
-        http::{Request, StatusCode},
+        http::{HeaderMap, Request, StatusCode},
     };
     use shared::model::{
         ApiProxyConfigDto, LibraryContentType, PlayerCapabilitiesDto, PlayerFeaturesDto, ProxyUserCredentialsDto,
@@ -1128,6 +2069,96 @@ mod tests {
         let value = serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null);
         (status, value)
     }
+
+    async fn call_jwt(
+        state: &Arc<AppState>,
+        token: &str,
+        method: &str,
+        uri: &str,
+        body: Option<serde_json::Value>,
+    ) -> (StatusCode, serde_json::Value) {
+        let mut builder = Request::builder().method(method).uri(uri).header("Authorization", format!("Bearer {token}"));
+        if body.is_some() {
+            builder = builder.header("Content-Type", "application/json");
+        }
+        let request =
+            builder.body(body.map_or_else(Body::empty, |value| Body::from(value.to_string()))).expect("request builds");
+        let response = router(state).oneshot(request).await.expect("router answers");
+        let status = response.status();
+        let bytes = to_bytes(response.into_body(), 10_000_000).await.expect("body reads");
+        let value = serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null);
+        (status, value)
+    }
+
+    fn media_router(state: &Arc<AppState>) -> axum::Router {
+        axum::Router::new()
+            .merge(crate::api::endpoints::me_player_api::me_player_api_register(""))
+            .nest("/api/v1", music_media_api_register(axum::Router::new()))
+            .layer(axum::extract::connect_info::MockConnectInfo(SocketAddr::from(([127, 0, 0, 1], 12345))))
+            .with_state(Arc::clone(state))
+    }
+
+    async fn call_media(
+        state: &Arc<AppState>,
+        uri: &str,
+        headers: &[(&str, &str)],
+    ) -> (StatusCode, HeaderMap, Vec<u8>) {
+        let mut builder = Request::builder().method("GET").uri(uri);
+        for (name, value) in headers {
+            builder = builder.header(*name, *value);
+        }
+        let request = builder.body(Body::empty()).expect("request builds");
+        let response = media_router(state).oneshot(request).await.expect("router answers");
+        let status = response.status();
+        let headers = response.headers().clone();
+        let bytes = to_bytes(response.into_body(), 10_000_000).await.expect("body reads").to_vec();
+        (status, headers, bytes)
+    }
+
+    const MEDIA_SONG_BYTES: &[u8] = b"0123456789ABCDEFGHIJ";
+
+    #[allow(clippy::used_underscore_binding)]
+    fn abbey_dir(env: &Env) -> std::path::PathBuf { env._lib.path().join("Alpha Artist").join("Abbey") }
+
+    fn write_media_files(env: &Env) {
+        let dir = abbey_dir(env);
+        std::fs::create_dir_all(&dir).expect("album dir");
+        std::fs::write(dir.join("01 - Abbey One.mp3"), MEDIA_SONG_BYTES).expect("song writes");
+        std::fs::write(dir.join("02 - Abbey Two.mp3"), b"second-song-bytes").expect("song writes");
+    }
+
+    fn write_cover_file(env: &Env) {
+        let dir = abbey_dir(env);
+        std::fs::create_dir_all(&dir).expect("album dir");
+        let mut bytes = vec![0xFF, 0xD8, 0xFF, 0xE0];
+        bytes.extend_from_slice(b"fake-jpeg-cover-payload-for-the-media-tests");
+        std::fs::write(dir.join("cover.jpg"), bytes).expect("cover writes");
+    }
+
+    fn ffmpeg_available() -> bool {
+        std::process::Command::new("ffmpeg")
+            .arg("-version")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success())
+    }
+
+    fn header_text(headers: &HeaderMap, name: &str) -> Option<String> {
+        headers.get(name).and_then(|value| value.to_str().ok()).map(str::to_string)
+    }
+
+    fn stream_token(env: &Env, subject: &str, resource: &str) -> String {
+        create_bound_access_token(
+            &env.state.app_config.access_token_secret,
+            3600,
+            scope::MUSIC_STREAM,
+            subject,
+            resource,
+        )
+    }
+
+    fn subject_handle(key: &str) -> String { tuliprox_core::model::music_state_subject_handle(key) }
 
     fn item_ids(page: &serde_json::Value) -> Vec<String> {
         page["items"]
@@ -1741,5 +2772,587 @@ mod tests {
         let mut at_cutoff = data.clone();
         at_cutoff.plays.insert(ids.abbey_two.clone(), PlayStat { count: 1, last_ms: now - 60 * DAY });
         assert_eq!(titles_of(&forgotten_favourite_indices(&view, &at_cutoff, now)), vec!["Abbey One", "Alpha Song"]);
+    }
+
+    #[tokio::test]
+    async fn stream_url_mints_a_bound_token_and_the_media_route_serves_ranges() {
+        let env = setup_env().await;
+        write_media_files(&env);
+        let id = &env.ids.abbey_one;
+        let (status, body) = get(&env.state, &env.alice, &format!("/api/v1/me/music/tracks/{id}/stream-url")).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["expires_in"], 3600, "100 seconds plus 1800 clamps to the 3600 floor");
+        let url = body["url"].as_str().expect("stream url").to_string();
+        let alice_handle = subject_handle("music:alice-id");
+        let prefix = format!("/api/v1/music/stream/{id}?s={alice_handle}&token=");
+        assert!(url.starts_with(&prefix), "media url under the api base carries the subject handle: {url}");
+        assert_eq!(url.len() - prefix.len(), 84, "bound token length: {url}");
+
+        let (status, body) =
+            get(&env.state, &env.alice, &format!("/api/v1/me/music/tracks/{id}/stream-url?format=mp3&max_bitrate=128"))
+                .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let passed = body["url"].as_str().expect("stream url").to_string();
+        assert!(passed.ends_with("&format=mp3&max_bitrate=128"), "format and bitrate pass through: {passed}");
+
+        // The minted URL serves without a JWT, with the media headers.
+        let (status, headers, bytes) = call_media(&env.state, &url, &[]).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(bytes, MEDIA_SONG_BYTES);
+        assert_eq!(header_text(&headers, "cache-control").as_deref(), Some("private"));
+        assert_eq!(header_text(&headers, "referrer-policy").as_deref(), Some("no-referrer"));
+
+        let (status, headers, bytes) = call_media(&env.state, &url, &[("range", "bytes=0-9")]).await;
+        assert_eq!(status, StatusCode::PARTIAL_CONTENT);
+        assert_eq!(header_text(&headers, "content-range").as_deref(), Some("bytes 0-9/20"));
+        assert_eq!(bytes, b"0123456789");
+        assert_eq!(header_text(&headers, "cache-control").as_deref(), Some("private"), "range keeps the header");
+
+        for (uri, code) in [
+            ("/api/v1/me/music/tracks/tr-nope/stream-url".to_string(), "not_found"),
+            (format!("/api/v1/me/music/tracks/{}/stream-url", env.ids.other), "not_found"),
+        ] {
+            let (status, body) = get(&env.state, &env.alice, &uri).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{uri}: {body}");
+            assert_eq!(body, serde_json::json!({ "error": code }), "{uri}");
+        }
+        let (status, body) = get(&env.state, &env.carol, &format!("/api/v1/me/music/tracks/{id}/stream-url")).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "music feature off: {body}");
+        assert_eq!(body, serde_json::json!({ "error": "music_not_available" }));
+    }
+
+    #[tokio::test]
+    async fn stream_token_matrix_answers_exact_statuses() {
+        let env = setup_env().await;
+        write_media_files(&env);
+        let id = &env.ids.abbey_one;
+        let secret = &env.state.app_config.access_token_secret;
+        let cover_token = create_cover_access_token(secret, "music:alice-id", id);
+        let alice = subject_handle("music:alice-id");
+        let mallory = subject_handle("music:mallory-id");
+        let carol = subject_handle("music:carol-id");
+        let alice_token = stream_token(&env, "music:alice-id", id);
+        let cases: Vec<(String, StatusCode, serde_json::Value)> = vec![
+            (
+                format!("/api/v1/music/stream/{id}?s={alice}&token={cover_token}"),
+                StatusCode::UNAUTHORIZED,
+                serde_json::json!({ "error": "unauthorized" }),
+            ),
+            (
+                format!(
+                    "/api/v1/music/stream/{id}?s={alice}&token={}",
+                    stream_token(&env, "music:alice-id", &env.ids.abbey_two)
+                ),
+                StatusCode::UNAUTHORIZED,
+                serde_json::json!({ "error": "unauthorized" }),
+            ),
+            (
+                format!("/api/v1/music/stream/{id}?s={mallory}&token={}", stream_token(&env, "music:mallory-id", id)),
+                StatusCode::FORBIDDEN,
+                serde_json::json!({ "error": "forbidden" }),
+            ),
+            (
+                format!("/api/v1/music/stream/{id}?s={carol}&token={}", stream_token(&env, "music:carol-id", id)),
+                StatusCode::FORBIDDEN,
+                serde_json::json!({ "error": "forbidden" }),
+            ),
+            (
+                // The right handle with another account's token never
+                // verifies against the resolved account.
+                format!("/api/v1/music/stream/{id}?s={alice}&token={}", stream_token(&env, "music:mallory-id", id)),
+                StatusCode::UNAUTHORIZED,
+                serde_json::json!({ "error": "unauthorized" }),
+            ),
+            (
+                format!("/api/v1/music/stream/{id}?token={alice_token}"),
+                StatusCode::UNAUTHORIZED,
+                serde_json::json!({ "error": "unauthorized" }),
+            ),
+            (
+                format!("/api/v1/music/stream/{id}?s=abc&token={alice_token}"),
+                StatusCode::UNAUTHORIZED,
+                serde_json::json!({ "error": "unauthorized" }),
+            ),
+            (
+                format!("/api/v1/music/stream/{id}?s={}&token={alice_token}", "0".repeat(32)),
+                StatusCode::UNAUTHORIZED,
+                serde_json::json!({ "error": "unauthorized" }),
+            ),
+            (
+                format!("/api/v1/music/stream/{id}?s={alice}"),
+                StatusCode::UNAUTHORIZED,
+                serde_json::json!({ "error": "unauthorized" }),
+            ),
+            (
+                format!("/api/v1/music/stream/{id}?s={alice}&token=abc"),
+                StatusCode::UNAUTHORIZED,
+                serde_json::json!({ "error": "unauthorized" }),
+            ),
+            (
+                format!(
+                    "/api/v1/music/stream/tr-nope?s={alice}&token={}",
+                    stream_token(&env, "music:alice-id", "tr-nope")
+                ),
+                StatusCode::NOT_FOUND,
+                serde_json::json!({ "error": "not_found" }),
+            ),
+        ];
+        for (uri, expected_status, expected_body) in cases {
+            let (status, _, bytes) = call_media(&env.state, &uri, &[]).await;
+            assert_eq!(status, expected_status, "{uri}");
+            let body: serde_json::Value = serde_json::from_slice(&bytes).expect("error json");
+            assert_eq!(body, expected_body, "{uri}");
+        }
+        let expired = create_bound_access_token(secret, 1, scope::MUSIC_STREAM, "music:alice-id", id);
+        // Token timestamps count whole seconds, so a wait past two
+        // second boundaries always passes the one-second lifetime.
+        tokio::time::sleep(std::time::Duration::from_millis(2100)).await;
+        let (status, _, _) =
+            call_media(&env.state, &format!("/api/v1/music/stream/{id}?s={alice}&token={expired}"), &[]).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "expired token");
+    }
+
+    #[tokio::test]
+    async fn recreated_user_cannot_reuse_old_stream_tokens() {
+        let env = setup_env().await;
+        write_media_files(&env);
+        let id = &env.ids.abbey_one;
+        let old_token = stream_token(&env, "music:alice-id", id);
+        let old_handle = subject_handle("music:alice-id");
+        let uri = format!("/api/v1/music/stream/{id}?s={old_handle}&token={old_token}");
+        let (status, _, bytes) = call_media(&env.state, &uri, &[]).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(bytes, MEDIA_SONG_BYTES);
+
+        // Alice deleted and recreated with a new music id.
+        let dto = ApiProxyConfigDto {
+            user: vec![
+                TargetUserDto {
+                    target: "main".to_string(),
+                    credentials: vec![
+                        music_user("alice", true, Some("alice-id2")),
+                        music_user("carol", false, Some("carol-id")),
+                        music_user("eve", true, None),
+                    ],
+                },
+                TargetUserDto {
+                    target: "other".to_string(),
+                    credentials: vec![music_user("mallory", true, Some("mallory-id"))],
+                },
+                TargetUserDto {
+                    target: "empty".to_string(),
+                    credentials: vec![music_user("nora", true, Some("nora-id"))],
+                },
+            ],
+            ..Default::default()
+        };
+        let mut api_proxy = ApiProxyConfig::from(&dto);
+        for target_user in &mut api_proxy.user {
+            for credentials in &mut target_user.credentials {
+                Arc::make_mut(credentials).resolve_plan(&std::collections::HashMap::new());
+            }
+        }
+        env.state.app_config.set_api_proxy(api_proxy).expect("api proxy stays valid");
+        env.state.subsonic_users.seed_accounts_for_test(&[
+            ("alice", Some("alice-id2")),
+            ("carol", Some("carol-id")),
+            ("mallory", Some("mallory-id")),
+            ("nora", Some("nora-id")),
+        ]);
+
+        let (status, _, _) = call_media(&env.state, &uri, &[]).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "old handle and token subject no longer held");
+        let new_token = stream_token(&env, "music:alice-id2", id);
+        let new_handle = subject_handle("music:alice-id2");
+        assert_ne!(new_handle, old_handle, "a recreated account carries a new handle");
+        let (status, _, bytes) =
+            call_media(&env.state, &format!("/api/v1/music/stream/{id}?s={new_handle}&token={new_token}"), &[]).await;
+        assert_eq!(status, StatusCode::OK, "new key token serves");
+        assert_eq!(bytes, MEDIA_SONG_BYTES);
+    }
+
+    #[tokio::test]
+    async fn stream_transcode_follows_the_subsonic_ffmpeg_guard() {
+        let env = setup_env().await;
+        if !ffmpeg_available() {
+            eprintln!("ffmpeg unavailable; music transcode test skipped");
+            return;
+        }
+        let dir = abbey_dir(&env);
+        std::fs::create_dir_all(&dir).expect("album dir");
+        let song_path = dir.join("01 - Abbey One.mp3");
+        let generated = std::process::Command::new("ffmpeg")
+            .args(["-y", "-f", "lavfi", "-i", "sine=frequency=440:duration=2", "-codec:a", "libmp3lame"])
+            .arg(&song_path)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success());
+        assert!(generated, "sine fixture generates");
+        let id = &env.ids.abbey_one;
+        let token = stream_token(&env, "music:alice-id", id);
+        let alice = subject_handle("music:alice-id");
+        let uri = format!("/api/v1/music/stream/{id}?s={alice}&token={token}&format=mp3&max_bitrate=128");
+        let (status, headers, body) = call_media(&env.state, &uri, &[]).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(header_text(&headers, "content-type").as_deref(), Some("audio/mpeg"));
+        assert_eq!(header_text(&headers, "accept-ranges").as_deref(), Some("none"));
+        assert_eq!(header_text(&headers, "cache-control").as_deref(), Some("private"));
+        assert_eq!(header_text(&headers, "referrer-policy").as_deref(), Some("no-referrer"));
+        assert!(body.len() > 1000, "transcoded body streams: {} bytes", body.len());
+        let is_mp3 = body.starts_with(b"ID3") || (body.len() >= 2 && body[0] == 0xFF && body[1] & 0xE0 == 0xE0);
+        assert!(is_mp3, "body starts with an MP3 header");
+        let seek_uri =
+            format!("/api/v1/music/stream/{id}?s={alice}&token={token}&format=mp3&max_bitrate=128&time_offset=1");
+        let (status, _, body) = call_media(&env.state, &seek_uri, &[]).await;
+        assert_eq!(status, StatusCode::OK, "time offset transcode");
+        assert!(!body.is_empty(), "seeked body streams");
+    }
+
+    #[tokio::test]
+    async fn cover_serves_with_cache_headers_and_the_size_stays_unbound() {
+        let env = setup_env().await;
+        write_media_files(&env);
+        write_cover_file(&env);
+        let album = &env.ids.abbey_album;
+        let secret = &env.state.app_config.access_token_secret;
+        let token = create_cover_access_token(secret, "music:alice-id", album);
+        let alice = subject_handle("music:alice-id");
+        for size in ["300", "600", "128"] {
+            let uri = format!("/api/v1/music/cover/{album}?s={alice}&size={size}&token={token}");
+            let (status, headers, body) = call_media(&env.state, &uri, &[]).await;
+            assert_eq!(status, StatusCode::OK, "size {size}");
+            assert_eq!(header_text(&headers, "cache-control").as_deref(), Some("private, max-age=900"), "size {size}");
+            assert_eq!(header_text(&headers, "referrer-policy").as_deref(), Some("no-referrer"), "size {size}");
+            assert_eq!(header_text(&headers, "content-type").as_deref(), Some("image/jpeg"), "size {size}");
+            assert!(!body.is_empty(), "size {size} serves bytes");
+        }
+        let stream_token_value = stream_token(&env, "music:alice-id", album);
+        let (status, _, _) =
+            call_media(&env.state, &format!("/api/v1/music/cover/{album}?s={alice}&token={stream_token_value}"), &[])
+                .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "stream scope opens no cover");
+        let unknown_token = create_cover_access_token(secret, "music:alice-id", "al-nope");
+        let (status, _, _) =
+            call_media(&env.state, &format!("/api/v1/music/cover/al-nope?s={alice}&token={unknown_token}"), &[]).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "unknown cover id");
+        let foreign_token = create_cover_access_token(secret, "music:mallory-id", album);
+        let mallory = subject_handle("music:mallory-id");
+        let (status, _, _) =
+            call_media(&env.state, &format!("/api/v1/music/cover/{album}?s={mallory}&token={foreign_token}"), &[])
+                .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "cover outside the token user target");
+    }
+
+    #[tokio::test]
+    async fn cover_urls_in_dtos_bind_the_viewer_key() {
+        let env = setup_env().await;
+        let secret = &env.state.app_config.access_token_secret;
+        let (status, body) = get(&env.state, &env.alice, "/api/v1/me/music/songs").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let items = body["items"].as_array().expect("items");
+        let first_url = items[0]["cover_url"].as_str().expect("track cover url").to_string();
+        let alice_handle = subject_handle("music:alice-id");
+        let prefix = format!("/api/v1/music/cover/{}?s={alice_handle}&size=300&token=", env.ids.abbey_album);
+        assert!(first_url.starts_with(&prefix), "track cover url: {first_url}");
+        let token = &first_url[prefix.len()..];
+        assert_eq!(token.len(), 84);
+        assert!(verify_bound_access_token(token, secret, scope::MUSIC_COVER, "music:alice-id", &env.ids.abbey_album));
+        assert!(!verify_bound_access_token(
+            token,
+            secret,
+            scope::MUSIC_COVER,
+            "music:mallory-id",
+            &env.ids.abbey_album
+        ));
+        let middle = items.iter().find(|item| item["id"] == env.ids.middle).expect("middle item");
+        assert_eq!(middle["cover_url"], serde_json::Value::Null, "no cover, no url");
+
+        let (status, body) = get(&env.state, &env.alice, "/api/v1/me/music/albums").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let abbey = body["items"]
+            .as_array()
+            .expect("items")
+            .iter()
+            .find(|item| item["id"] == env.ids.abbey_album)
+            .expect("abbey album")
+            .clone();
+        assert!(abbey["cover_url"].as_str().expect("album cover url").starts_with(&prefix), "album cover url");
+
+        let (status, body) = get(&env.state, &env.alice, "/api/v1/me/music/artists").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(body["items"][0].get("cover_url").is_some(), "artist dto carries the field");
+
+        let (status, body) = get(&env.state, &env.alice, "/api/v1/me/music/playlists").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let playlists = body["items"].as_array().expect("items");
+        for playlist_id in ["pl-mine", "pl-public"] {
+            let playlist = playlists.iter().find(|item| item["id"] == playlist_id).expect("playlist");
+            let url = playlist["cover_url"].as_str().expect("playlist cover url");
+            assert!(url.starts_with(&prefix), "{playlist_id} cover url: {url}");
+        }
+    }
+
+    #[tokio::test]
+    async fn write_actions_change_state_once_and_show_through_the_gets() {
+        let env = setup_env().await;
+        let ids = &env.ids;
+        let alpha_play_count = |body: &serde_json::Value| {
+            body["items"].as_array().expect("items").iter().find(|item| item["id"] == ids.alpha).expect("alpha")
+                ["play_count"]
+                .as_u64()
+                .expect("play count")
+        };
+        let (_, songs) = get(&env.state, &env.alice, "/api/v1/me/music/songs").await;
+        assert_eq!(alpha_play_count(&songs), 4, "seeded alpha plays");
+
+        let (status, body) =
+            call_jwt(&env.state, &env.alice, "PUT", &format!("/api/v1/me/music/star/track/{}", ids.alpha), None).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body, serde_json::json!({ "id": ids.alpha, "kind": "track", "starred": true }));
+        let (_, songs) = get(&env.state, &env.alice, "/api/v1/me/music/songs").await;
+        let alpha_item = songs["items"]
+            .as_array()
+            .expect("items")
+            .iter()
+            .find(|item| item["id"] == ids.alpha)
+            .expect("alpha")
+            .clone();
+        assert_eq!(alpha_item["starred"], true, "star visible through the song list");
+
+        let (status, _) =
+            call_jwt(&env.state, &env.alice, "PUT", &format!("/api/v1/me/music/star/album/{}", ids.abbey_album), None)
+                .await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, album) =
+            get(&env.state, &env.alice, &format!("/api/v1/me/music/albums/{}", ids.abbey_album)).await;
+        assert_eq!(status, StatusCode::OK, "{album}");
+        assert_eq!(album["album"]["starred"], true, "album star visible");
+
+        let (status, _) =
+            call_jwt(&env.state, &env.alice, "PUT", &format!("/api/v1/me/music/star/artist/{}", ids.beta_artist), None)
+                .await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, artist) =
+            get(&env.state, &env.alice, &format!("/api/v1/me/music/artists/{}", ids.beta_artist)).await;
+        assert_eq!(status, StatusCode::OK, "{artist}");
+        assert_eq!(artist["artist"]["starred"], true, "artist star visible");
+
+        let (status, body) =
+            call_jwt(&env.state, &env.alice, "PUT", &format!("/api/v1/me/music/star/bogus/{}", ids.alpha), None).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(body, serde_json::json!({ "error": "invalid_kind" }));
+        let (status, body) = call_jwt(&env.state, &env.alice, "PUT", "/api/v1/me/music/star/track/tr-nope", None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+        assert_eq!(body, serde_json::json!({ "error": "not_found" }));
+
+        let (status, body) =
+            call_jwt(&env.state, &env.alice, "DELETE", &format!("/api/v1/me/music/star/track/{}", ids.alpha), None)
+                .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body, serde_json::json!({ "id": ids.alpha, "kind": "track", "starred": false }));
+
+        let (status, body) = call_jwt(
+            &env.state,
+            &env.alice,
+            "PUT",
+            &format!("/api/v1/me/music/rating/{}", ids.zulu),
+            Some(serde_json::json!({ "rating": 3 })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body, serde_json::json!({ "id": ids.zulu, "rating": 3 }));
+        let (_, songs) = get(&env.state, &env.alice, "/api/v1/me/music/songs").await;
+        let zulu_item =
+            songs["items"].as_array().expect("items").iter().find(|item| item["id"] == ids.zulu).expect("zulu").clone();
+        assert_eq!(zulu_item["rating"], 3, "rating visible through the song list");
+        let (status, body) = call_jwt(
+            &env.state,
+            &env.alice,
+            "PUT",
+            &format!("/api/v1/me/music/rating/{}", ids.zulu),
+            Some(serde_json::json!({ "rating": 6 })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(body, serde_json::json!({ "error": "invalid_rating" }));
+        let (status, _) = call_jwt(
+            &env.state,
+            &env.alice,
+            "PUT",
+            "/api/v1/me/music/rating/tr-nope",
+            Some(serde_json::json!({ "rating": 3 })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "rating an invisible track");
+
+        let (status, body) = call_jwt(
+            &env.state,
+            &env.alice,
+            "POST",
+            "/api/v1/me/music/playlists",
+            Some(serde_json::json!({ "name": "New List", "track_ids": [ids.alpha, ids.zulu] })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        assert_eq!(body["name"], "New List");
+        assert_eq!(titles(body["tracks"].as_array().expect("tracks")), vec!["Alpha Song", "Zulu Song"]);
+        let playlist_id = body["id"].as_str().expect("playlist id").to_string();
+        let (status, detail) = get(&env.state, &env.alice, &format!("/api/v1/me/music/playlists/{playlist_id}")).await;
+        assert_eq!(status, StatusCode::OK, "{detail}");
+        assert_eq!(titles(detail["tracks"].as_array().expect("tracks")), vec!["Alpha Song", "Zulu Song"]);
+
+        let (status, _) = call_jwt(
+            &env.state,
+            &env.alice,
+            "POST",
+            "/api/v1/me/music/playlists",
+            Some(serde_json::json!({ "name": "Bad", "track_ids": [ids.other] })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "invisible track rejects the create");
+        let (status, list) = get(&env.state, &env.alice, "/api/v1/me/music/playlists").await;
+        assert_eq!(status, StatusCode::OK, "{list}");
+        assert_eq!(list["total"], 4, "the rejected create stored nothing");
+
+        let (status, body) = call_jwt(
+            &env.state,
+            &env.alice,
+            "PUT",
+            &format!("/api/v1/me/music/playlists/{playlist_id}"),
+            Some(serde_json::json!({ "name": "Renamed", "public": true, "track_ids": [ids.middle] })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["name"], "Renamed");
+        assert_eq!(body["public"], true);
+        assert_eq!(titles(body["tracks"].as_array().expect("tracks")), vec!["Middle Song"]);
+
+        let (status, body) = call_jwt(
+            &env.state,
+            &env.mallory,
+            "PUT",
+            &format!("/api/v1/me/music/playlists/{playlist_id}"),
+            Some(serde_json::json!({ "name": "Hacked" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "non-owner edit: {body}");
+        assert_eq!(body, serde_json::json!({ "error": "forbidden" }));
+        let (_, detail) = get(&env.state, &env.alice, &format!("/api/v1/me/music/playlists/{playlist_id}")).await;
+        assert_eq!(detail["name"], "Renamed", "the foreign edit changed nothing");
+
+        let (status, body) = call_jwt(
+            &env.state,
+            &env.alice,
+            "POST",
+            &format!("/api/v1/me/music/playlists/{playlist_id}/tracks"),
+            Some(serde_json::json!({ "track_ids": [ids.zulu] })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(titles(body["tracks"].as_array().expect("tracks")), vec!["Middle Song", "Zulu Song"]);
+        let (status, _) = call_jwt(
+            &env.state,
+            &env.alice,
+            "POST",
+            &format!("/api/v1/me/music/playlists/{playlist_id}/tracks"),
+            Some(serde_json::json!({ "track_ids": [ids.other] })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "appending an invisible track");
+        let (_, detail) = get(&env.state, &env.alice, &format!("/api/v1/me/music/playlists/{playlist_id}")).await;
+        assert_eq!(titles(detail["tracks"].as_array().expect("tracks")), vec!["Middle Song", "Zulu Song"]);
+
+        let (status, body) = call_jwt(
+            &env.state,
+            &env.alice,
+            "PUT",
+            "/api/v1/me/music/queue",
+            Some(serde_json::json!({ "track_ids": [ids.alpha, ids.zulu], "current_index": 1, "position_ms": 42000 })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let expected_queue =
+            serde_json::json!({ "track_ids": [ids.alpha, ids.zulu], "current_index": 1, "position_ms": 42000 });
+        assert_eq!(body, expected_queue);
+        let (status, queue) = get(&env.state, &env.alice, "/api/v1/me/music/queue").await;
+        assert_eq!(status, StatusCode::OK, "{queue}");
+        assert_eq!(queue, expected_queue);
+        let (status, _) = call_jwt(
+            &env.state,
+            &env.alice,
+            "PUT",
+            "/api/v1/me/music/queue",
+            Some(serde_json::json!({ "track_ids": [ids.alpha], "current_index": 5, "position_ms": 0 })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "current index out of range");
+        let (status, _) = call_jwt(
+            &env.state,
+            &env.alice,
+            "PUT",
+            "/api/v1/me/music/queue",
+            Some(serde_json::json!({ "track_ids": [ids.other], "current_index": 0, "position_ms": 0 })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "queue with an invisible track");
+        let (_, queue) = get(&env.state, &env.alice, "/api/v1/me/music/queue").await;
+        assert_eq!(queue, expected_queue, "rejected queue saves stored nothing");
+
+        let before = env.state.subsonic_users.snapshot("music:alice-id").await.expect("snapshot");
+        let recent_before = before.recent_plays.len();
+        let (status, body) = call_jwt(
+            &env.state,
+            &env.alice,
+            "POST",
+            &format!("/api/v1/me/music/now-playing/{}", ids.alpha),
+            Some(serde_json::json!({ "time_ms": 1234 })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body, serde_json::json!({}));
+        let after_now = env.state.subsonic_users.snapshot("music:alice-id").await.expect("snapshot");
+        assert_eq!(after_now.recent_plays.len(), recent_before, "now playing counts no play");
+
+        let (status, body) = call_jwt(
+            &env.state,
+            &env.alice,
+            "POST",
+            &format!("/api/v1/me/music/scrobble/{}", ids.alpha),
+            Some(serde_json::json!({ "time_ms": 5000 })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let after = env.state.subsonic_users.snapshot("music:alice-id").await.expect("snapshot");
+        assert_eq!(after.recent_plays.len(), recent_before + 1, "scrobble appends exactly one play");
+        assert_eq!(after.recent_plays.last(), Some(&(ids.alpha.clone(), 5000)));
+        let (_, songs) = get(&env.state, &env.alice, "/api/v1/me/music/songs").await;
+        assert_eq!(alpha_play_count(&songs), 5, "scrobble counts one play");
+
+        let (status, _) = call_jwt(
+            &env.state,
+            &env.alice,
+            "POST",
+            &format!("/api/v1/me/music/scrobble/{}", ids.other),
+            Some(serde_json::json!({ "time_ms": 5000 })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "scrobble outside the target");
+        let (status, _) = call_jwt(
+            &env.state,
+            &env.alice,
+            "POST",
+            "/api/v1/me/music/now-playing/tr-nope",
+            Some(serde_json::json!({})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "now playing an unknown track");
+
+        let (status, _) =
+            call_jwt(&env.state, &env.alice, "DELETE", &format!("/api/v1/me/music/playlists/{playlist_id}"), None)
+                .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        let (status, body) = get(&env.state, &env.alice, &format!("/api/v1/me/music/playlists/{playlist_id}")).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "deleted playlist: {body}");
     }
 }

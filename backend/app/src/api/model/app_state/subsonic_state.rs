@@ -392,12 +392,15 @@ struct CachedDiskSnapshot {
 /// closed while it is false. A key that more than one account maps
 /// to stays in `blocked` and serves no account, so colliding
 /// accounts never share one state. Accounts without a music id have
-/// no key and appear in neither map.
+/// no key and appear in neither map. `by_handle` maps the public
+/// subject handle of a key to the key and is built in the same
+/// write as `by_key`, so the two lookups never disagree.
 #[derive(Default)]
 struct MusicAccounts {
     loaded: bool,
     by_key: HashMap<String, String>,
     by_username: HashMap<String, String>,
+    by_handle: HashMap<String, String>,
     blocked: HashMap<String, Vec<String>>,
 }
 
@@ -555,13 +558,16 @@ impl SubsonicUserState {
                 }
             }
         }
-        self.apply_accounts(by_key, by_username, blocked);
+        let by_handle: HashMap<String, String> =
+            by_key.keys().map(|key| (tuliprox_core::model::music_state_subject_handle(key), key.clone())).collect();
+        self.apply_accounts(by_key, by_username, by_handle, blocked);
     }
 
     fn apply_accounts(
         &self,
         by_key: HashMap<String, String>,
         by_username: HashMap<String, String>,
+        by_handle: HashMap<String, String>,
         blocked: HashMap<String, Vec<String>>,
     ) {
         let (was_loaded, removed, renamed, added, blocked_changed) = {
@@ -588,7 +594,7 @@ impl SubsonicUserState {
         };
         {
             let mut accounts = lock(&self.accounts);
-            *accounts = MusicAccounts { loaded: true, by_key, by_username, blocked };
+            *accounts = MusicAccounts { loaded: true, by_key, by_username, by_handle, blocked };
         }
         lock(&self.retired_entries).clear();
         for key in &removed {
@@ -642,6 +648,20 @@ impl SubsonicUserState {
     pub fn key_for_username(&self, username: &str) -> Option<String> {
         let accounts = lock(&self.accounts);
         accounts.loaded.then(|| accounts.by_username.get(username).cloned()).flatten()
+    }
+
+    /// The account behind one public subject handle: its state key
+    /// and current username, read under one lock so the pair never
+    /// disagrees. A blocked key still resolves; the checks after
+    /// the lookup stay in charge of its denial.
+    pub fn account_for_handle(&self, handle: &str) -> Option<(String, String)> {
+        let accounts = lock(&self.accounts);
+        if !accounts.loaded {
+            return None;
+        }
+        let key = accounts.by_handle.get(handle)?;
+        let username = accounts.by_key.get(key)?;
+        Some((key.clone(), username.clone()))
     }
 
     /// Deletes the state file of one key plus its sidecars. This is
@@ -744,7 +764,9 @@ impl SubsonicUserState {
                 }
             }
         }
-        self.apply_accounts(by_key, by_username, blocked);
+        let by_handle: HashMap<String, String> =
+            by_key.keys().map(|key| (tuliprox_core::model::music_state_subject_handle(key), key.clone())).collect();
+        self.apply_accounts(by_key, by_username, by_handle, blocked);
     }
 
     /// Registers the scrobble hook. There is at most one hook; registering
@@ -2057,6 +2079,43 @@ mod tests {
         let bob = store.snapshot("music:bob").await.expect("bob still loads");
         assert_eq!(bob.version, 1);
         assert_eq!(store.usernames(), vec!["bob".to_string()], "only bob lists as a loaded account");
+    }
+
+    #[test]
+    fn subject_handle_maps_to_its_own_account_only() {
+        let dir = TempDir::new().expect("temp dir");
+        let store = SubsonicUserState::open(dir.path().to_path_buf(), None);
+        let alice_handle = tuliprox_core::model::music_state_subject_handle("music:alice-id");
+        assert_eq!(alice_handle.len(), 32);
+        assert_eq!(store.account_for_handle(&alice_handle), None, "an unloaded store resolves nothing");
+        store.seed_accounts_for_test(&[("alice", Some("alice-id")), ("bob", Some("bob-id"))]);
+        assert_eq!(
+            store.account_for_handle(&alice_handle),
+            Some(("music:alice-id".to_string(), "alice".to_string())),
+            "the handle of one key maps to that key's account"
+        );
+        let bob_handle = tuliprox_core::model::music_state_subject_handle("music:bob-id");
+        assert_eq!(
+            store.account_for_handle(&bob_handle),
+            Some(("music:bob-id".to_string(), "bob".to_string())),
+            "the other account keeps its own handle"
+        );
+        assert_eq!(
+            store.account_for_handle(&tuliprox_core::model::music_state_subject_handle("music:unknown-id")),
+            None,
+            "an unknown handle resolves nothing"
+        );
+        assert_eq!(store.account_for_handle(&"0".repeat(32)), None, "a zero handle resolves nothing");
+        // A recreated account carries a new key and a new handle, so
+        // the old handle stops resolving in the same sync.
+        store.seed_accounts_for_test(&[("alice", Some("alice-id2")), ("bob", Some("bob-id"))]);
+        assert_eq!(store.account_for_handle(&alice_handle), None, "the recreated account's old handle is gone");
+        let new_handle = tuliprox_core::model::music_state_subject_handle("music:alice-id2");
+        assert_eq!(
+            store.account_for_handle(&new_handle),
+            Some(("music:alice-id2".to_string(), "alice".to_string())),
+            "the recreated account resolves under its new handle"
+        );
     }
 
     #[test]

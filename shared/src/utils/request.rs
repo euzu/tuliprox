@@ -809,6 +809,33 @@ mod tests {
     }
 
     #[test]
+    fn sanitize_sensitive_info_masks_music_media_token_queries() {
+        let _serial = SANITIZATION_TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _guard = SanitizationSettingGuard::set(true);
+        let cases = [
+            (
+                "/api/v1/music/stream/tr-1?token=0123456789abcdef&format=mp3&max_bitrate=128",
+                "/api/v1/music/stream/tr-1?token=***&format=***&max_bitrate=***",
+            ),
+            ("/api/v1/music/cover/al-1?size=300&token=0123456789abcdef", "/api/v1/music/cover/al-1?size=***&token=***"),
+            (
+                "GET /api/v1/music/stream/tr-1?token=0123456789abcdef HTTP/1.1",
+                "GET /api/v1/music/stream/tr-1?token=*** HTTP/1.1",
+            ),
+            (
+                "GET /api/v1/music/cover/al-1?size=600&token=0123456789abcdef status=200",
+                "GET /api/v1/music/cover/al-1?size=***&token=*** status=200",
+            ),
+        ];
+        for (input, expected) in cases {
+            let output = sanitize_sensitive_info(input);
+            assert_eq!(output, expected, "input: {input}");
+            assert!(!output.contains("0123456789abcdef"), "log line keeps no token value: {output}");
+            assert_eq!(sanitize_sensitive_info(expected), expected, "masking must be idempotent");
+        }
+    }
+
+    #[test]
     fn sanitize_sensitive_info_preserves_query_names_order_empty_values_and_flags() {
         let _serial = SANITIZATION_TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let _guard = SanitizationSettingGuard::set(true);

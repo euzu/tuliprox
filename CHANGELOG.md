@@ -2,13 +2,26 @@
 
 ## Unreleased
 
+- **The Web UI music API can play media and change user data.** New bound-token routes bring playback and covers to
+  the browser: `GET /api/v1/me/music/tracks/{id}/stream-url` mints a stream URL for the track duration plus
+  1800 seconds (clamped to 3600 to 14400 seconds), and the JWT-free `/api/v1/music/stream/{id}` and
+  `/api/v1/music/cover/{id}` routes verify the token against the user music key, recheck the account and target
+  visibility, then serve ranges, ffmpeg transcoding and scaled covers like the Subsonic endpoints. Cover tokens
+  use 15-minute buckets and stay valid when the UI replaces the `size` parameter; track, album, artist and
+  playlist DTOs now carry a `cover_url` at size 300. Media URLs also carry `s`, a public handle of the token
+  subject (the first 32 hex chars of the blake3 hash of the music key), so the media routes resolve the account
+  in one lookup and verify the token once instead of trying every account; a missing, malformed or unknown
+  handle answers 401, and a recreated account's new handle retires its old URLs. Write routes cover stars,
+  ratings, playlist create, rename,
+  append and delete (owner only), the play queue shared with Subsonic clients, and now-playing and scrobble
+  reports through the same per-user state path as `/rest`.
+
 - **The Web UI can browse music over a JSON API.** New read-only routes under `/api/v1/me/music/*` (home, albums,
   artists, songs, genres, playlists, search, lyrics) serve the user's target catalog with the same visibility
   rules as the Subsonic API, behind the API user JWT. `capabilities.music` reports availability; a user without a
   music id or without a target catalog gets `false` and 404 on the music routes. The home route aggregates quick
   picks, listen again, forgotten favourites, recently added albums and top genres from the recorded play history.
-  No media URLs yet: track and album DTOs carry a `cover_id` only, and streaming, covers, write actions and the
-  Web UI pages follow in later steps.
+  The Web UI pages follow in later steps.
 
 - **Music play history is kept for the upcoming Web UI home.** Counted plays now also record a bounded
   recent-plays history next to the play count; there is no user-visible endpoint for it yet.

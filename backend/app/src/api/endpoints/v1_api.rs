@@ -198,6 +198,9 @@ pub fn v1_api_register(
     // The Last.fm callback answers a browser coming back from
     // last.fm, so it never sits behind the admin auth layers.
     let public_router = public_router.merge(subsonic_lastfm_callback_register(axum::Router::new()));
+    // The Web UI music media routes carry their bound token in the
+    // query and never sit behind the JWT layers.
+    let public_router = public_router.merge(super::me_music_api::music_media_api_register(axum::Router::new()));
 
     let system_read = axum::routing::Router::new()
         .route("/status", axum::routing::get(status))
