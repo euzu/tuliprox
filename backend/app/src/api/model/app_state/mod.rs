@@ -21,6 +21,7 @@ mod cancel_tokens;
 mod change_detection;
 mod hls_state;
 mod http_clients;
+pub mod music_import;
 mod music_index;
 mod music_target_catalogs;
 mod music_view;
