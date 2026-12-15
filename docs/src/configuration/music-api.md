@@ -606,15 +606,13 @@ A signed-in API user who may browse music (the `music` player feature is on and 
 view unchanged. The music player engine sits above the tab switch, so playback continues while the user moves
 between the tabs, and the player bar stays pinned to the bottom of the view.
 
-The Music tab currently shows the home shelves as plain rows (quick picks, listen again, forgotten favourites,
-recently added albums and genres) so playback can be exercised before the browse pages land. A track row can
-play the track, queue it next, or add it to the queue; an album row loads the album and plays its first track.
-The browsable catalog pages follow separately; the player, queue and playback reports below are already final.
+The Music tab holds the home shelves, the browse pages, search and the now playing view described under
+"Web UI pages" above.
 
 The bottom player bar shows the cover, title and artist, previous and next buttons, play and pause, a shuffle
 toggle, a seek slider with elapsed and total time, a star toggle for the current track, a volume slider with a
-mute button, and a queue toggle that opens the queue list. Queue entries start their track on click, and the
-arrow buttons move an entry up or down. On narrow screens the bar collapses to the cover, title, play and
+mute button, and a queue toggle that opens the queue list. Queue entries start their track on click and can be
+reordered by drag and drop or with Alt + Up / Alt + Down. On narrow screens the bar collapses to the cover, title, play and
 pause, and next. Every control carries a translated label, and the sliders announce their position.
 
 Playback uses two audio elements (current and preloaded next). The next track starts loading at 12 seconds
@@ -626,8 +624,7 @@ storage. The play queue syncs to `PUT /api/v1/me/music/queue` two seconds after 
 paused at the saved position on the next visit from the single `GET /api/v1/me/music/queue` answer, which
 already carries the visible tracks, so other Subsonic clients resume the same queue. Dragging the seek slider
 only moves the displayed position; the seek follows on release, so transcoded playback reloads once per drag
-instead of once per step. Starting a
-track posts now-playing, and a play scrobbles once after half of the track (at most four minutes).
+instead of once per step. Starting a track posts now-playing, and a play scrobbles once after half of the track (at most four minutes).
 
 Keyboard shortcuts apply while the focus is not in a text input, textarea, select or slider:
 
