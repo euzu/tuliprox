@@ -390,12 +390,12 @@ releases its slot and its connection.
 
 ## Per-user data
 
-Playlists, stars, ratings, play counts, the play queue and bookmarks are stored per user in one JSON file each:
-`<storage_dir>/subsonic/users/<hash>.json`, where `<hash>` is the hex BLAKE3 hash of the account state key
+Playlists, stars, ratings, play counts, the play queue and bookmarks are stored per user in one B+Tree database file
+each: `<storage_dir>/subsonic/users/<hash>.db`, where `<hash>` is the hex BLAKE3 hash of the account state key
 `music:<music_id>`. Only accounts with a `music_id` have music state. The state is kept
-in memory while the server runs and written back through atomic file writes, debounced about 2 seconds behind the
-last change and flushed on shutdown. Because the file also holds the scrobbling credentials, treat `storage_dir` as
-confidential.
+in memory while the server runs; a flush writes only the records that changed, debounced about 2 seconds behind the
+last change and flushed on shutdown. Older JSON state files (`<hash>.json`) are ignored and not migrated. Because the
+file also holds the scrobbling credentials, treat `storage_dir` as confidential.
 
 Limits per user: 1000 playlists with at most 10000 entries each (names up to 256 characters, comments up to 1024),
 a play queue of at most 5000 entries, and at most 1000 bookmarks. Ratings run from 0 to 5; 0 clears the rating. A
@@ -404,11 +404,12 @@ only on a scrobble submission (`submission=true`, the default); `submission=fals
 
 The now-playing list behind `getNowPlaying` is in memory only and is empty after a restart.
 
-A state file with invalid JSON is moved aside to `<file>.corrupt-<unix-seconds>` with a warning in the log, and the
+A state file that does not decode is moved aside to `<file>.corrupt-<unix-seconds>` with a warning in the log, and the
 user starts with empty state; the next flush then writes a fresh file instead of overwriting the corrupt one. Other
 read errors fail the request and leave the file untouched.
 
-When an account is deleted through the API, the server also tries to delete its state file and sidecars after any
+When an account is deleted through the API, the server also tries to delete its state database, its write-ahead log
+and sidecars after any
 in-flight write drained. That cleanup is best effort (see below), so a successful delete does not guarantee that the
 file is gone. Deleting an account and creating one with the same username starts empty, because the new account gets
 a new `music_id` and reads only its own key. Renaming an
@@ -431,7 +432,7 @@ example a migrated `plans.yml`).
 State files are never deleted automatically, and a reload never deletes or moves them. Removing an account from the
 config leaves its id-keyed file on disk, unreachable behind its random id; re-adding the account under the same
 `music_id` loads it again. The one deletion is an explicit account delete through the API: it removes that account's
-state file and sidecars after any in-flight write drained, best effort (a failure is logged and never fails the
+state database, its write-ahead log and sidecars after any in-flight write drained, best effort (a failure is logged and never fails the
 delete), unless another account in the committed config still carries the same `music_id`, whose state the file then
 is. A username may start with `music:`; it is just a username and only collides when two accounts share an id.
 Startup still publishes such accounts, but every colliding account loses its music access (the music API

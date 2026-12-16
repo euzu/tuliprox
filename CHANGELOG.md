@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- **Music user state now lives in a B+Tree file per user.** Stars, ratings, play counts, playlists, the play queue,
+  bookmarks, recent plays and the scrobbling connections are stored as individual records in
+  `<storage_dir>/subsonic/users/<hash>.db` instead of one JSON file per user, and a flush writes only the records
+  that changed. The music API is unreleased, so older JSON state files are ignored and not migrated.
+
 - **Queue saves keep hidden entries, re-imports update the opened playlist, and star overlays follow the
   fetch they raced.** A Web UI queue save now keeps stored entries the user's target cannot see (behind their
   nearest surviving visible neighbour, like a playlist update) instead of dropping them whenever the visible

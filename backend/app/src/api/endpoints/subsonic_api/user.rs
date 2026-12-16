@@ -427,6 +427,7 @@ pub async fn create_playlist(req: SubsonicRequest) -> SubsonicResult<Value> {
         changed_ms: now,
         entries: song_ids,
         source_url: None,
+        order: 0,
     };
     let (created, data) = req
         .state
@@ -434,10 +435,13 @@ pub async fn create_playlist(req: SubsonicRequest) -> SubsonicResult<Value> {
         .update_if_epoch(&key, epoch, |data| {
             ensure_playlist_room(data.playlists.len())?;
             ensure_playlist_entries(playlist.entries.len())?;
-            data.playlists.push(playlist.clone());
+            let mut created = playlist.clone();
+            created.order = data.next_playlist_order;
+            data.next_playlist_order = data.next_playlist_order.saturating_add(1);
+            data.playlists.push(created.clone());
             // The answer snapshot comes from inside the commit, so
             // no second read can miss or cross incarnations.
-            Ok((playlist.clone(), data.clone()))
+            Ok((created, data.clone()))
         })
         .await
         .map_err(store_error)?;

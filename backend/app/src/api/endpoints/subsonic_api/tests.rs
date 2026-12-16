@@ -2975,7 +2975,7 @@ async fn get_playlists_propagates_own_state_io_error() {
     let dir = tempfile::TempDir::new().expect("temp dir");
     let (state, _fixture) = state_with_fixture_in(Some(dir.path()));
     let stem = hex::encode(blake3::hash(b"music:alice-id").as_bytes());
-    let path = dir.path().join("subsonic").join("users").join(format!("{stem}.json"));
+    let path = dir.path().join("subsonic").join("users").join(format!("{stem}.db"));
     std::fs::create_dir_all(&path).expect("state path is a directory");
     let auth = auth_query("alice", "musicpass");
     let (_, body) = call(&state, Method::GET, &format!("/rest/getPlaylists?f=json&{auth}"), None).await;
@@ -3001,6 +3001,8 @@ async fn get_playlists_disk_pass_skips_owner_loaded_mid_call() {
         seed_store
             .update(key, |data| {
                 data.username = owner.to_string();
+                let order = data.next_playlist_order;
+                data.next_playlist_order = data.next_playlist_order.saturating_add(1);
                 data.playlists.push(crate::api::model::PlaylistData {
                     id: id.to_string(),
                     name: name.to_string(),
@@ -3010,6 +3012,7 @@ async fn get_playlists_disk_pass_skips_owner_loaded_mid_call() {
                     changed_ms: 1,
                     entries: vec![alpha.clone()],
                     source_url: None,
+                    order,
                 });
                 Ok(())
             })
@@ -3501,8 +3504,7 @@ async fn deleted_owner_playlist_stays_out_of_the_stale_disk_listing_cache() {
     std::fs::create_dir_all(&users_dir).expect("users dir");
     let write_state = |username: &str, data: crate::api::model::UserStateData| {
         let stem = hex::encode(blake3::hash(username.as_bytes()).as_bytes());
-        std::fs::write(users_dir.join(format!("{stem}.json")), serde_json::to_vec(&data).expect("state json"))
-            .expect("state file");
+        crate::api::model::write_state_db_for_test(&users_dir.join(format!("{stem}.db")), &data);
     };
     for index in 0..31 {
         let name = format!("ghost{index}");
@@ -3520,6 +3522,7 @@ async fn deleted_owner_playlist_stays_out_of_the_stale_disk_listing_cache() {
                     changed_ms: 2,
                     entries: Vec::new(),
                     source_url: None,
+                    order: 0,
                 }],
                 ..Default::default()
             },
@@ -3585,11 +3588,11 @@ async fn listings_show_only_configured_accounts() {
                 changed_ms: 2,
                 entries: Vec::new(),
                 source_url: None,
+                order: 0,
             }],
             ..Default::default()
         };
-        std::fs::write(users_dir.join(format!("{stem}.json")), serde_json::to_vec(&data).expect("state json"))
-            .expect("state file");
+        crate::api::model::write_state_db_for_test(&users_dir.join(format!("{stem}.db")), &data);
     };
     write_public_playlist("music:alice-id", "alice", "pl-alice");
     write_public_playlist("music:ghost-id", "ghost", "pl-ghost");
@@ -3617,7 +3620,7 @@ async fn listings_show_only_configured_accounts() {
     let (_, body) = call(&state, Method::GET, &format!("/rest/getPlaylists?f=json&{bob}"), None).await;
     assert!(body.contains("pl-alice"), "configured owner playlist lists: {body}");
     assert!(!body.contains("pl-ghost"), "unconfigured owner playlist stays out: {body}");
-    let ghost_file = users_dir.join(format!("{}.json", hex::encode(blake3::hash(b"music:ghost-id").as_bytes())));
+    let ghost_file = users_dir.join(format!("{}.db", hex::encode(blake3::hash(b"music:ghost-id").as_bytes())));
     assert!(ghost_file.exists(), "the removed ghost file stays on disk");
     let retired: Vec<std::path::PathBuf> = std::fs::read_dir(&users_dir)
         .expect("users dir")
@@ -4302,7 +4305,7 @@ async fn empty_playlist_name_keeps_the_old_name_and_empty_comment_clears() {
 
 fn broken_user_state(storage_dir: &std::path::Path) {
     let stem = hex::encode(blake3::hash(b"music:alice-id").as_bytes());
-    let path = storage_dir.join("subsonic").join("users").join(format!("{stem}.json"));
+    let path = storage_dir.join("subsonic").join("users").join(format!("{stem}.db"));
     std::fs::create_dir_all(&path).expect("state path blocks as a directory");
 }
 

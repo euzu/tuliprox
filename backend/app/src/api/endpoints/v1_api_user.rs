@@ -617,7 +617,7 @@ mod tests {
             .await?;
         app_state.subsonic_users.flush_user("music:bob-id").await?;
         let stem = hex::encode(blake3::hash(b"music:bob-id").as_bytes());
-        let subsonic_path = storage_root.join("subsonic").join("users").join(format!("{stem}.json"));
+        let subsonic_path = storage_root.join("subsonic").join("users").join(format!("{stem}.db"));
         assert!(subsonic_path.exists(), "subsonic state file written");
 
         // A password change keeps the state.
@@ -925,7 +925,7 @@ mod tests {
             .await?;
         app_state.subsonic_users.flush_user("music:bob-id").await?;
         let stem = hex::encode(blake3::hash(b"music:bob-id").as_bytes());
-        let subsonic_path = dir.path().join("subsonic").join("users").join(format!("{stem}.json"));
+        let subsonic_path = dir.path().join("subsonic").join("users").join(format!("{stem}.db"));
         assert!(subsonic_path.exists(), "subsonic state file written");
         std::fs::remove_file(&subsonic_path)?;
         std::fs::create_dir(&subsonic_path)?;
@@ -987,7 +987,7 @@ mod tests {
             .await?;
         app_state.subsonic_users.flush_user("music:bob-id").await?;
         let stem = hex::encode(blake3::hash(b"music:bob-id").as_bytes());
-        let subsonic_path = dir.path().join("subsonic").join("users").join(format!("{stem}.json"));
+        let subsonic_path = dir.path().join("subsonic").join("users").join(format!("{stem}.db"));
         assert!(subsonic_path.exists(), "subsonic state file written");
         app_state.subsonic_users.store_lastfm_pending(
             "tok-bob".to_string(),
@@ -1302,7 +1302,7 @@ mod tests {
         }
         let state_file = |username: &str| {
             let stem = hex::encode(blake3::hash(username.as_bytes()).as_bytes());
-            dir.path().join("subsonic").join("users").join(format!("{stem}.json"))
+            dir.path().join("subsonic").join("users").join(format!("{stem}.db"))
         };
         // Stale state of an earlier account with Alice's name.
         let alice_path = state_file("alice");
@@ -1320,7 +1320,7 @@ mod tests {
             }),
             ..crate::api::model::UserStateData::default()
         };
-        std::fs::write(&alice_path, serde_json::to_vec(&stale)?)?;
+        crate::api::model::write_state_db_for_test(&alice_path, &stale);
 
         let router = v1_api_user_register_with_permissions(Router::new(), &app_state).with_state(app_state.clone());
         let create = |username: &str| {
@@ -1713,7 +1713,7 @@ mod tests {
             .subsonic_users
             .seed_accounts_for_test(&[("alice", Some("shared-id")), ("mallory", Some("shared-id"))]);
         let stem = hex::encode(blake3::hash(b"music:shared-id").as_bytes());
-        let state_path = dir.path().join("subsonic").join("users").join(format!("{stem}.json"));
+        let state_path = dir.path().join("subsonic").join("users").join(format!("{stem}.db"));
         std::fs::create_dir_all(state_path.parent().expect("users dir"))?;
         std::fs::write(&state_path, b"{}")?;
 

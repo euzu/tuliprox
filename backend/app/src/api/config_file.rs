@@ -1084,13 +1084,13 @@ mod tests {
         let bob_file = storage
             .join("subsonic")
             .join("users")
-            .join(format!("{}.json", hex::encode(blake3::hash(b"music:bob-id-1").as_bytes())));
+            .join(format!("{}.db", hex::encode(blake3::hash(b"music:bob-id-1").as_bytes())));
         assert!(!bob_file.exists(), "the API delete simulation removed bob state file");
         // Stale state of an earlier account with Carol's name sits on disk.
         let carol_file = storage
             .join("subsonic")
             .join("users")
-            .join(format!("{}.json", hex::encode(blake3::hash(b"carol").as_bytes())));
+            .join(format!("{}.db", hex::encode(blake3::hash(b"carol").as_bytes())));
         if let Some(parent) = carol_file.parent() {
             std::fs::create_dir_all(parent)?;
         }
@@ -1105,11 +1105,11 @@ mod tests {
             }),
             ..crate::api::model::UserStateData::default()
         };
-        std::fs::write(&carol_file, serde_json::to_vec(&stale_carol)?)?;
+        crate::api::model::write_state_db_for_test(&carol_file, &stale_carol);
         let alice_file = storage
             .join("subsonic")
             .join("users")
-            .join(format!("{}.json", hex::encode(blake3::hash(b"music:alice-id-1").as_bytes())));
+            .join(format!("{}.db", hex::encode(blake3::hash(b"music:alice-id-1").as_bytes())));
         assert!(alice_file.exists(), "alice state file written");
 
         // Alice leaves the file, Bob stays with a new password, Carol arrives.
@@ -1197,7 +1197,7 @@ mod tests {
         storage
             .join("subsonic")
             .join("users")
-            .join(format!("{}.json", hex::encode(blake3::hash(key.as_bytes()).as_bytes())))
+            .join(format!("{}.db", hex::encode(blake3::hash(key.as_bytes()).as_bytes())))
     }
 
     fn write_stale_state(path: &Path, username: &str) -> Result<(), Box<dyn std::error::Error>> {
@@ -1211,7 +1211,7 @@ mod tests {
             listenbrainz_token: Some("lb-old".to_string()),
             ..crate::api::model::UserStateData::default()
         };
-        std::fs::write(path, serde_json::to_vec(&stale)?)?;
+        crate::api::model::write_state_db_for_test(path, &stale);
         Ok(())
     }
 

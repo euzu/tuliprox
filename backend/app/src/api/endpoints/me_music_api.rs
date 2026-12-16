@@ -1619,6 +1619,8 @@ async fn save_spotify_playlist(
             }
             ensure_playlist_room(data.playlists.len())?;
             ensure_playlist_entries(entries.len())?;
+            let order = data.next_playlist_order;
+            data.next_playlist_order = data.next_playlist_order.saturating_add(1);
             let playlist = PlaylistData {
                 id: format!("pl-{}", uuid::Uuid::new_v4()),
                 name: name.clone(),
@@ -1628,6 +1630,7 @@ async fn save_spotify_playlist(
                 changed_ms: now,
                 entries: entries.clone(),
                 source_url: Some(source_url.clone()),
+                order,
             };
             data.playlists.push(playlist.clone());
             Ok(playlist)
@@ -2761,6 +2764,7 @@ mod tests {
                     changed_ms: 2_000,
                     entries: vec![abbey_one.clone(), other.clone(), zulu.clone()],
                     source_url: None,
+                    order: 0,
                 });
                 data.playlists.push(PlaylistData {
                     id: "pl-alice-public".to_string(),
@@ -2771,7 +2775,9 @@ mod tests {
                     changed_ms: 4_000,
                     entries: vec![alpha.clone()],
                     source_url: None,
+                    order: 1,
                 });
+                data.next_playlist_order = 2;
                 Ok(())
             })
             .await
@@ -2788,6 +2794,7 @@ mod tests {
                     changed_ms: 6_000,
                     entries: vec![other_kept.clone(), abbey_one_kept],
                     source_url: None,
+                    order: 0,
                 });
                 data.playlists.push(PlaylistData {
                     id: "pl-private".to_string(),
@@ -2798,7 +2805,9 @@ mod tests {
                     changed_ms: 8_000,
                     entries: vec![other_kept],
                     source_url: None,
+                    order: 1,
                 });
+                data.next_playlist_order = 2;
                 Ok(())
             })
             .await
