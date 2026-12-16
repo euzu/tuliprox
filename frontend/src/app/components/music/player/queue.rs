@@ -387,6 +387,10 @@ pub fn format_track_time(secs: f64) -> String {
 /// window holds the current page plus one page on either side
 /// and loads more pages on scroll.
 pub const QUEUE_WINDOW_PAGE: usize = 100;
+/// Largest span of the panel browse range: three pages around
+/// the viewport. Scrolling on slides the range instead of
+/// widening it, so the loaded window stays bounded.
+pub const MAX_BROWSE_SPAN: usize = QUEUE_WINDOW_PAGE * 3;
 
 /// Entries from a loaded window edge at which the next page
 /// prefetches, so playback never runs out of loaded entries.
@@ -576,18 +580,6 @@ impl MusicQueue {
         by_id
     }
 
-    fn key_for_entry_id(&mut self, entry_id: u64) -> u64 {
-        if let Some(entry) = self.entries.iter().find(|entry| entry.entry_id == entry_id) {
-            return entry.local_key;
-        }
-        if let Some(local_key) =
-            self.resolved_ids.iter().find(|(_, known)| **known == entry_id).map(|(local_key, _)| *local_key)
-        {
-            return local_key;
-        }
-        self.fresh_local_key()
-    }
-
     /// Drops loaded rows past the server total.
     fn clamp_to_total(&mut self) {
         let keep = self.total.saturating_sub(self.window_offset).min(self.entries.len());
@@ -658,9 +650,21 @@ impl MusicQueue {
 
     /// The server entry id of the current entry, once known.
     #[must_use]
-    #[allow(dead_code)]
     pub fn current_entry_id(&self) -> Option<u64> {
         self.current_local_key.and_then(|key| self.entry_id_for_local_key(key))
+    }
+
+    /// Selects the loaded entry with one server entry id, for
+    /// keeping a local selection across a reconciled page.
+    /// Returns false without a change while no loaded entry
+    /// carries the id.
+    pub fn select_entry_id(&mut self, entry_id: u64) -> bool {
+        if entry_id == 0 {
+            return false;
+        }
+        let Some(entry) = self.entries.iter().find(|entry| entry.entry_id == entry_id) else { return false };
+        self.current_local_key = Some(entry.local_key);
+        true
     }
 
     #[must_use]
@@ -966,14 +970,38 @@ impl MusicQueue {
     /// row remaps (temp key, row key) for rows that changed,
     /// so a pending position save can follow its entry.
     pub fn apply_created_ids(&mut self, local_keys: &[u64], created_entry_ids: &[u64]) -> Vec<(u64, u64)> {
+        // One map pass over the window and the remembered ids
+        // serves every created id; a scan per id is quadratic
+        // on a batch that appends a whole source.
+        let mut key_by_entry: HashMap<u64, u64> = HashMap::new();
+        for entry in &self.entries {
+            if entry.entry_id > 0 {
+                key_by_entry.entry(entry.entry_id).or_insert(entry.local_key);
+            }
+        }
+        for (local_key, entry_id) in &self.resolved_ids {
+            key_by_entry.entry(*entry_id).or_insert(*local_key);
+        }
+        let mut index_by_local: HashMap<u64, usize> = HashMap::with_capacity(self.entries.len());
+        for (index, entry) in self.entries.iter().enumerate() {
+            index_by_local.entry(entry.local_key).or_insert(index);
+        }
         let mut remaps: Vec<(u64, u64)> = Vec::new();
         for (local_key, entry_id) in local_keys.iter().zip(created_entry_ids.iter()) {
-            let key = self.key_for_entry_id(*entry_id);
+            let key = if let Some(key) = key_by_entry.get(entry_id) {
+                *key
+            } else {
+                let key = self.fresh_local_key();
+                key_by_entry.insert(*entry_id, key);
+                key
+            };
             self.resolved_ids.insert(*local_key, *entry_id);
             self.resolved_ids.insert(key, *entry_id);
-            if let Some(entry) = self.entries.iter_mut().find(|entry| entry.local_key == *local_key) {
+            if let Some(index) = index_by_local.remove(local_key) {
+                let entry = &mut self.entries[index];
                 entry.local_key = key;
                 entry.entry_id = *entry_id;
+                index_by_local.insert(key, index);
                 if key != *local_key {
                     remaps.push((*local_key, key));
                 }
@@ -1047,31 +1075,29 @@ impl MusicQueue {
     }
 
     /// Like `merge_extend`, and keeps the joined tail as part
-    /// of the panel browse range.
+    /// of the panel browse range. The range slides with the
+    /// viewport: its span never exceeds [`MAX_BROWSE_SPAN`].
     pub fn merge_extend_down(&mut self, page: &MusicQueuePageDto) -> bool {
         if !self.union_page(page) {
             return false;
         }
         let hi = self.window_end();
-        self.browse = Some(match self.browse {
-            Some((lo, old_hi)) => (lo, old_hi.max(hi)),
-            None => (self.window_offset, hi),
-        });
+        let lo = (hi.saturating_sub(MAX_BROWSE_SPAN)).max(self.window_offset);
+        self.browse = Some((lo, hi));
         self.trim_window();
         true
     }
 
     /// Like `merge_extend`, and keeps the joined head as part
-    /// of the panel browse range.
+    /// of the panel browse range. The range slides with the
+    /// viewport: its span never exceeds [`MAX_BROWSE_SPAN`].
     pub fn merge_extend_up(&mut self, page: &MusicQueuePageDto) -> bool {
         if !self.union_page(page) {
             return false;
         }
         let lo = self.window_offset;
-        self.browse = Some(match self.browse {
-            Some((old_lo, hi)) => (old_lo.min(lo), hi),
-            None => (lo, self.window_end()),
-        });
+        let hi = (lo + MAX_BROWSE_SPAN).min(self.window_end());
+        self.browse = Some((lo, hi));
         self.trim_window();
         true
     }
@@ -1088,34 +1114,46 @@ impl MusicQueue {
             return false;
         }
         let by_id = self.key_by_entry_id();
-        let union_start = win_start.min(page_start);
-        let union_end = win_end.max(page_end);
-        let mut merged: Vec<Option<QueuedTrack>> = vec![None; union_end - union_start];
-        for (index, entry) in self.entries.iter().enumerate() {
-            if let Some(slot) = merged.get_mut(win_start - union_start + index) {
-                *slot = Some(entry.clone());
-            }
-        }
+        // Overlapping rows update in place and only the page
+        // rows before or after the window enter the vec, so an
+        // append never reclones the rows already loaded.
+        let mut head: Vec<QueuedTrack> = Vec::new();
+        let mut tail: Vec<QueuedTrack> = Vec::new();
+        let mut page_keys: Vec<(u64, u64)> = Vec::with_capacity(page.entries.len());
         for (index, queued) in page.entries.iter().enumerate() {
-            let at = page_start - union_start + index;
-            let slot_key = merged
-                .get(at)
-                .and_then(|slot| slot.as_ref())
-                .filter(|entry| entry.entry_id == queued.entry_id)
-                .map(|entry| entry.local_key);
+            let position = page_start + index;
+            let slot_key = if position >= win_start {
+                match self.entries.get(position - win_start) {
+                    Some(entry) if entry.entry_id == queued.entry_id => Some(entry.local_key),
+                    _ => None,
+                }
+            } else {
+                None
+            };
             let local_key = by_id.get(&queued.entry_id).copied().or(slot_key).unwrap_or_else(|| self.fresh_local_key());
-            if let Some(slot) = merged.get_mut(at) {
-                *slot = Some(QueuedTrack { entry_id: queued.entry_id, local_key, track: queued.track.clone() });
+            page_keys.push((local_key, queued.entry_id));
+            if position < win_start {
+                head.push(QueuedTrack { entry_id: queued.entry_id, local_key, track: queued.track.clone() });
+            } else if let Some(entry) = self.entries.get_mut(position - win_start) {
+                entry.entry_id = queued.entry_id;
+                entry.local_key = local_key;
+                entry.track = queued.track.clone();
+            } else {
+                tail.push(QueuedTrack { entry_id: queued.entry_id, local_key, track: queued.track.clone() });
             }
         }
-        let Some(joined) = merged.into_iter().collect::<Option<Vec<QueuedTrack>>>() else { return false };
-        self.entries = joined;
-        self.window_offset = union_start;
+        if !head.is_empty() {
+            let mut merged = head;
+            merged.extend(std::mem::take(&mut self.entries));
+            self.entries = merged;
+            self.window_offset = page_start;
+        }
+        self.entries.extend(tail);
         self.reconcile_position_version(page.position_version);
         self.total = page.total;
-        for entry in &self.entries {
-            if entry.entry_id > 0 {
-                self.resolved_ids.insert(entry.local_key, entry.entry_id);
+        for (local_key, entry_id) in page_keys {
+            if entry_id > 0 {
+                self.resolved_ids.insert(local_key, entry_id);
             }
         }
         if self.current_local_key.is_none_or(|key| !self.entries.iter().any(|entry| entry.local_key == key)) {
@@ -2243,5 +2281,57 @@ mod tests {
         assert_eq!(queue.server_position_version(), Some(7), "an extending page never lowers it either");
         queue.set_position_version(6);
         assert_eq!(queue.server_position_version(), Some(7), "a stale setter call never lowers it");
+    }
+
+    #[test]
+    fn select_entry_id_moves_the_selection_only_to_a_loaded_entry() {
+        let mut queue = MusicQueue::restore_window(&numbered_page(0, 3, 3, 1, 2));
+        assert_eq!(queue.current_entry_id(), Some(2));
+        assert!(queue.select_entry_id(3), "a loaded entry takes the selection");
+        assert_eq!(queue.current_index(), Some(2));
+        assert_eq!(queue.current_entry_id(), Some(3));
+        assert!(!queue.select_entry_id(99), "an entry outside the window changes nothing");
+        assert_eq!(queue.current_entry_id(), Some(3));
+        assert!(queue.select_entry_id(1));
+        assert_eq!(queue.current_index(), Some(0));
+        assert_eq!(queue.current_entry_id(), Some(1));
+    }
+
+    #[test]
+    fn browse_range_slides_and_drops_rows_behind_the_viewport() {
+        let mut queue = MusicQueue::restore_window(&numbered_page(0, 100, 1000, 1, 1));
+        assert!(queue.merge_extend_down(&numbered_page(100, 100, 1000, 1, 1)));
+        assert!(queue.merge_extend_down(&numbered_page(200, 100, 1000, 1, 1)));
+        assert_eq!(queue.entries().len(), 300, "three pages stay loaded at the cap");
+        assert_eq!(queue.window_offset(), 0);
+        assert_eq!(queue.jump_to(299), Some(299), "the viewport follows the tail");
+        assert!(queue.merge_extend_down(&numbered_page(300, 100, 1000, 1, 1)));
+        assert_eq!(queue.window_offset(), 100, "the slid browse range drops the rows behind it");
+        assert_eq!(queue.entries().len(), 300, "the loaded span stays at three pages");
+        assert_eq!(queue.current_index(), Some(199));
+        assert_eq!(queue.entries()[0].track.id, "t101");
+        assert_eq!(queue.entries()[299].track.id, "t400");
+    }
+
+    #[test]
+    fn created_ids_map_every_temporary_key_in_one_pass() {
+        let mut queue = queue_with(&["a", "b"], 0);
+        queue.drain_pending_edits();
+        for index in 0..50u64 {
+            assert_eq!(queue.add_to_queue(track(&format!("c{index}"))), Some((2 + index) as usize));
+        }
+        let temp_keys: Vec<u64> = queue.entries()[2..].iter().map(|entry| entry.local_key).collect();
+        let created: Vec<u64> = (100..150).collect();
+        let remaps = queue.apply_created_ids(&temp_keys, &created);
+        assert_eq!(remaps.len(), 50, "every created row remaps");
+        for (index, entry) in queue.entries()[2..].iter().enumerate() {
+            assert_eq!(entry.entry_id, 100 + index as u64, "row {index} takes its server id");
+            assert_eq!(
+                queue.entry_id_for_local_key(temp_keys[index]),
+                Some(100 + index as u64),
+                "temp key {index} still resolves"
+            );
+        }
+        assert_eq!(queue.current_entry_id(), None, "the unacknowledged head keeps no server id");
     }
 }

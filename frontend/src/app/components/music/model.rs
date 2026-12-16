@@ -374,9 +374,11 @@ pub fn paged_rows<T: Clone>(existing: &[T], page: Vec<T>, offset: usize) -> Vec<
 
 /// How one fetched playlist page joins the rows already held.
 /// Offset zero replaces them; a later page appends only when it
-/// carries the revision of the held rows. Any other later page
-/// restarts from offset zero, so positional edits never bind a
-/// new revision to rows of the old one.
+/// carries both revisions of the held rows: the playlist
+/// revision and the catalog view revision its visible positions
+/// were read against. Any other later page restarts from offset
+/// zero, so positional edits never bind a new revision pair to
+/// rows of the old one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PlaylistPageAction {
     Replace,
@@ -384,12 +386,17 @@ pub enum PlaylistPageAction {
     Restart,
 }
 
-pub fn playlist_page_action(held_revision: Option<u64>, page_revision: u64, offset: usize) -> PlaylistPageAction {
+pub fn playlist_page_action(
+    held_revisions: Option<(u64, i64)>,
+    page_revision: u64,
+    page_view_revision: i64,
+    offset: usize,
+) -> PlaylistPageAction {
     if offset == 0 {
         return PlaylistPageAction::Replace;
     }
-    match held_revision {
-        Some(held) if held == page_revision => PlaylistPageAction::Append,
+    match held_revisions {
+        Some(held) if held == (page_revision, page_view_revision) => PlaylistPageAction::Append,
         _ => PlaylistPageAction::Restart,
     }
 }
@@ -408,6 +415,13 @@ pub fn playlist_retry_action(prefix_target: Option<usize>) -> PlaylistRetry {
         Some(count) => PlaylistRetry::ReloadPrefix(count),
         None => PlaylistRetry::LoadNextPage,
     }
+}
+
+/// Whether ordinary paging waits behind a failed prefix reload:
+/// while its retry is pending, the next page would append to
+/// rows the reload replaces, so only the retry may load.
+pub fn playlist_paging_blocked(page_failed: bool, prefix_target: Option<usize>) -> bool {
+    page_failed && prefix_target.is_some()
 }
 
 /// The revision one playlist carries in a playlist list, for

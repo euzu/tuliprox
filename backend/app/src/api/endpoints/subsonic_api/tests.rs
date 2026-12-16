@@ -2619,6 +2619,77 @@ async fn now_playing_rows_land_before_the_connection_load_in_report_order() {
 }
 
 #[tokio::test]
+async fn now_playing_same_client_report_superseded_during_cold_load_never_forwards() {
+    let dir = tempfile::TempDir::new().expect("temp dir");
+    let (state, fixture) = state_with_fixture_in(Some(dir.path()));
+    let auth = auth_query("alice", "musicpass");
+    let alpha = fixture.track_id("Alpha Song");
+    let beta = fixture.track_id("Beta Song");
+    let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+    state.subsonic_users.set_scrobble_hook(Some(Arc::new(RecordedScrobbles { events: Arc::clone(&events) })));
+    let hold = state.subsonic_users.arm_test_hold("music:alice-id", crate::api::model::TestGatePoint::Load);
+
+    let first_state = Arc::clone(&state);
+    let first_alpha = alpha.clone();
+    let first_auth = auth.clone();
+    let first = tokio::spawn(async move {
+        call(
+            &first_state,
+            Method::GET,
+            &format!("/rest/scrobble?f=json&id={first_alpha}&submission=false&c=PhoneApp&{first_auth}"),
+            None,
+        )
+        .await
+    });
+    for _ in 0..1000 {
+        if hold.entered_count() >= 1 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+    }
+    assert_eq!(hold.entered_count(), 1, "the first report reached the connection load");
+    let second_state = Arc::clone(&state);
+    let second_beta = beta.clone();
+    let second_auth = auth.clone();
+    let second = tokio::spawn(async move {
+        call(
+            &second_state,
+            Method::GET,
+            &format!("/rest/scrobble?f=json&id={second_beta}&submission=false&c=PhoneApp&{second_auth}"),
+            None,
+        )
+        .await
+    });
+    for _ in 0..1000 {
+        if hold.entered_count() >= 2 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+    }
+    assert_eq!(hold.entered_count(), 2, "the second report reached the connection load");
+    let rows: Vec<String> =
+        state.subsonic_users.now_playing_entries().iter().map(|entry| entry.track_id.clone()).collect();
+    assert_eq!(rows, vec![beta.clone()], "the second report replaced the row for this client");
+
+    hold.release();
+    let (first_status, first_body) = tokio::time::timeout(std::time::Duration::from_secs(10), first)
+        .await
+        .expect("first report finishes")
+        .expect("first task");
+    assert_eq!(first_status, StatusCode::OK, "{first_body}");
+    let (second_status, second_body) = tokio::time::timeout(std::time::Duration::from_secs(10), second)
+        .await
+        .expect("second report finishes")
+        .expect("second task");
+    assert_eq!(second_status, StatusCode::OK, "{second_body}");
+
+    let recorded = events.lock().expect("hook lock").clone();
+    assert_eq!(recorded.len(), 1, "only the current report forwards: {recorded:?}");
+    assert!(!recorded[0].submission);
+    assert_eq!(recorded[0].track_id, beta, "the provider keeps the newer report, not the parked one");
+}
+
+#[tokio::test]
 async fn scrobble_submission_appends_recent_plays_and_now_playing_does_not() {
     let dir = tempfile::TempDir::new().expect("temp dir");
     let (state, fixture) = state_with_fixture_in(Some(dir.path()));
@@ -3081,7 +3152,7 @@ async fn get_playlists_disk_pass_skips_owner_loaded_mid_call() {
                 data.username = owner.to_string();
                 let order = data.next_playlist_order;
                 data.next_playlist_order = data.next_playlist_order.saturating_add(1);
-                data.playlists.push(crate::api::model::PlaylistData {
+                data.upsert_playlist(crate::api::model::PlaylistData {
                     id: id.to_string(),
                     name: name.to_string(),
                     comment: None,
@@ -3355,6 +3426,7 @@ fn now_playing_expiry_boundaries() {
         started_ms: 1_000_000,
         expires_at_ms: 1_240_000,
         epoch: 0,
+        report_seq: 0,
     };
     // 180 seconds of track plus 60 seconds grace.
     assert!(super::user::now_playing_live(&entry, Some(180), 1_000_000 + 239_999));
@@ -3718,6 +3790,7 @@ async fn listings_show_only_configured_accounts() {
         started_ms: 1_000_000,
         expires_at_ms: 4_000_000_000_000,
         epoch: state.subsonic_users.epoch("music:ghost-id"),
+        report_seq: 0,
     });
     assert_eq!(state.subsonic_users.now_playing_entries().len(), 1, "ghost entry lands while configured");
     state.subsonic_users.seed_accounts_for_test(&[("alice", Some("alice-id")), ("bob", Some("bob-id"))]);

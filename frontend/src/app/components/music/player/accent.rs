@@ -1,4 +1,4 @@
-use std::rc::Rc;
+use std::{cell::RefCell, rc::Rc};
 use wasm_bindgen::{closure::Closure, JsCast};
 use web_sys::{window, HtmlCanvasElement, HtmlElement, HtmlImageElement};
 
@@ -123,21 +123,35 @@ pub fn load_accent_color(url: &str, dark_theme: bool, on_done: AccentCallback) {
         return;
     };
     image.set_cross_origin(Some("anonymous"));
+    // The closures live in one holder the handlers clear as
+    // they run: after load or error the image holds no handler
+    // and the holder drops both closures instead of leaking
+    // one pair per cover change.
+    type LoadClosures = (Closure<dyn FnMut()>, Closure<dyn FnMut()>);
+    let holder: Rc<RefCell<Option<LoadClosures>>> = Rc::new(RefCell::new(None));
     let on_done_load = on_done.clone();
     let load_image = image.clone();
+    let holder_load = holder.clone();
     let onload = Closure::wrap(Box::new(move || {
-        on_done_load(sample_image_color(&load_image).map(|rgb| clamp_accent_lightness(rgb, dark_theme)));
+        let color = sample_image_color(&load_image).map(|rgb| clamp_accent_lightness(rgb, dark_theme));
+        load_image.set_onload(None);
+        load_image.set_onerror(None);
+        let _pending = holder_load.borrow_mut().take();
+        on_done_load(color);
     }) as Box<dyn FnMut()>);
     let on_done_error = on_done.clone();
-    let onerror = Closure::wrap(Box::new(move || on_done_error(None)) as Box<dyn FnMut()>);
+    let error_image = image.clone();
+    let holder_error = holder.clone();
+    let onerror = Closure::wrap(Box::new(move || {
+        error_image.set_onload(None);
+        error_image.set_onerror(None);
+        let _pending = holder_error.borrow_mut().take();
+        on_done_error(None);
+    }) as Box<dyn FnMut()>);
     image.set_onload(Some(onload.as_ref().unchecked_ref()));
     image.set_onerror(Some(onerror.as_ref().unchecked_ref()));
+    *holder.borrow_mut() = Some((onload, onerror));
     image.set_src(url);
-    // The image keeps the closures alive through the load; the
-    // handlers run once, so forgetting them here is the one leak
-    // per cover change and dies with the page.
-    onload.forget();
-    onerror.forget();
 }
 
 fn sample_image_color(image: &HtmlImageElement) -> Option<(u8, u8, u8)> {

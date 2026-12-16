@@ -155,8 +155,7 @@ async fn put_listenbrainz(
     let saved = state
         .subsonic_users
         .update_if_epoch(&key, epoch, |data| {
-            if data.listenbrainz_token != token {
-                data.listenbrainz_token.clone_from(&token);
+            if data.set_listenbrainz_token(token.clone()) {
                 data.bump_listenbrainz_connection();
             }
             Ok((data.listenbrainz_token.is_some(), data.lastfm.as_ref().map(|session| session.username.clone())))
@@ -366,7 +365,7 @@ async fn lastfm_callback_with_base(state: &AppState, token: &str, base: &str) ->
             if data.lastfm_auth_attempt != pending.attempt {
                 return Err(crate::api::model::UserStateError::Stale);
             }
-            data.lastfm = Some(LastFmSessionData { session_key: session_key.clone(), username: stored_username });
+            data.set_lastfm(Some(LastFmSessionData { session_key: session_key.clone(), username: stored_username }));
             data.bump_lastfm_connection();
             Ok(())
         })
@@ -471,7 +470,7 @@ async fn delete_lastfm(
     let cleared = state
         .subsonic_users
         .update_if_epoch(&key, epoch, |data| {
-            data.lastfm = None;
+            data.set_lastfm(None);
             data.bump_lastfm_connection();
             data.lastfm_auth_attempt = attempt;
             Ok((data.listenbrainz_token.is_some(), data.lastfm.as_ref().map(|session| session.username.clone())))
@@ -645,9 +644,11 @@ mod tests {
         state
             .subsonic_users
             .update("music:alice-id", |data| {
-                data.listenbrainz_token = Some("lb-secret-token".to_string());
-                data.lastfm =
-                    Some(LastFmSessionData { session_key: "lf-secret-key".to_string(), username: "lfuser".into() });
+                data.set_listenbrainz_token(Some("lb-secret-token".to_string()));
+                data.set_lastfm(Some(LastFmSessionData {
+                    session_key: "lf-secret-key".to_string(),
+                    username: "lfuser".into(),
+                }));
                 Ok(())
             })
             .await

@@ -92,10 +92,10 @@ pub fn MusicPlayerBar() -> Html {
         let context = context.clone();
         Callback::from(move |_: (String, MouseEvent)| context.set_now_playing_open(true))
     };
-    let close_now_playing = {
-        let context = context.clone();
-        Callback::from(move |()| context.set_now_playing_open(false))
-    };
+    // Memoized so the now playing props stay equal across bar
+    // re-renders and the view does not render twice per tick.
+    let close_context = context.clone();
+    let close_now_playing = use_callback((), move |(), ()| close_context.set_now_playing_open(false));
 
     let open_label = translate.t("LABEL.MUSIC_OPEN_NOW_PLAYING");
     let star_label = translate.t(if track.starred { "LABEL.MUSIC_UNSTAR" } else { "LABEL.MUSIC_STAR" });

@@ -4505,7 +4505,7 @@ mod tests {
         app_state
             .subsonic_users
             .update("music:bob-id", |data| {
-                data.starred.insert("song-1".to_string(), 100);
+                data.set_starred("song-1".to_string(), 100);
                 Ok(())
             })
             .await?;

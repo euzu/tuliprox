@@ -4,8 +4,8 @@ use super::{
     menus::{play_source, reconcile_star_overrides_at, use_star_overrides, MusicStarButton, TextInputDialog},
     model::{
         format_duration_secs, group_tracks_by_disc, mosaic_cover_urls, paged_rows, playlist_page_action,
-        playlist_retry_action, spans_multiple_discs, PlaylistPageAction, PlaylistRetry, SearchGuard, COVER_SIZE_CARD,
-        COVER_SIZE_LARGE, COVER_SIZE_SMALL, LIBRARY_PAGE_LIMIT,
+        playlist_paging_blocked, playlist_retry_action, spans_multiple_discs, PlaylistPageAction, PlaylistRetry,
+        SearchGuard, COVER_SIZE_CARD, COVER_SIZE_LARGE, COVER_SIZE_SMALL, LIBRARY_PAGE_LIMIT,
     },
     music_tab::MusicPageProps,
     spotify_import::SpotifyImportDialog,
@@ -595,8 +595,15 @@ pub fn PlaylistPage(props: &PlaylistPageProps) -> Html {
                             detail.set(Some((playlist_id, dto)));
                         } else {
                             let loaded_now = (*detail).clone().filter(|(id, _)| id == &playlist_id);
-                            let held_revision = loaded_now.as_ref().map(|(_, current)| current.playlist.revision);
-                            match playlist_page_action(held_revision, dto.playlist.revision, offset) {
+                            let held_revisions = loaded_now
+                                .as_ref()
+                                .map(|(_, current)| (current.playlist.revision, current.playlist.view_revision));
+                            match playlist_page_action(
+                                held_revisions,
+                                dto.playlist.revision,
+                                dto.playlist.view_revision,
+                                offset,
+                            ) {
                                 PlaylistPageAction::Append => {
                                     let Some((_, current)) = loaded_now else { return };
                                     let items = paged_rows(&current.items, dto.items.clone(), offset);
@@ -610,7 +617,7 @@ pub fn PlaylistPage(props: &PlaylistPageProps) -> Html {
                                     )));
                                 }
                                 PlaylistPageAction::Restart => {
-                                    // The page carries a newer revision than
+                                    // The page carries newer revisions than
                                     // the held rows: discard the held rows
                                     // and restart from offset zero before
                                     // any positional edit can bind to them.
@@ -672,7 +679,7 @@ pub fn PlaylistPage(props: &PlaylistPageProps) -> Html {
                 let mut items: Vec<MusicTrackDto> = Vec::new();
                 let mut header: Option<MusicPlaylistDto>;
                 let mut total: usize;
-                let mut revision: Option<u64> = None;
+                let mut revisions: Option<(u64, i64)> = None;
                 let mut offset = 0usize;
                 loop {
                     if !generation.borrow().is_current(gen) {
@@ -683,17 +690,18 @@ pub fn PlaylistPage(props: &PlaylistPageProps) -> Html {
                         return;
                     }
                     if let Ok(Some(dto)) = result {
-                        if playlist_page_action(revision, dto.playlist.revision, offset) == PlaylistPageAction::Restart
+                        if playlist_page_action(revisions, dto.playlist.revision, dto.playlist.view_revision, offset)
+                            == PlaylistPageAction::Restart
                         {
                             // Every accumulated page shares one
-                            // revision: a page of another revision
+                            // revision pair: a page of another pair
                             // restarts the reload from offset zero.
                             items.clear();
-                            revision = Some(dto.playlist.revision);
+                            revisions = Some((dto.playlist.revision, dto.playlist.view_revision));
                             offset = 0;
                             continue;
                         }
-                        revision = Some(dto.playlist.revision);
+                        revisions = Some((dto.playlist.revision, dto.playlist.view_revision));
                         total = dto.total;
                         header = Some(dto.playlist.clone());
                         let page_len = dto.items.len();
@@ -761,9 +769,11 @@ pub fn PlaylistPage(props: &PlaylistPageProps) -> Html {
         let detail = detail.clone();
         let loading_more = loading_more.clone();
         let busy = busy.clone();
+        let page_failed = page_failed.clone();
+        let prefix_target = prefix_target.clone();
         let playlist_id = playlist.id.clone();
         Rc::new(move || {
-            if *loading_more || *busy {
+            if *loading_more || *busy || playlist_paging_blocked(*page_failed, *prefix_target) {
                 return;
             }
             let loaded_now = (*detail).clone().filter(|(id, _)| id == &playlist_id);
@@ -830,6 +840,7 @@ pub fn PlaylistPage(props: &PlaylistPageProps) -> Html {
         let renaming = renaming.clone();
         let playlist_id = playlist.id.clone();
         let revision = playlist.revision;
+        let view_revision = playlist.view_revision;
         let loaded_count = loaded.items.len();
         Callback::from(move |name: String| {
             renaming.set(false);
@@ -843,6 +854,7 @@ pub fn PlaylistPage(props: &PlaylistPageProps) -> Html {
             spawn_local(async move {
                 let body = MusicPlaylistOpsRequestDto {
                     revision: Some(revision),
+                    view_revision: Some(view_revision),
                     ops: vec![MusicPlaylistOp::Rename { name }],
                 };
                 match service.post_playlist_ops(&playlist_id, &body).await {
@@ -871,6 +883,7 @@ pub fn PlaylistPage(props: &PlaylistPageProps) -> Html {
         let playlist_id = playlist.id.clone();
         let next_public = !playlist.public;
         let revision = playlist.revision;
+        let view_revision = playlist.view_revision;
         let loaded_count = loaded.items.len();
         Callback::from(move |_: String| {
             if *busy {
@@ -888,6 +901,7 @@ pub fn PlaylistPage(props: &PlaylistPageProps) -> Html {
             spawn_local(async move {
                 let body = MusicPlaylistOpsRequestDto {
                     revision: Some(revision),
+                    view_revision: Some(view_revision),
                     ops: vec![MusicPlaylistOp::SetPublic { public: next_public }],
                 };
                 match service.post_playlist_ops(&playlist_id, &body).await {
@@ -962,6 +976,7 @@ pub fn PlaylistPage(props: &PlaylistPageProps) -> Html {
         let busy = busy.clone();
         let playlist_id = playlist.id.clone();
         let revision = playlist.revision;
+        let view_revision = playlist.view_revision;
         let loaded_count = loaded.items.len();
         Some(Callback::from(move |(_track, position): (MusicTrackDto, usize)| {
             if *busy {
@@ -984,16 +999,19 @@ pub fn PlaylistPage(props: &PlaylistPageProps) -> Html {
                 // version the row came from.
                 let body = MusicPlaylistOpsRequestDto {
                     revision: Some(revision),
+                    view_revision: Some(view_revision),
                     ops: vec![MusicPlaylistOp::RemoveAt { positions: vec![position] }],
                 };
                 match service.post_playlist_ops(&playlist_id, &body).await {
                     Ok(Some(header)) => {
+                        // The local rows already match the answer:
+                        // the removed row leaves and the header
+                        // carries the new revisions, so the next
+                        // page loads at the shortened length with
+                        // no prefix reload. Only a conflict
+                        // reloads the prefix.
                         toastr.success(translate.t("LABEL.MUSIC_BROWSE_REMOVED_FROM_PLAYLIST"));
                         apply_header(header, Some(position));
-                        // The removal shifts every later offset, so
-                        // the loaded prefix reloads before paging
-                        // continues.
-                        reload_prefix(loaded_count);
                     }
                     Err(crate::error::Error::Conflict(_)) => {
                         toastr.error(translate.t("LABEL.MUSIC_BROWSE_PLAYLIST_FAILED"));
@@ -1141,15 +1159,15 @@ pub fn PlaylistPage(props: &PlaylistPageProps) -> Html {
                     on_open_artist={Some(nav.on_open_artist.clone())}
                     on_remove={on_remove}
                 />
-                if *page_failed {
-                    <div class="tp__music-tab__dialog-hint">
-                        <p>{ translate.t("LABEL.MUSIC_LOAD_FAILED") }</p>
-                        <TextButton name="playlist-page-retry" icon="Refresh" class="secondary" title={translate.t("LABEL.RETRY")} onclick={on_retry_page} />
-                    </div>
-                }
                 if has_more {
                     <InfiniteScrollTrigger on_reached={on_reached.clone()} />
                 }
+            }
+            if *page_failed {
+                <div class="tp__music-tab__dialog-hint">
+                    <p>{ translate.t("LABEL.MUSIC_LOAD_FAILED") }</p>
+                    <TextButton name="playlist-page-retry" icon="Refresh" class="secondary" title={translate.t("LABEL.RETRY")} onclick={on_retry_page} />
+                </div>
             }
             { rename_dialog }
             { reimport_dialog }

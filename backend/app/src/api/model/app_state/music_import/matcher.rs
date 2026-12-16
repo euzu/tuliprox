@@ -5,7 +5,7 @@
 //! artists last.
 
 use super::spotify::SpotifyTrack;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use unicode_normalization::{char::is_combining_mark, UnicodeNormalization};
 
 /// Minimum Jaro-Winkler similarity for a fuzzy title candidate.
@@ -48,12 +48,22 @@ struct IndexedTrack {
     norm_artist: String,
     norm_album_artist: String,
     duration_secs: Option<u64>,
+    title_chars: usize,
+    trigrams: Vec<(char, char, char)>,
 }
 
 /// Normalized title and artist index over a catalog snapshot.
 pub struct MatchIndex {
     by_title: HashMap<String, Vec<usize>>,
+    by_length: BTreeMap<usize, Vec<usize>>,
     entries: Vec<IndexedTrack>,
+}
+
+/// Trigrams of one normalized title, over chars.
+fn title_trigrams(title: &str) -> (usize, Vec<(char, char, char)>) {
+    let chars: Vec<char> = title.chars().collect();
+    let trigrams = chars.windows(3).map(|window| (window[0], window[1], window[2])).collect();
+    (chars.len(), trigrams)
 }
 
 impl MatchIndex {
@@ -62,20 +72,25 @@ impl MatchIndex {
     #[must_use]
     pub fn build(tracks: &[CatalogTrack]) -> Self {
         let mut by_title: HashMap<String, Vec<usize>> = HashMap::new();
+        let mut by_length: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
         let mut entries = Vec::with_capacity(tracks.len());
         for track in tracks {
             let position = entries.len();
             let norm_title = normalize_title(&track.title);
+            let (title_chars, trigrams) = title_trigrams(&norm_title);
             by_title.entry(norm_title.clone()).or_default().push(position);
+            by_length.entry(title_chars).or_default().push(position);
             entries.push(IndexedTrack {
                 id: track.id.clone(),
                 norm_title,
                 norm_artist: normalize_artist(&track.artist),
                 norm_album_artist: normalize_artist(&track.album_artist),
                 duration_secs: track.duration_secs.map(u64::from),
+                title_chars,
+                trigrams,
             });
         }
-        Self { by_title, entries }
+        Self { by_title, by_length, entries }
     }
 
     /// Finds the best catalog match for one imported track. Ties
@@ -102,17 +117,36 @@ impl MatchIndex {
             }
         }
         if best.is_none() {
-            for entry in &self.entries {
-                if entry.norm_title.is_empty() {
-                    continue;
-                }
-                let title_score = strsim::jaro_winkler(&norm_title, &entry.norm_title);
-                if title_score < TITLE_FUZZY_MIN {
-                    continue;
-                }
-                if let Some(artist_score) = artist_component(entry, &artists) {
-                    let score = total_score(title_score, artist_score, entry, spotify_secs);
-                    consider(&mut best, Match { id: entry.id.clone(), score });
+            // Prefilter before the quadratic similarity: a fuzzy
+            // hit needs a length ratio of at least 0.6 (the Jaro
+            // bound at the 0.92 gate), and long titles that share
+            // no trigram stay below the gate. Short titles skip
+            // the trigram test, where one swap can break every
+            // window of a short string.
+            let (query_chars, query_trigrams) = title_trigrams(&norm_title);
+            let query_set: HashSet<(char, char, char)> = query_trigrams.iter().copied().collect();
+            let low = (query_chars * 3).div_ceil(5);
+            let high = query_chars * 5 / 3;
+            for positions in self.by_length.range(low..=high).map(|(_, positions)| positions) {
+                for &position in positions {
+                    let entry = &self.entries[position];
+                    if entry.norm_title.is_empty() {
+                        continue;
+                    }
+                    if query_chars >= 8
+                        && entry.title_chars >= 8
+                        && !entry.trigrams.iter().any(|trigram| query_set.contains(trigram))
+                    {
+                        continue;
+                    }
+                    let title_score = strsim::jaro_winkler(&norm_title, &entry.norm_title);
+                    if title_score < TITLE_FUZZY_MIN {
+                        continue;
+                    }
+                    if let Some(artist_score) = artist_component(entry, &artists) {
+                        let score = total_score(title_score, artist_score, entry, spotify_secs);
+                        consider(&mut best, Match { id: entry.id.clone(), score });
+                    }
                 }
             }
         }
@@ -521,6 +555,44 @@ mod tests {
             matched_id(&remastered, &spotify("Song - Remastered 2011", &["Artist A"], Some(200_000))),
             Some("t2".to_string())
         );
+    }
+
+    #[test]
+    fn fuzzy_prefilter_keeps_every_gate_passing_mutation() {
+        for base in ["golden hour vibes", "silver lining tonight", "midnight city lights", "crimson"] {
+            let index = MatchIndex::build(&[catalog("only", base, "Test Artist", "Test Artist", Some(200))]);
+            let chars: Vec<char> = base.chars().collect();
+            let mut mutations: Vec<String> = Vec::new();
+            for at in 0..chars.len().saturating_sub(1) {
+                let mut swapped = chars.clone();
+                swapped.swap(at, at + 1);
+                mutations.push(swapped.iter().collect());
+            }
+            for at in 0..chars.len() {
+                let mut substituted = chars.clone();
+                substituted[at] = if substituted[at] == 'x' { 'z' } else { 'x' };
+                mutations.push(substituted.iter().collect());
+            }
+            for first in (0..chars.len().saturating_sub(3)).step_by(3) {
+                let mut twice = chars.clone();
+                twice.swap(first, first + 1);
+                twice.swap(first + 2, first + 3);
+                mutations.push(twice.iter().collect());
+            }
+            mutations.push("abcd".to_string());
+            for mutated in mutations {
+                let score = strsim::jaro_winkler(&normalize_title(&mutated), &normalize_title(base));
+                let found = matched_id(&index, &spotify(&mutated, &["Test Artist"], Some(200_000)));
+                if score >= TITLE_FUZZY_MIN {
+                    assert_eq!(found.as_deref(), Some("only"), "base {base:?} mutated {mutated:?} score {score}");
+                } else if mutated != base {
+                    assert_eq!(found, None, "base {base:?} mutated {mutated:?} score {score}");
+                }
+            }
+        }
+        let short = MatchIndex::build(&[catalog("short", "Abcd", "Test Artist", "Test Artist", Some(200))]);
+        assert!(strsim::jaro_winkler("acbd", "abcd") >= TITLE_FUZZY_MIN);
+        assert_eq!(matched_id(&short, &spotify("Acbd", &["Test Artist"], Some(200_000))), Some("short".to_string()));
     }
 
     #[test]

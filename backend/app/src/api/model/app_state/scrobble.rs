@@ -697,7 +697,7 @@ async fn clear_lastfm_session_if_matches(
     let result = users
         .update_if_epoch(key, epoch, |data| {
             if data.lastfm.as_ref().is_some_and(|session| session.session_key == used_session_key) {
-                data.lastfm = None;
+                data.set_lastfm(None);
                 data.bump_lastfm_connection();
             }
             Ok(())
@@ -1410,14 +1410,11 @@ mod tests {
         state
             .subsonic_users
             .update("music:alice-id", |data| {
-                let token = listenbrainz_token.map(str::to_string);
-                if data.listenbrainz_token != token {
-                    data.listenbrainz_token = token;
+                if data.set_listenbrainz_token(listenbrainz_token.map(str::to_string)) {
                     data.bump_listenbrainz_connection();
                 }
                 let session = lastfm.map(|(session_key, username)| LastFmSessionData { session_key, username });
-                if data.lastfm != session {
-                    data.lastfm = session;
+                if data.set_lastfm(session) {
                     data.bump_lastfm_connection();
                 }
                 Ok(())

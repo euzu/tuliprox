@@ -20,6 +20,26 @@ use std::rc::Rc;
 use wasm_bindgen::{closure::Closure, JsCast, JsValue};
 use yew::{platform::spawn_local, prelude::*};
 
+/// Whether any observer entry intersects the viewport. The
+/// observer also reports entries that left it, and those must
+/// not load a page.
+pub fn any_entry_intersecting(flags: &[bool]) -> bool { flags.iter().any(|flag| *flag) }
+
+/// The intersecting flags of one observer callback value.
+fn intersecting_flags(entries: &JsValue) -> Vec<bool> {
+    let Ok(array) = entries.clone().dyn_into::<js_sys::Array>() else { return Vec::new() };
+    let mut flags = Vec::with_capacity(array.length() as usize);
+    for index in 0..array.length() {
+        let entry = array.get(index);
+        let flag = js_sys::Reflect::get(&entry, &JsValue::from("isIntersecting"))
+            .ok()
+            .and_then(|value| value.as_bool())
+            .unwrap_or(false);
+        flags.push(flag);
+    }
+    flags
+}
+
 /// Marker element that loads the next page when it scrolls into view.
 #[derive(Properties, PartialEq)]
 pub struct InfiniteScrollTriggerProps {
@@ -47,8 +67,11 @@ pub fn InfiniteScrollTrigger(props: &InfiniteScrollTriggerProps) -> Html {
             let Some(element) = node_ref.cast::<web_sys::Element>() else {
                 return Box::new(|| ()) as Box<dyn FnOnce()>;
             };
-            let closure = Closure::wrap(Box::new(move |_: JsValue, _: JsValue| callback_ref.borrow().emit(()))
-                as Box<dyn FnMut(JsValue, JsValue)>);
+            let closure = Closure::wrap(Box::new(move |entries: JsValue, _: JsValue| {
+                if any_entry_intersecting(&intersecting_flags(&entries)) {
+                    callback_ref.borrow().emit(());
+                }
+            }) as Box<dyn FnMut(JsValue, JsValue)>);
             let cleanup: Box<dyn FnOnce()> = match web_sys::IntersectionObserver::new(closure.as_ref().unchecked_ref())
             {
                 Ok(observer) => {
@@ -856,7 +879,7 @@ pub fn PlaylistsPage(props: &PlaylistsPageProps) -> Html {
     let on_created = {
         let retry = retry.clone();
         let creating = creating.clone();
-        Callback::from(move |_detail: Rc<shared::model::MusicPlaylistDetailDto>| {
+        Callback::from(move |_header: Rc<shared::model::MusicPlaylistDto>| {
             creating.set(false);
             retry.set(*retry + 1);
         })
@@ -919,9 +942,9 @@ pub fn PlaylistsPage(props: &PlaylistsPageProps) -> Html {
             spawn_local(async move {
                 let body = shared::model::MusicPlaylistCreateRequestDto { name, track_ids: Vec::new(), source: None };
                 match service.create_playlist(&body).await {
-                    Ok(Some(detail)) => {
+                    Ok(Some(header)) => {
                         toastr.success(translate.t("LABEL.MUSIC_BROWSE_PLAYLIST_CREATED"));
-                        on_created.emit(detail);
+                        on_created.emit(header);
                     }
                     _ => toastr.error(translate.t("LABEL.MUSIC_BROWSE_PLAYLIST_FAILED")),
                 }
@@ -1012,5 +1035,19 @@ pub fn PlaylistsPage(props: &PlaylistsPageProps) -> Html {
             { create_dialog }
             { import_dialog }
         </div>
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_an_intersecting_entry_loads_the_next_page() {
+        assert!(!any_entry_intersecting(&[]), "no entries load nothing");
+        assert!(!any_entry_intersecting(&[false]), "leaving the viewport loads nothing");
+        assert!(!any_entry_intersecting(&[false, false]), "entries outside the viewport load nothing");
+        assert!(any_entry_intersecting(&[true]), "an intersecting entry loads");
+        assert!(any_entry_intersecting(&[false, true, false]), "one intersecting entry loads");
     }
 }

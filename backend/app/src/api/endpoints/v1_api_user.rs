@@ -606,12 +606,12 @@ mod tests {
         app_state
             .subsonic_users
             .update("music:bob-id", |data| {
-                data.starred.insert("song-1".to_string(), 100);
-                data.listenbrainz_token = Some("lb-bob".to_string());
-                data.lastfm = Some(crate::api::model::LastFmSessionData {
+                data.set_starred("song-1".to_string(), 100);
+                data.set_listenbrainz_token(Some("lb-bob".to_string()));
+                data.set_lastfm(Some(crate::api::model::LastFmSessionData {
                     session_key: "lf-bob".to_string(),
                     username: "lfbob".to_string(),
-                });
+                }));
                 Ok(())
             })
             .await?;
@@ -919,7 +919,7 @@ mod tests {
         app_state
             .subsonic_users
             .update("music:bob-id", |data| {
-                data.listenbrainz_token = Some("lb-bob".to_string());
+                data.set_listenbrainz_token(Some("lb-bob".to_string()));
                 Ok(())
             })
             .await?;
@@ -980,8 +980,8 @@ mod tests {
         app_state
             .subsonic_users
             .update("music:bob-id", |data| {
-                data.starred.insert("song-1".to_string(), 100);
-                data.listenbrainz_token = Some("lb-bob".to_string());
+                data.set_starred("song-1".to_string(), 100);
+                data.set_listenbrainz_token(Some("lb-bob".to_string()));
                 Ok(())
             })
             .await?;
@@ -1511,7 +1511,7 @@ mod tests {
         app_state
             .subsonic_users
             .update("music:fixed-music-id", |data| {
-                data.starred.insert("song-1".to_string(), 100);
+                data.set_starred("song-1".to_string(), 100);
                 Ok(())
             })
             .await?;

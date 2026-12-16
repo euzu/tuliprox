@@ -44,8 +44,9 @@ const RESTORE_RETRY_MS: u32 = 5_000;
 /// Seconds of playback between periodic position saves.
 const POSITION_SAVE_INTERVAL_SECS: f64 = 10.0;
 
-/// Coarse player changes a subscriber can react to. Position ticks
-/// arrive on their own event at most four times per second.
+/// Coarse player changes a subscriber can react to. Position
+/// events arrive at most once per displayed second and only
+/// while playing, so a paused bar never re-renders on a tick.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PlayerEvent {
     Track,
@@ -155,6 +156,21 @@ pub fn clamp_volume(volume: f64) -> f64 {
 fn stored_volume() -> f64 { LocalStorage::get::<f64>(VOLUME_STORAGE_KEY).map_or(1.0, clamp_volume) }
 
 fn now_ms() -> i64 { js_sys::Date::now() as i64 }
+
+/// One client playback attempt id for one play start. The
+/// sequence keeps starts apart in one tab; time and random
+/// keep tabs apart.
+fn mint_playback_id(sequence: u64) -> String {
+    let random = (js_sys::Math::random() * 1_000_000_000.0) as u64;
+    format!("pb-{}-{sequence}-{random}", now_ms())
+}
+
+/// Whether a scrobble must refresh its now-playing evidence
+/// first: a resume after a pause can outlive the server expiry,
+/// so the attempt refreshes on resume and clears stale here.
+fn scrobble_needs_refresh(evidence_stale: bool, playback_id: Option<&str>) -> bool {
+    evidence_stale && playback_id.is_some_and(|id| !id.is_empty())
+}
 
 /// Monotonic milliseconds for one-shot timer deadlines. Browser
 /// timers run on this clock, so a wall-clock step cannot strand
@@ -274,14 +290,19 @@ enum RefreshAfterOps {
     Refetch,
     SourcePlay(u64),
     DeferredRead,
+    DeferredScroll(QueueBrowse),
     DeferredSourcePlay(u64),
 }
 
 /// A queue read deferred across a local edit, with the source
-/// play intent it must recheck when it re-runs.
+/// play intent it must recheck when it re-runs. A deferred
+/// panel scroll keeps its browse direction, so it resumes as
+/// a scroll at a fresh offset instead of an around-current
+/// read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DeferredQueueRead {
     Read,
+    Scroll(QueueBrowse),
     SourcePlay(u64),
 }
 
@@ -301,10 +322,26 @@ fn refresh_after_ops(
         Some(intent) => RefreshAfterOps::SourcePlay(intent),
         None => match deferred {
             Some(DeferredQueueRead::SourcePlay(intent)) => RefreshAfterOps::DeferredSourcePlay(intent),
+            Some(DeferredQueueRead::Scroll(browse)) => RefreshAfterOps::DeferredScroll(browse),
             Some(DeferredQueueRead::Read) => RefreshAfterOps::DeferredRead,
             None if needs_refresh => RefreshAfterOps::Refetch,
             None => RefreshAfterOps::None,
         },
+    }
+}
+
+/// The fresh page offset of a deferred panel scroll: the
+/// window edge in its browse direction, from the window as it
+/// stands after the writer drained. `None` at the queue edge
+/// the scroll already reached.
+fn deferred_scroll_offset(browse: QueueBrowse, window_offset: usize, loaded_len: usize, total: usize) -> Option<usize> {
+    match browse {
+        QueueBrowse::Down => {
+            let end = window_offset + loaded_len;
+            (end < total).then_some(end)
+        }
+        QueueBrowse::Up => (window_offset > 0).then_some(window_offset.saturating_sub(QUEUE_WINDOW_PAGE)),
+        QueueBrowse::Plain => None,
     }
 }
 
@@ -313,8 +350,46 @@ fn refresh_after_ops(
 fn deferred_read(state: &EngineState) -> Option<DeferredQueueRead> {
     match state.deferred_source_play {
         Some(intent) => Some(DeferredQueueRead::SourcePlay(intent)),
-        None if state.queue_read_deferred => Some(DeferredQueueRead::Read),
-        None => None,
+        None => match state.deferred_scroll {
+            Some(browse) => Some(DeferredQueueRead::Scroll(browse)),
+            None if state.queue_read_deferred => Some(DeferredQueueRead::Read),
+            None => None,
+        },
+    }
+}
+
+/// The displayed second of one position reading: the floor,
+/// with unusable readings at zero.
+fn position_emit_second(position_secs: f64) -> i64 {
+    if position_secs.is_finite() && position_secs > 0.0 {
+        position_secs.floor() as i64
+    } else {
+        0
+    }
+}
+
+/// Whether a position tick publishes: only while playing, never
+/// for a preview, and only once per displayed second.
+fn should_emit_position(playing: bool, preview: bool, last_second: Option<i64>, position_secs: f64) -> bool {
+    playing && !preview && last_second != Some(position_emit_second(position_secs))
+}
+
+/// Whether a reconciled queue selection differs from the one
+/// held right before the page applied: entry ids decide when
+/// both sides know theirs, track ids otherwise, so selecting
+/// the same track at another entry still reloads it.
+fn selection_changed(
+    before_entry: Option<u64>,
+    after_entry: Option<u64>,
+    before_track: Option<&str>,
+    after_track: Option<&str>,
+) -> bool {
+    match (before_entry, after_entry) {
+        (Some(before), Some(after)) => before != after,
+        _ => match (before_track, after_track) {
+            (Some(before), Some(after)) => before != after,
+            _ => (before_entry, before_track) != (after_entry, after_track),
+        },
     }
 }
 
@@ -390,7 +465,7 @@ fn settle_pending_advance(pending: Option<(PendingAdvance, u8)>, fetch_ok: bool)
 }
 
 /// How a fetched queue page joins the loaded window.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum QueueBrowse {
     Plain,
     Down,
@@ -402,6 +477,7 @@ enum AudioEventKind {
     Ended,
     Error,
     LoadedMetadata,
+    TimeUpdate,
 }
 
 /// Reads one queue page under the queue deadline, body read
@@ -442,6 +518,9 @@ struct EngineState {
     preload: Option<PreloadedNext>,
     loading_next: bool,
     scrobbled_track_id: Option<String>,
+    playback_id: Option<String>,
+    playback_seq: u64,
+    evidence_stale: bool,
     position_debouncer: PositionSyncDebouncer,
     position_in_flight: bool,
     seek_coalescer: SeekCoalescer,
@@ -465,7 +544,9 @@ struct EngineState {
     ops_in_flight: bool,
     window_fetch_in_flight: bool,
     queue_read_deferred: bool,
+    deferred_scroll: Option<QueueBrowse>,
     deferred_source_play: Option<u64>,
+    position_emit_second: Option<i64>,
     pending_advance: Option<(PendingAdvance, u8)>,
     last_position_save_secs: f64,
     heard: HeardTracker,
@@ -508,6 +589,9 @@ impl MusicPlayerEngine {
             preload: None,
             loading_next: false,
             scrobbled_track_id: None,
+            playback_id: None,
+            playback_seq: 0,
+            evidence_stale: false,
             position_debouncer: PositionSyncDebouncer::new(),
             position_in_flight: false,
             seek_coalescer: SeekCoalescer::new(),
@@ -531,7 +615,9 @@ impl MusicPlayerEngine {
             ops_in_flight: false,
             window_fetch_in_flight: false,
             queue_read_deferred: false,
+            deferred_scroll: None,
             deferred_source_play: None,
+            position_emit_second: None,
             pending_advance: None,
             last_position_save_secs: 0.0,
             heard: HeardTracker::new(),
@@ -1025,6 +1111,23 @@ impl MusicPlayerEngine {
                 self.state.borrow_mut().queue_read_deferred = false;
                 self.refetch_around_current();
             }
+            RefreshAfterOps::DeferredScroll(browse) => {
+                // Resume the scroll itself at a fresh offset
+                // from the window the drained writer left.
+                let offset = {
+                    let mut state = self.state.borrow_mut();
+                    state.deferred_scroll = None;
+                    deferred_scroll_offset(
+                        browse,
+                        state.queue.window_offset(),
+                        state.queue.entries().len(),
+                        state.queue.total(),
+                    )
+                };
+                if let Some(offset) = offset {
+                    self.load_queue_page_at(offset, browse);
+                }
+            }
             RefreshAfterOps::DeferredSourcePlay(intent) => {
                 self.state.borrow_mut().deferred_source_play = None;
                 self.refetch_after_source_play(intent);
@@ -1044,6 +1147,7 @@ impl MusicPlayerEngine {
             state.source_play_refresh = None;
             state.queue_refresh_after_ops = false;
             state.queue_read_deferred = false;
+            state.deferred_scroll = None;
             state.deferred_source_play = None;
             state.queue.drain_pending_edits();
         }
@@ -1052,6 +1156,8 @@ impl MusicPlayerEngine {
 
     /// Refetches the page around the server current entry and
     /// adopts it, reloading the track when the current changed.
+    /// A selection made while the read ran survives it by entry
+    /// id when the page still holds that entry.
     /// The read captures the local edit epoch at its start: an
     /// edit made while it ran (or ops still pending when it
     /// lands) defers it instead of merging or replacing the
@@ -1059,14 +1165,9 @@ impl MusicPlayerEngine {
     /// or failing also resumes the ops sender: a failed entry
     /// creation waits on this read before later edits send.
     fn refetch_around_current(&self) {
-        let (was_playing, previous_track_id, captured_revision, captured_epoch) = {
+        let (was_playing, captured_revision, captured_epoch) = {
             let state = self.state.borrow();
-            (
-                state.playing,
-                Self::current_track_locked(&state).map(|track| track.id),
-                state.queue_revision,
-                state.queue.local_edit_epoch(),
-            )
+            (state.playing, state.queue_revision, state.queue.local_edit_epoch())
         };
         if self.state.borrow().window_fetch_in_flight {
             return;
@@ -1104,6 +1205,14 @@ impl MusicPlayerEngine {
                     state.queue_read_deferred = true;
                     (false, true)
                 } else {
+                    // A local selection made while this read ran
+                    // (a click carries no edit epoch) survives
+                    // the page by entry id when the page still
+                    // holds it; the change check compares
+                    // against the selection held right before
+                    // applying, never the one at read start.
+                    let before_entry = state.queue.current_entry_id();
+                    let before_track = Self::current_track_locked(&state).map(|track| track.id);
                     let applied = if state.queue_revision == captured_revision {
                         state.queue.replace_window(&page);
                         true
@@ -1114,10 +1223,21 @@ impl MusicPlayerEngine {
                         true
                     };
                     if applied {
+                        if let Some(entry_id) = before_entry {
+                            state.queue.select_entry_id(entry_id);
+                        }
                         Self::touch_queue_locked(&mut state);
                     }
-                    let now_id = Self::current_track_locked(&state).map(|track| track.id);
-                    (applied && now_id != previous_track_id, false)
+                    let after_entry = state.queue.current_entry_id();
+                    let after_track = Self::current_track_locked(&state).map(|track| track.id);
+                    let changed = applied
+                        && selection_changed(
+                            before_entry,
+                            after_entry,
+                            before_track.as_deref(),
+                            after_track.as_deref(),
+                        );
+                    (changed, false)
                 }
             };
             if deferred {
@@ -1298,7 +1418,13 @@ impl MusicPlayerEngine {
                             state.queue.server_revision(),
                         );
                         if action == QueueReadAction::Defer {
-                            state.queue_read_deferred = true;
+                            // A panel scroll resumes as a scroll
+                            // in its direction; any other read
+                            // resumes around the current entry.
+                            match browse {
+                                QueueBrowse::Down | QueueBrowse::Up => state.deferred_scroll = Some(browse),
+                                QueueBrowse::Plain => state.queue_read_deferred = true,
+                            }
                             (false, MergeOutcome::Dropped, true)
                         } else {
                             let known_revision = state.queue.server_revision();
@@ -1450,10 +1576,14 @@ impl MusicPlayerEngine {
         state.pending_play = false;
         state.preload = None;
         state.scrobbled_track_id = None;
+        state.playback_seq = state.playback_seq.wrapping_add(1);
+        state.playback_id = Some(mint_playback_id(state.playback_seq));
+        state.evidence_stale = false;
         state.seek_coalescer.cancel();
         state.seek_base = None;
         state.seek_timeout = None;
         state.position_preview = false;
+        state.position_emit_second = None;
         state.last_position_save_secs = 0.0;
         state.heard.reset();
         state.transcode_offset_secs = 0.0;
@@ -1523,6 +1653,9 @@ impl MusicPlayerEngine {
                     audio.set_src(&src);
                     audio.load();
                 }
+                if state.pending_play {
+                    state.evidence_stale = false;
+                }
                 state.pending_play
             };
             if should_report {
@@ -1560,20 +1693,46 @@ impl MusicPlayerEngine {
         }
     }
 
+    fn current_playback_id(&self) -> Option<String> {
+        let mut state = self.state.borrow_mut();
+        if state.playback_id.is_none() {
+            state.playback_seq = state.playback_seq.wrapping_add(1);
+            state.playback_id = Some(mint_playback_id(state.playback_seq));
+        }
+        state.playback_id.clone()
+    }
+
     fn report_now_playing(&self, track_id: &str) {
         let service = self.service.clone();
         let track_id = track_id.to_string();
+        let playback_id = self.current_playback_id();
         spawn_local(async move {
-            let body = MusicScrobbleRequestDto { time_ms: Some(now_ms()) };
+            let body = MusicScrobbleRequestDto { time_ms: Some(now_ms()), playback_id };
             let _ = service.post_now_playing(&track_id, &body).await;
         });
     }
 
     fn report_scrobble(&self, track_id: &str) {
         let service = self.service.clone();
+        let state_handle = self.state.clone();
         let track_id = track_id.to_string();
+        let playback_id = self.current_playback_id();
+        let needs_refresh = {
+            let state = self.state.borrow();
+            scrobble_needs_refresh(state.evidence_stale, playback_id.as_deref())
+        };
         spawn_local(async move {
-            let body = MusicScrobbleRequestDto { time_ms: Some(now_ms()) };
+            // A resume can outlive the server evidence expiry, so
+            // the refresh lands before the qualifying submission.
+            if needs_refresh {
+                let refresh = MusicScrobbleRequestDto { time_ms: Some(now_ms()), playback_id: playback_id.clone() };
+                let _ = service.post_now_playing(&track_id, &refresh).await;
+                let mut state = state_handle.borrow_mut();
+                if state.playback_id == playback_id {
+                    state.evidence_stale = false;
+                }
+            }
+            let body = MusicScrobbleRequestDto { time_ms: Some(now_ms()), playback_id };
             let _ = service.post_scrobble(&track_id, &body).await;
         });
     }
@@ -1798,6 +1957,10 @@ impl MusicPlayerEngine {
                 let mut state = self.state.borrow_mut();
                 state.playing = true;
                 state.pending_play = true;
+                // Resuming reuses the loaded stream without a new
+                // now-playing report, so the next qualifying
+                // submission refreshes its evidence first.
+                state.evidence_stale = true;
                 state.generation
             };
             if let Some(audio) = self.state.borrow().current_audio.clone() {
@@ -2170,10 +2333,13 @@ impl MusicPlayerEngine {
     }
 
     /// One position tick: refreshes the position from the audio
-    /// element, notifies subscribers, starts the next preload in
-    /// the last seconds and scrobbles a long enough heard track.
+    /// element, notifies subscribers once per displayed second
+    /// while playing, starts the next preload in the last
+    /// seconds and scrobbles a long enough heard track. The
+    /// audio `timeupdate` events drive the same tick while
+    /// playing; the interval only backs them up.
     fn on_tick(&self) {
-        let scrobble_id = {
+        let (scrobble_id, emit_position) = {
             let mut state = self.state.borrow_mut();
             if Self::source_is_current(&state) {
                 if let Some(audio) = state.current_audio.clone() {
@@ -2189,8 +2355,17 @@ impl MusicPlayerEngine {
                     }
                 }
             }
+            let emit_position = should_emit_position(
+                state.playing,
+                state.position_preview,
+                state.position_emit_second,
+                state.position_secs,
+            );
+            if emit_position {
+                state.position_emit_second = Some(position_emit_second(state.position_secs));
+            }
             let track = Self::current_track_locked(&state);
-            track.and_then(|track| {
+            let scrobble_id = track.and_then(|track| {
                 let already = state.scrobbled_track_id.as_deref() == Some(track.id.as_str());
                 if state.playing
                     && !state.position_preview
@@ -2202,7 +2377,8 @@ impl MusicPlayerEngine {
                 } else {
                     None
                 }
-            })
+            });
+            (scrobble_id, emit_position)
         };
         if let Some(track_id) = scrobble_id {
             self.report_scrobble(&track_id);
@@ -2220,7 +2396,7 @@ impl MusicPlayerEngine {
             self.schedule_position_save();
         }
         let has_track = { self.state.borrow().queue.current_track().is_some() };
-        if has_track {
+        if emit_position && has_track {
             self.notify(PlayerEvent::Position);
         }
         self.maybe_preload_next();
@@ -2521,6 +2697,7 @@ impl MusicPlayerEngine {
                 ("ended", AudioEventKind::Ended),
                 ("error", AudioEventKind::Error),
                 ("loadedmetadata", AudioEventKind::LoadedMetadata),
+                ("timeupdate", AudioEventKind::TimeUpdate),
             ] {
                 let weak: Weak<RefCell<EngineState>> = Rc::downgrade(&self.state);
                 let service = self.service.clone();
@@ -2531,6 +2708,18 @@ impl MusicPlayerEngine {
                             AudioEventKind::Ended => engine.on_ended(&fired),
                             AudioEventKind::Error => engine.on_error(&fired),
                             AudioEventKind::LoadedMetadata => engine.on_loaded_metadata(&fired),
+                            AudioEventKind::TimeUpdate => {
+                                // Only the current element drives
+                                // the position tick; the preload
+                                // element stays silent.
+                                let is_current = {
+                                    let state = engine.state.borrow();
+                                    is_current_audio(&state, &fired)
+                                };
+                                if is_current {
+                                    engine.on_tick();
+                                }
+                            }
                         }
                     }
                 }));
@@ -2911,11 +3100,87 @@ mod tests {
     }
 
     #[test]
+    fn resume_after_a_pause_refreshes_evidence_before_the_scrobble() {
+        assert!(scrobble_needs_refresh(true, Some("pb-1")));
+        assert!(!scrobble_needs_refresh(false, Some("pb-1")), "a fresh play start needs no refresh");
+        assert!(!scrobble_needs_refresh(true, None), "no attempt, no refresh");
+        assert!(!scrobble_needs_refresh(true, Some("")), "an empty attempt never refreshes");
+    }
+
+    #[test]
     fn failed_page_read_releases_the_pending_advance() {
         let pending = Some((PendingAdvance::Next, 1));
         assert_eq!(settle_pending_advance(pending, true), pending, "a landed page keeps the move");
         assert_eq!(settle_pending_advance(pending, false), None, "a failed read releases the move");
         assert_eq!(settle_pending_advance(None, true), None);
         assert_eq!(settle_pending_advance(None, false), None);
+    }
+
+    #[test]
+    fn position_events_fire_once_per_displayed_second_while_playing() {
+        assert_eq!(position_emit_second(0.0), 0);
+        assert_eq!(position_emit_second(0.9), 0);
+        assert_eq!(position_emit_second(1.0), 1);
+        assert_eq!(position_emit_second(61.7), 61);
+        assert_eq!(position_emit_second(-5.0), 0);
+        assert_eq!(position_emit_second(f64::NAN), 0);
+        assert_eq!(position_emit_second(f64::INFINITY), 0);
+        assert!(should_emit_position(true, false, None, 0.0), "the first tick emits");
+        assert!(should_emit_position(true, false, Some(0), 1.2), "a new second emits");
+        assert!(!should_emit_position(true, false, Some(1), 1.9), "the same second stays quiet");
+        assert!(!should_emit_position(false, false, None, 1.2), "paused ticks never emit");
+        assert!(!should_emit_position(true, true, None, 1.2), "a preview never emits from the tick");
+        assert!(!should_emit_position(false, true, Some(0), 9.0));
+    }
+
+    #[test]
+    fn a_reconciled_selection_changes_only_when_the_entry_moves() {
+        assert!(!selection_changed(Some(5), Some(5), Some("t5"), Some("t5")), "the same entry stays");
+        assert!(selection_changed(Some(5), Some(6), Some("t5"), Some("t6")), "another entry reloads");
+        assert!(
+            selection_changed(Some(5), Some(6), Some("t"), Some("t")),
+            "the same track at another entry still reloads"
+        );
+        assert!(!selection_changed(None, None, Some("a"), Some("a")), "an unacknowledged row compares by track");
+        assert!(selection_changed(None, Some(6), Some("a"), Some("b")), "an acknowledged other entry reloads");
+        assert!(!selection_changed(None, None, None, None), "no selection on either side stays");
+        assert!(!selection_changed(Some(5), Some(5), None, None));
+    }
+
+    #[test]
+    fn a_deferred_scroll_resumes_at_a_fresh_offset_in_its_direction() {
+        assert_eq!(deferred_scroll_offset(QueueBrowse::Down, 0, 100, 250), Some(100));
+        assert_eq!(deferred_scroll_offset(QueueBrowse::Down, 100, 100, 200), None, "the tail has no next page");
+        assert_eq!(deferred_scroll_offset(QueueBrowse::Up, 250, 100, 500), Some(150));
+        assert_eq!(deferred_scroll_offset(QueueBrowse::Up, 50, 100, 500), Some(0));
+        assert_eq!(deferred_scroll_offset(QueueBrowse::Up, 0, 100, 500), None, "the head has no previous page");
+        assert_eq!(deferred_scroll_offset(QueueBrowse::Plain, 0, 100, 500), None);
+        let idle = (false, true, false, false);
+        assert_eq!(
+            refresh_after_ops(
+                idle.0,
+                idle.1,
+                idle.2,
+                idle.3,
+                None,
+                false,
+                Some(DeferredQueueRead::Scroll(QueueBrowse::Down))
+            ),
+            RefreshAfterOps::DeferredScroll(QueueBrowse::Down),
+            "a deferred scroll reruns as a scroll, not around the current entry"
+        );
+        assert_eq!(
+            refresh_after_ops(
+                true,
+                idle.1,
+                idle.2,
+                idle.3,
+                None,
+                false,
+                Some(DeferredQueueRead::Scroll(QueueBrowse::Up))
+            ),
+            RefreshAfterOps::None,
+            "a busy sender keeps the deferred scroll pending"
+        );
     }
 }

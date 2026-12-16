@@ -22,7 +22,7 @@
 
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{BTreeMap, HashMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
     fmt, io,
     path::{Path, PathBuf},
     sync::{
@@ -50,6 +50,13 @@ pub const MAX_RECENT_PLAYS: usize = 1500;
 pub const MAX_WEB_REPORTS_PER_MINUTE: usize = 60;
 /// Length of the Web UI play report window in milliseconds.
 pub const WEB_REPORT_WINDOW_MS: i64 = 60_000;
+/// Live Web UI playback attempts kept per user. A ninth start
+/// evicts the oldest attempt, whose submission then counts
+/// nothing.
+pub const MAX_WEB_PLAYBACKS_PER_USER: usize = 8;
+/// Longest accepted client playback id in chars. Longer or empty
+/// ids count as unset and the server mints one instead.
+pub const MAX_PLAYBACK_ID_CHARS: usize = 128;
 /// Spacing of the queue order keys. An insert between two
 /// neighbours takes the midpoint of their orders; the whole
 /// queue renumbers in one batch when no gap is left.
@@ -254,17 +261,19 @@ impl QueueData {
             created.push(entry_id);
             fresh.push(QueueEntryData { order: 0, entry_id, track_id: track_id.clone() });
         }
-        if let Some(orders) = orders_for_insert(&self.entries, at, fresh.len()) {
-            for (entry, order) in fresh.iter_mut().zip(orders) {
-                entry.order = order;
+        let renumber = match orders_for_insert(&self.entries, at, fresh.len()) {
+            Some(orders) => {
+                for (entry, order) in fresh.iter_mut().zip(orders) {
+                    entry.order = order;
+                }
+                false
             }
-            for (offset, entry) in fresh.into_iter().enumerate() {
-                self.entries.insert(at + offset, entry);
-            }
-        } else {
-            for (offset, entry) in fresh.into_iter().enumerate() {
-                self.entries.insert(at + offset, entry);
-            }
+            None => true,
+        };
+        // One splice moves the tail once, where inserting each
+        // fresh entry in turn would shift it per entry.
+        self.entries.splice(at..at, fresh).for_each(drop);
+        if renumber {
             self.renumber();
         }
         created
@@ -308,32 +317,32 @@ impl QueueData {
     /// hands the current slot to the next surviving entry (the
     /// previous one at the end) at position zero.
     pub fn remove_entries(&mut self, entry_ids: &[u64]) -> Result<(), UserStateError> {
-        for entry_id in entry_ids {
-            if self.entry_index(*entry_id).is_none() {
-                return Err(UserStateError::Superseded);
-            }
+        let wanted: std::collections::HashSet<u64> = entry_ids.iter().copied().collect();
+        let present = self.entries.iter().filter(|entry| wanted.contains(&entry.entry_id)).count();
+        if present != wanted.len() {
+            return Err(UserStateError::Superseded);
         }
-        let removed_current = self.current_entry_id.is_some_and(|current| entry_ids.contains(&current));
+        let removed_current = self.current_entry_id.is_some_and(|current| wanted.contains(&current));
         let mut fallback: Option<u64> = None;
         if removed_current {
             let current = self.current_entry_id.unwrap_or(0);
             let current_index = self.entry_index(current).unwrap_or(0);
             for entry in self.entries.iter().skip(current_index + 1) {
-                if !entry_ids.contains(&entry.entry_id) {
+                if !wanted.contains(&entry.entry_id) {
                     fallback = Some(entry.entry_id);
                     break;
                 }
             }
             if fallback.is_none() {
                 for entry in self.entries[..current_index].iter().rev() {
-                    if !entry_ids.contains(&entry.entry_id) {
+                    if !wanted.contains(&entry.entry_id) {
                         fallback = Some(entry.entry_id);
                         break;
                     }
                 }
             }
         }
-        self.entries.retain(|entry| !entry_ids.contains(&entry.entry_id));
+        self.entries.retain(|entry| !wanted.contains(&entry.entry_id));
         if removed_current {
             self.current_entry_id = fallback;
             self.position_ms = 0;
@@ -462,8 +471,11 @@ impl fmt::Debug for LastFmSessionData {
 
 /// The persisted state of one user. `version` grows on every commit and
 /// guards the file writes. The `ListenBrainz` token and the `Last.fm`
-/// session key are secrets and never appear in debug output.
-#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
+/// session key are secrets and never appear in debug output. Commits
+/// mutate the state through the `set_*` and `remove_*` helpers of this
+/// type, which record the touched record keys, so a flush writes only
+/// those records.
+#[derive(Clone, Default, Serialize, Deserialize)]
 pub struct UserStateData {
     #[serde(default)]
     pub username: String,
@@ -520,6 +532,35 @@ pub struct UserStateData {
     /// Memory only: the stored record carries its own copy.
     #[serde(skip)]
     pub recent_play_seqs: Vec<u64>,
+    /// Records this state changed since the last flush took them.
+    /// Memory only; equality ignores both tracking sets.
+    #[serde(skip)]
+    pub(crate) dirty_records: BTreeSet<StateKey>,
+    /// Records this state removed since the last flush took them.
+    #[serde(skip)]
+    pub(crate) removed_records: BTreeSet<StateKey>,
+}
+
+impl PartialEq for UserStateData {
+    fn eq(&self, other: &Self) -> bool {
+        self.username == other.username
+            && self.version == other.version
+            && self.starred == other.starred
+            && self.ratings == other.ratings
+            && self.plays == other.plays
+            && self.playlists == other.playlists
+            && self.play_queue == other.play_queue
+            && self.bookmarks == other.bookmarks
+            && self.listenbrainz_token == other.listenbrainz_token
+            && self.lastfm == other.lastfm
+            && self.lastfm_auth_attempt == other.lastfm_auth_attempt
+            && self.listenbrainz_connection_id == other.listenbrainz_connection_id
+            && self.lastfm_connection_id == other.lastfm_connection_id
+            && self.recent_plays == other.recent_plays
+            && self.next_playlist_order == other.next_playlist_order
+            && self.next_play_seq == other.next_play_seq
+            && self.recent_play_seqs == other.recent_play_seqs
+    }
 }
 
 impl UserStateData {
@@ -531,6 +572,187 @@ impl UserStateData {
     /// Marks the next `Last.fm` connection generation.
     pub fn bump_lastfm_connection(&mut self) {
         self.lastfm_connection_id = self.lastfm_connection_id.saturating_add(1);
+    }
+
+    /// Records one changed record key for the next flush.
+    fn mark_dirty(&mut self, key: StateKey) {
+        self.removed_records.remove(&key);
+        self.dirty_records.insert(key);
+    }
+
+    /// Records one removed record key for the next flush.
+    fn mark_removed(&mut self, key: StateKey) {
+        self.dirty_records.remove(&key);
+        self.removed_records.insert(key);
+    }
+
+    /// Sets the star time of one track and tracks its record.
+    pub fn set_starred(&mut self, id: String, starred_ms: i64) {
+        self.starred.insert(id.clone(), starred_ms);
+        self.mark_dirty((KIND_STAR, id));
+    }
+
+    /// Removes the star of one track and tracks the removal.
+    pub fn remove_starred(&mut self, id: &str) {
+        if self.starred.remove(id).is_some() {
+            self.mark_removed((KIND_STAR, id.to_string()));
+        }
+    }
+
+    /// Sets the rating of one item and tracks its record.
+    pub fn set_rating(&mut self, id: String, rating: i64) {
+        self.ratings.insert(id.clone(), rating);
+        self.mark_dirty((KIND_RATING, id));
+    }
+
+    /// Removes the rating of one item and tracks the removal.
+    pub fn remove_rating(&mut self, id: &str) {
+        if self.ratings.remove(id).is_some() {
+            self.mark_removed((KIND_RATING, id.to_string()));
+        }
+    }
+
+    /// Sets the play stats of one track and tracks its record.
+    pub fn set_play(&mut self, id: String, play: PlayStat) {
+        self.plays.insert(id.clone(), play);
+        self.mark_dirty((KIND_PLAY, id));
+    }
+
+    /// Counts one play of a track at `played_at_ms` and tracks it.
+    pub fn record_play(&mut self, id: &str, played_at_ms: i64) {
+        let stat = self.plays.entry(id.to_string()).or_default();
+        stat.count = stat.count.saturating_add(1);
+        stat.last_ms = stat.last_ms.max(played_at_ms);
+        self.mark_dirty((KIND_PLAY, id.to_string()));
+    }
+
+    /// Inserts one playlist or replaces the one with its id, and
+    /// tracks its record.
+    pub fn upsert_playlist(&mut self, playlist: PlaylistData) {
+        let key = (KIND_PLAYLIST, playlist.id.clone());
+        match self.playlists.iter_mut().find(|existing| existing.id == playlist.id) {
+            Some(existing) => *existing = playlist,
+            None => self.playlists.push(playlist),
+        }
+        self.mark_dirty(key);
+    }
+
+    /// Removes one playlist and tracks the removal. Answers
+    /// whether the playlist was present.
+    pub fn remove_playlist(&mut self, id: &str) -> bool {
+        let before = self.playlists.len();
+        self.playlists.retain(|playlist| playlist.id != id);
+        let removed = self.playlists.len() != before;
+        if removed {
+            self.mark_removed((KIND_PLAYLIST, id.to_string()));
+        }
+        removed
+    }
+
+    /// Tracks the playlist one `iter_mut` edit just changed.
+    pub fn touch_playlist(&mut self, id: &str) {
+        if self.playlists.iter().any(|playlist| playlist.id == id) {
+            self.mark_dirty((KIND_PLAYLIST, id.to_string()));
+        }
+    }
+
+    /// Sets one bookmark and tracks its record. An existing
+    /// bookmark keeps its creation time.
+    pub fn set_bookmark(&mut self, id: String, bookmark: BookmarkData) {
+        self.bookmarks.insert(id.clone(), bookmark);
+        self.mark_dirty((KIND_BOOKMARK, id));
+    }
+
+    /// Creates or updates one bookmark from a play report.
+    pub fn upsert_bookmark(&mut self, id: String, position_ms: i64, comment: String, now_ms: i64) {
+        let bookmark = self.bookmarks.entry(id.clone()).or_insert(BookmarkData {
+            position_ms,
+            comment: comment.clone(),
+            created_ms: now_ms,
+            changed_ms: now_ms,
+        });
+        bookmark.position_ms = position_ms;
+        bookmark.comment = comment;
+        bookmark.changed_ms = now_ms;
+        self.mark_dirty((KIND_BOOKMARK, id));
+    }
+
+    /// Removes the bookmark of one track and tracks it.
+    pub fn remove_bookmark(&mut self, id: &str) {
+        if self.bookmarks.remove(id).is_some() {
+            self.mark_removed((KIND_BOOKMARK, id.to_string()));
+        }
+    }
+
+    /// Sets the `ListenBrainz` token and tracks its record. Answers
+    /// whether the token changed.
+    pub fn set_listenbrainz_token(&mut self, token: Option<String>) -> bool {
+        if self.listenbrainz_token == token {
+            return false;
+        }
+        if token.is_some() {
+            self.listenbrainz_token = token;
+            self.mark_dirty((KIND_LISTENBRAINZ, String::new()));
+        } else {
+            self.listenbrainz_token = None;
+            self.mark_removed((KIND_LISTENBRAINZ, String::new()));
+        }
+        true
+    }
+
+    /// Sets the Last.fm session and tracks its record. Answers
+    /// whether the session changed.
+    pub fn set_lastfm(&mut self, session: Option<LastFmSessionData>) -> bool {
+        if self.lastfm == session {
+            return false;
+        }
+        if session.is_some() {
+            self.lastfm = session;
+            self.mark_dirty((KIND_LASTFM, String::new()));
+        } else {
+            self.lastfm = None;
+            self.mark_removed((KIND_LASTFM, String::new()));
+        }
+        true
+    }
+
+    /// Replaces the play queue and tracks every entry record
+    /// whose order key appeared, vanished or changed value.
+    pub fn replace_queue(&mut self, queue: QueueData) {
+        let old: BTreeMap<u64, (u64, String)> = self
+            .play_queue
+            .entries
+            .iter()
+            .map(|entry| (entry.order, (entry.entry_id, entry.track_id.clone())))
+            .collect();
+        let new: BTreeMap<u64, (u64, String)> =
+            queue.entries.iter().map(|entry| (entry.order, (entry.entry_id, entry.track_id.clone()))).collect();
+        let changed: Vec<u64> =
+            new.iter().filter(|(order, value)| old.get(*order) != Some(*value)).map(|(order, _)| *order).collect();
+        let vanished: Vec<u64> = old.keys().filter(|order| !new.contains_key(*order)).copied().collect();
+        for order in changed {
+            self.mark_dirty(queue_entry_key(order));
+        }
+        for order in vanished {
+            self.mark_removed(queue_entry_key(order));
+        }
+        self.play_queue = queue;
+    }
+
+    /// Applies one accepted queue position write. Only the meta
+    /// record changes, so no entry record is tracked.
+    pub fn set_queue_position(
+        &mut self,
+        entry_id: u64,
+        position_ms: i64,
+        changed_ms: i64,
+        changed_by: &str,
+    ) -> Result<(), UserStateError> {
+        self.play_queue.set_current_entry(entry_id, position_ms)?;
+        self.play_queue.bump_position_version();
+        self.play_queue.changed_ms = changed_ms;
+        self.play_queue.changed_by = changed_by.to_string();
+        Ok(())
     }
 
     /// Append one counted play, keep the history ordered by play
@@ -547,6 +769,16 @@ impl UserStateData {
                 self.recent_play_seqs.push(seq);
             }
             self.next_play_seq = self.next_play_seq.saturating_add(u64::try_from(missing).unwrap_or(u64::MAX));
+            // The newly sequenced plays have no stored record yet.
+            let sequenced: Vec<StateKey> = self
+                .recent_plays
+                .iter()
+                .enumerate()
+                .map(|(index, (_, played_at_ms))| recent_play_key(*played_at_ms, self.recent_play_seqs[index]))
+                .collect();
+            for key in sequenced {
+                self.mark_dirty(key);
+            }
         }
         self.recent_play_seqs.truncate(self.recent_plays.len());
         let seq = self.next_play_seq;
@@ -561,7 +793,15 @@ impl UserStateData {
             .collect();
         paired.sort_by_key(|((_, played_at_ms), _)| *played_at_ms);
         let excess = paired.len().saturating_sub(MAX_RECENT_PLAYS);
+        for ((_, played_at_ms), evicted_seq) in &paired[..excess] {
+            self.mark_removed(recent_play_key(*played_at_ms, *evicted_seq));
+        }
         paired.drain(..excess);
+        // The new play tracks even when it sorted past the cap
+        // and left again in the same call.
+        if paired.iter().any(|(_, play_seq)| *play_seq == seq) {
+            self.mark_dirty(recent_play_key(played_at_ms, seq));
+        }
         let (plays, seqs): (Vec<_>, Vec<_>) = paired.into_iter().unzip();
         self.recent_plays = plays;
         self.recent_play_seqs = seqs;
@@ -588,6 +828,8 @@ impl fmt::Debug for UserStateData {
             .field("next_playlist_order", &self.next_playlist_order)
             .field("next_play_seq", &self.next_play_seq)
             .field("recent_play_seqs", &self.recent_play_seqs)
+            .field("dirty_records", &self.dirty_records)
+            .field("removed_records", &self.removed_records)
             .finish()
     }
 }
@@ -808,6 +1050,22 @@ pub struct NowPlayingEntry {
     /// Incarnation epoch of the account when the entry was accepted.
     /// Entries of an older incarnation never show as now playing.
     pub epoch: u64,
+    /// Report sequence the store assigned on acceptance. Zero
+    /// stays unassigned; a report compares its sequence to tell
+    /// its own row from a newer report of the same client.
+    pub report_seq: u64,
+}
+
+/// One live Web UI playback attempt. In memory only, never
+/// persisted. A now-playing report registers or refreshes the
+/// attempt of its playback id; a submission counts only while its
+/// named attempt is live for the same track.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WebPlaybackAttempt {
+    pub playback_id: String,
+    pub track_id: String,
+    pub started_ms: i64,
+    pub expires_at_ms: i64,
 }
 
 /// A limit or IO failure while working on the user state.
@@ -912,15 +1170,10 @@ struct UserEntry {
     /// The (rollover generation, version) pair last written to disk.
     /// A version counts as persisted only in its own generation.
     persisted: Mutex<(u64, u64)>,
-    /// The snapshot last written to disk, with its username filled
-    /// in. A flush diffs the current snapshot against this copy and
-    /// writes only the records that changed. `None` until the first
-    /// load or flush of this entry, read as an empty state.
-    persisted_data: Mutex<Option<UserStateData>>,
     /// Set when a commit error leaves it unknown whether the batch
     /// landed on disk. The next flush re-reads the database and
     /// diffs against what is really stored instead of trusting the
-    /// last snapshot this entry wrote.
+    /// record keys this entry tracked.
     baseline_unknown: AtomicBool,
     /// Bumped when the version wraps past `u64::MAX`. A flush snapshot
     /// from before the wrap must never mark the new version persisted.
@@ -933,6 +1186,9 @@ struct UserEntry {
     /// key across retire and reactivation, so a reactivated entry
     /// waits for a retired writer of the same key.
     write_lock: Arc<tokio::sync::Mutex<()>>,
+    /// Serializes capture with its write, so two flushes of one
+    /// version cannot take the pending keys apart.
+    capture_lock: tokio::sync::Mutex<()>,
     #[cfg(test)]
     test_flush_hold: Mutex<Option<Arc<TestLoadHold>>>,
     #[cfg(test)]
@@ -945,12 +1201,12 @@ impl UserEntry {
             data: Mutex::new(UserStateData::default()),
             loaded: AtomicBool::new(false),
             persisted: Mutex::new((0, 0)),
-            persisted_data: Mutex::new(None),
             baseline_unknown: AtomicBool::new(false),
             rollover_generation: AtomicU64::new(0),
             flush_generation: AtomicU64::new(0),
             retired: AtomicBool::new(false),
             write_lock,
+            capture_lock: tokio::sync::Mutex::new(()),
             #[cfg(test)]
             test_flush_hold: Mutex::new(None),
             #[cfg(test)]
@@ -962,40 +1218,102 @@ impl UserEntry {
 
     fn mark_persisted(&self, generation: u64, version: u64) { *lock(&self.persisted) = (generation, version); }
 
-    /// The snapshot last written to disk, or an empty state when
-    /// this entry has not loaded or flushed one yet.
-    fn persisted_snapshot(&self) -> UserStateData { lock(&self.persisted_data).clone().unwrap_or_default() }
-
-    fn store_persisted_snapshot(&self, data: UserStateData) { *lock(&self.persisted_data) = Some(data); }
-
     fn baseline_is_unknown(&self) -> bool { self.baseline_unknown.load(Ordering::SeqCst) }
 
     fn mark_baseline_unknown(&self) { self.baseline_unknown.store(true, Ordering::SeqCst); }
 
     fn clear_baseline_unknown(&self) { self.baseline_unknown.store(false, Ordering::SeqCst); }
 
-    fn capture(&self) -> FlushSnapshot {
-        let data = lock(&self.data);
-        FlushSnapshot {
-            generation: self.rollover_generation.load(Ordering::SeqCst),
-            version: data.version,
-            data: data.clone(),
+    /// Puts record keys a failed or skipped write took back into
+    /// the pending sets. A key a newer commit already tracked in
+    /// the other set keeps the newer tracking.
+    fn restore_dirty(&self, dirty: &BTreeSet<StateKey>, removed: &BTreeSet<StateKey>) {
+        let mut data = lock(&self.data);
+        for key in removed {
+            if !data.dirty_records.contains(key) {
+                data.mark_removed(key.clone());
+            }
         }
+        for key in dirty {
+            if !data.removed_records.contains(key) {
+                data.dirty_records.insert(key.clone());
+            }
+        }
+    }
+
+    /// Takes the pending record keys of the live state and builds
+    /// only their records, so a flush writes the tracked records
+    /// and nothing else. Keys a commit tracks while the write runs
+    /// stay pending for the next flush.
+    fn capture(&self, username: &str) -> FlushSnapshot {
+        let generation = self.rollover_generation.load(Ordering::SeqCst);
+        let mut data = lock(&self.data);
+        let version = data.version;
+        let dirty = std::mem::take(&mut data.dirty_records);
+        let removed = std::mem::take(&mut data.removed_records);
+        let queue_records = queue_records_index(&data, &dirty);
+        let recent_records = recent_records_index(&data, &dirty);
+        let mut upserts = Vec::new();
+        let mut deletes = Vec::new();
+        for key in &removed {
+            deletes.push(key.clone());
+        }
+        for key in &dirty {
+            match record_value(&data, key, username, queue_records.as_ref(), recent_records.as_ref()) {
+                Some(record) => upserts.push((key.clone(), record)),
+                None => deletes.push(key.clone()),
+            }
+        }
+        FlushSnapshot { generation, version, upserts, deletes, dirty_keys: dirty, removed_keys: removed }
     }
 }
 
-/// One captured state to write to disk. The rollover generation is
+/// One captured batch to write to disk. The rollover generation is
 /// part of the capture, so a snapshot taken before a version rollover
-/// cannot claim the restarted version as persisted afterwards.
+/// cannot claim the restarted version as persisted afterwards. The
+/// taken key sets go back into the live state when the write does
+/// not land.
 struct FlushSnapshot {
     generation: u64,
     version: u64,
-    data: UserStateData,
+    upserts: Vec<(StateKey, StateRecord)>,
+    deletes: Vec<StateKey>,
+    dirty_keys: BTreeSet<StateKey>,
+    removed_keys: BTreeSet<StateKey>,
 }
 
 /// One parsed disk file kept for reuse while its mtime and length
 /// stay unchanged.
-type DiskListingCache = Mutex<Option<(tokio::time::Instant, Vec<(String, UserStateData)>)>>;
+type DiskListingCache = Mutex<Option<(tokio::time::Instant, Arc<Vec<(String, UserStateData)>>)>>;
+
+/// Header fields of one playlist without its entries, for list
+/// paging that must not clone whole user states.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlaylistHeaderInfo {
+    pub id: String,
+    pub name: String,
+    pub comment: Option<String>,
+    pub public: bool,
+    pub created_ms: i64,
+    pub changed_ms: i64,
+    pub source_url: Option<String>,
+    pub revision: u64,
+}
+
+impl PlaylistHeaderInfo {
+    pub fn from_playlist(playlist: &PlaylistData) -> Self {
+        Self {
+            id: playlist.id.clone(),
+            name: playlist.name.clone(),
+            comment: playlist.comment.clone(),
+            public: playlist.public,
+            created_ms: playlist.created_ms,
+            changed_ms: playlist.changed_ms,
+            source_url: playlist.source_url.clone(),
+            revision: playlist.revision,
+        }
+    }
+}
 
 struct CachedDiskSnapshot {
     modified: SystemTime,
@@ -1085,8 +1403,12 @@ pub struct SubsonicUserState {
     /// config at startup and after every accounts reload or change.
     accounts: Mutex<MusicAccounts>,
     now_playing: Mutex<Vec<NowPlayingEntry>>,
+    /// Next now playing report sequence. Zero stays unused.
+    now_playing_reports: AtomicU64,
     /// Arrival times of admitted Web UI play reports per key.
     web_reports: Mutex<HashMap<String, VecDeque<i64>>>,
+    /// Live Web UI playback attempts per key, oldest first.
+    web_playbacks: Mutex<HashMap<String, Vec<WebPlaybackAttempt>>>,
     scrobble_hook: Mutex<Option<Arc<dyn ScrobbleHook>>>,
     lastfm_pending: Mutex<HashMap<String, PendingLastFmAuth>>,
     shutdown: Option<CancellationToken>,
@@ -1130,7 +1452,9 @@ impl SubsonicUserState {
             write_locks: Mutex::new(HashMap::new()),
             accounts: Mutex::new(MusicAccounts::default()),
             now_playing: Mutex::new(Vec::new()),
+            now_playing_reports: AtomicU64::new(0),
             web_reports: Mutex::new(HashMap::new()),
+            web_playbacks: Mutex::new(HashMap::new()),
             scrobble_hook: Mutex::new(None),
             lastfm_pending: Mutex::new(HashMap::new()),
             shutdown,
@@ -1238,6 +1562,7 @@ impl SubsonicUserState {
             lock(&self.lastfm_pending).retain(|_, pending| &pending.key != key);
             lock(&self.now_playing).retain(|entry| &entry.key != key);
             lock(&self.web_reports).remove(key);
+            lock(&self.web_playbacks).remove(key);
         }
         for (key, name) in &renamed {
             if let Some(entry) = lock(&self.users).get(key).cloned() {
@@ -1705,7 +2030,6 @@ impl SubsonicUserState {
                 if let Some(username) = self.username_for_key(key) {
                     data.username = username;
                 }
-                entry.store_persisted_snapshot(data.clone());
                 *lock(&entry.data) = data;
             }
             Ok(None) => {}
@@ -1736,7 +2060,6 @@ impl SubsonicUserState {
                         ] {
                             let _ = std::fs::remove_file(&sidecar);
                         }
-                        entry.store_persisted_snapshot(UserStateData::default());
                         log::warn!(
                             "Subsonic user state {} is unreadable: {err}. Moved to {}. Starting empty.",
                             path.display(),
@@ -1877,6 +2200,7 @@ impl SubsonicUserState {
     /// attempts, unless a newer snapshot is already persisted.
     pub async fn flush_user(&self, key: &str) -> Result<(), UserStateError> {
         let entry = self.entry_for_active(key)?;
+        let _capture_guard = entry.capture_lock.lock().await;
         for _ in 0..3 {
             if !self.is_configured(key) {
                 return Err(UserStateError::Retired);
@@ -1886,7 +2210,7 @@ impl SubsonicUserState {
                 return Err(UserStateError::Retired);
             }
             let username = self.username_for_key(key).ok_or(UserStateError::Retired)?;
-            let snapshot = entry.capture();
+            let snapshot = entry.capture(&username);
             match persist_snapshot(&self.storage_dir, &entry, key, &username, &snapshot).await? {
                 PersistOutcome::Written { .. } | PersistOutcome::AlreadyPersisted => return Ok(()),
                 PersistOutcome::Retired => return Err(UserStateError::Retired),
@@ -1894,8 +2218,11 @@ impl SubsonicUserState {
             }
             // The snapshot went stale. A newer snapshot may already
             // be persisted; the next attempt then completes at once.
-            let current = entry.capture();
-            if entry.persisted_marker() == (current.generation, current.version) {
+            let (generation, version) = {
+                let data = lock(&entry.data);
+                (entry.rollover_generation.load(Ordering::SeqCst), data.version)
+            };
+            if entry.persisted_marker() == (generation, version) {
                 return Ok(());
             }
         }
@@ -1936,7 +2263,8 @@ impl SubsonicUserState {
             if entry.flush_generation.load(Ordering::SeqCst) != generation || entry.retired.load(Ordering::SeqCst) {
                 return;
             }
-            let snapshot = entry.capture();
+            let _capture_guard = entry.capture_lock.lock().await;
+            let snapshot = entry.capture(&username);
             if let Err(err) = persist_snapshot(&storage_dir, &entry, &key, &username, &snapshot).await {
                 log::warn!("Subsonic user state flush for {username} failed: {err}");
             }
@@ -1946,19 +2274,20 @@ impl SubsonicUserState {
     /// Prunes the expired now playing entries, replaces the entry of
     /// the same key and client, then appends the new one. This keeps
     /// the list bounded when clients use unique names forever.
-    pub fn set_now_playing(&self, entry: NowPlayingEntry) {
+    pub fn set_now_playing(&self, entry: NowPlayingEntry) -> u64 {
         let now = now_ms();
         let mut entries = lock(&self.now_playing);
         // The epoch and configured check runs under the same lock the
         // account sync clears entries with, so an update authenticated
         // before a removal cannot land on the recreated account.
         if entry.epoch != self.epoch(&entry.key) || !self.is_configured(&entry.key) {
-            return;
+            return 0;
         }
         entries.retain(|existing| existing.expires_at_ms > now);
         entries.retain(|existing| !(existing.key == entry.key && existing.client == entry.client));
+        let report_seq = self.next_now_playing_report();
         let key = entry.key.clone();
-        entries.push(entry);
+        entries.push(NowPlayingEntry { report_seq, ..entry });
         while entries.iter().filter(|existing| existing.key == key).count() > MAX_NOW_PLAYING_PER_USER {
             let Some(index) = entries.iter().position(|existing| existing.key == key) else { break };
             entries.remove(index);
@@ -1966,25 +2295,123 @@ impl SubsonicUserState {
         while entries.len() > MAX_NOW_PLAYING_TOTAL {
             entries.remove(0);
         }
+        report_seq
+    }
+
+    /// The next now playing report sequence, past zero.
+    fn next_now_playing_report(&self) -> u64 {
+        loop {
+            let report = self.now_playing_reports.fetch_add(1, Ordering::SeqCst).wrapping_add(1);
+            if report != 0 {
+                return report;
+            }
+        }
+    }
+
+    /// Whether the row with this report sequence is still the
+    /// current row of its user and client. A report that waited
+    /// on a load checks this before it forwards, so a newer
+    /// report of the same client wins even when it enqueued
+    /// first. The check runs under the same lock that accepts
+    /// newer reports.
+    pub fn now_playing_is_current(&self, key: &str, client: &str, report_seq: u64) -> bool {
+        if report_seq == 0 {
+            return false;
+        }
+        let now = now_ms();
+        lock(&self.now_playing).iter().any(|entry| {
+            entry.key == key && entry.client == client && entry.report_seq == report_seq && entry.expires_at_ms > now
+        })
     }
 
     /// A clone of the current now playing entries, oldest first.
     pub fn now_playing_entries(&self) -> Vec<NowPlayingEntry> { lock(&self.now_playing).clone() }
 
+    /// Registers or refreshes one Web UI playback attempt and
+    /// answers the attempt id the submission must name. A client
+    /// id within bounds stays; an unset or overlong id gets a
+    /// minted one. Refreshing a live attempt of the same track
+    /// keeps its start and extends its expiry (one duration plus
+    /// the slack minute), so a resume after a long pause evidences
+    /// again. Expired attempts prune, and at most
+    /// `MAX_WEB_PLAYBACKS_PER_USER` stay live, oldest first out.
+    pub fn register_web_playback(
+        &self,
+        key: &str,
+        track_id: &str,
+        playback_id: Option<&str>,
+        duration_secs: Option<u32>,
+        now_ms: i64,
+    ) -> String {
+        let wanted =
+            playback_id.map(str::trim).filter(|id| !id.is_empty() && id.chars().count() <= MAX_PLAYBACK_ID_CHARS);
+        let playback_id = match wanted {
+            Some(id) => id.to_string(),
+            None => format!("web-{}", self.next_now_playing_report()),
+        };
+        let after_ms = i64::from(duration_secs.unwrap_or(0)).saturating_add(60).saturating_mul(1000);
+        let expires_at_ms = now_ms.saturating_add(after_ms);
+        let mut attempts = lock(&self.web_playbacks);
+        let owned = attempts.entry(key.to_string()).or_default();
+        owned.retain(|attempt| attempt.expires_at_ms > now_ms);
+        let started_ms =
+            match owned.iter().find(|attempt| attempt.playback_id == playback_id && attempt.track_id == track_id) {
+                Some(existing) => existing.started_ms,
+                None => now_ms,
+            };
+        owned.retain(|attempt| attempt.playback_id != playback_id);
+        owned.push(WebPlaybackAttempt {
+            playback_id: playback_id.clone(),
+            track_id: track_id.to_string(),
+            started_ms,
+            expires_at_ms,
+        });
+        while owned.len() > MAX_WEB_PLAYBACKS_PER_USER {
+            owned.remove(0);
+        }
+        playback_id
+    }
+
+    /// Whether one named Web UI attempt is live for its track.
+    fn web_playback_live(&self, key: &str, track_id: &str, playback_id: &str, now_ms: i64) -> bool {
+        let attempts = lock(&self.web_playbacks);
+        attempts.get(key).is_some_and(|owned| {
+            owned.iter().any(|attempt| {
+                attempt.playback_id == playback_id
+                    && attempt.track_id == track_id
+                    && attempt.started_ms <= now_ms
+                    && now_ms < attempt.expires_at_ms
+            })
+        })
+    }
+
     /// Admission bound for play reports that arrive through the Web
-    /// UI: a submission counts only with a live now playing entry
-    /// of the same user and track (started, inside its expiry of
-    /// one duration plus slack), and every admitted report spends
-    /// from the per-minute budget. A dropped report spends nothing.
-    pub fn admit_web_play_report(&self, key: &str, track_id: &str, submission: bool, now_ms: i64) -> bool {
+    /// UI: a submission counts only with live evidence of the same
+    /// user and track, and every admitted report spends from the
+    /// per-minute budget. A named attempt binds the evidence to
+    /// that play start; a report without one falls back to a live
+    /// now playing entry. A dropped report spends nothing.
+    pub fn admit_web_play_report(
+        &self,
+        key: &str,
+        track_id: &str,
+        submission: bool,
+        playback_id: Option<&str>,
+        now_ms: i64,
+    ) -> bool {
         if submission {
-            let entries = lock(&self.now_playing);
-            let evidenced = entries.iter().any(|entry| {
-                entry.key == key
-                    && entry.track_id == track_id
-                    && entry.started_ms <= now_ms
-                    && now_ms < entry.expires_at_ms
-            });
+            let named = playback_id.map(str::trim).filter(|id| !id.is_empty());
+            let evidenced = if let Some(id) = named {
+                self.web_playback_live(key, track_id, id, now_ms)
+            } else {
+                let entries = lock(&self.now_playing);
+                entries.iter().any(|entry| {
+                    entry.key == key
+                        && entry.track_id == track_id
+                        && entry.started_ms <= now_ms
+                        && now_ms < entry.expires_at_ms
+                })
+            };
             if !evidenced {
                 return false;
             }
@@ -2150,31 +2577,74 @@ impl SubsonicUserState {
     /// scan fences the scan result: it neither lands in the cache nor
     /// goes back to this caller; the call scans again.
     pub async fn disk_snapshots_cached(&self) -> Vec<(String, UserStateData)> {
+        self.disk_listing_shared().await.as_ref().clone()
+    }
+
+    /// The cached disk listing as a shared handle, so a caller can
+    /// project headers or one playlist out of it without cloning
+    /// every stored state.
+    async fn disk_listing_shared(&self) -> Arc<Vec<(String, UserStateData)>> {
         loop {
             #[cfg(test)]
             if let Some(listing) = lock(&self.test_disk_listing).clone() {
-                return listing;
+                return Arc::new(listing);
             }
             {
                 let cache = lock(&self.disk_listing_cache);
                 if let Some((cached_at, listing)) = cache.as_ref() {
                     if cached_at.elapsed() < DISK_LISTING_TTL {
-                        return listing.clone();
+                        return Arc::clone(listing);
                     }
                 }
             }
             let generation = self.disk_listing_generation.load(Ordering::SeqCst);
-            let listing = self.disk_snapshots().await;
+            let listing = Arc::new(self.disk_snapshots().await);
             // The generation check and the store share the cache
             // lock with the clear in `invalidate_disk_listing`, so
             // a scan from before an accounts sync can never slip
             // its stale listing into the cache.
             let mut cache = lock(&self.disk_listing_cache);
             if self.disk_listing_generation.load(Ordering::SeqCst) == generation {
-                *cache = Some((tokio::time::Instant::now(), listing.clone()));
+                *cache = Some((tokio::time::Instant::now(), Arc::clone(&listing)));
                 return listing;
             }
         }
+    }
+
+    /// Header fields of every playlist in the disk listing of
+    /// owners whose state is not loaded, oldest listing order.
+    pub async fn disk_playlist_headers(&self) -> Vec<(String, PlaylistHeaderInfo)> {
+        let listing = self.disk_listing_shared().await;
+        listing
+            .iter()
+            .flat_map(|(owner, data)| {
+                data.playlists.iter().map(|playlist| (owner.clone(), PlaylistHeaderInfo::from_playlist(playlist)))
+            })
+            .collect()
+    }
+
+    /// One playlist of the disk listing by id. Only that playlist
+    /// clones; the listing itself stays shared.
+    pub async fn disk_playlist(&self, playlist_id: &str) -> Option<(String, PlaylistData)> {
+        let listing = self.disk_listing_shared().await;
+        listing.iter().find_map(|(owner, data)| {
+            data.playlists
+                .iter()
+                .find(|playlist| playlist.id == playlist_id)
+                .map(|playlist| (owner.clone(), playlist.clone()))
+        })
+    }
+
+    /// Header fields of the playlists of one loaded key, read
+    /// under its lock without cloning entries or the whole state.
+    pub async fn playlist_headers(&self, key: &str) -> Result<Vec<PlaylistHeaderInfo>, UserStateError> {
+        self.read(key, |data| data.playlists.iter().map(PlaylistHeaderInfo::from_playlist).collect()).await
+    }
+
+    /// The one playlist of one key with the given id, cloned under
+    /// its lock. `None` when the key holds no such playlist.
+    pub async fn playlist_by_id(&self, key: &str, playlist_id: &str) -> Result<Option<PlaylistData>, UserStateError> {
+        self.read(key, |data| data.playlists.iter().find(|playlist| playlist.id == playlist_id).cloned()).await
     }
 
     /// Test helper: installs a listing that every cached read
@@ -2219,6 +2689,9 @@ fn commit_version(data: &mut UserStateData, entry: &UserEntry) {
         let generation = entry.rollover_generation.fetch_add(1, Ordering::SeqCst).wrapping_add(1);
         entry.mark_persisted(generation, 0);
     }
+    // The version lives in the meta record, so every commit
+    // tracks it even when the edit touched nothing else.
+    data.mark_dirty((KIND_META, String::new()));
 }
 
 /// The outcome of one snapshot write attempt. Only `Written` and
@@ -2244,13 +2717,26 @@ enum PersistOutcome {
 /// the complete key.
 fn state_stem(key: &str) -> String { tuliprox_core::model::music_state_stem(key) }
 
-/// Writes one snapshot unless a newer or equal version is already on
-/// disk. The write lock serializes the writers of one user, and the
-/// generation and version check under that lock drops snapshots that
-/// went stale while waiting for the lock. A snapshot captured before
-/// a version rollover writes nothing. A retired entry writes nothing.
-/// Failures come back as errors; callers that flush in the background
-/// log them at their task boundary.
+/// Puts the keys a failed write took, from the capture and from
+/// a recovery clone, back into the pending sets of the entry.
+fn restore_taken(
+    entry: &UserEntry,
+    snapshot: &FlushSnapshot,
+    recovery_taken: Option<&(BTreeSet<StateKey>, BTreeSet<StateKey>)>,
+) {
+    if let Some((dirty, removed)) = recovery_taken {
+        entry.restore_dirty(dirty, removed);
+    }
+    entry.restore_dirty(&snapshot.dirty_keys, &snapshot.removed_keys);
+}
+
+/// Writes one captured batch unless a newer or equal version is
+/// already on disk. The write lock serializes the writers of one
+/// user, and the generation and version check under that lock drops
+/// snapshots that went stale while waiting for the lock. A snapshot
+/// captured before a version rollover writes nothing. A retired
+/// entry writes nothing. Failures come back as errors; callers that
+/// flush in the background log them at their task boundary.
 async fn persist_snapshot(
     storage_dir: &std::path::Path,
     entry: &Arc<UserEntry>,
@@ -2263,56 +2749,70 @@ async fn persist_snapshot(
         return Ok(PersistOutcome::Retired);
     }
     if snapshot.generation != entry.rollover_generation.load(Ordering::SeqCst) {
+        entry.restore_dirty(&snapshot.dirty_keys, &snapshot.removed_keys);
         return Ok(PersistOutcome::Stale);
     }
     let (persisted_generation, persisted_version) = entry.persisted_marker();
     if snapshot.generation == persisted_generation && snapshot.version <= persisted_version {
+        entry.restore_dirty(&snapshot.dirty_keys, &snapshot.removed_keys);
         return Ok(PersistOutcome::AlreadyPersisted);
     }
-    let version = snapshot.version;
-    let mut effective = snapshot.data.clone();
-    effective.username = username.to_string();
-    effective.version = version;
     let path = storage_dir.join("subsonic").join("users").join(format!("{}.db", state_stem(key)));
     // After an ambiguous commit error the batch may or may not be
-    // durable, so the last snapshot this entry wrote no longer
-    // describes the disk. Re-read the database (opening it replays
-    // any pending log first) and diff against what is really
+    // durable, so the tracked keys no longer describe the disk.
+    // Re-read the database (opening it replays any pending log
+    // first) and diff the live state against what is really
     // stored; a later edit that reverts a record to its old value
-    // must still reach the disk.
-    if entry.baseline_is_unknown() {
+    // must still reach the disk. Only this rare path compares
+    // whole states.
+    let mut write_generation = snapshot.generation;
+    let mut write_version = snapshot.version;
+    let mut recovery_taken: Option<(BTreeSet<StateKey>, BTreeSet<StateKey>)> = None;
+    let (upserts, deletes) = if entry.baseline_is_unknown() {
         let load_path = path.clone();
-        match tokio::task::spawn_blocking(move || load_user_db(&load_path)).await {
-            Ok(Ok(Some(mut data))) => {
-                data.username = username.to_string();
-                // The reloaded records are the new diff baseline.
-                // Only an exact match counts as persisted: after a
-                // version rollover the disk can still hold the old
-                // generation at u64::MAX while this snapshot waits
-                // at version 1 of the new one, and a version-only
-                // comparison would mark that unwritten state done.
-                let (upserts, deletes) = diff_records(&data, &effective);
-                let already_persisted = upserts.is_empty() && deletes.is_empty();
-                entry.store_persisted_snapshot(data);
-                entry.clear_baseline_unknown();
-                if already_persisted {
-                    entry.mark_persisted(snapshot.generation, version);
-                    return Ok(PersistOutcome::AlreadyPersisted);
-                }
-            }
-            Ok(Ok(None)) => {
-                entry.store_persisted_snapshot(UserStateData::default());
-                entry.clear_baseline_unknown();
-            }
+        let stored = match tokio::task::spawn_blocking(move || load_user_db(&load_path)).await {
+            Ok(Ok(stored)) => stored,
             Ok(Err(err)) => {
+                entry.restore_dirty(&snapshot.dirty_keys, &snapshot.removed_keys);
                 return Err(UserStateError::Io(format!("could not reload user state {}: {err}", path.display())));
             }
             Err(err) => {
+                entry.restore_dirty(&snapshot.dirty_keys, &snapshot.removed_keys);
                 return Err(UserStateError::Io(format!("could not reload user state {}: {err}", path.display())));
             }
+        };
+        let (generation, version, diff, taken) = {
+            let mut data = lock(&entry.data);
+            let generation = entry.rollover_generation.load(Ordering::SeqCst);
+            let taken = (std::mem::take(&mut data.dirty_records), std::mem::take(&mut data.removed_records));
+            let mut effective = data.clone();
+            effective.username = username.to_string();
+            let stored = stored.unwrap_or_default();
+            let diff = diff_records(&stored, &effective);
+            (generation, effective.version, diff, taken)
+        };
+        if generation != snapshot.generation {
+            entry.restore_dirty(&taken.0, &taken.1);
+            entry.restore_dirty(&snapshot.dirty_keys, &snapshot.removed_keys);
+            return Ok(PersistOutcome::Stale);
         }
-    }
-    let (upserts, deletes) = diff_records(&entry.persisted_snapshot(), &effective);
+        write_generation = generation;
+        write_version = version;
+        recovery_taken = Some(taken);
+        entry.clear_baseline_unknown();
+        if diff.0.is_empty() && diff.1.is_empty() {
+            // Only an exact match counts as persisted: after a
+            // version rollover the disk can still hold the old
+            // generation at u64::MAX while this snapshot waits
+            // at version 1 of the new one, and a version-only
+            // comparison would mark that unwritten state done.
+            entry.mark_persisted(write_generation, write_version);
+            return Ok(PersistOutcome::AlreadyPersisted);
+        }
+        diff
+    } else {
+        (snapshot.upserts.clone(), snapshot.deletes.clone())
+    };
     #[cfg(test)]
     {
         let hold = lock(&entry.test_flush_hold).clone();
@@ -2333,6 +2833,7 @@ async fn persist_snapshot(
         {
             #[cfg(test)]
             if entry.test_fail_after_write.swap(false, Ordering::SeqCst) {
+                restore_taken(entry, snapshot, recovery_taken.as_ref());
                 entry.mark_baseline_unknown();
                 return Err(UserStateError::Io(format!(
                     "could not write user state {}: injected commit error",
@@ -2341,23 +2842,34 @@ async fn persist_snapshot(
             }
         }
         Ok(Err(err)) => {
+            restore_taken(entry, snapshot, recovery_taken.as_ref());
             entry.mark_baseline_unknown();
             return Err(UserStateError::Io(format!("could not write user state {}: {err}", path.display())));
         }
         Err(err) => {
+            restore_taken(entry, snapshot, recovery_taken.as_ref());
             entry.mark_baseline_unknown();
             return Err(UserStateError::Io(format!("could not write user state {}: {err}", path.display())));
         }
     }
-    entry.store_persisted_snapshot(effective);
-    entry.mark_persisted(snapshot.generation, version);
+    entry.mark_persisted(write_generation, write_version);
     Ok(PersistOutcome::Written { upserts: upsert_count, deletes: delete_count })
 }
 
-/// The records of one snapshot, keyed for the database. The
-/// snapshot username and version land in the meta record.
-fn state_records(data: &UserStateData) -> BTreeMap<StateKey, StateRecord> {
-    let mut records: BTreeMap<StateKey, StateRecord> = BTreeMap::new();
+/// The record key of one queue entry order. The zero-padded
+/// order keeps the sorted record order equal to the queue order.
+fn queue_entry_key(order: u64) -> StateKey { (KIND_QUEUE_ENTRY, format!("{order:020}")) }
+
+/// The record key of one recent play. The sign-bit flip keeps
+/// signed play times in key order, and the sequence breaks ties
+/// between plays in one millisecond while older plays leave.
+fn recent_play_key(played_at_ms: i64, seq: u64) -> StateKey {
+    let ordered_ms = played_at_ms.cast_unsigned() ^ (1_u64 << 63);
+    (KIND_RECENT_PLAY, format!("{ordered_ms:020}:{seq:020}"))
+}
+
+/// The meta record of one state under the account username.
+fn meta_record(data: &UserStateData, username: &str) -> MetaRecord {
     let (queue_current, queue_current_index) = match data
         .play_queue
         .current_entry_id
@@ -2366,8 +2878,8 @@ fn state_records(data: &UserStateData) -> BTreeMap<StateKey, StateRecord> {
         Some(index) => (Some(data.play_queue.entries[index].track_id.clone()), Some(index)),
         None => (None, None),
     };
-    let meta = MetaRecord {
-        username: data.username.clone(),
+    MetaRecord {
+        username: username.to_string(),
         version: data.version,
         lastfm_auth_attempt: data.lastfm_auth_attempt,
         queue_current,
@@ -2384,8 +2896,147 @@ fn state_records(data: &UserStateData) -> BTreeMap<StateKey, StateRecord> {
         listenbrainz_connection_id: data.listenbrainz_connection_id,
         lastfm_connection_id: data.lastfm_connection_id,
         queue_position_version: data.play_queue.position_version,
-    };
-    records.insert((KIND_META, String::new()), StateRecord::Meta(meta));
+    }
+}
+
+/// The stored form of one playlist.
+fn stored_playlist(playlist: &PlaylistData) -> StoredPlaylist {
+    StoredPlaylist {
+        order: playlist.order,
+        id: playlist.id.clone(),
+        name: playlist.name.clone(),
+        comment: playlist.comment.clone(),
+        public: playlist.public,
+        created_ms: playlist.created_ms,
+        changed_ms: playlist.changed_ms,
+        entries: playlist.entries.clone(),
+        source_url: playlist.source_url.clone(),
+        revision: playlist.revision,
+    }
+}
+
+/// The stored form of one queue entry.
+fn stored_queue_entry(entry: &QueueEntryData) -> StoredQueueEntry {
+    StoredQueueEntry { entry_id: entry.entry_id, track_id: entry.track_id.clone() }
+}
+
+/// The sequence of one recent play by index. Plays without a
+/// stored sequence take the next sequences in list order.
+fn recent_play_seq(data: &UserStateData, index: usize) -> u64 {
+    data.recent_play_seqs
+        .get(index)
+        .copied()
+        .unwrap_or_else(|| data.next_play_seq.saturating_add(u64::try_from(index).unwrap_or(u64::MAX)))
+}
+
+/// Builds the queue entry records once when a capture holds any
+/// of them, so each tracked entry resolves without a scan.
+fn queue_records_index(data: &UserStateData, dirty: &BTreeSet<StateKey>) -> Option<BTreeMap<StateKey, StateRecord>> {
+    if !dirty.iter().any(|(kind, _)| *kind == KIND_QUEUE_ENTRY) {
+        return None;
+    }
+    Some(
+        data.play_queue
+            .entries
+            .iter()
+            .map(|entry| (queue_entry_key(entry.order), StateRecord::QueueEntry(stored_queue_entry(entry))))
+            .collect(),
+    )
+}
+
+/// Builds the recent play records once when a capture holds any
+/// of them, so each tracked play resolves without a scan.
+fn recent_records_index(data: &UserStateData, dirty: &BTreeSet<StateKey>) -> Option<BTreeMap<StateKey, StateRecord>> {
+    if !dirty.iter().any(|(kind, _)| *kind == KIND_RECENT_PLAY) {
+        return None;
+    }
+    Some(
+        data.recent_plays
+            .iter()
+            .enumerate()
+            .map(|(index, (track_id, played_at_ms))| {
+                let seq = recent_play_seq(data, index);
+                let stored = StoredRecentPlay { track_id: track_id.clone(), played_at_ms: *played_at_ms, seq };
+                (recent_play_key(*played_at_ms, seq), StateRecord::RecentPlay(stored))
+            })
+            .collect(),
+    )
+}
+
+/// The current value of one tracked record key, when the state
+/// still holds it. The meta record takes the account username.
+fn record_value(
+    data: &UserStateData,
+    key: &StateKey,
+    username: &str,
+    queue_records: Option<&BTreeMap<StateKey, StateRecord>>,
+    recent_records: Option<&BTreeMap<StateKey, StateRecord>>,
+) -> Option<StateRecord> {
+    match key.0 {
+        KIND_META => Some(StateRecord::Meta(meta_record(data, username))),
+        KIND_STAR => data.starred.get(&key.1).copied().map(StateRecord::Star),
+        KIND_RATING => data.ratings.get(&key.1).copied().map(StateRecord::Rating),
+        KIND_PLAY => data.plays.get(&key.1).copied().map(StateRecord::Play),
+        KIND_PLAYLIST => data
+            .playlists
+            .iter()
+            .find(|playlist| playlist.id == key.1)
+            .map(|playlist| StateRecord::Playlist(stored_playlist(playlist))),
+        KIND_QUEUE_ENTRY => queue_records.and_then(|records| records.get(key).cloned()).or_else(|| {
+            data.play_queue
+                .entries
+                .iter()
+                .find(|entry| queue_entry_key(entry.order) == *key)
+                .map(|entry| StateRecord::QueueEntry(stored_queue_entry(entry)))
+        }),
+        KIND_BOOKMARK => data.bookmarks.get(&key.1).map(|bookmark| {
+            StateRecord::Bookmark(StoredBookmark {
+                position_ms: bookmark.position_ms,
+                comment: bookmark.comment.clone(),
+                created_ms: bookmark.created_ms,
+                changed_ms: bookmark.changed_ms,
+            })
+        }),
+        KIND_LISTENBRAINZ => data.listenbrainz_token.clone().map(StateRecord::ListenBrainz),
+        KIND_LASTFM => data.lastfm.as_ref().map(|session| {
+            StateRecord::LastFm(StoredLastFm {
+                session_key: session.session_key.clone(),
+                username: session.username.clone(),
+            })
+        }),
+        KIND_RECENT_PLAY => recent_records.and_then(|records| records.get(key).cloned()).or_else(|| {
+            data.recent_plays.iter().enumerate().find_map(|(index, (track_id, played_at_ms))| {
+                let seq = recent_play_seq(data, index);
+                (recent_play_key(*played_at_ms, seq) == *key).then(|| {
+                    StateRecord::RecentPlay(StoredRecentPlay {
+                        track_id: track_id.clone(),
+                        played_at_ms: *played_at_ms,
+                        seq,
+                    })
+                })
+            })
+        }),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+static STATE_RECORDS_CALLS: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(test)]
+pub(crate) fn state_records_calls_for_test() -> u64 { STATE_RECORDS_CALLS.load(Ordering::SeqCst) }
+
+#[cfg(test)]
+pub(crate) fn reset_state_records_calls_for_test() { STATE_RECORDS_CALLS.store(0, Ordering::SeqCst); }
+
+/// The records of one state, keyed for the database. Whole-state
+/// assembly stays for test seeding and the ambiguous-commit
+/// recovery diff; the flush path materializes tracked keys only.
+fn state_records(data: &UserStateData) -> BTreeMap<StateKey, StateRecord> {
+    #[cfg(test)]
+    STATE_RECORDS_CALLS.fetch_add(1, Ordering::SeqCst);
+    let mut records: BTreeMap<StateKey, StateRecord> = BTreeMap::new();
+    records.insert((KIND_META, String::new()), StateRecord::Meta(meta_record(data, &data.username)));
     for (id, starred_ms) in &data.starred {
         records.insert((KIND_STAR, id.clone()), StateRecord::Star(*starred_ms));
     }
@@ -2396,27 +3047,10 @@ fn state_records(data: &UserStateData) -> BTreeMap<StateKey, StateRecord> {
         records.insert((KIND_PLAY, id.clone()), StateRecord::Play(*play));
     }
     for playlist in &data.playlists {
-        let stored = StoredPlaylist {
-            order: playlist.order,
-            id: playlist.id.clone(),
-            name: playlist.name.clone(),
-            comment: playlist.comment.clone(),
-            public: playlist.public,
-            created_ms: playlist.created_ms,
-            changed_ms: playlist.changed_ms,
-            entries: playlist.entries.clone(),
-            source_url: playlist.source_url.clone(),
-            revision: playlist.revision,
-        };
-        records.insert((KIND_PLAYLIST, playlist.id.clone()), StateRecord::Playlist(stored));
+        records.insert((KIND_PLAYLIST, playlist.id.clone()), StateRecord::Playlist(stored_playlist(playlist)));
     }
-    // Queue entries key on their order key, so an insert,
-    // remove or move writes only the entries it touched. The
-    // zero-padded order keeps the sorted record order equal to
-    // the queue order.
     for entry in &data.play_queue.entries {
-        let stored = StoredQueueEntry { entry_id: entry.entry_id, track_id: entry.track_id.clone() };
-        records.insert((KIND_QUEUE_ENTRY, format!("{:020}", entry.order)), StateRecord::QueueEntry(stored));
+        records.insert(queue_entry_key(entry.order), StateRecord::QueueEntry(stored_queue_entry(entry)));
     }
     for (id, bookmark) in &data.bookmarks {
         let stored = StoredBookmark {
@@ -2435,28 +3069,20 @@ fn state_records(data: &UserStateData) -> BTreeMap<StateKey, StateRecord> {
         records.insert((KIND_LASTFM, String::new()), StateRecord::LastFm(stored));
     }
     for (index, (track_id, played_at_ms)) in data.recent_plays.iter().enumerate() {
-        // The sign-bit flip keeps signed play times in key order;
-        // the stored sequence breaks ties between plays in one
-        // millisecond and stays fixed when older plays leave.
-        let seq = data
-            .recent_play_seqs
-            .get(index)
-            .copied()
-            .unwrap_or_else(|| data.next_play_seq.saturating_add(u64::try_from(index).unwrap_or(u64::MAX)));
-        let ordered_ms = played_at_ms.cast_unsigned() ^ (1_u64 << 63);
-        let key = format!("{ordered_ms:020}:{seq:020}");
+        let seq = recent_play_seq(data, index);
         let stored = StoredRecentPlay { track_id: track_id.clone(), played_at_ms: *played_at_ms, seq };
-        records.insert((KIND_RECENT_PLAY, key), StateRecord::RecentPlay(stored));
+        records.insert(recent_play_key(*played_at_ms, seq), StateRecord::RecentPlay(stored));
     }
     records
 }
 
-/// The upserts and deletes that turn the persisted snapshot into
-/// the current one. The meta record is written whenever it changed,
-/// version included, so the version on disk never lags the state
-/// that a restart would load.
-fn diff_records(persisted: &UserStateData, current: &UserStateData) -> (Vec<(StateKey, StateRecord)>, Vec<StateKey>) {
-    let old_records = state_records(persisted);
+/// The upserts and deletes that turn the stored state into the
+/// current one. Only the ambiguous-commit recovery diff uses this
+/// whole-state comparison; the meta record is written whenever
+/// it changed, version included, so the version on disk never
+/// lags the state that a restart would load.
+fn diff_records(stored: &UserStateData, current: &UserStateData) -> (Vec<(StateKey, StateRecord)>, Vec<StateKey>) {
+    let old_records = state_records(stored);
     let new_records = state_records(current);
     let mut upserts = Vec::new();
     let mut deletes = Vec::new();
@@ -2631,18 +3257,21 @@ fn is_corruption_error(err: &io::Error) -> bool {
 /// as `None`. Opening the database replays a pending write-ahead
 /// log first, so an interrupted flush still lands.
 fn load_user_db(path: &Path) -> io::Result<Option<UserStateData>> {
-    match path.try_exists() {
-        Ok(false) => return Ok(None),
-        Ok(true) => {}
-        Err(err) => return Err(err),
-    }
     // Recovery runs as its own step before the database opens, so
     // a WAL failure answers as a recovery failure and never as a
-    // decode failure of the main file.
+    // decode failure of the main file. A pending WAL is checked
+    // before a missing database reads as empty: recovery needs
+    // the main file, so its failure keeps the caller from loading
+    // an empty state beside a WAL that still holds committed work.
     let wal_pending = tuliprox_repository::wal_path(path).try_exists()?
         || tuliprox_repository::wal_temporary_path(path).try_exists()?;
     if wal_pending {
         tuliprox_repository::recover_pending_wal(path)?;
+    }
+    match path.try_exists() {
+        Ok(false) => return Ok(None),
+        Ok(true) => {}
+        Err(err) => return Err(err),
     }
     let mut query = match BPlusTreeQuery::<StateKey, StateRecord>::try_new(path) {
         Ok(query) => query,
@@ -2796,7 +3425,7 @@ mod tests {
         let store = test_store(dir.path());
         store
             .update("music:alice", |data| {
-                data.starred.insert("song-1".to_string(), 100);
+                data.set_starred("song-1".to_string(), 100);
                 Ok(())
             })
             .await
@@ -2806,7 +3435,10 @@ mod tests {
         let stale = FlushSnapshot {
             generation: entry.rollover_generation.load(std::sync::atomic::Ordering::SeqCst),
             version: 1,
-            data: UserStateData { version: 1, ..UserStateData::default() },
+            upserts: Vec::new(),
+            deletes: Vec::new(),
+            dirty_keys: std::collections::BTreeSet::default(),
+            removed_keys: std::collections::BTreeSet::default(),
         };
         persist_snapshot(&store.storage_dir, &entry, "music:alice", "alice", &stale)
             .await
@@ -2821,7 +3453,7 @@ mod tests {
                 if data.starred.contains_key("song-1") {
                     return Err(UserStateError::limit("no room"));
                 }
-                data.starred.insert("song-2".to_string(), 200);
+                data.set_starred("song-2".to_string(), 200);
                 Ok(())
             })
             .await;
@@ -2839,7 +3471,7 @@ mod tests {
             let id = format!("song-{index}");
             store
                 .update("music:alice", move |data| {
-                    data.starred.insert(id, 100);
+                    data.set_starred(id, 100);
                     Ok(())
                 })
                 .await
@@ -2872,8 +3504,8 @@ mod tests {
         let first = test_store(&root);
         first
             .update("music:bob", |data| {
-                data.ratings.insert("album-1".to_string(), 4);
-                data.plays.insert("song-1".to_string(), super::PlayStat { count: 2, last_ms: 500 });
+                data.set_rating("album-1".to_string(), 4);
+                data.set_play("song-1".to_string(), super::PlayStat { count: 2, last_ms: 500 });
                 Ok(())
             })
             .await
@@ -2909,7 +3541,7 @@ mod tests {
         // The empty start owns a fresh file on the next commit.
         store
             .update("music:alice", |data| {
-                data.starred.insert("song-1".to_string(), 100);
+                data.set_starred("song-1".to_string(), 100);
                 Ok(())
             })
             .await
@@ -2928,7 +3560,7 @@ mod tests {
         assert!(matches!(read_err, UserStateError::Io(_)), "read error is Io: {read_err}");
         let update_err = store
             .update("music:alice", |data| {
-                data.starred.insert("song-1".to_string(), 100);
+                data.set_starred("song-1".to_string(), 100);
                 Ok(())
             })
             .await
@@ -2957,7 +3589,7 @@ mod tests {
         for (key, song) in [("music:alice", "song-1"), ("music:bob", "song-2")] {
             store
                 .update(key, |data| {
-                    data.starred.insert(song.to_string(), 100);
+                    data.set_starred(song.to_string(), 100);
                     Ok(())
                 })
                 .await
@@ -3012,11 +3644,11 @@ mod tests {
         let store = test_store(dir.path());
         store
             .update("music:alice", |data| {
-                data.listenbrainz_token = Some("lb-secret".to_string());
-                data.lastfm = Some(super::LastFmSessionData {
+                data.set_listenbrainz_token(Some("lb-secret".to_string()));
+                data.set_lastfm(Some(super::LastFmSessionData {
                     session_key: "lf-secret".to_string(),
                     username: "lfuser".to_string(),
-                });
+                }));
                 Ok(())
             })
             .await
@@ -3039,7 +3671,7 @@ mod tests {
         *current.lock().expect("provider lock") = dir_b.path().to_path_buf();
         store
             .update("music:alice", |data| {
-                data.starred.insert("song-1".to_string(), 100);
+                data.set_starred("song-1".to_string(), 100);
                 Ok(())
             })
             .await
@@ -3085,7 +3717,7 @@ mod tests {
         let store = test_store(dir.path());
         store
             .update("music:alice", |data| {
-                data.starred.insert("song-1".to_string(), 100);
+                data.set_starred("song-1".to_string(), 100);
                 Ok(())
             })
             .await
@@ -3096,7 +3728,7 @@ mod tests {
         std::fs::write(&users_dir, b"blocked").expect("blocking file");
         store
             .update("music:alice", |data| {
-                data.starred.insert("song-2".to_string(), 200);
+                data.set_starred("song-2".to_string(), 200);
                 Ok(())
             })
             .await
@@ -3112,8 +3744,8 @@ mod tests {
         let store = test_store(dir.path());
         store
             .update("music:alice", |data| {
-                data.starred.insert("song-1".to_string(), 100);
-                data.listenbrainz_token = Some("lb-secret".to_string());
+                data.set_starred("song-1".to_string(), 100);
+                data.set_listenbrainz_token(Some("lb-secret".to_string()));
                 Ok(())
             })
             .await
@@ -3133,7 +3765,7 @@ mod tests {
         // sync never deletes or moves state files.
         store
             .update("music:alice", |data| {
-                data.starred.insert("song-2".to_string(), 200);
+                data.set_starred("song-2".to_string(), 200);
                 Ok(())
             })
             .await
@@ -3341,7 +3973,7 @@ mod tests {
             matches!(
                 store
                     .update("music:shared", |data| {
-                        data.starred.insert("song-1".to_string(), 100);
+                        data.set_starred("song-1".to_string(), 100);
                         Ok(())
                     })
                     .await,
@@ -3409,6 +4041,7 @@ mod tests {
             started_ms: 1000,
             expires_at_ms,
             epoch: store.epoch("music:alice"),
+            report_seq: 0,
         };
         store.set_now_playing(entry("phone", 1));
         store.set_now_playing(entry("desktop", 4_000_000_000_000));
@@ -3467,6 +4100,38 @@ mod tests {
                 .map(|entry| (entry.order, entry.entry_id, entry.track_id.as_str()))
                 .collect::<Vec<_>>(),
             vec![(QUEUE_ORDER_STEP, 1, "a"), (2 * QUEUE_ORDER_STEP, 3, "x"), (3 * QUEUE_ORDER_STEP, 2, "b"),]
+        );
+    }
+
+    #[test]
+    fn queue_batch_insert_and_remove_keep_exact_order_and_fallback() {
+        let mut queue = QueueData::default();
+        for index in 0..50 {
+            queue.push_entry(&format!("t{index}"));
+        }
+        let fresh: Vec<String> = (0..30).map(|index| format!("fresh-{index}")).collect();
+        let created = queue.insert_at(10, &fresh);
+        assert_eq!(created, (51..=80).collect::<Vec<u64>>());
+        assert_eq!(queue.entries.len(), 80);
+        let track_ids: Vec<&str> = queue.entries.iter().map(|entry| entry.track_id.as_str()).collect();
+        assert_eq!(track_ids[9], "t9");
+        assert_eq!(track_ids[10], "fresh-0");
+        assert_eq!(track_ids[39], "fresh-29");
+        assert_eq!(track_ids[40], "t10");
+        assert!(queue.entries.windows(2).all(|pair| pair[0].order < pair[1].order), "orders stay increasing");
+        queue.set_current_entry(created[5], 700).expect("current lands");
+        let mut remove: Vec<u64> = created[..10].to_vec();
+        remove.push(created[5]);
+        queue.remove_entries(&remove).expect("batch remove lands");
+        assert_eq!(queue.entries.len(), 70);
+        assert_eq!(queue.current_entry_id, Some(created[10]), "the next survivor becomes current");
+        assert_eq!(queue.position_ms, 0);
+        let before: Vec<u64> = queue.entries.iter().map(|entry| entry.entry_id).collect();
+        assert_eq!(queue.remove_entries(&[created[10], 999_999]), Err(UserStateError::Superseded));
+        assert_eq!(
+            queue.entries.iter().map(|entry| entry.entry_id).collect::<Vec<u64>>(),
+            before,
+            "a rejected batch remove stores nothing"
         );
     }
 
@@ -3586,6 +4251,7 @@ mod tests {
             started_ms: 1000,
             expires_at_ms: 4_000_000_000_000,
             epoch: store.epoch("music:alice"),
+            report_seq: 0,
         };
         store.set_now_playing(entry("song-1", "phone"));
         store.set_now_playing(entry("song-2", "phone"));
@@ -3665,7 +4331,7 @@ mod tests {
         let store = test_store(dir.path());
         store
             .update("music:alice", |data| {
-                data.starred.insert("song-1".to_string(), 100);
+                data.set_starred("song-1".to_string(), 100);
                 Ok(())
             })
             .await
@@ -3704,7 +4370,7 @@ mod tests {
         let store = test_store(dir.path());
         store
             .update("music:alice", |data| {
-                data.starred.insert("song-1".to_string(), 100);
+                data.set_starred("song-1".to_string(), 100);
                 Ok(())
             })
             .await
@@ -3712,7 +4378,7 @@ mod tests {
         store.flush_user("music:alice").await.expect("flush");
         let hold = store.arm_test_hold("music:alice", super::TestGatePoint::BeforeDataLock);
         let mut pending = std::pin::pin!(store.update("music:alice", |data| {
-            data.starred.insert("song-2".to_string(), 200);
+            data.set_starred("song-2".to_string(), 200);
             Ok(())
         }));
         let waker = std::task::Waker::noop();
@@ -3746,7 +4412,7 @@ mod tests {
         let store = test_store(dir.path());
         store
             .update("music:alice", |data| {
-                data.starred.insert("song-1".to_string(), 100);
+                data.set_starred("song-1".to_string(), 100);
                 Ok(())
             })
             .await
@@ -3784,7 +4450,7 @@ mod tests {
         let store = test_store(dir.path());
         store
             .update("music:alice", |data| {
-                data.playlists.push(super::PlaylistData {
+                data.upsert_playlist(super::PlaylistData {
                     id: "pl-1".to_string(),
                     name: "Mix".to_string(),
                     comment: None,
@@ -3813,7 +4479,7 @@ mod tests {
         let store = test_store(dir.path());
         store
             .update("music:alice", |data| {
-                data.starred.insert("song-1".to_string(), 100);
+                data.set_starred("song-1".to_string(), 100);
                 Ok(())
             })
             .await
@@ -3824,7 +4490,7 @@ mod tests {
         assert!(
             store
                 .update("music:alice", |data| {
-                    data.starred.insert("song-2".to_string(), 200);
+                    data.set_starred("song-2".to_string(), 200);
                     Ok(())
                 })
                 .await
@@ -3845,7 +4511,7 @@ mod tests {
         assert!(
             store
                 .update("music:ghost", |data| {
-                    data.starred.insert("song-1".to_string(), 100);
+                    data.set_starred("song-1".to_string(), 100);
                     Ok(())
                 })
                 .await
@@ -3866,7 +4532,7 @@ mod tests {
         assert_eq!(loaded.version, u64::MAX);
         store
             .update("music:alice", |data| {
-                data.starred.insert("song-1".to_string(), 100);
+                data.set_starred("song-1".to_string(), 100);
                 Ok(())
             })
             .await
@@ -3879,7 +4545,7 @@ mod tests {
         assert_eq!(on_disk.starred.get("song-1"), Some(&100));
         store
             .update("music:alice", |data| {
-                data.starred.insert("song-2".to_string(), 200);
+                data.set_starred("song-2".to_string(), 200);
                 Ok(())
             })
             .await
@@ -3905,17 +4571,24 @@ mod tests {
         // A flush snapshot captured before the rollover, like a
         // debounced flush captures it.
         let entry = store.entry_for("music:alice");
-        let stale = FlushSnapshot { generation: 0, version: u64::MAX, data: loaded.clone() };
+        let stale = FlushSnapshot {
+            generation: 0,
+            version: u64::MAX,
+            upserts: Vec::new(),
+            deletes: Vec::new(),
+            dirty_keys: std::collections::BTreeSet::default(),
+            removed_keys: std::collections::BTreeSet::default(),
+        };
         store
             .update("music:alice", |data| {
-                data.starred.insert("song-1".to_string(), 100);
+                data.set_starred("song-1".to_string(), 100);
                 Ok(())
             })
             .await
             .expect("rollover commit");
         store
             .update("music:alice", |data| {
-                data.starred.insert("song-2".to_string(), 200);
+                data.set_starred("song-2".to_string(), 200);
                 Ok(())
             })
             .await
@@ -3947,7 +4620,7 @@ mod tests {
         }
         store
             .update("music:alice", |data| {
-                data.starred.insert("song-1".to_string(), 100);
+                data.set_starred("song-1".to_string(), 100);
                 Ok(())
             })
             .await
@@ -3979,6 +4652,7 @@ mod tests {
                 started_ms: 1000,
                 expires_at_ms: 4_000_000_000_000,
                 epoch: store.epoch(&key),
+                report_seq: 0,
             }
         };
         for index in 0..150 {
@@ -4014,7 +4688,9 @@ mod tests {
             write_locks: std::sync::Mutex::new(std::collections::HashMap::new()),
             accounts: std::sync::Mutex::new(super::MusicAccounts::default()),
             now_playing: std::sync::Mutex::new(Vec::new()),
+            now_playing_reports: std::sync::atomic::AtomicU64::new(0),
             web_reports: std::sync::Mutex::new(std::collections::HashMap::new()),
+            web_playbacks: std::sync::Mutex::new(std::collections::HashMap::new()),
             scrobble_hook: std::sync::Mutex::new(None),
             lastfm_pending: std::sync::Mutex::new(std::collections::HashMap::new()),
             shutdown: Some(token.clone()),
@@ -4033,7 +4709,7 @@ mod tests {
         store.seed_accounts_for_test(&[("alice", Some("alice"))]);
         store
             .update("music:alice", |data| {
-                data.starred.insert("song-1".to_string(), 100);
+                data.set_starred("song-1".to_string(), 100);
                 Ok(())
             })
             .await
@@ -4066,7 +4742,7 @@ mod tests {
         let first_epoch = store.epoch("music:alice");
         store
             .update_if_epoch("music:alice", first_epoch, |data| {
-                data.starred.insert("song-1".to_string(), 100);
+                data.set_starred("song-1".to_string(), 100);
                 Ok(())
             })
             .await
@@ -4078,14 +4754,14 @@ mod tests {
         assert!(second_epoch > first_epoch, "incarnation ids only grow");
         let stale = store
             .update_if_epoch("music:alice", first_epoch, |data| {
-                data.starred.insert("song-2".to_string(), 200);
+                data.set_starred("song-2".to_string(), 200);
                 Ok(())
             })
             .await;
         assert!(matches!(stale, Err(UserStateError::Stale)), "old epoch commit rejected: {stale:?}");
         store
             .update_if_epoch("music:alice", second_epoch, |data| {
-                data.starred.insert("song-3".to_string(), 300);
+                data.set_starred("song-3".to_string(), 300);
                 Ok(())
             })
             .await
@@ -4109,6 +4785,7 @@ mod tests {
             started_ms: 1000,
             expires_at_ms: 4_000_000_000_000,
             epoch,
+            report_seq: 0,
         };
         let predecessor_epoch = store.epoch("music:alice");
         store.set_now_playing(entry(predecessor_epoch));
@@ -4184,8 +4861,8 @@ mod tests {
         store.seed_accounts_for_test(&[("alice", Some("id-1")), ("bob", Some("bob"))]);
         store
             .update("music:id-1", |data| {
-                data.starred.insert("song-1".to_string(), 100);
-                data.listenbrainz_token = Some("lb-secret".to_string());
+                data.set_starred("song-1".to_string(), 100);
+                data.set_listenbrainz_token(Some("lb-secret".to_string()));
                 Ok(())
             })
             .await
@@ -4217,12 +4894,12 @@ mod tests {
         store.seed_accounts_for_test(&[("alice", Some("id-1")), ("bob", Some("bob"))]);
         store
             .update("music:id-1", |data| {
-                data.starred.insert("song-1".to_string(), 100);
-                data.listenbrainz_token = Some("lb-secret".to_string());
-                data.lastfm = Some(super::LastFmSessionData {
+                data.set_starred("song-1".to_string(), 100);
+                data.set_listenbrainz_token(Some("lb-secret".to_string()));
+                data.set_lastfm(Some(super::LastFmSessionData {
                     session_key: "lf-secret".to_string(),
                     username: "lfalice".to_string(),
-                });
+                }));
                 Ok(())
             })
             .await
@@ -4299,7 +4976,7 @@ mod tests {
         let store = Arc::new(test_store(dir.path()));
         store
             .update("music:alice", |data| {
-                data.starred.insert("song-1".to_string(), 100);
+                data.set_starred("song-1".to_string(), 100);
                 Ok(())
             })
             .await
@@ -4307,7 +4984,7 @@ mod tests {
         store.flush_user("music:alice").await.expect("first flush");
         store
             .update("music:alice", |data| {
-                data.starred.insert("song-2".to_string(), 200);
+                data.set_starred("song-2".to_string(), 200);
                 Ok(())
             })
             .await
@@ -4362,7 +5039,7 @@ mod tests {
         let store = Arc::new(test_store(dir.path()));
         store
             .update("music:alice", |data| {
-                data.starred.insert("song-1".to_string(), 100);
+                data.set_starred("song-1".to_string(), 100);
                 Ok(())
             })
             .await
@@ -4370,7 +5047,7 @@ mod tests {
         store.flush_user("music:alice").await.expect("first flush");
         store
             .update("music:alice", |data| {
-                data.starred.insert("song-2".to_string(), 200);
+                data.set_starred("song-2".to_string(), 200);
                 Ok(())
             })
             .await
@@ -4425,7 +5102,7 @@ mod tests {
         let store = Arc::new(test_store(dir.path()));
         store
             .update("music:alice", |data| {
-                data.starred.insert("song-1".to_string(), 100);
+                data.set_starred("song-1".to_string(), 100);
                 Ok(())
             })
             .await
@@ -4433,7 +5110,7 @@ mod tests {
         store.flush_user("music:alice").await.expect("first flush");
         store
             .update("music:alice", |data| {
-                data.starred.insert("song-2".to_string(), 200);
+                data.set_starred("song-2".to_string(), 200);
                 Ok(())
             })
             .await
@@ -4589,12 +5266,12 @@ mod tests {
         let store = test_store(dir.path());
         store
             .update("music:alice", |data| {
-                data.starred.insert("song-1".to_string(), 111);
-                data.starred.insert("song-2".to_string(), 222);
-                data.ratings.insert("album-1".to_string(), 4);
-                data.ratings.insert("song-1".to_string(), 5);
-                data.plays.insert("song-1".to_string(), super::PlayStat { count: 3, last_ms: 900 });
-                data.playlists.push(super::PlaylistData {
+                data.set_starred("song-1".to_string(), 111);
+                data.set_starred("song-2".to_string(), 222);
+                data.set_rating("album-1".to_string(), 4);
+                data.set_rating("song-1".to_string(), 5);
+                data.set_play("song-1".to_string(), super::PlayStat { count: 3, last_ms: 900 });
+                data.upsert_playlist(super::PlaylistData {
                     id: "pl-b".to_string(),
                     name: "Second".to_string(),
                     comment: Some("note".to_string()),
@@ -4606,7 +5283,7 @@ mod tests {
                     order: 0,
                     revision: 0,
                 });
-                data.playlists.push(super::PlaylistData {
+                data.upsert_playlist(super::PlaylistData {
                     id: "pl-a".to_string(),
                     name: "First".to_string(),
                     comment: None,
@@ -4618,14 +5295,16 @@ mod tests {
                     order: 1,
                     revision: 0,
                 });
-                data.play_queue.push_entry("song-1");
-                data.play_queue.push_entry("song-2");
-                data.play_queue.push_entry("song-9");
-                data.play_queue.set_current_entry(2, 1234).expect("seed current entry");
-                data.play_queue.changed_ms = 777;
-                data.play_queue.changed_by = "webui".to_string();
-                data.play_queue.revision = 7;
-                data.bookmarks.insert(
+                let mut queue = data.play_queue.clone();
+                queue.push_entry("song-1");
+                queue.push_entry("song-2");
+                queue.push_entry("song-9");
+                queue.set_current_entry(2, 1234).expect("seed current entry");
+                queue.changed_ms = 777;
+                queue.changed_by = "webui".to_string();
+                queue.revision = 7;
+                data.replace_queue(queue);
+                data.set_bookmark(
                     "song-1".to_string(),
                     super::BookmarkData {
                         position_ms: 42,
@@ -4634,11 +5313,11 @@ mod tests {
                         changed_ms: 200,
                     },
                 );
-                data.listenbrainz_token = Some("lb-token".to_string());
-                data.lastfm = Some(super::LastFmSessionData {
+                data.set_listenbrainz_token(Some("lb-token".to_string()));
+                data.set_lastfm(Some(super::LastFmSessionData {
                     session_key: "lf-key".to_string(),
                     username: "lfalice".to_string(),
-                });
+                }));
                 data.lastfm_auth_attempt = 17;
                 data.record_recent_play("song-2", 500);
                 data.record_recent_play("song-1", 500);
@@ -4713,7 +5392,7 @@ mod tests {
     /// persist seam and returns its outcome.
     async fn persist_current(store: &SubsonicUserState, key: &str, username: &str) -> PersistOutcome {
         let entry = store.entry_for(key);
-        let snapshot = entry.capture();
+        let snapshot = entry.capture(username);
         persist_snapshot(&store.storage_dir, &entry, key, username, &snapshot).await.expect("persist")
     }
 
@@ -4723,29 +5402,26 @@ mod tests {
         let store = test_store(dir.path());
         store
             .update("music:alice", |data| {
-                data.starred.insert("song-1".to_string(), 100);
+                data.set_starred("song-1".to_string(), 100);
                 Ok(())
             })
             .await
             .expect("first commit");
         store.flush_user("music:alice").await.expect("first flush");
         let entry = store.entry_for("music:alice");
-        let persisted = entry.persisted_snapshot();
 
         store
             .update("music:alice", |data| {
-                data.starred.insert("song-2".to_string(), 200);
+                data.set_starred("song-2".to_string(), 200);
                 Ok(())
             })
             .await
             .expect("star commit");
-        let mut current = store.snapshot("music:alice").await.expect("snapshot");
-        current.username = "alice".to_string();
-        let (upserts, deletes) = super::diff_records(&persisted, &current);
-        assert_eq!(count_kind(&upserts, super::KIND_STAR), 1, "only the new star record is written");
-        assert_eq!(count_kind(&upserts, super::KIND_META), 1, "the meta record carries the new version");
-        assert_eq!(deletes.len(), 0, "nothing is deleted");
-        match persist_current(&store, "music:alice", "alice").await {
+        let snapshot = entry.capture("alice");
+        assert_eq!(count_kind(&snapshot.upserts, super::KIND_STAR), 1, "only the new star record is written");
+        assert_eq!(count_kind(&snapshot.upserts, super::KIND_META), 1, "the meta record carries the new version");
+        assert_eq!(snapshot.deletes.len(), 0, "nothing is deleted");
+        match persist_snapshot(&store.storage_dir, &entry, "music:alice", "alice", &snapshot).await.expect("persist") {
             PersistOutcome::Written { upserts, deletes } => {
                 assert_eq!(upserts, 2, "the star and meta records are written");
                 assert_eq!(deletes, 0);
@@ -4764,12 +5440,12 @@ mod tests {
         let store = test_store(dir.path());
         store
             .update("music:alice", |data| {
-                data.starred.insert("song-1".to_string(), 100);
-                data.starred.insert("song-2".to_string(), 200);
+                data.set_starred("song-1".to_string(), 100);
+                data.set_starred("song-2".to_string(), 200);
                 for id in ["pl-1", "pl-2"] {
                     let order = data.next_playlist_order;
                     data.next_playlist_order = data.next_playlist_order.saturating_add(1);
-                    data.playlists.push(super::PlaylistData {
+                    data.upsert_playlist(super::PlaylistData {
                         id: id.to_string(),
                         name: id.to_string(),
                         comment: None,
@@ -4790,7 +5466,7 @@ mod tests {
 
         store
             .update("music:alice", |data| {
-                data.playlists.retain(|playlist| playlist.id != "pl-2");
+                data.remove_playlist("pl-2");
                 Ok(())
             })
             .await
@@ -4805,7 +5481,7 @@ mod tests {
 
         store
             .update("music:alice", |data| {
-                data.starred.remove("song-1");
+                data.remove_starred("song-1");
                 Ok(())
             })
             .await
@@ -4833,7 +5509,7 @@ mod tests {
                 for id in ["pl-1", "pl-2", "pl-3"] {
                     let order = data.next_playlist_order;
                     data.next_playlist_order = data.next_playlist_order.saturating_add(1);
-                    data.playlists.push(super::PlaylistData {
+                    data.upsert_playlist(super::PlaylistData {
                         id: id.to_string(),
                         name: id.to_string(),
                         comment: None,
@@ -4852,21 +5528,22 @@ mod tests {
             .expect("commit");
         store.flush_user("music:alice").await.expect("flush");
         let entry = store.entry_for("music:alice");
-        let persisted = entry.persisted_snapshot();
 
         store
             .update("music:alice", |data| {
-                data.playlists.retain(|playlist| playlist.id != "pl-1");
+                data.remove_playlist("pl-1");
                 Ok(())
             })
             .await
             .expect("removal commit");
-        let mut current = store.snapshot("music:alice").await.expect("snapshot");
-        current.username = "alice".to_string();
-        let (upserts, deletes) = super::diff_records(&persisted, &current);
-        assert_eq!(count_kind(&upserts, super::KIND_PLAYLIST), 0, "surviving playlists keep their records");
-        assert_eq!(count_delete_kind(&deletes, super::KIND_PLAYLIST), 1, "only the removed playlist record is deleted");
-        match persist_current(&store, "music:alice", "alice").await {
+        let snapshot = entry.capture("alice");
+        assert_eq!(count_kind(&snapshot.upserts, super::KIND_PLAYLIST), 0, "surviving playlists keep their records");
+        assert_eq!(
+            count_delete_kind(&snapshot.deletes, super::KIND_PLAYLIST),
+            1,
+            "only the removed playlist record is deleted"
+        );
+        match persist_snapshot(&store.storage_dir, &entry, "music:alice", "alice", &snapshot).await.expect("persist") {
             PersistOutcome::Written { upserts, deletes } => {
                 assert_eq!(upserts, 1, "only the meta record is written");
                 assert_eq!(deletes, 1);
@@ -4895,7 +5572,6 @@ mod tests {
             .expect("commit");
         store.flush_user("music:alice").await.expect("flush");
         let entry = store.entry_for("music:alice");
-        let persisted = entry.persisted_snapshot();
 
         store
             .update("music:alice", |data| {
@@ -4904,12 +5580,14 @@ mod tests {
             })
             .await
             .expect("play commit");
-        let mut current = store.snapshot("music:alice").await.expect("snapshot");
-        current.username = "alice".to_string();
-        let (upserts, deletes) = super::diff_records(&persisted, &current);
-        assert_eq!(count_kind(&upserts, super::KIND_RECENT_PLAY), 1, "only the new play record is written");
-        assert_eq!(count_delete_kind(&deletes, super::KIND_RECENT_PLAY), 1, "only the oldest play record is deleted");
-        match persist_current(&store, "music:alice", "alice").await {
+        let snapshot = entry.capture("alice");
+        assert_eq!(count_kind(&snapshot.upserts, super::KIND_RECENT_PLAY), 1, "only the new play record is written");
+        assert_eq!(
+            count_delete_kind(&snapshot.deletes, super::KIND_RECENT_PLAY),
+            1,
+            "only the oldest play record is deleted"
+        );
+        match persist_snapshot(&store.storage_dir, &entry, "music:alice", "alice", &snapshot).await.expect("persist") {
             PersistOutcome::Written { upserts, deletes } => {
                 assert_eq!(upserts, 2, "the meta record and the new play record are written");
                 assert_eq!(deletes, 1);
@@ -4929,7 +5607,7 @@ mod tests {
         let store = test_store(dir.path());
         store
             .update("music:alice", |data| {
-                data.starred.insert("song-1".to_string(), 100);
+                data.set_starred("song-1".to_string(), 100);
                 Ok(())
             })
             .await
@@ -4953,7 +5631,7 @@ mod tests {
         for key in ["music:alice", "music:bob"] {
             store
                 .update(key, |data| {
-                    data.starred.insert("song-1".to_string(), 100);
+                    data.set_starred("song-1".to_string(), 100);
                     Ok(())
                 })
                 .await
@@ -5009,7 +5687,7 @@ mod tests {
         let store = test_store(dir.path());
         store
             .update("music:alice", |data| {
-                data.starred.insert("song-1".to_string(), 100);
+                data.set_starred("song-1".to_string(), 100);
                 Ok(())
             })
             .await
@@ -5050,7 +5728,7 @@ mod tests {
         let store = test_store(dir.path());
         store
             .update("music:alice", |data| {
-                data.starred.insert("song-1".to_string(), 100);
+                data.set_starred("song-1".to_string(), 100);
                 Ok(())
             })
             .await
@@ -5075,7 +5753,7 @@ mod tests {
         let store = test_store(dir.path());
         store
             .update("music:alice", |data| {
-                data.starred.insert("song-1".to_string(), 100);
+                data.set_starred("song-1".to_string(), 100);
                 Ok(())
             })
             .await
@@ -5086,7 +5764,7 @@ mod tests {
         entry.test_fail_after_write.store(true, std::sync::atomic::Ordering::SeqCst);
         store
             .update("music:alice", |data| {
-                data.starred.insert("song-1".to_string(), 200);
+                data.set_starred("song-1".to_string(), 200);
                 Ok(())
             })
             .await
@@ -5104,7 +5782,7 @@ mod tests {
         // snapshot from before the ambiguous write.
         store
             .update("music:alice", |data| {
-                data.starred.insert("song-1".to_string(), 100);
+                data.set_starred("song-1".to_string(), 100);
                 Ok(())
             })
             .await
@@ -5122,7 +5800,7 @@ mod tests {
         let store = test_store(dir.path());
         store
             .update("music:alice", |data| {
-                data.starred.insert("song-1".to_string(), 100);
+                data.set_starred("song-1".to_string(), 100);
                 Ok(())
             })
             .await
@@ -5158,7 +5836,7 @@ mod tests {
         assert_eq!(store.snapshot("music:alice").await.expect("snapshot at max").version, u64::MAX);
         store
             .update("music:alice", |data| {
-                data.starred.insert("song-1".to_string(), 100);
+                data.set_starred("song-1".to_string(), 100);
                 Ok(())
             })
             .await
@@ -5182,5 +5860,148 @@ mod tests {
         assert_eq!(on_disk.version, 1, "the new generation version reaches disk");
         assert_eq!(on_disk.starred.get("song-1"), Some(&100), "the rollover edit reaches disk");
         assert_eq!(entry.persisted_marker(), (1, 1));
+    }
+
+    #[tokio::test]
+    async fn wal_without_main_database_fails_as_io_instead_of_loading_empty() {
+        let dir = TempDir::new().expect("temp dir");
+        let path = user_file(dir.path(), "music:alice");
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("users dir");
+        std::fs::write(tuliprox_repository::wal_path(&path), vec![0xff_u8; 128]).expect("wal written");
+        let store = test_store(dir.path());
+        let failed = store.snapshot("music:alice").await;
+        assert!(matches!(failed, Err(UserStateError::Io(_))), "wal-only state is Io: {failed:?}");
+        assert!(!path.exists(), "no empty database is created over the pending wal");
+        assert!(!store.is_loaded("music:alice"), "entry stays unloaded after wal-only failure");
+        std::fs::remove_file(tuliprox_repository::wal_path(&path)).expect("wal removed");
+        let loaded = store.snapshot("music:alice").await.expect("retry after wal removal");
+        assert_eq!(loaded.version, 0);
+        assert!(loaded.starred.is_empty());
+    }
+
+    #[tokio::test]
+    async fn temporary_wal_without_main_database_loads_empty() {
+        let dir = TempDir::new().expect("temp dir");
+        let path = user_file(dir.path(), "music:alice");
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("users dir");
+        std::fs::write(tuliprox_repository::wal_temporary_path(&path), vec![0xff_u8; 128]).expect("temp wal written");
+        let store = test_store(dir.path());
+        let loaded = store.snapshot("music:alice").await.expect("temp-only wal loads empty");
+        assert_eq!(loaded.version, 0);
+        assert!(!tuliprox_repository::wal_temporary_path(&path).exists(), "recovery consumes the temp wal");
+    }
+
+    #[tokio::test]
+    async fn position_save_writes_only_the_meta_record_without_state_records() {
+        let dir = TempDir::new().expect("temp dir");
+        let store = test_store(dir.path());
+        store
+            .update("music:alice", |data| {
+                data.set_starred("song-1".to_string(), 100);
+                let mut queue = data.play_queue.clone();
+                queue.push_entry("song-1");
+                queue.push_entry("song-2");
+                queue.set_current_entry(1, 0).expect("seed current entry");
+                data.replace_queue(queue);
+                Ok(())
+            })
+            .await
+            .expect("seed commit");
+        store.flush_user("music:alice").await.expect("seed flush");
+        super::reset_state_records_calls_for_test();
+
+        store
+            .update("music:alice", |data| data.set_queue_position(1, 42_000, 5_000, "webui"))
+            .await
+            .expect("position commit");
+        let entry = store.entry_for("music:alice");
+        let snapshot = entry.capture("alice");
+        assert_eq!(snapshot.upserts.len(), 1, "only the meta record is written: {:?}", snapshot.upserts);
+        assert_eq!(snapshot.upserts[0].0, (super::KIND_META, String::new()));
+        assert_eq!(snapshot.deletes.len(), 0, "nothing is deleted");
+        match persist_snapshot(&store.storage_dir, &entry, "music:alice", "alice", &snapshot).await.expect("persist") {
+            PersistOutcome::Written { upserts, deletes } => {
+                assert_eq!(upserts, 1);
+                assert_eq!(deletes, 0);
+            }
+            outcome => panic!("expected a written flush, got {outcome:?}"),
+        }
+        assert_eq!(super::state_records_calls_for_test(), 0, "the normal flush path builds no whole-state records");
+        let on_disk = read_state_db(&user_file(dir.path(), "music:alice"));
+        assert_eq!(on_disk.version, 2);
+        assert_eq!(on_disk.play_queue.position_ms, 42_000);
+        assert_eq!(on_disk.play_queue.current_entry_id, Some(1));
+        assert_eq!(on_disk.play_queue.entries.len(), 2, "queue entries stay stored");
+        assert_eq!(on_disk.starred.get("song-1"), Some(&100), "seeded star stays stored");
+    }
+
+    #[test]
+    fn now_playing_superseded_report_is_not_current() {
+        let dir = TempDir::new().expect("temp dir");
+        let store = test_store(dir.path());
+        let entry = |track: &str, epoch: u64| NowPlayingEntry {
+            key: "music:alice".to_string(),
+            username: "alice".to_string(),
+            track_id: track.to_string(),
+            client: "phone".to_string(),
+            player_id: 0,
+            started_ms: 1000,
+            expires_at_ms: 4_000_000_000_000,
+            epoch,
+            report_seq: 0,
+        };
+        let epoch = store.epoch("music:alice");
+        let first = store.set_now_playing(entry("song-1", epoch));
+        assert_eq!(first, 1, "the first accepted report takes sequence one");
+        assert!(store.now_playing_is_current("music:alice", "phone", first), "the only report is current");
+        let second = store.set_now_playing(entry("song-2", epoch));
+        assert_eq!(second, 2, "the replacement report takes the next sequence");
+        assert!(!store.now_playing_is_current("music:alice", "phone", first), "the replaced report is superseded");
+        assert!(store.now_playing_is_current("music:alice", "phone", second), "the replacement report is current");
+        assert!(!store.now_playing_is_current("music:alice", "desktop", second), "another client does not match");
+        assert!(!store.now_playing_is_current("music:alice", "phone", 0), "an unassigned report never forwards");
+        let dropped = store.set_now_playing(entry("song-3", epoch + 99));
+        assert_eq!(dropped, 0, "a stale-epoch report is dropped at insert");
+        assert!(!store.now_playing_is_current("music:alice", "phone", dropped));
+        assert!(store.now_playing_is_current("music:alice", "phone", second), "the dropped report replaces nothing");
+    }
+
+    #[test]
+    fn web_playback_attempts_bind_submissions_and_refresh_on_resume() {
+        let dir = TempDir::new().expect("temp dir");
+        let store = test_store(dir.path());
+        let key = "music:alice";
+        assert_eq!(store.register_web_playback(key, "song-1", Some("tab-a"), Some(100), 10_000), "tab-a");
+        assert_eq!(store.register_web_playback(key, "song-2", Some("tab-b"), Some(100), 11_000), "tab-b");
+        assert!(store.admit_web_play_report(key, "song-1", true, Some("tab-a"), 20_000), "tab A counts after tab B");
+        assert!(
+            !store.admit_web_play_report(key, "song-1", true, Some("tab-b"), 20_000),
+            "tab B cannot count tab A track"
+        );
+        assert!(!store.admit_web_play_report(key, "song-1", true, Some("unknown"), 20_000));
+        let minted = store.register_web_playback(key, "song-3", None, Some(100), 21_000);
+        assert!(minted.starts_with("web-"), "an unset id gets minted: {minted}");
+        assert!(store.admit_web_play_report(key, "song-3", true, Some(&minted), 22_000));
+        let overlong = "x".repeat(super::MAX_PLAYBACK_ID_CHARS + 1);
+        let reminted = store.register_web_playback(key, "song-4", Some(&overlong), Some(100), 23_000);
+        assert_ne!(reminted, overlong, "an overlong id gets minted instead");
+        store.register_web_playback(key, "song-1", Some("tab-a"), Some(100), 200_000);
+        assert!(
+            store.admit_web_play_report(key, "song-1", true, Some("tab-a"), 200_000),
+            "resume refresh re-evidences"
+        );
+        for index in 0..super::MAX_WEB_PLAYBACKS_PER_USER + 2 {
+            store.register_web_playback(
+                key,
+                &format!("filler-{index}"),
+                Some(&format!("fill-{index}")),
+                Some(10_000),
+                300_000,
+            );
+        }
+        assert!(
+            !store.admit_web_play_report(key, "song-1", true, Some("tab-a"), 301_000),
+            "the oldest attempt is evicted past the cap"
+        );
     }
 }

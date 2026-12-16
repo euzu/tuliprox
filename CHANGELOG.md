@@ -2,6 +2,41 @@
 
 ## Unreleased
 
+- **The Web UI player renders position once per second, the queue panel slides its browse window, and playlist
+  pages restart on a catalog change.** Position events now fire only while playing when the displayed second
+  changes (driven by the audio `timeupdate` with the tick as backup), so a paused player bar and now playing
+  view no longer re-render four times a second. Created queue ids map through one index pass instead of a scan
+  per id, appended queue pages join the window without recloning loaded rows, the panel browse range slides
+  over three pages instead of widening without bound, and the queue list renders only the rows under the
+  viewport plus overscan. Infinite scroll loads a page only while its marker actually intersects the viewport.
+  On the playlist page, paging binds both the playlist revision and the catalog `view_revision` and restarts
+  from offset zero when either moves, a successful track removal applies the ops header locally instead of
+  reloading every loaded page, a failed prefix reload blocks ordinary paging until its retry lands (and shows
+  its retry even on an empty playlist), and the add-to-playlist dialog keeps Add disabled after a conflict
+  whose list refresh failed until a refresh retry delivers a current revision. A queue read that reconciles
+  around the current entry now keeps a track clicked while it ran when that entry is still loaded, and a panel
+  scroll deferred behind a queue write resumes in its own direction at a fresh offset.
+
+- **Music requests read only the page they answer, playlist creation answers the header only, and Web plays bind
+  to one playback attempt.** Browse, playlist and queue reads project their pages out of the stored state
+  instead of cloning it per request, song title and artist orders and the recent-album order cache once per
+  catalog view, and Spotify matching runs off the request executor against a cached catalog index. Creating a
+  playlist now answers 201 with its header only; its tracks load through the detail page like an ops answer.
+  Playlist headers carry the catalog `view_revision`, and a positional edit (`remove_at`, `move`) that sends a
+  stale one answers `409 { "error": "playlist_superseded" }`, because a catalog change shifts visible
+  positions without changing the playlist revision. Every Web play start now carries a playback id from its
+  now-playing report to its scrobble submission, so two tabs of one account keep separate evidence (at most
+  eight live attempts per user), and resuming after a pause refreshes the same attempt before the qualifying
+  submission instead of losing the count to an expired note.
+
+- **Music state flushes write only the records a commit touched, a write-ahead log without its database fails
+  instead of loading empty, and a superseded now-playing report never reaches the providers.** Commits now track
+  the record keys they change, so a queue position save writes one meta record instead of comparing whole user
+  states on every flush. A missing main database with a pending write-ahead log answers as an error and stays
+  unloaded until the log clears, instead of starting empty beside committed work. A now-playing report that a
+  newer report from the same client replaced while it waited for the scrobble connection load is dropped instead
+  of forwarding out of order.
+
 - **The queue panel browses past the playback window without losing its place.** The player keeps a playback
   window around the current track and a separate browse range for the queue panel: scrolling the panel loads
   further pages and keeps those rows loaded even while playback stays near the current track. Queue rows now

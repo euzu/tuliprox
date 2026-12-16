@@ -1069,7 +1069,7 @@ mod tests {
             app_state
                 .subsonic_users
                 .update(key, |data| {
-                    data.starred.insert("song-1".to_string(), 100);
+                    data.set_starred("song-1".to_string(), 100);
                     Ok(())
                 })
                 .await?;
@@ -1229,7 +1229,7 @@ mod tests {
         app_state
             .subsonic_users
             .update("music:alice-id-1", |data| {
-                data.starred.insert("song-1".to_string(), 100);
+                data.set_starred("song-1".to_string(), 100);
                 Ok(())
             })
             .await?;
@@ -1252,7 +1252,7 @@ mod tests {
         app_state
             .subsonic_users
             .update("music:carol-id-1", |data| {
-                data.starred.insert("song-new".to_string(), 100);
+                data.set_starred("song-new".to_string(), 100);
                 Ok(())
             })
             .await?;

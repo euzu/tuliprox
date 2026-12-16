@@ -304,15 +304,10 @@ impl MusicService {
     pub async fn create_playlist(
         &self,
         body: &MusicPlaylistCreateRequestDto,
-    ) -> Result<Option<Rc<MusicPlaylistDetailDto>>, Error> {
-        request_post::<&MusicPlaylistCreateRequestDto, Rc<MusicPlaylistDetailDto>>(
-            &self.path("playlists"),
-            body,
-            None,
-            None,
-        )
-        .await
-        .inspect_err(|err| error!("{err}"))
+    ) -> Result<Option<Rc<MusicPlaylistDto>>, Error> {
+        request_post::<&MusicPlaylistCreateRequestDto, Rc<MusicPlaylistDto>>(&self.path("playlists"), body, None, None)
+            .await
+            .inspect_err(|err| error!("{err}"))
     }
 
     /// Applies one batch of playlist edits atomically. The

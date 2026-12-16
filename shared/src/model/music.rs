@@ -91,7 +91,10 @@ pub struct MusicGenreDto {
 /// One playlist visible to the user (own, or public). Counts cover
 /// visible tracks only. `revision` grows on every edit of this
 /// playlist; an ops batch sends the revision it read and answers
-/// 409 while another write landed in between.
+/// 409 while another write landed in between. `view_revision`
+/// stamps the catalog view the visible counts and positions were
+/// read against; a positional edit sends it back and a changed
+/// catalog answers the same 409.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MusicPlaylistDto {
     pub id: String,
@@ -107,6 +110,8 @@ pub struct MusicPlaylistDto {
     pub source_url: Option<String>,
     #[serde(default)]
     pub revision: u64,
+    #[serde(default)]
+    pub view_revision: i64,
 }
 
 /// One playlist with one page of its visible tracks in playlist
@@ -246,11 +251,15 @@ pub enum MusicPlaylistOp {
 /// Body of `POST /playlists/{id}/ops`. The answer carries the
 /// playlist header only, never the track list. A given `revision`
 /// must still match the stored playlist; a mismatch answers 409
-/// `playlist_superseded` and applies nothing.
+/// `playlist_superseded` and applies nothing. Positional edits
+/// (`remove_at`, `move`) also bind `view_revision` to the catalog
+/// view their positions were read against.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct MusicPlaylistOpsRequestDto {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub revision: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub view_revision: Option<i64>,
     #[serde(default)]
     pub ops: Vec<MusicPlaylistOp>,
 }
@@ -435,10 +444,23 @@ pub struct MusicQueueOpsResponseDto {
 
 /// Play report body of the now-playing and scrobble routes: the
 /// play time in milliseconds, or the server time when unset.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+/// `playback_id` binds one play start to its submission, so two
+/// tabs of one account keep separate evidence; a now-playing
+/// report without one gets one minted by the server.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct MusicScrobbleRequestDto {
     #[serde(default)]
     pub time_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub playback_id: Option<String>,
+}
+
+/// Answer of the now-playing route: the playback attempt the
+/// submission must name. Empty when no attempt was registered.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct MusicNowPlayingResponseDto {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub playback_id: Option<String>,
 }
 
 /// Import body of `POST /import/spotify`: a pasted Spotify playlist
@@ -568,12 +590,16 @@ mod tests {
             MusicQueuePositionRequestDto { revision: 2, entry_id: 9, position_ms: 42, position_version: 0 }
         );
         let report: MusicScrobbleRequestDto = serde_json::from_str("{}").expect("empty report body");
-        assert_eq!(report, MusicScrobbleRequestDto { time_ms: None });
+        assert_eq!(report, MusicScrobbleRequestDto { time_ms: None, playback_id: None });
         let update: MusicPlaylistOpsRequestDto =
             serde_json::from_str("{\"ops\":[{\"op\":\"set_public\",\"public\":true}]}").expect("playlist ops body");
         assert_eq!(
             update,
-            MusicPlaylistOpsRequestDto { revision: None, ops: vec![MusicPlaylistOp::SetPublic { public: true }] }
+            MusicPlaylistOpsRequestDto {
+                revision: None,
+                view_revision: None,
+                ops: vec![MusicPlaylistOp::SetPublic { public: true }],
+            }
         );
         let stream = MusicStreamUrlDto { url: "/api/v1/music/stream/tr-1?token=abc".to_string(), expires_in: 3600 };
         let json = serde_json::to_string(&stream).expect("serialize stream url");
@@ -757,11 +783,14 @@ mod tests {
             cover_url: None,
             source_url: Some("https://open.spotify.com/playlist/abc".to_string()),
             revision: 7,
+            view_revision: 42,
         };
         let json = serde_json::to_string(&playlist).expect("serialize playlist");
         assert!(
-            json.ends_with("\"source_url\":\"https://open.spotify.com/playlist/abc\",\"revision\":7}"),
-            "revision trails: {json}"
+            json.ends_with(
+                "\"source_url\":\"https://open.spotify.com/playlist/abc\",\"revision\":7,\"view_revision\":42}"
+            ),
+            "view revision trails: {json}"
         );
     }
 }

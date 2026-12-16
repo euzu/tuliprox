@@ -403,11 +403,14 @@ a play queue of at most 5000 entries, and at most 1000 bookmarks. Ratings run fr
 playlist with `public: true` is visible to other music users in `getPlaylists` and `getPlaylist`. Play counts grow
 only on a scrobble submission (`submission=true`, the default); `submission=false` only sets the now-playing entry.
 
-The now-playing list behind `getNowPlaying` is in memory only and is empty after a restart.
+The now-playing list behind `getNowPlaying` is in memory only and is empty after a restart. A now-playing report
+forwards to the scrobbling providers only while its row is still the current row of its user and client, so a newer
+report from the same client keeps the provider order even when the older report waited on the connection load.
 
 A state file that does not decode is moved aside to `<file>.corrupt-<unix-seconds>` with a warning in the log, and the
 user starts with empty state; the next flush then writes a fresh file instead of overwriting the corrupt one. Other
-read errors fail the request and leave the file untouched.
+read errors fail the request and leave the file untouched. A pending write-ahead log without its main database file
+fails the request the same way instead of loading empty state beside the log.
 
 When an account is deleted through the API, the server also tries to delete its state database, its write-ahead log
 and sidecars after any
@@ -479,7 +482,7 @@ Stream and cover URLs keep a configured `web_ui.path` prefix (for example `/me/m
 when the prefix itself contains `/me/music`. Redeeming a stream or cover URL rechecks the account, including the
 effective Player API access: disabling it stops already issued URLs with 403. Playlist edits go through the
 ops route documented below; there is no full-list playlist update on this API. The playlist detail answer
-carries the header fields (including the edit `revision`), the visible `total`, and one streamed `items`
+carries the header fields (including the edit `revision` and the catalog `view_revision`), the visible `total`, and one streamed `items`
 page, in JSON or CBOR like the other list routes.
 
 Home ranking reads the recorded play history: quick picks weight each play with a two-week half-life, listen again
@@ -557,7 +560,9 @@ Playlists; album, artist, genre and playlist detail pages open inside the tab wi
   import-from-Spotify actions (see Spotify import above). A playlist page shows a cover mosaic of the first
   four covers, the owner, track count and duration, Play and Shuffle, and the track table. The owner can rename
   the playlist, toggle its public flag, delete it (with a confirmation), remove tracks from the row menu, and
-  re-import a playlist that carries a Spotify source link.
+  re-import a playlist that carries a Spotify source link. Tracks load in pages; a page whose playlist revision
+  or catalog `view_revision` differs from the loaded rows restarts paging from offset zero instead of appending,
+  and a successful track removal applies the ops header locally without reloading the loaded pages.
 
 Every track row and tile has the same action menu: Play, Play next, Add to queue, Add to playlist (your
 playlists or a new one), Star or Unstar, Go to album and Go to artist. Album and artist cards carry the matching
@@ -586,7 +591,9 @@ scroll to the center unless you scrolled within the last four seconds; clicking 
 plain lines show as text. **Up next** is the play queue: click a row to play it, drag rows to reorder, remove a
 row, or clear everything after the current track; focus a row and press Alt+ArrowUp or Alt+ArrowDown to move it
 by keyboard. The player bar queue panel is the same list. Scrolling the list loads the next page of the queue
-and keeps browsed rows loaded beside the playback window around the current track; Clear Upcoming is enabled
+and keeps browsed rows loaded beside the playback window around the current track; the browse range slides
+with the viewport (three pages) instead of widening without bound, and the list renders only the rows under
+the viewport plus a small overscan. Clear Upcoming is enabled
 whenever tracks follow the current one on the server, and a drag to the first loaded row does nothing while
 unloaded entries sit before it. **Info** lists format, bitrate, duration, year, genre
 and play count. The browser back button leaves detail pages: opening one pushes a history entry and backing out
@@ -650,14 +657,14 @@ fences) as the Subsonic handlers, so both APIs always show the same stars, ratin
 | `PUT /api/v1/me/music/star/{kind}/{id}` | `kind` is `track`, `album` or `artist`; answers `{ "id", "kind", "starred": true }` |
 | `DELETE /api/v1/me/music/star/{kind}/{id}` | Same kinds; answers `starred: false` |
 | `PUT /api/v1/me/music/rating/{id}` | `{ "rating": 0..5 }` (0 clears); answers the stored rating |
-| `POST /api/v1/me/music/playlists` | `{ "name", "track_ids"?, "source"? }`; answers 201 with the playlist detail. A `source` expands in this one request, so a failed expansion leaves no playlist behind |
-| `POST /api/v1/me/music/playlists/{id}/ops` | `{ "revision"?, "ops": [...] }`; atomic playlist edits bound to the read revision, see below. Answers the playlist header only; owner only |
+| `POST /api/v1/me/music/playlists` | `{ "name", "track_ids"?, "source"? }`; answers 201 with the playlist header only (its tracks load through the detail page). A `source` expands in this one request, so a failed expansion leaves no playlist behind |
+| `POST /api/v1/me/music/playlists/{id}/ops` | `{ "revision"?, "view_revision"?, "ops": [...] }`; atomic playlist edits bound to the read revision, positional edits also to the read `view_revision`, see below. Answers the playlist header only; owner only |
 | `DELETE /api/v1/me/music/playlists/{id}` | Answers 204; owner only |
 | `GET /api/v1/me/music/queue` | One page `{ "revision", "total", "current_entry_id"?, "current_index"?, "position_ms", "position_version", "offset", "limit", "entries": [{ "entry_id", "track" }] }`; `offset` and `limit` (default 100, maximum 500) page the visible entries, `around=current` returns the page holding the current entry; CBOR on `Accept: application/cbor` |
 | `PUT /api/v1/me/music/queue/position` | `{ "revision", "entry_id", "position_ms", "position_version" }`; answers the same fields back with the bumped `position_version`. A stale revision or an unknown entry answers `409 { "error": "queue_superseded" }`, a stale position version answers `409 { "error": "position_superseded" }` |
 | `POST /api/v1/me/music/queue/ops` | `{ "revision"?, "ops": [...] }`; atomic edits, see below. Answers `{ "revision", "position_version", "created_entry_ids" }` |
-| `POST /api/v1/me/music/now-playing/{id}` | `{ "time_ms"? }`; notes now playing without counting a play |
-| `POST /api/v1/me/music/scrobble/{id}` | `{ "time_ms"? }`; counts the play, records the history and forwards to external scrobblers. A submission counts only with a live now-playing report of the same user for the track (inside its duration plus one minute of slack); at most 60 Web play reports per user per minute are admitted. A dropped report answers `{}` and counts and forwards nothing |
+| `POST /api/v1/me/music/now-playing/{id}` | `{ "time_ms"?, "playback_id"? }`; notes now playing without counting a play and answers `{ "playback_id" }`: the submitted attempt of this play start, minted by the server when none was sent |
+| `POST /api/v1/me/music/scrobble/{id}` | `{ "time_ms"?, "playback_id"? }`; counts the play, records the history and forwards to external scrobblers. A submission counts only with live evidence of the same user for the track (inside its duration plus one minute of slack), bound to the named playback attempt when one is sent, so two tabs keep separate evidence; at most 60 Web play reports per user per minute are admitted. A dropped report answers `{}` and counts and forwards nothing |
 
 The queue is shared with the Subsonic play queue, so other clients resume the same queue. Every entry carries
 a stable per-user entry id and an order key; only the entries an edit names change on disk. The player tracks the
@@ -709,14 +716,17 @@ entries only: the server maps each visible position to its stored entry, so hidd
 place through removals and moves. Every playlist carries an edit `revision` that grows on every successful
 edit (this route, Subsonic playlist writes and re-imports alike); a batch may send the `revision` it read,
 and a mismatch answers `409 { "error": "playlist_superseded" }` with nothing applied, so a stale tab reloads
-instead of removing the wrong track. Duplicate occurrences of one track stay independently editable by
+instead of removing the wrong track. Positional edits (`remove_at`, `move`) also bind the catalog
+`view_revision` every playlist header carries: a catalog change shifts visible positions without changing
+the playlist revision, so sending a stale `view_revision` answers the same 409 with nothing applied.
+Duplicate occurrences of one track stay independently editable by
 position while the revision matches. An `append_source` whose visible tracks would pass the 10000-entry
 limit answers `400 { "error": "limit" }` instead of truncating. A position outside the visible entries answers
 `400 { "error": "invalid_position" }`, a track id outside the user's target answers 404, and a batch whose
 result would pass the 10000-entry limit (or the 256-character name or 1024-character comment limit) answers
 400 with no change: a rejected batch keeps the old name, public flag, comment and entries. The answer carries
 the playlist header only (`id`, `name`, `comment`, `owner`, `public`, `song_count`, `duration_secs`,
-`created_ms`, `changed_ms`, `cover_url`, `source_url`, `revision`), never the track list; the Web UI applies the header
+`created_ms`, `changed_ms`, `cover_url`, `source_url`, `revision`, `view_revision`), never the track list; the Web UI applies the header
 locally and keeps its loaded page. The Subsonic `updatePlaylist` route keeps its protocol replace semantics
 for external clients.
 
@@ -759,7 +769,9 @@ paused at the saved position on the next visit from the page around the current 
 resume the same queue. When a write answers `queue_superseded`, the player refetches that page instead of
 overwriting the newer queue. Dragging the seek slider
 only moves the displayed position; the seek follows on release, so transcoded playback reloads once per drag
-instead of once per step. Starting a track posts now-playing, and a play scrobbles once after half of the track (at most four minutes).
+instead of once per step. Starting a track posts now-playing with a fresh playback id, and a play scrobbles
+once through the same id after half of the track (at most four minutes); resuming after a pause refreshes
+that attempt first, so a long pause does not lose the count.
 Only actually heard playback counts toward that scrobble, so seeking near the end of a track does not submit one. On a
 transcoded stream the position display adds the seek offset to the stream time and keeps the track duration, so seeks
 show the position inside the track. Queue edits stop at the server limit of 5000 entries and say so instead of asking

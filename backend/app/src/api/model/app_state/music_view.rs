@@ -8,10 +8,10 @@
 //! built once per (index snapshot, target set) pair and cached per
 //! target in [`MusicViewCache`]; a changed input replaces the entry.
 
-use super::{AppState, TargetMusicSet};
+use super::{music_import::MatchIndex, AppState, TargetMusicSet};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, OnceLock},
 };
 use tuliprox_library::library::music_index::{
     AlbumListQuery, FolderLetterGroup, FolderTopLevel, LetterGroup, MusicAlbum, MusicArtist, MusicDir, MusicFolder,
@@ -46,6 +46,10 @@ pub struct MusicView {
     track_search: Vec<Arc<str>>,
     album_names: Vec<Arc<str>>,
     revision_ms: i64,
+    songs_by_title: OnceLock<Vec<usize>>,
+    songs_by_artist: OnceLock<Vec<usize>>,
+    albums_by_recent: OnceLock<Vec<usize>>,
+    match_index: OnceLock<Arc<MatchIndex>>,
 }
 
 impl MusicView {
@@ -136,6 +140,10 @@ impl MusicView {
             track_search,
             album_names,
             revision_ms,
+            songs_by_title: OnceLock::new(),
+            songs_by_artist: OnceLock::new(),
+            albums_by_recent: OnceLock::new(),
+            match_index: OnceLock::new(),
         })
     }
 
@@ -301,6 +309,97 @@ impl MusicView {
     /// side moves it and the same pair keeps its stamp.
     #[must_use]
     pub fn last_modified_ms(&self) -> i64 { self.revision_ms }
+
+    /// Index position of one artist id in the shared index.
+    #[must_use]
+    pub fn artist_position(&self, id: &str) -> Option<usize> { self.artist_by_id.get(id).copied() }
+
+    /// Visible tracks by title, then id, built once per view so a
+    /// songs page never re-sorts the catalog.
+    #[must_use]
+    pub fn tracks_by_title(&self) -> &[usize] {
+        self.songs_by_title.get_or_init(|| {
+            let mut ordered = self.visible_tracks.clone();
+            ordered.sort_by_cached_key(|position| {
+                let track = &self.index.tracks()[*position];
+                (track.title.to_lowercase(), track.id.clone())
+            });
+            ordered
+        })
+    }
+
+    /// Visible tracks by credited artist, then title and id,
+    /// built once per view.
+    #[must_use]
+    pub fn tracks_by_artist(&self) -> &[usize] {
+        self.songs_by_artist.get_or_init(|| {
+            let mut ordered = self.visible_tracks.clone();
+            ordered.sort_by_cached_key(|position| {
+                let track = &self.index.tracks()[*position];
+                let artist = track
+                    .artist_ids
+                    .first()
+                    .and_then(|artist_position| self.index.artists().get(*artist_position))
+                    .map_or_else(String::new, |artist| artist.name.to_lowercase());
+                (artist, track.title.to_lowercase(), track.id.clone())
+            });
+            ordered
+        })
+    }
+
+    /// Visible albums by add time, newest first, then name and
+    /// id, built once per view.
+    #[must_use]
+    pub fn albums_by_recent(&self) -> &[usize] {
+        self.albums_by_recent.get_or_init(|| {
+            let mut ordered = self.visible_albums.clone();
+            ordered.sort_by_cached_key(|position| {
+                let album = &self.albums[*position];
+                match album {
+                    Some(album) => (std::cmp::Reverse(album.created), album.name.to_lowercase(), album.id.clone()),
+                    None => (std::cmp::Reverse(i64::MIN), String::new(), Arc::from("")),
+                }
+            });
+            ordered.retain(|position| self.albums[*position].is_some());
+            ordered
+        })
+    }
+
+    /// The Spotify match index of this view, built once and
+    /// shared by every import against the same catalog revision.
+    /// Callers that must not block build it through the cached
+    /// handle first, then read it here.
+    #[must_use]
+    pub fn match_index(&self) -> Arc<MatchIndex> {
+        self.match_index
+            .get_or_init(|| {
+                let catalog: Vec<super::music_import::CatalogTrack> = self
+                    .visible_tracks
+                    .iter()
+                    .filter_map(|position| {
+                        let track = self.index.tracks().get(*position)?;
+                        let artist_name = |ids: &[usize]| {
+                            ids.first()
+                                .and_then(|artist_id| self.index.artists().get(*artist_id))
+                                .map_or_else(String::new, |artist| artist.name.to_string())
+                        };
+                        Some(super::music_import::CatalogTrack {
+                            id: track.id.to_string(),
+                            title: track.title.to_string(),
+                            artist: artist_name(&track.artist_ids),
+                            album_artist: artist_name(&track.album_artist_ids),
+                            duration_secs: track.duration_secs,
+                        })
+                    })
+                    .collect();
+                Arc::new(MatchIndex::build(&catalog))
+            })
+            .clone()
+    }
+
+    /// The match index when an earlier request already built it.
+    #[must_use]
+    pub fn cached_match_index(&self) -> Option<Arc<MatchIndex>> { self.match_index.get().cloned() }
 
     /// Random visible tracks. Size caps at 500 in the index.
     #[must_use]

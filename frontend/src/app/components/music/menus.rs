@@ -659,6 +659,12 @@ pub struct AddToPlaylistDialogProps {
     pub on_close: Callback<()>,
 }
 
+/// Whether an add stays disabled: while a write runs, and
+/// while the playlist list is stale after a conflict whose
+/// refresh failed. Only a refresh that delivered a current
+/// revision clears the stale flag.
+fn add_to_playlist_disabled(busy: bool, stale: bool) -> bool { busy || stale }
+
 /// The hint line of the add-to-playlist dialog: the track line
 /// for a track target, the source label for a source target.
 fn dialog_hint(target: &AddToPlaylistTarget) -> String {
@@ -678,19 +684,25 @@ pub fn AddToPlaylistDialog(props: &AddToPlaylistDialogProps) -> Html {
     let playlists = use_state(|| None::<Rc<Vec<shared::model::MusicPlaylistDto>>>);
     let new_name = use_state(String::new);
     let busy = use_state(|| false);
+    let stale = use_state(|| false);
     let username = services.auth.get_username();
     let target = props.target.clone();
 
     {
         let playlists = playlists.clone();
+        let stale = stale.clone();
         let service = Rc::clone(&services.music);
         let username = username.clone();
         use_effect_with((), move |()| {
             spawn_local(async move {
-                if let Ok(Some(page)) = service.get_playlists(0, 500).await {
-                    let own: Vec<shared::model::MusicPlaylistDto> =
-                        page.items.into_iter().filter(|playlist| playlist.owner == username).collect();
-                    playlists.set(Some(Rc::new(own)));
+                match service.get_playlists(0, 500).await {
+                    Ok(Some(page)) => {
+                        let own: Vec<shared::model::MusicPlaylistDto> =
+                            page.items.into_iter().filter(|playlist| playlist.owner == username).collect();
+                        playlists.set(Some(Rc::new(own)));
+                        stale.set(false);
+                    }
+                    _ => stale.set(true),
                 }
             });
         });
@@ -705,11 +717,13 @@ pub fn AddToPlaylistDialog(props: &AddToPlaylistDialogProps) -> Html {
         })
     };
 
+    let refresh_username = username.clone();
     let add_to = {
         let service = Rc::clone(&services.music);
         let toastr = Rc::clone(&services.toastr);
         let translate = translate.clone();
         let busy = busy.clone();
+        let stale = stale.clone();
         let close = close.clone();
         let playlists = playlists.clone();
         let target = target.clone();
@@ -722,6 +736,7 @@ pub fn AddToPlaylistDialog(props: &AddToPlaylistDialogProps) -> Html {
             let toastr = toastr.clone();
             let translate = translate.clone();
             let busy = busy.clone();
+            let stale = stale.clone();
             let close = close.clone();
             let playlists = playlists.clone();
             let username = username.clone();
@@ -732,7 +747,7 @@ pub fn AddToPlaylistDialog(props: &AddToPlaylistDialogProps) -> Html {
                     AddToPlaylistTarget::Source(source, _) => MusicPlaylistOp::AppendSource { source: source.clone() },
                 };
                 let revision = (*playlists).as_deref().and_then(|own| playlist_revision_in(own, &playlist_id));
-                let body = MusicPlaylistOpsRequestDto { revision, ops: vec![op] };
+                let body = MusicPlaylistOpsRequestDto { revision, view_revision: None, ops: vec![op] };
                 match service.post_playlist_ops(&playlist_id, &body).await {
                     Ok(_) => {
                         toastr.success(translate.t("LABEL.MUSIC_BROWSE_ADDED_TO_PLAYLIST"));
@@ -743,10 +758,17 @@ pub fn AddToPlaylistDialog(props: &AddToPlaylistDialogProps) -> Html {
                         // Another edit superseded the revision this
                         // dialog bound to: refresh the list so the
                         // retry adds under the current revision.
-                        if let Ok(Some(page)) = service.get_playlists(0, 500).await {
-                            let own: Vec<shared::model::MusicPlaylistDto> =
-                                page.items.into_iter().filter(|playlist| playlist.owner == username).collect();
-                            playlists.set(Some(Rc::new(own)));
+                        // A failed refresh leaves the list stale:
+                        // Add stays disabled until a retry lands a
+                        // current revision.
+                        match service.get_playlists(0, 500).await {
+                            Ok(Some(page)) => {
+                                let own: Vec<shared::model::MusicPlaylistDto> =
+                                    page.items.into_iter().filter(|playlist| playlist.owner == username).collect();
+                                playlists.set(Some(Rc::new(own)));
+                                stale.set(false);
+                            }
+                            _ => stale.set(true),
                         }
                         toastr.error(translate.t("LABEL.MUSIC_BROWSE_PLAYLIST_FAILED"));
                         busy.set(false);
@@ -756,6 +778,41 @@ pub fn AddToPlaylistDialog(props: &AddToPlaylistDialogProps) -> Html {
                         busy.set(false);
                     }
                 }
+            });
+        })
+    };
+
+    let refresh_retry = {
+        let service = Rc::clone(&services.music);
+        let toastr = Rc::clone(&services.toastr);
+        let translate = translate.clone();
+        let busy = busy.clone();
+        let stale = stale.clone();
+        let playlists = playlists.clone();
+        let username = refresh_username.clone();
+        Callback::from(move |_: String| {
+            if *busy {
+                return;
+            }
+            busy.set(true);
+            let service = service.clone();
+            let toastr = toastr.clone();
+            let translate = translate.clone();
+            let busy = busy.clone();
+            let stale = stale.clone();
+            let playlists = playlists.clone();
+            let username = username.clone();
+            spawn_local(async move {
+                if let Ok(Some(page)) = service.get_playlists(0, 500).await {
+                    let own: Vec<shared::model::MusicPlaylistDto> =
+                        page.items.into_iter().filter(|playlist| playlist.owner == username).collect();
+                    playlists.set(Some(Rc::new(own)));
+                    stale.set(false);
+                } else {
+                    stale.set(true);
+                    toastr.error(translate.t("LABEL.MUSIC_BROWSE_PLAYLIST_FAILED"));
+                }
+                busy.set(false);
             });
         })
     };
@@ -836,7 +893,7 @@ pub fn AddToPlaylistDialog(props: &AddToPlaylistDialogProps) -> Html {
                             class="tertiary tp__music-tab__dialog-playlist"
                             title={label}
                             aria_label={Some(playlist.name.clone())}
-                            disabled={*busy}
+                            disabled={add_to_playlist_disabled(*busy, *stale)}
                             onclick={Callback::from(move |_: String| add_to.emit(playlist_id.clone()))}
                         />
                     }
@@ -861,6 +918,12 @@ pub fn AddToPlaylistDialog(props: &AddToPlaylistDialogProps) -> Html {
             <div class="tp__music-tab__dialog-body">
                 <p class="tp__music-tab__dialog-hint">{ dialog_hint(&target) }</p>
                 { list }
+                if *stale {
+                    <div class="tp__music-tab__dialog-hint">
+                        <p>{ translate.t("LABEL.MUSIC_LOAD_FAILED") }</p>
+                        <TextButton name="music-add-refresh" icon="Refresh" class="secondary" title={translate.t("LABEL.RETRY")} disabled={*busy} onclick={refresh_retry} />
+                    </div>
+                }
                 <div class="tp__music-tab__dialog-new">
                     <Input
                         name="music-new-playlist-name"
@@ -974,5 +1037,18 @@ pub fn TextInputDialog(props: &TextInputDialogProps) -> Html {
                 />
             </div>
         </CustomDialog>
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn add_stays_disabled_while_busy_or_stale() {
+        assert!(!add_to_playlist_disabled(false, false), "an idle fresh dialog can add");
+        assert!(add_to_playlist_disabled(true, false), "a running add stays disabled");
+        assert!(add_to_playlist_disabled(false, true), "a stale list stays disabled until a refresh lands");
+        assert!(add_to_playlist_disabled(true, true));
     }
 }

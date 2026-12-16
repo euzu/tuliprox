@@ -22,7 +22,7 @@ use super::subsonic_api::{
     params::SubsonicParams,
     response::{SubsonicError, SubsonicErrorCode},
     user::{
-        album_annotations, all_user_states, artist_annotations, create_playlist as ss_create_playlist,
+        album_annotations, artist_annotations, create_playlist as ss_create_playlist,
         delete_playlist as ss_delete_playlist, playlist_owner, scrobble as ss_scrobble, set_rating as ss_set_rating,
         star as ss_star, track_annotations, unstar as ss_unstar, visible_tracks,
     },
@@ -36,8 +36,8 @@ use crate::{
         model::{
             ensure_comment_len, ensure_name_len, ensure_playlist_entries, ensure_playlist_room, ensure_queue_entries,
             music_import::{
-                embed_url, parse_embed_page, parse_spotify_link, CatalogTrack, EmbedFetchError, HttpEmbedFetcher,
-                MatchIndex, ParseError, SpotifyEmbedFetcher, SpotifyTrack,
+                embed_url, parse_embed_page, parse_spotify_link, EmbedFetchError, HttpEmbedFetcher, ParseError,
+                SpotifyEmbedFetcher, SpotifyTrack,
             },
             seeded_shuffle, AppState, MusicView, PlaylistData, QueueData, UserStateData, UserStateError,
             MAX_PLAYLIST_ENTRIES, MAX_PLAY_QUEUE_ENTRIES,
@@ -63,12 +63,12 @@ use axum::{
 use shared::{
     model::{
         MusicAlbumDetailDto, MusicAlbumDto, MusicArtistDetailDto, MusicArtistDto, MusicErrorDto, MusicGenreDetailDto,
-        MusicGenreDto, MusicHomeDto, MusicLyricsDto, MusicLyricsLineDto, MusicPageDto, MusicPlaylistCreateRequestDto,
-        MusicPlaylistDetailDto, MusicPlaylistDto, MusicPlaylistOp, MusicPlaylistOpsRequestDto, MusicQueueEntryDto,
-        MusicQueueOp, MusicQueueOpsRequestDto, MusicQueueOpsResponseDto, MusicQueuePositionRequestDto,
-        MusicQueuePositionResponseDto, MusicQueueSourceDto, MusicRatingRequestDto, MusicScrobbleRequestDto,
-        MusicSearchDto, MusicSpotifyImportRequestDto, MusicSpotifyImportResponseDto, MusicSpotifyMatchedDto,
-        MusicSpotifyMissingDto, MusicStreamUrlDto, MusicTrackDto,
+        MusicGenreDto, MusicHomeDto, MusicLyricsDto, MusicLyricsLineDto, MusicNowPlayingResponseDto, MusicPageDto,
+        MusicPlaylistCreateRequestDto, MusicPlaylistDto, MusicPlaylistOp, MusicPlaylistOpsRequestDto,
+        MusicQueueEntryDto, MusicQueueOp, MusicQueueOpsRequestDto, MusicQueueOpsResponseDto,
+        MusicQueuePositionRequestDto, MusicQueuePositionResponseDto, MusicQueueSourceDto, MusicRatingRequestDto,
+        MusicScrobbleRequestDto, MusicSearchDto, MusicSpotifyImportRequestDto, MusicSpotifyImportResponseDto,
+        MusicSpotifyMatchedDto, MusicSpotifyMissingDto, MusicStreamUrlDto, MusicTrackDto,
     },
     utils::sanitize_sensitive_info,
 };
@@ -220,13 +220,17 @@ async fn resolve_access(state: &AppState, api_user: &ApiUserContext) -> Result<M
     music_access(state, api_user).await.ok_or_else(music_not_available)
 }
 
-/// The stored state of the requesting user, only for the
-/// incarnation captured at access resolution. A recreated account
-/// under the same name has no access to the old state.
+/// Projects one answer out of the stored state inside the epoch
+/// read, so the closure borrows the state and only the answer
+/// clones out. A lost incarnation answers not available.
 #[allow(clippy::result_large_err)]
-async fn load_data(state: &AppState, access: &MusicAccess) -> Result<UserStateData, Response> {
-    match state.subsonic_users.read_if_epoch(&access.key, access.epoch, Clone::clone).await {
-        Ok(Some(data)) => Ok(data),
+async fn read_projection<T>(
+    state: &AppState,
+    access: &MusicAccess,
+    project: impl FnOnce(&UserStateData) -> T,
+) -> Result<T, Response> {
+    match state.subsonic_users.read_if_epoch(&access.key, access.epoch, project).await {
+        Ok(Some(value)) => Ok(value),
         Ok(None) | Err(UserStateError::Stale | UserStateError::Retired) => Err(music_not_available()),
         Err(err) => {
             log::warn!("music user state load failed: {err}");
@@ -457,11 +461,27 @@ fn genre_dto(genre: &MusicGenre) -> MusicGenreDto {
     }
 }
 
+/// Visible count, duration and cover id of one playlist, in one
+/// pass over its entries by reference.
+fn playlist_summary(view: &MusicView, entries: &[String]) -> (usize, u64, Option<String>) {
+    let mut count: usize = 0;
+    let mut duration: u64 = 0;
+    let mut cover_id: Option<String> = None;
+    for entry in entries {
+        let Some(track) = view.track_by_id(entry.as_str()) else { continue };
+        count += 1;
+        duration += u64::from(track.duration_secs.unwrap_or(0));
+        if cover_id.is_none() {
+            cover_id = view.album_cover_id(track.album_id);
+        }
+    }
+    (count, duration, cover_id)
+}
+
 /// Playlist DTO with counts from visible tracks only. The cover
 /// follows the first visible track that carries one.
 fn playlist_dto(view: &MusicView, playlist: &PlaylistData, owner: &str, ctx: &CoverCtx) -> MusicPlaylistDto {
-    let tracks = visible_tracks(view, &playlist.entries);
-    let cover_id = tracks.iter().find_map(|track| track_child_view(view, track, None).cover_art);
+    let (count, duration, cover_id) = playlist_summary(view, &playlist.entries);
     let cover_url = ctx.url_for(cover_id.as_deref());
     MusicPlaylistDto {
         id: playlist.id.clone(),
@@ -469,13 +489,40 @@ fn playlist_dto(view: &MusicView, playlist: &PlaylistData, owner: &str, ctx: &Co
         comment: playlist.comment.clone(),
         owner: owner.to_string(),
         public: playlist.public,
-        song_count: u64::try_from(tracks.len()).unwrap_or(u64::MAX),
-        duration_secs: tracks.iter().map(|track| u64::from(track.duration_secs.unwrap_or(0))).sum(),
+        song_count: u64::try_from(count).unwrap_or(u64::MAX),
+        duration_secs: duration,
         created_ms: playlist.created_ms,
         changed_ms: playlist.changed_ms,
         cover_url,
         source_url: playlist.source_url.clone(),
         revision: playlist.revision,
+        view_revision: view.last_modified_ms(),
+    }
+}
+
+/// Playlist DTO from header fields and one computed summary, for
+/// list pages that read only the page playlists in full.
+fn playlist_dto_from_header(
+    view: &MusicView,
+    header: &crate::api::model::PlaylistHeaderInfo,
+    owner: &str,
+    summary: &(usize, u64, Option<String>),
+    ctx: &CoverCtx,
+) -> MusicPlaylistDto {
+    MusicPlaylistDto {
+        id: header.id.clone(),
+        name: header.name.clone(),
+        comment: header.comment.clone(),
+        owner: owner.to_string(),
+        public: header.public,
+        song_count: u64::try_from(summary.0).unwrap_or(u64::MAX),
+        duration_secs: summary.1,
+        created_ms: header.created_ms,
+        changed_ms: header.changed_ms,
+        cover_url: ctx.url_for(summary.2.as_deref()),
+        source_url: header.source_url.clone(),
+        revision: header.revision,
+        view_revision: view.last_modified_ms(),
     }
 }
 
@@ -488,43 +535,33 @@ fn track_dtos<'a>(
     tracks.map(|track| track_dto(view, data, track, ctx)).collect()
 }
 
-/// Visible track index positions by track id, built once per home
-/// ranking so the play history never scans the catalog per play.
-fn visible_index_by_id(view: &MusicView) -> HashMap<String, usize> {
-    view.visible_track_indices()
-        .iter()
-        .filter_map(|position| view.index().tracks().get(*position).map(|track| (track.id.to_string(), *position)))
-        .collect()
-}
-
 /// Quick picks: each counted play weighs `0.5^(age_days/14)`, so a
 /// play loses half its weight every two weeks. Tracks that are no
 /// longer visible never rank. Ties break by the latest play, then
 /// by title and id, so the order is stable for a fixed `now_ms`.
+/// Only the play history is indexed, never the whole catalog.
 #[allow(clippy::cast_precision_loss)]
-fn quick_pick_indices(view: &MusicView, data: &UserStateData, now_ms: i64) -> Vec<usize> {
-    let by_id = visible_index_by_id(view);
-    let mut weights: HashMap<usize, f64> = HashMap::new();
-    let mut latest: HashMap<usize, i64> = HashMap::new();
+fn quick_pick_ids(view: &MusicView, data: &UserStateData, now_ms: i64) -> Vec<std::sync::Arc<str>> {
+    let mut ranked: HashMap<std::sync::Arc<str>, (f64, i64, String)> = HashMap::new();
     for (track_id, played_at_ms) in &data.recent_plays {
-        let Some(position) = by_id.get(track_id) else { continue };
+        let Some(track) = view.track_by_id(track_id.as_str()) else { continue };
         let age_days = now_ms.saturating_sub(*played_at_ms).max(0) as f64 / DAY_MS as f64;
-        *weights.entry(*position).or_insert(0.0) += 0.5_f64.powf(age_days / 14.0);
-        let entry = latest.entry(*position).or_insert(*played_at_ms);
-        *entry = (*entry).max(*played_at_ms);
+        let entry = ranked
+            .entry(std::sync::Arc::clone(&track.id))
+            .or_insert_with(|| (0.0, *played_at_ms, track.title.to_lowercase()));
+        entry.0 += 0.5_f64.powf(age_days / 14.0);
+        entry.1 = entry.1.max(*played_at_ms);
     }
-    let mut ranked: Vec<(usize, f64, i64)> = weights
-        .into_iter()
-        .map(|(position, weight)| (position, weight, latest.get(&position).copied().unwrap_or(0)))
-        .collect();
+    let mut ranked: Vec<(std::sync::Arc<str>, f64, i64, String)> =
+        ranked.into_iter().map(|(id, (weight, latest, title))| (id, weight, latest, title)).collect();
     ranked.sort_by(|a, b| {
-        b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal).then_with(|| b.2.cmp(&a.2)).then_with(|| {
-            let title = |position: usize| view.index().tracks()[position].title.to_lowercase();
-            let id = |position: usize| view.index().tracks()[position].id.clone();
-            title(a.0).cmp(&title(b.0)).then_with(|| id(a.0).cmp(&id(b.0)))
-        })
+        b.1.partial_cmp(&a.1)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| b.2.cmp(&a.2))
+            .then_with(|| a.3.cmp(&b.3))
+            .then_with(|| a.0.cmp(&b.0))
     });
-    ranked.into_iter().take(QUICK_PICKS_CAP).map(|(position, _, _)| position).collect()
+    ranked.into_iter().take(QUICK_PICKS_CAP).map(|(id, _, _, _)| id).collect()
 }
 
 /// Listen again: the albums of the most recent plays, newest
@@ -547,55 +584,47 @@ fn listen_again_album_indices(view: &MusicView, data: &UserStateData) -> Vec<usi
 
 /// Forgotten favourites: starred tracks and tracks played at
 /// least three times that were not played in the last 60 days.
-/// Most played first, then the oldest last play.
-fn forgotten_favourite_indices(view: &MusicView, data: &UserStateData, now_ms: i64) -> Vec<usize> {
+/// Most played first, then the oldest last play. Candidates come
+/// from the star and play records, never from a catalog scan.
+fn forgotten_favourite_ids(view: &MusicView, data: &UserStateData, now_ms: i64) -> Vec<std::sync::Arc<str>> {
     let cutoff = now_ms.saturating_sub(60 * DAY_MS);
-    let mut candidates: Vec<(usize, u64, i64)> = Vec::new();
-    for position in view.visible_track_indices().iter().copied() {
-        let Some(track) = view.index().tracks().get(position) else { continue };
-        let stat = data.plays.get(track.id.as_ref());
-        let play_count = stat.map_or(0, |stat| stat.count);
-        if !data.starred.contains_key(track.id.as_ref()) && play_count < 3 {
-            continue;
+    let mut candidates: HashMap<std::sync::Arc<str>, (u64, i64, String)> = HashMap::new();
+    for track_id in data.starred.keys() {
+        if let Some(track) = view.track_by_id(track_id.as_str()) {
+            let stat = data.plays.get(track.id.as_ref());
+            candidates.insert(
+                std::sync::Arc::clone(&track.id),
+                (
+                    stat.map_or(0, |stat| stat.count),
+                    stat.map_or(i64::MIN, |stat| stat.last_ms),
+                    track.title.to_lowercase(),
+                ),
+            );
         }
-        let last_ms = stat.map_or(i64::MIN, |stat| stat.last_ms);
-        if last_ms >= cutoff {
-            continue;
-        }
-        candidates.push((position, play_count, last_ms));
     }
-    candidates.sort_by(|a, b| {
-        b.1.cmp(&a.1).then_with(|| a.2.cmp(&b.2)).then_with(|| {
-            let title = |position: usize| view.index().tracks()[position].title.to_lowercase();
-            let id = |position: usize| view.index().tracks()[position].id.clone();
-            title(a.0).cmp(&title(b.0)).then_with(|| id(a.0).cmp(&id(b.0)))
-        })
+    for (track_id, stat) in &data.plays {
+        if stat.count < 3 {
+            continue;
+        }
+        if let Some(track) = view.track_by_id(track_id.as_str()) {
+            candidates
+                .entry(std::sync::Arc::clone(&track.id))
+                .or_insert_with(|| (stat.count, stat.last_ms, track.title.to_lowercase()));
+        }
+    }
+    let mut ranked: Vec<(std::sync::Arc<str>, u64, i64, String)> = candidates
+        .into_iter()
+        .filter(|(_, (_, last_ms, _))| *last_ms < cutoff)
+        .map(|(id, (count, last_ms, title))| (id, count, last_ms, title))
+        .collect();
+    ranked.sort_by(|a, b| {
+        b.1.cmp(&a.1).then_with(|| a.2.cmp(&b.2)).then_with(|| a.3.cmp(&b.3)).then_with(|| a.0.cmp(&b.0))
     });
-    candidates.into_iter().take(FORGOTTEN_CAP).map(|(position, _, _)| position).collect()
-}
-
-/// Recently added albums by catalog add time, newest first.
-fn recently_added_album_indices(view: &MusicView) -> Vec<usize> {
-    let albums: Vec<usize> = view
-        .visible_album_indices()
-        .iter()
-        .copied()
-        .filter(|position| view.album_by_index(*position).is_some())
-        .collect();
-    let mut keyed: Vec<(usize, std::cmp::Reverse<i64>, String, std::sync::Arc<str>)> = albums
-        .iter()
-        .filter_map(|position| {
-            view.album_by_index(*position)
-                .map(|album| (*position, std::cmp::Reverse(album.created), album.name.to_lowercase(), album.id.clone()))
-        })
-        .collect();
-    keyed.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.2.cmp(&b.2)).then_with(|| a.3.cmp(&b.3)));
-    keyed.into_iter().take(RECENTLY_ADDED_CAP).map(|(position, _, _, _)| position).collect()
+    ranked.into_iter().take(FORGOTTEN_CAP).map(|(id, _, _, _)| id).collect()
 }
 
 /// The home aggregation for one request at `now_ms`.
 fn home_dto(view: &MusicView, data: &UserStateData, now_ms: i64, ctx: &CoverCtx) -> MusicHomeDto {
-    let index = view.index();
     let mut genres: Vec<MusicGenre> = view.genres().to_vec();
     genres.sort_by(|a, b| {
         b.song_count
@@ -604,9 +633,9 @@ fn home_dto(view: &MusicView, data: &UserStateData, now_ms: i64, ctx: &CoverCtx)
     });
     genres.truncate(HOME_GENRES_CAP);
     MusicHomeDto {
-        quick_picks: quick_pick_indices(view, data, now_ms)
+        quick_picks: quick_pick_ids(view, data, now_ms)
             .iter()
-            .filter_map(|position| index.tracks().get(*position))
+            .filter_map(|id| view.track_by_id(id.as_ref()))
             .map(|track| track_dto(view, data, track, ctx))
             .collect(),
         listen_again: listen_again_album_indices(view, data)
@@ -614,14 +643,17 @@ fn home_dto(view: &MusicView, data: &UserStateData, now_ms: i64, ctx: &CoverCtx)
             .filter_map(|position| view.album_by_index(*position))
             .map(|album| album_dto(view, data, album, ctx))
             .collect(),
-        forgotten_favourites: forgotten_favourite_indices(view, data, now_ms)
+        forgotten_favourites: forgotten_favourite_ids(view, data, now_ms)
             .iter()
-            .filter_map(|position| index.tracks().get(*position))
+            .filter_map(|id| view.track_by_id(id.as_ref()))
             .map(|track| track_dto(view, data, track, ctx))
             .collect(),
-        recently_added: recently_added_album_indices(view)
+        recently_added: view
+            .albums_by_recent()
             .iter()
-            .filter_map(|position| view.album_by_index(*position))
+            .copied()
+            .take(RECENTLY_ADDED_CAP)
+            .filter_map(|position| view.album_by_index(position))
             .map(|album| album_dto(view, data, album, ctx))
             .collect(),
         genres: genres.iter().map(genre_dto).collect(),
@@ -639,10 +671,9 @@ async fn get_home(
         Err(response) => return response,
     };
     let ctx = CoverCtx::new(&state, &access, &uri);
-    match load_data(&state, &access).await {
-        Ok(data) => {
-            let MusicHomeDto { quick_picks, listen_again, forgotten_favourites, recently_added, genres } =
-                home_dto(&access.view, &data, now_ms(), &ctx);
+    let view = &access.view;
+    match read_projection(&state, &access, |data| home_dto(view, data, now_ms(), &ctx)).await {
+        Ok(MusicHomeDto { quick_picks, listen_again, forgotten_favourites, recently_added, genres }) => {
             stream_json_or_bin_object_response(
                 accept.as_deref(),
                 Vec::new(),
@@ -683,42 +714,46 @@ async fn get_albums(
         Ok(seed) => seed,
         Err(response) => return response,
     };
-    let data = match load_data(&state, &access).await {
-        Ok(data) => data,
+    let view = &access.view;
+    let ctx = CoverCtx::new(&state, &access, &uri);
+    let (total, items) = match read_projection(&state, &access, |data| {
+        let ordered: Vec<usize> = match sort {
+            "recent" => user_album_list(view, view.index(), data, UserAlbumList::Recent, None),
+            "frequent" => user_album_list(view, view.index(), data, UserAlbumList::Frequent, None),
+            _ => {
+                let list_type = match sort {
+                    "artist" => AlbumListType::AlphabeticalByArtist,
+                    "year" => AlbumListType::ByYear,
+                    "random" => AlbumListType::Random,
+                    _ => AlbumListType::AlphabeticalByName,
+                };
+                view.album_list(AlbumListQuery {
+                    list_type,
+                    offset: 0,
+                    size: usize::MAX,
+                    music_folder_id: None,
+                    from_year: None,
+                    to_year: None,
+                    genre: None,
+                    seed,
+                })
+            }
+        };
+        let page = page_of(&ordered, offset, limit);
+        let items: Vec<MusicAlbumDto> = page
+            .items
+            .iter()
+            .filter_map(|position| view.album_by_index(*position))
+            .map(|album| album_dto(view, data, album, &ctx))
+            .collect();
+        (page.total, items)
+    })
+    .await
+    {
+        Ok(projected) => projected,
         Err(response) => return response,
     };
-    let view = &access.view;
-    let ordered: Vec<usize> = match sort {
-        "recent" => user_album_list(view, view.index(), &data, UserAlbumList::Recent, None),
-        "frequent" => user_album_list(view, view.index(), &data, UserAlbumList::Frequent, None),
-        _ => {
-            let list_type = match sort {
-                "artist" => AlbumListType::AlphabeticalByArtist,
-                "year" => AlbumListType::ByYear,
-                "random" => AlbumListType::Random,
-                _ => AlbumListType::AlphabeticalByName,
-            };
-            view.album_list(AlbumListQuery {
-                list_type,
-                offset: 0,
-                size: usize::MAX,
-                music_folder_id: None,
-                from_year: None,
-                to_year: None,
-                genre: None,
-                seed,
-            })
-        }
-    };
-    let page = page_of(&ordered, offset, limit);
-    let ctx = CoverCtx::new(&state, &access, &uri);
-    let items: Vec<MusicAlbumDto> = page
-        .items
-        .iter()
-        .filter_map(|position| view.album_by_index(*position))
-        .map(|album| album_dto(view, &data, album, &ctx))
-        .collect();
-    let mut header = vec![object_header_field("total", &page.total)];
+    let mut header = vec![object_header_field("total", &total)];
     if sort == "random" {
         header.push(object_header_field("seed", &seed));
     }
@@ -741,22 +776,25 @@ async fn get_album(
         Ok(access) => access,
         Err(response) => return response,
     };
-    let data = match load_data(&state, &access).await {
-        Ok(data) => data,
-        Err(response) => return response,
-    };
     let ctx = CoverCtx::new(&state, &access, &uri);
     let view = &access.view;
-    let Some(album) = view.album_by_id(&id) else { return not_found() };
-    let MusicAlbumDetailDto { album, tracks } = MusicAlbumDetailDto {
-        album: album_dto(view, &data, album, &ctx),
-        tracks: track_dtos(
-            view,
-            &data,
-            album.track_ids.iter().filter_map(|position| view.index().tracks().get(*position)),
-            &ctx,
-        ),
+    let detail = match read_projection(&state, &access, |data| {
+        view.album_by_id(&id).map(|album| MusicAlbumDetailDto {
+            album: album_dto(view, data, album, &ctx),
+            tracks: track_dtos(
+                view,
+                data,
+                album.track_ids.iter().filter_map(|position| view.index().tracks().get(*position)),
+                &ctx,
+            ),
+        })
+    })
+    .await
+    {
+        Ok(detail) => detail,
+        Err(response) => return response,
     };
+    let Some(MusicAlbumDetailDto { album, tracks }) = detail else { return not_found() };
     stream_json_or_bin_object_response(
         accept.as_deref(),
         vec![object_header_field("album", &album)],
@@ -780,10 +818,6 @@ async fn get_artists(
         Ok(paging) => paging,
         Err(response) => return response,
     };
-    let data = match load_data(&state, &access).await {
-        Ok(data) => data,
-        Err(response) => return response,
-    };
     let view = &access.view;
     let ordered: Vec<usize> = view
         .top_level_artists(None)
@@ -793,43 +827,68 @@ async fn get_artists(
         .collect();
     let page = page_of(&ordered, offset, limit);
     let ctx = CoverCtx::new(&state, &access, &uri);
-    let items: Vec<MusicArtistDto> = page
-        .items
-        .iter()
-        .filter_map(|position| view.artist_by_index(*position))
-        .map(|artist| artist_dto(&data, artist, &ctx))
-        .collect();
+    let (total, items) = match read_projection(&state, &access, |data| {
+        let items: Vec<MusicArtistDto> = page
+            .items
+            .iter()
+            .filter_map(|position| view.artist_by_index(*position))
+            .map(|artist| artist_dto(data, artist, &ctx))
+            .collect();
+        (page.total, items)
+    })
+    .await
+    {
+        Ok(projected) => projected,
+        Err(response) => return response,
+    };
     stream_json_or_bin_object_response(
         accept.as_deref(),
-        vec![object_header_field("total", &page.total)],
+        vec![object_header_field("total", &total)],
         vec![object_array_section("items", items.into_iter())],
         Vec::new(),
     )
 }
 
 /// Top tracks of one artist from the user's plays: credited
-/// tracks with a play count, most played first.
-fn top_track_indices(view: &MusicView, data: &UserStateData, artist_position: usize) -> Vec<usize> {
-    let mut scored: Vec<(usize, u64, i64)> = Vec::new();
-    for position in view.visible_track_indices().iter().copied() {
-        let Some(track) = view.index().tracks().get(position) else { continue };
-        if !track.artist_ids.contains(&artist_position) && !track.album_artist_ids.contains(&artist_position) {
-            continue;
-        }
-        if let Some(stat) = data.plays.get(track.id.as_ref()) {
-            if stat.count > 0 {
-                scored.push((position, stat.count, stat.last_ms));
+/// tracks with a play count, most played first. Candidates come
+/// from the artist albums, and only the first `limit` ranks sort:
+/// a partial selection keeps the rest unsorted past the page.
+fn top_track_ids(view: &MusicView, data: &UserStateData, artist_id: &str, limit: usize) -> Vec<std::sync::Arc<str>> {
+    let Some(artist_position) = view.artist_position(artist_id) else { return Vec::new() };
+    let Some(artist) = view.artist_by_id(artist_id) else { return Vec::new() };
+    let mut seen: HashSet<usize> = HashSet::new();
+    let mut scored: Vec<(std::sync::Arc<str>, u64, i64, String)> = Vec::new();
+    for album_position in &artist.album_ids {
+        let Some(album) = view.album_by_index(*album_position) else { continue };
+        for track_position in &album.track_ids {
+            if !seen.insert(*track_position) {
+                continue;
+            }
+            let Some(track) = view.index().tracks().get(*track_position) else { continue };
+            if !track.artist_ids.contains(&artist_position) && !track.album_artist_ids.contains(&artist_position) {
+                continue;
+            }
+            if let Some(stat) = data.plays.get(track.id.as_ref()) {
+                if stat.count > 0 {
+                    scored.push((
+                        std::sync::Arc::clone(&track.id),
+                        stat.count,
+                        stat.last_ms,
+                        track.title.to_lowercase(),
+                    ));
+                }
             }
         }
     }
-    scored.sort_by(|a, b| {
-        b.1.cmp(&a.1).then_with(|| b.2.cmp(&a.2)).then_with(|| {
-            let title = |position: usize| view.index().tracks()[position].title.to_lowercase();
-            let id = |position: usize| view.index().tracks()[position].id.clone();
-            title(a.0).cmp(&title(b.0)).then_with(|| id(a.0).cmp(&id(b.0)))
-        })
-    });
-    scored.into_iter().map(|(position, _, _)| position).collect()
+    let by_rank = |a: &(std::sync::Arc<str>, u64, i64, String), b: &(std::sync::Arc<str>, u64, i64, String)| {
+        b.1.cmp(&a.1).then_with(|| b.2.cmp(&a.2)).then_with(|| a.3.cmp(&b.3)).then_with(|| a.0.cmp(&b.0))
+    };
+    if scored.len() > limit && limit > 0 {
+        scored.select_nth_unstable_by(limit - 1, by_rank);
+        scored.truncate(limit);
+    }
+    scored.sort_by(by_rank);
+    scored.into_iter().map(|(id, _, _, _)| id).collect()
 }
 
 async fn get_artist(
@@ -848,31 +907,35 @@ async fn get_artist(
         Ok(paging) => paging,
         Err(response) => return response,
     };
-    let data = match load_data(&state, &access).await {
-        Ok(data) => data,
+    let view = &access.view;
+    let ctx = CoverCtx::new(&state, &access, &uri);
+    let detail = match read_projection(&state, &access, |data| {
+        view.artist_by_id(&id).map(|artist| {
+            let ranked = top_track_ids(view, data, &id, offset.saturating_add(limit));
+            MusicArtistDetailDto {
+                artist: artist_dto(data, artist, &ctx),
+                albums: artist
+                    .album_ids
+                    .iter()
+                    .filter_map(|position| view.album_by_index(*position))
+                    .map(|album| album_dto(view, data, album, &ctx))
+                    .collect(),
+                top_tracks: ranked
+                    .into_iter()
+                    .skip(offset)
+                    .take(limit)
+                    .filter_map(|track_id| view.track_by_id(track_id.as_ref()))
+                    .map(|track| track_dto(view, data, track, &ctx))
+                    .collect(),
+            }
+        })
+    })
+    .await
+    {
+        Ok(detail) => detail,
         Err(response) => return response,
     };
-    let view = &access.view;
-    let Some(artist) = view.artist_by_id(&id) else { return not_found() };
-    let artist_position = view.index().artists().iter().position(|candidate| candidate.id == artist.id);
-    let ordered = artist_position.map_or_else(Vec::new, |position| top_track_indices(view, &data, position));
-    let page = page_of(&ordered, offset, limit);
-    let ctx = CoverCtx::new(&state, &access, &uri);
-    let MusicArtistDetailDto { artist: artist_value, albums, top_tracks } = MusicArtistDetailDto {
-        artist: artist_dto(&data, artist, &ctx),
-        albums: artist
-            .album_ids
-            .iter()
-            .filter_map(|position| view.album_by_index(*position))
-            .map(|album| album_dto(view, &data, album, &ctx))
-            .collect(),
-        top_tracks: page
-            .items
-            .iter()
-            .filter_map(|position| view.index().tracks().get(*position))
-            .map(|track| track_dto(view, &data, track, &ctx))
-            .collect(),
-    };
+    let Some(MusicArtistDetailDto { artist: artist_value, albums, top_tracks }) = detail else { return not_found() };
     stream_json_or_bin_object_response(
         accept.as_deref(),
         vec![object_header_field("artist", &artist_value)],
@@ -903,50 +966,81 @@ async fn get_songs(
         Ok(sort) => sort,
         Err(response) => return response,
     };
-    let data = match load_data(&state, &access).await {
-        Ok(data) => data,
+    let view = &access.view;
+    let ctx = CoverCtx::new(&state, &access, &uri);
+    let (total, items) = match read_projection(&state, &access, |data| {
+        let index = view.index();
+        // Title and artist orders come from the view cache. The
+        // recent order sorts only the played tracks; every other
+        // track ties at zero and keeps title order behind them.
+        let page_ids: Vec<std::sync::Arc<str>> = match sort {
+            "artist" => view
+                .tracks_by_artist()
+                .iter()
+                .skip(offset)
+                .take(limit)
+                .filter_map(|position| index.tracks().get(*position))
+                .map(|track| std::sync::Arc::clone(&track.id))
+                .collect(),
+            "recent" => {
+                let mut played: Vec<(std::sync::Arc<str>, i64, String)> = Vec::new();
+                for (track_id, stat) in &data.plays {
+                    if stat.last_ms <= 0 {
+                        continue;
+                    }
+                    if let Some(track) = view.track_by_id(track_id.as_str()) {
+                        played.push((std::sync::Arc::clone(&track.id), stat.last_ms, track.title.to_lowercase()));
+                    }
+                }
+                played.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.2.cmp(&b.2)).then_with(|| a.0.cmp(&b.0)));
+                let played_len = played.len();
+                let mut ids: Vec<std::sync::Arc<str>> = Vec::with_capacity(limit);
+                if offset < played_len {
+                    ids.extend(played.iter().skip(offset).take(limit).map(|(id, _, _)| std::sync::Arc::clone(id)));
+                }
+                if ids.len() < limit {
+                    let mut skip = offset.saturating_sub(played_len);
+                    for position in view.tracks_by_title() {
+                        if ids.len() >= limit {
+                            break;
+                        }
+                        let track = &index.tracks()[*position];
+                        if data.plays.get(track.id.as_ref()).is_some_and(|stat| stat.last_ms > 0) {
+                            continue;
+                        }
+                        if skip > 0 {
+                            skip -= 1;
+                            continue;
+                        }
+                        ids.push(std::sync::Arc::clone(&track.id));
+                    }
+                }
+                ids
+            }
+            _ => view
+                .tracks_by_title()
+                .iter()
+                .skip(offset)
+                .take(limit)
+                .filter_map(|position| index.tracks().get(*position))
+                .map(|track| std::sync::Arc::clone(&track.id))
+                .collect(),
+        };
+        let items: Vec<MusicTrackDto> = page_ids
+            .iter()
+            .filter_map(|id| view.track_by_id(id.as_ref()))
+            .map(|track| track_dto(view, data, track, &ctx))
+            .collect();
+        (view.visible_track_count(), items)
+    })
+    .await
+    {
+        Ok(projected) => projected,
         Err(response) => return response,
     };
-    let view = &access.view;
-    let index = view.index();
-    let mut ordered: Vec<usize> = view.visible_track_indices().to_vec();
-    match sort {
-        "artist" => {
-            ordered.sort_by_cached_key(|position| {
-                let track = &index.tracks()[*position];
-                let artist = track
-                    .artist_ids
-                    .first()
-                    .and_then(|artist_position| index.artists().get(*artist_position))
-                    .map_or_else(String::new, |artist| artist.name.to_lowercase());
-                (artist, track.title.to_lowercase(), track.id.clone())
-            });
-        }
-        "recent" => {
-            ordered.sort_by_cached_key(|position| {
-                let track = &index.tracks()[*position];
-                let last_ms = data.plays.get(track.id.as_ref()).map_or(0, |stat| stat.last_ms);
-                (std::cmp::Reverse(last_ms), track.title.to_lowercase(), track.id.clone())
-            });
-        }
-        _ => {
-            ordered.sort_by_cached_key(|position| {
-                let track = &index.tracks()[*position];
-                (track.title.to_lowercase(), track.id.clone())
-            });
-        }
-    }
-    let page = page_of(&ordered, offset, limit);
-    let ctx = CoverCtx::new(&state, &access, &uri);
-    let items: Vec<MusicTrackDto> = page
-        .items
-        .iter()
-        .filter_map(|position| index.tracks().get(*position))
-        .map(|track| track_dto(view, &data, track, &ctx))
-        .collect();
     stream_json_or_bin_object_response(
         accept.as_deref(),
-        vec![object_header_field("total", &page.total)],
+        vec![object_header_field("total", &total)],
         vec![object_array_section("items", items.into_iter())],
         Vec::new(),
     )
@@ -995,10 +1089,6 @@ async fn get_genre(
         Ok(paging) => paging,
         Err(response) => return response,
     };
-    let data = match load_data(&state, &access).await {
-        Ok(data) => data,
-        Err(response) => return response,
-    };
     let view = &access.view;
     let wanted = name.trim().to_lowercase();
     let Some(genre) = view.genres().iter().find(|genre| genre.name.to_lowercase() == wanted).cloned() else {
@@ -1016,28 +1106,135 @@ async fn get_genre(
     });
     let song_indices = view.songs_by_genre(genre.name.as_ref(), limit, offset, None);
     let ctx = CoverCtx::new(&state, &access, &uri);
-    let MusicGenreDetailDto { genre: genre_value, albums, songs, albums_total, songs_total } = MusicGenreDetailDto {
+    let detail = match read_projection(&state, &access, |data| MusicGenreDetailDto {
         genre: genre_dto(&genre),
         albums: album_indices
             .iter()
             .filter_map(|position| view.album_by_index(*position))
-            .map(|album| album_dto(view, &data, album, &ctx))
+            .map(|album| album_dto(view, data, album, &ctx))
             .collect(),
         songs: track_dtos(
             view,
-            &data,
+            data,
             song_indices.iter().filter_map(|position| view.index().tracks().get(*position)),
             &ctx,
         ),
         albums_total: genre.album_count,
         songs_total: genre.song_count,
+    })
+    .await
+    {
+        Ok(detail) => detail,
+        Err(response) => return response,
     };
+    let MusicGenreDetailDto { genre: genre_value, albums, songs, albums_total, songs_total } = detail;
     stream_json_or_bin_object_response(
         accept.as_deref(),
         vec![object_header_field("genre", &genre_value)],
         vec![object_array_section("albums", albums.into_iter()), object_array_section("songs", songs.into_iter())],
         vec![object_header_field("albums_total", &albums_total), object_header_field("songs_total", &songs_total)],
     )
+}
+
+/// Headers first, DTOs only for the page: own headers come from
+/// the epoch read, other owners contribute public headers read
+/// under their own locks, and unloaded owners from the shared
+/// disk listing. No whole user state clones here.
+#[allow(clippy::result_large_err)]
+async fn playlist_listing(
+    state: &Arc<AppState>,
+    access: &MusicAccess,
+    username: &str,
+) -> Result<Vec<(String, crate::api::model::PlaylistHeaderInfo)>, Response> {
+    let own_headers = read_projection(state, access, |data| {
+        data.playlists.iter().map(crate::api::model::PlaylistHeaderInfo::from_playlist).collect::<Vec<_>>()
+    })
+    .await?;
+    let mut headers: Vec<(String, crate::api::model::PlaylistHeaderInfo)> =
+        own_headers.into_iter().map(|header| (username.to_string(), header)).collect();
+    let mut seen: HashSet<String> = HashSet::new();
+    seen.insert(username.to_string());
+    for owner in state.subsonic_users.usernames() {
+        if owner == username {
+            continue;
+        }
+        let Some(key) = state.subsonic_users.key_for_username(&owner) else { continue };
+        if let Ok(owned) = state.subsonic_users.playlist_headers(&key).await {
+            seen.insert(owner.clone());
+            headers.extend(owned.into_iter().filter(|header| header.public).map(|header| (owner.clone(), header)));
+        }
+    }
+    for (owner, header) in state.subsonic_users.disk_playlist_headers().await {
+        if seen.contains(&owner) || !header.public {
+            continue;
+        }
+        let Some(key) = state.subsonic_users.key_for_username(&owner) else { continue };
+        if state.subsonic_users.is_loaded(&key) {
+            continue;
+        }
+        headers.push((owner, header));
+    }
+    // The listing await can outlive the account: when the
+    // incarnation changed meanwhile, the copied own playlists
+    // belong to a deleted account and the call answers not found
+    // instead of serving them.
+    match state.subsonic_users.read_if_epoch(&access.key, access.epoch, |_| ()).await {
+        Ok(Some(())) => Ok(headers),
+        Ok(None) | Err(UserStateError::Stale | UserStateError::Retired) => Err(music_not_available()),
+        Err(err) => {
+            log::warn!("music user state load failed: {err}");
+            Err(error_response(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"))
+        }
+    }
+}
+
+/// One page DTO from its header: the summary reads only this
+/// playlist under its owner lock (or the shared disk listing).
+#[allow(clippy::result_large_err)]
+async fn playlist_page_dto(
+    state: &Arc<AppState>,
+    access: &MusicAccess,
+    username: &str,
+    ctx: &CoverCtx,
+    owner: &str,
+    header: &crate::api::model::PlaylistHeaderInfo,
+) -> Result<Option<MusicPlaylistDto>, Response> {
+    let view = &access.view;
+    let summary = if owner == username {
+        read_projection(state, access, |data| {
+            data.playlists
+                .iter()
+                .find(|playlist| playlist.id == header.id)
+                .map(|playlist| playlist_summary(view, &playlist.entries))
+        })
+        .await?
+    } else {
+        let loaded_summary = match state.subsonic_users.key_for_username(owner) {
+            Some(key) if state.subsonic_users.is_loaded(&key) => {
+                let view_ref = &access.view;
+                state
+                    .subsonic_users
+                    .read(&key, |data| {
+                        data.playlists
+                            .iter()
+                            .find(|playlist| playlist.id == header.id)
+                            .map(|playlist| playlist_summary(view_ref, &playlist.entries))
+                    })
+                    .await
+                    .ok()
+                    .flatten()
+            }
+            _ => None,
+        };
+        match loaded_summary {
+            Some(summary) => Some(summary),
+            None => match state.subsonic_users.disk_playlist(&header.id).await {
+                Some((_, playlist)) => Some(playlist_summary(view, &playlist.entries)),
+                None => None,
+            },
+        }
+    };
+    Ok(summary.map(|summary| playlist_dto_from_header(view, header, owner, &summary, ctx)))
 }
 
 async fn get_playlists(
@@ -1055,42 +1252,27 @@ async fn get_playlists(
         Ok(paging) => paging,
         Err(response) => return response,
     };
-    let data = match load_data(&state, &access).await {
-        Ok(data) => data,
+    let ctx = CoverCtx::new(&state, &access, &uri);
+    let username = api_user.user.username.clone();
+    let headers = match playlist_listing(&state, &access, &username).await {
+        Ok(headers) => headers,
         Err(response) => return response,
     };
-    let ctx = CoverCtx::new(&state, &access, &uri);
-    let view = &access.view;
-    let username = api_user.user.username.clone();
-    let mut playlists: Vec<MusicPlaylistDto> =
-        data.playlists.iter().map(|playlist| playlist_dto(view, playlist, &username, &ctx)).collect();
-    for (owner, other) in all_user_states(&state).await {
-        if owner == username {
-            continue;
-        }
-        for playlist in &other.playlists {
-            if playlist.public {
-                playlists.push(playlist_dto(view, playlist, &owner, &ctx));
-            }
+    let total = headers.len();
+    let mut items: Vec<MusicPlaylistDto> = Vec::new();
+    for (owner, header) in headers.into_iter().skip(offset).take(limit) {
+        let dto = match playlist_page_dto(&state, &access, &username, &ctx, &owner, &header).await {
+            Ok(dto) => dto,
+            Err(response) => return response,
+        };
+        if let Some(dto) = dto {
+            items.push(dto);
         }
     }
-    // The listing await can outlive the account: when the
-    // incarnation changed meanwhile, the copied own playlists
-    // belong to a deleted account and the call answers not found
-    // instead of serving them.
-    match state.subsonic_users.read_if_epoch(&access.key, access.epoch, |_| ()).await {
-        Ok(Some(())) => {}
-        Ok(None) | Err(UserStateError::Stale | UserStateError::Retired) => return music_not_available(),
-        Err(err) => {
-            log::warn!("music user state load failed: {err}");
-            return error_response(StatusCode::INTERNAL_SERVER_ERROR, "internal_error");
-        }
-    }
-    let page = page_of(&playlists, offset, limit);
     stream_json_or_bin_object_response(
         accept.as_deref(),
-        vec![object_header_field("total", &page.total)],
-        vec![object_array_section("items", page.items.into_iter())],
+        vec![object_header_field("total", &total)],
+        vec![object_array_section("items", items.into_iter())],
         Vec::new(),
     )
 }
@@ -1133,6 +1315,7 @@ fn playlist_header_fields(playlist: &MusicPlaylistDto) -> Vec<ObjectHeaderField>
         object_header_field("cover_url", &playlist.cover_url),
         object_header_field("source_url", &playlist.source_url),
         object_header_field("revision", &playlist.revision),
+        object_header_field("view_revision", &playlist.view_revision),
     ]
 }
 
@@ -1171,26 +1354,50 @@ async fn get_playlist(
         Ok(paging) => paging,
         Err(response) => return response,
     };
-    let data = match load_data(&state, &access).await {
-        Ok(data) => data,
-        Err(response) => return response,
-    };
     let ctx = CoverCtx::new(&state, &access, &uri);
     let view = &access.view;
-    if let Some(playlist) = data.playlists.iter().find(|playlist| playlist.id == id) {
-        let visible = visible_tracks(view, &playlist.entries);
-        let total = visible.len();
-        let dto = playlist_dto(view, playlist, &api_user.user.username, &ctx);
-        let tracks = track_dtos(view, &data, visible.into_iter().skip(offset).take(limit), &ctx);
+    let username = api_user.user.username.clone();
+    let own = match read_projection(&state, &access, |data| {
+        data.playlists.iter().find(|playlist| playlist.id == id).map(|playlist| {
+            let visible = visible_tracks(view, &playlist.entries);
+            let total = visible.len();
+            let dto = playlist_dto(view, playlist, &username, &ctx);
+            let tracks = track_dtos(view, data, visible.into_iter().skip(offset).take(limit), &ctx);
+            (dto, total, tracks)
+        })
+    })
+    .await
+    {
+        Ok(own) => own,
+        Err(response) => return response,
+    };
+    if let Some((dto, total, tracks)) = own {
         return stream_playlist_detail(accept.as_deref(), &dto, total, tracks);
     }
     if let Some((owner, playlist)) = playlist_owner(&state, &id).await {
         if playlist.public {
-            let visible = visible_tracks(view, &playlist.entries);
-            let total = visible.len();
             let dto = playlist_dto(view, &playlist, &owner, &ctx);
-            let tracks = track_dtos(view, &data, visible.into_iter().skip(offset).take(limit), &ctx);
-            return stream_playlist_detail(accept.as_deref(), &dto, total, tracks);
+            let total = dto.song_count;
+            let entries = playlist.entries.clone();
+            let tracks = match read_projection(&state, &access, |data| {
+                track_dtos(
+                    view,
+                    data,
+                    entries.iter().filter_map(|track_id| view.track_by_id(track_id.as_str())).skip(offset).take(limit),
+                    &ctx,
+                )
+            })
+            .await
+            {
+                Ok(tracks) => tracks,
+                Err(response) => return response,
+            };
+            return stream_playlist_detail(
+                accept.as_deref(),
+                &dto,
+                usize::try_from(total).unwrap_or(usize::MAX),
+                tracks,
+            );
         }
     }
     not_found()
@@ -1215,10 +1422,6 @@ async fn get_search(
         Some(query) if !query.trim().is_empty() => query.clone(),
         _ => return bad_request("missing_query"),
     };
-    let data = match load_data(&state, &access).await {
-        Ok(data) => data,
-        Err(response) => return response,
-    };
     let view = &access.view;
     let results = view.search3(&SearchQuery {
         query: &query,
@@ -1231,10 +1434,10 @@ async fn get_search(
         music_folder_id: None,
     });
     let ctx = CoverCtx::new(&state, &access, &uri);
-    let MusicSearchDto { songs, albums, artists, songs_total, albums_total, artists_total } = MusicSearchDto {
+    let detail = match read_projection(&state, &access, |data| MusicSearchDto {
         songs: track_dtos(
             view,
-            &data,
+            data,
             results.songs.items.iter().filter_map(|position| view.index().tracks().get(*position)),
             &ctx,
         ),
@@ -1243,19 +1446,25 @@ async fn get_search(
             .items
             .iter()
             .filter_map(|position| view.album_by_index(*position))
-            .map(|album| album_dto(view, &data, album, &ctx))
+            .map(|album| album_dto(view, data, album, &ctx))
             .collect(),
         artists: results
             .artists
             .items
             .iter()
             .filter_map(|position| view.artist_by_index(*position))
-            .map(|artist| artist_dto(&data, artist, &ctx))
+            .map(|artist| artist_dto(data, artist, &ctx))
             .collect(),
         songs_total: results.songs.total,
         albums_total: results.albums.total,
         artists_total: results.artists.total,
+    })
+    .await
+    {
+        Ok(detail) => detail,
+        Err(response) => return response,
     };
+    let MusicSearchDto { songs, albums, artists, songs_total, albums_total, artists_total } = detail;
     stream_json_or_bin_object_response(
         accept.as_deref(),
         vec![
@@ -1409,25 +1618,6 @@ async fn put_rating(
     }
 }
 
-/// Playlist detail of one own playlist from the stored state, for
-/// the write answers. Track annotations come from the freshly
-/// loaded state of the same incarnation.
-fn playlist_detail_dto(
-    access: &MusicAccess,
-    data: &UserStateData,
-    playlist: &PlaylistData,
-    username: &str,
-    ctx: &CoverCtx,
-) -> MusicPlaylistDetailDto {
-    let visible = visible_tracks(&access.view, &playlist.entries);
-    let total = visible.len();
-    MusicPlaylistDetailDto {
-        playlist: playlist_dto(&access.view, playlist, username, ctx),
-        total,
-        items: track_dtos(&access.view, data, visible.into_iter(), ctx),
-    }
-}
-
 /// Answers one failed own-playlist commit: another owner means the
 /// caller may not change the playlist (403), no owner means the
 /// playlist does not exist (404).
@@ -1466,12 +1656,8 @@ async fn post_playlist(
     // or an over-cap source leaves no playlist behind.
     let mut track_ids: Vec<String> = body.track_ids.clone();
     if let Some(source) = &body.source {
-        let data = match load_data(&state, &access).await {
-            Ok(data) => data,
-            Err(response) => return response,
-        };
         let (ids, total) =
-            match expand_source_ids(&state, &access, &data, &source.source, &source.id, MAX_PLAYLIST_ENTRIES).await {
+            match expand_source_ids(&state, &access, &source.source, &source.id, MAX_PLAYLIST_ENTRIES).await {
                 Ok(expanded) => expanded,
                 Err(response) => return response,
             };
@@ -1497,15 +1683,21 @@ async fn post_playlist(
         log::warn!("music playlist create answer carries no playlist id");
         return error_response(StatusCode::INTERNAL_SERVER_ERROR, "internal_error");
     };
-    let data = match load_data(&state, &access).await {
-        Ok(data) => data,
+    let view = &access.view;
+    let username = &api_user.user.username;
+    let header = match read_projection(&state, &access, |data| {
+        data.playlists
+            .iter()
+            .find(|playlist| playlist.id == playlist_id)
+            .map(|playlist| playlist_dto(view, playlist, username, &ctx))
+    })
+    .await
+    {
+        Ok(header) => header,
         Err(response) => return response,
     };
-    let Some(playlist) = data.playlists.iter().find(|playlist| playlist.id == playlist_id).cloned() else {
-        return not_found();
-    };
-    let dto = playlist_detail_dto(&access, &data, &playlist, &api_user.user.username, &ctx);
-    (StatusCode::CREATED, Json(dto)).into_response()
+    let Some(header) = header else { return not_found() };
+    (StatusCode::CREATED, Json(header)).into_response()
 }
 
 /// Stored indices of the visible entries, in playlist order.
@@ -1582,11 +1774,11 @@ fn apply_playlist_op(
 /// the whole source. An artist source expands to the artist
 /// top-tracks ranking (most played first), like the artist
 /// detail answer. Unknown or invisible sources answer 404.
+/// Only the expansion itself is read out of the stored state.
 #[allow(clippy::result_large_err)]
 async fn expand_source_ids(
     state: &Arc<AppState>,
     access: &MusicAccess,
-    data: &UserStateData,
     source: &str,
     id: &str,
     cap: usize,
@@ -1595,8 +1787,12 @@ async fn expand_source_ids(
     let index = view.index();
     let mut ids: Vec<String> = match source {
         "playlist" => {
-            let entries = match data.playlists.iter().find(|playlist| playlist.id == id) {
-                Some(playlist) => playlist.entries.clone(),
+            let own_entries = read_projection(state, access, |data| {
+                data.playlists.iter().find(|playlist| playlist.id == id).map(|playlist| playlist.entries.clone())
+            })
+            .await?;
+            let entries = match own_entries {
+                Some(entries) => entries,
                 None => match playlist_owner(state, id).await {
                     Some((_, playlist)) if playlist.public => playlist.entries.clone(),
                     _ => return Err(not_found()),
@@ -1615,15 +1811,16 @@ async fn expand_source_ids(
                 .collect()
         }
         "artist" => {
-            let Some(artist) = view.artist_by_id(id) else { return Err(not_found()) };
-            let Some(position) = index.artists().iter().position(|candidate| candidate.id == artist.id) else {
+            if view.artist_by_id(id).is_none() {
                 return Err(not_found());
-            };
-            top_track_indices(view, data, position)
-                .iter()
-                .filter_map(|track_position| index.tracks().get(*track_position))
-                .map(|track| track.id.to_string())
-                .collect()
+            }
+            read_projection(state, access, |data| {
+                top_track_ids(view, data, id, usize::MAX)
+                    .into_iter()
+                    .map(|track_id| track_id.to_string())
+                    .collect::<Vec<_>>()
+            })
+            .await?
         }
         "genre" => {
             let wanted = id.trim().to_lowercase();
@@ -1644,6 +1841,48 @@ async fn expand_source_ids(
     let total = ids.len();
     ids.truncate(cap);
     Ok((ids, total))
+}
+
+/// Sources expand before any edit applies, so an unknown or
+/// empty source stores nothing. The visible total travels with
+/// each resolved append: a source larger than the room the
+/// playlist leaves answers the limit error instead of
+/// truncating silently. A batch without sources reads no state
+/// here at all.
+#[allow(clippy::result_large_err)]
+async fn resolve_playlist_source_ops(
+    state: &Arc<AppState>,
+    access: &MusicAccess,
+    input: Vec<MusicPlaylistOp>,
+) -> Result<(Vec<MusicPlaylistOp>, Vec<Option<usize>>), Response> {
+    let mut ops: Vec<MusicPlaylistOp> = Vec::with_capacity(input.len());
+    let mut source_totals: Vec<Option<usize>> = Vec::with_capacity(input.len());
+    let mut retained_source_ids: usize = 0;
+    for op in input {
+        match op {
+            MusicPlaylistOp::AppendSource { source } => {
+                if retained_source_ids >= MAX_RETAINED_PLAYLIST_SOURCE_IDS {
+                    return Err(error_response(StatusCode::BAD_REQUEST, "limit"));
+                }
+                let (ids, total) =
+                    expand_source_ids(state, access, &source.source, &source.id, MAX_PLAYLIST_ENTRIES).await?;
+                if total == 0 {
+                    return Err(not_found());
+                }
+                if retained_source_ids.saturating_add(ids.len()) > MAX_RETAINED_PLAYLIST_SOURCE_IDS {
+                    return Err(error_response(StatusCode::BAD_REQUEST, "limit"));
+                }
+                retained_source_ids += ids.len();
+                source_totals.push(Some(total));
+                ops.push(MusicPlaylistOp::Append { track_ids: ids });
+            }
+            other => {
+                source_totals.push(None);
+                ops.push(other);
+            }
+        }
+    }
+    Ok((ops, source_totals))
 }
 
 async fn post_playlist_ops(
@@ -1671,61 +1910,40 @@ async fn post_playlist_ops(
         Ok(access) => access,
         Err(response) => return response,
     };
-    let data = match load_data(&state, &access).await {
-        Ok(data) => data,
-        Err(response) => return response,
-    };
-    // Sources expand against this snapshot before any edit
-    // applies, so an unknown or empty source stores nothing. The
-    // visible total travels with each resolved append: a source
-    // larger than the room the playlist leaves answers the limit
-    // error instead of truncating silently.
-    let mut ops: Vec<MusicPlaylistOp> = Vec::with_capacity(body.ops.len());
-    let mut source_totals: Vec<Option<usize>> = Vec::with_capacity(body.ops.len());
-    let mut retained_source_ids: usize = 0;
-    for op in body.ops {
-        match op {
-            MusicPlaylistOp::AppendSource { source } => {
-                if retained_source_ids >= MAX_RETAINED_PLAYLIST_SOURCE_IDS {
-                    return error_response(StatusCode::BAD_REQUEST, "limit");
-                }
-                let (ids, total) =
-                    match expand_source_ids(&state, &access, &data, &source.source, &source.id, MAX_PLAYLIST_ENTRIES)
-                        .await
-                    {
-                        Ok(expanded) => expanded,
-                        Err(response) => return response,
-                    };
-                if total == 0 {
-                    return not_found();
-                }
-                if retained_source_ids.saturating_add(ids.len()) > MAX_RETAINED_PLAYLIST_SOURCE_IDS {
-                    return error_response(StatusCode::BAD_REQUEST, "limit");
-                }
-                retained_source_ids += ids.len();
-                source_totals.push(Some(total));
-                ops.push(MusicPlaylistOp::Append { track_ids: ids });
-            }
-            other => {
-                source_totals.push(None);
-                ops.push(other);
+    // Positional edits count visible positions, so they bind to
+    // the catalog view revision their positions were read
+    // against; a changed catalog answers superseded before any
+    // expansion or edit runs.
+    let positional =
+        body.ops.iter().any(|op| matches!(op, MusicPlaylistOp::RemoveAt { .. } | MusicPlaylistOp::Move { .. }));
+    if positional {
+        if let Some(expected_view) = body.view_revision {
+            if expected_view != access.view.last_modified_ms() {
+                return error_response(StatusCode::CONFLICT, "playlist_superseded");
             }
         }
     }
+    let (ops, source_totals) = match resolve_playlist_source_ops(&state, &access, body.ops).await {
+        Ok(resolved) => resolved,
+        Err(response) => return response,
+    };
     let ctx = CoverCtx::new(&state, &access, &uri);
     let view = Arc::clone(&access.view);
     let playlist_id = id.clone();
     let expected_revision = body.revision;
     let has_ops = !ops.is_empty();
     let now = now_ms();
+    let playlist_found = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let found_flag = std::sync::Arc::clone(&playlist_found);
     let result = state
         .subsonic_users
-        .update_if_epoch(&access.key, access.epoch, |data| {
+        .update_if_epoch(&access.key, access.epoch, move |data| {
             let playlist = data
                 .playlists
                 .iter_mut()
                 .find(|playlist| playlist.id == playlist_id)
                 .ok_or(UserStateError::NotFound)?;
+            found_flag.store(true, std::sync::atomic::Ordering::SeqCst);
             if let Some(expected) = expected_revision {
                 if expected != playlist.revision {
                     return Err(UserStateError::PlaylistSuperseded);
@@ -1750,7 +1968,9 @@ async fn post_playlist_ops(
                 work.bump_revision();
             }
             *playlist = work;
-            Ok(playlist.clone())
+            let edited = playlist.clone();
+            data.touch_playlist(&playlist_id);
+            Ok(edited)
         })
         .await;
     match result {
@@ -1761,7 +1981,7 @@ async fn post_playlist_ops(
         // target) answers 404 like the feeds before it; only a
         // playlist outside the caller's own list takes the
         // owner check below.
-        Err(UserStateError::NotFound) if data.playlists.iter().any(|playlist| playlist.id == id) => not_found(),
+        Err(UserStateError::NotFound) if playlist_found.load(std::sync::atomic::Ordering::SeqCst) => not_found(),
         Err(err) => playlist_not_owned_response(&state, &id, err).await,
     }
 }
@@ -1783,46 +2003,27 @@ async fn delete_playlist(
     }
 }
 
-/// The catalog tracks the import matcher runs against: the visible
-/// tracks of the request view, with artist and album artist names
-/// resolved from the index.
-fn import_catalog_tracks(view: &MusicView) -> Vec<CatalogTrack> {
-    let index = view.index();
-    view.visible_track_indices()
-        .iter()
-        .filter_map(|&position| {
-            let track = index.tracks().get(position)?;
-            let artist_name = |ids: &[usize]| {
-                ids.first()
-                    .and_then(|artist_id| index.artists().get(*artist_id))
-                    .map_or_else(String::new, |artist| artist.name.to_string())
-            };
-            Some(CatalogTrack {
-                id: track.id.to_string(),
-                title: track.title.to_string(),
-                artist: artist_name(&track.artist_ids),
-                album_artist: artist_name(&track.album_artist_ids),
-                duration_secs: track.duration_secs,
-            })
-        })
-        .collect()
-}
-
-/// Matches every source track against the visible catalog in source
-/// order. Answers the matched DTOs, the missing source entries, and
-/// the playlist entries (matched twice stays twice).
-fn spotify_import_matches(
+/// Matches every source track against the visible catalog on a
+/// blocking thread, in source order. The match index comes from
+/// the view cache, so catalog and matching work never run on the
+/// async executor and a repeat import reuses the built index.
+/// Answers the matched catalog id per source track, if any.
+#[allow(clippy::result_large_err)]
+/// Builds the import DTOs from the blocking match answers, in
+/// source order. A matched id that no longer resolves in the
+/// view counts as missing, like the inline matcher did.
+fn spotify_matched_parts(
     view: &MusicView,
     data: &UserStateData,
     ctx: &CoverCtx,
     tracks: &[SpotifyTrack],
+    found_ids: &[Option<String>],
 ) -> (Vec<MusicSpotifyMatchedDto>, Vec<MusicSpotifyMissingDto>, Vec<String>) {
-    let match_index = MatchIndex::build(&import_catalog_tracks(view));
     let mut matched: Vec<MusicSpotifyMatchedDto> = Vec::new();
     let mut missing: Vec<MusicSpotifyMissingDto> = Vec::new();
     let mut entries: Vec<String> = Vec::new();
-    for (source_index, track) in tracks.iter().enumerate() {
-        let catalog_track = match_index.best_match(track).and_then(|found| view.track_by_id(&found.id));
+    for (source_index, (track, found)) in tracks.iter().zip(found_ids.iter()).enumerate() {
+        let catalog_track = found.as_deref().and_then(|id| view.track_by_id(id));
         match catalog_track {
             Some(catalog_track) => {
                 entries.push(catalog_track.id.to_string());
@@ -1840,6 +2041,22 @@ fn spotify_import_matches(
         }
     }
     (matched, missing, entries)
+}
+
+#[allow(clippy::result_large_err)]
+async fn spotify_match_ids(view: Arc<MusicView>, tracks: Arc<[SpotifyTrack]>) -> Result<Vec<Option<String>>, Response> {
+    let joined = tokio::task::spawn_blocking(move || {
+        let match_index = view.cached_match_index().unwrap_or_else(|| view.match_index());
+        tracks.iter().map(|track| match_index.best_match(track).map(|found| found.id)).collect::<Vec<_>>()
+    })
+    .await;
+    match joined {
+        Ok(ids) => Ok(ids),
+        Err(err) => {
+            log::warn!("spotify matching task failed: {err}");
+            Err(error_response(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"))
+        }
+    }
 }
 
 /// Saves one import as a normal playlist under the access incarnation.
@@ -1879,7 +2096,11 @@ async fn save_spotify_playlist(
                 existing.entries.clone_from(&entries);
                 existing.changed_ms = now;
                 existing.bump_revision();
-                return Ok(existing.clone());
+                let edited = existing.clone();
+                if let Some(destination_id) = &destination {
+                    data.touch_playlist(destination_id);
+                }
+                return Ok(edited);
             }
             if let Some(existing) =
                 data.playlists.iter_mut().find(|playlist| playlist.source_url.as_deref() == Some(source_url.as_str()))
@@ -1888,7 +2109,10 @@ async fn save_spotify_playlist(
                 existing.entries.clone_from(&entries);
                 existing.changed_ms = now;
                 existing.bump_revision();
-                return Ok(existing.clone());
+                let playlist_id = existing.id.clone();
+                let edited = existing.clone();
+                data.touch_playlist(&playlist_id);
+                return Ok(edited);
             }
             // Only the create branch uses the submitted name, so
             // only it checks the name length.
@@ -1909,7 +2133,7 @@ async fn save_spotify_playlist(
                 order,
                 revision: 1,
             };
-            data.playlists.push(playlist.clone());
+            data.upsert_playlist(playlist.clone());
             Ok(playlist)
         })
         .await;
@@ -1962,13 +2186,20 @@ async fn post_spotify_import(
     let Ok(collection) = parse_embed_page(&page) else {
         return error_response(StatusCode::BAD_GATEWAY, "schema_changed");
     };
-    let data = match load_data(&state, &access).await {
-        Ok(data) => data,
-        Err(response) => return response,
-    };
     let ctx = CoverCtx::new(&state, &access, &uri);
     let view = &access.view;
-    let (matched, missing, entries) = spotify_import_matches(view, &data, &ctx, &collection.tracks);
+    let found_ids = match spotify_match_ids(Arc::clone(&access.view), Arc::from(collection.tracks.clone())).await {
+        Ok(ids) => ids,
+        Err(response) => return response,
+    };
+    let (matched, missing, entries) = match read_projection(&state, &access, |data| {
+        spotify_matched_parts(view, data, &ctx, &collection.tracks, &found_ids)
+    })
+    .await
+    {
+        Ok(projected) => projected,
+        Err(response) => return response,
+    };
     let mut playlist_id: Option<String> = None;
     if !body.preview {
         let source_url = format!("https://open.spotify.com/{}/{}", reference.kind.as_str(), reference.id);
@@ -2049,29 +2280,47 @@ async fn get_queue(
         Ok(access) => access,
         Err(response) => return response,
     };
-    let data = match load_data(&state, &access).await {
-        Ok(data) => data,
+    let ctx = CoverCtx::new(&state, &access, &uri);
+    let view = &access.view;
+    let projected = match read_projection(&state, &access, |data| {
+        let queue = &data.play_queue;
+        let visible: Vec<(u64, &MusicTrack)> = queue
+            .entries
+            .iter()
+            .filter_map(|entry| view.track_by_id(entry.track_id.as_str()).map(|track| (entry.entry_id, track)))
+            .collect();
+        let total = visible.len();
+        let current_index =
+            queue.current_entry_id.and_then(|entry_id| visible.iter().position(|(id, _)| *id == entry_id));
+        let current_entry_id = if current_index.is_some() { queue.current_entry_id } else { None };
+        let position_ms = if current_index.is_some() { queue.position_ms.max(0) } else { 0 };
+        let page_offset =
+            if around_current { current_index.map_or(offset, |index| index / limit * limit) } else { offset };
+        let entries: Vec<MusicQueueEntryDto> = visible
+            .into_iter()
+            .skip(page_offset)
+            .take(limit)
+            .map(|(entry_id, track)| MusicQueueEntryDto { entry_id, track: track_dto(view, data, track, &ctx) })
+            .collect();
+        (
+            queue.revision,
+            total,
+            current_entry_id,
+            current_index,
+            position_ms,
+            page_offset,
+            queue.position_version,
+            entries,
+        )
+    })
+    .await
+    {
+        Ok(projected) => projected,
         Err(response) => return response,
     };
-    let ctx = CoverCtx::new(&state, &access, &uri);
-    let queue = &data.play_queue;
-    let visible: Vec<(u64, &MusicTrack)> = queue
-        .entries
-        .iter()
-        .filter_map(|entry| access.view.track_by_id(entry.track_id.as_str()).map(|track| (entry.entry_id, track)))
-        .collect();
-    let total = visible.len();
-    let current_index = queue.current_entry_id.and_then(|entry_id| visible.iter().position(|(id, _)| *id == entry_id));
-    let current_entry_id = if current_index.is_some() { queue.current_entry_id } else { None };
-    let position_ms = if current_index.is_some() { queue.position_ms.max(0) } else { 0 };
-    let page_offset = if around_current { current_index.map_or(offset, |index| index / limit * limit) } else { offset };
-    let entries: Vec<MusicQueueEntryDto> = visible
-        .into_iter()
-        .skip(page_offset)
-        .take(limit)
-        .map(|(entry_id, track)| MusicQueueEntryDto { entry_id, track: track_dto(&access.view, &data, track, &ctx) })
-        .collect();
-    let mut header = vec![object_header_field("revision", &queue.revision), object_header_field("total", &total)];
+    let (revision, total, current_entry_id, current_index, position_ms, page_offset, position_version, entries) =
+        projected;
+    let mut header = vec![object_header_field("revision", &revision), object_header_field("total", &total)];
     if let Some(current) = current_entry_id {
         header.push(object_header_field("current_entry_id", &current));
     }
@@ -2079,7 +2328,7 @@ async fn get_queue(
         header.push(object_header_field("current_index", &current));
     }
     header.push(object_header_field("position_ms", &position_ms));
-    header.push(object_header_field("position_version", &queue.position_version));
+    header.push(object_header_field("position_version", &position_version));
     header.push(object_header_field("offset", &page_offset));
     header.push(object_header_field("limit", &limit));
     stream_json_or_bin_object_response(
@@ -2120,10 +2369,7 @@ async fn put_queue_position(
             if data.play_queue.position_version != position_version {
                 return Err(UserStateError::PositionSuperseded);
             }
-            data.play_queue.set_current_entry(entry_id, position_ms)?;
-            data.play_queue.bump_position_version();
-            data.play_queue.changed_ms = now;
-            data.play_queue.changed_by = "webui".to_string();
+            data.set_queue_position(entry_id, position_ms, now, "webui")?;
             Ok(MusicQueuePositionResponseDto {
                 revision: data.play_queue.revision,
                 entry_id,
@@ -2221,7 +2467,6 @@ enum ResolvedQueueOp {
 async fn shared_source_expansion(
     state: &Arc<AppState>,
     access: &MusicAccess,
-    data: &UserStateData,
     source: &MusicQueueSourceDto,
     cache: &mut SourceExpansionCache,
     retained: &mut usize,
@@ -2233,11 +2478,11 @@ async fn shared_source_expansion(
     if *retained >= MAX_RETAINED_SOURCE_IDS {
         return Err(error_response(StatusCode::BAD_REQUEST, "limit"));
     }
-    let (ids, total) =
-        match expand_source_ids(state, access, data, &source.source, &source.id, MAX_PLAY_QUEUE_ENTRIES).await {
-            Ok(expanded) => expanded,
-            Err(response) => return Err(response),
-        };
+    let (ids, total) = match expand_source_ids(state, access, &source.source, &source.id, MAX_PLAY_QUEUE_ENTRIES).await
+    {
+        Ok(expanded) => expanded,
+        Err(response) => return Err(response),
+    };
     if total == 0 {
         return Err(not_found());
     }
@@ -2273,16 +2518,16 @@ fn materialize_expansion(
     }
 }
 
-/// Expands the source edits of one queue batch against the
-/// loaded snapshot. A play source caps at the queue limit and
-/// then shuffles; its start index counts the capped list. An
-/// unknown or empty source, or a start index past the capped
-/// expansion, rejects the whole batch before any edit applies.
+/// Expands the source edits of one queue batch. A batch
+/// without source edits reads no state here. A play source caps
+/// at the queue limit and then shuffles; its start index counts
+/// the capped list. An unknown or empty source, or a start
+/// index past the capped expansion, rejects the whole batch
+/// before any edit applies.
 #[allow(clippy::result_large_err)]
 async fn resolve_queue_source_ops(
     state: &Arc<AppState>,
     access: &MusicAccess,
-    data: &UserStateData,
     ops: Vec<MusicQueueOp>,
 ) -> Result<Vec<ResolvedQueueOp>, Response> {
     let mut resolved: Vec<ResolvedQueueOp> = Vec::with_capacity(ops.len());
@@ -2291,8 +2536,7 @@ async fn resolve_queue_source_ops(
     for op in ops {
         match op {
             MusicQueueOp::PlaySource { source } => {
-                let (base, _total) =
-                    shared_source_expansion(state, access, data, &source, &mut cache, &mut retained).await?;
+                let (base, _total) = shared_source_expansion(state, access, &source, &mut cache, &mut retained).await?;
                 let start = source.start_index.unwrap_or(0);
                 if start >= base.len() {
                     return Err(bad_request("invalid_start_index"));
@@ -2301,8 +2545,7 @@ async fn resolve_queue_source_ops(
                 resolved.push(ResolvedQueueOp::PlaySource { track_ids: ids, start_index: start });
             }
             MusicQueueOp::AppendSource { source } => {
-                let (base, _total) =
-                    shared_source_expansion(state, access, data, &source, &mut cache, &mut retained).await?;
+                let (base, _total) = shared_source_expansion(state, access, &source, &mut cache, &mut retained).await?;
                 let ids = materialize_expansion(&base, source.shuffle_seed, &mut retained)?;
                 resolved.push(ResolvedQueueOp::AppendSource(ids));
             }
@@ -2372,11 +2615,7 @@ async fn post_queue_ops(
         Ok(access) => access,
         Err(response) => return response,
     };
-    let data = match load_data(&state, &access).await {
-        Ok(data) => data,
-        Err(response) => return response,
-    };
-    let ops = match resolve_queue_source_ops(&state, &access, &data, body.ops).await {
+    let ops = match resolve_queue_source_ops(&state, &access, body.ops).await {
         Ok(ops) => ops,
         Err(response) => return response,
     };
@@ -2407,7 +2646,7 @@ async fn post_queue_ops(
             }
             let revision = queue.revision;
             let position_version = queue.position_version;
-            data.play_queue = queue;
+            data.replace_queue(queue);
             Ok(MusicQueueOpsResponseDto { revision, created_entry_ids: created, position_version })
         })
         .await;
@@ -2454,17 +2693,29 @@ async fn report_play(
         Err(response) => return response,
     };
     // Web reports pass the per-user admission bound before they
-    // can touch the shared provider queues: a submission needs a
-    // live now-playing note of the same user for the track, and
-    // every admitted report spends from the per-minute budget.
-    // A dropped report answers ok and enqueues nothing. An
-    // invisible track skips admission so the handler below keeps
-    // its not-found answer.
-    if access.view.track_visible(id)
-        && !state.subsonic_users.admit_web_play_report(&access.key, id, submission, now_ms())
+    // can touch the shared provider queues: a submission needs
+    // live evidence of the same user and track, bound to its
+    // playback attempt when one is named, and every admitted
+    // report spends from the per-minute budget. A dropped
+    // report answers ok and enqueues nothing. An invisible
+    // track skips admission so the handler below keeps its
+    // not-found answer.
+    let visible = access.view.track_visible(id);
+    let now = now_ms();
+    if visible
+        && !state.subsonic_users.admit_web_play_report(&access.key, id, submission, body.playback_id.as_deref(), now)
     {
         return Json(serde_json::json!({})).into_response();
     }
+    // An admitted now-playing note registers or refreshes its
+    // playback attempt, so a resume after a long pause evidences
+    // again before the qualifying submission.
+    let attempt_id = if visible && !submission {
+        let duration = access.view.track_by_id(id).and_then(|track| track.duration_secs);
+        Some(state.subsonic_users.register_web_playback(&access.key, id, body.playback_id.as_deref(), duration, now))
+    } else {
+        None
+    };
     let submission_value = if submission { "true" } else { "false" };
     let time = body.time_ms.map(|time_ms| time_ms.to_string());
     let mut pairs: Vec<(&str, &str)> = vec![("id", id), ("submission", submission_value)];
@@ -2474,7 +2725,13 @@ async fn report_play(
     let params = subsonic_params(&pairs);
     let request = jwt_subsonic_request(state, &access, &api_user, params);
     match ss_scrobble(request).await {
-        Ok(_) => Json(serde_json::json!({})).into_response(),
+        Ok(_) => {
+            if submission {
+                Json(serde_json::json!({})).into_response()
+            } else {
+                Json(MusicNowPlayingResponseDto { playback_id: attempt_id }).into_response()
+            }
+        }
         Err(err) => subsonic_error_response(err),
     }
 }
@@ -3275,14 +3532,14 @@ mod tests {
         state
             .subsonic_users
             .update("music:alice-id", move |data| {
-                data.plays.insert(abbey_one.clone(), PlayStat { count: 5, last_ms: now - 70 * DAY });
-                data.plays.insert(alpha.clone(), PlayStat { count: 4, last_ms: now - 61 * DAY });
-                data.plays.insert(zulu.clone(), PlayStat { count: 2, last_ms: now - DAY });
-                data.plays.insert(middle.clone(), PlayStat { count: 4, last_ms: now - 10 * DAY });
-                data.starred.insert(abbey_one.clone(), now - 90 * DAY);
-                data.starred.insert(abbey_two.clone(), now - 90 * DAY);
-                data.starred.insert(middle.clone(), now - 90 * DAY);
-                data.ratings.insert(zulu.clone(), 5);
+                data.set_play(abbey_one.clone(), PlayStat { count: 5, last_ms: now - 70 * DAY });
+                data.set_play(alpha.clone(), PlayStat { count: 4, last_ms: now - 61 * DAY });
+                data.set_play(zulu.clone(), PlayStat { count: 2, last_ms: now - DAY });
+                data.set_play(middle.clone(), PlayStat { count: 4, last_ms: now - 10 * DAY });
+                data.set_starred(abbey_one.clone(), now - 90 * DAY);
+                data.set_starred(abbey_two.clone(), now - 90 * DAY);
+                data.set_starred(middle.clone(), now - 90 * DAY);
+                data.set_rating(zulu.clone(), 5);
                 for _ in 0..3 {
                     data.record_recent_play(&abbey_one, now - 28 * DAY);
                 }
@@ -3293,7 +3550,7 @@ mod tests {
                     data.record_recent_play(&zulu, now - 60_000);
                 }
                 data.record_recent_play(&abbey_two, now - 30_000);
-                data.playlists.push(PlaylistData {
+                data.upsert_playlist(PlaylistData {
                     id: "pl-mine".to_string(),
                     name: "Mine".to_string(),
                     comment: None,
@@ -3305,7 +3562,7 @@ mod tests {
                     order: 0,
                     revision: 0,
                 });
-                data.playlists.push(PlaylistData {
+                data.upsert_playlist(PlaylistData {
                     id: "pl-alice-public".to_string(),
                     name: "Alice Public".to_string(),
                     comment: Some("shared".to_string()),
@@ -3325,7 +3582,7 @@ mod tests {
         state
             .subsonic_users
             .update("music:mallory-id", move |data| {
-                data.playlists.push(PlaylistData {
+                data.upsert_playlist(PlaylistData {
                     id: "pl-public".to_string(),
                     name: "Mallory Public".to_string(),
                     comment: None,
@@ -3337,7 +3594,7 @@ mod tests {
                     order: 0,
                     revision: 0,
                 });
-                data.playlists.push(PlaylistData {
+                data.upsert_playlist(PlaylistData {
                     id: "pl-private".to_string(),
                     name: "Mallory Private".to_string(),
                     comment: None,
@@ -3536,6 +3793,29 @@ mod tests {
                 env.index.artists().iter().find(|a| a.name.as_ref() == "Solo").expect("solo").id.to_string()
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn songs_recent_pages_cross_the_played_boundary_exactly() {
+        let env = setup_env().await;
+        let ids = &env.ids;
+        let (status, body) = get(&env.state, &env.alice, "/api/v1/me/music/songs?sort=recent&offset=3&limit=2").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["total"], 5);
+        assert_eq!(item_ids(&body), vec![ids.abbey_one.clone(), ids.abbey_two.clone()]);
+        let (status, body) = get(&env.state, &env.alice, "/api/v1/me/music/songs?sort=recent&offset=4&limit=2").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(item_ids(&body), vec![ids.abbey_two.clone()]);
+        let (status, body) =
+            get(&env.state, &env.alice, &format!("/api/v1/me/music/artists/{}?offset=1&limit=1", ids.beta_artist))
+                .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(titles(body["top_tracks"].as_array().expect("top tracks")), vec!["Zulu Song"]);
+        let (status, body) =
+            get(&env.state, &env.alice, &format!("/api/v1/me/music/artists/{}?offset=0&limit=1", ids.beta_artist))
+                .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(titles(body["top_tracks"].as_array().expect("top tracks")), vec!["Alpha Song"]);
     }
 
     #[tokio::test]
@@ -3795,32 +4075,33 @@ mod tests {
         for _ in 0..2 {
             data.record_recent_play(&ids.zulu, now);
         }
-        data.plays.insert(ids.abbey_one.clone(), PlayStat { count: 5, last_ms: now - 70 * DAY });
-        data.plays.insert(ids.alpha.clone(), PlayStat { count: 3, last_ms: now - 61 * DAY });
-        data.plays.insert(ids.middle.clone(), PlayStat { count: 9, last_ms: now - 10 * DAY });
-        data.starred.insert(ids.abbey_one.clone(), now - 90 * DAY);
-        data.starred.insert(ids.abbey_two.clone(), now - 90 * DAY);
-        data.starred.insert(ids.middle.clone(), now - 90 * DAY);
+        data.set_play(ids.abbey_one.clone(), PlayStat { count: 5, last_ms: now - 70 * DAY });
+        data.set_play(ids.alpha.clone(), PlayStat { count: 3, last_ms: now - 61 * DAY });
+        data.set_play(ids.middle.clone(), PlayStat { count: 9, last_ms: now - 10 * DAY });
+        data.set_starred(ids.abbey_one.clone(), now - 90 * DAY);
+        data.set_starred(ids.abbey_two.clone(), now - 90 * DAY);
+        data.set_starred(ids.middle.clone(), now - 90 * DAY);
 
-        let titles_of = |positions: &[usize]| -> Vec<String> {
-            positions.iter().map(|position| index.tracks()[*position].title.to_string()).collect()
+        let titles_of = |ids: &[std::sync::Arc<str>]| -> Vec<String> {
+            ids.iter().map(|id| view.track_by_id(id.as_ref()).expect("track").title.to_string()).collect()
         };
-        assert_eq!(titles_of(&quick_pick_indices(&view, &data, now)), vec!["Zulu Song", "Abbey One", "Alpha Song"]);
+        assert_eq!(titles_of(&quick_pick_ids(&view, &data, now)), vec!["Zulu Song", "Abbey One", "Alpha Song"]);
         let album_names = |positions: &[usize]| -> Vec<String> {
             positions.iter().map(|position| view.album_by_index(*position).expect("album").name.to_string()).collect()
         };
         assert_eq!(album_names(&listen_again_album_indices(&view, &data)), vec!["Zoo", "Abbey"]);
         assert_eq!(
-            titles_of(&forgotten_favourite_indices(&view, &data, now)),
+            titles_of(&forgotten_favourite_ids(&view, &data, now)),
             vec!["Abbey One", "Alpha Song", "Abbey Two"],
             "starred and played enough, idle for 60 days; Middle was played 10 days ago"
         );
-        assert_eq!(album_names(&recently_added_album_indices(&view)), vec!["Zoo", "Middle", "Abbey"]);
+        let recent_albums: Vec<usize> = view.albums_by_recent().iter().copied().take(RECENTLY_ADDED_CAP).collect();
+        assert_eq!(album_names(&recent_albums), vec!["Zoo", "Middle", "Abbey"]);
         // A play exactly at the 60 day cutoff counts as played
         // within the window and leaves the forgotten list.
         let mut at_cutoff = data.clone();
         at_cutoff.plays.insert(ids.abbey_two.clone(), PlayStat { count: 1, last_ms: now - 60 * DAY });
-        assert_eq!(titles_of(&forgotten_favourite_indices(&view, &at_cutoff, now)), vec!["Abbey One", "Alpha Song"]);
+        assert_eq!(titles_of(&forgotten_favourite_ids(&view, &at_cutoff, now)), vec!["Abbey One", "Alpha Song"]);
     }
 
     #[tokio::test]
@@ -4249,7 +4530,8 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::CREATED, "{body}");
         assert_eq!(body["name"], "New List");
-        assert_eq!(titles(body["items"].as_array().expect("tracks")), vec!["Alpha Song", "Zulu Song"]);
+        assert_eq!(body["song_count"], 2);
+        assert!(body.get("items").is_none(), "the create answer carries no track page: {body}");
         let playlist_id = body["id"].as_str().expect("playlist id").to_string();
         let (status, detail) = get(&env.state, &env.alice, &format!("/api/v1/me/music/playlists/{playlist_id}")).await;
         assert_eq!(status, StatusCode::OK, "{detail}");
@@ -4407,7 +4689,10 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::OK, "{body}");
-        assert_eq!(body, serde_json::json!({}));
+        assert!(
+            body["playback_id"].as_str().is_some_and(|id| id.starts_with("web-")),
+            "a client without an attempt gets one minted: {body}"
+        );
         let after_now = env.state.subsonic_users.snapshot("music:alice-id").await.expect("snapshot");
         assert_eq!(after_now.recent_plays.len(), recent_before, "now playing counts no play");
 
@@ -4784,7 +5069,7 @@ mod tests {
         env.state
             .subsonic_users
             .update("music:alice-id", |data| {
-                data.play_queue = queue;
+                data.replace_queue(queue);
                 Ok(())
             })
             .await
@@ -5215,14 +5500,15 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::CREATED, "{created}");
         let playlist_id = created["id"].as_str().expect("created playlist id").to_string();
-        assert_eq!(created["items"].as_array().expect("created items").len(), 3);
-        assert_eq!(created["total"], 3);
+        assert!(created.get("items").is_none(), "the create answer carries no track page: {created}");
+        assert_eq!(created["song_count"], 3);
 
         let uri = format!("/api/v1/me/music/playlists/{playlist_id}?offset=1&limit=1");
         let (status, headers, bytes) = get_raw(&env.state, &env.alice, &uri, None).await;
         assert_eq!(status, StatusCode::OK);
         assert!(headers.get("content-length").is_none(), "the playlist detail streams");
-        let json_detail: MusicPlaylistDetailDto = serde_json::from_slice(&bytes).expect("json detail parses");
+        let json_detail: shared::model::MusicPlaylistDetailDto =
+            serde_json::from_slice(&bytes).expect("json detail parses");
         assert_eq!(json_detail.playlist.id, playlist_id);
         assert_eq!(json_detail.playlist.song_count, 3, "the count covers the whole playlist, not the page");
         assert_eq!(json_detail.total, 3, "the total covers the whole playlist, not the page");
@@ -5235,7 +5521,8 @@ mod tests {
         let (status, headers, bytes) = get_raw(&env.state, &env.alice, &uri, Some("application/cbor")).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(header_text(&headers, "content-type").as_deref(), Some("application/cbor"));
-        let cbor_detail: MusicPlaylistDetailDto = shared::utils::bin_deserialize(&bytes).expect("cbor detail parses");
+        let cbor_detail: shared::model::MusicPlaylistDetailDto =
+            shared::utils::bin_deserialize(&bytes).expect("cbor detail parses");
         assert_eq!(cbor_detail, json_detail, "CBOR and JSON carry the same playlist detail");
 
         let (status, body) = get(&env.state, &env.alice, &format!("/api/v1/me/music/playlists/{playlist_id}")).await;
@@ -5785,7 +6072,7 @@ mod tests {
         env.state
             .subsonic_users
             .update("music:alice-id", move |data| {
-                data.playlists.push(PlaylistData {
+                data.upsert_playlist(PlaylistData {
                     id: "pl-f1".to_string(),
                     name: "Mine F1".to_string(),
                     comment: None,
@@ -5833,7 +6120,7 @@ mod tests {
         env.state
             .subsonic_users
             .update("music:alice-id", move |data| {
-                data.playlists.push(PlaylistData {
+                data.upsert_playlist(PlaylistData {
                     id: "pl-dest".to_string(),
                     name: "Dest Old".to_string(),
                     comment: None,
@@ -5898,7 +6185,7 @@ mod tests {
         env.state
             .subsonic_users
             .update("music:alice-id", move |data| {
-                data.playlists.push(PlaylistData {
+                data.upsert_playlist(PlaylistData {
                     id: "pl-p1".to_string(),
                     name: "Paged Sixty".to_string(),
                     comment: None,
@@ -5988,7 +6275,7 @@ mod tests {
         env.state
             .subsonic_users
             .update("music:alice-id", move |data| {
-                data.playlists.push(PlaylistData {
+                data.upsert_playlist(PlaylistData {
                     id: "pl-ops".to_string(),
                     name: "Ops".to_string(),
                     comment: None,
@@ -6117,7 +6404,7 @@ mod tests {
         env.state
             .subsonic_users
             .update("music:alice-id", move |data| {
-                data.playlists.push(PlaylistData {
+                data.upsert_playlist(PlaylistData {
                     id: "pl-move".to_string(),
                     name: "Move".to_string(),
                     comment: None,
@@ -6160,7 +6447,7 @@ mod tests {
         env.state
             .subsonic_users
             .update("music:alice-id", move |data| {
-                data.playlists.push(PlaylistData {
+                data.upsert_playlist(PlaylistData {
                     id: "pl-keep".to_string(),
                     name: "Keep".to_string(),
                     comment: None,
@@ -6415,7 +6702,7 @@ mod tests {
         env.state
             .subsonic_users
             .update("music:alice-id", move |data| {
-                data.playlists.push(PlaylistData {
+                data.upsert_playlist(PlaylistData {
                     id: "pl-empty".to_string(),
                     name: "Empty Visible".to_string(),
                     comment: None,
@@ -6509,7 +6796,9 @@ mod tests {
         env.state
             .subsonic_users
             .update("music:alice-id", move |data| {
-                data.play_queue.insert_at(0, &filler);
+                let mut queue = data.play_queue.clone();
+                queue.insert_at(0, &filler);
+                data.replace_queue(queue);
                 Ok(())
             })
             .await
@@ -6543,7 +6832,7 @@ mod tests {
         env.state
             .subsonic_users
             .update("music:alice-id", move |data| {
-                data.playlists.push(PlaylistData {
+                data.upsert_playlist(PlaylistData {
                     id: "pl-big".to_string(),
                     name: "Big".to_string(),
                     comment: None,
@@ -6607,6 +6896,7 @@ mod tests {
             .update("music:alice-id", |data| {
                 let playlist = data.playlists.iter_mut().find(|playlist| playlist.id == "pl-mine").expect("pl-mine");
                 playlist.entries = vec![ids.abbey_one.clone(), ids.abbey_one.clone(), ids.zulu.clone()];
+                data.touch_playlist("pl-mine");
                 Ok(())
             })
             .await
@@ -6672,7 +6962,7 @@ mod tests {
             .update("music:alice-id", |data| {
                 let order = data.next_playlist_order;
                 data.next_playlist_order = data.next_playlist_order.saturating_add(2);
-                data.playlists.push(PlaylistData {
+                data.upsert_playlist(PlaylistData {
                     id: "pl-source-big".to_string(),
                     name: "Source Big".to_string(),
                     comment: None,
@@ -6684,7 +6974,7 @@ mod tests {
                     order,
                     revision: 0,
                 });
-                data.playlists.push(PlaylistData {
+                data.upsert_playlist(PlaylistData {
                     id: "pl-target".to_string(),
                     name: "Target".to_string(),
                     comment: None,
@@ -6726,7 +7016,7 @@ mod tests {
             .update("music:alice-id", |data| {
                 let order = data.next_playlist_order;
                 data.next_playlist_order = data.next_playlist_order.saturating_add(1);
-                data.playlists.push(PlaylistData {
+                data.upsert_playlist(PlaylistData {
                     id: "pl-huge".to_string(),
                     name: "Huge".to_string(),
                     comment: None,
@@ -6909,8 +7199,8 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::CREATED, "{body}");
-        assert_eq!(body["total"], 2, "the created playlist holds the album tracks: {body}");
-        assert_eq!(body["items"].as_array().expect("items").len(), 2);
+        assert_eq!(body["song_count"], 2, "the created playlist holds the album tracks: {body}");
+        assert!(body.get("items").is_none(), "the create answer carries no track page: {body}");
         let created_id = body["id"].as_str().expect("created playlist id").to_string();
         let snapshot = env.state.subsonic_users.snapshot("music:alice-id").await.expect("snapshot");
         let created = snapshot.playlists.iter().find(|playlist| playlist.id == created_id).expect("created playlist");
@@ -6962,7 +7252,7 @@ mod tests {
             .subsonic_users
             .update("music:alice-id", move |data| {
                 for (index, id) in ["pl-big-1", "pl-big-2", "pl-big-3"].iter().enumerate() {
-                    data.playlists.push(PlaylistData {
+                    data.upsert_playlist(PlaylistData {
                         id: id.to_string(),
                         name: "Big".to_string(),
                         comment: None,
@@ -7095,5 +7385,155 @@ mod tests {
         assert_eq!(status, StatusCode::OK, "a rate-dropped report still answers ok");
         let after = env.state.subsonic_users.snapshot("music:alice-id").await.expect("snapshot");
         assert_eq!(after.recent_plays.len(), before.recent_plays.len(), "the 61st report in a minute counts no play");
+    }
+
+    #[tokio::test]
+    async fn web_playback_attempts_stay_bound_per_tab() {
+        let env = setup_env().await;
+        let ids = &env.ids;
+        let before = env.state.subsonic_users.snapshot("music:alice-id").await.expect("snapshot");
+        let recent_before = before.recent_plays.len();
+        let (status, body_a) = call_jwt(
+            &env.state,
+            &env.alice,
+            "POST",
+            &format!("/api/v1/me/music/now-playing/{}", ids.alpha),
+            Some(serde_json::json!({ "playback_id": "tab-a" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body_a}");
+        assert_eq!(body_a["playback_id"], "tab-a");
+        let (status, body_b) = call_jwt(
+            &env.state,
+            &env.alice,
+            "POST",
+            &format!("/api/v1/me/music/now-playing/{}", ids.zulu),
+            Some(serde_json::json!({ "playback_id": "tab-b" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body_b}");
+        assert_eq!(body_b["playback_id"], "tab-b");
+        let (status, _) = call_jwt(
+            &env.state,
+            &env.alice,
+            "POST",
+            &format!("/api/v1/me/music/scrobble/{}", ids.alpha),
+            Some(serde_json::json!({ "time_ms": 9000, "playback_id": "tab-a" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let after = env.state.subsonic_users.snapshot("music:alice-id").await.expect("snapshot");
+        assert_eq!(after.recent_plays.len(), recent_before + 1, "tab A submission counts after tab B started");
+        assert_eq!(
+            after.plays.get(&ids.alpha).map(|stat| stat.count),
+            Some(before.plays.get(&ids.alpha).map_or(1, |stat| stat.count + 1))
+        );
+        let (status, _) = call_jwt(
+            &env.state,
+            &env.alice,
+            "POST",
+            &format!("/api/v1/me/music/scrobble/{}", ids.alpha),
+            Some(serde_json::json!({ "time_ms": 9100, "playback_id": "tab-b" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let after = env.state.subsonic_users.snapshot("music:alice-id").await.expect("snapshot");
+        assert_eq!(
+            after.recent_plays.len(),
+            recent_before + 1,
+            "a submission naming another tab attempt counts nothing"
+        );
+    }
+
+    #[tokio::test]
+    async fn playlist_create_answers_the_header_only() {
+        let env = setup_env().await;
+        let ids = &env.ids;
+        let (status, body) = call_jwt(
+            &env.state,
+            &env.alice,
+            "POST",
+            "/api/v1/me/music/playlists",
+            Some(serde_json::json!({ "name": "Fresh", "track_ids": [ids.alpha, ids.zulu] })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        assert_eq!(body["name"], "Fresh");
+        assert_eq!(body["song_count"], 2);
+        assert_eq!(body["revision"], 1);
+        assert!(body.get("items").is_none(), "the create answer carries no track page: {body}");
+        let playlist_id = body["id"].as_str().expect("playlist id").to_string();
+        let (status, page) = call_jwt(
+            &env.state,
+            &env.alice,
+            "GET",
+            &format!("/api/v1/me/music/playlists/{playlist_id}?offset=0&limit=1"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{page}");
+        assert_eq!(page["total"], 2);
+        assert_eq!(page["items"].as_array().expect("items").len(), 1);
+        assert_eq!(page["items"][0]["id"], ids.alpha);
+    }
+
+    #[tokio::test]
+    async fn playlist_positional_ops_reject_a_stale_view_revision() {
+        let env = setup_env().await;
+        let ids = &env.ids;
+        let seed_entries = vec![ids.alpha.clone(), ids.zulu.clone()];
+        env.state
+            .subsonic_users
+            .update("music:alice-id", move |data| {
+                data.upsert_playlist(PlaylistData {
+                    id: "pl-view".to_string(),
+                    name: "View Bound".to_string(),
+                    comment: None,
+                    public: false,
+                    created_ms: 1_000,
+                    changed_ms: 2_000,
+                    entries: seed_entries,
+                    source_url: None,
+                    order: 91,
+                    revision: 3,
+                });
+                Ok(())
+            })
+            .await
+            .expect("seed playlist");
+        let (status, page) =
+            call_jwt(&env.state, &env.alice, "GET", "/api/v1/me/music/playlists/pl-view?offset=0&limit=50", None).await;
+        assert_eq!(status, StatusCode::OK, "{page}");
+        let view_revision = page["view_revision"].as_i64().expect("view revision in the page answer");
+        assert_ne!(view_revision, 0, "the page answer exposes the catalog view revision");
+        let (status, body) = call_jwt(
+            &env.state,
+            &env.alice,
+            "POST",
+            "/api/v1/me/music/playlists/pl-view/ops",
+            Some(serde_json::json!({
+                "revision": 3,
+                "view_revision": view_revision + 1,
+                "ops": [{ "op": "remove_at", "positions": [0] }]
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(body["error"], "playlist_superseded");
+        let (status, body) = call_jwt(
+            &env.state,
+            &env.alice,
+            "POST",
+            "/api/v1/me/music/playlists/pl-view/ops",
+            Some(serde_json::json!({
+                "revision": 3,
+                "view_revision": view_revision,
+                "ops": [{ "op": "remove_at", "positions": [0] }]
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["song_count"], 1);
+        assert_eq!(body["view_revision"].as_i64(), Some(view_revision));
     }
 }

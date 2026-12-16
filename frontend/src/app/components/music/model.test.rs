@@ -738,8 +738,11 @@ fn source_builders_carry_exactly_the_chosen_fields() {
         serde_json::to_string(&MusicPlaylistOp::AppendSource { source: append }).expect("append source serializes"),
         "{\"op\":\"append_source\",\"source\":{\"source\":\"artist\",\"id\":\"ar-1\"}}"
     );
-    let batch =
-        MusicPlaylistOpsRequestDto { revision: None, ops: vec![MusicPlaylistOp::RemoveAt { positions: vec![3] }] };
+    let batch = MusicPlaylistOpsRequestDto {
+        revision: None,
+        view_revision: None,
+        ops: vec![MusicPlaylistOp::RemoveAt { positions: vec![3] }],
+    };
     assert_eq!(
         serde_json::to_string(&batch).expect("playlist ops serialize"),
         "{\"ops\":[{\"op\":\"remove_at\",\"positions\":[3]}]}"
@@ -748,19 +751,33 @@ fn source_builders_carry_exactly_the_chosen_fields() {
 
 #[test]
 fn playlist_pages_restart_when_the_revision_moves_under_loaded_rows() {
-    assert_eq!(playlist_page_action(None, 7, 0), PlaylistPageAction::Replace);
-    assert_eq!(playlist_page_action(Some(7), 9, 0), PlaylistPageAction::Replace);
-    assert_eq!(playlist_page_action(Some(7), 7, 100), PlaylistPageAction::Append);
+    assert_eq!(playlist_page_action(None, 7, 42, 0), PlaylistPageAction::Replace);
+    assert_eq!(playlist_page_action(Some((7, 42)), 9, 42, 0), PlaylistPageAction::Replace);
+    assert_eq!(playlist_page_action(Some((7, 42)), 7, 42, 100), PlaylistPageAction::Append);
     assert_eq!(
-        playlist_page_action(Some(7), 9, 100),
+        playlist_page_action(Some((7, 42)), 9, 42, 100),
         PlaylistPageAction::Restart,
         "a later page of a newer revision never joins rows of the old one"
     );
     assert_eq!(
-        playlist_page_action(None, 9, 100),
+        playlist_page_action(Some((7, 42)), 7, 43, 100),
+        PlaylistPageAction::Restart,
+        "a catalog view change restarts paging even at the same playlist revision"
+    );
+    assert_eq!(
+        playlist_page_action(None, 9, 42, 100),
         PlaylistPageAction::Restart,
         "a later page without held rows restarts at offset zero"
     );
+}
+
+#[test]
+fn ordinary_paging_blocks_only_while_a_prefix_reload_awaits_retry() {
+    assert!(playlist_paging_blocked(true, Some(37)), "a failed prefix reload blocks paging");
+    assert!(playlist_paging_blocked(true, Some(0)), "a zero target still blocks paging");
+    assert!(!playlist_paging_blocked(true, None), "a plain failed page does not block paging");
+    assert!(!playlist_paging_blocked(false, Some(37)), "a running reload blocks through its loading state");
+    assert!(!playlist_paging_blocked(false, None));
 }
 
 #[test]
@@ -786,6 +803,7 @@ fn refreshed_playlist_list_gives_the_retry_the_new_revision() {
             cover_url: None,
             source_url: None,
             revision,
+            view_revision: 0,
         }
     }
     let stale = vec![playlist("pl-1", 3)];

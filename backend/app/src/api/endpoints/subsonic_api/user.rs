@@ -166,12 +166,13 @@ pub(super) fn id_annotations(data: &UserStateData, id: &str) -> Annotations {
 
 /// Track ids of the entries visible to the viewer, in order.
 /// Invisible entries stay stored; readers only skip them here.
+#[cfg(test)]
 pub(crate) fn visible_entry_ids(view: &MusicView, entries: &[String]) -> Vec<String> {
     entries.iter().filter(|id| view.track_visible(id.as_str())).cloned().collect()
 }
 
 pub(crate) fn visible_tracks<'a>(view: &'a MusicView, entries: &[String]) -> Vec<&'a MusicTrack> {
-    visible_entry_ids(view, entries).iter().filter_map(|id| view.track_by_id(id.as_str())).collect()
+    entries.iter().filter_map(|id| view.track_by_id(id.as_str())).collect()
 }
 
 /// Whether a now playing entry still runs at `now_ms`: it expires one
@@ -399,9 +400,11 @@ pub async fn create_playlist(req: SubsonicRequest) -> SubsonicResult<Value> {
                 playlist.entries.clone_from(&song_ids);
                 playlist.changed_ms = now;
                 playlist.bump_revision();
+                let playlist = playlist.clone();
+                data.touch_playlist(&playlist_id);
                 // The answer snapshot comes from inside the commit,
                 // so no second read can miss or cross incarnations.
-                Ok((playlist.clone(), data.clone()))
+                Ok((playlist, data.clone()))
             })
             .await;
         let (playlist, data) = match replaced {
@@ -443,7 +446,7 @@ pub async fn create_playlist(req: SubsonicRequest) -> SubsonicResult<Value> {
             let mut created = playlist.clone();
             created.order = data.next_playlist_order;
             data.next_playlist_order = data.next_playlist_order.saturating_add(1);
-            data.playlists.push(created.clone());
+            data.upsert_playlist(created.clone());
             // The answer snapshot comes from inside the commit, so
             // no second read can miss or cross incarnations.
             Ok((created, data.clone()))
@@ -510,16 +513,20 @@ pub async fn update_playlist(req: SubsonicRequest) -> SubsonicResult<Value> {
                 .filter(|(_, id)| view.track_visible(id.as_str()))
                 .map(|(position, _)| position)
                 .collect();
-            let mut stored_removals: Vec<usize> =
+            let stored_removals: HashSet<usize> =
                 removals.iter().filter_map(|visible| visible_positions.get(*visible).copied()).collect();
-            stored_removals.sort_unstable_by(|a, b| b.cmp(a));
-            stored_removals.dedup();
             ensure_playlist_entries(playlist.entries.len() - stored_removals.len() + adds.len())?;
-            for position in stored_removals {
-                if position < playlist.entries.len() {
-                    playlist.entries.remove(position);
-                }
-            }
+            // One rebuild keeps hidden entries in place, where
+            // removing each position in turn would shift the tail
+            // per removal.
+            let kept: Vec<String> = playlist
+                .entries
+                .iter()
+                .enumerate()
+                .filter(|(position, _)| !stored_removals.contains(position))
+                .map(|(_, track_id)| track_id.clone())
+                .collect();
+            playlist.entries = kept;
             if let Some(rename) = &rename {
                 playlist.name.clone_from(rename);
             }
@@ -532,6 +539,7 @@ pub async fn update_playlist(req: SubsonicRequest) -> SubsonicResult<Value> {
             playlist.entries.extend(adds.iter().cloned());
             playlist.changed_ms = now;
             playlist.bump_revision();
+            data.touch_playlist(&playlist_id);
             Ok(())
         })
         .await;
@@ -555,11 +563,7 @@ pub async fn delete_playlist(req: SubsonicRequest) -> SubsonicResult<Value> {
     let removed = req
         .state
         .subsonic_users
-        .update_if_epoch(&key, epoch, |data| {
-            let before = data.playlists.len();
-            data.playlists.retain(|playlist| playlist.id != id);
-            Ok(data.playlists.len() != before)
-        })
+        .update_if_epoch(&key, epoch, |data| Ok(data.remove_playlist(&id)))
         .await
         .map_err(store_error)?;
     if removed {
@@ -601,11 +605,11 @@ async fn set_star(req: &SubsonicRequest, star: bool) -> SubsonicResult<Value> {
         .update_if_epoch(&key, epoch, |data| {
             if star {
                 for id in &known {
-                    data.starred.insert(id.clone(), now);
+                    data.set_starred(id.clone(), now);
                 }
             } else {
                 for id in &known {
-                    data.starred.remove(id);
+                    data.remove_starred(id);
                 }
             }
             Ok(())
@@ -759,9 +763,9 @@ pub async fn set_rating(req: SubsonicRequest) -> SubsonicResult<Value> {
                 return Err(UserStateError::NotFound);
             }
             if rating == 0 {
-                data.ratings.remove(&id);
+                data.remove_rating(&id);
             } else {
-                data.ratings.insert(id.clone(), rating);
+                data.set_rating(id.clone(), rating);
             }
             Ok(())
         })
@@ -822,9 +826,7 @@ pub async fn scrobble(req: SubsonicRequest) -> SubsonicResult<Value> {
             .subsonic_users
             .update_if_epoch(&key, auth_epoch, |data| {
                 for (id, at) in &known {
-                    let stat = data.plays.entry(id.clone()).or_default();
-                    stat.count = stat.count.saturating_add(1);
-                    stat.last_ms = stat.last_ms.max(*at);
+                    data.record_play(id, *at);
                     data.record_recent_play(id, *at);
                 }
                 Ok(())
@@ -856,7 +858,7 @@ pub async fn scrobble(req: SubsonicRequest) -> SubsonicResult<Value> {
             // The authenticated incarnation travels with the update;
             // insertion drops it when the user was retired meanwhile.
             let expires_at_ms = now_playing_expiry(now, track.duration_secs);
-            req.state.subsonic_users.set_now_playing(NowPlayingEntry {
+            let report_seq = req.state.subsonic_users.set_now_playing(NowPlayingEntry {
                 key: key.clone(),
                 username: name.clone(),
                 track_id: first.clone(),
@@ -865,8 +867,19 @@ pub async fn scrobble(req: SubsonicRequest) -> SubsonicResult<Value> {
                 started_ms: now,
                 expires_at_ms,
                 epoch: auth_epoch,
+                report_seq: 0,
             });
             let _ = req.state.subsonic_users.scrobble_connections_loaded(&key, auth_epoch).await;
+            // A newer report of this client may have replaced the
+            // row while the connections loaded; only the current
+            // row forwards, so the providers keep the report
+            // order the local list shows. A report the store
+            // dropped at insert carries no sequence and keeps its
+            // captured epoch on the event, so the hook drops it
+            // by epoch instead.
+            if report_seq != 0 && !req.state.subsonic_users.now_playing_is_current(&key, &client, report_seq) {
+                return Ok(empty_value());
+            }
             req.state.subsonic_users.fire_scrobble(&ScrobbleEvent {
                 key: key.clone(),
                 username: name.clone(),
@@ -1013,7 +1026,7 @@ async fn save_queue(req: &SubsonicRequest, by_index: bool) -> SubsonicResult<Val
             queue.current_entry_id = current_raw.and_then(|index| created.get(index).copied());
             queue.bump_revision();
             queue.bump_position_version();
-            data.play_queue = queue;
+            data.replace_queue(queue);
             Ok(())
         })
         .await
@@ -1200,15 +1213,7 @@ pub async fn create_bookmark(req: SubsonicRequest) -> SubsonicResult<Value> {
             if !data.bookmarks.contains_key(&id) {
                 ensure_bookmark_room(data.bookmarks.len())?;
             }
-            let bookmark = data.bookmarks.entry(id.clone()).or_insert(BookmarkData {
-                position_ms,
-                comment: comment.clone(),
-                created_ms: now,
-                changed_ms: now,
-            });
-            bookmark.position_ms = position_ms;
-            bookmark.comment.clone_from(&comment);
-            bookmark.changed_ms = now;
+            data.upsert_bookmark(id.clone(), position_ms, comment.clone(), now);
             Ok(())
         })
         .await
@@ -1228,7 +1233,7 @@ pub async fn delete_bookmark(req: SubsonicRequest) -> SubsonicResult<Value> {
     req.state
         .subsonic_users
         .update_if_epoch(&key, epoch, |data| {
-            data.bookmarks.remove(&id);
+            data.remove_bookmark(&id);
             Ok(())
         })
         .await
