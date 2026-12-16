@@ -331,8 +331,10 @@ pub use self::{
         json_or_bin_response, json_response, redirect, reentry_suppressed_response, separate_number_and_remainder,
     },
     serialization::{
-        stream_bin_array, stream_bin_array_stream, stream_json_array, stream_json_array_stream,
-        stream_json_or_bin_response, stream_json_or_bin_response_stream, stream_json_or_bin_response_try_stream,
+        object_array_section, object_header_field, stream_bin_array, stream_bin_array_stream, stream_json_array,
+        stream_json_array_stream, stream_json_or_bin_object_response, stream_json_or_bin_response,
+        stream_json_or_bin_response_stream, stream_json_or_bin_response_try_stream, ObjectArraySection,
+        ObjectHeaderField,
     },
     session_identity::{create_session_fingerprint, create_session_fingerprint_u64},
     strategy::redirect_response,

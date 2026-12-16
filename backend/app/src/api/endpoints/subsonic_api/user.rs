@@ -18,8 +18,8 @@ use super::{
 };
 use crate::api::model::{
     ensure_bookmark_room, ensure_comment_len, ensure_name_len, ensure_playlist_entries, ensure_playlist_room,
-    ensure_queue_entries, queue_write_accepted, record_queue_client_seq, AppState, BookmarkData, MusicView,
-    NowPlayingEntry, PlaylistData, ScrobbleEvent, UserStateData, UserStateError,
+    ensure_queue_entries, AppState, BookmarkData, MusicView, NowPlayingEntry, PlaylistData, QueueData, ScrobbleEvent,
+    UserStateData, UserStateError,
 };
 use serde::Serialize;
 use serde_json::Value;
@@ -939,28 +939,6 @@ fn queue_entries(req: &SubsonicRequest) -> Vec<String> {
     req.params.get_all("id").iter().copied().map(ToString::to_string).collect()
 }
 
-fn cleared_queue(client: &str, now: i64) -> crate::api::model::QueueData {
-    crate::api::model::QueueData {
-        entries: Vec::new(),
-        current: None,
-        current_index: None,
-        position_ms: 0,
-        changed_ms: now,
-        changed_by: client.to_string(),
-        client_seqs: Vec::new(),
-    }
-}
-
-/// The Web UI player stamp of one queue save: the mount id and
-/// its increasing save sequence, sent as internal parameters by
-/// the queue route. A save without a complete, parseable pair
-/// carries no stamp and keeps the plain last-write behavior.
-fn queue_stamp(req: &SubsonicRequest) -> Option<(String, u64)> {
-    let client_id = req.params.get("queueClientId")?;
-    let seq = req.params.get("queueSeq")?.parse().ok()?;
-    Some((client_id.to_string(), seq))
-}
-
 async fn save_queue(req: &SubsonicRequest, by_index: bool) -> SubsonicResult<Value> {
     let entries = queue_entries(req);
     ensure_queue_entries(entries.len()).map_err(store_error)?;
@@ -972,8 +950,11 @@ async fn save_queue(req: &SubsonicRequest, by_index: bool) -> SubsonicResult<Val
     let position_ms = queue_position(req)?;
     let client = req.params.get("c").unwrap_or_default().to_string();
     let now = now_ms();
-    let queue = if entries.is_empty() {
-        cleared_queue(&client, now)
+    // The raw slot of the current entry in the submitted list.
+    // The save replaces the whole queue, so the stored current
+    // becomes the fresh entry id created for that slot.
+    let current_raw: Option<usize> = if entries.is_empty() {
+        None
     } else if by_index {
         let raw = required_param(req, "currentIndex")?;
         let current_index: usize = raw.parse().map_err(|_| {
@@ -985,57 +966,37 @@ async fn save_queue(req: &SubsonicRequest, by_index: bool) -> SubsonicResult<Val
                 entries.len()
             )));
         }
-        crate::api::model::QueueData {
-            current: Some(entries[current_index].clone()),
-            current_index: Some(current_index),
-            entries,
-            position_ms,
-            changed_ms: now,
-            changed_by: client,
-            client_seqs: Vec::new(),
-        }
+        Some(current_index)
     } else {
         // The spec makes `current` optional: without it the queue
         // has no current song.
-        let current = req.params.get("current").filter(|value| !value.is_empty()).map(str::to_string);
-        if let Some(current_id) = &current {
-            if !entries.contains(current_id) {
+        let current = req.params.get("current").filter(|value| !value.is_empty());
+        if let Some(current_id) = current {
+            if !entries.iter().any(|id| id == current_id) {
                 return Err(SubsonicError::generic("current song is not in the play queue".to_string()));
             }
         }
-        let current_index = current.as_ref().and_then(|current_id| entries.iter().position(|id| id == current_id));
-        crate::api::model::QueueData {
-            current,
-            current_index,
-            entries,
-            position_ms,
-            changed_ms: now,
-            changed_by: client,
-            client_seqs: Vec::new(),
-        }
+        current.and_then(|current_id| entries.iter().position(|id| id == current_id))
     };
     let epoch = auth_epoch(req)?;
     let key = auth_key(req)?;
-    let stamp = queue_stamp(req);
     req.state
         .subsonic_users
         .update_if_epoch(&key, epoch, |data| {
-            // The stamp check and the save commit in one critical
-            // section: a slow, timed-out save that lands after a
-            // newer save of the same player mount is rejected
-            // here instead of overwriting it, also when another
-            // mount saved in between. An unstamped save keeps the
-            // stored sequences untouched.
-            if let Some((client_id, seq)) = &stamp {
-                if !queue_write_accepted(&data.play_queue.client_seqs, Some(client_id), Some(*seq)) {
-                    return Err(UserStateError::Superseded);
-                }
+            let mut queue = QueueData {
+                position_ms,
+                changed_ms: now,
+                changed_by: client.clone(),
+                next_entry_id: data.play_queue.next_entry_id,
+                revision: data.play_queue.revision,
+                ..Default::default()
+            };
+            let mut created: Vec<u64> = Vec::with_capacity(entries.len());
+            for track_id in &entries {
+                created.push(queue.push_entry(track_id));
             }
-            let mut queue = queue.clone();
-            queue.client_seqs.clone_from(&data.play_queue.client_seqs);
-            if let Some((client_id, seq)) = &stamp {
-                record_queue_client_seq(&mut queue.client_seqs, client_id, *seq);
-            }
+            queue.current_entry_id = current_raw.and_then(|index| created.get(index).copied());
+            queue.bump_revision();
             data.play_queue = queue;
             Ok(())
         })
@@ -1047,37 +1008,25 @@ async fn save_queue(req: &SubsonicRequest, by_index: bool) -> SubsonicResult<Val
 /// The queue entries visible to the viewer, with annotations of
 /// the queue owner. Hidden entries stay stored.
 fn queue_children(view: &MusicView, queue: &crate::api::model::QueueData, data: &UserStateData) -> Vec<Child> {
-    visible_tracks(view, &queue.entries)
+    queue
+        .entries
         .iter()
+        .filter_map(|entry| view.track_by_id(entry.track_id.as_str()))
         .map(|track| track_child_view(view, track, Some(&track_annotations(data, track))))
         .collect()
 }
 
 /// Index of the current entry inside the entries visible to the
-/// viewer. Only a saved current that is visible counts: with no
-/// saved current, or a current that is hidden or gone, the queue
-/// has no current index (and the caller omits the position too,
-/// instead of pairing it with another track).
+/// viewer. The current entry id names its exact slot, so a song
+/// queued twice keeps the second slot. Only a visible current
+/// counts: with no saved current, or a current that is hidden or
+/// gone, the queue has no current index (and the caller omits the
+/// position too, instead of pairing it with another track).
 fn visible_current_index(view: &MusicView, queue: &crate::api::model::QueueData) -> Option<usize> {
-    // A saved raw index that still points at the saved current song
-    // maps to its visible rank, so a song queued twice keeps the
-    // second slot instead of falling back to the first match.
-    if let Some(raw_index) = queue.current_index {
-        if let Some(raw_id) = queue.entries.get(raw_index) {
-            if queue.current.as_ref().is_none_or(|current| current == raw_id) {
-                view.track_by_id(raw_id.as_str())?;
-                return Some(queue.entries[..raw_index].iter().filter(|id| view.track_visible(id.as_str())).count());
-            }
-        }
-    }
-    let visible_ids: Vec<&String> = queue.entries.iter().filter(|id| view.track_visible(id.as_str())).collect();
-    if let Some(current) = &queue.current {
-        return visible_ids.iter().position(|id| *id == current);
-    }
-    let current = queue.current_index?;
-    let raw_id = queue.entries.get(current)?;
-    view.track_by_id(raw_id.as_str())?;
-    visible_ids.iter().position(|id| *id == raw_id)
+    let raw_index = queue.entries.iter().position(|entry| Some(entry.entry_id) == queue.current_entry_id)?;
+    let current = &queue.entries[raw_index];
+    view.track_by_id(current.track_id.as_str())?;
+    Some(queue.entries[..raw_index].iter().filter(|entry| view.track_by_id(entry.track_id.as_str()).is_some()).count())
 }
 
 #[derive(Serialize)]
@@ -1129,7 +1078,11 @@ pub async fn get_play_queue(req: SubsonicRequest) -> SubsonicResult<Value> {
     let data = own_snapshot(&req).await?;
     let queue = &data.play_queue;
     let entries = queue_children(&req.view, queue, &data);
-    let current = queue.current.clone().filter(|current| entries.iter().any(|entry| &entry.id == current));
+    let current = queue
+        .current_entry_id
+        .and_then(|entry_id| queue.entries.iter().find(|entry| entry.entry_id == entry_id))
+        .filter(|entry| req.view.track_by_id(entry.track_id.as_str()).is_some())
+        .map(|entry| entry.track_id.clone());
     payload(PlayQueuePayload {
         play_queue: PlayQueueWire {
             current,

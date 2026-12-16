@@ -3235,8 +3235,19 @@ async fn play_queue_by_index_without_a_visible_current_omits_index_and_position(
     assert!(by_index.get("position").is_none(), "hidden current has no position: {by_index}");
     assert_eq!(ids_at(&by_index["entry"]), vec![alpha.clone()]);
     let data = state.subsonic_users.snapshot("music:alice-id").await.expect("snapshot");
-    assert_eq!(data.play_queue.entries, vec![alpha.clone(), beta.clone()]);
-    assert_eq!(data.play_queue.current.as_deref(), Some(beta.as_str()));
+    assert_eq!(
+        data.play_queue.entries.iter().map(|entry| entry.track_id.clone()).collect::<Vec<_>>(),
+        vec![alpha.clone(), beta.clone()]
+    );
+    assert_eq!(
+        data.play_queue.current_entry_id.and_then(|id| data
+            .play_queue
+            .entries
+            .iter()
+            .find(|entry| entry.entry_id == id)
+            .map(|entry| entry.track_id.as_str())),
+        Some(beta.as_str())
+    );
     write_visible_tracks(&state, &fixture.index);
     let (_, body) = call(&state, Method::GET, &format!("/rest/getPlayQueueByIndex?f=json&{auth}"), None).await;
     let by_index = payload_of(&body)["playQueueByIndex"].clone();
@@ -3299,6 +3310,11 @@ async fn play_queue_and_by_index_variants() {
     assert_eq!(queue["changedBy"], "tester");
     assert!(queue["changed"].as_str().is_some());
     assert_eq!(ids_at(&queue["entry"]), vec![alpha.clone(), beta.clone()]);
+    let saved = state.subsonic_users.snapshot("music:alice-id").await.expect("snapshot");
+    assert_eq!(saved.play_queue.revision, 1, "the first replace bumps the revision once");
+    assert_eq!(saved.play_queue.entries.iter().map(|entry| entry.entry_id).collect::<Vec<_>>(), vec![1, 2]);
+    assert_eq!(saved.play_queue.current_entry_id, Some(2));
+    assert_eq!(saved.play_queue.next_entry_id, 3);
     let (_, body) = call(&state, Method::GET, &format!("/rest/getPlayQueueByIndex?f=json&{auth}"), None).await;
     let by_index = payload_of(&body)["playQueueByIndex"].clone();
     assert_eq!(by_index["currentIndex"], 1);
@@ -3317,6 +3333,14 @@ async fn play_queue_and_by_index_variants() {
     let (_, body) = call(&state, Method::GET, &format!("/rest/getPlayQueueByIndex?f=json&{auth}"), None).await;
     assert_eq!(payload_of(&body)["playQueueByIndex"]["currentIndex"], 0);
     assert_eq!(payload_of(&body)["playQueueByIndex"]["position"], 5);
+    let saved = state.subsonic_users.snapshot("music:alice-id").await.expect("snapshot");
+    assert_eq!(saved.play_queue.revision, 2, "the second replace bumps the revision again");
+    assert_eq!(
+        saved.play_queue.entries.iter().map(|entry| entry.entry_id).collect::<Vec<_>>(),
+        vec![3, 4, 5],
+        "a replace assigns fresh entry ids even for known tracks"
+    );
+    assert_eq!(saved.play_queue.current_entry_id, Some(3));
 
     let (_, body) = call(&state, Method::GET, &format!("/rest/savePlayQueue?f=json&id={alpha}&c=x&{auth}"), None).await;
     assert_eq!(status_field(&body), "ok");
@@ -5042,8 +5066,19 @@ async fn guessed_ids_write_nothing_on_user_endpoints() {
     assert!(data.bookmarks.is_empty(), "bookmarks: {:?}", data.bookmarks);
     assert_eq!(data.playlists.len(), 1);
     assert_eq!(data.playlists[0].entries, vec![alpha.clone()]);
-    assert_eq!(data.play_queue.entries, vec![alpha.clone()]);
-    assert_eq!(data.play_queue.current.as_deref(), Some(alpha.as_str()));
+    assert_eq!(
+        data.play_queue.entries.iter().map(|entry| entry.track_id.clone()).collect::<Vec<_>>(),
+        vec![alpha.clone()]
+    );
+    assert_eq!(
+        data.play_queue.current_entry_id.and_then(|id| data
+            .play_queue
+            .entries
+            .iter()
+            .find(|entry| entry.entry_id == id)
+            .map(|entry| entry.track_id.as_str())),
+        Some(alpha.as_str())
+    );
 
     // After the target carries Beta again, no rejected write shows.
     write_visible_tracks(&state, &fixture.index);
@@ -5159,8 +5194,19 @@ async fn hidden_entries_stay_stored_and_return() {
     assert_eq!(data.ratings.get(beta.as_str()), Some(&4));
     assert_eq!(data.plays.get(beta.as_str()).map(|stat| stat.count), Some(1));
     assert!(data.bookmarks.contains_key(beta.as_str()));
-    assert_eq!(data.play_queue.entries, vec![alpha.clone(), beta.clone()]);
-    assert_eq!(data.play_queue.current.as_deref(), Some(beta.as_str()));
+    assert_eq!(
+        data.play_queue.entries.iter().map(|entry| entry.track_id.clone()).collect::<Vec<_>>(),
+        vec![alpha.clone(), beta.clone()]
+    );
+    assert_eq!(
+        data.play_queue.current_entry_id.and_then(|id| data
+            .play_queue
+            .entries
+            .iter()
+            .find(|entry| entry.entry_id == id)
+            .map(|entry| entry.track_id.as_str())),
+        Some(beta.as_str())
+    );
     assert_eq!(data.playlists[0].entries, vec![alpha.clone(), beta.clone(), cafe.clone()]);
 
     // Deleting a hidden bookmark answers ok and keeps it stored.

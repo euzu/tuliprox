@@ -5,7 +5,8 @@ use crate::{
 };
 use shared::model::MusicTrackDto;
 use std::rc::Rc;
-use web_sys::{DragEvent, KeyboardEvent, MouseEvent};
+use wasm_bindgen::JsCast;
+use web_sys::{DragEvent, Event, HtmlElement, KeyboardEvent, MouseEvent};
 use yew::prelude::*;
 
 /// The queue list shared by the player bar panel and the up next
@@ -57,6 +58,19 @@ pub fn QueueList(props: &QueueListProps) -> Html {
         };
     }
 
+    let on_scroll = {
+        let engine = engine.clone();
+        Callback::from(move |event: Event| {
+            let Some(el) = event.target().and_then(|target| target.dyn_into::<HtmlElement>().ok()) else { return };
+            let at_bottom = el.scroll_top() + el.client_height() >= el.scroll_height() - 24;
+            let at_top = el.scroll_top() <= 24;
+            if at_bottom {
+                engine.load_queue_down();
+            } else if at_top {
+                engine.load_queue_up();
+            }
+        })
+    };
     let title = translate.t("LABEL.MUSIC_QUEUE");
     html! {
         <div class={classes!("tp__music-queue-list", props.class.clone())}>
@@ -73,7 +87,7 @@ pub fn QueueList(props: &QueueListProps) -> Html {
                 }
             </div>
             <p class="tp__music-queue-list__hint">{ translate.t("LABEL.MUSIC_QUEUE_REORDER_HINT") }</p>
-            <ul class="tp__music-queue-list__rows">
+            <ul class="tp__music-queue-list__rows" onscroll={on_scroll}>
                 { for tracks.iter().enumerate().map(|(index, track)| {
                     let engine = engine.clone();
                     let drag_index = drag_index.clone();

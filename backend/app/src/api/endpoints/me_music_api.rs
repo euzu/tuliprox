@@ -30,15 +30,16 @@ use super::subsonic_api::{
 };
 use crate::{
     api::{
+        api_utils::{object_array_section, object_header_field, stream_json_or_bin_object_response, ObjectHeaderField},
         auth_middleware::ApiUserContext,
+        endpoints::extract_accept_header::ExtractAcceptHeader,
         model::{
             ensure_name_len, ensure_playlist_entries, ensure_playlist_room, ensure_queue_entries,
             music_import::{
                 embed_url, parse_embed_page, parse_spotify_link, CatalogTrack, EmbedFetchError, HttpEmbedFetcher,
                 MatchIndex, ParseError, SpotifyEmbedFetcher, SpotifyTrack,
             },
-            queue_write_accepted, record_queue_client_seq, AppState, MusicView, PlaylistData, QueueData, UserStateData,
-            UserStateError,
+            AppState, MusicView, PlaylistData, QueueData, UserStateData, UserStateError,
         },
     },
     auth::{
@@ -63,9 +64,10 @@ use shared::{
         MusicAlbumDetailDto, MusicAlbumDto, MusicArtistDetailDto, MusicArtistDto, MusicErrorDto, MusicGenreDetailDto,
         MusicGenreDto, MusicHomeDto, MusicLyricsDto, MusicLyricsLineDto, MusicPageDto, MusicPlaylistCreateRequestDto,
         MusicPlaylistDetailDto, MusicPlaylistDto, MusicPlaylistTracksRequestDto, MusicPlaylistUpdateRequestDto,
-        MusicQueueDto, MusicQueueResponseDto, MusicRatingRequestDto, MusicScrobbleRequestDto, MusicSearchDto,
-        MusicSpotifyImportRequestDto, MusicSpotifyImportResponseDto, MusicSpotifyMatchedDto, MusicSpotifyMissingDto,
-        MusicStreamUrlDto, MusicTrackDto,
+        MusicQueueEntryDto, MusicQueueOp, MusicQueueOpsRequestDto, MusicQueueOpsResponseDto,
+        MusicQueuePositionRequestDto, MusicQueuePositionResponseDto, MusicRatingRequestDto, MusicScrobbleRequestDto,
+        MusicSearchDto, MusicSpotifyImportRequestDto, MusicSpotifyImportResponseDto, MusicSpotifyMatchedDto,
+        MusicSpotifyMissingDto, MusicStreamUrlDto, MusicTrackDto,
     },
     utils::sanitize_sensitive_info,
 };
@@ -615,6 +617,7 @@ async fn get_home(
     State(state): State<Arc<AppState>>,
     api_user: ApiUserContext,
     OriginalUri(uri): OriginalUri,
+    ExtractAcceptHeader(accept): ExtractAcceptHeader,
 ) -> Response {
     let access = match resolve_access(&state, &api_user).await {
         Ok(access) => access,
@@ -622,7 +625,22 @@ async fn get_home(
     };
     let ctx = CoverCtx::new(&state, &access, &uri);
     match load_data(&state, &access).await {
-        Ok(data) => Json(home_dto(&access.view, &data, now_ms(), &ctx)).into_response(),
+        Ok(data) => {
+            let MusicHomeDto { quick_picks, listen_again, forgotten_favourites, recently_added, genres } =
+                home_dto(&access.view, &data, now_ms(), &ctx);
+            stream_json_or_bin_object_response(
+                accept.as_deref(),
+                Vec::new(),
+                vec![
+                    object_array_section("quick_picks", quick_picks.into_iter()),
+                    object_array_section("listen_again", listen_again.into_iter()),
+                    object_array_section("forgotten_favourites", forgotten_favourites.into_iter()),
+                    object_array_section("recently_added", recently_added.into_iter()),
+                    object_array_section("genres", genres.into_iter()),
+                ],
+                Vec::new(),
+            )
+        }
         Err(response) => response,
     }
 }
@@ -632,6 +650,7 @@ async fn get_albums(
     api_user: ApiUserContext,
     OriginalUri(uri): OriginalUri,
     Query(params): Query<Params>,
+    ExtractAcceptHeader(accept): ExtractAcceptHeader,
 ) -> Response {
     let access = match resolve_access(&state, &api_user).await {
         Ok(access) => access,
@@ -678,14 +697,22 @@ async fn get_albums(
     };
     let page = page_of(&ordered, offset, limit);
     let ctx = CoverCtx::new(&state, &access, &uri);
-    let items = page
+    let items: Vec<MusicAlbumDto> = page
         .items
         .iter()
         .filter_map(|position| view.album_by_index(*position))
         .map(|album| album_dto(view, &data, album, &ctx))
         .collect();
-    let seed = (sort == "random").then_some(seed);
-    Json(MusicPageDto { items, total: page.total, seed }).into_response()
+    let mut header = vec![object_header_field("total", &page.total)];
+    if sort == "random" {
+        header.push(object_header_field("seed", &seed));
+    }
+    stream_json_or_bin_object_response(
+        accept.as_deref(),
+        header,
+        vec![object_array_section("items", items.into_iter())],
+        Vec::new(),
+    )
 }
 
 async fn get_album(
@@ -693,6 +720,7 @@ async fn get_album(
     api_user: ApiUserContext,
     OriginalUri(uri): OriginalUri,
     Path(id): Path<String>,
+    ExtractAcceptHeader(accept): ExtractAcceptHeader,
 ) -> Response {
     let access = match resolve_access(&state, &api_user).await {
         Ok(access) => access,
@@ -705,7 +733,7 @@ async fn get_album(
     let ctx = CoverCtx::new(&state, &access, &uri);
     let view = &access.view;
     let Some(album) = view.album_by_id(&id) else { return not_found() };
-    let dto = MusicAlbumDetailDto {
+    let MusicAlbumDetailDto { album, tracks } = MusicAlbumDetailDto {
         album: album_dto(view, &data, album, &ctx),
         tracks: track_dtos(
             view,
@@ -714,7 +742,12 @@ async fn get_album(
             &ctx,
         ),
     };
-    Json(dto).into_response()
+    stream_json_or_bin_object_response(
+        accept.as_deref(),
+        vec![object_header_field("album", &album)],
+        vec![object_array_section("tracks", tracks.into_iter())],
+        Vec::new(),
+    )
 }
 
 async fn get_artists(
@@ -722,6 +755,7 @@ async fn get_artists(
     api_user: ApiUserContext,
     OriginalUri(uri): OriginalUri,
     Query(params): Query<Params>,
+    ExtractAcceptHeader(accept): ExtractAcceptHeader,
 ) -> Response {
     let access = match resolve_access(&state, &api_user).await {
         Ok(access) => access,
@@ -744,13 +778,18 @@ async fn get_artists(
         .collect();
     let page = page_of(&ordered, offset, limit);
     let ctx = CoverCtx::new(&state, &access, &uri);
-    let items = page
+    let items: Vec<MusicArtistDto> = page
         .items
         .iter()
         .filter_map(|position| view.artist_by_index(*position))
         .map(|artist| artist_dto(&data, artist, &ctx))
         .collect();
-    Json(MusicPageDto { items, total: page.total, seed: None }).into_response()
+    stream_json_or_bin_object_response(
+        accept.as_deref(),
+        vec![object_header_field("total", &page.total)],
+        vec![object_array_section("items", items.into_iter())],
+        Vec::new(),
+    )
 }
 
 /// Top tracks of one artist from the user's plays: credited
@@ -784,6 +823,7 @@ async fn get_artist(
     OriginalUri(uri): OriginalUri,
     Path(id): Path<String>,
     Query(params): Query<Params>,
+    ExtractAcceptHeader(accept): ExtractAcceptHeader,
 ) -> Response {
     let access = match resolve_access(&state, &api_user).await {
         Ok(access) => access,
@@ -803,7 +843,7 @@ async fn get_artist(
     let ordered = artist_position.map_or_else(Vec::new, |position| top_track_indices(view, &data, position));
     let page = page_of(&ordered, offset, limit);
     let ctx = CoverCtx::new(&state, &access, &uri);
-    let dto = MusicArtistDetailDto {
+    let MusicArtistDetailDto { artist: artist_value, albums, top_tracks } = MusicArtistDetailDto {
         artist: artist_dto(&data, artist, &ctx),
         albums: artist
             .album_ids
@@ -818,7 +858,15 @@ async fn get_artist(
             .map(|track| track_dto(view, &data, track, &ctx))
             .collect(),
     };
-    Json(dto).into_response()
+    stream_json_or_bin_object_response(
+        accept.as_deref(),
+        vec![object_header_field("artist", &artist_value)],
+        vec![
+            object_array_section("albums", albums.into_iter()),
+            object_array_section("top_tracks", top_tracks.into_iter()),
+        ],
+        Vec::new(),
+    )
 }
 
 async fn get_songs(
@@ -826,6 +874,7 @@ async fn get_songs(
     api_user: ApiUserContext,
     OriginalUri(uri): OriginalUri,
     Query(params): Query<Params>,
+    ExtractAcceptHeader(accept): ExtractAcceptHeader,
 ) -> Response {
     let access = match resolve_access(&state, &api_user).await {
         Ok(access) => access,
@@ -874,19 +923,25 @@ async fn get_songs(
     }
     let page = page_of(&ordered, offset, limit);
     let ctx = CoverCtx::new(&state, &access, &uri);
-    let items = page
+    let items: Vec<MusicTrackDto> = page
         .items
         .iter()
         .filter_map(|position| index.tracks().get(*position))
         .map(|track| track_dto(view, &data, track, &ctx))
         .collect();
-    Json(MusicPageDto { items, total: page.total, seed: None }).into_response()
+    stream_json_or_bin_object_response(
+        accept.as_deref(),
+        vec![object_header_field("total", &page.total)],
+        vec![object_array_section("items", items.into_iter())],
+        Vec::new(),
+    )
 }
 
 async fn get_genres(
     State(state): State<Arc<AppState>>,
     api_user: ApiUserContext,
     Query(params): Query<Params>,
+    ExtractAcceptHeader(accept): ExtractAcceptHeader,
 ) -> Response {
     let access = match resolve_access(&state, &api_user).await {
         Ok(access) => access,
@@ -900,8 +955,13 @@ async fn get_genres(
     let mut ordered: Vec<MusicGenre> = view.genres().to_vec();
     ordered.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()).then_with(|| a.name.cmp(&b.name)));
     let page = page_of(&ordered, offset, limit);
-    Json(MusicPageDto { items: page.items.iter().map(genre_dto).collect::<Vec<_>>(), total: page.total, seed: None })
-        .into_response()
+    let items: Vec<MusicGenreDto> = page.items.iter().map(genre_dto).collect();
+    stream_json_or_bin_object_response(
+        accept.as_deref(),
+        vec![object_header_field("total", &page.total)],
+        vec![object_array_section("items", items.into_iter())],
+        Vec::new(),
+    )
 }
 
 async fn get_genre(
@@ -910,6 +970,7 @@ async fn get_genre(
     OriginalUri(uri): OriginalUri,
     Path(name): Path<String>,
     Query(params): Query<Params>,
+    ExtractAcceptHeader(accept): ExtractAcceptHeader,
 ) -> Response {
     let access = match resolve_access(&state, &api_user).await {
         Ok(access) => access,
@@ -940,7 +1001,7 @@ async fn get_genre(
     });
     let song_indices = view.songs_by_genre(genre.name.as_ref(), limit, offset, None);
     let ctx = CoverCtx::new(&state, &access, &uri);
-    let dto = MusicGenreDetailDto {
+    let MusicGenreDetailDto { genre: genre_value, albums, songs, albums_total, songs_total } = MusicGenreDetailDto {
         genre: genre_dto(&genre),
         albums: album_indices
             .iter()
@@ -956,7 +1017,12 @@ async fn get_genre(
         albums_total: genre.album_count,
         songs_total: genre.song_count,
     };
-    Json(dto).into_response()
+    stream_json_or_bin_object_response(
+        accept.as_deref(),
+        vec![object_header_field("genre", &genre_value)],
+        vec![object_array_section("albums", albums.into_iter()), object_array_section("songs", songs.into_iter())],
+        vec![object_header_field("albums_total", &albums_total), object_header_field("songs_total", &songs_total)],
+    )
 }
 
 async fn get_playlists(
@@ -964,6 +1030,7 @@ async fn get_playlists(
     api_user: ApiUserContext,
     OriginalUri(uri): OriginalUri,
     Query(params): Query<Params>,
+    ExtractAcceptHeader(accept): ExtractAcceptHeader,
 ) -> Response {
     let access = match resolve_access(&state, &api_user).await {
         Ok(access) => access,
@@ -1004,7 +1071,65 @@ async fn get_playlists(
             return error_response(StatusCode::INTERNAL_SERVER_ERROR, "internal_error");
         }
     }
-    Json(page_of(&playlists, offset, limit)).into_response()
+    let page = page_of(&playlists, offset, limit);
+    stream_json_or_bin_object_response(
+        accept.as_deref(),
+        vec![object_header_field("total", &page.total)],
+        vec![object_array_section("items", page.items.into_iter())],
+        Vec::new(),
+    )
+}
+
+/// Parses the playlist detail paging: `offset` (default 0) and
+/// `limit` (maximum 500). Without a `limit` the answer carries
+/// every visible track, as it did before paging existed.
+#[allow(clippy::result_large_err)]
+fn parse_playlist_paging(params: &Params) -> Result<(usize, usize), Response> {
+    let offset = match params.get("offset") {
+        Some(raw) => raw.parse::<usize>().map_err(|_| bad_request("invalid_offset"))?,
+        None => 0,
+    };
+    let limit = match params.get("limit") {
+        Some(raw) => {
+            let parsed: usize = raw.parse().map_err(|_| bad_request("invalid_limit"))?;
+            if parsed == 0 {
+                return Err(bad_request("invalid_limit"));
+            }
+            parsed.min(MAX_LIMIT)
+        }
+        None => usize::MAX,
+    };
+    Ok((offset, limit))
+}
+
+/// The flattened playlist fields of a playlist detail answer, in
+/// DTO order. The detail DTO flattens its playlist to the top
+/// level, so the streamed header carries the same fields.
+fn playlist_header_fields(playlist: &MusicPlaylistDto) -> Vec<ObjectHeaderField> {
+    vec![
+        object_header_field("id", &playlist.id),
+        object_header_field("name", &playlist.name),
+        object_header_field("comment", &playlist.comment),
+        object_header_field("owner", &playlist.owner),
+        object_header_field("public", &playlist.public),
+        object_header_field("song_count", &playlist.song_count),
+        object_header_field("duration_secs", &playlist.duration_secs),
+        object_header_field("created_ms", &playlist.created_ms),
+        object_header_field("changed_ms", &playlist.changed_ms),
+        object_header_field("cover_url", &playlist.cover_url),
+        object_header_field("source_url", &playlist.source_url),
+    ]
+}
+
+/// Streams one playlist detail answer: the flattened playlist
+/// fields first, then its tracks one at a time.
+fn stream_playlist_detail(accept: Option<&str>, playlist: &MusicPlaylistDto, tracks: Vec<MusicTrackDto>) -> Response {
+    stream_json_or_bin_object_response(
+        accept,
+        playlist_header_fields(playlist),
+        vec![object_array_section("tracks", tracks.into_iter())],
+        Vec::new(),
+    )
 }
 
 async fn get_playlist(
@@ -1012,9 +1137,15 @@ async fn get_playlist(
     api_user: ApiUserContext,
     OriginalUri(uri): OriginalUri,
     Path(id): Path<String>,
+    Query(params): Query<Params>,
+    ExtractAcceptHeader(accept): ExtractAcceptHeader,
 ) -> Response {
     let access = match resolve_access(&state, &api_user).await {
         Ok(access) => access,
+        Err(response) => return response,
+    };
+    let (offset, limit) = match parse_playlist_paging(&params) {
+        Ok(paging) => paging,
         Err(response) => return response,
     };
     let data = match load_data(&state, &access).await {
@@ -1026,17 +1157,27 @@ async fn get_playlist(
     if let Some(playlist) = data.playlists.iter().find(|playlist| playlist.id == id) {
         let dto = MusicPlaylistDetailDto {
             playlist: playlist_dto(view, playlist, &api_user.user.username, &ctx),
-            tracks: track_dtos(view, &data, visible_tracks(view, &playlist.entries).into_iter(), &ctx),
+            tracks: track_dtos(
+                view,
+                &data,
+                visible_tracks(view, &playlist.entries).into_iter().skip(offset).take(limit),
+                &ctx,
+            ),
         };
-        return Json(dto).into_response();
+        return stream_playlist_detail(accept.as_deref(), &dto.playlist, dto.tracks);
     }
     if let Some((owner, playlist)) = playlist_owner(&state, &id).await {
         if playlist.public {
             let dto = MusicPlaylistDetailDto {
                 playlist: playlist_dto(view, &playlist, &owner, &ctx),
-                tracks: track_dtos(view, &data, visible_tracks(view, &playlist.entries).into_iter(), &ctx),
+                tracks: track_dtos(
+                    view,
+                    &data,
+                    visible_tracks(view, &playlist.entries).into_iter().skip(offset).take(limit),
+                    &ctx,
+                ),
             };
-            return Json(dto).into_response();
+            return stream_playlist_detail(accept.as_deref(), &dto.playlist, dto.tracks);
         }
     }
     not_found()
@@ -1047,6 +1188,7 @@ async fn get_search(
     api_user: ApiUserContext,
     OriginalUri(uri): OriginalUri,
     Query(params): Query<Params>,
+    ExtractAcceptHeader(accept): ExtractAcceptHeader,
 ) -> Response {
     let access = match resolve_access(&state, &api_user).await {
         Ok(access) => access,
@@ -1076,7 +1218,7 @@ async fn get_search(
         music_folder_id: None,
     });
     let ctx = CoverCtx::new(&state, &access, &uri);
-    let dto = MusicSearchDto {
+    let MusicSearchDto { songs, albums, artists, songs_total, albums_total, artists_total } = MusicSearchDto {
         songs: track_dtos(
             view,
             &data,
@@ -1101,7 +1243,20 @@ async fn get_search(
         albums_total: results.albums.total,
         artists_total: results.artists.total,
     };
-    Json(dto).into_response()
+    stream_json_or_bin_object_response(
+        accept.as_deref(),
+        vec![
+            object_header_field("songs_total", &songs_total),
+            object_header_field("albums_total", &albums_total),
+            object_header_field("artists_total", &artists_total),
+        ],
+        vec![
+            object_array_section("songs", songs.into_iter()),
+            object_array_section("albums", albums.into_iter()),
+            object_array_section("artists", artists.into_iter()),
+        ],
+        Vec::new(),
+    )
 }
 
 async fn get_lyrics(
@@ -1730,88 +1885,92 @@ async fn post_spotify_import(
     .into_response()
 }
 
-/// The raw queue position of the saved current entry. A saved
-/// index that still points at the saved current wins, so a track
-/// queued twice keeps its slot; a mismatched pair trusts the
-/// current id and its first entry.
-fn queue_anchor(entries: &[String], current: Option<&str>, current_index: Option<usize>) -> Option<usize> {
-    if let Some(index) = current_index.filter(|index| *index < entries.len()) {
-        if current.is_none_or(|current| entries[index] == current) {
-            return Some(index);
-        }
-    }
-    if let Some(current) = current {
-        if let Some(position) = entries.iter().position(|entry| entry == current) {
-            return Some(position);
-        }
-    }
-    current_index.filter(|index| *index < entries.len())
-}
-
-/// Maps the saved current onto the visible queue entries. A
-/// visible current keeps its rank and position; a current that is
-/// no longer visible falls back to the next visible entry (the
-/// last visible entry when none follows) at position zero, since
-/// the saved offset belongs to the removed track. No anchor or no
-/// visible entry leaves the queue without a current.
-fn remapped_queue_current(
-    entries: &[String],
-    is_visible: impl Fn(&str) -> bool,
-    current: Option<&str>,
-    current_index: Option<usize>,
-    position_ms: i64,
-) -> (Option<usize>, i64) {
-    let visible_len = entries.iter().filter(|entry| is_visible(entry)).count();
-    if visible_len == 0 {
-        return (None, 0);
-    }
-    let Some(anchor) = queue_anchor(entries, current, current_index) else {
-        return (None, 0);
+/// Parses the queue paging parameters: `offset` (default 0),
+/// `limit` (default 100, maximum 500) and `around=current` for
+/// the page that holds the current entry.
+#[allow(clippy::result_large_err)]
+fn parse_queue_paging(params: &Params) -> Result<(usize, usize, bool), Response> {
+    let offset = match params.get("offset") {
+        Some(raw) => raw.parse::<usize>().map_err(|_| bad_request("invalid_offset"))?,
+        None => 0,
     };
-    let anchor_visible = entries.get(anchor).is_some_and(|entry| is_visible(entry));
-    let before = entries[..anchor].iter().filter(|entry| is_visible(entry)).count();
-    let mapped = before.min(visible_len - 1);
-    (Some(mapped), if anchor_visible { position_ms.max(0) } else { 0 })
-}
-
-/// The saved queue as shown to the caller: the visible tracks in
-/// queue order with the current index remapped onto them and the
-/// saved position. Entries without a visible track drop out.
-async fn queue_response(state: &Arc<AppState>, access: &MusicAccess, uri: &Uri) -> Response {
-    let data = match load_data(state, access).await {
-        Ok(data) => data,
-        Err(response) => return response,
+    let limit = match params.get("limit") {
+        Some(raw) => {
+            let parsed: usize = raw.parse().map_err(|_| bad_request("invalid_limit"))?;
+            if parsed == 0 {
+                return Err(bad_request("invalid_limit"));
+            }
+            parsed.min(500)
+        }
+        None => 100,
     };
-    let ctx = CoverCtx::new(state, access, uri);
-    let queue = &data.play_queue;
-    let tracks = track_dtos(&access.view, &data, visible_tracks(&access.view, &queue.entries).into_iter(), &ctx);
-    let (current_index, position_ms) = remapped_queue_current(
-        &queue.entries,
-        |id| access.view.track_visible(id),
-        queue.current.as_deref(),
-        queue.current_index,
-        queue.position_ms,
-    );
-    Json(MusicQueueResponseDto { tracks, current_index, position_ms }).into_response()
+    let around_current = match params.get("around") {
+        None => false,
+        Some(raw) if raw == "current" => true,
+        Some(_) => return Err(bad_request("invalid_around")),
+    };
+    Ok((offset, limit, around_current))
 }
 
 async fn get_queue(
     State(state): State<Arc<AppState>>,
     api_user: ApiUserContext,
     OriginalUri(uri): OriginalUri,
+    Query(params): Query<Params>,
+    ExtractAcceptHeader(accept): ExtractAcceptHeader,
 ) -> Response {
+    let (offset, limit, around_current) = match parse_queue_paging(&params) {
+        Ok(paging) => paging,
+        Err(response) => return response,
+    };
     let access = match resolve_access(&state, &api_user).await {
         Ok(access) => access,
         Err(response) => return response,
     };
-    queue_response(&state, &access, &uri).await
+    let data = match load_data(&state, &access).await {
+        Ok(data) => data,
+        Err(response) => return response,
+    };
+    let ctx = CoverCtx::new(&state, &access, &uri);
+    let queue = &data.play_queue;
+    let visible: Vec<(u64, &MusicTrack)> = queue
+        .entries
+        .iter()
+        .filter_map(|entry| access.view.track_by_id(entry.track_id.as_str()).map(|track| (entry.entry_id, track)))
+        .collect();
+    let total = visible.len();
+    let current_index = queue.current_entry_id.and_then(|entry_id| visible.iter().position(|(id, _)| *id == entry_id));
+    let current_entry_id = if current_index.is_some() { queue.current_entry_id } else { None };
+    let position_ms = if current_index.is_some() { queue.position_ms.max(0) } else { 0 };
+    let page_offset = if around_current { current_index.map_or(offset, |index| index / limit * limit) } else { offset };
+    let entries: Vec<MusicQueueEntryDto> = visible
+        .into_iter()
+        .skip(page_offset)
+        .take(limit)
+        .map(|(entry_id, track)| MusicQueueEntryDto { entry_id, track: track_dto(&access.view, &data, track, &ctx) })
+        .collect();
+    let mut header = vec![object_header_field("revision", &queue.revision), object_header_field("total", &total)];
+    if let Some(current) = current_entry_id {
+        header.push(object_header_field("current_entry_id", &current));
+    }
+    if let Some(current) = current_index {
+        header.push(object_header_field("current_index", &current));
+    }
+    header.push(object_header_field("position_ms", &position_ms));
+    header.push(object_header_field("offset", &page_offset));
+    header.push(object_header_field("limit", &limit));
+    stream_json_or_bin_object_response(
+        accept.as_deref(),
+        header,
+        vec![object_array_section("entries", entries.into_iter())],
+        Vec::new(),
+    )
 }
 
-async fn put_queue(
+async fn put_queue_position(
     State(state): State<Arc<AppState>>,
     api_user: ApiUserContext,
-    OriginalUri(uri): OriginalUri,
-    body: Result<Json<MusicQueueDto>, JsonRejection>,
+    body: Result<Json<MusicQueuePositionRequestDto>, JsonRejection>,
 ) -> Response {
     let body = match json_body(body) {
         Ok(body) => body,
@@ -1824,97 +1983,142 @@ async fn put_queue(
         Ok(access) => access,
         Err(response) => return response,
     };
-    if let Err(err) = ensure_queue_entries(body.track_ids.len()) {
-        return store_error_response(err);
-    }
-    let view = Arc::clone(&access.view);
-    if body.track_ids.iter().any(|track_id| !view.track_visible(track_id)) {
-        return not_found();
-    }
-    let visible_index = match body.current_index {
-        Some(index) if !body.track_ids.is_empty() => {
-            if index >= body.track_ids.len() {
-                return bad_request("invalid_current_index");
-            }
-            Some(index)
-        }
-        _ => None,
-    };
-    let submitted = body.track_ids;
-    let stamp = match (&body.client_id, body.seq) {
-        (Some(client_id), Some(seq)) => Some((client_id.clone(), seq)),
-        _ => None,
-    };
+    let revision = body.revision;
+    let entry_id = body.entry_id;
     let position_ms = body.position_ms;
     let now = now_ms();
-    // The stamp check and the merge commit in one critical
-    // section, so a stale timed-out save cannot overwrite a
-    // newer one and a concurrent save cannot lose the hidden
-    // entries this merge reads. The Subsonic save routes keep
-    // their explicit replace semantics for external clients.
     let result = state
         .subsonic_users
         .update_if_epoch(&access.key, access.epoch, |data| {
-            if let Some((client_id, seq)) = &stamp {
-                if !queue_write_accepted(&data.play_queue.client_seqs, Some(client_id), Some(*seq)) {
-                    return Err(UserStateError::Superseded);
-                }
+            if data.play_queue.revision != revision {
+                return Err(UserStateError::Superseded);
             }
-            let merged = preserved_playlist_entries(&data.play_queue.entries, &submitted, |track_id| {
-                view.track_visible(track_id)
-            });
-            ensure_queue_entries(merged.len())?;
-            let (current, current_index) = queue_current_after_merge(&merged, &submitted, visible_index);
-            let mut client_seqs = data.play_queue.client_seqs.clone();
-            if let Some((client_id, seq)) = &stamp {
-                record_queue_client_seq(&mut client_seqs, client_id, *seq);
-            }
-            data.play_queue = QueueData {
-                entries: merged,
-                current,
-                current_index,
-                position_ms,
-                changed_ms: now,
-                changed_by: String::new(),
-                client_seqs,
-            };
-            Ok(())
+            data.play_queue.set_current_entry(entry_id, position_ms)?;
+            data.play_queue.changed_ms = now;
+            data.play_queue.changed_by = "webui".to_string();
+            Ok(MusicQueuePositionResponseDto { revision: data.play_queue.revision, entry_id, position_ms })
         })
         .await;
     match result {
-        Ok(()) => queue_response(&state, &access, &uri).await,
+        Ok(dto) => Json(dto).into_response(),
         Err(err) => store_error_response(err),
     }
 }
 
-/// The stored current of one merged queue save: the visible entry
-/// the submitted index names, at its slot in the merged entries.
-/// The same track queued twice keeps the named occurrence, so the
-/// slot is the occurrence with the same rank as in the submitted
-/// list. Hidden merged entries never carry a visible track id, so
-/// they cannot shift the rank.
-fn queue_current_after_merge(
-    merged: &[String],
-    submitted: &[String],
-    visible_index: Option<usize>,
-) -> (Option<String>, Option<usize>) {
-    let Some(index) = visible_index else {
-        return (None, None);
-    };
-    let Some(current) = submitted.get(index) else {
-        return (None, None);
-    };
-    let rank = submitted[..=index].iter().filter(|entry| *entry == current).count();
-    let mut seen = 0_usize;
-    for (slot, entry) in merged.iter().enumerate() {
-        if entry == current {
-            seen += 1;
-            if seen == rank {
-                return (Some(current.clone()), Some(slot));
+/// Applies one queue edit to the working copy. Track edits check
+/// visibility here, entry edits check existence; the caller
+/// commits the copy only when every edit applied.
+fn apply_queue_op(
+    queue: &mut QueueData,
+    op: &MusicQueueOp,
+    view: &MusicView,
+    created: &mut Vec<u64>,
+) -> Result<(), UserStateError> {
+    let tracks_visible = |track_ids: &[String]| track_ids.iter().all(|id| view.track_visible(id));
+    match op {
+        MusicQueueOp::Append { track_ids } => {
+            if !tracks_visible(track_ids) {
+                return Err(UserStateError::NotFound);
             }
+            created.extend(queue.insert_at(queue.entries.len(), track_ids));
+        }
+        MusicQueueOp::InsertAfter { entry_id, track_ids } => {
+            if !tracks_visible(track_ids) {
+                return Err(UserStateError::NotFound);
+            }
+            let at = match entry_id {
+                None => 0,
+                Some(id) => queue.entry_index(*id).ok_or(UserStateError::Superseded)? + 1,
+            };
+            created.extend(queue.insert_at(at, track_ids));
+        }
+        MusicQueueOp::Remove { entry_ids } => queue.remove_entries(entry_ids)?,
+        MusicQueueOp::Move { entry_id, after } => queue.move_entry(*entry_id, *after)?,
+        MusicQueueOp::Clear => queue.clear_entries(),
+        MusicQueueOp::Play { track_ids, start_index } => {
+            if !tracks_visible(track_ids) {
+                return Err(UserStateError::NotFound);
+            }
+            queue.clear_entries();
+            let ids = queue.insert_at(0, track_ids);
+            if let Some(entry_id) = ids.get(*start_index) {
+                queue.current_entry_id = Some(*entry_id);
+                queue.position_ms = 0;
+            }
+            created.extend(ids);
+        }
+        MusicQueueOp::SetCurrent { entry_id, position_ms } => queue.set_current_entry(*entry_id, *position_ms)?,
+        MusicQueueOp::RemoveAfter { entry_id } => {
+            queue.remove_after(*entry_id)?;
+        }
+        MusicQueueOp::ShuffleAfter { entry_id, seed } => {
+            queue.shuffle_after(*entry_id, *seed)?;
         }
     }
-    (Some(current.clone()), None)
+    Ok(())
+}
+
+async fn post_queue_ops(
+    State(state): State<Arc<AppState>>,
+    api_user: ApiUserContext,
+    body: Result<Json<MusicQueueOpsRequestDto>, JsonRejection>,
+) -> Response {
+    let body = match json_body(body) {
+        Ok(body) => body,
+        Err(response) => return response,
+    };
+    for op in &body.ops {
+        match op {
+            MusicQueueOp::SetCurrent { position_ms, .. } if *position_ms < 0 => {
+                return bad_request("invalid_position");
+            }
+            MusicQueueOp::Play { track_ids, start_index } => {
+                let invalid = (track_ids.is_empty() && *start_index != 0)
+                    || (!track_ids.is_empty() && *start_index >= track_ids.len());
+                if invalid {
+                    return bad_request("invalid_start_index");
+                }
+            }
+            _ => {}
+        }
+    }
+    let access = match resolve_access(&state, &api_user).await {
+        Ok(access) => access,
+        Err(response) => return response,
+    };
+    let view = Arc::clone(&access.view);
+    let revision = body.revision;
+    let ops = body.ops;
+    let now = now_ms();
+    let result = state
+        .subsonic_users
+        .update_if_epoch(&access.key, access.epoch, |data| {
+            if let Some(expected) = revision {
+                if expected != data.play_queue.revision {
+                    return Err(UserStateError::Superseded);
+                }
+            }
+            let mut queue = data.play_queue.clone();
+            let mut created: Vec<u64> = Vec::new();
+            for op in &ops {
+                apply_queue_op(&mut queue, op, &view, &mut created)?;
+            }
+            ensure_queue_entries(queue.entries.len())?;
+            if !ops.is_empty() {
+                queue.bump_revision();
+                queue.changed_ms = now;
+                queue.changed_by = "webui".to_string();
+            }
+            let revision = queue.revision;
+            data.play_queue = queue;
+            Ok(MusicQueueOpsResponseDto { revision, created_entry_ids: created })
+        })
+        .await;
+    match result {
+        Ok(dto) => Json(dto).into_response(),
+        Err(UserStateError::Limit(_)) => error_response(StatusCode::BAD_REQUEST, "limit"),
+        Err(err) => store_error_response(err),
+    }
 }
 
 async fn post_now_playing(
@@ -2268,7 +2472,9 @@ pub fn me_music_api_router() -> Router<Arc<AppState>> {
         .route("/playlists/{id}", axum::routing::put(put_playlist).delete(delete_playlist))
         .route("/playlists/{id}/tracks", axum::routing::post(post_playlist_tracks))
         .route("/import/spotify", axum::routing::post(post_spotify_import))
-        .route("/queue", axum::routing::get(get_queue).put(put_queue))
+        .route("/queue", axum::routing::get(get_queue))
+        .route("/queue/position", axum::routing::put(put_queue_position))
+        .route("/queue/ops", axum::routing::post(post_queue_ops))
         .route("/now-playing/{id}", axum::routing::post(post_now_playing))
         .route("/scrobble/{id}", axum::routing::post(post_scrobble))
 }
@@ -2290,8 +2496,8 @@ mod tests {
         http::{HeaderMap, Request, StatusCode},
     };
     use shared::model::{
-        ApiProxyConfigDto, LibraryContentType, PlayerCapabilitiesDto, PlayerFeaturesDto, ProxyUserCredentialsDto,
-        TargetUserDto, UserId, WebAuthConfigDto, WebUiConfigDto, XtreamTargetOutputDto,
+        ApiProxyConfigDto, LibraryContentType, MusicQueuePageDto, PlayerCapabilitiesDto, PlayerFeaturesDto,
+        ProxyUserCredentialsDto, TargetUserDto, UserId, WebAuthConfigDto, WebUiConfigDto, XtreamTargetOutputDto,
     };
     use std::{net::SocketAddr, sync::Arc};
     use tempfile::TempDir;
@@ -2510,6 +2716,24 @@ mod tests {
         let bytes = to_bytes(response.into_body(), 10_000_000).await.expect("body reads");
         let value = serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null);
         (status, value)
+    }
+
+    async fn get_raw(
+        state: &Arc<AppState>,
+        token: &str,
+        uri: &str,
+        accept: Option<&str>,
+    ) -> (StatusCode, HeaderMap, Vec<u8>) {
+        let mut builder = Request::builder().method("GET").uri(uri).header("Authorization", format!("Bearer {token}"));
+        if let Some(accept) = accept {
+            builder = builder.header("Accept", accept);
+        }
+        let request = builder.body(Body::empty()).expect("request builds");
+        let response = router(state).oneshot(request).await.expect("router answers");
+        let status = response.status();
+        let headers = response.headers().clone();
+        let bytes = to_bytes(response.into_body(), 10_000_000).await.expect("body reads");
+        (status, headers, bytes.to_vec())
     }
 
     async fn call_jwt(
@@ -3777,47 +4001,66 @@ mod tests {
         let (status, body) = call_jwt(
             &env.state,
             &env.alice,
-            "PUT",
-            "/api/v1/me/music/queue",
-            Some(serde_json::json!({ "track_ids": [ids.alpha, ids.zulu], "current_index": 1, "position_ms": 42000 })),
+            "POST",
+            "/api/v1/me/music/queue/ops",
+            Some(
+                serde_json::json!({ "ops": [{ "op": "play", "track_ids": [ids.alpha, ids.zulu], "start_index": 1 }] }),
+            ),
         )
         .await;
         assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body, serde_json::json!({ "revision": 1, "created_entry_ids": [1, 2] }));
+        let (status, body) = call_jwt(
+            &env.state,
+            &env.alice,
+            "PUT",
+            "/api/v1/me/music/queue/position",
+            Some(serde_json::json!({ "revision": 1, "entry_id": 2, "position_ms": 42000 })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body, serde_json::json!({ "revision": 1, "entry_id": 2, "position_ms": 42000 }));
         let expected_queue_ids = vec![ids.alpha.clone(), ids.zulu.clone()];
         let expected_titles = vec!["Alpha Song".to_string(), "Zulu Song".to_string()];
         let assert_queue = |queue: &serde_json::Value| {
-            assert_eq!(item_ids(&serde_json::json!({ "items": queue["tracks"] })), expected_queue_ids);
-            assert_eq!(titles(queue["tracks"].as_array().expect("queue tracks")), expected_titles);
+            let entries = queue["entries"].as_array().expect("queue entries");
+            let tracks: Vec<serde_json::Value> = entries.iter().map(|entry| entry["track"].clone()).collect();
+            assert_eq!(queue["revision"], 1);
+            assert_eq!(queue["total"], 2);
+            assert_eq!(queue["current_entry_id"], 2);
+            assert_eq!(item_ids(&serde_json::json!({ "items": tracks })), expected_queue_ids);
+            assert_eq!(titles(&tracks), expected_titles);
+            assert_eq!(entries[0]["entry_id"], 1);
+            assert_eq!(entries[1]["entry_id"], 2);
             assert_eq!(queue["current_index"], 1);
             assert_eq!(queue["position_ms"], 42000);
-            assert!(queue["tracks"][0]["cover_url"].is_null(), "queue tracks carry cover_url: {queue}");
-            assert!(queue.get("track_ids").is_none(), "queue answers tracks, not ids: {queue}");
+            assert!(tracks[0]["cover_url"].is_null(), "queue tracks carry cover_url: {queue}");
+            assert!(queue.get("track_ids").is_none(), "queue answers entries, not ids: {queue}");
         };
-        assert_queue(&body);
         let (status, queue) = get(&env.state, &env.alice, "/api/v1/me/music/queue").await;
         assert_eq!(status, StatusCode::OK, "{queue}");
         assert_queue(&queue);
         let (status, _) = call_jwt(
             &env.state,
             &env.alice,
-            "PUT",
-            "/api/v1/me/music/queue",
-            Some(serde_json::json!({ "track_ids": [ids.alpha], "current_index": 5, "position_ms": 0 })),
+            "POST",
+            "/api/v1/me/music/queue/ops",
+            Some(serde_json::json!({ "ops": [{ "op": "play", "track_ids": [ids.alpha], "start_index": 5 }] })),
         )
         .await;
-        assert_eq!(status, StatusCode::BAD_REQUEST, "current index out of range");
+        assert_eq!(status, StatusCode::BAD_REQUEST, "start index out of range");
         let (status, _) = call_jwt(
             &env.state,
             &env.alice,
-            "PUT",
-            "/api/v1/me/music/queue",
-            Some(serde_json::json!({ "track_ids": [ids.other], "current_index": 0, "position_ms": 0 })),
+            "POST",
+            "/api/v1/me/music/queue/ops",
+            Some(serde_json::json!({ "ops": [{ "op": "append", "track_ids": [ids.other] }] })),
         )
         .await;
         assert_eq!(status, StatusCode::NOT_FOUND, "queue with an invisible track");
         let (_, queue) = get(&env.state, &env.alice, "/api/v1/me/music/queue").await;
         assert_queue(&queue);
-        assert_eq!(queue["current_index"], 1, "rejected queue saves stored nothing");
+        assert_eq!(queue["current_index"], 1, "rejected queue edits stored nothing");
 
         let before = env.state.subsonic_users.snapshot("music:alice-id").await.expect("snapshot");
         let recent_before = before.recent_plays.len();
@@ -4058,57 +4301,138 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn queue_put_preserves_hidden_entries_and_the_current_slot() {
+    async fn queue_ops_apply_each_edit_in_order() {
         let env = setup_env().await;
         let ids = &env.ids;
-        let (alpha, other, zulu) = (ids.alpha.clone(), ids.other.clone(), ids.zulu.clone());
-        env.state
-            .subsonic_users
-            .update("music:alice-id", |data| {
-                data.play_queue.entries = vec![alpha.clone(), other.clone(), zulu.clone()];
-                data.play_queue.current = Some(zulu.clone());
-                data.play_queue.current_index = Some(2);
-                data.play_queue.position_ms = 42_000;
-                Ok(())
-            })
-            .await
-            .expect("seed stored queue");
-        // A seek-only save sends the visible list [alpha, zulu]; the
-        // hidden entry between them must stay stored behind alpha.
+        let (alpha, zulu, middle) = (ids.alpha.clone(), ids.zulu.clone(), ids.middle.clone());
+        let (abbey_one, abbey_two) = (ids.abbey_one.clone(), ids.abbey_two.clone());
+        let snapshot = |env: &Env| {
+            let state = env.state.clone();
+            async move { state.subsonic_users.snapshot("music:alice-id").await.expect("snapshot") }
+        };
+        let tracks_of = |data: &UserStateData| {
+            data.play_queue.entries.iter().map(|entry| entry.track_id.clone()).collect::<Vec<String>>()
+        };
+        let entry_ids_of =
+            |data: &UserStateData| data.play_queue.entries.iter().map(|entry| entry.entry_id).collect::<Vec<u64>>();
+
         let (status, body) = call_jwt(
             &env.state,
             &env.alice,
-            "PUT",
-            "/api/v1/me/music/queue",
-            Some(serde_json::json!({ "track_ids": [alpha, zulu.clone()], "current_index": 1, "position_ms": 43000 })),
+            "POST",
+            "/api/v1/me/music/queue/ops",
+            Some(serde_json::json!({ "ops": [{ "op": "append", "track_ids": [alpha, zulu] }] })),
         )
         .await;
         assert_eq!(status, StatusCode::OK, "{body}");
-        assert_eq!(body["current_index"], 1, "the answered current still counts visible entries: {body}");
-        assert_eq!(body["position_ms"], 43000);
-        let stored = env.state.subsonic_users.snapshot("music:alice-id").await.expect("snapshot");
-        assert_eq!(stored.play_queue.entries, vec![alpha.clone(), other.clone(), zulu.clone()]);
-        assert_eq!(stored.play_queue.current.as_deref(), Some(zulu.as_str()));
-        assert_eq!(stored.play_queue.current_index, Some(2), "the stored index names the same visible entry");
-        assert_eq!(stored.play_queue.position_ms, 43000);
-        // A reorder save keeps the hidden entry behind its nearest
-        // surviving visible predecessor.
+        assert_eq!(body, serde_json::json!({ "revision": 1, "created_entry_ids": [1, 2] }));
+
         let (status, body) = call_jwt(
             &env.state,
             &env.alice,
-            "PUT",
-            "/api/v1/me/music/queue",
+            "POST",
+            "/api/v1/me/music/queue/ops",
+            Some(serde_json::json!({ "ops": [{ "op": "insert_after", "entry_id": 1, "track_ids": [middle] }] })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body, serde_json::json!({ "revision": 2, "created_entry_ids": [3] }));
+        let data = snapshot(&env).await;
+        assert_eq!(tracks_of(&data), vec![ids.alpha.clone(), ids.middle.clone(), ids.zulu.clone()]);
+        assert_eq!(entry_ids_of(&data), vec![1, 3, 2]);
+
+        let (status, body) = call_jwt(
+            &env.state,
+            &env.alice,
+            "POST",
+            "/api/v1/me/music/queue/ops",
+            Some(serde_json::json!({ "ops": [{ "op": "insert_after", "entry_id": null, "track_ids": [abbey_one] }] })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body, serde_json::json!({ "revision": 3, "created_entry_ids": [4] }));
+        let data = snapshot(&env).await;
+        assert_eq!(
+            tracks_of(&data),
+            vec![ids.abbey_one.clone(), ids.alpha.clone(), ids.middle.clone(), ids.zulu.clone()]
+        );
+
+        let (status, body) = call_jwt(
+            &env.state,
+            &env.alice,
+            "POST",
+            "/api/v1/me/music/queue/ops",
+            Some(serde_json::json!({ "revision": 3, "ops": [{ "op": "set_current", "entry_id": 3, "position_ms": 7000 }] })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body, serde_json::json!({ "revision": 4, "created_entry_ids": [] }));
+        let data = snapshot(&env).await;
+        assert_eq!(data.play_queue.current_entry_id, Some(3));
+        assert_eq!(data.play_queue.position_ms, 7000);
+
+        let (status, body) = call_jwt(
+            &env.state,
+            &env.alice,
+            "POST",
+            "/api/v1/me/music/queue/ops",
+            Some(serde_json::json!({ "revision": 4, "ops": [{ "op": "move", "entry_id": 2, "after": null }] })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body, serde_json::json!({ "revision": 5, "created_entry_ids": [] }));
+        let data = snapshot(&env).await;
+        assert_eq!(
+            tracks_of(&data),
+            vec![ids.zulu.clone(), ids.abbey_one.clone(), ids.alpha.clone(), ids.middle.clone()]
+        );
+        assert_eq!(entry_ids_of(&data), vec![2, 4, 1, 3], "a move keeps the entry ids");
+        assert_eq!(data.play_queue.current_entry_id, Some(3), "the current entry survives the move");
+
+        let (status, body) = call_jwt(
+            &env.state,
+            &env.alice,
+            "POST",
+            "/api/v1/me/music/queue/ops",
+            Some(serde_json::json!({ "ops": [{ "op": "remove", "entry_ids": [4] }] })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body, serde_json::json!({ "revision": 6, "created_entry_ids": [] }));
+        let data = snapshot(&env).await;
+        assert_eq!(tracks_of(&data), vec![ids.zulu.clone(), ids.alpha.clone(), ids.middle.clone()]);
+        assert_eq!(entry_ids_of(&data), vec![2, 1, 3]);
+
+        let (status, body) = call_jwt(
+            &env.state,
+            &env.alice,
+            "POST",
+            "/api/v1/me/music/queue/ops",
             Some(
-                serde_json::json!({ "track_ids": [zulu.clone(), alpha.clone()], "current_index": 0, "position_ms": 5 }),
+                serde_json::json!({ "ops": [{ "op": "play", "track_ids": [ids.alpha.clone(), abbey_two], "start_index": 1 }] }),
             ),
         )
         .await;
         assert_eq!(status, StatusCode::OK, "{body}");
-        let stored = env.state.subsonic_users.snapshot("music:alice-id").await.expect("snapshot");
-        assert_eq!(stored.play_queue.entries, vec![zulu.clone(), alpha.clone(), other.clone()]);
-        assert_eq!(stored.play_queue.current.as_deref(), Some(zulu.as_str()));
-        assert_eq!(stored.play_queue.current_index, Some(0));
-        assert_eq!(stored.play_queue.position_ms, 5);
+        assert_eq!(body, serde_json::json!({ "revision": 7, "created_entry_ids": [5, 6] }));
+        let data = snapshot(&env).await;
+        assert_eq!(tracks_of(&data), vec![ids.alpha.clone(), ids.abbey_two.clone()]);
+        assert_eq!(data.play_queue.current_entry_id, Some(6));
+        assert_eq!(data.play_queue.position_ms, 0);
+
+        let (status, body) = call_jwt(
+            &env.state,
+            &env.alice,
+            "POST",
+            "/api/v1/me/music/queue/ops",
+            Some(serde_json::json!({ "ops": [{ "op": "clear" }] })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body, serde_json::json!({ "revision": 8, "created_entry_ids": [] }));
+        let data = snapshot(&env).await;
+        assert_eq!(data.play_queue.entries.len(), 0, "clear stored no entries");
+        assert_eq!(data.play_queue.current_entry_id, None);
     }
 
     #[test]
@@ -4129,309 +4453,547 @@ mod tests {
         assert_eq!(header_text(bare.headers(), "cache-control").as_deref(), Some("private"));
     }
 
-    #[test]
-    fn queue_current_remaps_onto_visible_entries_with_exact_fallbacks() {
-        let visible = |id: &str| id != "gone";
-        let entries = |ids: &[&str]| ids.iter().map(ToString::to_string).collect::<Vec<String>>();
-        // An invisible entry in the middle drops out and the current
-        // index shifts onto the filtered list; the position stays.
-        assert_eq!(
-            remapped_queue_current(&entries(&["a", "gone", "b", "c"]), visible, Some("c"), Some(3), 42000),
-            (Some(2), 42000)
-        );
-        // A current on the removed entry falls back to the next
-        // visible entry at position zero.
-        assert_eq!(
-            remapped_queue_current(&entries(&["a", "gone", "b"]), visible, Some("gone"), Some(1), 42000),
-            (Some(1), 0)
-        );
-        // A removed last entry falls back to the last visible entry.
-        assert_eq!(
-            remapped_queue_current(&entries(&["a", "b", "gone"]), visible, Some("gone"), Some(2), 42000),
-            (Some(1), 0)
-        );
-        // Empty and fully invisible queues have no current.
-        assert_eq!(remapped_queue_current(&entries(&[]), visible, None, None, 42000), (None, 0));
-        assert_eq!(remapped_queue_current(&entries(&["gone"]), visible, Some("gone"), Some(0), 42000), (None, 0));
-        // Without a saved current the visible tracks stay currentless.
-        assert_eq!(remapped_queue_current(&entries(&["a", "b"]), visible, None, None, 42000), (None, 0));
-        // A duplicated current keeps the slot its raw index names.
-        assert_eq!(
-            remapped_queue_current(&entries(&["a", "b", "a"]), visible, Some("a"), Some(2), 7000),
-            (Some(2), 7000)
-        );
-        // A mismatched pair trusts the current id over the index.
-        assert_eq!(remapped_queue_current(&entries(&["a", "b"]), visible, Some("b"), Some(0), 7000), (Some(1), 7000));
-        // A negative saved position never answers negative.
-        assert_eq!(remapped_queue_current(&entries(&["a"]), visible, Some("a"), Some(0), -5), (Some(0), 0));
+    /// A stored queue with entry ids 1..n in the given order.
+    fn queue_of(track_ids: &[String], current: Option<u64>, position_ms: i64, revision: u64) -> QueueData {
+        let mut queue = QueueData::default();
+        for track_id in track_ids {
+            queue.push_entry(track_id);
+        }
+        queue.current_entry_id = current;
+        queue.position_ms = position_ms;
+        queue.revision = revision;
+        queue
     }
 
-    #[test]
-    fn queue_current_after_merge_names_the_same_visible_occurrence() {
-        let entries = |ids: &[&str]| ids.iter().map(ToString::to_string).collect::<Vec<String>>();
-        // The hidden entry between the visible tracks shifts the
-        // stored slot of the second visible entry by one.
-        assert_eq!(
-            queue_current_after_merge(&entries(&["a", "hidden", "b"]), &entries(&["a", "b"]), Some(1)),
-            (Some("b".to_string()), Some(2))
-        );
-        // A duplicated visible track keeps the occurrence the
-        // submitted index names.
-        assert_eq!(
-            queue_current_after_merge(&entries(&["a", "hidden", "a"]), &entries(&["a", "a"]), Some(1)),
-            (Some("a".to_string()), Some(2))
-        );
-        assert_eq!(
-            queue_current_after_merge(&entries(&["a", "hidden", "a"]), &entries(&["a", "a"]), Some(0)),
-            (Some("a".to_string()), Some(0))
-        );
-        // Without a submitted current the merged queue has none.
-        assert_eq!(queue_current_after_merge(&entries(&["a", "hidden"]), &entries(&["a"]), None), (None, None));
-    }
-
-    #[tokio::test]
-    async fn queue_get_returns_visible_tracks_with_remapped_current() {
-        let env = setup_env().await;
-        let ids = &env.ids;
-        let seed = |entries: Vec<String>, current: Option<String>, current_index: Option<usize>| {
-            let state = Arc::clone(&env.state);
-            async move {
-                state
-                    .subsonic_users
-                    .update("music:alice-id", move |data| {
-                        data.play_queue = crate::api::model::QueueData {
-                            entries,
-                            current,
-                            current_index,
-                            position_ms: 42000,
-                            changed_ms: 9000,
-                            changed_by: "test".to_string(),
-                            client_seqs: Vec::new(),
-                        };
-                        Ok(())
-                    })
-                    .await
-                    .expect("queue seeds");
-            }
-        };
-        let assert_queue = |queue: &serde_json::Value, expected_ids: &[String], index: Option<usize>, pos: i64| {
-            assert_eq!(item_ids(&serde_json::json!({ "items": queue["tracks"] })), expected_ids);
-            assert_eq!(queue["current_index"], serde_json::json!(index));
-            assert_eq!(queue["position_ms"], pos);
-        };
-
-        // The seeded state starts with an empty queue.
-        let (status, queue) = get(&env.state, &env.alice, "/api/v1/me/music/queue").await;
-        assert_eq!(status, StatusCode::OK, "{queue}");
-        assert_queue(&queue, &[], None, 0);
-
-        // The other-target track in the middle is now invisible: it
-        // drops out and the current index shifts from 2 to 1.
-        seed(vec![ids.alpha.clone(), ids.other.clone(), ids.zulu.clone()], Some(ids.zulu.clone()), Some(2)).await;
-        let (status, queue) = get(&env.state, &env.alice, "/api/v1/me/music/queue").await;
-        assert_eq!(status, StatusCode::OK, "{queue}");
-        assert_queue(&queue, &[ids.alpha.clone(), ids.zulu.clone()], Some(1), 42000);
-        assert_eq!(
-            titles(queue["tracks"].as_array().expect("queue tracks")),
-            vec!["Alpha Song".to_string(), "Zulu Song".to_string()]
-        );
-
-        // A current on the invisible entry falls back to the next
-        // visible track (zulu at filtered index 1) at position zero.
-        seed(vec![ids.alpha.clone(), ids.other.clone(), ids.zulu.clone()], Some(ids.other.clone()), Some(1)).await;
-        let (status, queue) = get(&env.state, &env.alice, "/api/v1/me/music/queue").await;
-        assert_eq!(status, StatusCode::OK, "{queue}");
-        assert_queue(&queue, &[ids.alpha.clone(), ids.zulu.clone()], Some(1), 0);
-        assert_eq!(queue["tracks"][1]["id"], ids.zulu, "fallback points at the next visible track");
-
-        // An empty saved queue answers empty tracks without a current.
-        seed(Vec::new(), None, None).await;
-        let (status, queue) = get(&env.state, &env.alice, "/api/v1/me/music/queue").await;
-        assert_eq!(status, StatusCode::OK, "{queue}");
-        assert_queue(&queue, &[], None, 0);
-    }
-
-    #[tokio::test]
-    async fn queue_put_rejects_a_stale_sequence_from_the_same_client() {
-        let env = setup_env().await;
-        let ids = &env.ids;
-        let stamped = |client_id: &str, seq: u64, track_ids: Vec<String>, position_ms: i64| {
-            serde_json::json!({
-                "track_ids": track_ids,
-                "current_index": 0,
-                "position_ms": position_ms,
-                "client_id": client_id,
-                "seq": seq,
+    async fn seed_queue(env: &Env, queue: QueueData) {
+        env.state
+            .subsonic_users
+            .update("music:alice-id", |data| {
+                data.play_queue = queue;
+                Ok(())
             })
-        };
+            .await
+            .expect("seed queue");
+    }
 
-        // mount-a saves seq 2; the stored queue and stamp follow.
-        let (status, _) = call_jwt(
+    fn stored_tracks(data: &UserStateData) -> Vec<String> {
+        data.play_queue.entries.iter().map(|entry| entry.track_id.clone()).collect()
+    }
+
+    fn stored_entry_ids(data: &UserStateData) -> Vec<u64> {
+        data.play_queue.entries.iter().map(|entry| entry.entry_id).collect()
+    }
+
+    #[tokio::test]
+    async fn queue_ops_are_atomic_and_position_writes_never_bump_the_revision() {
+        let env = setup_env().await;
+        let ids = &env.ids;
+        seed_queue(&env, queue_of(&[ids.alpha.clone(), ids.zulu.clone()], Some(1), 100, 3)).await;
+
+        let (status, body) = call_jwt(
             &env.state,
             &env.alice,
-            "PUT",
-            "/api/v1/me/music/queue",
-            Some(stamped("mount-a", 2, vec![ids.alpha.clone()], 1000)),
+            "POST",
+            "/api/v1/me/music/queue/ops",
+            Some(serde_json::json!({ "ops": [
+                    { "op": "append", "track_ids": [ids.alpha] },
+                    { "op": "move", "entry_id": 99, "after": null }
+                ] })),
         )
         .await;
-        assert_eq!(status, StatusCode::OK, "the first stamped save lands");
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(body, serde_json::json!({ "error": "queue_superseded" }), "the rejection body is exact");
+        let data = env.state.subsonic_users.snapshot("music:alice-id").await.expect("snapshot");
+        assert_eq!(stored_tracks(&data), vec![ids.alpha.clone(), ids.zulu.clone()], "one bad op applies nothing");
+        assert_eq!(stored_entry_ids(&data), vec![1, 2]);
+        assert_eq!(data.play_queue.revision, 3);
+        assert_eq!(data.play_queue.position_ms, 100);
+        assert_eq!(data.play_queue.current_entry_id, Some(1));
 
-        // The timed-out seq 1 save lands late and must not win.
+        let (status, body) = call_jwt(
+            &env.state,
+            &env.alice,
+            "POST",
+            "/api/v1/me/music/queue/ops",
+            Some(serde_json::json!({ "ops": [{ "op": "append", "track_ids": [ids.other] }] })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+        assert_eq!(body, serde_json::json!({ "error": "not_found" }));
+        let data = env.state.subsonic_users.snapshot("music:alice-id").await.expect("snapshot");
+        assert_eq!(
+            stored_tracks(&data),
+            vec![ids.alpha.clone(), ids.zulu.clone()],
+            "the rejected append stored nothing"
+        );
+
         let (status, body) = call_jwt(
             &env.state,
             &env.alice,
             "PUT",
-            "/api/v1/me/music/queue",
-            Some(stamped("mount-a", 1, vec![ids.alpha.clone(), ids.zulu.clone()], 9000)),
+            "/api/v1/me/music/queue/position",
+            Some(serde_json::json!({ "revision": 2, "entry_id": 1, "position_ms": 5 })),
         )
         .await;
-        assert_eq!(status, StatusCode::CONFLICT, "a stale sequence is rejected: {body}");
-        assert_eq!(body, serde_json::json!({ "error": "queue_superseded" }), "the rejection body is exact");
-        let (status, queue) = get(&env.state, &env.alice, "/api/v1/me/music/queue").await;
-        assert_eq!(status, StatusCode::OK, "{queue}");
-        assert_eq!(item_ids(&serde_json::json!({ "items": queue["tracks"] })), vec![ids.alpha.clone()]);
-        assert_eq!(queue["position_ms"], 1000, "the rejected save stored nothing");
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(body, serde_json::json!({ "error": "queue_superseded" }), "a stale position body is exact");
 
-        // The same sequence again is stale too: only advancing saves land.
-        let (status, _) = call_jwt(
+        let (status, body) = call_jwt(
             &env.state,
             &env.alice,
             "PUT",
-            "/api/v1/me/music/queue",
-            Some(stamped("mount-a", 2, vec![ids.zulu.clone()], 2000)),
+            "/api/v1/me/music/queue/position",
+            Some(serde_json::json!({ "revision": 3, "entry_id": 99, "position_ms": 5 })),
         )
         .await;
-        assert_eq!(status, StatusCode::CONFLICT, "an equal sequence does not advance");
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(body, serde_json::json!({ "error": "queue_superseded" }), "an unknown entry body is exact");
 
-        // Another mount starts its own sequence from one.
-        let (status, _) = call_jwt(
+        let (status, body) = call_jwt(
             &env.state,
             &env.alice,
             "PUT",
-            "/api/v1/me/music/queue",
-            Some(stamped("mount-b", 1, vec![ids.zulu.clone()], 3000)),
+            "/api/v1/me/music/queue/position",
+            Some(serde_json::json!({ "revision": 3, "entry_id": 2, "position_ms": 42000 })),
         )
         .await;
-        assert_eq!(status, StatusCode::OK, "another client is not bound by mount-a sequences");
-        let stored = env.state.subsonic_users.snapshot("music:alice-id").await.expect("snapshot");
-        assert_eq!(
-            stored.play_queue.client_seqs,
-            vec![("mount-a".to_string(), 2), ("mount-b".to_string(), 1)],
-            "every client keeps its last accepted sequence"
-        );
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body, serde_json::json!({ "revision": 3, "entry_id": 2, "position_ms": 42000 }));
+        let data = env.state.subsonic_users.snapshot("music:alice-id").await.expect("snapshot");
+        assert_eq!(data.play_queue.revision, 3, "a position write never bumps the revision");
+        assert_eq!(data.play_queue.current_entry_id, Some(2));
+        assert_eq!(data.play_queue.position_ms, 42000);
 
-        // A save without the stamp fields keeps the plain behavior
-        // and leaves the stored stamp untouched.
-        let (status, _) = call_jwt(
+        let (status, body) = call_jwt(
             &env.state,
             &env.alice,
-            "PUT",
-            "/api/v1/me/music/queue",
-            Some(serde_json::json!({ "track_ids": [ids.alpha.clone(), ids.zulu.clone()], "current_index": 1, "position_ms": 4000 })),
+            "POST",
+            "/api/v1/me/music/queue/ops",
+            Some(
+                serde_json::json!({ "revision": 2, "ops": [{ "op": "set_current", "entry_id": 1, "position_ms": 0 }] }),
+            ),
         )
         .await;
-        assert_eq!(status, StatusCode::OK, "an unstamped save lands like before");
-        let stored = env.state.subsonic_users.snapshot("music:alice-id").await.expect("snapshot");
-        assert_eq!(
-            stored.play_queue.client_seqs,
-            vec![("mount-a".to_string(), 2), ("mount-b".to_string(), 1)],
-            "an unstamped save keeps every client sequence"
-        );
-        assert_eq!(stored.play_queue.entries, vec![ids.alpha.clone(), ids.zulu.clone()]);
-        let (status, _) = call_jwt(
-            &env.state,
-            &env.alice,
-            "PUT",
-            "/api/v1/me/music/queue",
-            Some(stamped("mount-b", 1, vec![ids.alpha.clone()], 5000)),
-        )
-        .await;
-        assert_eq!(status, StatusCode::CONFLICT, "mount-b still owes an advancing sequence");
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(body, serde_json::json!({ "error": "queue_superseded" }), "a stale set_current body is exact");
+        let data = env.state.subsonic_users.snapshot("music:alice-id").await.expect("snapshot");
+        assert_eq!(data.play_queue.position_ms, 42000, "the rejected set_current stored nothing");
+        assert_eq!(data.play_queue.current_entry_id, Some(2));
     }
 
     #[tokio::test]
-    async fn queue_put_keeps_each_clients_sequence_across_other_clients() {
+    async fn queue_edits_leave_hidden_entries_until_clear_or_play() {
         let env = setup_env().await;
         let ids = &env.ids;
-        let stamped = |client_id: &str, seq: u64, track_ids: Vec<String>, position_ms: i64| {
-            serde_json::json!({
-                "track_ids": track_ids,
-                "current_index": 0,
-                "position_ms": position_ms,
-                "client_id": client_id,
-                "seq": seq,
-            })
-        };
-        let put = |client_id: String, seq: u64, track_ids: Vec<String>, position_ms: i64| {
-            let state = Arc::clone(&env.state);
-            let alice = env.alice.clone();
-            async move {
-                call_jwt(
-                    &state,
-                    &alice,
-                    "PUT",
-                    "/api/v1/me/music/queue",
-                    Some(stamped(&client_id, seq, track_ids, position_ms)),
-                )
-                .await
-            }
-        };
+        let seed = || queue_of(&[ids.alpha.clone(), ids.other.clone(), ids.zulu.clone()], Some(3), 500, 4);
+        seed_queue(&env, seed()).await;
 
-        // mount-a at seq 2, then mount-b at seq 1: mount-a's late
-        // seq 1 save stays stale even though mount-b saved last.
-        let (status, _) = put("mount-a".to_string(), 2, vec![ids.alpha.clone()], 1000).await;
-        assert_eq!(status, StatusCode::OK, "mount-a seq 2 lands");
-        let (status, _) = put("mount-b".to_string(), 1, vec![ids.zulu.clone()], 2000).await;
-        assert_eq!(status, StatusCode::OK, "mount-b seq 1 lands");
-        let (status, body) = put("mount-a".to_string(), 1, vec![ids.alpha.clone(), ids.zulu.clone()], 9000).await;
-        assert_eq!(status, StatusCode::CONFLICT, "late mount-a seq 1 is stale: {body}");
-        assert_eq!(body, serde_json::json!({ "error": "queue_superseded" }), "the rejection body is exact");
-        let (status, _) = put("mount-a".to_string(), 3, vec![ids.alpha.clone()], 3000).await;
-        assert_eq!(status, StatusCode::OK, "mount-a seq 3 advances and lands");
+        let (status, body) = call_jwt(
+            &env.state,
+            &env.alice,
+            "POST",
+            "/api/v1/me/music/queue/ops",
+            Some(serde_json::json!({ "ops": [{ "op": "append", "track_ids": [ids.middle] }] })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body, serde_json::json!({ "revision": 5, "created_entry_ids": [4] }));
+        let data = env.state.subsonic_users.snapshot("music:alice-id").await.expect("snapshot");
+        assert_eq!(
+            stored_tracks(&data),
+            vec![ids.alpha.clone(), ids.other.clone(), ids.zulu.clone(), ids.middle.clone()],
+            "the hidden entry keeps its slot and id"
+        );
+        assert_eq!(stored_entry_ids(&data), vec![1, 2, 3, 4]);
 
-        // An unstamped save lands and keeps every client sequence.
+        let (status, body) = call_jwt(
+            &env.state,
+            &env.alice,
+            "POST",
+            "/api/v1/me/music/queue/ops",
+            Some(serde_json::json!({ "ops": [{ "op": "remove", "entry_ids": [1] }] })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let data = env.state.subsonic_users.snapshot("music:alice-id").await.expect("snapshot");
+        assert_eq!(stored_tracks(&data), vec![ids.other.clone(), ids.zulu.clone(), ids.middle.clone()]);
+        assert_eq!(stored_entry_ids(&data), vec![2, 3, 4], "removing a visible entry leaves the hidden one untouched");
+
         let (status, _) = call_jwt(
             &env.state,
             &env.alice,
-            "PUT",
-            "/api/v1/me/music/queue",
-            Some(serde_json::json!({ "track_ids": [ids.zulu.clone()], "current_index": 0, "position_ms": 4000 })),
+            "POST",
+            "/api/v1/me/music/queue/ops",
+            Some(serde_json::json!({ "ops": [{ "op": "move", "entry_id": 4, "after": 2 }] })),
         )
         .await;
-        assert_eq!(status, StatusCode::OK, "an unstamped save lands");
-        let (status, _) = put("mount-b".to_string(), 1, vec![ids.alpha.clone()], 5000).await;
-        assert_eq!(status, StatusCode::CONFLICT, "mount-b seq 1 stays stale after the unstamped save");
-        let (status, _) = put("mount-a".to_string(), 3, vec![ids.alpha.clone()], 6000).await;
-        assert_eq!(status, StatusCode::CONFLICT, "mount-a seq 3 stays stale after the unstamped save");
+        assert_eq!(status, StatusCode::OK);
+        let data = env.state.subsonic_users.snapshot("music:alice-id").await.expect("snapshot");
+        assert_eq!(stored_tracks(&data), vec![ids.other.clone(), ids.middle.clone(), ids.zulu.clone()]);
+        assert_eq!(stored_entry_ids(&data), vec![2, 4, 3], "moving a visible entry leaves the hidden one untouched");
 
-        // Eight more clients fill the bounded map; the least
-        // recently written entry (mount-b) is evicted, so its next
-        // seq 1 save starts over instead of staying stale.
-        for index in 0..8 {
-            let (status, _) = put(format!("mount-c{index}"), 1, vec![ids.alpha.clone()], 7000 + index).await;
-            assert_eq!(status, StatusCode::OK, "mount-c{index} seq 1 lands");
+        let (status, _) = call_jwt(
+            &env.state,
+            &env.alice,
+            "POST",
+            "/api/v1/me/music/queue/ops",
+            Some(serde_json::json!({ "ops": [{ "op": "clear" }] })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let data = env.state.subsonic_users.snapshot("music:alice-id").await.expect("snapshot");
+        assert!(data.play_queue.entries.is_empty(), "clear drops hidden entries too");
+
+        seed_queue(&env, seed()).await;
+        let (status, body) = call_jwt(
+            &env.state,
+            &env.alice,
+            "POST",
+            "/api/v1/me/music/queue/ops",
+            Some(serde_json::json!({ "ops": [{ "op": "play", "track_ids": [ids.alpha], "start_index": 0 }] })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body, serde_json::json!({ "revision": 5, "created_entry_ids": [4] }));
+        let data = env.state.subsonic_users.snapshot("music:alice-id").await.expect("snapshot");
+        assert_eq!(stored_tracks(&data), vec![ids.alpha.clone()], "play drops hidden entries too");
+        assert_eq!(data.play_queue.current_entry_id, Some(4));
+    }
+
+    #[tokio::test]
+    async fn queue_get_pages_visible_entries_and_around_current() {
+        let env = setup_env().await;
+        let ids = &env.ids;
+        seed_queue(
+            &env,
+            queue_of(
+                &[ids.alpha.clone(), ids.other.clone(), ids.abbey_one.clone(), ids.zulu.clone(), ids.middle.clone()],
+                Some(4),
+                9000,
+                9,
+            ),
+        )
+        .await;
+        let page_ids = |page: &serde_json::Value| {
+            page["entries"]
+                .as_array()
+                .expect("entries")
+                .iter()
+                .map(|entry| entry["entry_id"].as_u64().expect("entry id"))
+                .collect::<Vec<u64>>()
+        };
+        let page_tracks = |page: &serde_json::Value| {
+            page["entries"]
+                .as_array()
+                .expect("entries")
+                .iter()
+                .map(|entry| entry["track"]["id"].as_str().expect("track id").to_string())
+                .collect::<Vec<String>>()
+        };
+
+        let (status, page) = get(&env.state, &env.alice, "/api/v1/me/music/queue?offset=0&limit=2").await;
+        assert_eq!(status, StatusCode::OK, "{page}");
+        assert_eq!(page["revision"], 9);
+        assert_eq!(page["total"], 4, "the total counts visible entries only");
+        assert_eq!(page["current_entry_id"], 4);
+        assert_eq!(page["current_index"], 2);
+        assert_eq!(page["position_ms"], 9000);
+        assert_eq!(page["offset"], 0);
+        assert_eq!(page["limit"], 2);
+        assert_eq!(page_ids(&page), vec![1, 3]);
+        assert_eq!(page_tracks(&page), vec![ids.alpha.clone(), ids.abbey_one.clone()]);
+
+        let (status, page) = get(&env.state, &env.alice, "/api/v1/me/music/queue?offset=2&limit=2").await;
+        assert_eq!(status, StatusCode::OK, "{page}");
+        assert_eq!(page_ids(&page), vec![4, 5]);
+        assert_eq!(page_tracks(&page), vec![ids.zulu.clone(), ids.middle.clone()]);
+
+        let (status, page) = get(&env.state, &env.alice, "/api/v1/me/music/queue?offset=4&limit=2").await;
+        assert_eq!(status, StatusCode::OK, "{page}");
+        assert_eq!(page["total"], 4);
+        assert_eq!(page_ids(&page), Vec::<u64>::new());
+
+        let (status, page) = get(&env.state, &env.alice, "/api/v1/me/music/queue?around=current&limit=2").await;
+        assert_eq!(status, StatusCode::OK, "{page}");
+        assert_eq!(page["offset"], 2, "the around page holds the current entry");
+        assert_eq!(page_ids(&page), vec![4, 5]);
+        assert_eq!(page["current_index"], 2);
+
+        let (status, page) = get(&env.state, &env.alice, "/api/v1/me/music/queue").await;
+        assert_eq!(status, StatusCode::OK, "{page}");
+        assert_eq!(page["limit"], 100, "the default queue limit is 100");
+        assert_eq!(page_ids(&page), vec![1, 3, 4, 5]);
+
+        let (status, body) = get(&env.state, &env.alice, "/api/v1/me/music/queue?limit=0").await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(body, serde_json::json!({ "error": "invalid_limit" }));
+        let (status, body) = get(&env.state, &env.alice, "/api/v1/me/music/queue?offset=x").await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(body, serde_json::json!({ "error": "invalid_offset" }));
+        let (status, body) = get(&env.state, &env.alice, "/api/v1/me/music/queue?around=elsewhere").await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(body, serde_json::json!({ "error": "invalid_around" }));
+    }
+
+    #[tokio::test]
+    async fn queue_ops_over_the_limit_answer_400_and_store_nothing() {
+        let env = setup_env().await;
+        let ids = &env.ids;
+        let mut queue = QueueData::default();
+        for _ in 0..5000 {
+            queue.push_entry(&ids.alpha);
         }
-        let (status, _) = put("mount-b".to_string(), 1, vec![ids.zulu.clone()], 8000).await;
-        assert_eq!(status, StatusCode::OK, "evicted mount-b starts its sequence over");
-        let (status, queue) = get(&env.state, &env.alice, "/api/v1/me/music/queue").await;
-        assert_eq!(status, StatusCode::OK, "{queue}");
-        assert_eq!(item_ids(&serde_json::json!({ "items": queue["tracks"] })), vec![ids.zulu.clone()]);
-        assert_eq!(queue["position_ms"], 8000);
-        let stored = env.state.subsonic_users.snapshot("music:alice-id").await.expect("snapshot");
+        queue.current_entry_id = Some(1);
+        queue.revision = 2;
+        seed_queue(&env, queue).await;
+
+        let (status, body) = call_jwt(
+            &env.state,
+            &env.alice,
+            "POST",
+            "/api/v1/me/music/queue/ops",
+            Some(serde_json::json!({ "ops": [{ "op": "append", "track_ids": [ids.alpha] }] })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(body, serde_json::json!({ "error": "limit" }), "the limit body is exact");
+        let data = env.state.subsonic_users.snapshot("music:alice-id").await.expect("snapshot");
+        assert_eq!(data.play_queue.entries.len(), 5000, "the rejected append stored nothing");
+        assert_eq!(data.play_queue.revision, 2);
+        assert_eq!(data.play_queue.next_entry_id, 5001);
+    }
+
+    #[tokio::test]
+    async fn queue_get_answers_the_same_page_as_cbor_on_accept() {
+        let env = setup_env().await;
+        let ids = &env.ids;
+        seed_queue(&env, queue_of(&[ids.alpha.clone(), ids.zulu.clone()], Some(2), 42, 5)).await;
+
+        let (status, json_page) = get(&env.state, &env.alice, "/api/v1/me/music/queue").await;
+        assert_eq!(status, StatusCode::OK, "{json_page}");
+        let expected: MusicQueuePageDto = serde_json::from_value(json_page.clone()).expect("json page parses");
+        assert_eq!(expected.revision, 5);
+        assert_eq!(expected.total, 2);
+        assert_eq!(expected.current_entry_id, Some(2));
+        assert_eq!(expected.current_index, Some(1));
+        assert_eq!(expected.entries.len(), 2);
+        assert_eq!(expected.entries[0].entry_id, 1);
+        assert_eq!(expected.entries[0].track.id, ids.alpha);
+        assert_eq!(expected.entries[1].entry_id, 2);
+        assert_eq!(expected.entries[1].track.id, ids.zulu);
+
+        let request = Request::builder()
+            .method("GET")
+            .uri("/api/v1/me/music/queue")
+            .header("Authorization", format!("Bearer {}", env.alice))
+            .header("Accept", "application/cbor")
+            .body(Body::empty())
+            .expect("request builds");
+        let response = router(&env.state).oneshot(request).await.expect("router answers");
+        assert_eq!(response.status(), StatusCode::OK);
         assert_eq!(
-            stored.play_queue.client_seqs,
-            vec![
-                ("mount-c1".to_string(), 1),
-                ("mount-c2".to_string(), 1),
-                ("mount-c3".to_string(), 1),
-                ("mount-c4".to_string(), 1),
-                ("mount-c5".to_string(), 1),
-                ("mount-c6".to_string(), 1),
-                ("mount-c7".to_string(), 1),
-                ("mount-b".to_string(), 1),
-            ],
-            "the map holds eight clients, least recently written first"
+            header_text(response.headers(), "content-type").as_deref(),
+            Some("application/cbor"),
+            "the CBOR accept negotiates a CBOR answer"
         );
+        let bytes = to_bytes(response.into_body(), 10_000_000).await.expect("body reads");
+        let page: MusicQueuePageDto = shared::utils::bin_deserialize(&bytes).expect("cbor page parses");
+        assert_eq!(page, expected, "CBOR and JSON carry the same page");
+    }
+
+    #[tokio::test]
+    async fn albums_list_answers_the_same_page_as_json_and_cbor_and_streams() {
+        let env = setup_env().await;
+        let ids = &env.ids;
+        let (status, headers, bytes) = get_raw(&env.state, &env.alice, "/api/v1/me/music/albums", None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(header_text(&headers, "content-type").as_deref(), Some("application/json"));
+        assert!(headers.get("content-length").is_none(), "the album page streams without a content length");
+        let json_page: MusicPageDto<MusicAlbumDto> = serde_json::from_slice(&bytes).expect("json albums parse");
+        assert_eq!(json_page.total, 3);
+        assert_eq!(json_page.seed, None);
+        assert_eq!(
+            json_page.items.iter().map(|album| album.id.clone()).collect::<Vec<_>>(),
+            vec![ids.abbey_album.clone(), ids.middle_album.clone(), ids.zoo_album.clone()]
+        );
+
+        let (status, headers, bytes) =
+            get_raw(&env.state, &env.alice, "/api/v1/me/music/albums", Some("application/cbor")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(header_text(&headers, "content-type").as_deref(), Some("application/cbor"));
+        assert!(headers.get("content-length").is_none(), "the CBOR album page streams too");
+        let cbor_page: MusicPageDto<MusicAlbumDto> = shared::utils::bin_deserialize(&bytes).expect("cbor albums parse");
+        assert_eq!(cbor_page, json_page, "CBOR and JSON carry the same album page");
+
+        let (status, _, bytes) =
+            get_raw(&env.state, &env.alice, "/api/v1/me/music/albums?sort=random&seed=42", Some("application/cbor"))
+                .await;
+        assert_eq!(status, StatusCode::OK);
+        let seeded: MusicPageDto<MusicAlbumDto> = shared::utils::bin_deserialize(&bytes).expect("seeded cbor parses");
+        assert_eq!(seeded.seed, Some(42), "the random page carries its seed on the streamed answer");
+        assert_eq!(seeded.total, 3);
+        assert_eq!(seeded.items.len(), 3);
+    }
+
+    #[tokio::test]
+    async fn songs_list_answers_the_same_page_as_json_and_cbor() {
+        let env = setup_env().await;
+        let ids = &env.ids;
+        let (status, headers, bytes) = get_raw(&env.state, &env.alice, "/api/v1/me/music/songs?sort=title", None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(header_text(&headers, "content-type").as_deref(), Some("application/json"));
+        assert!(headers.get("content-length").is_none(), "the song page streams without a content length");
+        let json_page: MusicPageDto<MusicTrackDto> = serde_json::from_slice(&bytes).expect("json songs parse");
+        assert_eq!(json_page.total, 5);
+        assert_eq!(
+            json_page.items.iter().map(|track| track.id.clone()).collect::<Vec<_>>(),
+            vec![ids.abbey_one.clone(), ids.abbey_two.clone(), ids.alpha.clone(), ids.middle.clone(), ids.zulu.clone()]
+        );
+
+        let (status, headers, bytes) =
+            get_raw(&env.state, &env.alice, "/api/v1/me/music/songs?sort=title", Some("application/cbor")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(header_text(&headers, "content-type").as_deref(), Some("application/cbor"));
+        let cbor_page: MusicPageDto<MusicTrackDto> = shared::utils::bin_deserialize(&bytes).expect("cbor songs parse");
+        assert_eq!(cbor_page, json_page, "CBOR and JSON carry the same song page");
+    }
+
+    #[tokio::test]
+    async fn search_answers_the_same_sections_as_json_and_cbor() {
+        let env = setup_env().await;
+        let ids = &env.ids;
+        let (status, headers, bytes) = get_raw(&env.state, &env.alice, "/api/v1/me/music/search?q=abbey", None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(headers.get("content-length").is_none(), "the search answer streams");
+        let json_search: MusicSearchDto = serde_json::from_slice(&bytes).expect("json search parses");
+        assert_eq!(json_search.songs_total, 2);
+        assert_eq!(json_search.albums_total, 1);
+        assert_eq!(json_search.artists_total, 0);
+        assert_eq!(
+            json_search.songs.iter().map(|track| track.id.clone()).collect::<Vec<_>>(),
+            vec![ids.abbey_one.clone(), ids.abbey_two.clone()]
+        );
+
+        let (status, headers, bytes) =
+            get_raw(&env.state, &env.alice, "/api/v1/me/music/search?q=abbey", Some("application/cbor")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(header_text(&headers, "content-type").as_deref(), Some("application/cbor"));
+        let cbor_search: MusicSearchDto = shared::utils::bin_deserialize(&bytes).expect("cbor search parses");
+        assert_eq!(cbor_search, json_search, "CBOR and JSON carry the same search sections");
+    }
+
+    #[tokio::test]
+    async fn playlist_detail_pages_its_tracks_and_answers_cbor() {
+        let env = setup_env().await;
+        let ids = &env.ids;
+        let (status, created) = call_jwt(
+            &env.state,
+            &env.alice,
+            "POST",
+            "/api/v1/me/music/playlists",
+            Some(serde_json::json!({ "name": "Paged", "track_ids": [ids.alpha, ids.zulu, ids.middle] })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{created}");
+        let playlist_id = created["id"].as_str().expect("created playlist id").to_string();
+        assert_eq!(created["tracks"].as_array().expect("created tracks").len(), 3);
+
+        let uri = format!("/api/v1/me/music/playlists/{playlist_id}?offset=1&limit=1");
+        let (status, headers, bytes) = get_raw(&env.state, &env.alice, &uri, None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(headers.get("content-length").is_none(), "the playlist detail streams");
+        let json_detail: MusicPlaylistDetailDto = serde_json::from_slice(&bytes).expect("json detail parses");
+        assert_eq!(json_detail.playlist.id, playlist_id);
+        assert_eq!(json_detail.playlist.song_count, 3, "the count covers the whole playlist, not the page");
+        assert_eq!(
+            json_detail.tracks.iter().map(|track| track.id.clone()).collect::<Vec<_>>(),
+            vec![ids.zulu.clone()],
+            "offset 1 with limit 1 holds the second visible track"
+        );
+
+        let (status, headers, bytes) = get_raw(&env.state, &env.alice, &uri, Some("application/cbor")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(header_text(&headers, "content-type").as_deref(), Some("application/cbor"));
+        let cbor_detail: MusicPlaylistDetailDto = shared::utils::bin_deserialize(&bytes).expect("cbor detail parses");
+        assert_eq!(cbor_detail, json_detail, "CBOR and JSON carry the same playlist detail");
+
+        let (status, body) = get(&env.state, &env.alice, &format!("/api/v1/me/music/playlists/{playlist_id}")).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["tracks"].as_array().expect("tracks").len(), 3, "no paging params keep every track");
+        let (status, body) =
+            get(&env.state, &env.alice, &format!("/api/v1/me/music/playlists/{playlist_id}?limit=0")).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body, serde_json::json!({ "error": "invalid_limit" }));
+    }
+
+    #[tokio::test]
+    async fn queue_remove_after_and_shuffle_after_reach_entries_outside_one_window() {
+        let env = setup_env().await;
+        let ids = &env.ids;
+        let big_queue = || {
+            let mut queue = QueueData::default();
+            for _ in 0..5_000 {
+                queue.push_entry(&ids.alpha);
+            }
+            queue.current_entry_id = Some(1);
+            queue.revision = 2;
+            queue
+        };
+        let snapshot = |env: &Env| {
+            let state = env.state.clone();
+            async move { state.subsonic_users.snapshot("music:alice-id").await.expect("snapshot") }
+        };
+
+        seed_queue(&env, big_queue()).await;
+        let (status, body) = call_jwt(
+            &env.state,
+            &env.alice,
+            "POST",
+            "/api/v1/me/music/queue/ops",
+            Some(serde_json::json!({ "ops": [{ "op": "remove_after", "entry_id": 2500 }] })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body, serde_json::json!({ "revision": 3, "created_entry_ids": [] }));
+        let data = snapshot(&env).await;
+        assert_eq!(data.play_queue.entries.len(), 2500, "entries past one window page are gone too");
+        assert_eq!(data.play_queue.entries.last().expect("last entry").entry_id, 2500);
+        assert_eq!(data.play_queue.revision, 3);
+
+        seed_queue(&env, big_queue()).await;
+        let (status, body) = call_jwt(
+            &env.state,
+            &env.alice,
+            "POST",
+            "/api/v1/me/music/queue/ops",
+            Some(serde_json::json!({ "ops": [{ "op": "shuffle_after", "entry_id": 4990, "seed": 7 }] })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let data = snapshot(&env).await;
+        assert_eq!(data.play_queue.entries.len(), 5000);
+        assert_eq!(data.play_queue.entries[4989].entry_id, 4990, "the prefix before the anchor keeps its order");
+        assert_eq!(
+            data.play_queue.entries[4990..].iter().map(|entry| entry.entry_id).collect::<Vec<_>>(),
+            vec![4993, 4996, 4994, 4991, 4995, 4997, 4998, 4992, 5000, 4999],
+            "seed 7 shuffles the last ten entries into this exact order"
+        );
+        assert!(
+            data.play_queue.entries.windows(2).all(|pair| pair[0].order < pair[1].order),
+            "order keys stay ascending after the batch rewrite"
+        );
+
+        let (status, body) = call_jwt(
+            &env.state,
+            &env.alice,
+            "POST",
+            "/api/v1/me/music/queue/ops",
+            Some(serde_json::json!({ "ops": [{ "op": "remove_after", "entry_id": 9999 }] })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(body, serde_json::json!({ "error": "queue_superseded" }));
+        assert_eq!(snapshot(&env).await.play_queue.entries.len(), 5000, "the rejected edit stored nothing");
     }
 
     /// Fetcher double answering one canned embed result and recording

@@ -1,4 +1,5 @@
-use shared::model::{MusicQueueDto, MusicQueueResponseDto, MusicTrackDto};
+use shared::model::{MusicQueueOp, MusicQueuePageDto, MusicTrackDto};
+use std::collections::{HashMap, HashSet};
 
 /// Seconds of playback after which a play counts as a scrobble.
 pub const SCROBBLE_MAX_SECS: u64 = 240;
@@ -61,46 +62,6 @@ impl HeardTracker {
 
     #[must_use]
     pub fn heard_secs(&self) -> f64 { self.heard_secs }
-}
-
-/// Serializes queue writes: one PUT in flight at a time, and the
-/// newest snapshot taken while it runs replaces any older pending
-/// one. The server applies writes in arrival order only, so a slow
-/// older write must never land after a newer one.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct QueueSyncGate {
-    in_flight: bool,
-    pending: Option<MusicQueueDto>,
-}
-
-impl QueueSyncGate {
-    pub fn new() -> Self { Self::default() }
-
-    /// Takes a snapshot for sending. Returns it when no write runs
-    /// yet; otherwise stores it as the pending snapshot (replacing
-    /// an older pending one) and returns none.
-    pub fn try_start(&mut self, snapshot: MusicQueueDto) -> Option<MusicQueueDto> {
-        if self.in_flight {
-            self.pending = Some(snapshot);
-            None
-        } else {
-            self.in_flight = true;
-            Some(snapshot)
-        }
-    }
-
-    /// Marks the running write settled and returns the pending
-    /// snapshot to send next, if any. The gate stays in flight
-    /// while a pending snapshot takes over.
-    pub fn finish(&mut self) -> Option<MusicQueueDto> {
-        let next = self.pending.take();
-        self.in_flight = next.is_some();
-        next
-    }
-
-    #[cfg(test)]
-    #[must_use]
-    pub fn is_in_flight(&self) -> bool { self.in_flight }
 }
 
 /// The scrobble threshold of one track: half of its duration, capped
@@ -266,25 +227,35 @@ impl RestoreGuard {
     pub fn is_in_flight(&self) -> bool { self.in_flight.is_some() }
 }
 
-/// The latest queue snapshot waiting for its debounced server write.
-/// A new snapshot replaces the pending one and restarts the delay,
-/// so a burst of queue changes produces one write.
+/// One debounced position save: the entry that is current and
+/// the position inside it, in milliseconds. The entry travels
+/// as its mount-local key and resolves to a server entry id at
+/// send time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PositionSave {
+    pub local_key: u64,
+    pub position_ms: i64,
+}
+
+/// The latest position save waiting for its debounced server
+/// write. A new save replaces the pending one and restarts the
+/// delay, so a burst of seeks produces one write.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct QueueSyncDebouncer {
-    pending: Option<MusicQueueDto>,
+pub struct PositionSyncDebouncer {
+    pending: Option<PositionSave>,
     due_at_ms: i64,
 }
 
-impl QueueSyncDebouncer {
+impl PositionSyncDebouncer {
     pub fn new() -> Self { Self::default() }
 
-    pub fn schedule(&mut self, snapshot: MusicQueueDto, now_ms: i64) {
-        self.pending = Some(snapshot);
+    pub fn schedule(&mut self, save: PositionSave, now_ms: i64) {
+        self.pending = Some(save);
         self.due_at_ms = now_ms.saturating_add(QUEUE_SYNC_DEBOUNCE_MS);
     }
 
-    /// Takes the pending snapshot once its delay has passed.
-    pub fn take_due(&mut self, now_ms: i64) -> Option<MusicQueueDto> {
+    /// Takes the pending save once its delay has passed.
+    pub fn take_due(&mut self, now_ms: i64) -> Option<PositionSave> {
         if self.pending.is_some() && now_ms >= self.due_at_ms {
             self.pending.take()
         } else {
@@ -293,7 +264,7 @@ impl QueueSyncDebouncer {
     }
 
     #[must_use]
-    pub fn pending(&self) -> Option<&MusicQueueDto> { self.pending.as_ref() }
+    pub fn pending(&self) -> Option<&PositionSave> { self.pending.as_ref() }
 
     #[must_use]
     pub fn due_at_ms(&self) -> i64 { self.due_at_ms }
@@ -386,43 +357,165 @@ pub fn format_track_time(secs: f64) -> String {
     }
 }
 
-/// The play queue of the music player: the track list, the current
-/// position in it and the shuffle flag. Playback itself lives in
-/// the engine; this type only holds the list logic.
+/// Entries kept on each side of the current entry. The player
+/// window holds the current page plus one page on either side
+/// and loads more pages on scroll.
+pub const QUEUE_WINDOW_PAGE: usize = 100;
+
+/// Entries from a loaded window edge at which the next page
+/// prefetches, so playback never runs out of loaded entries.
+pub const WINDOW_EDGE_PREFETCH: usize = 10;
+
+/// One window page to load because the current entry runs close
+/// to a loaded edge. The value is the page offset to fetch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowFetch {
+    NextPage(usize),
+    PreviousPage(usize),
+}
+
+/// One entry of the player window: the server entry id (zero
+/// while its creating edit is unacknowledged), a mount-local
+/// key that never changes, and the track itself.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QueuedTrack {
+    pub entry_id: u64,
+    pub local_key: u64,
+    pub track: MusicTrackDto,
+}
+
+/// One queued server edit, resolved to entry ids at send time.
+/// Edits name entries by their mount-local keys: by the time an
+/// edit that names a fresh entry sends, the edit that created
+/// it has landed and its entry id is known.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PendingEdit {
+    Append { local_keys: Vec<u64>, track_ids: Vec<String> },
+    InsertAfter { after_local_key: Option<u64>, local_keys: Vec<u64>, track_ids: Vec<String> },
+    Remove { local_keys: Vec<u64> },
+    Move { local_key: u64, after_local_key: Option<u64> },
+    Play { local_keys: Vec<u64>, track_ids: Vec<String>, start_index: usize },
+    RemoveAfter { after_local_key: Option<u64> },
+    ShuffleAfter { after_local_key: Option<u64>, seed: u64 },
+}
+
+impl PendingEdit {
+    /// The mount-local keys this edit creates entries for, in
+    /// creation order. Empty for edits that create nothing.
+    #[must_use]
+    pub fn created_local_keys(&self) -> &[u64] {
+        match self {
+            Self::Append { local_keys, .. } => local_keys,
+            Self::InsertAfter { local_keys, .. } => local_keys,
+            Self::Play { local_keys, .. } => local_keys,
+            Self::Remove { .. } | Self::Move { .. } | Self::RemoveAfter { .. } | Self::ShuffleAfter { .. } => &[],
+        }
+    }
+
+    /// Every mount-local key this edit names, anchors included.
+    #[must_use]
+    pub fn referenced_local_keys(&self) -> Vec<u64> {
+        let mut keys = self.created_local_keys().to_vec();
+        match self {
+            Self::InsertAfter { after_local_key: Some(key), .. } => keys.push(*key),
+            Self::Move { local_key, after_local_key } => {
+                keys.push(*local_key);
+                if let Some(key) = after_local_key {
+                    keys.push(*key);
+                }
+            }
+            Self::Remove { local_keys } => keys.extend(local_keys.iter().copied()),
+            Self::RemoveAfter { after_local_key } | Self::ShuffleAfter { after_local_key, .. } => {
+                if let Some(key) = after_local_key {
+                    keys.push(*key);
+                }
+            }
+            _ => {}
+        }
+        keys
+    }
+}
+
+/// The windowed play queue of the music player. Only a window
+/// of entries around the current one lives here; each entry
+/// knows its visible position (`window_offset` plus its index)
+/// and the server total, revision and current index ride along
+/// from the last page or edit answer. Local edits apply at once
+/// and queue their server edit in `pending_edits`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct MusicQueue {
-    tracks: Vec<MusicTrackDto>,
-    current_index: Option<usize>,
+    entries: Vec<QueuedTrack>,
+    window_offset: usize,
+    total: usize,
+    current_local_key: Option<u64>,
+    server_revision: Option<u64>,
     shuffle: bool,
+    pending_edits: Vec<PendingEdit>,
+    resolved_ids: HashMap<u64, u64>,
+    next_local_key: u64,
 }
 
 impl MusicQueue {
     pub fn new() -> Self { Self::default() }
 
-    /// Builds the queue from the saved queue response. The server
-    /// already dropped invisible tracks and remapped the current
-    /// index onto them; a missing index keeps the first track
-    /// current, an out-of-range index clamps to the last track, and
-    /// an empty response stays currentless.
-    pub fn restore(saved: &MusicQueueResponseDto) -> Self {
-        let tracks = saved.tracks.clone();
-        let current_index =
-            if tracks.is_empty() { None } else { Some(saved.current_index.unwrap_or(0).min(tracks.len() - 1)) };
-        Self { tracks, current_index, shuffle: false }
+    /// Builds the queue window from one saved page.
+    #[must_use]
+    pub fn restore_window(page: &MusicQueuePageDto) -> Self {
+        let mut queue = Self::default();
+        queue.merge_page(page);
+        queue
     }
 
     #[must_use]
-    pub fn tracks(&self) -> &[MusicTrackDto] { &self.tracks }
+    pub fn entries(&self) -> &[QueuedTrack] { &self.entries }
+
+    /// The window tracks in queue order, for snapshots.
+    #[must_use]
+    pub fn tracks_list(&self) -> Vec<MusicTrackDto> { self.entries.iter().map(|entry| entry.track.clone()).collect() }
 
     #[must_use]
-    pub fn is_empty(&self) -> bool { self.tracks.is_empty() }
+    pub fn is_empty(&self) -> bool { self.entries.is_empty() }
 
     #[must_use]
-    pub fn current_index(&self) -> Option<usize> { self.current_index }
+    pub fn total(&self) -> usize { self.total }
+
+    #[must_use]
+    pub fn window_offset(&self) -> usize { self.window_offset }
+
+    #[must_use]
+    pub fn server_revision(&self) -> Option<u64> { self.server_revision }
+
+    pub fn set_server_revision(&mut self, revision: u64) { self.server_revision = Some(revision); }
+
+    #[must_use]
+    pub fn current_local_key(&self) -> Option<u64> { self.current_local_key }
+
+    #[must_use]
+    pub fn current_index(&self) -> Option<usize> {
+        self.entries.iter().position(|entry| Some(entry.local_key) == self.current_local_key)
+    }
 
     #[must_use]
     pub fn current_track(&self) -> Option<&MusicTrackDto> {
-        self.current_index.and_then(|index| self.tracks.get(index))
+        self.current_index().map(|index| &self.entries[index].track)
+    }
+
+    /// The server entry id of one mount-local key, once its
+    /// creating edit has landed.
+    #[must_use]
+    pub fn entry_id_for_local_key(&self, local_key: u64) -> Option<u64> {
+        self.resolved_ids
+            .get(&local_key)
+            .copied()
+            .or_else(|| self.entries.iter().find(|entry| entry.local_key == local_key).map(|entry| entry.entry_id))
+            .filter(|entry_id| *entry_id > 0)
+    }
+
+    /// The server entry id of the current entry, once known.
+    #[must_use]
+    #[allow(dead_code)]
+    pub fn current_entry_id(&self) -> Option<u64> {
+        self.current_local_key.and_then(|key| self.entry_id_for_local_key(key))
     }
 
     #[must_use]
@@ -430,46 +523,65 @@ impl MusicQueue {
 
     pub fn set_shuffle(&mut self, shuffle: bool) { self.shuffle = shuffle; }
 
-    /// Replaces the queue and starts at `start_index`, clamped to
-    /// the last track of a shorter list. A list over the server cap
-    /// is rejected whole and leaves the queue unchanged.
+    fn fresh_local_key(&mut self) -> u64 {
+        self.next_local_key = self.next_local_key.wrapping_add(1);
+        if self.next_local_key == 0 {
+            1
+        } else {
+            self.next_local_key
+        }
+    }
+
+    /// Replaces the window with a fresh queue starting at
+    /// `start_index`, clamped to the last track of a shorter
+    /// list. A list over the server cap is rejected whole and
+    /// leaves the queue unchanged.
     pub fn play_now(&mut self, tracks: Vec<MusicTrackDto>, start_index: usize) -> Option<usize> {
         if tracks.len() > MAX_QUEUE_ENTRIES {
             return None;
         }
-        self.tracks = tracks;
-        self.shuffle = false;
-        self.current_index = (!self.tracks.is_empty()).then(|| start_index.min(self.tracks.len() - 1));
-        self.current_index
-    }
-
-    /// Replaces the track list and keeps the current position,
-    /// clamped to the new list. Returns false and leaves the queue
-    /// unchanged when the list exceeds the server cap.
-    #[allow(dead_code)]
-    pub fn replace_queue(&mut self, tracks: Vec<MusicTrackDto>) -> bool {
-        if tracks.len() > MAX_QUEUE_ENTRIES {
-            return false;
+        let mut entries: Vec<QueuedTrack> = Vec::with_capacity(tracks.len());
+        let mut local_keys: Vec<u64> = Vec::with_capacity(tracks.len());
+        let mut track_ids: Vec<String> = Vec::with_capacity(tracks.len());
+        for track in tracks {
+            let local_key = self.fresh_local_key();
+            local_keys.push(local_key);
+            track_ids.push(track.id.clone());
+            entries.push(QueuedTrack { entry_id: 0, local_key, track });
         }
-        self.tracks = tracks;
+        let start = if entries.is_empty() { 0 } else { start_index.min(entries.len() - 1) };
+        self.entries = entries;
+        self.window_offset = 0;
+        self.total = track_ids.len();
         self.shuffle = false;
-        self.current_index = match self.current_index {
-            Some(index) if !self.tracks.is_empty() => Some(index.min(self.tracks.len() - 1)),
-            _ => (!self.tracks.is_empty()).then_some(0),
-        };
-        true
+        self.current_local_key = if self.entries.is_empty() { None } else { Some(local_keys[start]) };
+        self.pending_edits.push(PendingEdit::Play { local_keys, track_ids, start_index: start });
+        self.current_index()
     }
 
     /// Appends a track at the end of the queue. Returns none and
     /// leaves the queue unchanged at the server cap.
     pub fn add_to_queue(&mut self, track: MusicTrackDto) -> Option<usize> {
-        if self.tracks.len() >= MAX_QUEUE_ENTRIES {
+        if self.total >= MAX_QUEUE_ENTRIES {
             return None;
         }
-        self.tracks.push(track);
-        let index = self.tracks.len() - 1;
-        if self.current_index.is_none() {
-            self.current_index = Some(0);
+        let was_empty = self.total == 0;
+        let local_key = self.fresh_local_key();
+        let track_id = track.id.clone();
+        let index = self.entries.len();
+        self.entries.push(QueuedTrack { entry_id: 0, local_key, track });
+        self.total += 1;
+        if self.current_local_key.is_none() {
+            self.current_local_key = Some(local_key);
+        }
+        if was_empty {
+            self.pending_edits.push(PendingEdit::Play {
+                local_keys: vec![local_key],
+                track_ids: vec![track_id],
+                start_index: 0,
+            });
+        } else {
+            self.pending_edits.push(PendingEdit::Append { local_keys: vec![local_key], track_ids: vec![track_id] });
         }
         Some(index)
     }
@@ -478,150 +590,373 @@ impl MusicQueue {
     /// next. An empty queue starts with the inserted track.
     /// Returns none and leaves the queue unchanged at the server cap.
     pub fn play_next(&mut self, track: MusicTrackDto) -> Option<usize> {
-        if self.tracks.len() >= MAX_QUEUE_ENTRIES {
+        if self.total >= MAX_QUEUE_ENTRIES {
             return None;
         }
-        if self.tracks.is_empty() {
-            self.tracks.push(track);
-            self.current_index = Some(0);
-            return Some(0);
+        let was_empty = self.total == 0;
+        let local_key = self.fresh_local_key();
+        let track_id = track.id.clone();
+        let at = self.current_index().map_or(0, |index| index + 1).min(self.entries.len());
+        let after_local_key = if at == 0 { None } else { self.current_local_key };
+        self.entries.insert(at, QueuedTrack { entry_id: 0, local_key, track });
+        self.total += 1;
+        if self.current_local_key.is_none() {
+            self.current_local_key = Some(local_key);
         }
-        let at = self.current_index.map_or(0, |index| index + 1).min(self.tracks.len());
-        self.tracks.insert(at, track);
-        if self.current_index.is_none() {
-            self.current_index = Some(0);
+        if was_empty {
+            self.pending_edits.push(PendingEdit::Play {
+                local_keys: vec![local_key],
+                track_ids: vec![track_id],
+                start_index: 0,
+            });
+        } else {
+            self.pending_edits.push(PendingEdit::InsertAfter {
+                after_local_key,
+                local_keys: vec![local_key],
+                track_ids: vec![track_id],
+            });
         }
         Some(at)
     }
 
-    /// Moves a track and lets the current index follow its track.
+    /// Moves a track and lets the current key follow its entry.
     /// Out of range positions leave the queue unchanged.
     pub fn move_track(&mut self, from: usize, to: usize) -> bool {
-        if from == to || from >= self.tracks.len() || to >= self.tracks.len() {
+        if from == to || from >= self.entries.len() || to >= self.entries.len() {
             return false;
         }
-        let track = self.tracks.remove(from);
-        self.tracks.insert(to, track);
-        if let Some(current) = self.current_index {
-            self.current_index = Some(match current {
-                value if value == from => to,
-                value if from < value && value <= to => value - 1,
-                value if to <= value && value < from => value + 1,
-                value => value,
-            });
-        }
+        let entry = self.entries.remove(from);
+        self.entries.insert(to, entry);
+        let after_local_key = (to > 0).then(|| self.entries[to - 1].local_key);
+        self.pending_edits.push(PendingEdit::Move { local_key: self.entries[to].local_key, after_local_key });
         true
     }
 
     /// Removes one track. Removing the current track makes the
-    /// next one current, or the previous one at the end; removing
-    /// an earlier track shifts the current index down with its
-    /// track. An empty queue ends currentless.
+    /// next one current, or the previous one at the end; an
+    /// empty window ends currentless.
     pub fn remove_at(&mut self, index: usize) -> Option<MusicTrackDto> {
-        if index >= self.tracks.len() {
-            return None;
+        let entry = self.entries.get(index)?.clone();
+        let was_current = self.current_local_key == Some(entry.local_key);
+        self.entries.remove(index);
+        self.total = self.total.saturating_sub(1);
+        self.pending_edits.push(PendingEdit::Remove { local_keys: vec![entry.local_key] });
+        if was_current {
+            self.current_local_key =
+                self.entries.get(index).or_else(|| self.entries.last()).map(|entry| entry.local_key);
         }
-        let removed = self.tracks.remove(index);
-        self.current_index = match self.current_index {
-            Some(_current) if self.tracks.is_empty() => None,
-            Some(current) if current == index => Some(index.min(self.tracks.len() - 1)),
-            Some(current) if index < current => Some(current - 1),
-            Some(current) => Some(current),
-            None => (!self.tracks.is_empty()).then_some(0),
-        };
-        Some(removed)
+        Some(entry.track)
     }
 
-    /// Drops every track after the current one and returns how
-    /// many went. Everything up to and including the current
-    /// track stays.
+    /// Whether entries after the current one live outside the
+    /// window, so clearing upcoming must reach the server tail.
+    #[must_use]
+    pub fn upcoming_beyond_window(&self) -> bool { self.current_index().is_some() && self.window_end() < self.total }
+
+    /// Drops every entry after the current one and returns how
+    /// many window entries went. Everything up to and including
+    /// the current entry stays. The server edit removes the
+    /// whole tail, hidden and unloaded entries included, so the
+    /// total becomes the current entry's global position plus
+    /// one. Without a current entry only the window clears.
     pub fn clear_upcoming(&mut self) -> usize {
-        let Some(current) = self.current_index else {
-            let removed = self.tracks.len();
-            self.tracks.clear();
+        let Some(current) = self.current_index() else {
+            if self.entries.is_empty() {
+                return 0;
+            }
+            let removed_keys: Vec<u64> = self.entries.iter().map(|entry| entry.local_key).collect();
+            let removed = removed_keys.len();
+            self.entries.clear();
+            self.total = self.total.saturating_sub(removed);
+            self.pending_edits.push(PendingEdit::Remove { local_keys: removed_keys });
             return removed;
         };
-        let keep = (current + 1).min(self.tracks.len());
-        let removed = self.tracks.len() - keep;
-        self.tracks.truncate(keep);
+        let after = current + 1;
+        let beyond = self.window_end() < self.total;
+        let removed = self.entries.len() - after;
+        let anchor = self.current_local_key;
+        self.entries.truncate(after);
+        self.total = self.window_offset + self.entries.len();
+        if removed > 0 || beyond {
+            self.pending_edits.push(PendingEdit::RemoveAfter { after_local_key: anchor });
+        }
         removed
     }
 
     /// The index after the current track, without moving to it.
     #[must_use]
     pub fn next_index(&self) -> Option<usize> {
-        self.current_index.and_then(|index| self.tracks.get(index + 1).map(|_| index + 1))
+        self.current_index().and_then(|index| self.entries.get(index + 1).map(|_| index + 1))
     }
 
     /// The index before the current track, without moving to it.
     #[must_use]
     pub fn previous_index(&self) -> Option<usize> {
-        self.current_index.and_then(|index| if index > 0 { Some(index - 1) } else { None })
+        self.current_index().and_then(|index| if index > 0 { Some(index - 1) } else { None })
+    }
+
+    /// The global position just past the last loaded entry.
+    #[must_use]
+    pub fn window_end(&self) -> usize { self.window_offset + self.entries.len() }
+
+    /// The page to prefetch because the current entry sits within
+    /// `WINDOW_EDGE_PREFETCH` entries of a loaded window edge
+    /// while more entries exist on that side. The next side wins
+    /// when both edges are close. `None` keeps the window as is.
+    #[must_use]
+    pub fn edge_prefetch(&self) -> Option<WindowFetch> {
+        let current = self.current_index()?;
+        let after = self.entries.len() - 1 - current;
+        if after < WINDOW_EDGE_PREFETCH && self.window_end() < self.total {
+            return Some(WindowFetch::NextPage(self.window_end()));
+        }
+        if current < WINDOW_EDGE_PREFETCH && self.window_offset > 0 {
+            return Some(WindowFetch::PreviousPage(self.window_offset.saturating_sub(QUEUE_WINDOW_PAGE)));
+        }
+        None
+    }
+
+    /// Whether advancing runs past the loaded window while the
+    /// server queue holds more entries after it.
+    #[must_use]
+    pub fn can_advance_past_window(&self) -> bool {
+        self.current_index().is_some_and(|index| index + 1 == self.entries.len()) && self.window_end() < self.total
+    }
+
+    /// Whether retreating runs past the loaded window while
+    /// entries before it stay stored server side.
+    #[must_use]
+    pub fn can_retreat_past_window(&self) -> bool { self.current_index() == Some(0) && self.window_offset > 0 }
+
+    fn jump_to_key(&mut self, index: usize) -> Option<usize> {
+        let key = self.entries.get(index)?.local_key;
+        self.current_local_key = Some(key);
+        Some(index)
     }
 
     /// Moves to the next track. The last track stays current.
     pub fn advance_next(&mut self) -> Option<usize> {
-        self.next_index().inspect(|index| self.current_index = Some(*index))
+        let next = self.next_index()?;
+        self.jump_to_key(next)
     }
 
     /// Moves to the previous track. The first track stays current.
     pub fn retreat_previous(&mut self) -> Option<usize> {
-        self.previous_index().inspect(|index| self.current_index = Some(*index))
+        let previous = self.previous_index()?;
+        self.jump_to_key(previous)
     }
 
-    /// Jumps to a track of the queue.
-    pub fn jump_to(&mut self, index: usize) -> Option<usize> {
-        self.tracks.get(index).map(|_| index).inspect(|index| self.current_index = Some(*index))
-    }
+    /// Jumps to a track of the queue window.
+    pub fn jump_to(&mut self, index: usize) -> Option<usize> { self.jump_to_key(index) }
 
-    /// Shuffles every track except the current one, which becomes
-    /// the first track of the queue. The seed keeps shuffles of the
-    /// same queue reproducible in tests.
+    /// Shuffles the window entries after the current one; the
+    /// current entry and everything before it stay in place. The
+    /// server edit shuffles the whole tail, hidden and unloaded
+    /// entries included, and the seed keeps shuffles of the same
+    /// tail reproducible. Without a current entry the whole
+    /// window shuffles.
     pub fn shuffle_upcoming(&mut self, seed: u64) {
         self.shuffle = true;
-        let Some(current) = self.current_index.and_then(|index| self.tracks.get(index).cloned()) else {
-            shuffle_tracks(&mut self.tracks, seed);
-            return;
-        };
-        // A queue can hold one track twice; drop only the current copy.
-        let mut rest = self.tracks.clone();
-        if let Some(at) = self.current_index {
-            rest.remove(at);
+        let anchor = self.current_local_key;
+        match self.current_index() {
+            Some(current) => shuffle_tracks(&mut self.entries[current + 1..], seed),
+            None => shuffle_tracks(&mut self.entries, seed),
         }
-        shuffle_tracks(&mut rest, seed);
-        self.tracks = std::iter::once(current).chain(rest).collect();
-        self.current_index = Some(0);
+        self.pending_edits.push(PendingEdit::ShuffleAfter { after_local_key: anchor, seed });
     }
 
-    /// Sets the star flag of every copy of one track in the queue.
+    /// Sets the star flag of every copy of one track in the window.
     pub fn set_starred(&mut self, track_id: &str, starred: bool) -> bool {
         let mut changed = false;
-        for track in &mut self.tracks {
-            if track.id == track_id {
-                track.starred = starred;
+        for entry in &mut self.entries {
+            if entry.track.id == track_id {
+                entry.track.starred = starred;
                 changed = true;
             }
         }
         changed
     }
 
-    /// The saved queue shape for the server: track ids in queue
-    /// order, the current index and the position in milliseconds.
+    /// Takes the queued server edits in the order they were made.
+    pub fn drain_pending_edits(&mut self) -> Vec<PendingEdit> { std::mem::take(&mut self.pending_edits) }
+
     #[must_use]
-    pub fn to_dto(&self, position_ms: i64) -> MusicQueueDto {
-        MusicQueueDto {
-            track_ids: self.tracks.iter().map(|track| track.id.clone()).collect(),
-            current_index: self.current_index,
-            position_ms: position_ms.max(0),
-            client_id: None,
-            seq: None,
+    pub fn has_pending_edits(&self) -> bool { !self.pending_edits.is_empty() }
+
+    /// Records the server entry ids an acknowledged edit
+    /// created, by their mount-local keys.
+    pub fn apply_created_ids(&mut self, local_keys: &[u64], created_entry_ids: &[u64]) {
+        for (local_key, entry_id) in local_keys.iter().zip(created_entry_ids.iter()) {
+            self.resolved_ids.insert(*local_key, *entry_id);
+            if let Some(entry) = self.entries.iter_mut().find(|entry| entry.local_key == *local_key) {
+                entry.entry_id = *entry_id;
+            }
         }
+    }
+
+    /// Drops remembered entry ids that no live entry and no
+    /// pending edit names any more.
+    pub fn prune_resolved_ids(&mut self) {
+        let mut keep: HashSet<u64> = self.entries.iter().map(|entry| entry.local_key).collect();
+        for edit in &self.pending_edits {
+            keep.extend(edit.referenced_local_keys());
+        }
+        self.resolved_ids.retain(|local_key, _| keep.contains(local_key));
+    }
+
+    /// Merges one server page into the window. An overlapping
+    /// or adjacent page joins the window in place and keeps the
+    /// mount-local keys of entries it already holds; a disjoint
+    /// page replaces the window. The window then trims to one
+    /// page on either side of the current entry.
+    pub fn merge_page(&mut self, page: &MusicQueuePageDto) {
+        self.server_revision = Some(page.revision);
+        self.total = page.total;
+        let mut by_id: HashMap<u64, u64> = HashMap::new();
+        for entry in &self.entries {
+            if entry.entry_id > 0 {
+                by_id.insert(entry.entry_id, entry.local_key);
+            }
+        }
+        for (local_key, entry_id) in &self.resolved_ids {
+            by_id.entry(*entry_id).or_insert(*local_key);
+        }
+        let page_start = page.offset;
+        let page_end = page.offset + page.entries.len();
+        let win_start = self.window_offset;
+        let win_end = win_start + self.entries.len();
+        let disjoint = !self.entries.is_empty() && (page_end < win_start || page_start > win_end);
+        let mut replaced = false;
+        if self.entries.is_empty() || disjoint {
+            self.entries.clear();
+            for queued in &page.entries {
+                let local_key = by_id.get(&queued.entry_id).copied().unwrap_or_else(|| self.fresh_local_key());
+                self.entries.push(QueuedTrack { entry_id: queued.entry_id, local_key, track: queued.track.clone() });
+            }
+            self.window_offset = page_start;
+            replaced = true;
+        }
+        if !replaced {
+            let union_start = win_start.min(page_start);
+            let union_end = win_end.max(page_end);
+            let mut merged: Vec<Option<QueuedTrack>> = vec![None; union_end - union_start];
+            for (index, entry) in self.entries.iter().enumerate() {
+                if let Some(slot) = merged.get_mut(win_start - union_start + index) {
+                    *slot = Some(entry.clone());
+                }
+            }
+            for (index, queued) in page.entries.iter().enumerate() {
+                let at = page_start - union_start + index;
+                let existing_key = merged.get(at).and_then(|slot| slot.as_ref()).map(|entry| entry.local_key);
+                let local_key =
+                    by_id.get(&queued.entry_id).copied().or(existing_key).unwrap_or_else(|| self.fresh_local_key());
+                if let Some(slot) = merged.get_mut(at) {
+                    *slot = Some(QueuedTrack { entry_id: queued.entry_id, local_key, track: queued.track.clone() });
+                }
+            }
+            if let Some(joined) = merged.into_iter().collect::<Option<Vec<QueuedTrack>>>() {
+                self.entries = joined;
+                self.window_offset = union_start;
+            } else {
+                self.entries.clear();
+                for queued in &page.entries {
+                    let local_key = by_id.get(&queued.entry_id).copied().unwrap_or_else(|| self.fresh_local_key());
+                    self.entries.push(QueuedTrack {
+                        entry_id: queued.entry_id,
+                        local_key,
+                        track: queued.track.clone(),
+                    });
+                }
+                self.window_offset = page_start;
+            }
+        }
+        for entry in &self.entries {
+            if entry.entry_id > 0 {
+                self.resolved_ids.insert(entry.local_key, entry.entry_id);
+            }
+        }
+        if let Some(current_entry_id) = page.current_entry_id {
+            if let Some(found) = self.entries.iter().find(|entry| entry.entry_id == current_entry_id) {
+                self.current_local_key = Some(found.local_key);
+            }
+        }
+        if self.current_local_key.is_none_or(|key| !self.entries.iter().any(|entry| entry.local_key == key)) {
+            self.current_local_key = self.entries.first().map(|entry| entry.local_key);
+        }
+        if self.entries.is_empty() {
+            self.current_local_key = None;
+        }
+        self.trim_window();
+    }
+
+    /// Keeps the current entry plus one page on either side and
+    /// drops the rest of the window at the far end.
+    fn trim_window(&mut self) {
+        let Some(current) = self.current_index().map(|index| self.window_offset + index) else { return };
+        let lo = current.saturating_sub(QUEUE_WINDOW_PAGE);
+        let hi = current + QUEUE_WINDOW_PAGE + 1;
+        let drop_front = lo.saturating_sub(self.window_offset).min(self.entries.len());
+        if drop_front > 0 {
+            self.entries.drain(0..drop_front);
+            self.window_offset += drop_front;
+        }
+        let keep = hi.saturating_sub(self.window_offset).min(self.entries.len());
+        if self.entries.len() > keep {
+            self.entries.truncate(keep);
+        }
+    }
+}
+
+/// Resolves one queued edit to its server form. Returns none
+/// while an entry it names has no server id yet.
+#[must_use]
+pub fn resolve_edit(edit: &PendingEdit, queue: &MusicQueue) -> Option<MusicQueueOp> {
+    let entry_id = |local_key: u64| queue.entry_id_for_local_key(local_key);
+    match edit {
+        PendingEdit::Append { track_ids, .. } => Some(MusicQueueOp::Append { track_ids: track_ids.clone() }),
+        PendingEdit::InsertAfter { after_local_key, track_ids, .. } => {
+            let resolved_after = match after_local_key {
+                None => None,
+                Some(key) => Some(entry_id(*key)?),
+            };
+            Some(MusicQueueOp::InsertAfter { entry_id: resolved_after, track_ids: track_ids.clone() })
+        }
+        PendingEdit::Remove { local_keys } => {
+            let mut entry_ids = Vec::with_capacity(local_keys.len());
+            for key in local_keys {
+                entry_ids.push(entry_id(*key)?);
+            }
+            Some(MusicQueueOp::Remove { entry_ids })
+        }
+        PendingEdit::Move { local_key, after_local_key } => {
+            let resolved_after = match after_local_key {
+                None => None,
+                Some(key) => Some(entry_id(*key)?),
+            };
+            Some(MusicQueueOp::Move { entry_id: entry_id(*local_key)?, after: resolved_after })
+        }
+        PendingEdit::Play { track_ids, start_index, .. } => {
+            Some(MusicQueueOp::Play { track_ids: track_ids.clone(), start_index: *start_index })
+        }
+        PendingEdit::RemoveAfter { after_local_key } => {
+            let resolved_after = match after_local_key {
+                None => None,
+                Some(key) => Some(entry_id(*key)?),
+            };
+            resolved_after.map(|resolved| MusicQueueOp::RemoveAfter { entry_id: resolved })
+        }
+        PendingEdit::ShuffleAfter { after_local_key, seed } => match after_local_key {
+            None => Some(MusicQueueOp::ShuffleAfter { entry_id: None, seed: *seed }),
+            Some(key) => {
+                entry_id(*key).map(|resolved| MusicQueueOp::ShuffleAfter { entry_id: Some(resolved), seed: *seed })
+            }
+        },
     }
 }
 
 /// Fisher-Yates shuffle with a small linear generator. The player
 /// only needs a varied order, not a sortable one.
-fn shuffle_tracks(tracks: &mut [MusicTrackDto], seed: u64) {
+fn shuffle_tracks<T>(tracks: &mut [T], seed: u64) {
     let mut state = if seed == 0 { 0x9e37_79b9_7f4a_7c15 } else { seed };
     for index in (1..tracks.len()).rev() {
         state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
@@ -658,7 +993,7 @@ mod tests {
         }
     }
 
-    fn ids(queue: &MusicQueue) -> Vec<String> { queue.tracks().iter().map(|track| track.id.clone()).collect() }
+    fn ids(queue: &MusicQueue) -> Vec<String> { queue.entries().iter().map(|entry| entry.track.id.clone()).collect() }
 
     fn queue_with(list: &[&str], current: usize) -> MusicQueue {
         let mut queue = MusicQueue::new();
@@ -684,7 +1019,7 @@ mod tests {
     }
 
     #[test]
-    fn add_to_queue_appends_and_replace_queue_clamps_the_current_index() {
+    fn add_to_queue_appends_and_play_now_clamps_the_current_index() {
         let mut queue = MusicQueue::new();
         assert_eq!(queue.add_to_queue(track("a")), Some(0));
         assert_eq!(queue.current_index(), Some(0));
@@ -692,18 +1027,13 @@ mod tests {
         assert_eq!(ids(&queue), ["a", "b"]);
         assert_eq!(queue.current_index(), Some(0));
 
-        let mut queue = queue_with(&["a", "b", "c"], 2);
-        queue.replace_queue(vec![track("x"), track("y")]);
-        assert_eq!(ids(&queue), ["x", "y"]);
-        assert_eq!(queue.current_index(), Some(1));
-
-        queue.replace_queue(Vec::new());
-        assert_eq!(queue.current_index(), None);
-        assert_eq!(queue.current_track(), None);
-
         let mut queue = queue_with(&["a", "b", "c"], 1);
         assert_eq!(queue.play_now(vec![track("x")], 9), Some(0));
         assert_eq!(queue.play_now(Vec::new(), 0), None);
+
+        let mut queue = queue_with(&["a", "b", "c"], 2);
+        assert_eq!(queue.play_now(vec![track("x"), track("y")], 9), Some(1));
+        assert_eq!(ids(&queue), ["x", "y"]);
     }
 
     #[test]
@@ -828,19 +1158,119 @@ mod tests {
     }
 
     #[test]
-    fn shuffle_keeps_the_current_track_first_and_every_track_once() {
+    fn shuffle_upcoming_shuffles_only_the_tail_for_a_fixed_seed() {
         let mut queue = queue_with(&["a", "b", "c", "d", "e"], 2);
         queue.shuffle_upcoming(42);
-        assert_eq!(queue.current_index(), Some(0));
+        assert_eq!(ids(&queue), ["a", "b", "c", "e", "d"], "seed 42 turns the tail [d, e] into [e, d]");
+        assert_eq!(queue.current_index(), Some(2), "the current entry stays in place");
         assert_eq!(queue.current_track().map(|track| track.id.as_str()), Some("c"));
-        let mut shuffled = ids(&queue);
-        shuffled.sort();
-        assert_eq!(shuffled, ["a", "b", "c", "d", "e"]);
         assert!(queue.is_shuffle());
 
         let mut again = queue_with(&["a", "b", "c", "d", "e"], 2);
         again.shuffle_upcoming(42);
-        assert_eq!(ids(&again), ids(&queue));
+        assert_eq!(ids(&again), ids(&queue), "the same seed shuffles the same tail the same way");
+    }
+
+    #[test]
+    fn shuffle_after_resolves_to_the_server_op_on_the_current_entry() {
+        let page = MusicQueuePageDto {
+            revision: 4,
+            total: 5,
+            current_entry_id: Some(13),
+            current_index: Some(2),
+            position_ms: 0,
+            offset: 0,
+            limit: 100,
+            entries: [11, 12, 13, 14, 15]
+                .iter()
+                .zip(["a", "b", "c", "d", "e"])
+                .map(|(entry_id, id)| shared::model::MusicQueueEntryDto { entry_id: *entry_id, track: track(id) })
+                .collect(),
+        };
+        let mut queue = MusicQueue::restore_window(&page);
+        queue.shuffle_upcoming(42);
+        assert_eq!(ids(&queue), ["a", "b", "c", "e", "d"]);
+        let edits = queue.drain_pending_edits();
+        assert_eq!(edits.len(), 1);
+        assert_eq!(resolve_edit(&edits[0], &queue), Some(MusicQueueOp::ShuffleAfter { entry_id: Some(13), seed: 42 }));
+    }
+
+    #[test]
+    fn clear_upcoming_reaches_entries_outside_the_window() {
+        let page = MusicQueuePageDto {
+            revision: 1,
+            total: 250,
+            current_entry_id: Some(51),
+            current_index: Some(50),
+            position_ms: 0,
+            offset: 0,
+            limit: 100,
+            entries: (1..=100u64)
+                .map(|entry_id| shared::model::MusicQueueEntryDto { entry_id, track: track(&format!("t{entry_id}")) })
+                .collect(),
+        };
+        let mut queue = MusicQueue::restore_window(&page);
+        assert!(queue.upcoming_beyond_window(), "150 entries sit past the loaded window");
+        assert_eq!(queue.clear_upcoming(), 49, "only the loaded tail leaves the window");
+        assert_eq!(queue.entries().len(), 51);
+        assert_eq!(queue.total(), 51, "the server tail is gone, so the total is exact");
+        assert!(!queue.upcoming_beyond_window());
+        let edits = queue.drain_pending_edits();
+        assert_eq!(edits.len(), 1);
+        assert_eq!(resolve_edit(&edits[0], &queue), Some(MusicQueueOp::RemoveAfter { entry_id: 51 }));
+    }
+
+    #[test]
+    fn window_edge_prefetch_and_past_window_moves_report_exact_pages() {
+        let page = |offset: usize, count: usize, total: usize, current_entry_id: u64| MusicQueuePageDto {
+            revision: 1,
+            total,
+            current_entry_id: Some(current_entry_id),
+            current_index: Some((current_entry_id as usize - 1).saturating_sub(offset)),
+            position_ms: 0,
+            offset,
+            limit: 100,
+            entries: (0..count)
+                .map(|index| shared::model::MusicQueueEntryDto {
+                    entry_id: (offset + index + 1) as u64,
+                    track: track(&format!("t{}", offset + index + 1)),
+                })
+                .collect(),
+        };
+
+        let near_end = MusicQueue::restore_window(&page(0, 100, 250, 96));
+        assert_eq!(near_end.edge_prefetch(), Some(WindowFetch::NextPage(100)));
+        assert!(!near_end.can_advance_past_window());
+
+        let mut at_end = MusicQueue::restore_window(&page(0, 100, 250, 100));
+        assert_eq!(at_end.current_index(), Some(99));
+        assert!(at_end.can_advance_past_window());
+        assert_eq!(at_end.advance_next(), None, "the next entry is not loaded yet");
+        at_end.merge_page(&page(100, 100, 250, 100));
+        assert_eq!(at_end.window_offset(), 0);
+        assert_eq!(at_end.entries().len(), 200, "the adjacent page joins the window");
+        assert_eq!(at_end.advance_next(), Some(100));
+        assert_eq!(at_end.current_entry_id(), Some(101));
+        assert_eq!(at_end.edge_prefetch(), None);
+
+        let near_start = MusicQueue::restore_window(&page(100, 100, 250, 106));
+        assert_eq!(near_start.edge_prefetch(), Some(WindowFetch::PreviousPage(0)));
+        assert!(!near_start.can_retreat_past_window());
+
+        let mut at_start = MusicQueue::restore_window(&page(100, 100, 250, 101));
+        assert!(at_start.can_retreat_past_window());
+        assert_eq!(at_start.retreat_previous(), None, "the previous entry is not loaded yet");
+        at_start.merge_page(&page(0, 100, 250, 101));
+        assert_eq!(at_start.window_offset(), 0);
+        assert_eq!(at_start.retreat_previous(), Some(99));
+        assert_eq!(at_start.current_entry_id(), Some(100));
+
+        let middle = MusicQueue::restore_window(&page(0, 100, 250, 51));
+        assert_eq!(middle.edge_prefetch(), None, "a current entry far from both edges fetches nothing");
+
+        let last = MusicQueue::restore_window(&page(150, 100, 250, 250));
+        assert_eq!(last.edge_prefetch(), None, "the queue end has no next page");
+        assert!(!last.can_advance_past_window());
     }
 
     #[test]
@@ -861,65 +1291,119 @@ mod tests {
     }
 
     #[test]
-    fn debounce_coalesces_burst_changes_into_the_latest_snapshot() {
-        let mut debouncer = QueueSyncDebouncer::new();
-        let first = MusicQueueDto {
-            track_ids: vec!["a".to_string()],
-            current_index: Some(0),
-            position_ms: 0,
-            client_id: None,
-            seq: None,
-        };
-        let second = MusicQueueDto {
-            track_ids: vec!["a".to_string(), "b".to_string()],
-            current_index: Some(0),
-            position_ms: 5000,
-            client_id: None,
-            seq: None,
-        };
-        debouncer.schedule(first.clone(), 1000);
+    fn position_debouncer_coalesces_burst_saves_into_the_latest_one() {
+        let mut debouncer = PositionSyncDebouncer::new();
+        let first = PositionSave { local_key: 3, position_ms: 0 };
+        let second = PositionSave { local_key: 3, position_ms: 5000 };
+        debouncer.schedule(first, 1000);
         assert_eq!(debouncer.pending(), Some(&first));
         assert_eq!(debouncer.take_due(2999), None);
-        debouncer.schedule(second.clone(), 2000);
+        debouncer.schedule(second, 2000);
         assert_eq!(debouncer.due_at_ms(), 4000);
         assert_eq!(debouncer.take_due(3000), None);
         assert_eq!(debouncer.take_due(4000), Some(second));
         assert_eq!(debouncer.take_due(9000), None);
         assert_eq!(debouncer.pending(), None);
-        let _ = first;
     }
 
     #[test]
-    fn restore_takes_the_saved_tracks_and_the_remapped_current_index() {
-        let saved =
-            MusicQueueResponseDto { tracks: vec![track("b"), track("a")], current_index: Some(1), position_ms: 12000 };
-        let queue = MusicQueue::restore(&saved);
+    fn restore_window_takes_the_page_tracks_the_current_entry_and_the_revision() {
+        let saved = MusicQueuePageDto {
+            revision: 3,
+            total: 2,
+            current_entry_id: Some(20),
+            current_index: Some(1),
+            position_ms: 12000,
+            offset: 0,
+            limit: 100,
+            entries: vec![
+                shared::model::MusicQueueEntryDto { entry_id: 10, track: track("b") },
+                shared::model::MusicQueueEntryDto { entry_id: 20, track: track("a") },
+            ],
+        };
+        let queue = MusicQueue::restore_window(&saved);
         assert_eq!(ids(&queue), ["b", "a"]);
         assert_eq!(queue.current_index(), Some(1));
         assert_eq!(queue.current_track().map(|track| track.id.as_str()), Some("a"));
-        assert_eq!(
-            queue.to_dto(12000),
-            MusicQueueDto {
-                track_ids: vec!["b".to_string(), "a".to_string()],
-                current_index: Some(1),
-                position_ms: 12000,
-                client_id: None,
-                seq: None
-            }
-        );
+        assert_eq!(queue.current_entry_id(), Some(20));
+        assert_eq!(queue.server_revision(), Some(3));
+        assert_eq!(queue.total(), 2);
+        assert_eq!(queue.window_offset(), 0);
+        assert!(!queue.has_pending_edits(), "a restored page queues no edits");
 
-        let no_current = MusicQueue::restore(&MusicQueueResponseDto {
-            tracks: vec![track("a")],
-            current_index: None,
-            position_ms: 0,
+        let no_current = MusicQueue::restore_window(&MusicQueuePageDto {
+            entries: vec![shared::model::MusicQueueEntryDto { entry_id: 7, track: track("a") }],
+            total: 1,
+            limit: 100,
+            ..Default::default()
         });
         assert_eq!(ids(&no_current), ["a"]);
         assert_eq!(no_current.current_index(), Some(0));
 
-        let empty = MusicQueue::restore(&MusicQueueResponseDto::default());
+        let empty = MusicQueue::restore_window(&MusicQueuePageDto::default());
         assert!(empty.is_empty());
         assert_eq!(empty.current_index(), None);
         assert_eq!(empty.current_track(), None);
+    }
+
+    #[test]
+    fn window_merge_joins_adjacent_pages_keeps_local_keys_and_trims_far_entries() {
+        let page_of = |offset: usize, specs: &[(u64, &str)], total: usize, current: Option<u64>| MusicQueuePageDto {
+            revision: 1,
+            total,
+            current_entry_id: current,
+            current_index: current.map(|_| offset),
+            position_ms: 0,
+            offset,
+            limit: 100,
+            entries: specs
+                .iter()
+                .map(|(entry_id, id)| shared::model::MusicQueueEntryDto { entry_id: *entry_id, track: track(id) })
+                .collect(),
+        };
+        let mut queue = MusicQueue::restore_window(&page_of(0, &[(1, "a"), (2, "b"), (3, "c")], 10, Some(2)));
+        assert_eq!(ids(&queue), ["a", "b", "c"]);
+        assert_eq!(queue.current_index(), Some(1));
+        let key_b = queue.entries()[1].local_key;
+
+        queue.merge_page(&page_of(3, &[(4, "d"), (5, "e"), (6, "f")], 10, Some(2)));
+        assert_eq!(ids(&queue), ["a", "b", "c", "d", "e", "f"], "an adjacent page extends the window");
+        assert_eq!(queue.window_offset(), 0);
+        assert_eq!(queue.entries()[1].local_key, key_b, "known entries keep their local keys");
+        assert_eq!(queue.current_entry_id(), Some(2));
+
+        let mut overlapping = page_of(2, &[(3, "c2"), (4, "d")], 10, Some(2));
+        overlapping.entries[0].track.title = "Renamed C".to_string();
+        queue.merge_page(&overlapping);
+        assert_eq!(ids(&queue), ["a", "b", "c2", "d", "e", "f"], "an overlapping page replaces its tracks in place");
+        assert_eq!(queue.entries()[2].track.title, "Renamed C");
+
+        queue.merge_page(&page_of(20, &[(21, "z")], 30, Some(21)));
+        assert_eq!(ids(&queue), ["z"], "a disjoint page replaces the window");
+        assert_eq!(queue.window_offset(), 20);
+
+        let specs: Vec<(u64, String)> = (1..=250).map(|id| (id, format!("t{id}"))).collect();
+        let mut wide = MusicQueuePageDto {
+            revision: 2,
+            total: 250,
+            current_entry_id: Some(200),
+            current_index: Some(199),
+            position_ms: 0,
+            offset: 0,
+            limit: 500,
+            entries: specs
+                .iter()
+                .map(|(entry_id, id)| shared::model::MusicQueueEntryDto { entry_id: *entry_id, track: track(id) })
+                .collect(),
+        };
+        wide.limit = 500;
+        let queue = MusicQueue::restore_window(&wide);
+        assert_eq!(queue.window_offset(), 99, "the window starts one page before the current entry");
+        assert_eq!(queue.entries().len(), 151, "entries past one page after the current entry trim away");
+        assert_eq!(queue.entries()[0].entry_id, 100);
+        assert_eq!(queue.entries()[150].entry_id, 250);
+        assert_eq!(queue.current_index(), Some(100));
+        assert_eq!(queue.current_entry_id(), Some(200));
     }
 
     #[test]
@@ -983,49 +1467,100 @@ mod tests {
         let mut queue = MusicQueue::new();
         let at_cap: Vec<MusicTrackDto> = (0..MAX_QUEUE_ENTRIES).map(|index| track(&format!("t{index}"))).collect();
         assert_eq!(queue.play_now(at_cap, 0), Some(0));
-        assert_eq!(queue.tracks().len(), MAX_QUEUE_ENTRIES);
+        assert_eq!(queue.entries().len(), MAX_QUEUE_ENTRIES);
         assert_eq!(queue.add_to_queue(track("overflow")), None, "insert at the cap is rejected");
         assert_eq!(queue.play_next(track("overflow")), None, "play next at the cap is rejected");
-        assert_eq!(queue.tracks().len(), MAX_QUEUE_ENTRIES);
-        assert_eq!(queue.tracks().last().map(|last| last.id.as_str()), Some("t4999"), "the queue stays untouched");
+        assert_eq!(queue.entries().len(), MAX_QUEUE_ENTRIES);
+        assert_eq!(
+            queue.entries().last().map(|last| last.track.id.as_str()),
+            Some("t4999"),
+            "the queue stays untouched"
+        );
 
         let over_cap: Vec<MusicTrackDto> = (0..=MAX_QUEUE_ENTRIES).map(|index| track(&format!("t{index}"))).collect();
         assert_eq!(queue.play_now(over_cap.clone(), 7), None, "a replacement over the cap is rejected");
         assert_eq!(queue.current_index(), Some(0), "the current index survives a rejected replacement");
-        assert!(!queue.replace_queue(over_cap), "replace_queue reports the rejection");
-        assert_eq!(queue.tracks().len(), MAX_QUEUE_ENTRIES);
+        assert_eq!(queue.entries().len(), MAX_QUEUE_ENTRIES);
 
         let mut almost = MusicQueue::new();
         let below_cap: Vec<MusicTrackDto> =
             (0..MAX_QUEUE_ENTRIES - 1).map(|index| track(&format!("t{index}"))).collect();
         assert_eq!(almost.play_now(below_cap, 0), Some(0));
         assert_eq!(almost.add_to_queue(track("last")), Some(MAX_QUEUE_ENTRIES - 1), "one below the cap still accepts");
-        assert_eq!(almost.tracks().len(), MAX_QUEUE_ENTRIES);
+        assert_eq!(almost.entries().len(), MAX_QUEUE_ENTRIES);
     }
 
     #[test]
-    fn queue_sync_gate_serializes_writes_and_keeps_only_the_latest_pending() {
-        fn dto(id: &str) -> MusicQueueDto {
-            MusicQueueDto {
-                track_ids: vec![id.to_string()],
-                current_index: Some(0),
-                position_ms: 0,
-                client_id: None,
-                seq: None,
+    fn edits_build_server_ops_with_resolved_entry_ids() {
+        let mut queue = queue_with(&["a", "b", "c"], 0);
+        let edits = queue.drain_pending_edits();
+        assert_eq!(edits.len(), 1, "play_now queues one play edit");
+        assert_eq!(
+            edits[0],
+            PendingEdit::Play {
+                local_keys: edits[0].created_local_keys().to_vec(),
+                track_ids: vec!["a".to_string(), "b".to_string(), "c".to_string()],
+                start_index: 0,
             }
-        }
-        let mut gate = QueueSyncGate::new();
-        assert!(!gate.is_in_flight());
-        assert_eq!(gate.try_start(dto("a")), Some(dto("a")), "the first write starts at once");
-        assert!(gate.is_in_flight());
-        assert_eq!(gate.try_start(dto("b")), None, "a second write waits for the first");
-        assert_eq!(gate.try_start(dto("c")), None, "the newest snapshot replaces the pending one");
-        assert_eq!(gate.finish(), Some(dto("c")), "settling sends only the latest pending snapshot");
-        assert!(gate.is_in_flight());
-        assert_eq!(gate.finish(), None, "nothing pending after the latest write settles");
-        assert!(!gate.is_in_flight());
-        assert_eq!(gate.finish(), None, "finishing an idle gate stays idle");
-        assert_eq!(gate.try_start(dto("d")), Some(dto("d")));
+        );
+        assert_eq!(
+            resolve_edit(&edits[0], &queue),
+            Some(MusicQueueOp::Play {
+                track_ids: vec!["a".to_string(), "b".to_string(), "c".to_string()],
+                start_index: 0,
+            })
+        );
+        queue.apply_created_ids(edits[0].created_local_keys(), &[10, 11, 12]);
+        assert_eq!(queue.entry_id_for_local_key(queue.entries()[0].local_key), Some(10));
+        assert_eq!(queue.current_entry_id(), Some(10));
+
+        assert_eq!(queue.add_to_queue(track("d")), Some(3));
+        let edits = queue.drain_pending_edits();
+        assert_eq!(resolve_edit(&edits[0], &queue), Some(MusicQueueOp::Append { track_ids: vec!["d".to_string()] }));
+        queue.apply_created_ids(edits[0].created_local_keys(), &[13]);
+
+        assert_eq!(queue.play_next(track("x")), Some(1));
+        let edits = queue.drain_pending_edits();
+        assert_eq!(
+            resolve_edit(&edits[0], &queue),
+            Some(MusicQueueOp::InsertAfter { entry_id: Some(10), track_ids: vec!["x".to_string()] }),
+            "play next inserts after the current entry id"
+        );
+        queue.apply_created_ids(edits[0].created_local_keys(), &[14]);
+
+        assert!(queue.move_track(0, 2));
+        assert_eq!(ids(&queue), ["x", "b", "a", "c", "d"]);
+        let edits = queue.drain_pending_edits();
+        let after_key = queue.entries()[1].local_key;
+        assert_eq!(
+            resolve_edit(&edits[0], &queue),
+            Some(MusicQueueOp::Move { entry_id: 10, after: queue.entry_id_for_local_key(after_key) }),
+            "a move names the moved entry and its new predecessor"
+        );
+
+        assert!(queue.remove_at(1).is_some());
+        let edits = queue.drain_pending_edits();
+        assert_eq!(resolve_edit(&edits[0], &queue), Some(MusicQueueOp::Remove { entry_ids: vec![11] }));
+
+        assert_eq!(queue.current_index(), Some(1), "the current entry a followed its move");
+        assert_eq!(queue.clear_upcoming(), 2);
+        assert_eq!(ids(&queue), ["x", "a"]);
+        let edits = queue.drain_pending_edits();
+        assert_eq!(
+            resolve_edit(&edits[0], &queue),
+            Some(MusicQueueOp::RemoveAfter { entry_id: 10 }),
+            "clear upcoming removes every entry after the current one on the server"
+        );
+    }
+
+    #[test]
+    fn edits_on_an_empty_queue_play_instead_of_appending() {
+        let mut queue = MusicQueue::new();
+        assert_eq!(queue.add_to_queue(track("a")), Some(0));
+        let edits = queue.drain_pending_edits();
+        assert_eq!(edits.len(), 1);
+        assert!(matches!(edits[0], PendingEdit::Play { .. }), "the first entry sets the server current");
+        assert_eq!(queue.current_index(), Some(0));
     }
 
     #[test]
@@ -1078,19 +1613,13 @@ mod tests {
 
     #[test]
     fn a_clock_step_back_keeps_due_work_pending() {
-        let mut debouncer = QueueSyncDebouncer::new();
-        let dto = MusicQueueDto {
-            track_ids: vec!["a".to_string()],
-            current_index: Some(0),
-            position_ms: 0,
-            client_id: None,
-            seq: None,
-        };
-        debouncer.schedule(dto.clone(), 10_000);
+        let mut debouncer = PositionSyncDebouncer::new();
+        let save = PositionSave { local_key: 1, position_ms: 0 };
+        debouncer.schedule(save, 10_000);
         assert_eq!(debouncer.take_due(5_000), None, "an early reading takes nothing");
-        assert_eq!(debouncer.pending(), Some(&dto), "the snapshot stays pending for a rearm");
+        assert_eq!(debouncer.pending(), Some(&save), "the save stays pending for a rearm");
         assert_eq!(debouncer.due_at_ms(), 12_000);
-        assert_eq!(debouncer.take_due(12_000), Some(dto));
+        assert_eq!(debouncer.take_due(12_000), Some(save));
 
         let mut coalescer = SeekCoalescer::new();
         coalescer.push(5.0, 10_000);

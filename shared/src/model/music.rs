@@ -211,41 +211,142 @@ pub struct MusicPlaylistTracksRequestDto {
     pub track_ids: Vec<String>,
 }
 
-/// The saved play queue, mapped onto the Subsonic play queue so
-/// other clients resume it. `current_index` counts the shown
-/// (visible) entries and stays unset without a current song.
-/// `client_id` and `seq` order the writes of one player mount:
-/// the server rejects a write whose sequence does not advance
-/// past the last accepted one from the same client, so a save
-/// that timed out on the client cannot overwrite a newer save.
-/// Writes without the pair keep the plain last-write behavior.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
-pub struct MusicQueueDto {
-    #[serde(default)]
-    pub track_ids: Vec<String>,
-    #[serde(default)]
-    pub current_index: Option<usize>,
-    #[serde(default)]
-    pub position_ms: i64,
-    #[serde(default)]
-    pub client_id: Option<String>,
-    #[serde(default)]
-    pub seq: Option<u64>,
+/// One entry of a queue page: the stable entry id plus its track.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MusicQueueEntryDto {
+    pub entry_id: u64,
+    pub track: MusicTrackDto,
 }
 
-/// The saved play queue as answered by the queue routes: the
-/// visible tracks in queue order, the current index remapped onto
-/// them, and the position in milliseconds. Ids that are no longer
-/// visible drop out; a current track that dropped out falls back
-/// to the next visible track at position zero.
+/// One page of the saved play queue. `total`, `current_index` and
+/// the page itself count the visible entries only; hidden entries
+/// stay stored server side and never appear here. `revision`
+/// grows on every queue content change and anchors the position
+/// and move writes of the player.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
-pub struct MusicQueueResponseDto {
+pub struct MusicQueuePageDto {
     #[serde(default)]
-    pub tracks: Vec<MusicTrackDto>,
+    pub revision: u64,
     #[serde(default)]
+    pub total: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_entry_id: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub current_index: Option<usize>,
     #[serde(default)]
     pub position_ms: i64,
+    #[serde(default)]
+    pub offset: usize,
+    #[serde(default)]
+    pub limit: usize,
+    #[serde(default)]
+    pub entries: Vec<MusicQueueEntryDto>,
+}
+
+/// Position-only write of `PUT /me/music/queue/position`. The
+/// server applies it only when `revision` still matches the
+/// stored queue and the entry exists; it never bumps the revision.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct MusicQueuePositionRequestDto {
+    #[serde(default)]
+    pub revision: u64,
+    #[serde(default)]
+    pub entry_id: u64,
+    #[serde(default)]
+    pub position_ms: i64,
+}
+
+/// Answer of the position write: the unchanged revision with the
+/// entry and position that landed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct MusicQueuePositionResponseDto {
+    #[serde(default)]
+    pub revision: u64,
+    #[serde(default)]
+    pub entry_id: u64,
+    #[serde(default)]
+    pub position_ms: i64,
+}
+
+/// One edit of `POST /me/music/queue/ops`. The batch applies
+/// atomically: one failing edit leaves the queue unchanged.
+/// `insert_after` with no entry id and `move` with no `after`
+/// target the front of the queue. `clear` and `play` drop hidden
+/// entries too; the other edits never touch entries they do not
+/// name.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "op")]
+pub enum MusicQueueOp {
+    #[serde(rename = "append")]
+    Append {
+        #[serde(default)]
+        track_ids: Vec<String>,
+    },
+    #[serde(rename = "insert_after")]
+    InsertAfter {
+        #[serde(default)]
+        entry_id: Option<u64>,
+        #[serde(default)]
+        track_ids: Vec<String>,
+    },
+    #[serde(rename = "remove")]
+    Remove {
+        #[serde(default)]
+        entry_ids: Vec<u64>,
+    },
+    #[serde(rename = "move")]
+    Move {
+        entry_id: u64,
+        #[serde(default)]
+        after: Option<u64>,
+    },
+    #[serde(rename = "clear")]
+    Clear,
+    #[serde(rename = "play")]
+    Play {
+        #[serde(default)]
+        track_ids: Vec<String>,
+        start_index: usize,
+    },
+    #[serde(rename = "set_current")]
+    SetCurrent { entry_id: u64, position_ms: i64 },
+    /// Drops every entry after the named one, hidden entries
+    /// included. The named entry stays and becomes current when
+    /// the removed tail held the current entry.
+    #[serde(rename = "remove_after")]
+    RemoveAfter { entry_id: u64 },
+    /// Shuffles every entry after the named one, or the whole
+    /// queue when no entry is named, hidden entries included.
+    /// The seed keeps the shuffle reproducible.
+    #[serde(rename = "shuffle_after")]
+    ShuffleAfter {
+        #[serde(default)]
+        entry_id: Option<u64>,
+        #[serde(default)]
+        seed: u64,
+    },
+}
+
+/// Body of `POST /me/music/queue/ops`. A given `revision` must
+/// still match the stored queue; append, insert, remove, clear
+/// and play batches may omit it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct MusicQueueOpsRequestDto {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<u64>,
+    #[serde(default)]
+    pub ops: Vec<MusicQueueOp>,
+}
+
+/// Answer of the ops write: the new revision and the entry ids
+/// the batch created, in creation order. No queue list travels
+/// back.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct MusicQueueOpsResponseDto {
+    #[serde(default)]
+    pub revision: u64,
+    #[serde(default)]
+    pub created_entry_ids: Vec<u64>,
 }
 
 /// Play report body of the now-playing and scrobble routes: the
@@ -355,21 +456,30 @@ mod tests {
 
     #[test]
     fn write_dtos_default_the_optional_fields() {
-        let queue: MusicQueueDto = serde_json::from_str("{}").expect("empty queue body");
+        let ops: MusicQueueOpsRequestDto = serde_json::from_str("{}").expect("empty ops body");
+        assert_eq!(ops, MusicQueueOpsRequestDto { revision: None, ops: Vec::new() });
+        let batch: MusicQueueOpsRequestDto = serde_json::from_str(
+            "{\"revision\":3,\"ops\":[{\"op\":\"append\",\"track_ids\":[\"a\"]},\
+             {\"op\":\"insert_after\",\"entry_id\":null,\"track_ids\":[\"b\"]},{\"op\":\"clear\"},\
+             {\"op\":\"play\",\"track_ids\":[\"c\"],\"start_index\":0},\
+             {\"op\":\"move\",\"entry_id\":9},{\"op\":\"set_current\",\"entry_id\":9,\"position_ms\":5},\
+             {\"op\":\"remove\",\"entry_ids\":[9]}]}",
+        )
+        .expect("ops batch parses");
+        assert_eq!(batch.revision, Some(3));
+        assert_eq!(batch.ops.len(), 7);
+        assert_eq!(batch.ops[1], MusicQueueOp::InsertAfter { entry_id: None, track_ids: vec!["b".to_string()] });
+        assert_eq!(batch.ops[2], MusicQueueOp::Clear);
+        assert_eq!(batch.ops[4], MusicQueueOp::Move { entry_id: 9, after: None });
+        let page: MusicQueuePageDto = serde_json::from_str("{}").expect("empty queue page");
+        assert_eq!(page, MusicQueuePageDto::default());
         assert_eq!(
-            queue,
-            MusicQueueDto { track_ids: Vec::new(), current_index: None, position_ms: 0, client_id: None, seq: None }
+            serde_json::to_string(&page).expect("serialize queue page"),
+            "{\"revision\":0,\"total\":0,\"position_ms\":0,\"offset\":0,\"limit\":0,\"entries\":[]}"
         );
-        let stamped: MusicQueueDto =
-            serde_json::from_str("{\"client_id\":\"mount-1\",\"seq\":7}").expect("stamped queue body");
-        assert_eq!(stamped.client_id.as_deref(), Some("mount-1"), "the client stamp survives the body");
-        assert_eq!(stamped.seq, Some(7), "the sequence stamp survives the body");
-        let response: MusicQueueResponseDto = serde_json::from_str("{}").expect("empty queue response");
-        assert_eq!(response, MusicQueueResponseDto { tracks: Vec::new(), current_index: None, position_ms: 0 });
-        assert_eq!(
-            serde_json::to_string(&response).expect("serialize queue response"),
-            "{\"tracks\":[],\"current_index\":null,\"position_ms\":0}"
-        );
+        let position: MusicQueuePositionRequestDto =
+            serde_json::from_str("{\"revision\":2,\"entry_id\":9,\"position_ms\":42}").expect("position body parses");
+        assert_eq!(position, MusicQueuePositionRequestDto { revision: 2, entry_id: 9, position_ms: 42 });
         let report: MusicScrobbleRequestDto = serde_json::from_str("{}").expect("empty report body");
         assert_eq!(report, MusicScrobbleRequestDto { time_ms: None });
         let update: MusicPlaylistUpdateRequestDto = serde_json::from_str("{\"public\":true}").expect("update body");
@@ -377,6 +487,21 @@ mod tests {
         let stream = MusicStreamUrlDto { url: "/api/v1/music/stream/tr-1?token=abc".to_string(), expires_in: 3600 };
         let json = serde_json::to_string(&stream).expect("serialize stream url");
         assert_eq!(json, "{\"url\":\"/api/v1/music/stream/tr-1?token=abc\",\"expires_in\":3600}");
+    }
+
+    #[test]
+    fn queue_ops_cover_remove_after_and_shuffle_after() {
+        let batch: MusicQueueOpsRequestDto = serde_json::from_str(
+            "{\"ops\":[{\"op\":\"remove_after\",\"entry_id\":9},{\"op\":\"shuffle_after\",\"entry_id\":null,\"seed\":42},{\"op\":\"shuffle_after\",\"seed\":7}]}",
+        )
+        .expect("tail ops parse");
+        assert_eq!(batch.ops[0], MusicQueueOp::RemoveAfter { entry_id: 9 });
+        assert_eq!(batch.ops[1], MusicQueueOp::ShuffleAfter { entry_id: None, seed: 42 });
+        assert_eq!(batch.ops[2], MusicQueueOp::ShuffleAfter { entry_id: None, seed: 7 });
+        assert_eq!(
+            serde_json::to_string(&batch.ops[0]).expect("remove_after serializes"),
+            "{\"op\":\"remove_after\",\"entry_id\":9}"
+        );
     }
 
     #[test]

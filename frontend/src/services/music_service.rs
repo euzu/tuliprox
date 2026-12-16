@@ -1,6 +1,8 @@
 use crate::{
     error::Error,
-    services::{get_base_href, request_delete, request_get, request_post, request_post_raw, request_put, RawResponse},
+    services::{
+        get_base_href, request_delete, request_get, request_post, request_post_raw, request_put, Encoding, RawResponse,
+    },
 };
 use log::error;
 use shared::{
@@ -8,7 +10,8 @@ use shared::{
         MusicAlbumDetailDto, MusicAlbumDto, MusicArtistDetailDto, MusicArtistDto, MusicErrorDto, MusicGenreDetailDto,
         MusicGenreDto, MusicHomeDto, MusicLyricsDto, MusicPageDto, MusicPlaylistCreateRequestDto,
         MusicPlaylistDetailDto, MusicPlaylistDto, MusicPlaylistTracksRequestDto, MusicPlaylistUpdateRequestDto,
-        MusicQueueDto, MusicQueueResponseDto, MusicRatingRequestDto, MusicScrobbleRequestDto, MusicSearchDto,
+        MusicQueueOpsRequestDto, MusicQueueOpsResponseDto, MusicQueuePageDto, MusicQueuePositionRequestDto,
+        MusicQueuePositionResponseDto, MusicRatingRequestDto, MusicScrobbleRequestDto, MusicSearchDto,
         MusicSpotifyImportRequestDto, MusicSpotifyImportResponseDto, MusicStreamUrlDto, MusicTrackDto,
         PlayerCapabilitiesDto,
     },
@@ -52,6 +55,13 @@ fn encode_query_value(value: &str) -> String {
 }
 
 fn paging_query(offset: usize, limit: usize) -> String { format!("offset={offset}&limit={limit}") }
+
+/// The queue page query. An around-current read carries the
+/// marker instead of relying on the offset alone.
+pub fn queue_query(offset: usize, limit: usize, around_current: bool) -> String {
+    let around = if around_current { "&around=current" } else { Default::default() };
+    format!("offset={offset}&limit={limit}{around}")
+}
 
 /// The album list query. A random sort carries its seed so every
 /// page shuffles the same order.
@@ -135,7 +145,9 @@ impl MusicService {
     }
 
     pub async fn get_home(&self) -> Result<Option<Rc<MusicHomeDto>>, Error> {
-        request_get::<Rc<MusicHomeDto>>(&self.path("home"), None, None).await.inspect_err(|err| error!("{err}"))
+        request_get::<Rc<MusicHomeDto>>(&self.path("home"), None, Some(Encoding::Cbor))
+            .await
+            .inspect_err(|err| error!("{err}"))
     }
 
     pub async fn get_albums(
@@ -146,12 +158,16 @@ impl MusicService {
         seed: Option<u64>,
     ) -> Result<Option<MusicPageDto<MusicAlbumDto>>, Error> {
         let url = format!("{}?{}", self.path("albums"), albums_query(sort, offset, limit, seed));
-        request_get::<MusicPageDto<MusicAlbumDto>>(&url, None, None).await.inspect_err(|err| error!("{err}"))
+        request_get::<MusicPageDto<MusicAlbumDto>>(&url, None, Some(Encoding::Cbor))
+            .await
+            .inspect_err(|err| error!("{err}"))
     }
 
     pub async fn get_album(&self, id: &str) -> Result<Option<Rc<MusicAlbumDetailDto>>, Error> {
         let url = self.path(&format!("albums/{}", encode_path_segment(id)));
-        request_get::<Rc<MusicAlbumDetailDto>>(&url, None, None).await.inspect_err(|err| error!("{err}"))
+        request_get::<Rc<MusicAlbumDetailDto>>(&url, None, Some(Encoding::Cbor))
+            .await
+            .inspect_err(|err| error!("{err}"))
     }
 
     pub async fn get_artists(
@@ -160,7 +176,9 @@ impl MusicService {
         limit: usize,
     ) -> Result<Option<MusicPageDto<MusicArtistDto>>, Error> {
         let url = format!("{}?{}", self.path("artists"), paging_query(offset, limit));
-        request_get::<MusicPageDto<MusicArtistDto>>(&url, None, None).await.inspect_err(|err| error!("{err}"))
+        request_get::<MusicPageDto<MusicArtistDto>>(&url, None, Some(Encoding::Cbor))
+            .await
+            .inspect_err(|err| error!("{err}"))
     }
 
     pub async fn get_artist(
@@ -171,7 +189,9 @@ impl MusicService {
     ) -> Result<Option<Rc<MusicArtistDetailDto>>, Error> {
         let url =
             format!("{}?{}", self.path(&format!("artists/{}", encode_path_segment(id))), paging_query(offset, limit));
-        request_get::<Rc<MusicArtistDetailDto>>(&url, None, None).await.inspect_err(|err| error!("{err}"))
+        request_get::<Rc<MusicArtistDetailDto>>(&url, None, Some(Encoding::Cbor))
+            .await
+            .inspect_err(|err| error!("{err}"))
     }
 
     pub async fn get_songs(
@@ -181,12 +201,16 @@ impl MusicService {
         limit: usize,
     ) -> Result<Option<MusicPageDto<MusicTrackDto>>, Error> {
         let url = format!("{}?sort={}&{}", self.path("songs"), encode_query_value(sort), paging_query(offset, limit));
-        request_get::<MusicPageDto<MusicTrackDto>>(&url, None, None).await.inspect_err(|err| error!("{err}"))
+        request_get::<MusicPageDto<MusicTrackDto>>(&url, None, Some(Encoding::Cbor))
+            .await
+            .inspect_err(|err| error!("{err}"))
     }
 
     pub async fn get_genres(&self, offset: usize, limit: usize) -> Result<Option<MusicPageDto<MusicGenreDto>>, Error> {
         let url = format!("{}?{}", self.path("genres"), paging_query(offset, limit));
-        request_get::<MusicPageDto<MusicGenreDto>>(&url, None, None).await.inspect_err(|err| error!("{err}"))
+        request_get::<MusicPageDto<MusicGenreDto>>(&url, None, Some(Encoding::Cbor))
+            .await
+            .inspect_err(|err| error!("{err}"))
     }
 
     pub async fn get_genre(
@@ -197,7 +221,9 @@ impl MusicService {
     ) -> Result<Option<Rc<MusicGenreDetailDto>>, Error> {
         let url =
             format!("{}?{}", self.path(&format!("genres/{}", encode_path_segment(name))), paging_query(offset, limit));
-        request_get::<Rc<MusicGenreDetailDto>>(&url, None, None).await.inspect_err(|err| error!("{err}"))
+        request_get::<Rc<MusicGenreDetailDto>>(&url, None, Some(Encoding::Cbor))
+            .await
+            .inspect_err(|err| error!("{err}"))
     }
 
     pub async fn get_playlists(
@@ -206,17 +232,21 @@ impl MusicService {
         limit: usize,
     ) -> Result<Option<MusicPageDto<MusicPlaylistDto>>, Error> {
         let url = format!("{}?{}", self.path("playlists"), paging_query(offset, limit));
-        request_get::<MusicPageDto<MusicPlaylistDto>>(&url, None, None).await.inspect_err(|err| error!("{err}"))
+        request_get::<MusicPageDto<MusicPlaylistDto>>(&url, None, Some(Encoding::Cbor))
+            .await
+            .inspect_err(|err| error!("{err}"))
     }
 
     pub async fn get_playlist(&self, id: &str) -> Result<Option<Rc<MusicPlaylistDetailDto>>, Error> {
         let url = self.path(&format!("playlists/{}", encode_path_segment(id)));
-        request_get::<Rc<MusicPlaylistDetailDto>>(&url, None, None).await.inspect_err(|err| error!("{err}"))
+        request_get::<Rc<MusicPlaylistDetailDto>>(&url, None, Some(Encoding::Cbor))
+            .await
+            .inspect_err(|err| error!("{err}"))
     }
 
     pub async fn search(&self, query: &str, offset: usize, limit: usize) -> Result<Option<Rc<MusicSearchDto>>, Error> {
         let url = format!("{}?q={}&{}", self.path("search"), encode_query_value(query), paging_query(offset, limit));
-        request_get::<Rc<MusicSearchDto>>(&url, None, None).await.inspect_err(|err| error!("{err}"))
+        request_get::<Rc<MusicSearchDto>>(&url, None, Some(Encoding::Cbor)).await.inspect_err(|err| error!("{err}"))
     }
 
     pub async fn get_lyrics(&self, track_id: &str) -> Result<Option<Rc<MusicLyricsDto>>, Error> {
@@ -324,16 +354,44 @@ impl MusicService {
         }
     }
 
-    pub async fn get_queue(&self) -> Result<Option<Rc<MusicQueueResponseDto>>, Error> {
-        request_get::<Rc<MusicQueueResponseDto>>(&self.path("queue"), None, None)
+    /// Reads one page of the saved queue as CBOR. `around_current`
+    /// asks for the page that holds the current entry instead of
+    /// the page at `offset`.
+    pub async fn get_queue(
+        &self,
+        offset: usize,
+        limit: usize,
+        around_current: bool,
+    ) -> Result<Option<MusicQueuePageDto>, Error> {
+        let url = format!("{}?{}", self.path("queue"), queue_query(offset, limit, around_current));
+        request_get::<MusicQueuePageDto>(&url, None, Some(Encoding::Cbor)).await.inspect_err(|err| error!("{err}"))
+    }
+
+    /// Applies one batch of queue edits atomically and answers
+    /// the new revision with the created entry ids.
+    pub async fn post_queue_ops(
+        &self,
+        body: &MusicQueueOpsRequestDto,
+    ) -> Result<Option<MusicQueueOpsResponseDto>, Error> {
+        request_post::<&MusicQueueOpsRequestDto, MusicQueueOpsResponseDto>(&self.path("queue/ops"), body, None, None)
             .await
             .inspect_err(|err| error!("{err}"))
     }
 
-    pub async fn put_queue(&self, queue: &MusicQueueDto) -> Result<Option<Rc<MusicQueueResponseDto>>, Error> {
-        request_put::<&MusicQueueDto, Rc<MusicQueueResponseDto>>(&self.path("queue"), queue, None, None)
-            .await
-            .inspect_err(|err| error!("{err}"))
+    /// Saves the playback position of the current entry. The
+    /// write lands only while its revision still matches.
+    pub async fn put_queue_position(
+        &self,
+        body: &MusicQueuePositionRequestDto,
+    ) -> Result<Option<MusicQueuePositionResponseDto>, Error> {
+        request_put::<&MusicQueuePositionRequestDto, MusicQueuePositionResponseDto>(
+            &self.path("queue/position"),
+            body,
+            None,
+            None,
+        )
+        .await
+        .inspect_err(|err| error!("{err}"))
     }
 
     pub async fn post_now_playing(&self, track_id: &str, body: &MusicScrobbleRequestDto) -> Result<(), Error> {
@@ -400,6 +458,14 @@ mod tests {
         assert_eq!(albums_query("name", 0, 100, None), "sort=name&offset=0&limit=100");
         assert_eq!(albums_query("random", 100, 100, Some(42)), "sort=random&offset=100&limit=100&seed=42");
         assert_eq!(albums_query("random", 0, 100, Some(0)), "sort=random&offset=0&limit=100&seed=0");
+    }
+
+    #[test]
+    fn queue_query_carries_paging_and_the_around_marker() {
+        assert_eq!(queue_query(0, 100, false), "offset=0&limit=100");
+        assert_eq!(queue_query(200, 100, false), "offset=200&limit=100");
+        assert_eq!(queue_query(0, 100, true), "offset=0&limit=100&around=current");
+        assert_eq!(queue_query(50, 500, true), "offset=50&limit=500&around=current");
     }
 
     #[test]

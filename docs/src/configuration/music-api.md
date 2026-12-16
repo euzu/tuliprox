@@ -444,7 +444,10 @@ current username.
 
 The Web UI reads music through a JSON API under `/api/v1/me/music/*`, behind the same API user JWT as the rest of
 `/api/v1/me/*`. It is internal to the Web UI: it serves the same per-target catalog and per-user state as `/rest`,
-with the same visibility rules, and answers JSON only. Track, album, artist and playlist DTOs carry a `cover_id`
+with the same visibility rules. The list routes below (home, albums, album, artists, artist, songs, genres, genre,
+playlists, playlist detail, search and the queue page) stream their answers and answer CBOR instead of JSON on
+`Accept: application/cbor`; both shapes decode to the same DTOs. Track, album, artist and playlist DTOs carry a
+`cover_id`
 (the album id when the album has a cover) plus a `cover_url` with a bound cover token at size 300 when a cover
 exists; playback URLs come from the stream-url route below.
 
@@ -466,7 +469,7 @@ number answers 400, a larger limit clamps to 500) and answer `{ "items": [...], 
 | `GET /api/v1/me/music/genres` | Genres with counts from visible tracks and albums | - |
 | `GET /api/v1/me/music/genres/{name}` | Genre with one page of its albums and songs | - |
 | `GET /api/v1/me/music/playlists` | Own playlists plus public playlists of other users | - |
-| `GET /api/v1/me/music/playlists/{id}` | Playlist with its visible tracks | - |
+| `GET /api/v1/me/music/playlists/{id}` | Playlist with its visible tracks; `offset`/`limit` page the tracks (without a `limit` every visible track answers, as before) | - |
 | `GET /api/v1/me/music/search?q=` | Songs, albums and artists per section, each section one page | - |
 | `GET /api/v1/me/music/lyrics/{track_id}` | Synced lines when a timed `.lrc` sidecar exists, else plain lines | - |
 | `POST /api/v1/me/music/import/spotify` | Import a public Spotify playlist or album into a playlist of the user | - |
@@ -646,26 +649,37 @@ fences) as the Subsonic handlers, so both APIs always show the same stars, ratin
 | `PUT /api/v1/me/music/playlists/{id}` | `{ "name"?, "public"?, "track_ids"? }` (rename, flag, replace entries); owner only |
 | `POST /api/v1/me/music/playlists/{id}/tracks` | `{ "track_ids": [...] }` appended in order; owner only |
 | `DELETE /api/v1/me/music/playlists/{id}` | Answers 204; owner only |
-| `GET /api/v1/me/music/queue` | `{ "tracks", "current_index", "position_ms" }`: visible tracks in queue order, current remapped |
-| `PUT /api/v1/me/music/queue` | Body `{ "track_ids", "current_index", "position_ms" }`; answers like GET. Optional `"client_id"` and `"seq"` stamp from the player; see below |
+| `GET /api/v1/me/music/queue` | One page `{ "revision", "total", "current_entry_id"?, "current_index"?, "position_ms", "offset", "limit", "entries": [{ "entry_id", "track" }] }`; `offset` and `limit` (default 100, maximum 500) page the visible entries, `around=current` returns the page holding the current entry; CBOR on `Accept: application/cbor` |
+| `PUT /api/v1/me/music/queue/position` | `{ "revision", "entry_id", "position_ms" }`; answers the same fields back. A stale revision or an unknown entry answers `409 { "error": "queue_superseded" }` |
+| `POST /api/v1/me/music/queue/ops` | `{ "revision"?, "ops": [...] }`; atomic edits, see below. Answers `{ "revision", "created_entry_ids" }` |
 | `POST /api/v1/me/music/now-playing/{id}` | `{ "time_ms"? }`; notes now playing without counting a play |
 | `POST /api/v1/me/music/scrobble/{id}` | `{ "time_ms"? }`; counts the play, records the history and forwards to external scrobblers |
 
-PUT stores the queue as the Subsonic play queue so other clients resume it. Entries that are no longer visible
-drop out of the GET answer without changing the stored queue. A saved current on a dropped entry falls back
-to the next visible track at position zero; the saved position stays only with a still-visible current. A PUT
-keeps hidden stored entries the way a playlist update does: each hidden entry stays behind its nearest
-surviving visible predecessor (at the front when none survives), so a seek-only save of the visible list
-cannot drop them, and the stored current index is recomputed onto the same visible entry. The Subsonic
-`savePlayQueue` routes keep their explicit replace semantics for external clients.
+The queue is shared with the Subsonic play queue, so other clients resume the same queue. Every entry carries
+a stable per-user entry id and an order key; only the entries an edit names change on disk. The player tracks the
+queue `revision`, which grows on every content change (queue edits and Subsonic saves) and never on a position
+write. A position write lands only while its `revision` still matches and its entry still exists, so a stale or
+superseded write answers `409 { "error": "queue_superseded" }` and stores nothing.
 
-The web player stamps every save with a random `client_id` per player mount and a `seq` that increases with
-each save. The server remembers the last accepted `seq` of up to eight mounts and answers
-`409 { "error": "queue_superseded" }` to a save whose `seq` does not advance past its own mount's last accepted
-save, so a save that timed out in the browser and arrives late cannot overwrite a newer one, also when another
-mount saved in between. The least recently written mount leaves the remembered set and starts over. Saves
-without the stamp (Subsonic clients and other API clients) keep the plain last-write behavior and leave the
-remembered sequences untouched.
+Queue edits go through `POST /api/v1/me/music/queue/ops` as one atomic batch: either every edit applies or none
+does. The edits are `append` (`track_ids`), `insert_after` (`entry_id` or `null` for the front, `track_ids`),
+`remove` (`entry_ids`), `move` (`entry_id`, `after` or `null` for the front), `clear`, `play` (`track_ids`,
+`start_index`), `set_current` (`entry_id`, `position_ms`), `remove_after` (`entry_id`; drops every entry after it,
+hidden entries included) and `shuffle_after` (`entry_id` or `null` for the whole queue, `seed`; shuffles the entries
+after it server side, hidden entries included), each tagged with its `"op"` name. A batch may omit
+`"revision"`; when it is given it must still match, which the player uses for moves and current changes from a
+stale window. An unknown entry id answers `409 { "error": "queue_superseded" }`, a track id outside the user's
+target answers 404, and a batch whose result would pass the 5000-entry limit answers
+`400 { "error": "limit" }` with no change. The answer carries the new revision and the entry ids the batch
+created, never the whole queue.
+
+Hidden entries (tracks the user's target cannot currently see) stay stored. Reads skip them server side:
+`total`, `current_index` and the page count visible entries only, and a hidden current entry answers no current
+id, no index and position zero. Edits never touch entries they do not name, so append, insert, remove and move
+leave hidden entries in place; `clear`, `play`, `remove_after` and `shuffle_after` act on the named tail as a
+whole, hidden entries included. The
+Subsonic `savePlayQueue` routes keep their explicit full-replace semantics for external clients; a replace
+assigns fresh entry ids and bumps the revision.
 
 Only the playlist owner may change a playlist; another user answers 403 and an unknown playlist 404. Ids outside
 the user's target answer 404 on the write routes and store nothing, like on `/rest`.
@@ -691,9 +705,12 @@ remaining. When the browser cannot play a track format, the player requests the 
 with `time_offset`; regular playback seeks with `currentTime`. A media error mints a fresh stream URL once
 and resumes at the previous position, which covers expired bound tokens. The Media Session API supplies lock
 screen and hardware key controls (play, pause, previous, next, seek). Volume is kept in the browser local
-storage. The play queue syncs to `PUT /api/v1/me/music/queue` two seconds after the last change and restores
-paused at the saved position on the next visit from the single `GET /api/v1/me/music/queue` answer, which
-already carries the visible tracks, so other Subsonic clients resume the same queue. Dragging the seek slider
+storage. The player keeps only a window of queue entries around the current track (one 100-entry page on either
+side), loads more pages when the queue panel scrolls, and sends edits as queue operations. Seeks, track changes
+and a periodic save while playing send position-only updates two seconds after the last change. It restores
+paused at the saved position on the next visit from the page around the current entry, so other Subsonic clients
+resume the same queue. When a write answers `queue_superseded`, the player refetches that page instead of
+overwriting the newer queue. Dragging the seek slider
 only moves the displayed position; the seek follows on release, so transcoded playback reloads once per drag
 instead of once per step. Starting a track posts now-playing, and a play scrobbles once after half of the track (at most four minutes).
 Only actually heard playback counts toward that scrobble, so seeking near the end of a track does not submit one. On a

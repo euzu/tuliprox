@@ -2,6 +2,27 @@
 
 ## Unreleased
 
+- **Music list answers stream as JSON or CBOR, and queue tail edits reach the whole queue.** The Web UI music list
+  routes (home, albums, album, artists, artist, songs, genres, genre, playlists, playlist detail, search and the
+  queue page) now stream their answers through the shared serialization helpers and answer CBOR on
+  `Accept: application/cbor`, which the Web UI requests for these routes; both shapes decode to the same DTOs.
+  `GET /api/v1/me/music/playlists/{id}` gained `offset`/`limit` paging for its tracks (without a `limit` it still
+  answers every visible track). The queue ops gained `remove_after` and `shuffle_after`, which act on every entry
+  after the named one server side, hidden entries included, so clear-upcoming and shuffle no longer stop at the
+  loaded player window. The player prefetches the next queue page when the current entry nears the window edge and
+  fetches around the current entry when a move runs past the window, instead of stalling at its edge.
+
+- **Web UI queue edits are operations on stable entries, with paged streamed reads.** The saved play queue now
+  carries a per-user entry id and an order key per entry plus a revision that grows on every content change, and
+  a flush writes only the entries an edit touched. `GET /api/v1/me/music/queue` answers one visible page
+  (default limit 100, maximum 500, `around=current` for the page holding the current entry) streamed as JSON or
+  CBOR, `PUT /api/v1/me/music/queue/position` saves the position only while its revision matches, and
+  `POST /api/v1/me/music/queue/ops` applies append, insert, remove, move, clear, play and set-current edits
+  atomically and answers the new revision with the created entry ids. The old full-list queue save and its
+  per-mount stamp are gone. The Subsonic play queue routes keep their full replace and full list semantics; a
+  replace assigns fresh entry ids and bumps the revision. The web player keeps a window of entries around the
+  current track, loads more pages on scroll, and refetches that window when a write is superseded.
+
 - **Music user state now lives in a B+Tree file per user.** Stars, ratings, play counts, playlists, the play queue,
   bookmarks, recent plays and the scrobbling connections are stored as individual records in
   `<storage_dir>/subsonic/users/<hash>.db` instead of one JSON file per user, and a flush writes only the records

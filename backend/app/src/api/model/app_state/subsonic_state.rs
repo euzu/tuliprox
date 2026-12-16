@@ -46,9 +46,10 @@ pub const MAX_NOW_PLAYING_TOTAL: usize = 1000;
 pub const MAX_NAME_CHARS: usize = 256;
 pub const MAX_COMMENT_CHARS: usize = 1024;
 pub const MAX_RECENT_PLAYS: usize = 1500;
-/// How many queue clients keep their last accepted sequence. The
-/// least recently written client leaves first.
-pub const MAX_QUEUE_CLIENT_SEQS: usize = 8;
+/// Spacing of the queue order keys. An insert between two
+/// neighbours takes the midpoint of their orders; the whole
+/// queue renumbers in one batch when no gap is left.
+pub const QUEUE_ORDER_STEP: u64 = 1 << 20;
 const FLUSH_DELAY: std::time::Duration = std::time::Duration::from_secs(2);
 /// How long one disk listing stays reusable. Writes in this process
 /// land in loaded memory first, so a short listing cache only delays
@@ -93,58 +94,312 @@ pub struct PlaylistData {
     pub order: u64,
 }
 
-/// The saved play queue of one user. The client sequences at the
-/// end order the writes of each Web UI player mount: every mount
-/// counts its own accepted saves, so a late save stays stale even
-/// after another mount saved in between. Appended last and never
-/// skipped when serializing, so older files decode with a missing
-/// map and the field order stays stable.
+/// One queue entry in memory: its order key, its stable entry
+/// id and its track id. Entries stay sorted by order key, so the
+/// vector order is the queue order and an edit touches only the
+/// entries it names.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QueueEntryData {
+    pub order: u64,
+    pub entry_id: u64,
+    pub track_id: String,
+}
+
+/// The saved play queue of one user. Entry ids come from the
+/// per-user monotonic counter and never change for the life of an
+/// entry; `revision` grows on every content change (queue edits
+/// and Subsonic saves) and anchors the position writes, which
+/// never bump it. Both counters sit at the end of the stored
+/// meta record.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct QueueData {
     #[serde(default)]
-    pub entries: Vec<String>,
+    pub entries: Vec<QueueEntryData>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub current: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub current_index: Option<usize>,
+    pub current_entry_id: Option<u64>,
     #[serde(default)]
     pub position_ms: i64,
     #[serde(default)]
     pub changed_ms: i64,
     #[serde(default)]
     pub changed_by: String,
-    /// Last accepted sequence per queue client, least recently
-    /// written first. Bounded by `MAX_QUEUE_CLIENT_SEQS`.
+    /// Next entry id to hand out. Appended last with `revision`,
+    /// so older records decode with both at zero.
     #[serde(default)]
-    pub client_seqs: Vec<(String, u64)>,
+    pub next_entry_id: u64,
+    #[serde(default)]
+    pub revision: u64,
 }
 
-/// The last accepted sequence of one queue client, if it is still
-/// remembered.
-pub fn queue_client_seq(client_seqs: &[(String, u64)], client_id: &str) -> Option<u64> {
-    client_seqs.iter().rev().find(|(id, _)| id == client_id).map(|(_, seq)| *seq)
+/// The orders for `count` entries inserted at `at`, spaced
+/// between the neighbours there. `None` when no gap is left and
+/// the caller renumbers the whole queue instead.
+fn orders_for_insert(entries: &[QueueEntryData], at: usize, count: usize) -> Option<Vec<u64>> {
+    if count == 0 {
+        return Some(Vec::new());
+    }
+    let step = |index: usize| QUEUE_ORDER_STEP.saturating_mul(u64::try_from(index + 1).unwrap_or(u64::MAX));
+    let prev = if at == 0 { None } else { entries.get(at - 1).map(|entry| entry.order) };
+    let next = entries.get(at).map(|entry| entry.order);
+    let orders: Vec<u64> = match (prev, next) {
+        (None, None) => (0..count).map(step).collect(),
+        (Some(prev), None) => {
+            let mut result = Vec::with_capacity(count);
+            for index in 0..count {
+                result.push(prev.checked_add(step(index))?);
+            }
+            result
+        }
+        (None, Some(next)) => {
+            let mut result = Vec::with_capacity(count);
+            for index in 0..count {
+                let order = u128::from(next) * u128::try_from(index + 1).ok()? / u128::try_from(count + 1).ok()?;
+                if order >= u128::from(next) {
+                    return None;
+                }
+                result.push(u64::try_from(order).ok()?);
+            }
+            result
+        }
+        (Some(prev), Some(next)) => {
+            if next <= prev {
+                return None;
+            }
+            let gap = u128::from(next - prev);
+            let mut result = Vec::with_capacity(count);
+            for index in 0..count {
+                let order =
+                    u128::from(prev) + gap * u128::try_from(index + 1).ok()? / u128::try_from(count + 1).ok()?;
+                if order <= u128::from(prev) || order >= u128::from(next) {
+                    return None;
+                }
+                result.push(u64::try_from(order).ok()?);
+            }
+            result
+        }
+    };
+    if orders.windows(2).any(|pair| pair[0] >= pair[1]) {
+        return None;
+    }
+    Some(orders)
 }
 
-/// Whether a stamped queue write may land over the stored queue.
-/// Only a write whose sequence does not advance past the last
-/// accepted save of the same client is stale; unstamped writes
-/// and writes of other clients keep the plain last-write behavior.
-pub fn queue_write_accepted(client_seqs: &[(String, u64)], client_id: Option<&str>, seq: Option<u64>) -> bool {
-    match (client_id, seq) {
-        (Some(client_id), Some(seq)) => queue_client_seq(client_seqs, client_id).is_none_or(|stored| seq > stored),
-        _ => true,
+/// Fisher-Yates shuffle driven by one linear generator. The
+/// seed keeps shuffles of the same segment reproducible.
+fn seeded_shuffle<T>(items: &mut [T], seed: u64) {
+    let mut state = if seed == 0 { 0x9e37_79b9_7f4a_7c15 } else { seed };
+    for index in (1..items.len()).rev() {
+        state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+        let other = usize::try_from(state >> 33).unwrap_or(usize::MAX) % (index + 1);
+        items.swap(index, other);
     }
 }
 
-/// Remembers the accepted sequence of one queue client as the most
-/// recent entry. The map stays bounded: the least recently written
-/// client leaves first and starts its sequence over later.
-pub fn record_queue_client_seq(client_seqs: &mut Vec<(String, u64)>, client_id: &str, seq: u64) {
-    client_seqs.retain(|(id, _)| id != client_id);
-    client_seqs.push((client_id.to_string(), seq));
-    let excess = client_seqs.len().saturating_sub(MAX_QUEUE_CLIENT_SEQS);
-    if excess > 0 {
-        client_seqs.drain(0..excess);
+impl QueueData {
+    /// The position of one entry id in queue order.
+    pub fn entry_index(&self, entry_id: u64) -> Option<usize> {
+        self.entries.iter().position(|entry| entry.entry_id == entry_id)
+    }
+
+    /// The next per-user entry id. Zero stays unused, even across
+    /// a wrap, because reads treat it as "nothing handed out yet".
+    fn take_entry_id(&mut self) -> u64 {
+        let id = self.next_entry_id.max(1);
+        self.next_entry_id = id.saturating_add(1);
+        if self.next_entry_id == 0 {
+            self.next_entry_id = 1;
+        }
+        id
+    }
+
+    /// Respacing every order key in queue order. Only an insert
+    /// that finds no gap left calls this, so the batch writes
+    /// every entry once and later inserts have room again.
+    fn renumber(&mut self) {
+        for (index, entry) in self.entries.iter_mut().enumerate() {
+            entry.order = QUEUE_ORDER_STEP.saturating_mul(u64::try_from(index + 1).unwrap_or(u64::MAX));
+        }
+    }
+
+    /// Inserts tracks at `at` with fresh entry ids and returns
+    /// the ids in insertion order.
+    pub fn insert_at(&mut self, at: usize, track_ids: &[String]) -> Vec<u64> {
+        let at = at.min(self.entries.len());
+        let mut created = Vec::with_capacity(track_ids.len());
+        let mut fresh: Vec<QueueEntryData> = Vec::with_capacity(track_ids.len());
+        for track_id in track_ids {
+            let entry_id = self.take_entry_id();
+            created.push(entry_id);
+            fresh.push(QueueEntryData { order: 0, entry_id, track_id: track_id.clone() });
+        }
+        if let Some(orders) = orders_for_insert(&self.entries, at, fresh.len()) {
+            for (entry, order) in fresh.iter_mut().zip(orders) {
+                entry.order = order;
+            }
+            for (offset, entry) in fresh.into_iter().enumerate() {
+                self.entries.insert(at + offset, entry);
+            }
+        } else {
+            for (offset, entry) in fresh.into_iter().enumerate() {
+                self.entries.insert(at + offset, entry);
+            }
+            self.renumber();
+        }
+        created
+    }
+
+    /// Appends one track at the end and returns its entry id.
+    pub fn push_entry(&mut self, track_id: &str) -> u64 {
+        self.insert_at(self.entries.len(), &[track_id.to_string()]).into_iter().next().unwrap_or(0)
+    }
+
+    /// Moves one entry right after `after`, or to the front when
+    /// `after` is unset. The entry keeps its id; only its order
+    /// key (or the whole queue on a renumber) changes.
+    pub fn move_entry(&mut self, entry_id: u64, after: Option<u64>) -> Result<(), UserStateError> {
+        let from = self.entry_index(entry_id).ok_or(UserStateError::Superseded)?;
+        if after == Some(entry_id) {
+            return Ok(());
+        }
+        if let Some(after_id) = after {
+            if self.entry_index(after_id).is_none() {
+                return Err(UserStateError::Superseded);
+            }
+        }
+        let entry = self.entries.remove(from);
+        let at = match after {
+            None => 0,
+            Some(after_id) => self.entry_index(after_id).map_or(0, |index| index + 1),
+        };
+        if let Some(mut orders) = orders_for_insert(&self.entries, at, 1) {
+            let mut entry = entry;
+            entry.order = orders.remove(0);
+            self.entries.insert(at, entry);
+        } else {
+            self.entries.insert(at, entry);
+            self.renumber();
+        }
+        Ok(())
+    }
+
+    /// Removes the named entries. Removing the current entry
+    /// hands the current slot to the next surviving entry (the
+    /// previous one at the end) at position zero.
+    pub fn remove_entries(&mut self, entry_ids: &[u64]) -> Result<(), UserStateError> {
+        for entry_id in entry_ids {
+            if self.entry_index(*entry_id).is_none() {
+                return Err(UserStateError::Superseded);
+            }
+        }
+        let removed_current = self.current_entry_id.is_some_and(|current| entry_ids.contains(&current));
+        let mut fallback: Option<u64> = None;
+        if removed_current {
+            let current = self.current_entry_id.unwrap_or(0);
+            let current_index = self.entry_index(current).unwrap_or(0);
+            for entry in self.entries.iter().skip(current_index + 1) {
+                if !entry_ids.contains(&entry.entry_id) {
+                    fallback = Some(entry.entry_id);
+                    break;
+                }
+            }
+            if fallback.is_none() {
+                for entry in self.entries[..current_index].iter().rev() {
+                    if !entry_ids.contains(&entry.entry_id) {
+                        fallback = Some(entry.entry_id);
+                        break;
+                    }
+                }
+            }
+        }
+        self.entries.retain(|entry| !entry_ids.contains(&entry.entry_id));
+        if removed_current {
+            self.current_entry_id = fallback;
+            self.position_ms = 0;
+        }
+        Ok(())
+    }
+
+    /// Drops every entry after the named one and returns how
+    /// many went. When the dropped tail held the current entry,
+    /// the named entry becomes current at position zero.
+    pub fn remove_after(&mut self, entry_id: u64) -> Result<usize, UserStateError> {
+        let at = self.entry_index(entry_id).ok_or(UserStateError::Superseded)?;
+        let removed_current =
+            self.current_entry_id.is_some_and(|current| self.entry_index(current).is_some_and(|index| index > at));
+        let removed = self.entries.len() - at - 1;
+        self.entries.truncate(at + 1);
+        if removed_current {
+            self.current_entry_id = Some(entry_id);
+            self.position_ms = 0;
+        }
+        Ok(removed)
+    }
+
+    /// Shuffles the entries after the named one, or every entry
+    /// when no entry is named. Entries keep their ids; only
+    /// their order keys change, rewritten for the shuffled
+    /// segment in one batch.
+    pub fn shuffle_after(&mut self, entry_id: Option<u64>, seed: u64) -> Result<(), UserStateError> {
+        let start = match entry_id {
+            None => 0,
+            Some(id) => self.entry_index(id).ok_or(UserStateError::Superseded)? + 1,
+        };
+        if start >= self.entries.len() {
+            return Ok(());
+        }
+        seeded_shuffle(&mut self.entries[start..], seed);
+        self.rewrite_segment_orders(start);
+        Ok(())
+    }
+
+    /// Respacing the order keys of the segment from `start` on,
+    /// behind the entry before it. Falls back to a whole-queue
+    /// renumber when the segment no longer fits behind the anchor.
+    fn rewrite_segment_orders(&mut self, start: usize) {
+        let base = if start == 0 { 0 } else { self.entries[start - 1].order };
+        let mut previous = base;
+        let mut fits = true;
+        for (index, entry) in self.entries.iter_mut().skip(start).enumerate() {
+            let offset = QUEUE_ORDER_STEP
+                .checked_mul(u64::try_from(index + 1).unwrap_or(u64::MAX))
+                .and_then(|step| base.checked_add(step));
+            match offset {
+                Some(order) if order > previous => {
+                    entry.order = order;
+                    previous = order;
+                }
+                _ => {
+                    fits = false;
+                    break;
+                }
+            }
+        }
+        if !fits {
+            self.renumber();
+        }
+    }
+
+    /// Drops every entry and the current slot.
+    pub fn clear_entries(&mut self) {
+        self.entries.clear();
+        self.current_entry_id = None;
+        self.position_ms = 0;
+    }
+
+    /// Sets the current entry and position in one step.
+    pub fn set_current_entry(&mut self, entry_id: u64, position_ms: i64) -> Result<(), UserStateError> {
+        if self.entry_index(entry_id).is_none() {
+            return Err(UserStateError::Superseded);
+        }
+        self.current_entry_id = Some(entry_id);
+        self.position_ms = position_ms.max(0);
+        Ok(())
+    }
+
+    /// Grows the revision past zero on every content change.
+    pub fn bump_revision(&mut self) {
+        let next = self.revision.wrapping_add(1);
+        self.revision = if next == 0 { 1 } else { next };
     }
 }
 
@@ -287,7 +542,7 @@ impl fmt::Debug for UserStateData {
 
 // One record kind per item of the persisted state. The key of a
 // record is its kind byte plus the item id. Queue entries carry a
-// zero-padded index as their id and recent plays carry play time
+// zero-padded order key as their id and recent plays carry play time
 // plus sequence, so the sorted record order is the state order.
 // Playlist order lives in the stored value, assigned once at
 // creation, so a removal never rewrites the surviving playlists.
@@ -317,6 +572,8 @@ struct MetaRecord {
     queue_position_ms: i64,
     queue_changed_ms: i64,
     queue_changed_by: String,
+    /// Legacy per-client queue sequences. Kept for the stored
+    /// field order; writes store it empty and reads ignore it.
     queue_client_seqs: Vec<(String, u64)>,
     /// Next playlist order to hand out. Appended last; a removal
     /// leaves a gap in the stored orders instead of shifting them.
@@ -326,6 +583,27 @@ struct MetaRecord {
     /// play record carries the sequence it was assigned.
     #[serde(default)]
     next_play_seq: u64,
+    /// The current queue entry id. Appended last with the queue
+    /// counters; the legacy current fields above stay written
+    /// from the same entry for older readers.
+    #[serde(default)]
+    queue_current_entry_id: Option<u64>,
+    /// Next queue entry id to hand out, appended last. Entry ids
+    /// only ever grow, so a removed entry id never comes back.
+    #[serde(default)]
+    queue_next_entry_id: u64,
+    /// Queue content revision, appended last. Grows on every
+    /// queue content change; position writes leave it alone.
+    #[serde(default)]
+    queue_revision: u64,
+}
+
+/// One queue entry as stored: the stable entry id and the track
+/// id. The record key carries the order key.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct StoredQueueEntry {
+    entry_id: u64,
+    track_id: String,
 }
 
 /// One playlist as stored. `order` keeps the playlist list order
@@ -386,7 +664,7 @@ enum StateRecord {
     Rating(i64),
     Play(PlayStat),
     Playlist(StoredPlaylist),
-    QueueEntry(String),
+    QueueEntry(StoredQueueEntry),
     Bookmark(StoredBookmark),
     ListenBrainz(String),
     LastFm(StoredLastFm),
@@ -1837,18 +2115,29 @@ async fn persist_snapshot(
 /// snapshot username and version land in the meta record.
 fn state_records(data: &UserStateData) -> BTreeMap<StateKey, StateRecord> {
     let mut records: BTreeMap<StateKey, StateRecord> = BTreeMap::new();
+    let (queue_current, queue_current_index) = match data
+        .play_queue
+        .current_entry_id
+        .and_then(|entry_id| data.play_queue.entries.iter().position(|entry| entry.entry_id == entry_id))
+    {
+        Some(index) => (Some(data.play_queue.entries[index].track_id.clone()), Some(index)),
+        None => (None, None),
+    };
     let meta = MetaRecord {
         username: data.username.clone(),
         version: data.version,
         lastfm_auth_attempt: data.lastfm_auth_attempt,
-        queue_current: data.play_queue.current.clone(),
-        queue_current_index: data.play_queue.current_index,
+        queue_current,
+        queue_current_index,
         queue_position_ms: data.play_queue.position_ms,
         queue_changed_ms: data.play_queue.changed_ms,
         queue_changed_by: data.play_queue.changed_by.clone(),
-        queue_client_seqs: data.play_queue.client_seqs.clone(),
+        queue_client_seqs: Vec::new(),
         next_playlist_order: data.next_playlist_order,
         next_play_seq: data.next_play_seq,
+        queue_current_entry_id: data.play_queue.current_entry_id,
+        queue_next_entry_id: data.play_queue.next_entry_id,
+        queue_revision: data.play_queue.revision,
     };
     records.insert((KIND_META, String::new()), StateRecord::Meta(meta));
     for (id, starred_ms) in &data.starred {
@@ -1874,11 +2163,13 @@ fn state_records(data: &UserStateData) -> BTreeMap<StateKey, StateRecord> {
         };
         records.insert((KIND_PLAYLIST, playlist.id.clone()), StateRecord::Playlist(stored));
     }
-    // Queue entries key on their vector index, so inserting or
-    // removing an entry rewrites the entries behind it. Note: this
-    // scheme stays only until queue entries carry stable order keys.
-    for (index, track_id) in data.play_queue.entries.iter().enumerate() {
-        records.insert((KIND_QUEUE_ENTRY, format!("{index:020}")), StateRecord::QueueEntry(track_id.clone()));
+    // Queue entries key on their order key, so an insert,
+    // remove or move writes only the entries it touched. The
+    // zero-padded order keeps the sorted record order equal to
+    // the queue order.
+    for entry in &data.play_queue.entries {
+        let stored = StoredQueueEntry { entry_id: entry.entry_id, track_id: entry.track_id.clone() };
+        records.insert((KIND_QUEUE_ENTRY, format!("{:020}", entry.order)), StateRecord::QueueEntry(stored));
     }
     for (id, bookmark) in &data.bookmarks {
         let stored = StoredBookmark {
@@ -1936,12 +2227,40 @@ fn diff_records(persisted: &UserStateData, current: &UserStateData) -> (Vec<(Sta
     (upserts, deletes)
 }
 
+/// Resolves the legacy current track and raw index of records
+/// older than entry ids onto the loaded entries, where both
+/// sides exist.
+fn resolve_legacy_queue_current(
+    data: &mut UserStateData,
+    legacy_current: Option<&String>,
+    legacy_index: Option<usize>,
+) {
+    if data.play_queue.current_entry_id.is_none() {
+        if let Some(index) = legacy_index {
+            if let Some(entry) = data.play_queue.entries.get(index) {
+                if legacy_current.is_none_or(|current| current == &entry.track_id) {
+                    data.play_queue.current_entry_id = Some(entry.entry_id);
+                }
+            }
+        }
+        if data.play_queue.current_entry_id.is_none() {
+            if let Some(current) = legacy_current {
+                if let Some(entry) = data.play_queue.entries.iter().find(|entry| &entry.track_id == current) {
+                    data.play_queue.current_entry_id = Some(entry.entry_id);
+                }
+            }
+        }
+    }
+}
+
 /// Assembles a state from its records in sorted key order,
 /// streaming one record at a time so the load never holds a full
 /// second copy of the file next to the state it builds. A record
 /// whose value variant does not match its kind byte fails the load.
 fn records_to_data(records: impl Iterator<Item = io::Result<(StateKey, StateRecord)>>) -> io::Result<UserStateData> {
     let mut data = UserStateData::default();
+    let mut legacy_queue_current: Option<String> = None;
+    let mut legacy_queue_index: Option<usize> = None;
     let mut playlists: Vec<(u64, PlaylistData)> = Vec::new();
     for entry in records {
         let ((kind, id), record) = entry?;
@@ -1950,12 +2269,14 @@ fn records_to_data(records: impl Iterator<Item = io::Result<(StateKey, StateReco
                 data.username = meta.username;
                 data.version = meta.version;
                 data.lastfm_auth_attempt = meta.lastfm_auth_attempt;
-                data.play_queue.current = meta.queue_current;
-                data.play_queue.current_index = meta.queue_current_index;
+                legacy_queue_current = meta.queue_current;
+                legacy_queue_index = meta.queue_current_index;
+                data.play_queue.current_entry_id = meta.queue_current_entry_id;
                 data.play_queue.position_ms = meta.queue_position_ms;
                 data.play_queue.changed_ms = meta.queue_changed_ms;
                 data.play_queue.changed_by = meta.queue_changed_by;
-                data.play_queue.client_seqs = meta.queue_client_seqs;
+                data.play_queue.next_entry_id = meta.queue_next_entry_id;
+                data.play_queue.revision = meta.queue_revision;
                 data.next_playlist_order = meta.next_playlist_order;
                 data.next_play_seq = meta.next_play_seq;
             }
@@ -1984,8 +2305,13 @@ fn records_to_data(records: impl Iterator<Item = io::Result<(StateKey, StateReco
                     },
                 ));
             }
-            (KIND_QUEUE_ENTRY, StateRecord::QueueEntry(track_id)) => {
-                data.play_queue.entries.push(track_id);
+            (KIND_QUEUE_ENTRY, StateRecord::QueueEntry(stored)) => {
+                let order = id.parse::<u64>().unwrap_or(0);
+                data.play_queue.entries.push(QueueEntryData {
+                    order,
+                    entry_id: stored.entry_id,
+                    track_id: stored.track_id,
+                });
             }
             (KIND_BOOKMARK, StateRecord::Bookmark(stored)) => {
                 data.bookmarks.insert(
@@ -2026,6 +2352,10 @@ fn records_to_data(records: impl Iterator<Item = io::Result<(StateKey, StateReco
     }
     if let Some(max_seq) = data.recent_play_seqs.iter().copied().max() {
         data.next_play_seq = data.next_play_seq.max(max_seq.saturating_add(1));
+    }
+    resolve_legacy_queue_current(&mut data, legacy_queue_current.as_ref(), legacy_queue_index);
+    if let Some(max_id) = data.play_queue.entries.iter().map(|entry| entry.entry_id).max() {
+        data.play_queue.next_entry_id = data.play_queue.next_entry_id.max(max_id.saturating_add(1));
     }
     Ok(data)
 }
@@ -2110,10 +2440,10 @@ fn write_user_diff(path: &Path, upserts: &[(StateKey, StateRecord)], deletes: &[
 #[cfg(test)]
 mod tests {
     use super::{
-        ensure_bookmark_room, ensure_comment_len, ensure_name_len, ensure_playlist_entries, ensure_playlist_room,
-        ensure_queue_entries, persist_snapshot, queue_client_seq, queue_write_accepted, record_queue_client_seq,
-        FlushSnapshot, NowPlayingEntry, PersistOutcome, ScrobbleEvent, ScrobbleHook, SubsonicUserState, UserStateData,
-        UserStateError, MAX_QUEUE_CLIENT_SEQS,
+        diff_records, ensure_bookmark_room, ensure_comment_len, ensure_name_len, ensure_playlist_entries,
+        ensure_playlist_room, ensure_queue_entries, persist_snapshot, FlushSnapshot, NowPlayingEntry, PersistOutcome,
+        QueueData, QueueEntryData, ScrobbleEvent, ScrobbleHook, SubsonicUserState, UserStateData, UserStateError,
+        KIND_META, KIND_QUEUE_ENTRY, QUEUE_ORDER_STEP,
     };
     use std::{path::PathBuf, sync::Arc};
     use tempfile::TempDir;
@@ -2801,44 +3131,135 @@ mod tests {
     }
 
     #[test]
-    fn queue_write_acceptance_only_rejects_stale_same_client_sequences() {
-        let mut seqs: Vec<(String, u64)> = Vec::new();
-        assert!(queue_write_accepted(&seqs, Some("mount-a"), Some(1)), "the first stamped save lands");
-        record_queue_client_seq(&mut seqs, "mount-a", 2);
-        assert!(queue_write_accepted(&seqs, Some("mount-a"), Some(3)), "an advancing save lands");
-        assert!(!queue_write_accepted(&seqs, Some("mount-a"), Some(2)), "an equal save is stale");
-        assert!(!queue_write_accepted(&seqs, Some("mount-a"), Some(1)), "an older save is stale");
-        assert!(queue_write_accepted(&seqs, Some("mount-b"), Some(1)), "another client starts over");
-        assert!(queue_write_accepted(&seqs, None, None), "an unstamped save keeps last-write");
-        assert!(queue_write_accepted(&seqs, Some("mount-a"), None), "a half stamp keeps last-write");
-        assert!(queue_write_accepted(&seqs, None, Some(1)), "a sequence alone keeps last-write");
-        assert_eq!(queue_client_seq(&seqs, "mount-a"), Some(2));
-        assert_eq!(queue_client_seq(&seqs, "mount-b"), None);
+    fn queue_inserts_take_the_midpoint_and_the_front_takes_the_opening_gap() {
+        let mut queue = QueueData::default();
+        assert_eq!(queue.push_entry("a"), 1);
+        assert_eq!(queue.push_entry("b"), 2);
+        assert_eq!(queue.entries[0].order, QUEUE_ORDER_STEP);
+        assert_eq!(queue.entries[1].order, 2 * QUEUE_ORDER_STEP);
+        assert_eq!(queue.insert_at(1, &["x".to_string()]), vec![3]);
+        assert_eq!(queue.entries[1].track_id, "x");
+        assert_eq!(queue.entries[1].order, QUEUE_ORDER_STEP + QUEUE_ORDER_STEP / 2);
+        assert_eq!(queue.insert_at(0, &["head".to_string()]), vec![4]);
+        assert_eq!(queue.entries[0].track_id, "head");
+        assert_eq!(queue.entries[0].order, QUEUE_ORDER_STEP / 2);
+        assert_eq!(queue.next_entry_id, 5);
     }
 
     #[test]
-    fn queue_client_sequences_survive_other_clients_and_evict_least_recent() {
-        let mut seqs: Vec<(String, u64)> = Vec::new();
-        record_queue_client_seq(&mut seqs, "mount-a", 2);
-        record_queue_client_seq(&mut seqs, "mount-b", 1);
-        assert_eq!(seqs, vec![("mount-a".to_string(), 2), ("mount-b".to_string(), 1)]);
-        assert!(!queue_write_accepted(&seqs, Some("mount-a"), Some(1)), "a late mount-a save stays stale");
-        record_queue_client_seq(&mut seqs, "mount-a", 3);
+    fn queue_insert_without_a_gap_renumbers_the_whole_queue() {
+        let mut queue = QueueData {
+            entries: vec![
+                QueueEntryData { order: 0, entry_id: 1, track_id: "a".to_string() },
+                QueueEntryData { order: 1, entry_id: 2, track_id: "b".to_string() },
+            ],
+            next_entry_id: 3,
+            ..Default::default()
+        };
+        assert_eq!(queue.insert_at(1, &["x".to_string()]), vec![3]);
         assert_eq!(
-            seqs,
-            vec![("mount-b".to_string(), 1), ("mount-a".to_string(), 3)],
-            "a rewrite moves its client to the most recent end"
+            queue
+                .entries
+                .iter()
+                .map(|entry| (entry.order, entry.entry_id, entry.track_id.as_str()))
+                .collect::<Vec<_>>(),
+            vec![(QUEUE_ORDER_STEP, 1, "a"), (2 * QUEUE_ORDER_STEP, 3, "x"), (3 * QUEUE_ORDER_STEP, 2, "b"),]
         );
-        assert!(!queue_write_accepted(&seqs, Some("mount-b"), Some(1)), "mount-b keeps its own sequence");
+    }
 
-        for index in 0..7 {
-            record_queue_client_seq(&mut seqs, &format!("mount-c{index}"), 1);
+    #[test]
+    fn queue_remove_after_drops_the_tail_and_hands_current_to_the_anchor() {
+        let mut queue = QueueData::default();
+        for track in ["a", "b", "c", "d", "e"] {
+            queue.push_entry(track);
         }
-        assert_eq!(seqs.len(), MAX_QUEUE_CLIENT_SEQS, "the ninth client evicts the least recently written");
-        assert_eq!(seqs.first().map(|(id, _)| id.as_str()), Some("mount-a"), "mount-b left first");
-        assert_eq!(queue_client_seq(&seqs, "mount-b"), None);
-        assert!(queue_write_accepted(&seqs, Some("mount-b"), Some(1)), "an evicted client starts over");
-        assert!(!queue_write_accepted(&seqs, Some("mount-a"), Some(3)), "mount-a is still remembered");
+        queue.set_current_entry(4, 500).expect("current lands");
+        assert_eq!(queue.remove_after(2), Ok(3));
+        assert_eq!(queue.entries.iter().map(|entry| entry.entry_id).collect::<Vec<_>>(), vec![1, 2]);
+        assert_eq!(queue.current_entry_id, Some(2), "the anchor becomes current when the tail held it");
+        assert_eq!(queue.position_ms, 0);
+        assert_eq!(queue.remove_after(2), Ok(0), "nothing after the anchor stays a no-op");
+        assert_eq!(queue.remove_after(99), Err(UserStateError::Superseded));
+        assert_eq!(
+            queue.entries.iter().map(|entry| entry.entry_id).collect::<Vec<_>>(),
+            vec![1, 2],
+            "a rejected remove_after stores nothing"
+        );
+    }
+
+    #[test]
+    fn queue_shuffle_after_rewrites_only_the_tail_orders_for_a_fixed_seed() {
+        let mut queue = QueueData::default();
+        for track in ["a", "b", "c", "d", "e"] {
+            queue.push_entry(track);
+        }
+        queue.set_current_entry(2, 100).expect("current lands");
+        queue.shuffle_after(Some(2), 42).expect("shuffle lands");
+        assert_eq!(
+            queue.entries.iter().map(|entry| entry.track_id.as_str()).collect::<Vec<_>>(),
+            vec!["a", "b", "e", "c", "d"],
+            "seed 42 turns the tail [c, d, e] into [e, c, d]"
+        );
+        assert_eq!(queue.entries.iter().map(|entry| entry.entry_id).collect::<Vec<_>>(), vec![1, 2, 5, 3, 4]);
+        assert_eq!(queue.entries[0].order, QUEUE_ORDER_STEP, "the prefix keeps its orders");
+        assert_eq!(queue.entries[1].order, 2 * QUEUE_ORDER_STEP);
+        assert!(queue.entries.windows(2).all(|pair| pair[0].order < pair[1].order), "orders stay ascending");
+        assert_eq!(queue.current_entry_id, Some(2));
+
+        let mut whole = QueueData::default();
+        for track in ["a", "b", "c", "d", "e"] {
+            whole.push_entry(track);
+        }
+        whole.shuffle_after(None, 7).expect("whole shuffle lands");
+        assert_eq!(
+            whole.entries.iter().map(|entry| entry.track_id.as_str()).collect::<Vec<_>>(),
+            vec!["c", "b", "a", "e", "d"],
+            "seed 7 shuffles the whole queue into this exact order"
+        );
+        assert_eq!(whole.entries.iter().map(|entry| entry.entry_id).collect::<Vec<_>>(), vec![3, 2, 1, 5, 4]);
+        let before = whole.entries.clone();
+        assert_eq!(whole.shuffle_after(Some(99), 1), Err(UserStateError::Superseded));
+        assert_eq!(whole.entries, before, "an unknown anchor changes nothing");
+        assert_eq!(whole.shuffle_after(Some(4), 1), Ok(()), "entry 4 sits last, so nothing shuffles");
+        assert_eq!(whole.entries, before);
+    }
+
+    #[test]
+    fn queue_move_and_remove_keep_entry_ids_and_fix_the_current_slot() {
+        let mut queue = QueueData::default();
+        queue.push_entry("a");
+        queue.push_entry("b");
+        queue.push_entry("c");
+        queue.set_current_entry(2, 9000).expect("current lands");
+        queue.move_entry(3, None).expect("move to front lands");
+        assert_eq!(queue.entries.iter().map(|entry| entry.entry_id).collect::<Vec<_>>(), vec![3, 1, 2]);
+        assert_eq!(queue.current_entry_id, Some(2));
+        queue.remove_entries(&[2]).expect("remove lands");
+        assert_eq!(queue.entries.iter().map(|entry| entry.entry_id).collect::<Vec<_>>(), vec![3, 1]);
+        assert_eq!(queue.current_entry_id, Some(1), "the previous surviving entry takes the slot at the end");
+        assert_eq!(queue.position_ms, 0);
+        assert_eq!(queue.remove_entries(&[99]), Err(UserStateError::Superseded), "an unknown entry rejects whole");
+        assert_eq!(queue.entries.len(), 2, "the rejected remove changed nothing");
+    }
+
+    #[test]
+    fn queue_append_flush_diff_writes_one_entry_record_plus_meta() {
+        let mut persisted = UserStateData::default();
+        persisted.play_queue.push_entry("a");
+        persisted.play_queue.bump_revision();
+        let mut current = persisted.clone();
+        current.version += 1;
+        assert_eq!(current.play_queue.push_entry("b"), 2);
+        current.play_queue.bump_revision();
+        let (upserts, deletes) = diff_records(&persisted, &current);
+        assert!(deletes.is_empty(), "an append deletes nothing: {deletes:?}");
+        assert_eq!(upserts.len(), 2, "one queue entry plus the meta record: {upserts:?}");
+        assert_eq!(upserts.iter().filter(|(key, _)| key.0 == KIND_QUEUE_ENTRY).count(), 1);
+        assert_eq!(upserts.iter().filter(|(key, _)| key.0 == KIND_META).count(), 1);
+        assert_eq!(
+            upserts.iter().find(|(key, _)| key.0 == KIND_QUEUE_ENTRY).map(|(key, _)| key.1.clone()),
+            Some(format!("{:020}", 2 * QUEUE_ORDER_STEP))
+        );
     }
 
     struct RecordingHook {
@@ -3856,6 +4277,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[allow(clippy::too_many_lines)]
     async fn full_state_round_trips_through_flush_and_reload() {
         let dir = TempDir::new().expect("temp dir");
         let store = test_store(dir.path());
@@ -3888,13 +4310,13 @@ mod tests {
                     source_url: None,
                     order: 1,
                 });
-                data.play_queue.entries = vec!["song-1".to_string(), "song-2".to_string(), "song-9".to_string()];
-                data.play_queue.current = Some("song-2".to_string());
-                data.play_queue.current_index = Some(1);
-                data.play_queue.position_ms = 1234;
+                data.play_queue.push_entry("song-1");
+                data.play_queue.push_entry("song-2");
+                data.play_queue.push_entry("song-9");
+                data.play_queue.set_current_entry(2, 1234).expect("seed current entry");
                 data.play_queue.changed_ms = 777;
                 data.play_queue.changed_by = "webui".to_string();
-                data.play_queue.client_seqs = vec![("mount-a".to_string(), 3), ("mount-b".to_string(), 1)];
+                data.play_queue.revision = 7;
                 data.bookmarks.insert(
                     "song-1".to_string(),
                     super::BookmarkData {
@@ -3937,13 +4359,25 @@ mod tests {
         assert_eq!(loaded.playlists[0].source_url.as_deref(), Some("https://example.test/pl"));
         assert_eq!(loaded.playlists[1].id, "pl-a");
         assert_eq!(loaded.playlists[1].comment, None);
-        assert_eq!(loaded.play_queue.entries, ["song-1", "song-2", "song-9"]);
-        assert_eq!(loaded.play_queue.current.as_deref(), Some("song-2"));
-        assert_eq!(loaded.play_queue.current_index, Some(1));
+        assert_eq!(
+            loaded
+                .play_queue
+                .entries
+                .iter()
+                .map(|entry| (entry.order, entry.entry_id, entry.track_id.as_str()))
+                .collect::<Vec<_>>(),
+            vec![
+                (super::QUEUE_ORDER_STEP, 1, "song-1"),
+                (2 * super::QUEUE_ORDER_STEP, 2, "song-2"),
+                (3 * super::QUEUE_ORDER_STEP, 3, "song-9"),
+            ]
+        );
+        assert_eq!(loaded.play_queue.current_entry_id, Some(2));
         assert_eq!(loaded.play_queue.position_ms, 1234);
         assert_eq!(loaded.play_queue.changed_ms, 777);
         assert_eq!(loaded.play_queue.changed_by, "webui");
-        assert_eq!(loaded.play_queue.client_seqs, [("mount-a".to_string(), 3), ("mount-b".to_string(), 1)]);
+        assert_eq!(loaded.play_queue.next_entry_id, 4);
+        assert_eq!(loaded.play_queue.revision, 7);
         assert_eq!(loaded.bookmarks.get("song-1").map(|bookmark| bookmark.position_ms), Some(42));
         assert_eq!(loaded.bookmarks.get("song-1").map(|bookmark| bookmark.comment.as_str()), Some("chorus"));
         assert_eq!(loaded.listenbrainz_token.as_deref(), Some("lb-token"));

@@ -1,8 +1,9 @@
 use super::{
     super::model::SearchGuard,
     queue::{
-        format_track_time, should_scrobble, HeardTracker, MusicQueue, QueueSyncDebouncer, QueueSyncGate, RestoreGuard,
-        SeekCoalescer, PRELOAD_REMAINING_SECS, QUEUE_SYNC_DEBOUNCE_MS, SEEK_COALESCE_MS,
+        format_track_time, resolve_edit, should_scrobble, HeardTracker, MusicQueue, PendingEdit, PositionSave,
+        PositionSyncDebouncer, RestoreGuard, SeekCoalescer, WindowFetch, PRELOAD_REMAINING_SECS,
+        QUEUE_SYNC_DEBOUNCE_MS, QUEUE_WINDOW_PAGE, SEEK_COALESCE_MS,
     },
 };
 use crate::services::{cover_url_with_size, media_url_with_param, MusicService, STAR_KIND_TRACK};
@@ -13,9 +14,12 @@ use gloo_timers::{
     future::TimeoutFuture,
 };
 use log::warn;
-use shared::model::{MusicScrobbleRequestDto, MusicTrackDto};
+use shared::model::{
+    MusicQueueOpsRequestDto, MusicQueuePageDto, MusicQueuePositionRequestDto, MusicScrobbleRequestDto, MusicTrackDto,
+};
 use std::{
     cell::RefCell,
+    collections::VecDeque,
     rc::{Rc, Weak},
 };
 use wasm_bindgen::{closure::Closure, JsCast, JsValue};
@@ -27,8 +31,8 @@ pub const VOLUME_STORAGE_KEY: &str = "tuliprox.music.volume";
 const TICK_MS: u32 = 250;
 const TRANSCODE_FORMAT: &str = "mp3";
 const RESTART_THRESHOLD_SECS: f64 = 3.0;
-/// Deadline of one queue PUT, body read included: a stalled save
-/// releases the sync gate after it instead of blocking later saves.
+/// Deadline of one queue write, body read included: a stalled
+/// write settles after it instead of blocking later writes.
 pub const QUEUE_PUT_TIMEOUT_MS: u32 = 10_000;
 /// Deadline of one queue restore GET, body read included: the
 /// same bound as the queue PUT, so a stalled restore retries on
@@ -36,6 +40,8 @@ pub const QUEUE_PUT_TIMEOUT_MS: u32 = 10_000;
 pub const QUEUE_GET_TIMEOUT_MS: u32 = QUEUE_PUT_TIMEOUT_MS;
 /// Delay before a failed queue restore retries.
 const RESTORE_RETRY_MS: u32 = 5_000;
+/// Seconds of playback between periodic position saves.
+const POSITION_SAVE_INTERVAL_SECS: f64 = 10.0;
 
 /// Coarse player changes a subscriber can react to. Position ticks
 /// arrive on their own event at most four times per second.
@@ -168,26 +174,6 @@ fn next_queue_limit_notice(previous: u64) -> u64 {
     }
 }
 
-/// The next queue save sequence of this player mount. Zero stays
-/// unused, even across a wrap, because the server reads a stored
-/// zero as "nothing accepted yet" and would reject a zero save.
-fn next_queue_seq(previous: u64) -> u64 {
-    let next = previous.wrapping_add(1);
-    if next == 0 {
-        1
-    } else {
-        next
-    }
-}
-
-/// The queue stamp id of one player mount: random per mount, so
-/// the server ordering only ever compares saves of one mount
-/// against each other, never against another tab or mount.
-fn new_queue_client_id() -> String {
-    let random = (js_sys::Math::random() * 1_000_000_000.0) as u64;
-    format!("queue-{}-{random:x}", now_ms())
-}
-
 /// The `time_offset` value of a transcoded stream: the same
 /// numbered seconds the position display adds, fraction included,
 /// so stream and display cannot disagree by a rounded second.
@@ -266,10 +252,36 @@ struct PreloadedNext {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
+enum PendingAdvance {
+    Next,
+    Previous,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum AudioEventKind {
     Ended,
     Error,
     LoadedMetadata,
+}
+
+/// Reads one queue page under the queue deadline, body read
+/// included. A stalled read settles through the same failure
+/// path as an error.
+async fn fetch_queue_page(
+    service: &MusicService,
+    offset: usize,
+    around_current: bool,
+) -> Result<MusicQueuePageDto, crate::error::Error> {
+    let get = service.get_queue(offset, QUEUE_WINDOW_PAGE, around_current).fuse();
+    let deadline = TimeoutFuture::new(QUEUE_GET_TIMEOUT_MS).fuse();
+    futures::pin_mut!(get);
+    futures::pin_mut!(deadline);
+    match futures::future::select(get, deadline).await {
+        Either::Left((Ok(Some(page)), _)) => Ok(page),
+        Either::Left((Ok(None), _)) => Err(crate::error::Error::RequestError),
+        Either::Left((Err(err), _)) => Err(err),
+        Either::Right(((), _)) => Err(crate::error::Error::RequestError),
+    }
 }
 
 struct EngineState {
@@ -290,12 +302,12 @@ struct EngineState {
     preload: Option<PreloadedNext>,
     loading_next: bool,
     scrobbled_track_id: Option<String>,
-    debouncer: QueueSyncDebouncer,
+    position_debouncer: PositionSyncDebouncer,
     seek_coalescer: SeekCoalescer,
     seek_base: Option<f64>,
     seek_timeout: Option<Timeout>,
     position_preview: bool,
-    sync_timeout: Option<Timeout>,
+    position_timeout: Option<Timeout>,
     tick_interval: Option<Interval>,
     listeners: Vec<(usize, Callback<PlayerEvent>)>,
     next_listener_id: usize,
@@ -306,13 +318,15 @@ struct EngineState {
     queue_snapshot: Rc<Vec<MusicTrackDto>>,
     queue_revision: u64,
     play_intents: SearchGuard,
-    sync_gate: QueueSyncGate,
+    ops_pending: VecDeque<PendingEdit>,
+    ops_in_flight: bool,
+    window_fetch_in_flight: bool,
+    pending_advance: Option<(PendingAdvance, u8)>,
+    last_position_save_secs: f64,
     heard: HeardTracker,
     transcode_offset_secs: f64,
     source_generation: u64,
     queue_limit_notice: u64,
-    queue_client_id: String,
-    queue_seq: u64,
 }
 
 /// The music player engine. It owns the two audio elements and the
@@ -349,12 +363,12 @@ impl MusicPlayerEngine {
             preload: None,
             loading_next: false,
             scrobbled_track_id: None,
-            debouncer: QueueSyncDebouncer::new(),
+            position_debouncer: PositionSyncDebouncer::new(),
             seek_coalescer: SeekCoalescer::new(),
             seek_base: None,
             seek_timeout: None,
             position_preview: false,
-            sync_timeout: None,
+            position_timeout: None,
             tick_interval: None,
             listeners: Vec::new(),
             next_listener_id: 1,
@@ -365,13 +379,15 @@ impl MusicPlayerEngine {
             queue_snapshot: Rc::new(Vec::new()),
             queue_revision: 0,
             play_intents: SearchGuard::new(),
-            sync_gate: QueueSyncGate::new(),
+            ops_pending: VecDeque::new(),
+            ops_in_flight: false,
+            window_fetch_in_flight: false,
+            pending_advance: None,
+            last_position_save_secs: 0.0,
             heard: HeardTracker::new(),
             transcode_offset_secs: 0.0,
             source_generation: 0,
             queue_limit_notice: 0,
-            queue_client_id: new_queue_client_id(),
-            queue_seq: 0,
         }));
         let engine = Self { state: state.clone(), service: service.clone() };
         engine.attach_audio_events();
@@ -431,7 +447,7 @@ impl MusicPlayerEngine {
     /// the saved queue must never overwrite the edited one.
     fn touch_queue_locked(state: &mut EngineState) {
         state.queue_revision = state.queue_revision.wrapping_add(1);
-        state.queue_snapshot = Rc::new(state.queue.tracks().to_vec());
+        state.queue_snapshot = Rc::new(state.queue.tracks_list());
         let edited = state
             .restore_guard
             .sequence_revision()
@@ -525,33 +541,6 @@ impl MusicPlayerEngine {
         }
     }
 
-    /// Marks the queue for the debounced server write. The timeout
-    /// restarts with every change, so a burst writes only once and
-    /// always with the newest snapshot. Deadlines run on the
-    /// monotonic clock the browser timers use.
-    fn schedule_queue_sync(&self) {
-        {
-            let mut state = self.state.borrow_mut();
-            let dto = state.queue.to_dto(Self::position_ms_locked(&state));
-            state.debouncer.schedule(dto, elapsed_ms());
-        }
-        self.arm_queue_sync_timer(QUEUE_SYNC_DEBOUNCE_MS.max(0));
-    }
-
-    /// Arms the queue-sync timer for one delay. A flush that finds
-    /// its snapshot not due yet rearms for the remaining time
-    /// instead of dropping the pending save.
-    fn arm_queue_sync_timer(&self, delay_ms: i64) {
-        let weak: Weak<RefCell<EngineState>> = Rc::downgrade(&self.state);
-        let service = self.service.clone();
-        let timeout = Timeout::new(u32::try_from(delay_ms).unwrap_or(2000), move || {
-            if let Some(engine) = Self::upgrade(&weak, &service) {
-                engine.flush_queue_sync();
-            }
-        });
-        self.state.borrow_mut().sync_timeout = Some(timeout);
-    }
-
     fn position_ms_locked(state: &EngineState) -> i64 {
         if state.position_secs.is_finite() && state.position_secs > 0.0 {
             (state.position_secs * 1000.0) as i64
@@ -560,64 +549,387 @@ impl MusicPlayerEngine {
         }
     }
 
-    fn flush_queue_sync(&self) {
-        let snapshot = self.state.borrow_mut().debouncer.take_due(elapsed_ms());
-        let Some(snapshot) = snapshot else {
+    /// Marks the current position for its debounced server
+    /// write. The timeout restarts with every change, so a
+    /// burst of seeks writes only the newest position. Deadlines
+    /// run on the monotonic clock the browser timers use.
+    fn schedule_position_save(&self) {
+        let save = {
+            let state = self.state.borrow();
+            state
+                .queue
+                .current_local_key()
+                .map(|local_key| PositionSave { local_key, position_ms: Self::position_ms_locked(&state) })
+        };
+        let Some(save) = save else { return };
+        self.state.borrow_mut().position_debouncer.schedule(save, elapsed_ms());
+        self.arm_position_timer(QUEUE_SYNC_DEBOUNCE_MS.max(0));
+    }
+
+    /// Arms the position-save timer for one delay. A flush that
+    /// finds its save not due yet rearms for the remaining time
+    /// instead of dropping the pending save.
+    fn arm_position_timer(&self, delay_ms: i64) {
+        let weak: Weak<RefCell<EngineState>> = Rc::downgrade(&self.state);
+        let service = self.service.clone();
+        let timeout = Timeout::new(u32::try_from(delay_ms).unwrap_or(2000), move || {
+            if let Some(engine) = Self::upgrade(&weak, &service) {
+                engine.flush_position_sync();
+            }
+        });
+        self.state.borrow_mut().position_timeout = Some(timeout);
+    }
+
+    fn flush_position_sync(&self) {
+        let snapshot = self.state.borrow_mut().position_debouncer.take_due(elapsed_ms());
+        let Some(save) = snapshot else {
             let rearms = {
                 let state = self.state.borrow();
-                state.debouncer.pending().is_some()
+                state.position_debouncer.pending().is_some()
             };
             if rearms {
                 let remaining = {
                     let state = self.state.borrow();
-                    state.debouncer.due_at_ms().saturating_sub(elapsed_ms()).max(0)
+                    state.position_debouncer.due_at_ms().saturating_sub(elapsed_ms()).max(0)
                 };
-                self.arm_queue_sync_timer(remaining);
+                self.arm_position_timer(remaining);
             }
             return;
         };
-        let Some(first) = self.state.borrow_mut().sync_gate.try_start(snapshot) else { return };
+        let (entry_id, revision) = {
+            let state = self.state.borrow();
+            (state.queue.entry_id_for_local_key(save.local_key), state.queue.server_revision())
+        };
+        let (Some(entry_id), Some(revision)) = (entry_id, revision) else { return };
         let service = self.service.clone();
         let engine = self.clone();
         spawn_local(async move {
-            let mut current = first;
-            loop {
-                // Stamp the save at send time: the sequence order
-                // is the send order, so a save that timed out here
-                // but still lands on the server cannot overwrite
-                // the newer save the gate sends next.
-                {
-                    let mut state = engine.state.borrow_mut();
-                    state.queue_seq = next_queue_seq(state.queue_seq);
-                    current.client_id = Some(state.queue_client_id.clone());
-                    current.seq = Some(state.queue_seq);
+            let body = MusicQueuePositionRequestDto { revision, entry_id, position_ms: save.position_ms };
+            let put = service.put_queue_position(&body).fuse();
+            let deadline = TimeoutFuture::new(QUEUE_PUT_TIMEOUT_MS).fuse();
+            futures::pin_mut!(put);
+            futures::pin_mut!(deadline);
+            match futures::future::select(put, deadline).await {
+                Either::Left((Ok(_), _)) => {}
+                Either::Left((Err(crate::error::Error::Conflict(_)), _)) => {
+                    warn!("music queue position superseded by a newer queue");
+                    engine.handle_queue_superseded();
                 }
-                // The deadline covers the response body read: when
-                // it expires the pending future drops, the gate
-                // releases, and the newest snapshot can still send.
-                {
-                    let put = service.put_queue(&current).fuse();
-                    let deadline = TimeoutFuture::new(QUEUE_PUT_TIMEOUT_MS).fuse();
-                    futures::pin_mut!(put);
-                    futures::pin_mut!(deadline);
-                    match futures::future::select(put, deadline).await {
-                        Either::Left((Ok(_), _)) => {}
-                        Either::Left((Err(crate::error::Error::Conflict(_)), _)) => {
-                            // A newer save of this mount already
-                            // landed; this snapshot is superseded
-                            // and never retried.
-                            warn!("music queue sync superseded by a newer save");
+                Either::Left((Err(err), _)) => warn!("music queue position save failed: {err}"),
+                Either::Right(((), _)) => warn!("music queue position save timed out after {QUEUE_PUT_TIMEOUT_MS} ms"),
+            }
+        });
+    }
+
+    /// Moves every edit the local queue queued into the ops
+    /// sender and starts it when idle.
+    fn kick_ops(&self) {
+        {
+            let mut state = self.state.borrow_mut();
+            let edits = state.queue.drain_pending_edits();
+            state.ops_pending.extend(edits);
+        }
+        self.send_next_op();
+    }
+
+    /// Sends the oldest queued edit. Edits run one at a time in
+    /// the order they were made, so an edit that names a fresh
+    /// entry only sends after the edit that created it landed.
+    /// A move carries the known server revision; the other edits
+    /// ride without one.
+    fn send_next_op(&self) {
+        let edit = {
+            let mut state = self.state.borrow_mut();
+            if state.ops_in_flight {
+                return;
+            }
+            match state.ops_pending.pop_front() {
+                Some(edit) => {
+                    state.ops_in_flight = true;
+                    edit
+                }
+                None => return,
+            }
+        };
+        let resolved = {
+            let state = self.state.borrow();
+            resolve_edit(&edit, &state.queue)
+        };
+        let Some(op) = resolved else {
+            warn!("music queue edit dropped: its entry has no server id yet");
+            self.state.borrow_mut().ops_in_flight = false;
+            self.send_next_op();
+            return;
+        };
+        let revision = match &edit {
+            PendingEdit::Move { .. } => self.state.borrow().queue.server_revision(),
+            _ => None,
+        };
+        let created_keys = edit.created_local_keys().to_vec();
+        let refetch_after = matches!(edit, PendingEdit::RemoveAfter { .. } | PendingEdit::ShuffleAfter { .. });
+        let body = MusicQueueOpsRequestDto { revision, ops: vec![op] };
+        let service = self.service.clone();
+        let engine = self.clone();
+        spawn_local(async move {
+            let post = service.post_queue_ops(&body).fuse();
+            let deadline = TimeoutFuture::new(QUEUE_PUT_TIMEOUT_MS).fuse();
+            futures::pin_mut!(post);
+            futures::pin_mut!(deadline);
+            match futures::future::select(post, deadline).await {
+                Either::Left((Ok(Some(answer)), _)) => {
+                    {
+                        let mut state = engine.state.borrow_mut();
+                        state.ops_in_flight = false;
+                        state.queue.apply_created_ids(&created_keys, &answer.created_entry_ids);
+                        state.queue.set_server_revision(answer.revision);
+                        if state.ops_pending.is_empty() && !state.queue.has_pending_edits() {
+                            state.queue.prune_resolved_ids();
                         }
-                        Either::Left((Err(err), _)) => warn!("music queue sync failed: {err}"),
-                        Either::Right(((), _)) => warn!("music queue sync timed out after {QUEUE_PUT_TIMEOUT_MS} ms"),
+                    }
+                    engine.send_next_op();
+                    if refetch_after
+                        && !engine.state.borrow().ops_in_flight
+                        && engine.state.borrow().ops_pending.is_empty()
+                    {
+                        engine.refetch_around_current();
                     }
                 }
-                match engine.state.borrow_mut().sync_gate.finish() {
-                    Some(next) => current = next,
-                    None => break,
+                Either::Left((Ok(None), _)) => {
+                    warn!("music queue edit answered without a body");
+                    engine.state.borrow_mut().ops_in_flight = false;
+                    engine.send_next_op();
+                }
+                Either::Left((Err(crate::error::Error::Conflict(_)), _)) => {
+                    warn!("music queue edit superseded by a newer queue");
+                    engine.state.borrow_mut().ops_in_flight = false;
+                    engine.handle_queue_superseded();
+                }
+                Either::Left((Err(err), _)) => {
+                    warn!("music queue edit failed: {err}");
+                    engine.state.borrow_mut().ops_in_flight = false;
+                    if created_keys.is_empty() {
+                        engine.send_next_op();
+                    } else {
+                        engine.refetch_around_current();
+                    }
+                }
+                Either::Right(((), _)) => {
+                    warn!("music queue edit timed out after {QUEUE_PUT_TIMEOUT_MS} ms");
+                    engine.state.borrow_mut().ops_in_flight = false;
+                    if created_keys.is_empty() {
+                        engine.send_next_op();
+                    } else {
+                        engine.refetch_around_current();
+                    }
                 }
             }
         });
+    }
+
+    /// Drops every queued edit and position save after the
+    /// server superseded this client, then refetches the window
+    /// around the current entry.
+    fn handle_queue_superseded(&self) {
+        {
+            let mut state = self.state.borrow_mut();
+            state.ops_pending.clear();
+            state.position_debouncer = PositionSyncDebouncer::new();
+            state.queue.drain_pending_edits();
+        }
+        self.refetch_around_current();
+    }
+
+    /// Refetches the page around the server current entry and
+    /// adopts it, reloading the track when the current changed.
+    fn refetch_around_current(&self) {
+        let (was_playing, previous_track_id) = {
+            let state = self.state.borrow();
+            (state.playing, Self::current_track_locked(&state).map(|track| track.id))
+        };
+        if self.state.borrow().window_fetch_in_flight {
+            return;
+        }
+        self.state.borrow_mut().window_fetch_in_flight = true;
+        let service = self.service.clone();
+        let engine = self.clone();
+        spawn_local(async move {
+            let fetched = fetch_queue_page(&service, 0, true).await;
+            let page = match fetched {
+                Ok(page) => page,
+                Err(err) => {
+                    warn!("music queue refetch failed: {err}");
+                    engine.state.borrow_mut().window_fetch_in_flight = false;
+                    return;
+                }
+            };
+            let position_secs = if page.position_ms > 0 { page.position_ms as f64 / 1000.0 } else { 0.0 };
+            let changed = {
+                let mut state = engine.state.borrow_mut();
+                state.window_fetch_in_flight = false;
+                state.queue.merge_page(&page);
+                Self::touch_queue_locked(&mut state);
+                let now_id = Self::current_track_locked(&state).map(|track| track.id);
+                now_id != previous_track_id
+            };
+            engine.notify(PlayerEvent::Queue);
+            if engine.retry_pending_advance() {
+                return;
+            }
+            if changed {
+                {
+                    let mut state = engine.state.borrow_mut();
+                    state.position_secs = position_secs;
+                    Self::reset_track_flags_locked(&mut state);
+                    state.position_secs = position_secs;
+                    state.last_position_save_secs = position_secs;
+                }
+                engine.notify(PlayerEvent::Track);
+                engine.load_current_track(was_playing, (position_secs > 0.0).then_some(position_secs));
+            }
+            engine.maybe_prefetch_edge();
+        });
+    }
+
+    /// Loads more queue entries below the window on scroll.
+    pub fn load_queue_down(&self) { self.load_queue_window(false); }
+
+    /// Loads more queue entries above the window on scroll.
+    pub fn load_queue_up(&self) { self.load_queue_window(true); }
+
+    fn load_queue_window(&self, up: bool) {
+        let offset = {
+            let state = self.state.borrow();
+            if state.window_fetch_in_flight {
+                return;
+            }
+            let queue = &state.queue;
+            if up {
+                if queue.window_offset() == 0 {
+                    return;
+                }
+                queue.window_offset().saturating_sub(QUEUE_WINDOW_PAGE)
+            } else {
+                let end = queue.window_offset() + queue.entries().len();
+                if end >= queue.total() {
+                    return;
+                }
+                end
+            }
+        };
+        self.load_queue_page_at(offset);
+    }
+
+    /// Fetches one queue page at `offset` into the window.
+    fn load_queue_page_at(&self, offset: usize) {
+        if self.state.borrow().window_fetch_in_flight {
+            return;
+        }
+        self.state.borrow_mut().window_fetch_in_flight = true;
+        let service = self.service.clone();
+        let engine = self.clone();
+        spawn_local(async move {
+            let fetched = fetch_queue_page(&service, offset, false).await;
+            engine.state.borrow_mut().window_fetch_in_flight = false;
+            match fetched {
+                Ok(page) => {
+                    {
+                        let mut state = engine.state.borrow_mut();
+                        state.queue.merge_page(&page);
+                        Self::touch_queue_locked(&mut state);
+                    }
+                    engine.notify(PlayerEvent::Queue);
+                    if !engine.retry_pending_advance() {
+                        engine.maybe_prefetch_edge();
+                    }
+                }
+                Err(err) => warn!("music queue page load failed: {err}"),
+            }
+        });
+    }
+
+    /// Starts fetching around the current entry when a move ran
+    /// past the loaded window. Manual moves count as a play
+    /// intent; a natural track end does not.
+    fn begin_pending_advance(&self, direction: PendingAdvance, manual: bool) {
+        {
+            let mut state = self.state.borrow_mut();
+            if state.pending_advance.is_some() {
+                return;
+            }
+            let stuck = match direction {
+                PendingAdvance::Next => state.queue.can_advance_past_window(),
+                PendingAdvance::Previous => state.queue.can_retreat_past_window(),
+            };
+            if !stuck {
+                return;
+            }
+            if manual {
+                state.play_intents.begin();
+            }
+            state.pending_advance = Some((direction, 0));
+        }
+        self.refetch_around_current();
+    }
+
+    /// Completes a move that ran past the loaded window once a
+    /// fetch merged its page. Returns true when the pending move
+    /// advanced, or when a bounded follow-up fetch is running.
+    fn retry_pending_advance(&self) -> bool {
+        let Some((direction, attempt)) = self.state.borrow().pending_advance else { return false };
+        let moved = {
+            let mut state = self.state.borrow_mut();
+            match direction {
+                PendingAdvance::Next => state.queue.advance_next().is_some(),
+                PendingAdvance::Previous => state.queue.retreat_previous().is_some(),
+            }
+        };
+        if moved {
+            {
+                let mut state = self.state.borrow_mut();
+                state.pending_advance = None;
+                Self::touch_queue_locked(&mut state);
+                Self::reset_track_flags_locked(&mut state);
+            }
+            self.notify(PlayerEvent::Track);
+            self.load_current_track(true, None);
+            self.schedule_position_save();
+            self.maybe_prefetch_edge();
+            return true;
+        }
+        let offset = {
+            let state = self.state.borrow();
+            let stuck = match direction {
+                PendingAdvance::Next => state.queue.can_advance_past_window(),
+                PendingAdvance::Previous => state.queue.can_retreat_past_window(),
+            };
+            if !stuck || attempt >= 2 {
+                None
+            } else {
+                Some(match direction {
+                    PendingAdvance::Next => state.queue.window_end(),
+                    PendingAdvance::Previous => state.queue.window_offset().saturating_sub(QUEUE_WINDOW_PAGE),
+                })
+            }
+        };
+        if let Some(offset) = offset {
+            self.state.borrow_mut().pending_advance = Some((direction, attempt + 1));
+            self.load_queue_page_at(offset);
+            true
+        } else {
+            self.state.borrow_mut().pending_advance = None;
+            false
+        }
+    }
+
+    /// Prefetches the next window page when the current entry
+    /// runs close to a loaded edge.
+    fn maybe_prefetch_edge(&self) {
+        match self.state.borrow().queue.edge_prefetch() {
+            Some(WindowFetch::NextPage(offset) | WindowFetch::PreviousPage(offset)) => {
+                self.load_queue_page_at(offset);
+            }
+            None => {}
+        }
     }
 
     fn current_track_locked(state: &EngineState) -> Option<MusicTrackDto> { state.queue.current_track().cloned() }
@@ -638,6 +950,7 @@ impl MusicPlayerEngine {
         state.seek_base = None;
         state.seek_timeout = None;
         state.position_preview = false;
+        state.last_position_save_secs = 0.0;
         state.heard.reset();
         state.transcode_offset_secs = 0.0;
     }
@@ -788,7 +1101,7 @@ impl MusicPlayerEngine {
         self.notify(PlayerEvent::Queue);
         self.notify(PlayerEvent::Track);
         self.load_current_track(true, None);
-        self.schedule_queue_sync();
+        self.kick_ops();
         true
     }
 
@@ -805,7 +1118,7 @@ impl MusicPlayerEngine {
         }
         self.notify(PlayerEvent::Track);
         self.load_current_track(true, None);
-        self.schedule_queue_sync();
+        self.schedule_position_save();
     }
 
     /// Inserts a track after the current one. On an empty queue the
@@ -834,7 +1147,7 @@ impl MusicPlayerEngine {
         if was_empty {
             self.load_current_track(true, None);
         }
-        self.schedule_queue_sync();
+        self.kick_ops();
         true
     }
 
@@ -860,38 +1173,8 @@ impl MusicPlayerEngine {
         if was_empty {
             self.load_current_track(false, None);
         }
-        self.schedule_queue_sync();
+        self.kick_ops();
         true
-    }
-
-    /// Replaces the queue and keeps the current position. A changed
-    /// current track reloads and keeps the playing state.
-    #[allow(dead_code)]
-    pub fn replace_queue(&self, tracks: Vec<MusicTrackDto>) {
-        let (previous_id, was_playing) = {
-            let state = self.state.borrow();
-            (Self::current_track_locked(&state).map(|track| track.id), state.playing)
-        };
-        let (current_id, accepted) = {
-            let mut state = self.state.borrow_mut();
-            let accepted = state.queue.replace_queue(tracks);
-            if accepted {
-                state.play_intents.begin();
-                Self::touch_queue_locked(&mut state);
-            }
-            (Self::current_track_locked(&state).map(|track| track.id), accepted)
-        };
-        if !accepted {
-            self.flag_queue_limit();
-            return;
-        }
-        self.notify(PlayerEvent::Queue);
-        if current_id != previous_id {
-            self.state.borrow_mut().preload = None;
-            self.notify(PlayerEvent::Track);
-            self.load_current_track(was_playing, None);
-        }
-        self.schedule_queue_sync();
     }
 
     /// Moves a queue entry and persists the new order.
@@ -909,7 +1192,7 @@ impl MusicPlayerEngine {
         };
         if moved {
             self.notify(PlayerEvent::Queue);
-            self.schedule_queue_sync();
+            self.kick_ops();
         }
     }
 
@@ -956,14 +1239,19 @@ impl MusicPlayerEngine {
                 self.load_current_track(was_playing, None);
             }
         }
-        self.schedule_queue_sync();
+        self.kick_ops();
+        if was_current && !now_empty {
+            self.schedule_position_save();
+        }
     }
 
-    /// Drops every track after the current one.
+    /// Drops every track after the current one, on the server
+    /// included when the tail runs past the loaded window.
     pub fn clear_upcoming(&self) {
         let cleared = {
             let mut state = self.state.borrow_mut();
-            if state.queue.clear_upcoming() > 0 {
+            let beyond = state.queue.upcoming_beyond_window();
+            if state.queue.clear_upcoming() > 0 || beyond {
                 state.loading_next = false;
                 state.preload = None;
                 Self::touch_queue_locked(&mut state);
@@ -974,7 +1262,7 @@ impl MusicPlayerEngine {
         };
         if cleared {
             self.notify(PlayerEvent::Queue);
-            self.schedule_queue_sync();
+            self.kick_ops();
         }
     }
 
@@ -1010,7 +1298,7 @@ impl MusicPlayerEngine {
             self.update_media_session();
             self.notify(PlayerEvent::Playback);
         }
-        self.schedule_queue_sync();
+        self.schedule_position_save();
     }
 
     pub fn pause(&self) {
@@ -1024,7 +1312,7 @@ impl MusicPlayerEngine {
         }
         self.update_media_session();
         self.notify(PlayerEvent::Playback);
-        self.schedule_queue_sync();
+        self.schedule_position_save();
     }
 
     pub fn next(&self) {
@@ -1039,11 +1327,13 @@ impl MusicPlayerEngine {
             moved
         };
         if !moved {
+            self.begin_pending_advance(PendingAdvance::Next, true);
             return;
         }
         self.notify(PlayerEvent::Track);
         self.load_current_track(true, None);
-        self.schedule_queue_sync();
+        self.schedule_position_save();
+        self.maybe_prefetch_edge();
     }
 
     pub fn previous(&self) {
@@ -1062,11 +1352,13 @@ impl MusicPlayerEngine {
             moved
         };
         if !moved {
+            self.begin_pending_advance(PendingAdvance::Previous, true);
             return;
         }
         self.notify(PlayerEvent::Track);
         self.load_current_track(true, None);
-        self.schedule_queue_sync();
+        self.schedule_position_save();
+        self.maybe_prefetch_edge();
     }
 
     /// Shows a seek position without seeking: slider drags move
@@ -1121,6 +1413,7 @@ impl MusicPlayerEngine {
                 SeekDest::TranscodeReload => {}
             }
             state.position_secs = target;
+            state.last_position_save_secs = target;
             (target, dest, state.playing)
         };
         match dest {
@@ -1133,7 +1426,7 @@ impl MusicPlayerEngine {
             SeekDest::PendingStore => {}
         }
         self.notify(PlayerEvent::Position);
-        self.schedule_queue_sync();
+        self.schedule_position_save();
     }
 
     /// Seeks by a delta from the keyboard. The displayed position
@@ -1238,11 +1531,13 @@ impl MusicPlayerEngine {
             state.preload = None;
             state.loading_next = false;
             Self::touch_queue_locked(&mut state);
+            drop(state);
+            self.notify(PlayerEvent::Queue);
+            self.kick_ops();
         } else {
             self.state.borrow_mut().queue.set_shuffle(false);
+            self.notify(PlayerEvent::Queue);
         }
-        self.notify(PlayerEvent::Queue);
-        self.schedule_queue_sync();
     }
 
     /// Stars or unstars the current track on the server and updates
@@ -1271,17 +1566,16 @@ impl MusicPlayerEngine {
         });
     }
 
-    /// Restores the saved queue once, paused at the saved position.
-    /// The queue response carries the visible tracks and the
-    /// remapped current index, so restoring needs no catalog scan.
-    /// A failed request stays retryable (bounded by the restore
-    /// guard) instead of settling the mount on an empty queue; a
-    /// successful empty answer settles it like any success. Each
-    /// attempt runs under the queue deadline, body read included,
-    /// and every attempt of one sequence compares against the
-    /// queue revision the sequence started from: a local edit in
-    /// between cancels the restore instead of being overwritten
-    /// by a later retry.
+    /// Restores the saved queue once, paused at the saved
+    /// position. The restore reads the page around the current
+    /// entry as CBOR, so the window opens at the playing track
+    /// without transferring the whole queue. A failed request
+    /// stays retryable (bounded by the restore guard) instead
+    /// of settling the mount on an empty queue; a successful
+    /// empty answer settles it like any success. Every attempt
+    /// of one sequence compares against the queue revision the
+    /// sequence started from: a local edit in between cancels
+    /// the restore instead of being overwritten by a later retry.
     pub fn restore(&self) {
         let (attempt, sequence_revision) = {
             let mut state = self.state.borrow_mut();
@@ -1297,38 +1591,24 @@ impl MusicPlayerEngine {
         let service = self.service.clone();
         let engine = self.clone();
         spawn_local(async move {
-            // The deadline covers the response body read: when it
-            // expires the pending future drops and the attempt
-            // settles through the same failure path as an error.
-            let saved = {
-                let get = service.get_queue().fuse();
-                let deadline = TimeoutFuture::new(QUEUE_GET_TIMEOUT_MS).fuse();
-                futures::pin_mut!(get);
-                futures::pin_mut!(deadline);
-                match futures::future::select(get, deadline).await {
-                    Either::Left((Ok(saved), _)) => saved,
-                    Either::Left((Err(err), _)) => {
-                        warn!("music queue restore failed: {err}");
-                        engine.fail_restore_attempt(attempt, sequence_revision);
-                        return;
-                    }
-                    Either::Right(((), _)) => {
-                        warn!("music queue restore timed out after {QUEUE_GET_TIMEOUT_MS} ms");
-                        engine.fail_restore_attempt(attempt, sequence_revision);
-                        return;
-                    }
+            let page = match fetch_queue_page(&service, 0, true).await {
+                Ok(page) => page,
+                Err(err) => {
+                    warn!("music queue restore failed: {err}");
+                    engine.fail_restore_attempt(attempt, sequence_revision);
+                    return;
                 }
             };
-            let Some(saved) = saved.filter(|saved| !saved.tracks.is_empty()) else {
+            if page.entries.is_empty() {
                 let _ = engine.state.borrow_mut().restore_guard.succeed(attempt);
                 return;
-            };
-            let queue = MusicQueue::restore(&saved);
+            }
+            let queue = MusicQueue::restore_window(&page);
             if queue.is_empty() {
                 let _ = engine.state.borrow_mut().restore_guard.succeed(attempt);
                 return;
             }
-            let position_secs = if saved.position_ms > 0 { saved.position_ms as f64 / 1000.0 } else { 0.0 };
+            let position_secs = if page.position_ms > 0 { page.position_ms as f64 / 1000.0 } else { 0.0 };
             {
                 let mut state = engine.state.borrow_mut();
                 let _ = state.restore_guard.succeed(attempt);
@@ -1342,6 +1622,7 @@ impl MusicPlayerEngine {
                 state.position_secs = position_secs;
                 Self::reset_track_flags_locked(&mut state);
                 state.position_secs = position_secs;
+                state.last_position_save_secs = position_secs;
             }
             engine.notify(PlayerEvent::Queue);
             engine.notify(PlayerEvent::Track);
@@ -1418,6 +1699,18 @@ impl MusicPlayerEngine {
         if let Some(track_id) = scrobble_id {
             self.report_scrobble(&track_id);
         }
+        let periodic_due = {
+            let state = self.state.borrow();
+            state.playing
+                && !state.position_preview
+                && state.queue.current_track().is_some()
+                && state.position_secs - state.last_position_save_secs >= POSITION_SAVE_INTERVAL_SECS
+        };
+        if periodic_due {
+            let position = self.state.borrow().position_secs;
+            self.state.borrow_mut().last_position_save_secs = position;
+            self.schedule_position_save();
+        }
         if self.state.borrow().queue.current_track().is_some() {
             self.notify(PlayerEvent::Position);
         }
@@ -1440,7 +1733,7 @@ impl MusicPlayerEngine {
                 return;
             }
             let Some(next_index) = state.queue.next_index() else { return };
-            let Some(next) = state.queue.tracks().get(next_index).cloned() else { return };
+            let Some(next) = state.queue.entries().get(next_index).map(|entry| entry.track.clone()) else { return };
             if state.preload.as_ref().is_some_and(|preload| preload.track_id == next.id) {
                 return;
             }
@@ -1466,8 +1759,8 @@ impl MusicPlayerEngine {
                 let still_next = state
                     .queue
                     .next_index()
-                    .and_then(|index| state.queue.tracks().get(index))
-                    .is_some_and(|track| track.id == next_track.id);
+                    .and_then(|index| state.queue.entries().get(index))
+                    .is_some_and(|entry| entry.track.id == next_track.id);
                 if !still_next {
                     return;
                 }
@@ -1596,12 +1889,16 @@ impl MusicPlayerEngine {
             moved
         };
         if !advanced {
+            if self.state.borrow().queue.can_advance_past_window() {
+                self.begin_pending_advance(PendingAdvance::Next, false);
+                return;
+            }
             let mut state = self.state.borrow_mut();
             state.playing = false;
             state.position_secs = 0.0;
             drop(state);
             self.notify(PlayerEvent::Playback);
-            self.schedule_queue_sync();
+            self.schedule_position_save();
             return;
         }
         self.notify(PlayerEvent::Track);
@@ -1618,7 +1915,8 @@ impl MusicPlayerEngine {
         } else {
             self.load_current_track(true, None);
         }
-        self.schedule_queue_sync();
+        self.schedule_position_save();
+        self.maybe_prefetch_edge();
     }
 
     /// A media error mints the stream URL one more time and resumes
@@ -1946,16 +2244,6 @@ mod tests {
     }
 
     #[test]
-    fn queue_save_sequences_count_up_from_one_and_wrap_past_zero() {
-        assert_eq!(next_queue_seq(0), 1, "the first save of a mount takes sequence one");
-        assert_eq!(next_queue_seq(1), 2);
-        assert_eq!(next_queue_seq(2), 3);
-        assert_eq!(next_queue_seq(41), 42);
-        assert_eq!(next_queue_seq(u64::MAX), 1, "a wrapped save never takes the unused zero");
-        assert_eq!(next_queue_seq(u64::MAX - 1), u64::MAX);
-    }
-
-    #[test]
     fn transcode_offset_param_keeps_the_fraction_of_the_display_position() {
         assert_eq!(time_offset_param(1.9), "1.9");
         assert_eq!(time_offset_param(2.0), "2");
@@ -2007,9 +2295,9 @@ mod tests {
     }
 
     #[test]
-    fn queue_put_deadline_is_exact_and_releases_the_gate() {
+    fn queue_write_deadline_is_exact_and_releases_the_sender() {
         assert_eq!(QUEUE_PUT_TIMEOUT_MS, 10_000);
-        assert_eq!(QUEUE_GET_TIMEOUT_MS, 10_000, "the restore GET shares the queue PUT deadline");
+        assert_eq!(QUEUE_GET_TIMEOUT_MS, 10_000, "the restore GET shares the queue write deadline");
     }
 
     #[test]
