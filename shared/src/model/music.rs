@@ -214,6 +214,11 @@ pub struct MusicPlaylistTracksRequestDto {
 /// The saved play queue, mapped onto the Subsonic play queue so
 /// other clients resume it. `current_index` counts the shown
 /// (visible) entries and stays unset without a current song.
+/// `client_id` and `seq` order the writes of one player mount:
+/// the server rejects a write whose sequence does not advance
+/// past the last accepted one from the same client, so a save
+/// that timed out on the client cannot overwrite a newer save.
+/// Writes without the pair keep the plain last-write behavior.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct MusicQueueDto {
     #[serde(default)]
@@ -222,6 +227,10 @@ pub struct MusicQueueDto {
     pub current_index: Option<usize>,
     #[serde(default)]
     pub position_ms: i64,
+    #[serde(default)]
+    pub client_id: Option<String>,
+    #[serde(default)]
+    pub seq: Option<u64>,
 }
 
 /// The saved play queue as answered by the queue routes: the
@@ -342,7 +351,14 @@ mod tests {
     #[test]
     fn write_dtos_default_the_optional_fields() {
         let queue: MusicQueueDto = serde_json::from_str("{}").expect("empty queue body");
-        assert_eq!(queue, MusicQueueDto { track_ids: Vec::new(), current_index: None, position_ms: 0 });
+        assert_eq!(
+            queue,
+            MusicQueueDto { track_ids: Vec::new(), current_index: None, position_ms: 0, client_id: None, seq: None }
+        );
+        let stamped: MusicQueueDto =
+            serde_json::from_str("{\"client_id\":\"mount-1\",\"seq\":7}").expect("stamped queue body");
+        assert_eq!(stamped.client_id.as_deref(), Some("mount-1"), "the client stamp survives the body");
+        assert_eq!(stamped.seq, Some(7), "the sequence stamp survives the body");
         let response: MusicQueueResponseDto = serde_json::from_str("{}").expect("empty queue response");
         assert_eq!(response, MusicQueueResponseDto { tracks: Vec::new(), current_index: None, position_ms: 0 });
         assert_eq!(

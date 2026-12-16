@@ -163,33 +163,49 @@ pub const MAX_RESTORE_FAILURES: u32 = 3;
 
 /// One-shot guard of the queue restore: one attempt in flight at
 /// a time, a failed attempt retryable a bounded number of times,
-/// and a successful answer (empty or not) settles the guard.
+/// and a successful answer (empty or not) settles the guard. The
+/// queue revision of the first attempt stays the revision of the
+/// whole sequence: a retry compares against it, so an edit made
+/// between attempts cancels the restore instead of letting a
+/// later retry capture the edited revision and overwrite it.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RestoreGuard {
     generation: u64,
     in_flight: Option<u64>,
     done: bool,
     failures: u32,
+    sequence_revision: Option<u64>,
 }
 
 impl RestoreGuard {
     pub fn new() -> Self { Self::default() }
 
     /// Takes the next attempt while none runs and none settled.
-    pub fn begin(&mut self) -> Option<u64> {
+    /// The first attempt of a sequence stores the queue revision;
+    /// retries keep that revision and ignore the one passed in.
+    pub fn begin(&mut self, queue_revision: u64) -> Option<u64> {
         if self.done || self.in_flight.is_some() {
             return None;
+        }
+        if self.sequence_revision.is_none() {
+            self.sequence_revision = Some(queue_revision);
         }
         self.generation = self.generation.wrapping_add(1).max(1);
         self.in_flight = Some(self.generation);
         Some(self.generation)
     }
 
+    /// The queue revision the current restore sequence started
+    /// from, while the sequence is still open.
+    #[must_use]
+    pub fn sequence_revision(&self) -> Option<u64> { self.sequence_revision }
+
     /// Settles the guard after a successful answer.
     pub fn succeed(&mut self, generation: u64) -> bool {
         if self.in_flight == Some(generation) {
             self.in_flight = None;
             self.done = true;
+            self.sequence_revision = None;
             true
         } else {
             false
@@ -197,7 +213,9 @@ impl RestoreGuard {
     }
 
     /// Settles one failed attempt. Returns whether another
-    /// attempt may run within the failure bound.
+    /// attempt may run within the failure bound. The sequence
+    /// revision survives, so the retry still compares against
+    /// the revision the sequence started from.
     pub fn fail(&mut self, generation: u64) -> bool {
         if self.in_flight != Some(generation) {
             return false;
@@ -206,10 +224,37 @@ impl RestoreGuard {
         self.failures = self.failures.saturating_add(1);
         if self.failures >= MAX_RESTORE_FAILURES {
             self.done = true;
+            self.sequence_revision = None;
             false
         } else {
             true
         }
+    }
+
+    /// Settles the open sequence without a restore, for example
+    /// after a local queue edit superseded it. Returns whether a
+    /// sequence was open. A late answer of the cancelled attempt
+    /// settles nothing afterwards.
+    pub fn cancel(&mut self, generation: u64) -> bool {
+        if self.in_flight != Some(generation) {
+            return false;
+        }
+        self.in_flight = None;
+        self.done = true;
+        self.sequence_revision = None;
+        true
+    }
+
+    /// Cancels the open sequence from a local queue edit. Returns
+    /// whether a sequence was open.
+    pub fn cancel_sequence(&mut self) -> bool {
+        if self.done || self.sequence_revision.is_none() {
+            return false;
+        }
+        self.in_flight = None;
+        self.done = true;
+        self.sequence_revision = None;
+        true
     }
 
     #[cfg(test)]
@@ -568,6 +613,8 @@ impl MusicQueue {
             track_ids: self.tracks.iter().map(|track| track.id.clone()).collect(),
             current_index: self.current_index,
             position_ms: position_ms.max(0),
+            client_id: None,
+            seq: None,
         }
     }
 }
@@ -816,11 +863,19 @@ mod tests {
     #[test]
     fn debounce_coalesces_burst_changes_into_the_latest_snapshot() {
         let mut debouncer = QueueSyncDebouncer::new();
-        let first = MusicQueueDto { track_ids: vec!["a".to_string()], current_index: Some(0), position_ms: 0 };
+        let first = MusicQueueDto {
+            track_ids: vec!["a".to_string()],
+            current_index: Some(0),
+            position_ms: 0,
+            client_id: None,
+            seq: None,
+        };
         let second = MusicQueueDto {
             track_ids: vec!["a".to_string(), "b".to_string()],
             current_index: Some(0),
             position_ms: 5000,
+            client_id: None,
+            seq: None,
         };
         debouncer.schedule(first.clone(), 1000);
         assert_eq!(debouncer.pending(), Some(&first));
@@ -847,7 +902,9 @@ mod tests {
             MusicQueueDto {
                 track_ids: vec!["b".to_string(), "a".to_string()],
                 current_index: Some(1),
-                position_ms: 12000
+                position_ms: 12000,
+                client_id: None,
+                seq: None
             }
         );
 
@@ -949,7 +1006,13 @@ mod tests {
     #[test]
     fn queue_sync_gate_serializes_writes_and_keeps_only_the_latest_pending() {
         fn dto(id: &str) -> MusicQueueDto {
-            MusicQueueDto { track_ids: vec![id.to_string()], current_index: Some(0), position_ms: 0 }
+            MusicQueueDto {
+                track_ids: vec![id.to_string()],
+                current_index: Some(0),
+                position_ms: 0,
+                client_id: None,
+                seq: None,
+            }
         }
         let mut gate = QueueSyncGate::new();
         assert!(!gate.is_in_flight());
@@ -1016,7 +1079,13 @@ mod tests {
     #[test]
     fn a_clock_step_back_keeps_due_work_pending() {
         let mut debouncer = QueueSyncDebouncer::new();
-        let dto = MusicQueueDto { track_ids: vec!["a".to_string()], current_index: Some(0), position_ms: 0 };
+        let dto = MusicQueueDto {
+            track_ids: vec!["a".to_string()],
+            current_index: Some(0),
+            position_ms: 0,
+            client_id: None,
+            seq: None,
+        };
         debouncer.schedule(dto.clone(), 10_000);
         assert_eq!(debouncer.take_due(5_000), None, "an early reading takes nothing");
         assert_eq!(debouncer.pending(), Some(&dto), "the snapshot stays pending for a rearm");
@@ -1036,27 +1105,64 @@ mod tests {
         let mut guard = RestoreGuard::new();
         assert!(!guard.is_done());
         assert!(!guard.is_in_flight());
-        let first = guard.begin();
+        let first = guard.begin(7);
         assert_eq!(first, Some(1));
-        assert_eq!(guard.begin(), None, "one restore runs at a time");
+        assert_eq!(guard.begin(7), None, "one restore runs at a time");
         assert!(!guard.succeed(99), "a foreign generation settles nothing");
         assert!(guard.fail(1), "the first failure may retry");
         assert!(!guard.is_in_flight());
         assert!(!guard.is_done(), "a failed restore stays retryable");
 
-        let second = guard.begin();
+        let second = guard.begin(7);
         assert_eq!(second, Some(2));
         assert!(guard.fail(2));
-        let third = guard.begin();
+        let third = guard.begin(7);
         assert_eq!(third, Some(3));
         assert!(!guard.fail(3), "the third failure stops retrying");
-        assert_eq!(guard.begin(), None, "an exhausted guard stays closed");
+        assert_eq!(guard.begin(7), None, "an exhausted guard stays closed");
 
         let mut empty_ok = RestoreGuard::new();
-        let gen = empty_ok.begin();
+        let gen = empty_ok.begin(0);
         assert_eq!(gen, Some(1));
         assert!(empty_ok.succeed(1), "a successful empty answer settles the guard");
         assert!(empty_ok.is_done());
-        assert_eq!(empty_ok.begin(), None, "a settled guard never restarts");
+        assert_eq!(empty_ok.begin(0), None, "a settled guard never restarts");
+    }
+
+    #[test]
+    fn restore_sequence_keeps_the_first_revision_across_retries() {
+        let mut guard = RestoreGuard::new();
+        assert_eq!(guard.sequence_revision(), None, "no sequence before the first attempt");
+        let first = guard.begin(3);
+        assert_eq!(first, Some(1));
+        assert_eq!(guard.sequence_revision(), Some(3), "the first attempt stores its revision");
+        assert!(guard.fail(1), "the first failure may retry");
+        assert_eq!(guard.sequence_revision(), Some(3), "a failure keeps the sequence revision");
+
+        // The queue was edited between attempts: the retry still
+        // reports the original revision, so the engine sees the
+        // edit and cancels instead of restoring over it.
+        let second = guard.begin(4);
+        assert_eq!(second, Some(2));
+        assert_eq!(guard.sequence_revision(), Some(3), "a retry never recaptures the edited revision");
+        assert!(guard.cancel(2), "the edited sequence cancels on its attempt");
+        assert!(guard.is_done(), "a cancelled sequence settles the guard");
+        assert_eq!(guard.sequence_revision(), None, "cancelling clears the sequence");
+        assert_eq!(guard.begin(4), None, "a cancelled guard never restarts");
+        assert!(!guard.succeed(2), "a late answer of the cancelled attempt settles nothing");
+    }
+
+    #[test]
+    fn restore_sequence_cancels_from_a_local_edit() {
+        let mut guard = RestoreGuard::new();
+        assert!(!guard.cancel_sequence(), "no open sequence, nothing to cancel");
+        let first = guard.begin(5);
+        assert_eq!(first, Some(1));
+        assert!(guard.fail(1), "the first failure may retry");
+        assert!(guard.cancel_sequence(), "the edit between attempts cancels the open sequence");
+        assert!(guard.is_done(), "the cancelled sequence settles the guard");
+        assert_eq!(guard.sequence_revision(), None, "cancelling clears the sequence");
+        assert_eq!(guard.begin(6), None, "a cancelled guard never restarts");
+        assert!(!guard.cancel_sequence(), "a settled guard has no sequence left");
     }
 }

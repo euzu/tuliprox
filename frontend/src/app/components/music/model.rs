@@ -456,13 +456,18 @@ pub fn song_sort_state(sort: &str, artist_column: usize, title_column: usize) ->
 
 /// Optimistic star overlays on top of the server values: a toggle
 /// flips the shown state at once, confirm keeps the confirmed value
-/// until the DTO reflects it, and rollback drops the overlay after
-/// a failed request. Each item carries a generation, so a slow
-/// older answer never overwrites a newer toggle of the same item.
+/// until the DTO reflects it, and rollback returns to the last
+/// confirmed value after a failed request. Confirmed and shown
+/// state stay separate, so a rollback never restores an optimistic
+/// value no write confirmed. One toggle per item runs at a time,
+/// and each item carries a generation, so a slow older answer
+/// never overwrites a newer toggle of the same item.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct StarOverrides {
     values: HashMap<String, bool>,
+    confirmed: HashMap<String, bool>,
     generations: HashMap<String, u64>,
+    pending: HashMap<String, u64>,
 }
 
 impl StarOverrides {
@@ -479,16 +484,23 @@ impl StarOverrides {
     /// Keeps a server-confirmed value visible. The DTO still holds
     /// the old state until it reloads, so clearing here would flip
     /// the shown state back and repeat the same request next time.
-    pub fn confirm(&mut self, id: &str, starred: bool) { self.set(id, starred); }
+    /// The value also becomes the rollback target of later toggles.
+    pub fn confirm(&mut self, id: &str, starred: bool) {
+        self.confirmed.insert(id.to_string(), starred);
+        self.set(id, starred);
+    }
 
-    /// The overlay value of one item before a toggle, if any.
-    /// A failed toggle restores exactly this state.
-    pub fn prior_value(&self, id: &str) -> Option<bool> { self.values.get(id).copied() }
+    /// The last server-confirmed value of one item, if any write
+    /// confirmed one. A failed toggle restores exactly this state.
+    #[cfg(test)]
+    pub fn confirmed_value(&self, id: &str) -> Option<bool> { self.confirmed.get(id).copied() }
 
-    /// Restores the state from before a failed toggle: the prior
-    /// overlay when one existed, no overlay otherwise.
-    pub fn restore(&mut self, id: &str, prior: Option<bool>) {
-        match prior {
+    /// Restores the last confirmed state after a failed toggle:
+    /// the confirmed overlay when one exists, no overlay (the
+    /// server value) otherwise. An unconfirmed optimistic value
+    /// never becomes the restore target.
+    pub fn restore(&mut self, id: &str) {
+        match self.confirmed.get(id).copied() {
             Some(value) => {
                 self.values.insert(id.to_string(), value);
             }
@@ -496,6 +508,23 @@ impl StarOverrides {
                 self.values.remove(id);
             }
         }
+    }
+
+    /// Whether a toggle write of one item is still in flight.
+    pub fn is_pending(&self, id: &str) -> bool { self.pending.contains_key(id) }
+
+    /// Starts one optimistic toggle: flips the shown state and
+    /// marks the item in flight. Returns none while another write
+    /// of the same item runs, so same-item toggles serialize and
+    /// every completion settles against a fresh confirmed state.
+    pub fn begin_toggle(&mut self, id: &str, optimistic: bool) -> Option<u64> {
+        if self.pending.contains_key(id) {
+            return None;
+        }
+        let generation = self.next_generation(id);
+        self.pending.insert(id.to_string(), generation);
+        self.set(id, optimistic);
+        Some(generation)
     }
 
     /// Takes the next generation of one item for a new toggle.
@@ -512,10 +541,14 @@ impl StarOverrides {
     }
 
     /// Confirms one item only while its generation is current, so
-    /// an older answer cannot overwrite a newer toggle. Returns
-    /// whether the entry applied.
+    /// an older answer cannot overwrite a newer toggle. A settling
+    /// generation also clears the in-flight mark of the item.
+    /// Returns whether the entry applied.
     pub fn confirm_if_current(&mut self, id: &str, generation: u64, starred: bool) -> bool {
         if self.is_current_generation(id, generation) {
+            if self.pending.get(id).copied() == Some(generation) {
+                self.pending.remove(id);
+            }
             self.confirm(id, starred);
             true
         } else {
@@ -523,15 +556,15 @@ impl StarOverrides {
         }
     }
 
-    /// The current generation of one item, zero before its
-    /// first toggle.
-    pub fn generation(&self, id: &str) -> u64 { self.generations.get(id).copied().unwrap_or(0) }
-
-    /// Restores one item only while its generation is current.
+    /// Restores one item to its last confirmed state only while
+    /// its generation is current, and clears the in-flight mark.
     /// Returns whether the entry applied.
-    pub fn restore_if_current(&mut self, id: &str, generation: u64, prior: Option<bool>) -> bool {
+    pub fn restore_if_current(&mut self, id: &str, generation: u64) -> bool {
         if self.is_current_generation(id, generation) {
-            self.restore(id, prior);
+            if self.pending.get(id).copied() == Some(generation) {
+                self.pending.remove(id);
+            }
+            self.restore(id);
             true
         } else {
             false

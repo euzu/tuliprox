@@ -9,7 +9,7 @@ use crate::{
     services::{STAR_KIND_ALBUM, STAR_KIND_ARTIST, STAR_KIND_TRACK},
 };
 use shared::model::{MusicAlbumDto, MusicArtistDto, MusicTrackDto};
-use std::rc::Rc;
+use std::{cell::Cell, rc::Rc};
 use yew::{platform::spawn_local, prelude::*};
 
 /// One optimistic star write: the item, its server state, and the
@@ -31,24 +31,42 @@ pub type StarOverrideUpdate = Rc<dyn Fn(&mut StarOverrides) -> bool>;
 /// Applies one optimistic star toggle: flips the shown state at
 /// once and writes to the server. Success confirms the new value
 /// in the overrides, so it stays visible until the DTO reflects
-/// it; failure restores the value from before this toggle with a
-/// toast. Both updates run against the current overrides under
-/// this toggle's per-item generation, so a slow older answer
-/// cannot overwrite a newer toggle or drop an unrelated entry.
+/// it; failure restores the last confirmed value with a toast.
+/// One write per item runs at a time: a click while a write of
+/// the same item is in flight does nothing. Both updates run
+/// against the current overrides under this toggle's per-item
+/// generation, so a slow older answer cannot overwrite a newer
+/// toggle or drop an unrelated entry.
 pub fn apply_star_toggle(request: StarToggleRequest, apply: impl Fn(StarOverrideUpdate) + 'static) {
     let StarToggleRequest { service, toastr, translate, kind, id, server_starred, overrides } = request;
-    let prior = overrides.prior_value(&id);
-    let optimistic = !overrides.effective(&id, server_starred);
-    let generation = overrides.generation(&id).wrapping_add(1);
-    let generation = if generation == 0 { 1 } else { generation };
+    if overrides.is_pending(&id) {
+        return;
+    }
+    let accepted_generation = Rc::new(Cell::new(0));
+    let accepted_value = Rc::new(Cell::new(false));
     {
         let id = id.clone();
+        let accepted_generation = accepted_generation.clone();
+        let accepted_value = accepted_value.clone();
         apply(Rc::new(move |current: &mut StarOverrides| {
-            current.next_generation(&id);
-            current.set(&id, optimistic);
-            true
+            // The live overrides decide: the snapshot captured at
+            // click time can miss a write started just before.
+            let optimistic = !current.effective(&id, server_starred);
+            match current.begin_toggle(&id, optimistic) {
+                Some(generation) => {
+                    accepted_generation.set(generation);
+                    accepted_value.set(optimistic);
+                    true
+                }
+                None => false,
+            }
         }));
     }
+    let generation = accepted_generation.get();
+    if generation == 0 {
+        return;
+    }
+    let optimistic = accepted_value.get();
     spawn_local(async move {
         let result = if optimistic { service.star(kind, &id).await } else { service.unstar(kind, &id).await };
         let ok = result.is_ok();
@@ -56,7 +74,7 @@ pub fn apply_star_toggle(request: StarToggleRequest, apply: impl Fn(StarOverride
             let applied = if ok {
                 current.confirm_if_current(&id, generation, optimistic)
             } else {
-                current.restore_if_current(&id, generation, prior)
+                current.restore_if_current(&id, generation)
             };
             if !ok && applied {
                 toastr.error(translate.t("LABEL.MUSIC_BROWSE_STAR_FAILED"));

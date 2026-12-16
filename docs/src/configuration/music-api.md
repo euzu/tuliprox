@@ -639,13 +639,19 @@ fences) as the Subsonic handlers, so both APIs always show the same stars, ratin
 | `POST /api/v1/me/music/playlists/{id}/tracks` | `{ "track_ids": [...] }` appended in order; owner only |
 | `DELETE /api/v1/me/music/playlists/{id}` | Answers 204; owner only |
 | `GET /api/v1/me/music/queue` | `{ "tracks", "current_index", "position_ms" }`: visible tracks in queue order, current remapped |
-| `PUT /api/v1/me/music/queue` | Body `{ "track_ids", "current_index", "position_ms" }`; answers like GET |
+| `PUT /api/v1/me/music/queue` | Body `{ "track_ids", "current_index", "position_ms" }`; answers like GET. Optional `"client_id"` and `"seq"` stamp from the player; see below |
 | `POST /api/v1/me/music/now-playing/{id}` | `{ "time_ms"? }`; notes now playing without counting a play |
 | `POST /api/v1/me/music/scrobble/{id}` | `{ "time_ms"? }`; counts the play, records the history and forwards to external scrobblers |
 
 PUT stores the queue as the Subsonic play queue so other clients resume it. Entries that are no longer visible
 drop out of the GET answer without changing the stored queue. A saved current on a dropped entry falls back
 to the next visible track at position zero; the saved position stays only with a still-visible current.
+
+The web player stamps every save with a random `client_id` per player mount and a `seq` that increases with
+each save. The server stores the stamp of the last accepted save with the queue and answers
+`409 { "error": "queue_superseded" }` to a save from the same client whose `seq` does not advance past it, so a
+save that timed out in the browser and arrives late cannot overwrite a newer one. Saves without the stamp
+(Subsonic clients and other API clients) keep the plain last-write behavior.
 
 Only the playlist owner may change a playlist; another user answers 403 and an unknown playlist 404. Ids outside
 the user's target answer 404 on the write routes and store nothing, like on `/rest`.

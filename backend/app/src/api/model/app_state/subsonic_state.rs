@@ -83,7 +83,11 @@ pub struct PlaylistData {
     pub source_url: Option<String>,
 }
 
-/// The saved play queue of one user.
+/// The saved play queue of one user. The client stamp at the end
+/// orders the writes of one Web UI player mount: `client_id` names
+/// the mount and `queue_seq` counts its accepted saves. Appended
+/// last and never skipped when serializing, so older files decode
+/// with a missing stamp and the field order stays stable.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct QueueData {
     #[serde(default)]
@@ -98,6 +102,26 @@ pub struct QueueData {
     pub changed_ms: i64,
     #[serde(default)]
     pub changed_by: String,
+    #[serde(default)]
+    pub client_id: Option<String>,
+    #[serde(default)]
+    pub queue_seq: u64,
+}
+
+/// Whether a stamped queue write may land over the stored stamp.
+/// Only a write from the same client whose sequence does not
+/// advance past the last accepted save is stale; unstamped writes
+/// and writes of other clients keep the plain last-write behavior.
+pub fn queue_write_accepted(
+    stored_client_id: Option<&str>,
+    stored_seq: u64,
+    client_id: Option<&str>,
+    seq: Option<u64>,
+) -> bool {
+    match (client_id, seq) {
+        (Some(client_id), Some(seq)) => !(stored_client_id == Some(client_id) && seq <= stored_seq),
+        _ => true,
+    }
 }
 
 /// One bookmark on a track.
@@ -254,6 +278,10 @@ pub enum UserStateError {
     /// The state key belongs to no configured account. State work
     /// for such a key fails closed.
     Retired,
+    /// A stamped queue write whose sequence a newer save of the
+    /// same client already passed. The stored queue stays as the
+    /// newer save left it.
+    Superseded,
 }
 
 impl UserStateError {
@@ -267,6 +295,7 @@ impl fmt::Display for UserStateError {
             Self::NotFound => write!(f, "not found"),
             Self::Stale => write!(f, "stale authorization attempt"),
             Self::Retired => write!(f, "user state key is not configured"),
+            Self::Superseded => write!(f, "queue save superseded by a newer save"),
         }
     }
 }
@@ -1488,8 +1517,8 @@ async fn persist_snapshot(
 mod tests {
     use super::{
         ensure_bookmark_room, ensure_comment_len, ensure_name_len, ensure_playlist_entries, ensure_playlist_room,
-        ensure_queue_entries, persist_snapshot, FlushSnapshot, NowPlayingEntry, ScrobbleEvent, ScrobbleHook,
-        SubsonicUserState, UserStateData, UserStateError,
+        ensure_queue_entries, persist_snapshot, queue_write_accepted, FlushSnapshot, NowPlayingEntry, ScrobbleEvent,
+        ScrobbleHook, SubsonicUserState, UserStateData, UserStateError,
     };
     use std::{path::PathBuf, sync::Arc};
     use tempfile::TempDir;
@@ -2157,6 +2186,18 @@ mod tests {
         assert!(ensure_name_len(&"x".repeat(257)).is_err());
         assert!(ensure_comment_len(&"x".repeat(1024)).is_ok());
         assert!(ensure_comment_len(&"x".repeat(1025)).is_err());
+    }
+
+    #[test]
+    fn queue_write_acceptance_only_rejects_stale_same_client_sequences() {
+        assert!(queue_write_accepted(Some("mount-a"), 2, Some("mount-a"), Some(3)), "an advancing save lands");
+        assert!(!queue_write_accepted(Some("mount-a"), 2, Some("mount-a"), Some(2)), "an equal save is stale");
+        assert!(!queue_write_accepted(Some("mount-a"), 2, Some("mount-a"), Some(1)), "an older save is stale");
+        assert!(queue_write_accepted(Some("mount-a"), 2, Some("mount-b"), Some(1)), "another client starts over");
+        assert!(queue_write_accepted(None, 0, Some("mount-a"), Some(1)), "the first stamped save lands");
+        assert!(queue_write_accepted(Some("mount-a"), 2, None, None), "an unstamped save keeps last-write");
+        assert!(queue_write_accepted(Some("mount-a"), 2, Some("mount-a"), None), "a half stamp keeps last-write");
+        assert!(queue_write_accepted(Some("mount-a"), 2, None, Some(1)), "a sequence alone keeps last-write");
     }
 
     struct RecordingHook {

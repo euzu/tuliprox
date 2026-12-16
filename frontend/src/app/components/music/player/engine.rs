@@ -30,6 +30,10 @@ const RESTART_THRESHOLD_SECS: f64 = 3.0;
 /// Deadline of one queue PUT, body read included: a stalled save
 /// releases the sync gate after it instead of blocking later saves.
 pub const QUEUE_PUT_TIMEOUT_MS: u32 = 10_000;
+/// Deadline of one queue restore GET, body read included: the
+/// same bound as the queue PUT, so a stalled restore retries on
+/// schedule instead of holding the restore guard forever.
+pub const QUEUE_GET_TIMEOUT_MS: u32 = QUEUE_PUT_TIMEOUT_MS;
 /// Delay before a failed queue restore retries.
 const RESTORE_RETRY_MS: u32 = 5_000;
 
@@ -164,6 +168,26 @@ fn next_queue_limit_notice(previous: u64) -> u64 {
     }
 }
 
+/// The next queue save sequence of this player mount. Zero stays
+/// unused, even across a wrap, because the server reads a stored
+/// zero as "nothing accepted yet" and would reject a zero save.
+fn next_queue_seq(previous: u64) -> u64 {
+    let next = previous.wrapping_add(1);
+    if next == 0 {
+        1
+    } else {
+        next
+    }
+}
+
+/// The queue stamp id of one player mount: random per mount, so
+/// the server ordering only ever compares saves of one mount
+/// against each other, never against another tab or mount.
+fn new_queue_client_id() -> String {
+    let random = (js_sys::Math::random() * 1_000_000_000.0) as u64;
+    format!("queue-{}-{random:x}", now_ms())
+}
+
 /// The `time_offset` value of a transcoded stream: the same
 /// numbered seconds the position display adds, fraction included,
 /// so stream and display cannot disagree by a rounded second.
@@ -209,10 +233,14 @@ enum SeekDest {
     PendingStore,
 }
 
-fn seek_destination(is_transcode: bool, has_stream: bool, source_current: bool) -> SeekDest {
+fn seek_destination(is_transcode: bool, has_stream: bool, source_current: bool, metadata_ready: bool) -> SeekDest {
     if is_transcode && has_stream && source_current {
         SeekDest::TranscodeReload
-    } else if !source_current {
+    } else if !source_current || !metadata_ready {
+        // A direct seek before the metadata arrived lands nowhere:
+        // the element drops or clamps it. Store the target instead;
+        // every new seek replaces it, so the newest one applies
+        // when the metadata handler consumes the pending seek.
         SeekDest::PendingStore
     } else {
         SeekDest::Direct
@@ -283,6 +311,8 @@ struct EngineState {
     transcode_offset_secs: f64,
     source_generation: u64,
     queue_limit_notice: u64,
+    queue_client_id: String,
+    queue_seq: u64,
 }
 
 /// The music player engine. It owns the two audio elements and the
@@ -340,6 +370,8 @@ impl MusicPlayerEngine {
             transcode_offset_secs: 0.0,
             source_generation: 0,
             queue_limit_notice: 0,
+            queue_client_id: new_queue_client_id(),
+            queue_seq: 0,
         }));
         let engine = Self { state: state.clone(), service: service.clone() };
         engine.attach_audio_events();
@@ -394,10 +426,19 @@ impl MusicPlayerEngine {
 
     /// Records a queue mutation: bumps the revision the queue
     /// restore compares against and rebuilds the shared queue
-    /// snapshot. Position ticks never touch either.
+    /// snapshot. Position ticks never touch either. A local edit
+    /// also cancels an open restore sequence and its armed retry:
+    /// the saved queue must never overwrite the edited one.
     fn touch_queue_locked(state: &mut EngineState) {
         state.queue_revision = state.queue_revision.wrapping_add(1);
         state.queue_snapshot = Rc::new(state.queue.tracks().to_vec());
+        let edited = state
+            .restore_guard
+            .sequence_revision()
+            .is_some_and(|sequence_revision| sequence_revision != state.queue_revision);
+        if edited && state.restore_guard.cancel_sequence() {
+            state.restore_retry = None;
+        }
     }
 
     /// Whether the audio element currently holds the source of the
@@ -541,6 +582,16 @@ impl MusicPlayerEngine {
         spawn_local(async move {
             let mut current = first;
             loop {
+                // Stamp the save at send time: the sequence order
+                // is the send order, so a save that timed out here
+                // but still lands on the server cannot overwrite
+                // the newer save the gate sends next.
+                {
+                    let mut state = engine.state.borrow_mut();
+                    state.queue_seq = next_queue_seq(state.queue_seq);
+                    current.client_id = Some(state.queue_client_id.clone());
+                    current.seq = Some(state.queue_seq);
+                }
                 // The deadline covers the response body read: when
                 // it expires the pending future drops, the gate
                 // releases, and the newest snapshot can still send.
@@ -551,6 +602,12 @@ impl MusicPlayerEngine {
                     futures::pin_mut!(deadline);
                     match futures::future::select(put, deadline).await {
                         Either::Left((Ok(_), _)) => {}
+                        Either::Left((Err(crate::error::Error::Conflict(_)), _)) => {
+                            // A newer save of this mount already
+                            // landed; this snapshot is superseded
+                            // and never retried.
+                            warn!("music queue sync superseded by a newer save");
+                        }
                         Either::Left((Err(err), _)) => warn!("music queue sync failed: {err}"),
                         Either::Right(((), _)) => warn!("music queue sync timed out after {QUEUE_PUT_TIMEOUT_MS} ms"),
                     }
@@ -1031,9 +1088,12 @@ impl MusicPlayerEngine {
     /// Seeks to a position in seconds. Transcoded playback reloads
     /// the stream with `time_offset`; regular playback moves the
     /// audio position directly. While the source generation is
-    /// still pending, the seek stores its target for that
-    /// generation instead of moving a stale element. A direct
-    /// seek drops any coalescing keyboard burst still waiting.
+    /// still pending, or while the metadata has not arrived yet,
+    /// the seek stores its target for that generation instead of
+    /// moving a stale or unready element; the newest stored target
+    /// wins when the metadata handler consumes it. Once ready, a
+    /// direct seek leaves no pending target behind. A direct seek
+    /// drops any coalescing keyboard burst still waiting.
     pub fn seek_to(&self, secs: f64) {
         if !secs.is_finite() {
             return;
@@ -1046,13 +1106,19 @@ impl MusicPlayerEngine {
             state.position_preview = false;
             let target = clamp_seek_target(secs, seek_duration_locked(&state));
             state.heard.sync(target);
+            // Ready state 1 (HAVE_METADATA) or more means the
+            // element knows its timeline and a direct seek lands.
+            let metadata_ready = state.current_audio.as_ref().is_some_and(|audio| audio.ready_state() >= 1);
             let dest = seek_destination(
                 state.current_is_transcode,
                 state.current_stream_url.is_some(),
                 Self::source_is_current(&state),
+                metadata_ready,
             );
-            if dest == SeekDest::PendingStore {
-                state.pending_seek = Some(target);
+            match dest {
+                SeekDest::PendingStore => state.pending_seek = Some(target),
+                SeekDest::Direct => state.pending_seek = None,
+                SeekDest::TranscodeReload => {}
             }
             state.position_secs = target;
             (target, dest, state.playing)
@@ -1210,27 +1276,47 @@ impl MusicPlayerEngine {
     /// remapped current index, so restoring needs no catalog scan.
     /// A failed request stays retryable (bounded by the restore
     /// guard) instead of settling the mount on an empty queue; a
-    /// successful empty answer settles it like any success.
+    /// successful empty answer settles it like any success. Each
+    /// attempt runs under the queue deadline, body read included,
+    /// and every attempt of one sequence compares against the
+    /// queue revision the sequence started from: a local edit in
+    /// between cancels the restore instead of being overwritten
+    /// by a later retry.
     pub fn restore(&self) {
-        let (attempt, revision_at_start) = {
+        let (attempt, sequence_revision) = {
             let mut state = self.state.borrow_mut();
-            match state.restore_guard.begin() {
-                Some(attempt) => (attempt, state.queue_revision),
+            let queue_revision = state.queue_revision;
+            match state.restore_guard.begin(queue_revision) {
+                Some(attempt) => {
+                    let sequence_revision = state.restore_guard.sequence_revision().unwrap_or(queue_revision);
+                    (attempt, sequence_revision)
+                }
                 None => return,
             }
         };
         let service = self.service.clone();
         let engine = self.clone();
         spawn_local(async move {
-            let saved = match service.get_queue().await {
-                Ok(saved) => saved,
-                Err(err) => {
-                    warn!("music queue restore failed: {err}");
-                    let retry = engine.state.borrow_mut().restore_guard.fail(attempt);
-                    if retry {
-                        engine.arm_restore_retry();
+            // The deadline covers the response body read: when it
+            // expires the pending future drops and the attempt
+            // settles through the same failure path as an error.
+            let saved = {
+                let get = service.get_queue().fuse();
+                let deadline = TimeoutFuture::new(QUEUE_GET_TIMEOUT_MS).fuse();
+                futures::pin_mut!(get);
+                futures::pin_mut!(deadline);
+                match futures::future::select(get, deadline).await {
+                    Either::Left((Ok(saved), _)) => saved,
+                    Either::Left((Err(err), _)) => {
+                        warn!("music queue restore failed: {err}");
+                        engine.fail_restore_attempt(attempt, sequence_revision);
+                        return;
                     }
-                    return;
+                    Either::Right(((), _)) => {
+                        warn!("music queue restore timed out after {QUEUE_GET_TIMEOUT_MS} ms");
+                        engine.fail_restore_attempt(attempt, sequence_revision);
+                        return;
+                    }
                 }
             };
             let Some(saved) = saved.filter(|saved| !saved.tracks.is_empty()) else {
@@ -1246,7 +1332,7 @@ impl MusicPlayerEngine {
             {
                 let mut state = engine.state.borrow_mut();
                 let _ = state.restore_guard.succeed(attempt);
-                if state.queue_revision != revision_at_start {
+                if state.queue_revision != sequence_revision {
                     // The user already changed the queue while the
                     // saved one was loading; never restore over it.
                     return;
@@ -1261,6 +1347,25 @@ impl MusicPlayerEngine {
             engine.notify(PlayerEvent::Track);
             engine.load_current_track(false, (position_secs > 0.0).then_some(position_secs));
         });
+    }
+
+    /// Settles one failed restore attempt. A local queue edit
+    /// since the sequence started cancels the sequence without a
+    /// retry; otherwise the guard decides whether another attempt
+    /// may run within its failure bound.
+    fn fail_restore_attempt(&self, attempt: u64, sequence_revision: u64) {
+        let retry = {
+            let mut state = self.state.borrow_mut();
+            if state.queue_revision == sequence_revision {
+                state.restore_guard.fail(attempt)
+            } else {
+                state.restore_guard.cancel(attempt);
+                false
+            }
+        };
+        if retry {
+            self.arm_restore_retry();
+        }
     }
 
     /// Arms one delayed restore retry after a failed attempt.
@@ -1841,6 +1946,16 @@ mod tests {
     }
 
     #[test]
+    fn queue_save_sequences_count_up_from_one_and_wrap_past_zero() {
+        assert_eq!(next_queue_seq(0), 1, "the first save of a mount takes sequence one");
+        assert_eq!(next_queue_seq(1), 2);
+        assert_eq!(next_queue_seq(2), 3);
+        assert_eq!(next_queue_seq(41), 42);
+        assert_eq!(next_queue_seq(u64::MAX), 1, "a wrapped save never takes the unused zero");
+        assert_eq!(next_queue_seq(u64::MAX - 1), u64::MAX);
+    }
+
+    #[test]
     fn transcode_offset_param_keeps_the_fraction_of_the_display_position() {
         assert_eq!(time_offset_param(1.9), "1.9");
         assert_eq!(time_offset_param(2.0), "2");
@@ -1861,12 +1976,32 @@ mod tests {
 
     #[test]
     fn seeks_during_a_pending_source_wait_for_the_new_generation() {
-        assert_eq!(seek_destination(false, true, true), SeekDest::Direct);
-        assert_eq!(seek_destination(true, true, true), SeekDest::TranscodeReload);
-        assert_eq!(seek_destination(false, false, false), SeekDest::PendingStore);
-        assert_eq!(seek_destination(true, true, false), SeekDest::PendingStore);
-        assert_eq!(seek_destination(false, true, false), SeekDest::PendingStore);
-        assert_eq!(seek_destination(true, false, true), SeekDest::Direct);
+        assert_eq!(seek_destination(false, true, true, true), SeekDest::Direct);
+        assert_eq!(seek_destination(true, true, true, true), SeekDest::TranscodeReload);
+        assert_eq!(seek_destination(false, false, false, true), SeekDest::PendingStore);
+        assert_eq!(seek_destination(true, true, false, true), SeekDest::PendingStore);
+        assert_eq!(seek_destination(false, true, false, true), SeekDest::PendingStore);
+        assert_eq!(seek_destination(true, false, true, true), SeekDest::Direct);
+        assert_eq!(
+            seek_destination(false, true, true, false),
+            SeekDest::PendingStore,
+            "a direct seek before the metadata waits for the metadata handler"
+        );
+        assert_eq!(
+            seek_destination(false, false, true, false),
+            SeekDest::PendingStore,
+            "no stream yet and no metadata also waits"
+        );
+        assert_eq!(
+            seek_destination(true, true, true, false),
+            SeekDest::TranscodeReload,
+            "a transcoded reload carries its seek in the URL and needs no metadata"
+        );
+        assert_eq!(
+            seek_destination(true, false, true, false),
+            SeekDest::PendingStore,
+            "a transcoded seek without a stream waits like a direct one"
+        );
         assert_eq!(effective_remint_seek(10.0, Some(30.0)), 30.0, "the latest seek wins over the saved one");
         assert_eq!(effective_remint_seek(10.0, None), 10.0);
     }
@@ -1874,6 +2009,7 @@ mod tests {
     #[test]
     fn queue_put_deadline_is_exact_and_releases_the_gate() {
         assert_eq!(QUEUE_PUT_TIMEOUT_MS, 10_000);
+        assert_eq!(QUEUE_GET_TIMEOUT_MS, 10_000, "the restore GET shares the queue PUT deadline");
     }
 
     #[test]

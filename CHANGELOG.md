@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- **Star toggles, seeks, queue restore, and queue saves stay in order under overlap and timeouts.** One star
+  write per item runs at a time and a failed toggle returns to the last confirmed state, so rapid clicking can
+  no longer resurrect an unconfirmed star. A seek made before the stream metadata arrives now waits for it
+  (the newest target wins) instead of being dropped, and a direct seek leaves no stale target behind. The
+  saved-queue restore runs under the same deadline as queue saves and compares every retry against the queue
+  revision it started from, so a stalled restore retries on schedule and never overwrites an edit made while
+  it loaded. Queue saves carry a per-mount stamp with an increasing sequence; the server stores the last
+  accepted stamp and rejects a stale save from the same mount with `409 queue_superseded`, so a save that
+  timed out in the browser cannot overwrite a newer one. Unstamped saves keep the previous behavior.
+
 - **Music star toggles, the songs page, and the player recover from failed or out-of-order updates.** A failed
   star toggle restores the state from before that toggle, a slow older star answer no longer overwrites a newer
   toggle of the same track, the songs sort indicator now follows the loaded sort across page loads, and Next on

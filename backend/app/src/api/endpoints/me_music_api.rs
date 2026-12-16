@@ -339,6 +339,8 @@ fn subsonic_error_response(err: SubsonicError) -> Response {
     let SubsonicError { code, message, .. } = err;
     if code == SubsonicErrorCode::NotFound.code() {
         not_found()
+    } else if code == SubsonicErrorCode::Conflict.code() {
+        error_response(StatusCode::CONFLICT, "queue_superseded")
     } else if code == SubsonicErrorCode::NotAuthorized.code() {
         forbidden()
     } else if code == SubsonicErrorCode::MissingParameter.code() {
@@ -356,6 +358,7 @@ fn store_error_response(err: UserStateError) -> Response {
     match err {
         UserStateError::NotFound => not_found(),
         UserStateError::Stale | UserStateError::Retired => forbidden(),
+        UserStateError::Superseded => error_response(StatusCode::CONFLICT, "queue_superseded"),
         UserStateError::Limit(message) => bad_request(&message),
         UserStateError::Io(message) => {
             log::warn!("music user state write failed: {}", sanitize_sensitive_info(&message));
@@ -1796,6 +1799,13 @@ async fn put_queue(
     }
     let position = body.position_ms.to_string();
     pairs.push(("position", position.as_str()));
+    // The player stamp rides along as internal parameters, so
+    // the save handler checks and stores it in its own commit.
+    let seq = body.seq.map(|seq| seq.to_string());
+    if let (Some(client_id), Some(seq)) = (&body.client_id, &seq) {
+        pairs.push(("queueClientId", client_id.as_str()));
+        pairs.push(("queueSeq", seq.as_str()));
+    }
     let params = subsonic_params(&pairs);
     let request = jwt_subsonic_request(Arc::clone(&state), &access, &api_user, params);
     let saved = if by_index { ss_save_play_queue_by_index(request).await } else { ss_save_play_queue(request).await };
@@ -4011,6 +4021,8 @@ mod tests {
                             position_ms: 42000,
                             changed_ms: 9000,
                             changed_by: "test".to_string(),
+                            client_id: None,
+                            queue_seq: 0,
                         };
                         Ok(())
                     })
@@ -4053,6 +4065,98 @@ mod tests {
         let (status, queue) = get(&env.state, &env.alice, "/api/v1/me/music/queue").await;
         assert_eq!(status, StatusCode::OK, "{queue}");
         assert_queue(&queue, &[], None, 0);
+    }
+
+    #[tokio::test]
+    async fn queue_put_rejects_a_stale_sequence_from_the_same_client() {
+        let env = setup_env().await;
+        let ids = &env.ids;
+        let stamped = |client_id: &str, seq: u64, track_ids: Vec<String>, position_ms: i64| {
+            serde_json::json!({
+                "track_ids": track_ids,
+                "current_index": 0,
+                "position_ms": position_ms,
+                "client_id": client_id,
+                "seq": seq,
+            })
+        };
+
+        // mount-a saves seq 2; the stored queue and stamp follow.
+        let (status, _) = call_jwt(
+            &env.state,
+            &env.alice,
+            "PUT",
+            "/api/v1/me/music/queue",
+            Some(stamped("mount-a", 2, vec![ids.alpha.clone()], 1000)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "the first stamped save lands");
+
+        // The timed-out seq 1 save lands late and must not win.
+        let (status, body) = call_jwt(
+            &env.state,
+            &env.alice,
+            "PUT",
+            "/api/v1/me/music/queue",
+            Some(stamped("mount-a", 1, vec![ids.alpha.clone(), ids.zulu.clone()], 9000)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "a stale sequence is rejected: {body}");
+        assert_eq!(body, serde_json::json!({ "error": "queue_superseded" }), "the rejection body is exact");
+        let (status, queue) = get(&env.state, &env.alice, "/api/v1/me/music/queue").await;
+        assert_eq!(status, StatusCode::OK, "{queue}");
+        assert_eq!(item_ids(&serde_json::json!({ "items": queue["tracks"] })), vec![ids.alpha.clone()]);
+        assert_eq!(queue["position_ms"], 1000, "the rejected save stored nothing");
+
+        // The same sequence again is stale too: only advancing saves land.
+        let (status, _) = call_jwt(
+            &env.state,
+            &env.alice,
+            "PUT",
+            "/api/v1/me/music/queue",
+            Some(stamped("mount-a", 2, vec![ids.zulu.clone()], 2000)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "an equal sequence does not advance");
+
+        // Another mount starts its own sequence from one.
+        let (status, _) = call_jwt(
+            &env.state,
+            &env.alice,
+            "PUT",
+            "/api/v1/me/music/queue",
+            Some(stamped("mount-b", 1, vec![ids.zulu.clone()], 3000)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "another client is not bound by mount-a sequences");
+        let stored = env.state.subsonic_users.snapshot("music:alice-id").await.expect("snapshot");
+        assert_eq!(stored.play_queue.client_id.as_deref(), Some("mount-b"), "the stamp follows the last save");
+        assert_eq!(stored.play_queue.queue_seq, 1);
+
+        // A save without the stamp fields keeps the plain behavior
+        // and leaves the stored stamp untouched.
+        let (status, _) = call_jwt(
+            &env.state,
+            &env.alice,
+            "PUT",
+            "/api/v1/me/music/queue",
+            Some(serde_json::json!({ "track_ids": [ids.alpha.clone(), ids.zulu.clone()], "current_index": 1, "position_ms": 4000 })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "an unstamped save lands like before");
+        let stored = env.state.subsonic_users.snapshot("music:alice-id").await.expect("snapshot");
+        assert_eq!(stored.play_queue.client_id.as_deref(), Some("mount-b"), "an unstamped save keeps the stamp");
+        assert_eq!(stored.play_queue.queue_seq, 1);
+        assert_eq!(stored.play_queue.entries, vec![ids.alpha.clone(), ids.zulu.clone()]);
+        let (status, _) = call_jwt(
+            &env.state,
+            &env.alice,
+            "PUT",
+            "/api/v1/me/music/queue",
+            Some(stamped("mount-b", 1, vec![ids.alpha.clone()], 5000)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "mount-b still owes an advancing sequence");
     }
 
     /// Fetcher double answering one canned embed result and recording

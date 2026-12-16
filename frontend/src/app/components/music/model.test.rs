@@ -270,7 +270,7 @@ fn star_overrides_toggle_confirm_and_rollback() {
     assert!(stars.effective("tr-1", false), "the optimistic toggle flips at once");
     assert!(!stars.is_empty());
 
-    stars.restore("tr-1", None);
+    stars.restore("tr-1");
     assert!(!stars.effective("tr-1", false), "rollback returns to the server value");
 
     stars.set("tr-1", true);
@@ -282,12 +282,12 @@ fn star_overrides_toggle_confirm_and_rollback() {
     assert!(!stars.effective("tr-1", false));
     stars.set("tr-1", !stars.effective("tr-1", false));
     assert!(stars.effective("tr-1", false), "toggling the confirmed unstarred value stars again");
-    stars.restore("tr-1", Some(false));
-    assert!(!stars.effective("tr-1", false), "rollback returns to the prior value");
+    stars.restore("tr-1");
+    assert!(!stars.effective("tr-1", false), "rollback returns to the confirmed value");
 
-    stars.restore("tr-1", None);
-    stars.set("tr-1", !stars.effective("tr-1", true));
-    assert!(!stars.effective("tr-1", true), "toggling a starred item unstars it optimistically");
+    let mut starred_item = StarOverrides::new();
+    starred_item.set("tr-1", !starred_item.effective("tr-1", true));
+    assert!(!starred_item.effective("tr-1", true), "toggling a starred item unstars it optimistically");
     stars.set("tr-2", true);
     assert!(stars.effective("tr-2", false));
     assert!(!stars.effective("tr-3", false), "other items keep their server value");
@@ -407,23 +407,27 @@ fn loaded_page_key_binds_rows_numbers_and_offsets_to_their_request() {
 }
 
 #[test]
-fn star_failure_restores_the_value_from_before_this_toggle() {
+fn star_failure_restores_the_confirmed_value() {
     let mut stars = StarOverrides::new();
-    assert_eq!(stars.prior_value("tr-1"), None, "no override exists before the first toggle");
-    stars.set("tr-1", !stars.effective("tr-1", false));
-    assert!(stars.effective("tr-1", false));
-    stars.confirm("tr-1", true);
-    let prior = stars.prior_value("tr-1");
-    assert_eq!(prior, Some(true));
-    stars.set("tr-1", !stars.effective("tr-1", false));
+    assert_eq!(stars.confirmed_value("tr-1"), None, "no write confirmed a value yet");
+    let first_gen = stars.begin_toggle("tr-1", true).unwrap_or(0);
+    assert_eq!(first_gen, 1, "the first toggle takes generation one");
+    assert!(stars.is_pending("tr-1"), "the star write is in flight");
+    assert!(stars.effective("tr-1", false), "the first toggle stars optimistically");
+    assert!(stars.confirm_if_current("tr-1", first_gen, true), "the star write confirms");
+    assert!(!stars.is_pending("tr-1"), "the confirm settles the in-flight write");
+    assert_eq!(stars.confirmed_value("tr-1"), Some(true), "the confirmed star is the rollback target");
+    let second_gen = stars.begin_toggle("tr-1", false).unwrap_or(0);
+    assert_eq!(second_gen, 2, "the settled toggle frees the next generation");
     assert!(!stars.effective("tr-1", false), "the second toggle unstars optimistically");
-    stars.restore("tr-1", prior);
+    assert!(stars.restore_if_current("tr-1", second_gen), "the failed unstar applies");
     assert!(stars.effective("tr-1", false), "a failed unstar restores the confirmed star");
+    assert!(!stars.is_pending("tr-1"), "the rollback settles the in-flight write");
 
     let mut plain = StarOverrides::new();
     plain.set("tr-1", true);
-    plain.restore("tr-1", None);
-    assert!(!plain.effective("tr-1", false), "without a prior override the server value shows again");
+    plain.restore("tr-1");
+    assert!(!plain.effective("tr-1", false), "without a confirmed value the server value shows again");
 }
 
 #[test]
@@ -447,10 +451,10 @@ fn stale_star_completion_never_overwrites_the_newer_entry() {
     stars.set("tr-2", true);
     let gen_a = stars.next_generation("tr-1");
     assert_eq!(gen_a, 3);
-    assert!(!stars.restore_if_current("tr-1", first_gen, Some(true)), "a stale rollback is dropped");
+    assert!(!stars.restore_if_current("tr-1", first_gen), "a stale rollback is dropped");
     assert!(!stars.effective("tr-1", false));
-    assert!(stars.restore_if_current("tr-1", gen_a, Some(true)), "the current rollback applies");
-    assert!(stars.effective("tr-1", false), "the current entry restores its prior value");
+    assert!(stars.restore_if_current("tr-1", gen_a), "the current rollback applies");
+    assert!(!stars.effective("tr-1", false), "the current entry restores its confirmed value");
     assert!(stars.effective("tr-2", false), "an unrelated entry survives every completion");
 }
 
@@ -468,4 +472,43 @@ fn songs_sort_state_follows_the_server_sort() {
     assert_eq!(song_sort_state("artist", 3, 2), Some((3, SortOrder::Asc)));
     assert_eq!(song_sort_state("title", 3, 2), Some((2, SortOrder::Asc)));
     assert_eq!(song_sort_state("recent", 3, 2), Some((2, SortOrder::Asc)));
+}
+
+#[test]
+fn overlapping_star_failures_keep_the_server_value() {
+    // Mirrors the menus.rs toggle flow: star, then a second click
+    // while the star write is still in flight, then both writes
+    // fail. Serialization keeps one write per item, and the
+    // rollback target stays the confirmed state (none here), so
+    // the unconfirmed optimistic star never survives.
+    let mut stars = StarOverrides::new();
+    let first_gen = stars.begin_toggle("tr-1", true).unwrap_or(0);
+    assert_eq!(first_gen, 1, "the first toggle takes generation one");
+    assert!(stars.effective("tr-1", false), "the first toggle stars optimistically");
+    assert_eq!(stars.begin_toggle("tr-1", false), None, "a second toggle waits while the first write runs");
+    assert!(stars.effective("tr-1", false), "the ignored toggle changes nothing");
+    assert!(!stars.is_current_generation("tr-1", 2), "the ignored toggle takes no generation");
+
+    assert!(stars.restore_if_current("tr-1", first_gen), "the failed star applies");
+    assert!(!stars.effective("tr-1", false), "the failed star leaves the item unstarred");
+    assert!(!stars.is_pending("tr-1"), "the failure settles the in-flight write");
+
+    let second_gen = stars.begin_toggle("tr-1", true).unwrap_or(0);
+    assert_eq!(second_gen, 2, "the settled failure frees the next toggle");
+    assert!(stars.effective("tr-1", false), "the retry stars optimistically again");
+    assert!(stars.restore_if_current("tr-1", second_gen), "the second failure applies");
+    assert!(!stars.effective("tr-1", false), "both writes failed, so the item stays unstarred");
+    assert_eq!(stars.confirmed_value("tr-1"), None, "no failure confirms a value");
+}
+
+#[test]
+fn failed_unstar_after_a_confirmed_star_stays_starred() {
+    let mut stars = StarOverrides::new();
+    let first_gen = stars.begin_toggle("tr-1", true).unwrap_or(0);
+    assert!(stars.confirm_if_current("tr-1", first_gen, true), "the star confirms");
+    let second_gen = stars.begin_toggle("tr-1", false).unwrap_or(0);
+    assert_eq!(second_gen, 2, "the confirmed star frees the unstar toggle");
+    assert!(!stars.effective("tr-1", false), "the unstar shows at once");
+    assert!(stars.restore_if_current("tr-1", second_gen), "the failed unstar applies");
+    assert!(stars.effective("tr-1", false), "the confirmed star survives the failed unstar");
 }

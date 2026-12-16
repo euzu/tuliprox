@@ -39,6 +39,7 @@ pub enum SubsonicErrorCode {
     InvalidApiKey = 44,
     NotAuthorized = 50,
     NotFound = 70,
+    Conflict = 409,
 }
 
 impl SubsonicErrorCode {
@@ -54,6 +55,7 @@ impl SubsonicErrorCode {
             Self::InvalidApiKey => "Invalid API key",
             Self::NotAuthorized => "User is not authorized for the given operation",
             Self::NotFound => "The requested data was not found",
+            Self::Conflict => "The write was superseded by a newer save",
         }
     }
 }
@@ -89,6 +91,8 @@ impl SubsonicError {
     pub fn not_authorized() -> Self { Self::from_code(SubsonicErrorCode::NotAuthorized) }
 
     pub fn not_found() -> Self { Self::from_code(SubsonicErrorCode::NotFound) }
+
+    pub fn conflict() -> Self { Self::from_code(SubsonicErrorCode::Conflict) }
 
     fn to_value(&self) -> Value {
         let mut error = Map::new();
