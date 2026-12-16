@@ -585,7 +585,10 @@ synced lines from a timed `.lrc` sidecar highlight at the engine position (with 
 scroll to the center unless you scrolled within the last four seconds; clicking a synced line seeks there, and
 plain lines show as text. **Up next** is the play queue: click a row to play it, drag rows to reorder, remove a
 row, or clear everything after the current track; focus a row and press Alt+ArrowUp or Alt+ArrowDown to move it
-by keyboard. The player bar queue panel is the same list. **Info** lists format, bitrate, duration, year, genre
+by keyboard. The player bar queue panel is the same list. Scrolling the list loads the next page of the queue
+and keeps browsed rows loaded beside the playback window around the current track; Clear Upcoming is enabled
+whenever tracks follow the current one on the server, and a drag to the first loaded row does nothing while
+unloaded entries sit before it. **Info** lists format, bitrate, duration, year, genre
 and play count. The browser back button leaves detail pages: opening one pushes a history entry and backing out
 pops it.
 

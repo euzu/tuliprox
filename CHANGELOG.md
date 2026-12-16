@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- **The queue panel browses past the playback window without losing its place.** The player keeps a playback
+  window around the current track and a separate browse range for the queue panel: scrolling the panel loads
+  further pages and keeps those rows loaded even while playback stays near the current track. Queue rows now
+  key by their server entry id, so another client inserting a track cannot lend one row another row's place,
+  and a replaced queue drops every stale row. Add to Queue past the loaded tail, a reload after Play Album,
+  and a position save made before its entry is known all reach the server instead of applying to a loaded
+  page that stops early. Clear Upcoming enables whenever tracks follow the current one on the server, loaded
+  or not, and a drag to the first loaded row does nothing while unloaded entries sit before it.
+
 - **Playlist edits bind to the read revision, queue positions carry their own version, and the music state
   files stay owner-only.** Every playlist now carries an edit `revision`; a `POST /playlists/{id}/ops` batch
   that sends a stale one answers `409 { "error": "playlist_superseded" }` and applies nothing, so a stale tab

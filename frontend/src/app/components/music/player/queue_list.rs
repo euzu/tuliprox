@@ -1,9 +1,11 @@
-use super::{engine::MusicPlayerEngine, queue::alt_move_target};
+use super::{
+    engine::MusicPlayerEngine,
+    queue::{alt_move_target, queue_has_upcoming, QueuedTrack},
+};
 use crate::{
     app::components::{AppIcon, IconButton, TextButton},
     i18n::use_translation,
 };
-use shared::model::MusicTrackDto;
 use std::rc::Rc;
 use wasm_bindgen::JsCast;
 use web_sys::{DragEvent, Event, HtmlElement, KeyboardEvent, MouseEvent};
@@ -12,11 +14,15 @@ use yew::prelude::*;
 /// The queue list shared by the player bar panel and the up next
 /// tab: click a row to play it, drag it to reorder, or focus it
 /// and press Alt+ArrowUp or Alt+ArrowDown. The current row stays
-/// highlighted and every row can leave the queue.
+/// highlighted and every row can leave the queue. Rows key by
+/// server entry id; an optimistic row keys by its temporary
+/// key until its creating edit remaps it.
 #[derive(Properties)]
 pub struct QueueListProps {
     pub engine: Rc<MusicPlayerEngine>,
-    pub tracks: Rc<Vec<MusicTrackDto>>,
+    pub rows: Rc<Vec<QueuedTrack>>,
+    pub queue_offset: usize,
+    pub queue_total: usize,
     pub current_index: Option<usize>,
     #[prop_or_default]
     pub show_clear: bool,
@@ -27,7 +33,9 @@ pub struct QueueListProps {
 impl PartialEq for QueueListProps {
     fn eq(&self, other: &Self) -> bool {
         Rc::ptr_eq(&self.engine, &other.engine)
-            && (Rc::ptr_eq(&self.tracks, &other.tracks) || self.tracks == other.tracks)
+            && (Rc::ptr_eq(&self.rows, &other.rows) || self.rows == other.rows)
+            && self.queue_offset == other.queue_offset
+            && self.queue_total == other.queue_total
             && self.current_index == other.current_index
             && self.show_clear == other.show_clear
             && self.class == other.class
@@ -40,17 +48,17 @@ pub fn QueueList(props: &QueueListProps) -> Html {
     let engine = props.engine.clone();
     let drag_index = use_state(|| None::<usize>);
     let drag_over = use_state(|| None::<usize>);
-    let tracks = (*props.tracks).clone();
-    let len = tracks.len();
+    let rows = (*props.rows).clone();
+    let len = rows.len();
     let current_index = props.current_index;
-    let has_upcoming = current_index.is_some_and(|current| current + 1 < len);
+    let has_upcoming = queue_has_upcoming(props.queue_offset, current_index, props.queue_total);
 
     let clear = {
         let engine = engine.clone();
         Callback::from(move |_: String| engine.clear_upcoming())
     };
 
-    if tracks.is_empty() {
+    if rows.is_empty() {
         return html! {
             <div class={classes!("tp__music-queue-list", props.class.clone())}>
                 <span>{ translate.t("LABEL.MUSIC_QUEUE_EMPTY") }</span>
@@ -73,7 +81,7 @@ pub fn QueueList(props: &QueueListProps) -> Html {
     };
     let title = translate.t("LABEL.MUSIC_QUEUE");
     html! {
-        <div class={classes!("tp__music-queue-list", props.class.clone())}>
+        <div class={classes!("tp__music-queue-list", props.class.clone())} onscroll={on_scroll}>
             <div class="tp__music-queue-list__header">
                 <span class="tp__music-queue-list__title">{ title }</span>
                 if props.show_clear {
@@ -87,8 +95,14 @@ pub fn QueueList(props: &QueueListProps) -> Html {
                 }
             </div>
             <p class="tp__music-queue-list__hint">{ translate.t("LABEL.MUSIC_QUEUE_REORDER_HINT") }</p>
-            <ul class="tp__music-queue-list__rows" onscroll={on_scroll}>
-                { for tracks.iter().enumerate().map(|(index, track)| {
+            <ul class="tp__music-queue-list__rows">
+                { for rows.iter().enumerate().map(|(index, row)| {
+                    let track = &row.track;
+                    let row_key = if row.entry_id > 0 {
+                        format!("e{}", row.entry_id)
+                    } else {
+                        format!("t{}", row.local_key)
+                    };
                     let engine = engine.clone();
                     let drag_index = drag_index.clone();
                     let drag_over = drag_over.clone();
@@ -151,7 +165,7 @@ pub fn QueueList(props: &QueueListProps) -> Html {
                     };
                     html! {
                         <li
-                            key={format!("{}-{index}", track.id)}
+                            key={row_key}
                             class={classes!(
                                 is_current.then_some("tp__music-queue-list__row--current"),
                                 is_drag_over.then_some("tp__music-queue-list__row--drag-over"),

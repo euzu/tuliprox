@@ -1,9 +1,9 @@
 use super::{
     super::model::SearchGuard,
     queue::{
-        format_track_time, resolve_edit, should_scrobble, HeardTracker, MusicQueue, PendingEdit, PositionSave,
-        PositionSyncDebouncer, RestoreGuard, SeekCoalescer, WindowFetch, MAX_QUEUE_ENTRIES, PRELOAD_REMAINING_SECS,
-        QUEUE_SYNC_DEBOUNCE_MS, QUEUE_WINDOW_PAGE, SEEK_COALESCE_MS,
+        format_track_time, resolve_edit, should_scrobble, window_fetch_offset, HeardTracker, MusicQueue, PendingEdit,
+        PositionSave, PositionSyncDebouncer, QueuedTrack, RestoreGuard, SeekCoalescer, MAX_QUEUE_ENTRIES,
+        PRELOAD_REMAINING_SECS, QUEUE_SYNC_DEBOUNCE_MS, QUEUE_WINDOW_PAGE, SEEK_COALESCE_MS,
     },
 };
 use crate::services::{cover_url_with_size, media_url_with_param, MusicService, STAR_KIND_TRACK};
@@ -60,7 +60,13 @@ pub enum PlayerEvent {
 /// position tick never copies the track list.
 #[derive(Debug, Clone)]
 pub struct PlayerSnapshot {
-    pub queue: Rc<Vec<MusicTrackDto>>,
+    /// The loaded queue rows with their entry ids and keys,
+    /// for the queue panel. Row keys follow server entry ids.
+    pub queue_rows: Rc<Vec<QueuedTrack>>,
+    /// Global position of the first loaded row.
+    pub queue_offset: usize,
+    /// Server-side queue total, loaded rows included or not.
+    pub queue_total: usize,
     pub current_index: Option<usize>,
     pub current_track: Option<MusicTrackDto>,
     pub playing: bool,
@@ -252,10 +258,62 @@ struct PreloadedNext {
     is_transcode: bool,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PendingAdvance {
     Next,
     Previous,
+}
+
+/// The queue refetch owed after the ops sender drains. A
+/// refresh request stays pending while the sender or a queue
+/// read is busy, so an edit made right after a source play
+/// cannot lose the refresh that follows it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RefreshAfterOps {
+    None,
+    Refetch,
+    SourcePlay(u64),
+}
+
+fn refresh_after_ops(
+    ops_in_flight: bool,
+    ops_pending_empty: bool,
+    has_queue_edits: bool,
+    fetch_in_flight: bool,
+    source_intent: Option<u64>,
+    needs_refresh: bool,
+) -> RefreshAfterOps {
+    if ops_in_flight || !ops_pending_empty || has_queue_edits || fetch_in_flight {
+        return RefreshAfterOps::None;
+    }
+    match source_intent {
+        Some(intent) => RefreshAfterOps::SourcePlay(intent),
+        None if needs_refresh => RefreshAfterOps::Refetch,
+        None => RefreshAfterOps::None,
+    }
+}
+
+/// A source refetch may autoplay only on an acknowledged
+/// source play whose intent is still the latest selection.
+/// A timed-out source write never autoplays the old queue.
+fn should_autoplay_source_refetch(acked: bool, intent_current: bool) -> bool { acked && intent_current }
+
+/// A failed page read releases the pending past-window move:
+/// no later fetch retries it against a window that stayed put.
+fn settle_pending_advance(pending: Option<(PendingAdvance, u8)>, fetch_ok: bool) -> Option<(PendingAdvance, u8)> {
+    if fetch_ok {
+        pending
+    } else {
+        None
+    }
+}
+
+/// How a fetched queue page joins the loaded window.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum QueueBrowse {
+    Plain,
+    Down,
+    Up,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -317,7 +375,9 @@ struct EngineState {
     media_closures: Vec<Closure<dyn FnMut(JsValue)>>,
     restore_guard: RestoreGuard,
     restore_retry: Option<Timeout>,
-    queue_snapshot: Rc<Vec<MusicTrackDto>>,
+    queue_rows_snapshot: Rc<Vec<QueuedTrack>>,
+    source_play_refresh: Option<u64>,
+    queue_refresh_after_ops: bool,
     queue_revision: u64,
     play_intents: SearchGuard,
     ops_pending: VecDeque<PendingEdit>,
@@ -379,7 +439,9 @@ impl MusicPlayerEngine {
             media_closures: Vec::new(),
             restore_guard: RestoreGuard::new(),
             restore_retry: None,
-            queue_snapshot: Rc::new(Vec::new()),
+            queue_rows_snapshot: Rc::new(Vec::new()),
+            source_play_refresh: None,
+            queue_refresh_after_ops: false,
             queue_revision: 0,
             play_intents: SearchGuard::new(),
             ops_pending: VecDeque::new(),
@@ -430,7 +492,9 @@ impl MusicPlayerEngine {
     pub fn snapshot(&self) -> PlayerSnapshot {
         let state = self.state.borrow();
         PlayerSnapshot {
-            queue: state.queue_snapshot.clone(),
+            queue_rows: state.queue_rows_snapshot.clone(),
+            queue_offset: state.queue.window_offset(),
+            queue_total: state.queue.total(),
             current_index: state.queue.current_index(),
             current_track: state.queue.current_track().cloned(),
             playing: state.playing,
@@ -450,7 +514,7 @@ impl MusicPlayerEngine {
     /// the saved queue must never overwrite the edited one.
     fn touch_queue_locked(state: &mut EngineState) {
         state.queue_revision = state.queue_revision.wrapping_add(1);
-        state.queue_snapshot = Rc::new(state.queue.tracks_list());
+        state.queue_rows_snapshot = Rc::new(state.queue.entries().to_vec());
         let edited = state
             .restore_guard
             .sequence_revision()
@@ -621,11 +685,15 @@ impl MusicPlayerEngine {
         // Exactly one position PUT runs at a time: a save that comes
         // due while one is in flight stays in the debouncer as the
         // pending latest and goes out when the flight ends, so this
-        // client's own writes never race each other.
+        // client's own writes never race each other. A save whose
+        // entry id is not known yet also stays pending: a seek and
+        // pause before the creating edit acknowledges must not lose
+        // the position. It flushes on that acknowledgment and drops
+        // only when its entry is gone.
         if self.state.borrow().position_in_flight {
             return;
         }
-        let snapshot = self.state.borrow_mut().position_debouncer.take_due(elapsed_ms());
+        let snapshot = self.state.borrow().position_debouncer.peek_due(elapsed_ms());
         let Some(save) = snapshot else {
             let rearms = {
                 let state = self.state.borrow();
@@ -640,17 +708,24 @@ impl MusicPlayerEngine {
             }
             return;
         };
-        let (entry_id, revision, position_version) = {
+        let (entry_id, revision, position_version, known) = {
             let state = self.state.borrow();
             (
                 state.queue.entry_id_for_local_key(save.local_key),
                 state.queue.server_revision(),
                 state.queue.server_position_version(),
+                state.queue.has_local_key(save.local_key),
             )
         };
         let (Some(entry_id), Some(revision), Some(position_version)) = (entry_id, revision, position_version) else {
+            if known {
+                self.arm_position_timer(QUEUE_SYNC_DEBOUNCE_MS.max(0));
+            } else {
+                self.state.borrow_mut().position_debouncer.clear_pending();
+            }
             return;
         };
+        let _ = self.state.borrow_mut().position_debouncer.take_due(elapsed_ms());
         self.state.borrow_mut().position_in_flight = true;
         let service = self.service.clone();
         let engine = self.clone();
@@ -763,27 +838,25 @@ impl MusicPlayerEngine {
                         state.queue.apply_created_ids(&created_keys, &answer.created_entry_ids);
                         state.queue.set_server_revision(answer.revision);
                         state.queue.set_position_version(answer.position_version);
+                        if source_play_intent.is_some() {
+                            state.source_play_refresh = source_play_intent;
+                        }
+                        if refetch_after {
+                            state.queue_refresh_after_ops = true;
+                        }
                         if state.ops_pending.is_empty() && !state.queue.has_pending_edits() {
                             state.queue.prune_resolved_ids();
                         }
                     }
+                    engine.flush_position_sync();
                     engine.send_next_op();
-                    if refetch_after
-                        && !engine.state.borrow().ops_in_flight
-                        && engine.state.borrow().ops_pending.is_empty()
-                    {
-                        engine.refetch_around_current();
-                    }
-                    if let Some(intent) = source_play_intent {
-                        if !engine.state.borrow().ops_in_flight && engine.state.borrow().ops_pending.is_empty() {
-                            engine.refetch_after_source_play(intent);
-                        }
-                    }
+                    engine.maybe_refetch_after_ops();
                 }
                 Either::Left((Ok(None), _)) => {
                     warn!("music queue edit answered without a body");
                     engine.state.borrow_mut().ops_in_flight = false;
                     engine.send_next_op();
+                    engine.maybe_refetch_after_ops();
                 }
                 Either::Left((Err(crate::error::Error::Conflict(_)), _)) => {
                     warn!("music queue edit superseded by a newer queue");
@@ -795,7 +868,10 @@ impl MusicPlayerEngine {
                     engine.state.borrow_mut().ops_in_flight = false;
                     if created_keys.is_empty() {
                         engine.send_next_op();
+                        engine.maybe_refetch_after_ops();
                     } else {
+                        // The recovery read resumes the sender
+                        // when it lands; see refetch_around_current.
                         engine.refetch_around_current();
                     }
                 }
@@ -803,20 +879,48 @@ impl MusicPlayerEngine {
                     warn!("music queue edit timed out after {QUEUE_PUT_TIMEOUT_MS} ms");
                     engine.state.borrow_mut().ops_in_flight = false;
                     if created_keys.is_empty() {
+                        // A timed-out source play never autoplays
+                        // the old queue: only an acknowledged
+                        // source play starts its refetch autoplay.
                         engine.send_next_op();
+                        engine.maybe_refetch_after_ops();
                     } else {
+                        // The timed-out creation may have landed;
+                        // the recovery read shows the queue it
+                        // left behind and resumes the sender.
                         engine.refetch_around_current();
-                    }
-                    // The timed-out source play may have landed;
-                    // the refetch shows the queue it left behind.
-                    if let Some(intent) = source_play_intent {
-                        if !engine.state.borrow().ops_in_flight && engine.state.borrow().ops_pending.is_empty() {
-                            engine.refetch_after_source_play(intent);
-                        }
                     }
                 }
             }
         });
+    }
+
+    /// Runs the queue refresh an acknowledged edit owes once
+    /// the ops sender and the queue reader are both idle. The
+    /// request stays pending in the state flags until then.
+    fn maybe_refetch_after_ops(&self) {
+        let action = {
+            let state = self.state.borrow();
+            refresh_after_ops(
+                state.ops_in_flight,
+                state.ops_pending.is_empty(),
+                state.queue.has_pending_edits(),
+                state.window_fetch_in_flight,
+                state.source_play_refresh,
+                state.queue_refresh_after_ops,
+            )
+        };
+        match action {
+            RefreshAfterOps::None => {}
+            RefreshAfterOps::Refetch => {
+                self.state.borrow_mut().queue_refresh_after_ops = false;
+                self.refetch_around_current();
+            }
+            RefreshAfterOps::SourcePlay(intent) => {
+                self.state.borrow_mut().source_play_refresh = None;
+                self.refetch_after_source_play(intent);
+            }
+        }
     }
 
     /// Drops every queued edit and position save after the
@@ -828,6 +932,8 @@ impl MusicPlayerEngine {
             state.ops_pending.clear();
             state.position_debouncer = PositionSyncDebouncer::new();
             state.position_in_flight = false;
+            state.source_play_refresh = None;
+            state.queue_refresh_after_ops = false;
             state.queue.drain_pending_edits();
         }
         self.refetch_around_current();
@@ -835,10 +941,15 @@ impl MusicPlayerEngine {
 
     /// Refetches the page around the server current entry and
     /// adopts it, reloading the track when the current changed.
+    /// A local edit made while the read ran turns the recovery
+    /// page into a plain extending read, so it never replaces
+    /// the edited window or changes the current track. Landing
+    /// or failing also resumes the ops sender: a failed entry
+    /// creation waits on this read before later edits send.
     fn refetch_around_current(&self) {
-        let (was_playing, previous_track_id) = {
+        let (was_playing, previous_track_id, captured_revision) = {
             let state = self.state.borrow();
-            (state.playing, Self::current_track_locked(&state).map(|track| track.id))
+            (state.playing, Self::current_track_locked(&state).map(|track| track.id), state.queue_revision)
         };
         if self.state.borrow().window_fetch_in_flight {
             return;
@@ -852,7 +963,12 @@ impl MusicPlayerEngine {
                 Ok(page) => page,
                 Err(err) => {
                     warn!("music queue refetch failed: {err}");
-                    engine.state.borrow_mut().window_fetch_in_flight = false;
+                    let mut state = engine.state.borrow_mut();
+                    state.window_fetch_in_flight = false;
+                    state.pending_advance = settle_pending_advance(state.pending_advance, false);
+                    drop(state);
+                    engine.kick_ops();
+                    engine.maybe_refetch_after_ops();
                     return;
                 }
             };
@@ -860,13 +976,22 @@ impl MusicPlayerEngine {
             let changed = {
                 let mut state = engine.state.borrow_mut();
                 state.window_fetch_in_flight = false;
-                state.queue.merge_page(&page);
-                Self::touch_queue_locked(&mut state);
+                let applied = if state.queue_revision == captured_revision {
+                    state.queue.replace_window(&page);
+                    true
+                } else {
+                    state.queue.merge_extend(&page)
+                };
+                if applied {
+                    Self::touch_queue_locked(&mut state);
+                }
                 let now_id = Self::current_track_locked(&state).map(|track| track.id);
-                now_id != previous_track_id
+                applied && now_id != previous_track_id
             };
             engine.notify(PlayerEvent::Queue);
+            engine.kick_ops();
             if engine.retry_pending_advance() {
+                engine.maybe_refetch_after_ops();
                 return;
             }
             if changed {
@@ -881,12 +1006,16 @@ impl MusicPlayerEngine {
                 engine.load_current_track(was_playing, (position_secs > 0.0).then_some(position_secs));
             }
             engine.maybe_prefetch_edge();
+            engine.maybe_refetch_after_ops();
         });
     }
 
     /// Refetches the page around the current entry after a
     /// source play landed and starts the new current track
     /// while its play intent is still the latest selection.
+    /// The intent check runs before the page merges, so a
+    /// stale source answer never replaces the queue, and the
+    /// page replaces the window authoritatively.
     fn refetch_after_source_play(&self, intent: u64) {
         if self.state.borrow().window_fetch_in_flight {
             return;
@@ -900,23 +1029,36 @@ impl MusicPlayerEngine {
                 Ok(page) => page,
                 Err(err) => {
                     warn!("music queue source refetch failed: {err}");
-                    engine.state.borrow_mut().window_fetch_in_flight = false;
+                    let mut state = engine.state.borrow_mut();
+                    state.window_fetch_in_flight = false;
+                    state.pending_advance = settle_pending_advance(state.pending_advance, false);
+                    drop(state);
+                    engine.kick_ops();
+                    engine.maybe_refetch_after_ops();
                     return;
                 }
             };
+            if !engine.is_current_play_intent(intent) {
+                engine.state.borrow_mut().window_fetch_in_flight = false;
+                engine.kick_ops();
+                engine.maybe_refetch_after_ops();
+                return;
+            }
             let current = {
                 let mut state = engine.state.borrow_mut();
                 state.window_fetch_in_flight = false;
-                state.queue.merge_page(&page);
+                state.queue.replace_window(&page);
                 state.queue.set_shuffle(false);
                 Self::touch_queue_locked(&mut state);
                 Self::current_track_locked(&state).map(|track| track.id)
             };
             engine.notify(PlayerEvent::Queue);
+            engine.kick_ops();
             if engine.retry_pending_advance() {
+                engine.maybe_refetch_after_ops();
                 return;
             }
-            if current.is_some() && engine.is_current_play_intent(intent) {
+            if current.is_some() && should_autoplay_source_refetch(true, engine.is_current_play_intent(intent)) {
                 {
                     let mut state = engine.state.borrow_mut();
                     state.position_secs = 0.0;
@@ -928,6 +1070,7 @@ impl MusicPlayerEngine {
                 engine.load_current_track(true, None);
                 engine.maybe_prefetch_edge();
             }
+            engine.maybe_refetch_after_ops();
         });
     }
 
@@ -957,11 +1100,15 @@ impl MusicPlayerEngine {
                 end
             }
         };
-        self.load_queue_page_at(offset);
+        self.load_queue_page_at(offset, if up { QueueBrowse::Up } else { QueueBrowse::Down });
     }
 
-    /// Fetches one queue page at `offset` into the window.
-    fn load_queue_page_at(&self, offset: usize) {
+    /// Fetches one queue page at `offset` into the window. The
+    /// page extends the window only when it belongs to the
+    /// known queue revision; a stale page is discarded and the
+    /// pending advance retries against a fresh capture. Panel
+    /// scroll fetches also join the browse range.
+    fn load_queue_page_at(&self, offset: usize, browse: QueueBrowse) {
         if self.state.borrow().window_fetch_in_flight {
             return;
         }
@@ -970,20 +1117,39 @@ impl MusicPlayerEngine {
         let engine = self.clone();
         spawn_local(async move {
             let fetched = fetch_queue_page(&service, offset, false).await;
-            engine.state.borrow_mut().window_fetch_in_flight = false;
             match fetched {
                 Ok(page) => {
-                    {
+                    let merged = {
                         let mut state = engine.state.borrow_mut();
-                        state.queue.merge_page(&page);
-                        Self::touch_queue_locked(&mut state);
+                        state.window_fetch_in_flight = false;
+                        let merged = match browse {
+                            QueueBrowse::Down => state.queue.merge_extend_down(&page),
+                            QueueBrowse::Up => state.queue.merge_extend_up(&page),
+                            QueueBrowse::Plain => state.queue.merge_extend(&page),
+                        };
+                        if merged {
+                            Self::touch_queue_locked(&mut state);
+                        }
+                        merged
+                    };
+                    if merged {
+                        engine.notify(PlayerEvent::Queue);
                     }
-                    engine.notify(PlayerEvent::Queue);
+                    engine.kick_ops();
                     if !engine.retry_pending_advance() {
                         engine.maybe_prefetch_edge();
                     }
+                    engine.maybe_refetch_after_ops();
                 }
-                Err(err) => warn!("music queue page load failed: {err}"),
+                Err(err) => {
+                    warn!("music queue page load failed: {err}");
+                    let mut state = engine.state.borrow_mut();
+                    state.window_fetch_in_flight = false;
+                    state.pending_advance = settle_pending_advance(state.pending_advance, false);
+                    drop(state);
+                    engine.kick_ops();
+                    engine.maybe_refetch_after_ops();
+                }
             }
         });
     }
@@ -1054,7 +1220,7 @@ impl MusicPlayerEngine {
         };
         if let Some(offset) = offset {
             self.state.borrow_mut().pending_advance = Some((direction, attempt + 1));
-            self.load_queue_page_at(offset);
+            self.load_queue_page_at(offset, QueueBrowse::Plain);
             true
         } else {
             self.state.borrow_mut().pending_advance = None;
@@ -1063,13 +1229,12 @@ impl MusicPlayerEngine {
     }
 
     /// Prefetches the next window page when the current entry
-    /// runs close to a loaded edge.
+    /// runs close to a loaded edge. The decision borrow ends
+    /// before the fetch starts its own borrow.
     fn maybe_prefetch_edge(&self) {
-        match self.state.borrow().queue.edge_prefetch() {
-            Some(WindowFetch::NextPage(offset) | WindowFetch::PreviousPage(offset)) => {
-                self.load_queue_page_at(offset);
-            }
-            None => {}
+        let fetch = { self.state.borrow().queue.edge_prefetch() };
+        if let Some(offset) = window_fetch_offset(fetch) {
+            self.load_queue_page_at(offset, QueueBrowse::Plain);
         }
     }
 
@@ -1299,12 +1464,16 @@ impl MusicPlayerEngine {
         let was_empty = self.state.borrow().queue.is_empty();
         let accepted = {
             let mut state = self.state.borrow_mut();
-            if state.queue.add_to_queue(track).is_some() {
+            let before_total = state.queue.total();
+            let inserted = state.queue.add_to_queue(track).is_some();
+            // Past the loaded tail the append queues without a
+            // local row; the total still moves, unlike a cap
+            // rejection that leaves everything unchanged.
+            let accepted = inserted || state.queue.total() > before_total;
+            if accepted {
                 Self::touch_queue_locked(&mut state);
-                true
-            } else {
-                false
             }
+            accepted
         };
         if !accepted {
             self.flag_queue_limit();
@@ -1852,7 +2021,8 @@ impl MusicPlayerEngine {
             self.state.borrow_mut().last_position_save_secs = position;
             self.schedule_position_save();
         }
-        if self.state.borrow().queue.current_track().is_some() {
+        let has_track = { self.state.borrow().queue.current_track().is_some() };
+        if has_track {
             self.notify(PlayerEvent::Position);
         }
         self.maybe_preload_next();
@@ -2004,25 +2174,14 @@ impl MusicPlayerEngine {
                     state.next_audio = previous_audio;
                     state.generation += 1;
                     state.source_generation = state.generation;
+                    // The shared reset also zeroes the position
+                    // save baseline, so the new track saves from
+                    // its own start instead of the old position.
+                    Self::reset_track_flags_locked(&mut state);
                     state.current_stream_url = Some(preload.url);
                     state.current_is_transcode = preload.is_transcode;
-                    state.transcode_offset_secs = 0.0;
-                    state.heard.reset();
-                    // The old track's keyboard seek burst dies
-                    // with it: its timer must not seek this track.
-                    state.seek_coalescer.cancel();
-                    state.seek_base = None;
-                    state.seek_timeout = None;
-                    state.position_preview = false;
-                    state.remint_used = false;
-                    state.pending_seek = None;
                     state.pending_play = true;
                     state.playing = true;
-                    state.position_secs = 0.0;
-                    state.duration_secs = Self::current_track_locked(&state)
-                        .and_then(|track| track.duration_secs)
-                        .map_or(0.0, |secs| secs as f64);
-                    state.scrobbled_track_id = None;
                 } else {
                     Self::reset_track_flags_locked(&mut state);
                 }
@@ -2030,7 +2189,8 @@ impl MusicPlayerEngine {
             moved
         };
         if !advanced {
-            if self.state.borrow().queue.can_advance_past_window() {
+            let past_window = { self.state.borrow().queue.can_advance_past_window() };
+            if past_window {
                 self.begin_pending_advance(PendingAdvance::Next, false);
                 return;
             }
@@ -2338,7 +2498,9 @@ mod tests {
     #[test]
     fn snapshot_seek_text_uses_position_and_effective_duration() {
         let snapshot = PlayerSnapshot {
-            queue: Rc::new(Vec::new()),
+            queue_rows: Rc::new(Vec::new()),
+            queue_offset: 0,
+            queue_total: 0,
             current_index: None,
             current_track: None,
             playing: false,
@@ -2447,5 +2609,50 @@ mod tests {
         assert!(!play_next_begins_intent(false, true), "inserting into a queue keeps older intents");
         assert!(!play_next_begins_intent(true, false), "a rejected insert retires nothing");
         assert!(!play_next_begins_intent(false, false));
+    }
+
+    #[test]
+    fn refresh_after_ops_waits_for_sender_and_reader() {
+        let idle = (false, true, false, false);
+        assert_eq!(refresh_after_ops(idle.0, idle.1, idle.2, idle.3, Some(9), true), RefreshAfterOps::SourcePlay(9));
+        assert_eq!(refresh_after_ops(idle.0, idle.1, idle.2, idle.3, None, true), RefreshAfterOps::Refetch);
+        assert_eq!(refresh_after_ops(idle.0, idle.1, idle.2, idle.3, None, false), RefreshAfterOps::None);
+        assert_eq!(
+            refresh_after_ops(true, idle.1, idle.2, idle.3, Some(9), true),
+            RefreshAfterOps::None,
+            "a busy sender keeps the refresh pending"
+        );
+        assert_eq!(
+            refresh_after_ops(idle.0, false, idle.2, idle.3, Some(9), true),
+            RefreshAfterOps::None,
+            "queued edits keep the refresh pending"
+        );
+        assert_eq!(
+            refresh_after_ops(idle.0, idle.1, true, idle.3, None, true),
+            RefreshAfterOps::None,
+            "unsent local edits keep the refresh pending"
+        );
+        assert_eq!(
+            refresh_after_ops(idle.0, idle.1, idle.2, true, Some(9), true),
+            RefreshAfterOps::None,
+            "a running queue read keeps the refresh pending"
+        );
+    }
+
+    #[test]
+    fn source_autoplay_requires_ack_and_current_intent() {
+        assert!(should_autoplay_source_refetch(true, true));
+        assert!(!should_autoplay_source_refetch(false, true), "a timed-out source write never autoplays");
+        assert!(!should_autoplay_source_refetch(true, false), "a stale intent never autoplays");
+        assert!(!should_autoplay_source_refetch(false, false));
+    }
+
+    #[test]
+    fn failed_page_read_releases_the_pending_advance() {
+        let pending = Some((PendingAdvance::Next, 1));
+        assert_eq!(settle_pending_advance(pending, true), pending, "a landed page keeps the move");
+        assert_eq!(settle_pending_advance(pending, false), None, "a failed read releases the move");
+        assert_eq!(settle_pending_advance(None, true), None);
+        assert_eq!(settle_pending_advance(None, false), None);
     }
 }

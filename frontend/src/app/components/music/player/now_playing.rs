@@ -260,7 +260,7 @@ pub fn NowPlaying(props: &NowPlayingProps) -> Html {
         }
         NowPlayingTab::UpNext => html! {
             <div class="tp__music-now-playing__panel" role="tabpanel" id={panel_id} aria-label={translate.t("LABEL.MUSIC_UP_NEXT")}>
-                <QueueList engine={engine.clone()} tracks={snapshot.queue.clone()} current_index={snapshot.current_index} show_clear=true />
+                <QueueList engine={engine.clone()} rows={snapshot.queue_rows.clone()} queue_offset={snapshot.queue_offset} queue_total={snapshot.queue_total} current_index={snapshot.current_index} show_clear=true />
             </div>
         },
         NowPlayingTab::Info => html! {

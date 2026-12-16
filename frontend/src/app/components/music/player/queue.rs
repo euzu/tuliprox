@@ -263,6 +263,21 @@ impl PositionSyncDebouncer {
         }
     }
 
+    /// The pending save once its delay has passed, kept in place.
+    /// A save whose entry id is not known yet stays pending
+    /// until the creating edit lands instead of being lost.
+    #[must_use]
+    pub fn peek_due(&self, now_ms: i64) -> Option<PositionSave> {
+        if self.pending.is_some() && now_ms >= self.due_at_ms {
+            self.pending
+        } else {
+            None
+        }
+    }
+
+    /// Drops the pending save without sending it.
+    pub fn clear_pending(&mut self) { self.pending = None; }
+
     #[must_use]
     pub fn pending(&self) -> Option<&PositionSave> { self.pending.as_ref() }
 
@@ -374,6 +389,25 @@ pub enum WindowFetch {
     PreviousPage(usize),
 }
 
+/// The page offset of one window fetch, if any. The engine
+/// reads the fetch decision first, releases the queue borrow,
+/// and only then starts the fetch.
+#[must_use]
+pub fn window_fetch_offset(fetch: Option<WindowFetch>) -> Option<usize> {
+    match fetch {
+        Some(WindowFetch::NextPage(offset) | WindowFetch::PreviousPage(offset)) => Some(offset),
+        None => None,
+    }
+}
+
+/// Whether entries after the current one exist on the server.
+/// The decision uses the server total, not the loaded window,
+/// so unloaded upcoming entries enable Clear Upcoming too.
+#[must_use]
+pub fn queue_has_upcoming(window_offset: usize, current_index: Option<usize>, total: usize) -> bool {
+    current_index.is_some_and(|index| window_offset + index + 1 < total)
+}
+
 /// One entry of the player window: the server entry id (zero
 /// while its creating edit is unacknowledged), a mount-local
 /// key that never changes, and the track itself.
@@ -474,11 +508,16 @@ impl PendingEdit {
 }
 
 /// The windowed play queue of the music player. Only a window
-/// of entries around the current one lives here; each entry
-/// knows its visible position (`window_offset` plus its index)
-/// and the server total, revision and current index ride along
-/// from the last page or edit answer. Local edits apply at once
-/// and queue their server edit in `pending_edits`.
+/// of entries around the current one lives here for playback;
+/// the queue panel scrolls a separate browse range inside the
+/// same loaded entries, and trimming keeps both ranges. Each
+/// entry knows its visible position (`window_offset` plus its
+/// index) and the server total, revision and current index
+/// ride along from the last page or edit answer. Local edits
+/// apply at once and queue their server edit in
+/// `pending_edits`. A row key belongs to one server entry id:
+/// an optimistic row carries a temporary key until the edit
+/// that created it acknowledges and remaps it.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct MusicQueue {
     entries: Vec<QueuedTrack>,
@@ -491,6 +530,7 @@ pub struct MusicQueue {
     pending_edits: Vec<PendingEdit>,
     resolved_ids: HashMap<u64, u64>,
     next_local_key: u64,
+    browse: Option<(usize, usize)>,
 }
 
 impl MusicQueue {
@@ -500,16 +540,55 @@ impl MusicQueue {
     #[must_use]
     pub fn restore_window(page: &MusicQueuePageDto) -> Self {
         let mut queue = Self::default();
-        queue.merge_page(page);
+        queue.replace_window(page);
         queue
+    }
+
+    /// Whether one mount-local key still names a live entry or
+    /// a remembered server entry id.
+    #[must_use]
+    pub fn has_local_key(&self, local_key: u64) -> bool {
+        self.resolved_ids.contains_key(&local_key) || self.entries.iter().any(|entry| entry.local_key == local_key)
+    }
+
+    fn key_by_entry_id(&self) -> HashMap<u64, u64> {
+        let mut by_id: HashMap<u64, u64> = HashMap::new();
+        for entry in &self.entries {
+            if entry.entry_id > 0 {
+                by_id.insert(entry.entry_id, entry.local_key);
+            }
+        }
+        for (local_key, entry_id) in &self.resolved_ids {
+            by_id.entry(*entry_id).or_insert(*local_key);
+        }
+        by_id
+    }
+
+    fn key_for_entry_id(&mut self, entry_id: u64) -> u64 {
+        if let Some(entry) = self.entries.iter().find(|entry| entry.entry_id == entry_id) {
+            return entry.local_key;
+        }
+        if let Some(local_key) =
+            self.resolved_ids.iter().find(|(_, known)| **known == entry_id).map(|(local_key, _)| *local_key)
+        {
+            return local_key;
+        }
+        self.fresh_local_key()
+    }
+
+    /// Drops loaded rows past the server total.
+    fn clamp_to_total(&mut self) {
+        let keep = self.total.saturating_sub(self.window_offset).min(self.entries.len());
+        if self.entries.len() > keep {
+            self.entries.truncate(keep);
+        }
+        if let Some((lo, hi)) = self.browse {
+            self.browse = Some((lo.min(self.total), hi.min(self.total)));
+        }
     }
 
     #[must_use]
     pub fn entries(&self) -> &[QueuedTrack] { &self.entries }
-
-    /// The window tracks in queue order, for snapshots.
-    #[must_use]
-    pub fn tracks_list(&self) -> Vec<MusicTrackDto> { self.entries.iter().map(|entry| entry.track.clone()).collect() }
 
     #[must_use]
     pub fn is_empty(&self) -> bool { self.entries.is_empty() }
@@ -598,6 +677,7 @@ impl MusicQueue {
         let start = if entries.is_empty() { 0 } else { start_index.min(entries.len() - 1) };
         self.entries = entries;
         self.window_offset = 0;
+        self.browse = None;
         self.total = track_ids.len();
         self.shuffle = false;
         self.current_local_key = if self.entries.is_empty() { None } else { Some(local_keys[start]) };
@@ -606,7 +686,10 @@ impl MusicQueue {
     }
 
     /// Appends a track at the end of the queue. Returns none and
-    /// leaves the queue unchanged at the server cap.
+    /// leaves the queue unchanged at the server cap. When the
+    /// loaded window stops before the queue tail, the server
+    /// append lands past the loaded entries, so no local row is
+    /// added even though the edit still queues.
     pub fn add_to_queue(&mut self, track: MusicTrackDto) -> Option<usize> {
         if self.total >= MAX_QUEUE_ENTRIES {
             return None;
@@ -614,10 +697,14 @@ impl MusicQueue {
         let was_empty = self.total == 0;
         let local_key = self.fresh_local_key();
         let track_id = track.id.clone();
-        let index = self.entries.len();
-        self.entries.push(QueuedTrack { entry_id: 0, local_key, track });
+        let visible = was_empty || self.window_end() >= self.total;
+        let mut index = None;
+        if visible {
+            index = Some(self.entries.len());
+            self.entries.push(QueuedTrack { entry_id: 0, local_key, track });
+        }
         self.total += 1;
-        if self.current_local_key.is_none() {
+        if visible && self.current_local_key.is_none() {
             self.current_local_key = Some(local_key);
         }
         if was_empty {
@@ -629,7 +716,7 @@ impl MusicQueue {
         } else {
             self.pending_edits.push(PendingEdit::Append { local_keys: vec![local_key], track_ids: vec![track_id] });
         }
-        Some(index)
+        index
     }
 
     /// Inserts a track right after the current one, so it plays
@@ -666,9 +753,15 @@ impl MusicQueue {
     }
 
     /// Moves a track and lets the current key follow its entry.
-    /// Out of range positions leave the queue unchanged.
+    /// Out of range positions leave the queue unchanged. A move
+    /// to the loaded window head is refused while entries sit
+    /// before the window: its predecessor is not loaded, and a
+    /// move with no predecessor would mean the absolute front.
     pub fn move_track(&mut self, from: usize, to: usize) -> bool {
         if from == to || from >= self.entries.len() || to >= self.entries.len() {
+            return false;
+        }
+        if to == 0 && self.window_offset > 0 {
             return false;
         }
         let entry = self.entries.remove(from);
@@ -833,12 +926,21 @@ impl MusicQueue {
     pub fn has_pending_edits(&self) -> bool { !self.pending_edits.is_empty() }
 
     /// Records the server entry ids an acknowledged edit
-    /// created, by their mount-local keys.
+    /// created, by their mount-local keys. Only the matching
+    /// creation remaps an optimistic row key: the row takes
+    /// the key of its server entry id, and the temporary key
+    /// stays mapped for edits that still name it.
     pub fn apply_created_ids(&mut self, local_keys: &[u64], created_entry_ids: &[u64]) {
         for (local_key, entry_id) in local_keys.iter().zip(created_entry_ids.iter()) {
+            let key = self.key_for_entry_id(*entry_id);
             self.resolved_ids.insert(*local_key, *entry_id);
+            self.resolved_ids.insert(key, *entry_id);
             if let Some(entry) = self.entries.iter_mut().find(|entry| entry.local_key == *local_key) {
+                entry.local_key = key;
                 entry.entry_id = *entry_id;
+            }
+            if self.current_local_key == Some(*local_key) {
+                self.current_local_key = Some(key);
             }
         }
     }
@@ -853,107 +955,166 @@ impl MusicQueue {
         self.resolved_ids.retain(|local_key, _| keep.contains(local_key));
     }
 
-    /// Merges one server page into the window. An overlapping
-    /// or adjacent page joins the window in place and keeps the
-    /// mount-local keys of entries it already holds; a disjoint
-    /// page replaces the window. The window then trims to one
-    /// page on either side of the current entry.
-    pub fn merge_page(&mut self, page: &MusicQueuePageDto) {
+    /// Replaces the window with one authoritative page: a
+    /// recovery read or the answer to a replacing edit. Rows
+    /// outside the page leave, and no row stays past the
+    /// server total. Keys follow server entry ids only.
+    pub fn replace_window(&mut self, page: &MusicQueuePageDto) {
         self.server_revision = Some(page.revision);
         self.server_position_version = Some(page.position_version);
         self.total = page.total;
-        let mut by_id: HashMap<u64, u64> = HashMap::new();
-        for entry in &self.entries {
-            if entry.entry_id > 0 {
-                by_id.insert(entry.entry_id, entry.local_key);
-            }
-        }
-        for (local_key, entry_id) in &self.resolved_ids {
-            by_id.entry(*entry_id).or_insert(*local_key);
-        }
-        let page_start = page.offset;
-        let page_end = page.offset + page.entries.len();
-        let win_start = self.window_offset;
-        let win_end = win_start + self.entries.len();
-        let disjoint = !self.entries.is_empty() && (page_end < win_start || page_start > win_end);
-        let mut replaced = false;
-        if self.entries.is_empty() || disjoint {
-            self.entries.clear();
-            for queued in &page.entries {
+        let by_id = self.key_by_entry_id();
+        let previous_current = self.current_local_key;
+        self.entries = page
+            .entries
+            .iter()
+            .map(|queued| {
                 let local_key = by_id.get(&queued.entry_id).copied().unwrap_or_else(|| self.fresh_local_key());
-                self.entries.push(QueuedTrack { entry_id: queued.entry_id, local_key, track: queued.track.clone() });
-            }
-            self.window_offset = page_start;
-            replaced = true;
-        }
-        if !replaced {
-            let union_start = win_start.min(page_start);
-            let union_end = win_end.max(page_end);
-            let mut merged: Vec<Option<QueuedTrack>> = vec![None; union_end - union_start];
-            for (index, entry) in self.entries.iter().enumerate() {
-                if let Some(slot) = merged.get_mut(win_start - union_start + index) {
-                    *slot = Some(entry.clone());
-                }
-            }
-            for (index, queued) in page.entries.iter().enumerate() {
-                let at = page_start - union_start + index;
-                let existing_key = merged.get(at).and_then(|slot| slot.as_ref()).map(|entry| entry.local_key);
-                let local_key =
-                    by_id.get(&queued.entry_id).copied().or(existing_key).unwrap_or_else(|| self.fresh_local_key());
-                if let Some(slot) = merged.get_mut(at) {
-                    *slot = Some(QueuedTrack { entry_id: queued.entry_id, local_key, track: queued.track.clone() });
-                }
-            }
-            if let Some(joined) = merged.into_iter().collect::<Option<Vec<QueuedTrack>>>() {
-                self.entries = joined;
-                self.window_offset = union_start;
-            } else {
-                self.entries.clear();
-                for queued in &page.entries {
-                    let local_key = by_id.get(&queued.entry_id).copied().unwrap_or_else(|| self.fresh_local_key());
-                    self.entries.push(QueuedTrack {
-                        entry_id: queued.entry_id,
-                        local_key,
-                        track: queued.track.clone(),
-                    });
-                }
-                self.window_offset = page_start;
-            }
-        }
+                QueuedTrack { entry_id: queued.entry_id, local_key, track: queued.track.clone() }
+            })
+            .collect();
+        self.window_offset = page.offset;
+        self.browse = None;
         for entry in &self.entries {
             if entry.entry_id > 0 {
                 self.resolved_ids.insert(entry.local_key, entry.entry_id);
             }
         }
-        if let Some(current_entry_id) = page.current_entry_id {
-            if let Some(found) = self.entries.iter().find(|entry| entry.entry_id == current_entry_id) {
-                self.current_local_key = Some(found.local_key);
+        self.current_local_key = page
+            .current_entry_id
+            .and_then(|entry_id| {
+                self.entries.iter().find(|entry| entry.entry_id == entry_id).map(|entry| entry.local_key)
+            })
+            .or_else(|| previous_current.filter(|key| self.entries.iter().any(|entry| entry.local_key == *key)))
+            .or_else(|| self.entries.first().map(|entry| entry.local_key));
+        if self.entries.is_empty() {
+            self.current_local_key = None;
+        }
+        self.clamp_to_total();
+        self.trim_window();
+    }
+
+    /// Unions one adjacent or overlapping page of the known
+    /// revision into the window. Returns false without any
+    /// change for a page of another revision or a disjoint
+    /// page. The current entry stays current.
+    pub fn merge_extend(&mut self, page: &MusicQueuePageDto) -> bool {
+        if !self.union_page(page) {
+            return false;
+        }
+        self.trim_window();
+        true
+    }
+
+    /// Like `merge_extend`, and keeps the joined tail as part
+    /// of the panel browse range.
+    pub fn merge_extend_down(&mut self, page: &MusicQueuePageDto) -> bool {
+        if !self.union_page(page) {
+            return false;
+        }
+        let hi = self.window_end();
+        self.browse = Some(match self.browse {
+            Some((lo, old_hi)) => (lo, old_hi.max(hi)),
+            None => (self.window_offset, hi),
+        });
+        self.trim_window();
+        true
+    }
+
+    /// Like `merge_extend`, and keeps the joined head as part
+    /// of the panel browse range.
+    pub fn merge_extend_up(&mut self, page: &MusicQueuePageDto) -> bool {
+        if !self.union_page(page) {
+            return false;
+        }
+        let lo = self.window_offset;
+        self.browse = Some(match self.browse {
+            Some((old_lo, hi)) => (old_lo.min(lo), hi),
+            None => (lo, self.window_end()),
+        });
+        self.trim_window();
+        true
+    }
+
+    fn union_page(&mut self, page: &MusicQueuePageDto) -> bool {
+        if self.server_revision != Some(page.revision) || self.entries.is_empty() {
+            return false;
+        }
+        let page_start = page.offset;
+        let page_end = page.offset + page.entries.len();
+        let win_start = self.window_offset;
+        let win_end = win_start + self.entries.len();
+        if page_end < win_start || page_start > win_end {
+            return false;
+        }
+        let by_id = self.key_by_entry_id();
+        let union_start = win_start.min(page_start);
+        let union_end = win_end.max(page_end);
+        let mut merged: Vec<Option<QueuedTrack>> = vec![None; union_end - union_start];
+        for (index, entry) in self.entries.iter().enumerate() {
+            if let Some(slot) = merged.get_mut(win_start - union_start + index) {
+                *slot = Some(entry.clone());
+            }
+        }
+        for (index, queued) in page.entries.iter().enumerate() {
+            let at = page_start - union_start + index;
+            let slot_key = merged
+                .get(at)
+                .and_then(|slot| slot.as_ref())
+                .filter(|entry| entry.entry_id == queued.entry_id)
+                .map(|entry| entry.local_key);
+            let local_key = by_id.get(&queued.entry_id).copied().or(slot_key).unwrap_or_else(|| self.fresh_local_key());
+            if let Some(slot) = merged.get_mut(at) {
+                *slot = Some(QueuedTrack { entry_id: queued.entry_id, local_key, track: queued.track.clone() });
+            }
+        }
+        let Some(joined) = merged.into_iter().collect::<Option<Vec<QueuedTrack>>>() else { return false };
+        self.entries = joined;
+        self.window_offset = union_start;
+        self.server_position_version = Some(page.position_version);
+        self.total = page.total;
+        for entry in &self.entries {
+            if entry.entry_id > 0 {
+                self.resolved_ids.insert(entry.local_key, entry.entry_id);
             }
         }
         if self.current_local_key.is_none_or(|key| !self.entries.iter().any(|entry| entry.local_key == key)) {
-            self.current_local_key = self.entries.first().map(|entry| entry.local_key);
+            self.current_local_key = page
+                .current_entry_id
+                .and_then(|entry_id| {
+                    self.entries.iter().find(|entry| entry.entry_id == entry_id).map(|entry| entry.local_key)
+                })
+                .or_else(|| self.entries.first().map(|entry| entry.local_key));
         }
         if self.entries.is_empty() {
             self.current_local_key = None;
         }
-        self.trim_window();
+        self.clamp_to_total();
+        true
     }
 
-    /// Keeps the current entry plus one page on either side and
-    /// drops the rest of the window at the far end.
+    /// Keeps the current entry plus one page on either side
+    /// and drops the rest of the window at the far end.
+    /// Entries inside the browse range stay loaded.
     fn trim_window(&mut self) {
+        self.clamp_to_total();
         let Some(current) = self.current_index().map(|index| self.window_offset + index) else { return };
         let lo = current.saturating_sub(QUEUE_WINDOW_PAGE);
         let hi = current + QUEUE_WINDOW_PAGE + 1;
-        let drop_front = lo.saturating_sub(self.window_offset).min(self.entries.len());
+        let (keep_lo, keep_hi) = match self.browse {
+            Some((browse_lo, browse_hi)) => (lo.min(browse_lo), hi.max(browse_hi)),
+            None => (lo, hi),
+        };
+        let drop_front = keep_lo.saturating_sub(self.window_offset).min(self.entries.len());
         if drop_front > 0 {
             self.entries.drain(0..drop_front);
             self.window_offset += drop_front;
         }
-        let keep = hi.saturating_sub(self.window_offset).min(self.entries.len());
+        let keep = keep_hi.saturating_sub(self.window_offset).min(self.entries.len());
         if self.entries.len() > keep {
             self.entries.truncate(keep);
         }
+        self.clamp_to_total();
     }
 }
 
@@ -1301,7 +1462,7 @@ mod tests {
         assert_eq!(at_end.current_index(), Some(99));
         assert!(at_end.can_advance_past_window());
         assert_eq!(at_end.advance_next(), None, "the next entry is not loaded yet");
-        at_end.merge_page(&page(100, 100, 250, 100));
+        assert!(at_end.merge_extend(&page(100, 100, 250, 100)));
         assert_eq!(at_end.window_offset(), 0);
         assert_eq!(at_end.entries().len(), 200, "the adjacent page joins the window");
         assert_eq!(at_end.advance_next(), Some(100));
@@ -1315,7 +1476,7 @@ mod tests {
         let mut at_start = MusicQueue::restore_window(&page(100, 100, 250, 101));
         assert!(at_start.can_retreat_past_window());
         assert_eq!(at_start.retreat_previous(), None, "the previous entry is not loaded yet");
-        at_start.merge_page(&page(0, 100, 250, 101));
+        assert!(at_start.merge_extend(&page(0, 100, 250, 101)));
         assert_eq!(at_start.window_offset(), 0);
         assert_eq!(at_start.retreat_previous(), Some(99));
         assert_eq!(at_start.current_entry_id(), Some(100));
@@ -1423,7 +1584,7 @@ mod tests {
         assert_eq!(queue.current_index(), Some(1));
         let key_b = queue.entries()[1].local_key;
 
-        queue.merge_page(&page_of(3, &[(4, "d"), (5, "e"), (6, "f")], 10, Some(2)));
+        assert!(queue.merge_extend(&page_of(3, &[(4, "d"), (5, "e"), (6, "f")], 10, Some(2))));
         assert_eq!(ids(&queue), ["a", "b", "c", "d", "e", "f"], "an adjacent page extends the window");
         assert_eq!(queue.window_offset(), 0);
         assert_eq!(queue.entries()[1].local_key, key_b, "known entries keep their local keys");
@@ -1431,11 +1592,11 @@ mod tests {
 
         let mut overlapping = page_of(2, &[(3, "c2"), (4, "d")], 10, Some(2));
         overlapping.entries[0].track.title = "Renamed C".to_string();
-        queue.merge_page(&overlapping);
+        assert!(queue.merge_extend(&overlapping));
         assert_eq!(ids(&queue), ["a", "b", "c2", "d", "e", "f"], "an overlapping page replaces its tracks in place");
         assert_eq!(queue.entries()[2].track.title, "Renamed C");
 
-        queue.merge_page(&page_of(20, &[(21, "z")], 30, Some(21)));
+        queue.replace_window(&page_of(20, &[(21, "z")], 30, Some(21)));
         assert_eq!(ids(&queue), ["z"], "a disjoint page replaces the window");
         assert_eq!(queue.window_offset(), 20);
 
@@ -1775,5 +1936,194 @@ mod tests {
             Some(MusicQueueOp::AppendSource { source }),
             "a source append resolves with no server ids known"
         );
+    }
+
+    fn page_of(
+        offset: usize,
+        specs: &[(u64, &str)],
+        total: usize,
+        revision: u64,
+        current: Option<u64>,
+    ) -> MusicQueuePageDto {
+        MusicQueuePageDto {
+            revision,
+            total,
+            current_entry_id: current,
+            current_index: None,
+            position_ms: 0,
+            offset,
+            limit: 100,
+            entries: specs
+                .iter()
+                .map(|(entry_id, id)| shared::model::MusicQueueEntryDto { entry_id: *entry_id, track: track(id) })
+                .collect(),
+            position_version: 0,
+        }
+    }
+
+    #[test]
+    fn merge_never_reuses_a_local_key_from_a_different_entry() {
+        let mut queue = MusicQueue::restore_window(&page_of(0, &[(1, "a"), (2, "b")], 2, 1, Some(1)));
+        let key_a = queue.entries()[0].local_key;
+        let key_b = queue.entries()[1].local_key;
+        // Another client inserted X at the front; the slot A held
+        // now holds X, but X must not inherit A's key.
+        queue.replace_window(&page_of(0, &[(9, "x"), (1, "a"), (2, "b")], 3, 2, Some(1)));
+        assert_eq!(ids(&queue), ["x", "a", "b"]);
+        assert_ne!(queue.entries()[0].local_key, key_a, "X keeps its own key");
+        assert_eq!(queue.entries()[1].local_key, key_a, "A keeps its key");
+        assert_eq!(queue.entries()[2].local_key, key_b, "B keeps its key");
+        assert_eq!(queue.current_index(), Some(1));
+    }
+
+    #[test]
+    fn replacing_page_drops_rows_past_the_server_total() {
+        let mut queue = MusicQueue::restore_window(&page_of(0, &[(1, "a"), (2, "b")], 2, 1, Some(1)));
+        queue.replace_window(&page_of(0, &[(7, "x")], 1, 2, Some(7)));
+        assert_eq!(ids(&queue), ["x"], "B is gone with the replaced queue");
+        assert_eq!(queue.entries().len(), 1);
+        assert_eq!(queue.total(), 1);
+        assert_eq!(queue.current_index(), Some(0));
+    }
+
+    #[test]
+    fn add_to_queue_past_the_loaded_tail_stays_off_the_local_list() {
+        let specs: Vec<(u64, String)> = (1..=100u64).map(|entry_id| (entry_id, format!("t{entry_id}"))).collect();
+        let refs: Vec<(u64, &str)> = specs.iter().map(|(id, name)| (*id, name.as_str())).collect();
+        let mut queue = MusicQueue::restore_window(&page_of(0, &refs, 250, 1, Some(51)));
+        assert_eq!(queue.add_to_queue(track("z")), None, "the server appends at the unseen tail");
+        assert_eq!(queue.entries().len(), 100, "no local row pretends to sit at the tail");
+        assert_eq!(queue.total(), 251);
+        let edits = queue.drain_pending_edits();
+        assert_eq!(edits.len(), 1);
+        assert!(matches!(edits[0], PendingEdit::Append { .. }), "the append still goes to the server");
+    }
+
+    #[test]
+    fn move_to_the_window_head_is_refused_when_entries_precede_it() {
+        let specs: Vec<(u64, String)> = (101..=200u64).map(|entry_id| (entry_id, format!("t{entry_id}"))).collect();
+        let refs: Vec<(u64, &str)> = specs.iter().map(|(id, name)| (*id, name.as_str())).collect();
+        let mut queue = MusicQueue::restore_window(&page_of(100, &refs, 250, 1, Some(150)));
+        let before = ids(&queue);
+        assert!(!queue.move_track(10, 0), "no predecessor is loaded for a move to the window head");
+        assert_eq!(ids(&queue), before, "the refused move changes nothing");
+        assert!(!queue.has_pending_edits(), "no move to the absolute front is queued");
+        assert!(queue.move_track(10, 5), "a move inside the window still works");
+    }
+
+    fn numbered_page(
+        offset: usize,
+        count: usize,
+        total: usize,
+        revision: u64,
+        current_entry: u64,
+    ) -> MusicQueuePageDto {
+        MusicQueuePageDto {
+            revision,
+            total,
+            current_entry_id: Some(current_entry),
+            current_index: None,
+            position_ms: 0,
+            offset,
+            limit: QUEUE_WINDOW_PAGE,
+            entries: (0..count)
+                .map(|index| {
+                    let entry_id = (offset + index + 1) as u64;
+                    shared::model::MusicQueueEntryDto { entry_id, track: track(&format!("t{entry_id}")) }
+                })
+                .collect(),
+            position_version: 0,
+        }
+    }
+
+    #[test]
+    fn browse_extend_keeps_rows_beyond_the_playback_window() {
+        let mut queue = MusicQueue::restore_window(&numbered_page(0, 100, 250, 1, 51));
+        assert!(queue.merge_extend_down(&numbered_page(100, 100, 250, 1, 51)));
+        assert_eq!(queue.entries().len(), 200, "scroll paging retains rows past current plus one page");
+        assert_eq!(queue.window_offset(), 0);
+        assert_eq!(queue.current_index(), Some(50), "extending preserves the current entry");
+        assert!(queue.merge_extend_down(&numbered_page(200, 50, 250, 1, 51)));
+        assert_eq!(queue.entries().len(), 250, "paging reaches the queue tail at offset 200");
+        assert!(
+            queue_has_upcoming(queue.window_offset(), queue.current_index(), queue.total()),
+            "entries follow the current one"
+        );
+    }
+
+    #[test]
+    fn extending_a_stale_or_disjoint_page_changes_nothing() {
+        let mut queue = MusicQueue::restore_window(&numbered_page(0, 3, 10, 1, 2));
+        let before = ids(&queue);
+        let key_b = queue.entries()[1].local_key;
+        assert!(!queue.merge_extend(&numbered_page(3, 3, 10, 2, 2)), "another revision does not extend");
+        assert_eq!(ids(&queue), before);
+        assert_eq!(queue.server_revision(), Some(1));
+        assert!(!queue.merge_extend(&numbered_page(20, 3, 30, 1, 21)), "a disjoint page does not extend");
+        assert_eq!(ids(&queue), before);
+        assert!(queue.merge_extend(&numbered_page(3, 3, 10, 1, 2)));
+        assert_eq!(ids(&queue), ["t1", "t2", "t3", "t4", "t5", "t6"]);
+        assert_eq!(queue.entries()[1].local_key, key_b, "extended rows keep entry keys");
+        assert_eq!(queue.current_index(), Some(1), "the current entry survives an extending read");
+    }
+
+    #[test]
+    fn replace_window_keeps_entry_keys_and_drops_optimistic_rows() {
+        let mut queue = MusicQueue::restore_window(&page_of(0, &[(1, "a"), (2, "b")], 2, 1, Some(1)));
+        let key_b = queue.entries()[1].local_key;
+        assert_eq!(queue.add_to_queue(track("z")), Some(2));
+        let temp_key = queue.entries()[2].local_key;
+        queue.replace_window(&page_of(0, &[(2, "b"), (3, "c")], 2, 2, Some(2)));
+        assert_eq!(ids(&queue), ["b", "c"], "the optimistic row leaves with the old window");
+        assert_eq!(queue.entries()[0].local_key, key_b, "B keeps its key across a replace");
+        assert_ne!(queue.entries()[1].local_key, temp_key, "C never carries the optimistic key");
+        assert_eq!(queue.current_entry_id(), Some(2));
+    }
+
+    #[test]
+    fn created_ids_remap_only_the_creating_edit_rows() {
+        let mut queue = queue_with(&["a", "b"], 0);
+        queue.drain_pending_edits();
+        assert_eq!(queue.add_to_queue(track("c")), Some(2));
+        assert_eq!(queue.add_to_queue(track("d")), Some(3));
+        let temp_c = queue.entries()[2].local_key;
+        let temp_d = queue.entries()[3].local_key;
+        let edits = queue.drain_pending_edits();
+        queue.apply_created_ids(edits[0].created_local_keys(), &[30]);
+        assert_eq!(queue.entry_id_for_local_key(temp_c), Some(30), "the temp key resolves after its ack");
+        assert_eq!(queue.entries()[2].entry_id, 30);
+        assert_ne!(queue.entries()[2].local_key, temp_c, "the acked row takes its entry key");
+        assert_eq!(queue.entry_id_for_local_key(temp_d), None, "the other optimistic row is untouched");
+        assert_eq!(queue.entries()[3].local_key, temp_d);
+        assert!(queue.has_local_key(temp_c), "pending edits still resolve the temp key");
+    }
+
+    #[test]
+    fn position_save_peek_keeps_the_save_until_taken_or_cleared() {
+        let mut debouncer = PositionSyncDebouncer::new();
+        let save = PositionSave { local_key: 7, position_ms: 42_000 };
+        debouncer.schedule(save, 1000);
+        assert_eq!(debouncer.peek_due(2999), None);
+        assert_eq!(debouncer.peek_due(3000), Some(save), "peek reports the due save");
+        assert_eq!(debouncer.pending(), Some(&save), "peek keeps the save pending");
+        debouncer.clear_pending();
+        assert_eq!(debouncer.pending(), None, "clear drops the save for a removed entry");
+        assert_eq!(debouncer.take_due(9000), None);
+    }
+
+    #[test]
+    fn upcoming_and_fetch_helpers_use_exact_offsets() {
+        assert!(queue_has_upcoming(0, Some(0), 250));
+        assert!(queue_has_upcoming(100, Some(99), 250), "unloaded entries after the window count");
+        assert!(!queue_has_upcoming(150, Some(99), 250), "the last entry has nothing after it");
+        assert!(!queue_has_upcoming(0, None, 250));
+        assert_eq!(window_fetch_offset(Some(WindowFetch::NextPage(200))), Some(200));
+        assert_eq!(window_fetch_offset(Some(WindowFetch::PreviousPage(0))), Some(0));
+        assert_eq!(window_fetch_offset(None), None);
+
+        let queue = MusicQueue::restore_window(&numbered_page(100, 100, 250, 1, 101));
+        assert!(!queue.has_local_key(9999));
+        let head_key = queue.entries()[0].local_key;
+        assert!(queue.has_local_key(head_key));
     }
 }

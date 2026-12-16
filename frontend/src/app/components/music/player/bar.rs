@@ -126,7 +126,7 @@ pub fn MusicPlayerBar() -> Html {
         <>
             <div ref={bar_ref} class="tp__music-player-bar" role="region" aria-label={translate.t("LABEL.MUSIC_PLAYER")}>
                 if *queue_open {
-                    <QueueList engine={engine.clone()} tracks={snapshot.queue.clone()} current_index={snapshot.current_index} show_clear=true class="tp__music-player-bar__queue" />
+                    <QueueList engine={engine.clone()} rows={snapshot.queue_rows.clone()} queue_offset={snapshot.queue_offset} queue_total={snapshot.queue_total} current_index={snapshot.current_index} show_clear=true class="tp__music-player-bar__queue" />
                 }
                 <div class="tp__music-player-bar__main">
                     <div class="tp__music-player-bar__identity">
