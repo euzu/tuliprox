@@ -249,15 +249,18 @@ fn use_track_table_context(props: &TrackTableProps) -> TrackTableContext {
     let (own_overrides, own_apply) = use_star_overrides();
     let overrides = props.overrides.clone().unwrap_or_else(|| own_overrides.clone());
     let on_overrides = props.on_overrides.clone().unwrap_or_else(|| own_apply.clone());
-    // Reconcile when the accepted track list changes its star
-    // values (a fresh fetch that reflects a confirmed write, or
-    // another client's change). Rerenders with the same DTO
-    // values keep the confirmed overlay untouched.
+    // A shared page owner reconciles at its fetch completions.
+    // Only the table owner reconciles here, when the accepted
+    // track list changes its star values. Rerenders with the
+    // same DTO values keep the confirmed overlay untouched.
     {
         let on_overrides = on_overrides.clone();
+        let shared = props.overrides.is_some();
         let fresh: Vec<(String, bool)> = props.tracks.iter().map(|track| (track.id.clone(), track.starred)).collect();
-        use_effect_with(fresh, move |fresh| {
-            reconcile_star_overrides(&on_overrides, fresh.clone());
+        use_effect_with((fresh, shared), move |(fresh, shared)| {
+            if !*shared {
+                reconcile_star_overrides(&on_overrides, fresh.clone());
+            }
             || ()
         });
     }

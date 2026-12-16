@@ -3075,6 +3075,7 @@
     "MUSIC_IMPORT_COPY_FAILED": "Das Kopieren der fehlenden Titel ist fehlgeschlagen.",
     "MUSIC_IMPORT_SAVED": "Playlist importiert",
     "MUSIC_IMPORT_UPDATED": "Playlist aktualisiert",
+    "MUSIC_IMPORT_DESTINATION_MISMATCH": "Diese Playlist passt nicht mehr zur Importquelle. Öffne sie erneut und importiere von dort.",
     "MUSIC_IMPORT_ERROR_INVALID_LINK": "Das ist kein Spotify-Playlist- oder Album-Link.",
     "MUSIC_IMPORT_ERROR_INVALID_ID": "Die ID in diesem Spotify-Link ist ungültig.",
     "MUSIC_IMPORT_ERROR_UNSUPPORTED_KIND": "Nur Spotify-Playlists und -Alben können importiert werden.",

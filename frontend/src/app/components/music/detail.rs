@@ -1,6 +1,6 @@
 use super::{
     cards::{AlbumCard, CoverImage, SkeletonCards, SkeletonRows},
-    menus::{play_list, reconcile_star_overrides, use_star_overrides, MusicStarButton, TextInputDialog},
+    menus::{play_list, reconcile_star_overrides_at, use_star_overrides, MusicStarButton, TextInputDialog},
     model::{
         format_duration_secs, group_tracks_by_disc, mosaic_cover_urls, spans_multiple_discs, total_duration_secs,
         SearchGuard, COVER_SIZE_CARD, COVER_SIZE_LARGE, COVER_SIZE_SMALL,
@@ -81,39 +81,28 @@ pub fn AlbumPage(props: &AlbumPageProps) -> Html {
     let failed = use_state(|| None::<String>);
     let retry = use_state(|| 0u32);
     let generation = use_mut_ref(SearchGuard::new);
-    // One star owner for the hero button and the track tables,
-    // reconciled whenever an accepted detail changes star values.
+    // One star owner for the hero button and the track tables.
+    // Each accepted detail reconciles its own items at completion.
     let (star_overrides, on_star_overrides) = use_star_overrides();
-    {
-        let on_star_overrides = on_star_overrides.clone();
-        let fresh: Vec<(String, bool)> = (*detail)
-            .as_ref()
-            .map(|(_, dto)| {
-                std::iter::once((dto.album.id.clone(), dto.album.starred))
-                    .chain(dto.tracks.iter().map(|track| (track.id.clone(), track.starred)))
-                    .collect()
-            })
-            .unwrap_or_default();
-        use_effect_with(fresh, move |fresh| {
-            reconcile_star_overrides(&on_star_overrides, fresh.clone());
-            || ()
-        });
-    }
 
     {
         let detail = detail.clone();
         let failed = failed.clone();
         let generation = generation.clone();
         let music = Rc::clone(&services.music);
+        let star_overrides = star_overrides.clone();
+        let on_star_overrides = on_star_overrides.clone();
         let album_id = props.album_id.clone();
         use_effect_with((album_id.clone(), *retry), move |(album_id, _)| {
             detail.set(None);
             failed.set(None);
             let gen = generation.borrow_mut().begin();
+            let fetch_revision = star_overrides.write_revision();
             let music = music.clone();
             let detail = detail.clone();
             let failed = failed.clone();
             let generation = generation.clone();
+            let on_star_overrides = on_star_overrides.clone();
             let album_id = album_id.clone();
             spawn_local(async move {
                 let result = music.get_album(&album_id).await;
@@ -121,7 +110,13 @@ pub fn AlbumPage(props: &AlbumPageProps) -> Html {
                     return;
                 }
                 match result {
-                    Ok(Some(dto)) => detail.set(Some((album_id, dto))),
+                    Ok(Some(dto)) => {
+                        let fresh: Vec<(String, bool)> = std::iter::once((dto.album.id.clone(), dto.album.starred))
+                            .chain(dto.tracks.iter().map(|track| (track.id.clone(), track.starred)))
+                            .collect();
+                        reconcile_star_overrides_at(&on_star_overrides, fresh, fetch_revision);
+                        detail.set(Some((album_id, dto)));
+                    }
                     _ => failed.set(Some(album_id)),
                 }
             });
@@ -260,40 +255,27 @@ pub fn ArtistPage(props: &ArtistPageProps) -> Html {
     let retry = use_state(|| 0u32);
     let generation = use_mut_ref(SearchGuard::new);
     // One star owner for the hero button, the track table and
-    // the album cards, reconciled whenever an accepted detail
-    // changes its star values.
+    // the album cards. Each accepted detail reconciles at completion.
     let (star_overrides, on_star_overrides) = use_star_overrides();
-    {
-        let on_star_overrides = on_star_overrides.clone();
-        let fresh: Vec<(String, bool)> = (*detail)
-            .as_ref()
-            .map(|(_, dto)| {
-                std::iter::once((dto.artist.id.clone(), dto.artist.starred))
-                    .chain(dto.top_tracks.iter().map(|track| (track.id.clone(), track.starred)))
-                    .chain(dto.albums.iter().map(|album| (album.id.clone(), album.starred)))
-                    .collect()
-            })
-            .unwrap_or_default();
-        use_effect_with(fresh, move |fresh| {
-            reconcile_star_overrides(&on_star_overrides, fresh.clone());
-            || ()
-        });
-    }
 
     {
         let detail = detail.clone();
         let failed = failed.clone();
         let generation = generation.clone();
         let music = Rc::clone(&services.music);
+        let star_overrides = star_overrides.clone();
+        let on_star_overrides = on_star_overrides.clone();
         let artist_id = props.artist_id.clone();
         use_effect_with((artist_id.clone(), *retry), move |(artist_id, _)| {
             detail.set(None);
             failed.set(None);
             let gen = generation.borrow_mut().begin();
+            let fetch_revision = star_overrides.write_revision();
             let music = music.clone();
             let detail = detail.clone();
             let failed = failed.clone();
             let generation = generation.clone();
+            let on_star_overrides = on_star_overrides.clone();
             let artist_id = artist_id.clone();
             spawn_local(async move {
                 let result = music.get_artist(&artist_id, 0, 100).await;
@@ -301,7 +283,14 @@ pub fn ArtistPage(props: &ArtistPageProps) -> Html {
                     return;
                 }
                 match result {
-                    Ok(Some(dto)) => detail.set(Some((artist_id, dto))),
+                    Ok(Some(dto)) => {
+                        let fresh: Vec<(String, bool)> = std::iter::once((dto.artist.id.clone(), dto.artist.starred))
+                            .chain(dto.top_tracks.iter().map(|track| (track.id.clone(), track.starred)))
+                            .chain(dto.albums.iter().map(|album| (album.id.clone(), album.starred)))
+                            .collect();
+                        reconcile_star_overrides_at(&on_star_overrides, fresh, fetch_revision);
+                        detail.set(Some((artist_id, dto)));
+                    }
                     _ => failed.set(Some(artist_id)),
                 }
             });
@@ -403,41 +392,28 @@ pub fn GenrePage(props: &GenrePageProps) -> Html {
     let failed = use_state(|| None::<String>);
     let retry = use_state(|| 0u32);
     let generation = use_mut_ref(SearchGuard::new);
-    // One star owner for the album cards and the songs table,
-    // reconciled whenever an accepted detail changes star values.
+    // One star owner for the album cards and the songs table.
+    // Each accepted detail reconciles its own items at completion.
     let (star_overrides, on_star_overrides) = use_star_overrides();
-    {
-        let on_star_overrides = on_star_overrides.clone();
-        let fresh: Vec<(String, bool)> = (*detail)
-            .as_ref()
-            .map(|(_, dto)| {
-                dto.songs
-                    .iter()
-                    .map(|track| (track.id.clone(), track.starred))
-                    .chain(dto.albums.iter().map(|album| (album.id.clone(), album.starred)))
-                    .collect()
-            })
-            .unwrap_or_default();
-        use_effect_with(fresh, move |fresh| {
-            reconcile_star_overrides(&on_star_overrides, fresh.clone());
-            || ()
-        });
-    }
 
     {
         let detail = detail.clone();
         let failed = failed.clone();
         let generation = generation.clone();
         let music = Rc::clone(&services.music);
+        let star_overrides = star_overrides.clone();
+        let on_star_overrides = on_star_overrides.clone();
         let genre_name = props.genre_name.clone();
         use_effect_with((genre_name.clone(), *retry), move |(genre_name, _)| {
             detail.set(None);
             failed.set(None);
             let gen = generation.borrow_mut().begin();
+            let fetch_revision = star_overrides.write_revision();
             let music = music.clone();
             let detail = detail.clone();
             let failed = failed.clone();
             let generation = generation.clone();
+            let on_star_overrides = on_star_overrides.clone();
             let genre_name = genre_name.clone();
             spawn_local(async move {
                 let result = music.get_genre(&genre_name, 0, 100).await;
@@ -445,7 +421,16 @@ pub fn GenrePage(props: &GenrePageProps) -> Html {
                     return;
                 }
                 match result {
-                    Ok(Some(dto)) => detail.set(Some((genre_name, dto))),
+                    Ok(Some(dto)) => {
+                        let fresh: Vec<(String, bool)> = dto
+                            .songs
+                            .iter()
+                            .map(|track| (track.id.clone(), track.starred))
+                            .chain(dto.albums.iter().map(|album| (album.id.clone(), album.starred)))
+                            .collect();
+                        reconcile_star_overrides_at(&on_star_overrides, fresh, fetch_revision);
+                        detail.set(Some((genre_name, dto)));
+                    }
                     _ => failed.set(Some(genre_name)),
                 }
             });
@@ -791,6 +776,7 @@ pub fn PlaylistPage(props: &PlaylistPageProps) -> Html {
                 <SpotifyImportDialog
                     initial_link={Some(source_url.clone())}
                     hide_name={true}
+                    destination_playlist_id={Some(playlist.id.clone())}
                     on_close={close_reimport.clone()}
                     on_saved={on_reimport_saved.clone()}
                 />

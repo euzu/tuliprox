@@ -1,6 +1,6 @@
 use super::{
     cards::{AlbumCard, ShelfHeading, SkeletonRows, TrackGrid},
-    menus::{reconcile_star_overrides, use_star_overrides},
+    menus::{reconcile_star_overrides_at, use_star_overrides},
     model::{home_has_history, home_has_music},
     music_tab::MusicPageProps,
 };
@@ -30,43 +30,42 @@ pub fn HomePage(props: &HomePageProps) -> Html {
     let home = use_state(|| None::<Rc<MusicHomeDto>>);
     let failed = use_state(|| false);
     let retry = use_state(|| 0u32);
-    // One star owner for every shelf of the page, reconciled
-    // whenever an accepted home DTO changes its star values.
+    // One star owner for every shelf of the page. Each accepted
+    // home response reconciles its own items at fetch completion.
     let (star_overrides, on_star_overrides) = use_star_overrides();
-    {
-        let on_star_overrides = on_star_overrides.clone();
-        let fresh: Vec<(String, bool)> = (*home)
-            .as_ref()
-            .map(|dto| {
-                dto.quick_picks
-                    .iter()
-                    .chain(dto.forgotten_favourites.iter())
-                    .map(|track| (track.id.clone(), track.starred))
-                    .chain(
-                        dto.listen_again
-                            .iter()
-                            .chain(dto.recently_added.iter())
-                            .map(|album| (album.id.clone(), album.starred)),
-                    )
-                    .collect()
-            })
-            .unwrap_or_default();
-        use_effect_with(fresh, move |fresh| {
-            reconcile_star_overrides(&on_star_overrides, fresh.clone());
-            || ()
-        });
-    }
 
     {
         let home = home.clone();
         let failed = failed.clone();
         let music = Rc::clone(&services.music);
+        let star_overrides = star_overrides.clone();
+        let on_star_overrides = on_star_overrides.clone();
         use_effect_with(*retry, move |_| {
             home.set(None);
             failed.set(false);
+            let fetch_revision = star_overrides.write_revision();
+            let music = music.clone();
+            let home = home.clone();
+            let failed = failed.clone();
+            let on_star_overrides = on_star_overrides.clone();
             spawn_local(async move {
                 match music.get_home().await {
-                    Ok(Some(dto)) => home.set(Some(dto)),
+                    Ok(Some(dto)) => {
+                        let fresh: Vec<(String, bool)> = dto
+                            .quick_picks
+                            .iter()
+                            .chain(dto.forgotten_favourites.iter())
+                            .map(|track| (track.id.clone(), track.starred))
+                            .chain(
+                                dto.listen_again
+                                    .iter()
+                                    .chain(dto.recently_added.iter())
+                                    .map(|album| (album.id.clone(), album.starred)),
+                            )
+                            .collect();
+                        reconcile_star_overrides_at(&on_star_overrides, fresh, fetch_revision);
+                        home.set(Some(dto));
+                    }
                     _ => failed.set(true),
                 }
             });

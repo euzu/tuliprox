@@ -23,8 +23,7 @@ use super::subsonic_api::{
     response::{SubsonicError, SubsonicErrorCode},
     user::{
         album_annotations, all_user_states, artist_annotations, create_playlist as ss_create_playlist,
-        delete_playlist as ss_delete_playlist, playlist_owner, save_play_queue as ss_save_play_queue,
-        save_play_queue_by_index as ss_save_play_queue_by_index, scrobble as ss_scrobble, set_rating as ss_set_rating,
+        delete_playlist as ss_delete_playlist, playlist_owner, scrobble as ss_scrobble, set_rating as ss_set_rating,
         star as ss_star, track_annotations, unstar as ss_unstar, visible_tracks,
     },
     SubsonicRequest,
@@ -33,12 +32,13 @@ use crate::{
     api::{
         auth_middleware::ApiUserContext,
         model::{
-            ensure_name_len, ensure_playlist_entries, ensure_playlist_room,
+            ensure_name_len, ensure_playlist_entries, ensure_playlist_room, ensure_queue_entries,
             music_import::{
                 embed_url, parse_embed_page, parse_spotify_link, CatalogTrack, EmbedFetchError, HttpEmbedFetcher,
                 MatchIndex, ParseError, SpotifyEmbedFetcher, SpotifyTrack,
             },
-            AppState, MusicView, PlaylistData, UserStateData, UserStateError,
+            queue_write_accepted, record_queue_client_seq, AppState, MusicView, PlaylistData, QueueData, UserStateData,
+            UserStateError,
         },
     },
     auth::{
@@ -1570,7 +1570,10 @@ fn spotify_import_matches(
 
 /// Saves one import as a normal playlist under the access incarnation.
 /// A playlist that already carries the same `source_url` keeps its id,
-/// name and public flag and only takes the new entries.
+/// name and public flag and only takes the new entries. A named
+/// destination binds the save to that playlist: it must exist in the
+/// caller's own playlists and carry the submitted source, otherwise
+/// the commit answers 409 and stores nothing.
 #[allow(clippy::result_large_err)]
 async fn save_spotify_playlist(
     state: &Arc<AppState>,
@@ -1578,6 +1581,7 @@ async fn save_spotify_playlist(
     name: &str,
     source_url: &str,
     entries: &[String],
+    destination_playlist_id: Option<&str>,
 ) -> Result<PlaylistData, Response> {
     if let Err(err) = ensure_name_len(name) {
         return Err(store_error_response(err));
@@ -1585,14 +1589,31 @@ async fn save_spotify_playlist(
     let now = now_ms();
     let name = name.to_string();
     let source_url = source_url.to_string();
+    let entries = entries.to_vec();
+    let destination = destination_playlist_id.map(str::to_string);
+    let mismatch = std::sync::atomic::AtomicBool::new(false);
     let result = state
         .subsonic_users
         .update_if_epoch(&access.key, access.epoch, |data| {
+            if let Some(destination_id) = &destination {
+                let Some(existing) = data.playlists.iter_mut().find(|playlist| playlist.id == *destination_id) else {
+                    mismatch.store(true, std::sync::atomic::Ordering::SeqCst);
+                    return Err(UserStateError::Superseded);
+                };
+                if existing.source_url.as_deref() != Some(source_url.as_str()) {
+                    mismatch.store(true, std::sync::atomic::Ordering::SeqCst);
+                    return Err(UserStateError::Superseded);
+                }
+                ensure_playlist_entries(entries.len())?;
+                existing.entries.clone_from(&entries);
+                existing.changed_ms = now;
+                return Ok(existing.clone());
+            }
             if let Some(existing) =
                 data.playlists.iter_mut().find(|playlist| playlist.source_url.as_deref() == Some(source_url.as_str()))
             {
                 ensure_playlist_entries(entries.len())?;
-                existing.entries = entries.to_vec();
+                existing.entries.clone_from(&entries);
                 existing.changed_ms = now;
                 return Ok(existing.clone());
             }
@@ -1605,13 +1626,16 @@ async fn save_spotify_playlist(
                 public: false,
                 created_ms: now,
                 changed_ms: now,
-                entries: entries.to_vec(),
+                entries: entries.clone(),
                 source_url: Some(source_url.clone()),
             };
             data.playlists.push(playlist.clone());
             Ok(playlist)
         })
         .await;
+    if mismatch.load(std::sync::atomic::Ordering::SeqCst) {
+        return Err(error_response(StatusCode::CONFLICT, "import_destination_mismatch"));
+    }
     result.map_err(store_error_response)
 }
 
@@ -1676,7 +1700,16 @@ async fn post_spotify_import(
                 collection.name.clone()
             }
         });
-        match save_spotify_playlist(&state, &access, &name, &source_url, &entries).await {
+        match save_spotify_playlist(
+            &state,
+            &access,
+            &name,
+            &source_url,
+            &entries,
+            body.destination_playlist_id.as_deref(),
+        )
+        .await
+        {
             Ok(playlist) => playlist_id = Some(playlist.id),
             Err(response) => return response,
         }
@@ -1788,31 +1821,97 @@ async fn put_queue(
         Ok(access) => access,
         Err(response) => return response,
     };
-    let mut pairs: Vec<(&str, &str)> = Vec::new();
-    for track_id in &body.track_ids {
-        pairs.push(("id", track_id.as_str()));
+    if let Err(err) = ensure_queue_entries(body.track_ids.len()) {
+        return store_error_response(err);
     }
-    let by_index = body.current_index.is_some() && !body.track_ids.is_empty();
-    let current_index = body.current_index.map(|index| index.to_string());
-    if let Some(current_index) = &current_index {
-        pairs.push(("currentIndex", current_index.as_str()));
+    let view = Arc::clone(&access.view);
+    if body.track_ids.iter().any(|track_id| !view.track_visible(track_id)) {
+        return not_found();
     }
-    let position = body.position_ms.to_string();
-    pairs.push(("position", position.as_str()));
-    // The player stamp rides along as internal parameters, so
-    // the save handler checks and stores it in its own commit.
-    let seq = body.seq.map(|seq| seq.to_string());
-    if let (Some(client_id), Some(seq)) = (&body.client_id, &seq) {
-        pairs.push(("queueClientId", client_id.as_str()));
-        pairs.push(("queueSeq", seq.as_str()));
+    let visible_index = match body.current_index {
+        Some(index) if !body.track_ids.is_empty() => {
+            if index >= body.track_ids.len() {
+                return bad_request("invalid_current_index");
+            }
+            Some(index)
+        }
+        _ => None,
+    };
+    let submitted = body.track_ids;
+    let stamp = match (&body.client_id, body.seq) {
+        (Some(client_id), Some(seq)) => Some((client_id.clone(), seq)),
+        _ => None,
+    };
+    let position_ms = body.position_ms;
+    let now = now_ms();
+    // The stamp check and the merge commit in one critical
+    // section, so a stale timed-out save cannot overwrite a
+    // newer one and a concurrent save cannot lose the hidden
+    // entries this merge reads. The Subsonic save routes keep
+    // their explicit replace semantics for external clients.
+    let result = state
+        .subsonic_users
+        .update_if_epoch(&access.key, access.epoch, |data| {
+            if let Some((client_id, seq)) = &stamp {
+                if !queue_write_accepted(&data.play_queue.client_seqs, Some(client_id), Some(*seq)) {
+                    return Err(UserStateError::Superseded);
+                }
+            }
+            let merged = preserved_playlist_entries(&data.play_queue.entries, &submitted, |track_id| {
+                view.track_visible(track_id)
+            });
+            ensure_queue_entries(merged.len())?;
+            let (current, current_index) = queue_current_after_merge(&merged, &submitted, visible_index);
+            let mut client_seqs = data.play_queue.client_seqs.clone();
+            if let Some((client_id, seq)) = &stamp {
+                record_queue_client_seq(&mut client_seqs, client_id, *seq);
+            }
+            data.play_queue = QueueData {
+                entries: merged,
+                current,
+                current_index,
+                position_ms,
+                changed_ms: now,
+                changed_by: String::new(),
+                client_seqs,
+            };
+            Ok(())
+        })
+        .await;
+    match result {
+        Ok(()) => queue_response(&state, &access, &uri).await,
+        Err(err) => store_error_response(err),
     }
-    let params = subsonic_params(&pairs);
-    let request = jwt_subsonic_request(Arc::clone(&state), &access, &api_user, params);
-    let saved = if by_index { ss_save_play_queue_by_index(request).await } else { ss_save_play_queue(request).await };
-    match saved {
-        Ok(_) => queue_response(&state, &access, &uri).await,
-        Err(err) => subsonic_error_response(err),
+}
+
+/// The stored current of one merged queue save: the visible entry
+/// the submitted index names, at its slot in the merged entries.
+/// The same track queued twice keeps the named occurrence, so the
+/// slot is the occurrence with the same rank as in the submitted
+/// list. Hidden merged entries never carry a visible track id, so
+/// they cannot shift the rank.
+fn queue_current_after_merge(
+    merged: &[String],
+    submitted: &[String],
+    visible_index: Option<usize>,
+) -> (Option<String>, Option<usize>) {
+    let Some(index) = visible_index else {
+        return (None, None);
+    };
+    let Some(current) = submitted.get(index) else {
+        return (None, None);
+    };
+    let rank = submitted[..=index].iter().filter(|entry| *entry == current).count();
+    let mut seen = 0_usize;
+    for (slot, entry) in merged.iter().enumerate() {
+        if entry == current {
+            seen += 1;
+            if seen == rank {
+                return (Some(current.clone()), Some(slot));
+            }
+        }
     }
+    (Some(current.clone()), None)
 }
 
 async fn post_now_playing(
@@ -3949,6 +4048,60 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn queue_put_preserves_hidden_entries_and_the_current_slot() {
+        let env = setup_env().await;
+        let ids = &env.ids;
+        let (alpha, other, zulu) = (ids.alpha.clone(), ids.other.clone(), ids.zulu.clone());
+        env.state
+            .subsonic_users
+            .update("music:alice-id", |data| {
+                data.play_queue.entries = vec![alpha.clone(), other.clone(), zulu.clone()];
+                data.play_queue.current = Some(zulu.clone());
+                data.play_queue.current_index = Some(2);
+                data.play_queue.position_ms = 42_000;
+                Ok(())
+            })
+            .await
+            .expect("seed stored queue");
+        // A seek-only save sends the visible list [alpha, zulu]; the
+        // hidden entry between them must stay stored behind alpha.
+        let (status, body) = call_jwt(
+            &env.state,
+            &env.alice,
+            "PUT",
+            "/api/v1/me/music/queue",
+            Some(serde_json::json!({ "track_ids": [alpha, zulu.clone()], "current_index": 1, "position_ms": 43000 })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["current_index"], 1, "the answered current still counts visible entries: {body}");
+        assert_eq!(body["position_ms"], 43000);
+        let stored = env.state.subsonic_users.snapshot("music:alice-id").await.expect("snapshot");
+        assert_eq!(stored.play_queue.entries, vec![alpha.clone(), other.clone(), zulu.clone()]);
+        assert_eq!(stored.play_queue.current.as_deref(), Some(zulu.as_str()));
+        assert_eq!(stored.play_queue.current_index, Some(2), "the stored index names the same visible entry");
+        assert_eq!(stored.play_queue.position_ms, 43000);
+        // A reorder save keeps the hidden entry behind its nearest
+        // surviving visible predecessor.
+        let (status, body) = call_jwt(
+            &env.state,
+            &env.alice,
+            "PUT",
+            "/api/v1/me/music/queue",
+            Some(
+                serde_json::json!({ "track_ids": [zulu.clone(), alpha.clone()], "current_index": 0, "position_ms": 5 }),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let stored = env.state.subsonic_users.snapshot("music:alice-id").await.expect("snapshot");
+        assert_eq!(stored.play_queue.entries, vec![zulu.clone(), alpha.clone(), other.clone()]);
+        assert_eq!(stored.play_queue.current.as_deref(), Some(zulu.as_str()));
+        assert_eq!(stored.play_queue.current_index, Some(0));
+        assert_eq!(stored.play_queue.position_ms, 5);
+    }
+
     #[test]
     fn stream_media_headers_keep_the_downstream_cache_policy() {
         let mut ranged = Response::new(Body::empty());
@@ -4002,6 +4155,29 @@ mod tests {
         assert_eq!(remapped_queue_current(&entries(&["a", "b"]), visible, Some("b"), Some(0), 7000), (Some(1), 7000));
         // A negative saved position never answers negative.
         assert_eq!(remapped_queue_current(&entries(&["a"]), visible, Some("a"), Some(0), -5), (Some(0), 0));
+    }
+
+    #[test]
+    fn queue_current_after_merge_names_the_same_visible_occurrence() {
+        let entries = |ids: &[&str]| ids.iter().map(ToString::to_string).collect::<Vec<String>>();
+        // The hidden entry between the visible tracks shifts the
+        // stored slot of the second visible entry by one.
+        assert_eq!(
+            queue_current_after_merge(&entries(&["a", "hidden", "b"]), &entries(&["a", "b"]), Some(1)),
+            (Some("b".to_string()), Some(2))
+        );
+        // A duplicated visible track keeps the occurrence the
+        // submitted index names.
+        assert_eq!(
+            queue_current_after_merge(&entries(&["a", "hidden", "a"]), &entries(&["a", "a"]), Some(1)),
+            (Some("a".to_string()), Some(2))
+        );
+        assert_eq!(
+            queue_current_after_merge(&entries(&["a", "hidden", "a"]), &entries(&["a", "a"]), Some(0)),
+            (Some("a".to_string()), Some(0))
+        );
+        // Without a submitted current the merged queue has none.
+        assert_eq!(queue_current_after_merge(&entries(&["a", "hidden"]), &entries(&["a"]), None), (None, None));
     }
 
     #[tokio::test]
@@ -4574,6 +4750,82 @@ mod tests {
         assert!(saved.public, "re-import keeps the public flag");
         assert_eq!(saved.entries, vec![env.ids.middle.clone(), env.ids.abbey_two.clone()]);
         assert_eq!(saved.source_url.as_deref(), Some(IMPORT_PLAYLIST_SOURCE));
+    }
+
+    #[tokio::test]
+    async fn spotify_import_destination_must_name_the_playlist_of_the_submitted_source() {
+        let env = setup_env().await;
+        let fake = Arc::new(FakeEmbedFetcher::new(Ok(spotify_page(
+            "First Page",
+            "playlist",
+            &[("Abbey One", "Alpha Artist", 100_000)],
+        ))));
+        let (status, _, body) = import_call(
+            &env.state,
+            &fake,
+            &env.alice,
+            serde_json::json!({ "link": IMPORT_PLAYLIST_LINK, "preview": false, "playlist_name": "First Name" }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let playlist_id = body["playlist_id"].as_str().expect("saved playlist id").to_string();
+        let count = alice_playlists(&env).await.len();
+
+        // A destination bound to another source answers 409 and
+        // stores nothing.
+        env.state.auth.spotify_import_limiter.clear_for_test("music:alice-id");
+        let (status, _, body) = import_call(
+            &env.state,
+            &fake,
+            &env.alice,
+            serde_json::json!({
+                "link": "https://open.spotify.com/album/ZYXWVUTSRQPONMLKJIHGFE",
+                "preview": false,
+                "destination_playlist_id": playlist_id,
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(body, serde_json::json!({ "error": "import_destination_mismatch" }));
+        assert_eq!(alice_playlists(&env).await.len(), count, "the mismatched save created no playlist");
+
+        // An unknown destination answers the same 409.
+        env.state.auth.spotify_import_limiter.clear_for_test("music:alice-id");
+        let (status, _, body) = import_call(
+            &env.state,
+            &fake,
+            &env.alice,
+            serde_json::json!({
+                "link": IMPORT_PLAYLIST_LINK,
+                "preview": false,
+                "destination_playlist_id": "pl-nope",
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(body, serde_json::json!({ "error": "import_destination_mismatch" }));
+
+        // The named playlist of the submitted source takes the new
+        // entries and keeps its id.
+        fake.set(Ok(spotify_page("Second Page", "playlist", &[("Middle Song", "Solo", 90_000)])));
+        env.state.auth.spotify_import_limiter.clear_for_test("music:alice-id");
+        let (status, _, body) = import_call(
+            &env.state,
+            &fake,
+            &env.alice,
+            serde_json::json!({
+                "link": IMPORT_PLAYLIST_LINK,
+                "preview": false,
+                "destination_playlist_id": playlist_id,
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["playlist_id"], playlist_id, "the save names the destination playlist");
+        let stored = alice_playlists(&env).await;
+        assert_eq!(stored.len(), count, "the bound save created no second playlist");
+        let saved = stored.iter().find(|playlist| playlist.id == playlist_id).expect("destination stored");
+        assert_eq!(saved.entries, vec![env.ids.middle.clone()]);
     }
 
     #[tokio::test]

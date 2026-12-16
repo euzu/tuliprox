@@ -3067,6 +3067,7 @@
     "MUSIC_IMPORT_COPY_FAILED": "Не удалось скопировать отсутствующие треки.",
     "MUSIC_IMPORT_SAVED": "Плейлист импортирован",
     "MUSIC_IMPORT_UPDATED": "Плейлист обновлён",
+    "MUSIC_IMPORT_DESTINATION_MISMATCH": "Этот плейлист больше не соответствует источнику импорта. Откройте его снова и импортируйте оттуда.",
     "MUSIC_IMPORT_ERROR_INVALID_LINK": "Это не ссылка на плейлист или альбом Spotify.",
     "MUSIC_IMPORT_ERROR_INVALID_ID": "Идентификатор в этой ссылке Spotify недействителен.",
     "MUSIC_IMPORT_ERROR_UNSUPPORTED_KIND": "Можно импортировать только плейлисты и альбомы Spotify.",

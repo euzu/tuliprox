@@ -157,11 +157,17 @@ pub fn TrackGrid(props: &TrackGridProps) -> Html {
     let (own_overrides, own_apply) = use_star_overrides();
     let overrides = props.overrides.clone().unwrap_or_else(|| own_overrides.clone());
     let on_overrides = props.on_overrides.clone().unwrap_or_else(|| own_apply.clone());
+    // A shared page owner reconciles at its fetch completions.
+    // Only the grid owner reconciles here, when the accepted
+    // track list arrives as props.
     {
         let on_overrides = on_overrides.clone();
+        let shared = props.overrides.is_some();
         let fresh: Vec<(String, bool)> = props.tracks.iter().map(|track| (track.id.clone(), track.starred)).collect();
-        use_effect_with(fresh, move |fresh| {
-            reconcile_star_overrides(&on_overrides, fresh.clone());
+        use_effect_with((fresh, shared), move |(fresh, shared)| {
+            if !*shared {
+                reconcile_star_overrides(&on_overrides, fresh.clone());
+            }
             || ()
         });
     }

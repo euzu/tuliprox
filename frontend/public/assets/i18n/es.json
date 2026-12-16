@@ -3067,6 +3067,7 @@
     "MUSIC_IMPORT_COPY_FAILED": "No se pudieron copiar las canciones faltantes.",
     "MUSIC_IMPORT_SAVED": "Lista importada",
     "MUSIC_IMPORT_UPDATED": "Lista actualizada",
+    "MUSIC_IMPORT_DESTINATION_MISMATCH": "Esta lista ya no coincide con la fuente de importación. Ábrela de nuevo e impórtala desde allí.",
     "MUSIC_IMPORT_ERROR_INVALID_LINK": "Este no es un enlace de playlist o álbum de Spotify.",
     "MUSIC_IMPORT_ERROR_INVALID_ID": "La ID de este enlace de Spotify no es válida.",
     "MUSIC_IMPORT_ERROR_UNSUPPORTED_KIND": "Solo se pueden importar playlists y álbumes de Spotify.",

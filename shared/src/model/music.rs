@@ -259,6 +259,9 @@ pub struct MusicScrobbleRequestDto {
 /// Import body of `POST /import/spotify`: a pasted Spotify playlist
 /// or album link. `preview` answers the match result without saving;
 /// `playlist_name` overrides the source name on a save.
+/// `destination_playlist_id` binds a re-import save to the playlist
+/// it opened from: the save lands only when that playlist exists in
+/// the caller's own playlists and carries the submitted source.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct MusicSpotifyImportRequestDto {
     #[serde(default)]
@@ -267,6 +270,8 @@ pub struct MusicSpotifyImportRequestDto {
     pub preview: bool,
     #[serde(default)]
     pub playlist_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub destination_playlist_id: Option<String>,
 }
 
 /// One matched import entry: the catalog track plus its index in
@@ -406,7 +411,15 @@ mod tests {
         assert!(request.preview);
         assert_eq!(request.playlist_name, None);
         let bare: MusicSpotifyImportRequestDto = serde_json::from_str("{}").expect("empty body parses");
-        assert_eq!(bare, MusicSpotifyImportRequestDto { link: String::new(), preview: false, playlist_name: None });
+        assert_eq!(
+            bare,
+            MusicSpotifyImportRequestDto {
+                link: String::new(),
+                preview: false,
+                playlist_name: None,
+                destination_playlist_id: None,
+            }
+        );
 
         let track = MusicTrackDto {
             id: "tr-1".to_string(),

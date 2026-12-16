@@ -1,6 +1,6 @@
 use super::{
     cards::{AlbumCard, ArtistCard, CoverImage, GenreCard, ShelfHeading, SkeletonCards, SkeletonRows},
-    menus::{reconcile_star_overrides, use_star_overrides, TextInputDialog},
+    menus::{reconcile_star_overrides_at, use_star_overrides, TextInputDialog},
     model::{
         album_sort_label_key, format_duration_secs, page_change_action, page_count, page_offset, queue_from_offset,
         song_sort_state, LoadedPageKey, PageChangeAction, PageWindow, SearchGuard, ALBUM_SORTS, LIBRARY_PAGE_LIMIT,
@@ -95,17 +95,10 @@ pub fn AlbumsPage(props: &AlbumsPageProps) -> Html {
     let sort = use_state(|| "name".to_string());
     let seed = use_state(|| None::<u64>);
     let generation = use_mut_ref(SearchGuard::new);
-    // One star owner for the whole grid, reconciled whenever an
-    // accepted page changes its star values.
+    // One star owner for the whole grid. Each accepted page
+    // reconciles only its own items at fetch completion; items
+    // retained from earlier pages keep their overlays.
     let (star_overrides, on_star_overrides) = use_star_overrides();
-    {
-        let on_star_overrides = on_star_overrides.clone();
-        let fresh: Vec<(String, bool)> = items.iter().map(|album| (album.id.clone(), album.starred)).collect();
-        use_effect_with(fresh, move |fresh| {
-            reconcile_star_overrides(&on_star_overrides, fresh.clone());
-            || ()
-        });
-    }
 
     // Loads one page for explicit sort, offset, and seed values.
     // Every load takes a new generation, so the completion of a
@@ -119,8 +112,11 @@ pub fn AlbumsPage(props: &AlbumsPageProps) -> Html {
         let failed = failed.clone();
         let seed_state = seed.clone();
         let generation = generation.clone();
+        let star_overrides = star_overrides.clone();
+        let on_star_overrides = on_star_overrides.clone();
         Rc::new(move |sort_value: String, offset: usize, seed_value: Option<u64>| {
             let gen = generation.borrow_mut().begin();
+            let fetch_revision = star_overrides.write_revision();
             loading.set(true);
             let service = service.clone();
             let items = items.clone();
@@ -129,6 +125,7 @@ pub fn AlbumsPage(props: &AlbumsPageProps) -> Html {
             let failed = failed.clone();
             let seed_state = seed_state.clone();
             let generation = generation.clone();
+            let on_star_overrides = on_star_overrides.clone();
             spawn_local(async move {
                 let page = fetch_page(service.get_albums(&sort_value, offset, LIBRARY_PAGE_LIMIT, seed_value).await);
                 if !generation.borrow().is_current(gen) {
@@ -139,6 +136,9 @@ pub fn AlbumsPage(props: &AlbumsPageProps) -> Html {
                         if let Some(returned_seed) = page.seed {
                             seed_state.set(Some(returned_seed));
                         }
+                        let fresh: Vec<(String, bool)> =
+                            page.items.iter().map(|album| (album.id.clone(), album.starred)).collect();
+                        reconcile_star_overrides_at(&on_star_overrides, fresh, fetch_revision);
                         let count = page.items.len();
                         let mut next_items = (**items).clone();
                         next_items.extend(page.items);
@@ -307,17 +307,10 @@ pub fn ArtistsPage(props: &ArtistsPageProps) -> Html {
     let loading = use_state(|| false);
     let failed = use_state(|| false);
     let generation = use_mut_ref(SearchGuard::new);
-    // One star owner for the whole grid, reconciled whenever an
-    // accepted page changes its star values.
+    // One star owner for the whole grid. Each accepted page
+    // reconciles only its own items at fetch completion; items
+    // retained from earlier pages keep their overlays.
     let (star_overrides, on_star_overrides) = use_star_overrides();
-    {
-        let on_star_overrides = on_star_overrides.clone();
-        let fresh: Vec<(String, bool)> = items.iter().map(|artist| (artist.id.clone(), artist.starred)).collect();
-        use_effect_with(fresh, move |fresh| {
-            reconcile_star_overrides(&on_star_overrides, fresh.clone());
-            || ()
-        });
-    }
 
     let load_page: Rc<dyn Fn(usize)> = {
         let service = Rc::clone(&services.music);
@@ -326,8 +319,11 @@ pub fn ArtistsPage(props: &ArtistsPageProps) -> Html {
         let loading = loading.clone();
         let failed = failed.clone();
         let generation = generation.clone();
+        let star_overrides = star_overrides.clone();
+        let on_star_overrides = on_star_overrides.clone();
         Rc::new(move |offset: usize| {
             let gen = generation.borrow_mut().begin();
+            let fetch_revision = star_overrides.write_revision();
             loading.set(true);
             let service = service.clone();
             let items = items.clone();
@@ -335,6 +331,7 @@ pub fn ArtistsPage(props: &ArtistsPageProps) -> Html {
             let loading = loading.clone();
             let failed = failed.clone();
             let generation = generation.clone();
+            let on_star_overrides = on_star_overrides.clone();
             spawn_local(async move {
                 let page = fetch_page(service.get_artists(offset, LIBRARY_PAGE_LIMIT).await);
                 if !generation.borrow().is_current(gen) {
@@ -342,6 +339,9 @@ pub fn ArtistsPage(props: &ArtistsPageProps) -> Html {
                 }
                 match page {
                     Some(page) => {
+                        let fresh: Vec<(String, bool)> =
+                            page.items.iter().map(|artist| (artist.id.clone(), artist.starred)).collect();
+                        reconcile_star_overrides_at(&on_star_overrides, fresh, fetch_revision);
                         let count = page.items.len();
                         let mut next_items = (**items).clone();
                         next_items.extend(page.items);
@@ -458,6 +458,9 @@ pub fn SongsPage(props: &SongsPageProps) -> Html {
     let retry = use_state(|| 0u32);
     let loaded_key = use_state(|| None::<LoadedPageKey>);
     let generation = use_mut_ref(SearchGuard::new);
+    // One star owner for the table. Each accepted page reconciles
+    // its own items at fetch completion.
+    let (star_overrides, on_star_overrides) = use_star_overrides();
 
     {
         let items = items.clone();
@@ -467,6 +470,8 @@ pub fn SongsPage(props: &SongsPageProps) -> Html {
         let loaded_key = loaded_key.clone();
         let generation = generation.clone();
         let music = Rc::clone(&services.music);
+        let star_overrides = star_overrides.clone();
+        let on_star_overrides = on_star_overrides.clone();
         let sort_value = (*sort).clone();
         use_effect_with(
             (*page, *page_size, sort_value.clone(), *retry),
@@ -475,6 +480,7 @@ pub fn SongsPage(props: &SongsPageProps) -> Html {
                 let limit = usize::from(*page_size);
                 let key = LoadedPageKey { page: *page, page_size: *page_size, sort: sort_value.clone() };
                 let gen = generation.borrow_mut().begin();
+                let fetch_revision = star_overrides.write_revision();
                 let music = music.clone();
                 let items = items.clone();
                 let total = total.clone();
@@ -482,6 +488,7 @@ pub fn SongsPage(props: &SongsPageProps) -> Html {
                 let failed = failed.clone();
                 let loaded_key = loaded_key.clone();
                 let generation = generation.clone();
+                let on_star_overrides = on_star_overrides.clone();
                 loading.set(true);
                 spawn_local(async move {
                     let fetched = fetch_page(music.get_songs(&key.sort, offset, limit).await);
@@ -490,6 +497,9 @@ pub fn SongsPage(props: &SongsPageProps) -> Html {
                     }
                     match fetched {
                         Some(fetched) => {
+                            let fresh: Vec<(String, bool)> =
+                                fetched.items.iter().map(|track| (track.id.clone(), track.starred)).collect();
+                            reconcile_star_overrides_at(&on_star_overrides, fresh, fetch_revision);
                             total.set(fetched.total as u64);
                             items.set(Rc::new(fetched.items));
                             loaded_key.set(Some(key));
@@ -655,6 +665,8 @@ pub fn SongsPage(props: &SongsPageProps) -> Html {
                     on_sort={on_sort}
                     controlled_sort={Some(song_sort_state(&display_key.sort, ARTIST_COLUMN_INDEX, TITLE_COLUMN_INDEX))}
                     on_play_from_offset={Some(on_play_from_offset.clone())}
+                    overrides={star_overrides.clone()}
+                    on_overrides={on_star_overrides.clone()}
                 />
             }
         </div>

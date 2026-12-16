@@ -507,7 +507,9 @@ With `preview: true` nothing is saved and `playlist_id` stays null. Otherwise th
 of the user (an album import creates a playlist too), named `playlist_name` or the Spotify name. The playlist
 stores the canonical `source_url` (`https://open.spotify.com/<kind>/<id>`), which the Web UI playlist DTO exposes
 as `source_url`; Subsonic answers do not carry it. Importing the same link again replaces the entries of that
-playlist and keeps its id, name and public flag.
+playlist and keeps its id, name and public flag. An optional `destination_playlist_id` binds a re-import save to
+one playlist: the save lands only when that playlist belongs to the user and carries the submitted source,
+otherwise it answers 409 `{ "error": "import_destination_mismatch" }` and stores nothing.
 
 One import per user per 10 seconds and 20 per hour are allowed; more answers 429 with `retry_after_secs` in the
 body and a `Retry-After` header. Bad links answer 400 (`invalid_link`, `invalid_id` or `unsupported_kind`), and
@@ -519,9 +521,11 @@ The dialog takes the pasted link and an optional playlist name (empty keeps the 
 how many of the source tracks were found, the matching tracks with their source position, and the missing ones
 (title, artists, duration) with a button that copies the missing list to the clipboard; a truncated source says so
 above the lists. "Save playlist" then performs the import and opens the new playlist. A playlist that carries a
-Spotify `source_url` shows a "Re-import" action on its page instead: the dialog opens with that link prefilled and
-without the name field, and "Update playlist" replaces the entries of the same playlist from the current source
-content, keeping its id, name and public flag. A rate-limit answer keeps Preview and Save disabled behind a
+Spotify `source_url` shows a "Re-import" action on its page instead: the dialog opens with that link prefilled
+(read-only on a re-import) and without the name field, binds the save to the opened playlist, and "Update
+playlist" replaces the entries of the same playlist from the current source content, keeping its id, name and
+public flag. Editing the link after a preview clears the preview and disables Save until a new preview of the
+edited link succeeds; Save sends the previewed link. A rate-limit answer keeps Preview and Save disabled behind a
 countdown until the wait is over.
 
 ### Web UI pages
@@ -648,7 +652,11 @@ fences) as the Subsonic handlers, so both APIs always show the same stars, ratin
 
 PUT stores the queue as the Subsonic play queue so other clients resume it. Entries that are no longer visible
 drop out of the GET answer without changing the stored queue. A saved current on a dropped entry falls back
-to the next visible track at position zero; the saved position stays only with a still-visible current.
+to the next visible track at position zero; the saved position stays only with a still-visible current. A PUT
+keeps hidden stored entries the way a playlist update does: each hidden entry stays behind its nearest
+surviving visible predecessor (at the front when none survives), so a seek-only save of the visible list
+cannot drop them, and the stored current index is recomputed onto the same visible entry. The Subsonic
+`savePlayQueue` routes keep their explicit replace semantics for external clients.
 
 The web player stamps every save with a random `client_id` per player mount and a `seq` that increases with
 each save. The server remembers the last accepted `seq` of up to eight mounts and answers

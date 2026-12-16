@@ -59,6 +59,22 @@ pub fn reconcile_star_overrides(apply: &Callback<StarOverrideUpdate>, fresh: Vec
     }));
 }
 
+/// Reconciles the shared overrides with the items of one accepted
+/// fetch that recorded `fetch_revision` at its start. Fetch
+/// completion paths call this directly, so every accepted
+/// response reconciles even when its values equal the previous
+/// response, and a rerender with the old DTO never does.
+pub fn reconcile_star_overrides_at(
+    apply: &Callback<StarOverrideUpdate>,
+    fresh: Vec<(String, bool)>,
+    fetch_revision: u64,
+) {
+    apply.emit(Rc::new(move |current: &mut StarOverrides| {
+        current.reconcile_fresh_at(&fresh, fetch_revision);
+        true
+    }));
+}
+
 /// Applies one optimistic star toggle: flips the shown state at
 /// once and writes to the server. Success confirms the new value
 /// in the overrides, so it stays visible until the DTO reflects

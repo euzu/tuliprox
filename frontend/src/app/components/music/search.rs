@@ -1,6 +1,6 @@
 use super::{
     cards::{AlbumCard, ArtistCard, SkeletonRows, TrackGrid},
-    menus::{reconcile_star_overrides, use_star_overrides},
+    menus::{reconcile_star_overrides_at, use_star_overrides},
     model::SearchGuard,
     music_tab::MusicPageProps,
 };
@@ -37,33 +37,17 @@ pub fn SearchPage(props: &SearchPageProps) -> Html {
     let results = use_state(|| None::<Rc<MusicSearchDto>>);
     let searching = use_state(|| false);
     let guard = use_mut_ref(SearchGuard::new);
-    // One star owner for every hit section, reconciled whenever
-    // an accepted search result changes its star values.
+    // One star owner for every hit section. Each accepted search
+    // response reconciles its own items at fetch completion.
     let (star_overrides, on_star_overrides) = use_star_overrides();
-    {
-        let on_star_overrides = on_star_overrides.clone();
-        let fresh: Vec<(String, bool)> = (*results)
-            .as_ref()
-            .map(|dto| {
-                dto.songs
-                    .iter()
-                    .map(|track| (track.id.clone(), track.starred))
-                    .chain(dto.albums.iter().map(|album| (album.id.clone(), album.starred)))
-                    .chain(dto.artists.iter().map(|artist| (artist.id.clone(), artist.starred)))
-                    .collect()
-            })
-            .unwrap_or_default();
-        use_effect_with(fresh, move |fresh| {
-            reconcile_star_overrides(&on_star_overrides, fresh.clone());
-            || ()
-        });
-    }
 
     {
         let guard = guard.clone();
         let results = results.clone();
         let searching = searching.clone();
         let service = Rc::clone(&services.music);
+        let star_overrides = star_overrides.clone();
+        let on_star_overrides = on_star_overrides.clone();
         let query_value = (*query).clone();
         use_effect_with(query_value.clone(), move |query_value| {
             let query_value = query_value.clone();
@@ -79,11 +63,15 @@ pub fn SearchPage(props: &SearchPageProps) -> Html {
             let guard = guard.clone();
             let results = results.clone();
             let searching = searching.clone();
+            let star_overrides = star_overrides.clone();
+            let on_star_overrides = on_star_overrides.clone();
             let timeout = Timeout::new(SEARCH_DEBOUNCE_MS, move || {
                 let service = service.clone();
                 let guard = guard.clone();
                 let results = results.clone();
                 let searching = searching.clone();
+                let on_star_overrides = on_star_overrides.clone();
+                let fetch_revision = star_overrides.write_revision();
                 let query_value = query_value.clone();
                 spawn_local(async move {
                     let fetched = service.search(&query_value, 0, SEARCH_LIMIT).await;
@@ -92,7 +80,17 @@ pub fn SearchPage(props: &SearchPageProps) -> Html {
                     }
                     searching.set(false);
                     match fetched {
-                        Ok(Some(dto)) => results.set(Some(dto)),
+                        Ok(Some(dto)) => {
+                            let fresh: Vec<(String, bool)> = dto
+                                .songs
+                                .iter()
+                                .map(|track| (track.id.clone(), track.starred))
+                                .chain(dto.albums.iter().map(|album| (album.id.clone(), album.starred)))
+                                .chain(dto.artists.iter().map(|artist| (artist.id.clone(), artist.starred)))
+                                .collect();
+                            reconcile_star_overrides_at(&on_star_overrides, fresh, fetch_revision);
+                            results.set(Some(dto));
+                        }
                         _ => results.set(None),
                     }
                 });

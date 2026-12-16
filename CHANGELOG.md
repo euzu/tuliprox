@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+- **Queue saves keep hidden entries, re-imports update the opened playlist, and star overlays follow the
+  fetch they raced.** A Web UI queue save now keeps stored entries the user's target cannot see (behind their
+  nearest surviving visible neighbour, like a playlist update) instead of dropping them whenever the visible
+  list is saved again, and the stored current entry keeps its slot; Subsonic `savePlayQueue` keeps its explicit
+  replace semantics. A re-import from a playlist page binds the save to that playlist (`destination_playlist_id`,
+  409 `import_destination_mismatch` when it is missing, foreign, or carries another source), shows the link
+  read-only, and reports "updated" only when the answer names that playlist; editing the import link after a
+  preview clears the preview and Save sends the previewed link. Star reconciliation now runs at each accepted
+  response with only that page's items, keeps overlays of writes that raced the fetch, and accepts server values
+  for older writes.
+
 - **Star toggles, seeks, queue restore, and queue saves stay in order under overlap and timeouts.** One star
   write per item runs at a time and a failed toggle returns to the last confirmed state, so rapid clicking can
   no longer resurrect an unconfirmed star. A seek made before the stream metadata arrives now waits for it

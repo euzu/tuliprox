@@ -468,6 +468,8 @@ pub struct StarOverrides {
     confirmed: HashMap<String, bool>,
     generations: HashMap<String, u64>,
     pending: HashMap<String, u64>,
+    write_revision: u64,
+    write_revisions: HashMap<String, u64>,
 }
 
 impl StarOverrides {
@@ -513,6 +515,20 @@ impl StarOverrides {
     /// Whether a toggle write of one item is still in flight.
     pub fn is_pending(&self, id: &str) -> bool { self.pending.contains_key(id) }
 
+    /// The current local-write revision: every toggle start and
+    /// every applied settle advances it. A fetch records the
+    /// revision at its start, so a reconcile can tell a write that
+    /// raced the fetch from one the fetch already saw.
+    pub fn write_revision(&self) -> u64 { self.write_revision }
+
+    /// Records one local write event of one item at the next
+    /// write revision.
+    fn record_write(&mut self, id: &str) {
+        self.write_revision = self.write_revision.wrapping_add(1).max(1);
+        let revision = self.write_revision;
+        self.write_revisions.insert(id.to_string(), revision);
+    }
+
     /// Starts one optimistic toggle: flips the shown state and
     /// marks the item in flight. Returns none while another write
     /// of the same item runs, so same-item toggles serialize and
@@ -523,6 +539,7 @@ impl StarOverrides {
         }
         let generation = self.next_generation(id);
         self.pending.insert(id.to_string(), generation);
+        self.record_write(id);
         self.set(id, optimistic);
         Some(generation)
     }
@@ -549,6 +566,7 @@ impl StarOverrides {
             if self.pending.get(id).copied() == Some(generation) {
                 self.pending.remove(id);
             }
+            self.record_write(id);
             self.confirm(id, starred);
             true
         } else {
@@ -564,6 +582,7 @@ impl StarOverrides {
             if self.pending.get(id).copied() == Some(generation) {
                 self.pending.remove(id);
             }
+            self.record_write(id);
             self.restore(id);
             true
         } else {
@@ -580,10 +599,25 @@ impl StarOverrides {
     /// from the list keep their overlay. Callers run this only on
     /// a newly accepted fetch result, never on a rerender with
     /// the same DTOs, so a confirmed value stays visible over a
-    /// stale DTO until fresh data arrives.
+    /// stale DTO until fresh data arrives. This entry point has
+    /// no fetch start to compare against, so it accepts the
+    /// server value for every settled item.
     pub fn reconcile_fresh(&mut self, fresh: &[(String, bool)]) {
+        let revision = self.write_revision;
+        self.reconcile_fresh_at(fresh, revision);
+    }
+
+    /// Reconciles the overlays with the DTO list of one accepted
+    /// fetch that recorded `fetch_revision` at its start. An item
+    /// whose last write started or settled after that revision
+    /// keeps its overlay, because the fetched DTO can predate the
+    /// write; every other listed item accepts the server value.
+    pub fn reconcile_fresh_at(&mut self, fresh: &[(String, bool)], fetch_revision: u64) {
         for (id, _) in fresh {
             if self.pending.contains_key(id.as_str()) {
+                continue;
+            }
+            if self.write_revisions.get(id.as_str()).copied().unwrap_or(0) > fetch_revision {
                 continue;
             }
             self.confirmed.remove(id.as_str());

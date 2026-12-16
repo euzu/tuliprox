@@ -570,6 +570,72 @@ fn fresh_dto_reconcile_keeps_a_write_in_flight() {
 }
 
 #[test]
+fn reconcile_keeps_a_write_that_raced_the_fetch_and_accepts_older_writes() {
+    // A fetch records the write revision at its start. A write
+    // that starts (or settles) after that revision keeps its
+    // overlay when the fetch lands, because the fetched DTO can
+    // predate it; a write older than the fetch start accepts the
+    // server value.
+    let mut stars = StarOverrides::new();
+    let fetch_revision = stars.write_revision();
+    assert_eq!(fetch_revision, 0);
+    let gen = stars.begin_toggle("tr-1", true).unwrap_or(0);
+    assert!(stars.confirm_if_current("tr-1", gen, true), "the star write confirms during the fetch");
+    stars.reconcile_fresh_at(&[("tr-1".to_string(), false)], fetch_revision);
+    assert!(stars.effective("tr-1", false), "the racing write keeps its overlay over the stale DTO");
+    assert_eq!(stars.confirmed_value("tr-1"), Some(true), "the racing write keeps its rollback target");
+
+    let settled_revision = stars.write_revision();
+    assert!(settled_revision > fetch_revision, "the write advanced the revision");
+    stars.reconcile_fresh_at(&[("tr-1".to_string(), false)], settled_revision);
+    assert!(!stars.effective("tr-1", false), "a write older than the fetch accepts the server value");
+    assert_eq!(stars.confirmed_value("tr-1"), None, "the accepted server value drops the overlay");
+
+    // A write that starts before the fetch but settles after the
+    // fetch start also keeps its overlay.
+    let gen = stars.begin_toggle("tr-1", true).unwrap_or(0);
+    let racing_revision = stars.write_revision();
+    assert!(stars.confirm_if_current("tr-1", gen, true), "the star settles after the fetch started");
+    stars.reconcile_fresh_at(&[("tr-1".to_string(), false)], racing_revision);
+    assert!(stars.effective("tr-1", false), "the late settle keeps its overlay");
+    assert_eq!(stars.confirmed_value("tr-1"), Some(true));
+}
+
+#[test]
+fn reconcile_runs_for_every_accepted_response_even_with_equal_values() {
+    // The trigger is the accepted response, not a value change:
+    // reconciling the same values twice drops the overlay at the
+    // first accepted response whose fetch started after the write.
+    let mut stars = StarOverrides::new();
+    let gen = stars.begin_toggle("tr-1", true).unwrap_or(0);
+    assert!(stars.confirm_if_current("tr-1", gen, true), "the star confirms");
+    let revision = stars.write_revision();
+    stars.reconcile_fresh_at(&[("tr-1".to_string(), true)], revision);
+    assert_eq!(stars.confirmed_value("tr-1"), None, "the first accepted response drops the overlay");
+    assert!(stars.effective("tr-1", true), "the DTO carries the confirmed value");
+    stars.reconcile_fresh_at(&[("tr-1".to_string(), true)], revision);
+    assert_eq!(stars.confirmed_value("tr-1"), None, "a second equal response reconciles to the same state");
+    assert!(stars.effective("tr-1", true));
+}
+
+#[test]
+fn reconcile_with_one_page_keeps_retained_items_unreconciled() {
+    // Infinite lists reconcile only the items of the page that
+    // was fetched; retained items from earlier pages keep their
+    // overlays because their DTO rows were not refetched.
+    let mut stars = StarOverrides::new();
+    let first = stars.begin_toggle("tr-1", true).unwrap_or(0);
+    assert!(stars.confirm_if_current("tr-1", first, true), "the page one star confirms");
+    let second = stars.begin_toggle("tr-2", true).unwrap_or(0);
+    assert!(stars.confirm_if_current("tr-2", second, true), "the page two star confirms");
+    let revision = stars.write_revision();
+    stars.reconcile_fresh_at(&[("tr-2".to_string(), true)], revision);
+    assert_eq!(stars.confirmed_value("tr-2"), None, "the fetched page item reconciles");
+    assert_eq!(stars.confirmed_value("tr-1"), Some(true), "the retained item keeps its confirmed value");
+    assert!(stars.effective("tr-1", false), "the retained item keeps its shown overlay over its old DTO row");
+}
+
+#[test]
 fn one_shared_star_map_blocks_and_shows_both_surfaces() {
     // The star column and the Actions menu write to one shared
     // map: a toggle started by one surface blocks the other, and

@@ -130,6 +130,7 @@ pub fn spotify_import_error_key(code: &str) -> &'static str {
         "upstream" => "LABEL.MUSIC_IMPORT_ERROR_UPSTREAM",
         "too_large" => "LABEL.MUSIC_IMPORT_ERROR_TOO_LARGE",
         "schema_changed" => "LABEL.MUSIC_IMPORT_ERROR_SCHEMA_CHANGED",
+        "import_destination_mismatch" => "LABEL.MUSIC_IMPORT_DESTINATION_MISMATCH",
         _ => "LABEL.MUSIC_IMPORT_ERROR_GENERIC",
     }
 }
@@ -172,6 +173,20 @@ async fn copy_text_to_clipboard(text: &str) -> Result<(), ()> {
     JsFuture::from(clipboard.write_text(text)).await.map_err(|_| ()).map(|_| ())
 }
 
+/// Whether a preview no longer belongs to the link in the input:
+/// without a previewed link, or after the input drifted away from
+/// the link the preview fetched (padding aside).
+pub fn import_preview_stale(preview_link: Option<&str>, current_link: &str) -> bool {
+    preview_link.is_none_or(|link| link != current_link.trim())
+}
+
+/// The link a save sends: the previewed link, only while it still
+/// matches the input. A save after an edit sends nothing until a
+/// new preview of the current link succeeds.
+pub fn import_save_link(preview_link: Option<&str>, current_link: &str) -> Option<String> {
+    preview_link.filter(|link| *link == current_link.trim()).map(str::to_string)
+}
+
 /// The meter values of a preview result: the found count against
 /// the total, with the total lifted to one so an empty source
 /// still renders a zero meter.
@@ -188,6 +203,11 @@ pub struct SpotifyImportDialogProps {
     pub initial_link: Option<String>,
     #[prop_or_default]
     pub hide_name: bool,
+    /// The playlist a re-import save must land in. With a
+    /// destination the link field stays read-only and the save
+    /// counts as done only when the answer names this playlist.
+    #[prop_or_default]
+    pub destination_playlist_id: Option<String>,
     pub on_close: Callback<()>,
     pub on_saved: Callback<String>,
 }
@@ -201,9 +221,11 @@ pub fn SpotifyImportDialog(props: &SpotifyImportDialogProps) -> Html {
     let name = use_state(String::new);
     let busy = use_state(|| false);
     let preview = use_state(|| None::<Rc<MusicSpotifyImportResponseDto>>);
+    let preview_link = use_state(|| None::<String>);
     let error = use_state(|| None::<MusicImportError>);
     let countdown = use_state(|| 0u64);
     let hide_name = props.hide_name;
+    let destination_playlist_id = props.destination_playlist_id.clone();
 
     {
         let countdown = countdown.clone();
@@ -235,15 +257,27 @@ pub fn SpotifyImportDialog(props: &SpotifyImportDialogProps) -> Html {
         let name = name.clone();
         let busy = busy.clone();
         let preview = preview.clone();
+        let preview_link = preview_link.clone();
         let error = error.clone();
         let countdown = countdown.clone();
         let on_saved = props.on_saved.clone();
         let close = close.clone();
+        let destination_playlist_id = destination_playlist_id.clone();
         Rc::new(move |save: bool| {
             if *busy || *countdown > 0 {
                 return;
             }
-            let link_text = (*link).trim().to_string();
+            // A save sends the previewed link, never the live
+            // input value, so an edit after the preview cannot
+            // save a source the user never saw matched.
+            let link_text = if save {
+                match import_save_link((*preview_link).as_deref(), &link) {
+                    Some(link_text) => link_text,
+                    None => return,
+                }
+            } else {
+                (*link).trim().to_string()
+            };
             if check_spotify_link(&link_text) != SpotifyLinkCheck::Valid {
                 return;
             }
@@ -257,36 +291,53 @@ pub fn SpotifyImportDialog(props: &SpotifyImportDialogProps) -> Html {
             error.set(None);
             if !save {
                 preview.set(None);
+                preview_link.set(None);
             }
             let service = service.clone();
             let toastr = toastr.clone();
             let translate = translate.clone();
             let busy = busy.clone();
             let preview = preview.clone();
+            let preview_link = preview_link.clone();
             let error = error.clone();
             let countdown = countdown.clone();
             let on_saved = on_saved.clone();
             let close = close.clone();
+            let destination_playlist_id = destination_playlist_id.clone();
+            let previewed_link = link_text.clone();
             spawn_local(async move {
-                let body = MusicSpotifyImportRequestDto { link: link_text, preview: !save, playlist_name };
+                let body = MusicSpotifyImportRequestDto {
+                    link: link_text,
+                    preview: !save,
+                    playlist_name,
+                    destination_playlist_id: destination_playlist_id.clone(),
+                };
                 match service.import_spotify(&body).await {
                     Ok(result) => {
                         busy.set(false);
                         if save {
                             match result.playlist_id {
                                 Some(playlist_id) => {
-                                    let key = if hide_name {
-                                        "LABEL.MUSIC_IMPORT_UPDATED"
+                                    let bound = destination_playlist_id
+                                        .as_deref()
+                                        .is_none_or(|destination| playlist_id == destination);
+                                    if bound {
+                                        let key = if hide_name {
+                                            "LABEL.MUSIC_IMPORT_UPDATED"
+                                        } else {
+                                            "LABEL.MUSIC_IMPORT_SAVED"
+                                        };
+                                        toastr.success(translate.t(key));
+                                        on_saved.emit(playlist_id);
+                                        close.emit(());
                                     } else {
-                                        "LABEL.MUSIC_IMPORT_SAVED"
-                                    };
-                                    toastr.success(translate.t(key));
-                                    on_saved.emit(playlist_id);
-                                    close.emit(());
+                                        toastr.error(translate.t("LABEL.MUSIC_IMPORT_DESTINATION_MISMATCH"));
+                                    }
                                 }
                                 None => error.set(Some(MusicImportError::Transport)),
                             }
                         } else {
+                            preview_link.set(Some(previewed_link));
                             preview.set(Some(Rc::new(result)));
                         }
                     }
@@ -294,6 +345,7 @@ pub fn SpotifyImportDialog(props: &SpotifyImportDialogProps) -> Html {
                         busy.set(false);
                         if !save {
                             preview.set(None);
+                            preview_link.set(None);
                         }
                         if let MusicImportError::Api { code, retry_after_secs } = &err {
                             if code == "rate_limited" {
@@ -330,7 +382,15 @@ pub fn SpotifyImportDialog(props: &SpotifyImportDialogProps) -> Html {
     let on_link_change = {
         let link = link.clone();
         let error = error.clone();
+        let preview = preview.clone();
+        let preview_link = preview_link.clone();
         Callback::from(move |value: String| {
+            // Editing the link unbinds the preview: its results
+            // belong to the old source, so they clear at once.
+            if import_preview_stale((*preview_link).as_deref(), &value) {
+                preview.set(None);
+                preview_link.set(None);
+            }
             link.set(value);
             error.set(None);
         })
@@ -468,7 +528,8 @@ pub fn SpotifyImportDialog(props: &SpotifyImportDialogProps) -> Html {
     let title = translate.t(title_key);
     let save_title = translate.t(if hide_name { "LABEL.MUSIC_IMPORT_UPDATE" } else { "LABEL.MUSIC_IMPORT_SAVE" });
     let preview_disabled = *busy || *countdown > 0 || link_check != SpotifyLinkCheck::Valid;
-    let save_disabled = *busy || *countdown > 0 || preview.is_none();
+    let save_disabled =
+        *busy || *countdown > 0 || preview.is_none() || import_preview_stale((*preview_link).as_deref(), &link_text);
 
     if !*is_open {
         return html! {};
@@ -492,7 +553,7 @@ pub fn SpotifyImportDialog(props: &SpotifyImportDialogProps) -> Html {
                     placeholder={Some("https://open.spotify.com/playlist/".to_string())}
                     input_type={Some("url".to_string())}
                     error={link_error}
-                    disabled={*busy}
+                    disabled={*busy || destination_playlist_id.is_some()}
                     on_change={Some(on_link_change)}
                     onkeydown={Some(on_link_keydown)}
                 />
@@ -602,6 +663,7 @@ mod tests {
         assert_eq!(spotify_import_error_key("upstream"), "LABEL.MUSIC_IMPORT_ERROR_UPSTREAM");
         assert_eq!(spotify_import_error_key("too_large"), "LABEL.MUSIC_IMPORT_ERROR_TOO_LARGE");
         assert_eq!(spotify_import_error_key("schema_changed"), "LABEL.MUSIC_IMPORT_ERROR_SCHEMA_CHANGED");
+        assert_eq!(spotify_import_error_key("import_destination_mismatch"), "LABEL.MUSIC_IMPORT_DESTINATION_MISMATCH");
         assert_eq!(spotify_import_error_key("brand_new_code"), "LABEL.MUSIC_IMPORT_ERROR_GENERIC");
         assert_eq!(spotify_import_error_key(""), "LABEL.MUSIC_IMPORT_ERROR_GENERIC");
     }
@@ -654,6 +716,27 @@ mod tests {
         assert_eq!(import_section_title("Found", 0), "Found (0)");
         assert_eq!(import_section_title("Found", 3), "Found (3)");
         assert_eq!(import_section_title("Missing", 12), "Missing (12)");
+    }
+
+    #[test]
+    fn preview_binding_demands_a_preview_of_the_current_link() {
+        // The preview binds to the link it fetched: editing the
+        // input afterwards makes the preview stale, and only an
+        // exact (trimmed) match lets Save send that link.
+        let link_a = format!("https://open.spotify.com/playlist/{PLAYLIST_ID}");
+        let link_b = format!("https://open.spotify.com/album/{ALBUM_ID}");
+        assert!(!import_preview_stale(Some(link_a.as_str()), &link_a), "the previewed link is bound");
+        assert!(!import_preview_stale(Some(link_a.as_str()), &format!("  {link_a}  ")), "padding keeps the binding");
+        assert!(import_preview_stale(Some(link_a.as_str()), &link_b), "an edited link clears the preview");
+        assert!(import_preview_stale(Some(link_a.as_str()), ""), "a cleared link clears the preview");
+        assert!(import_preview_stale(None, &link_a), "no preview means no binding");
+        assert_eq!(
+            import_save_link(Some(link_a.as_str()), &link_b),
+            None,
+            "Save after an edit sends no link until a new preview succeeds"
+        );
+        assert_eq!(import_save_link(Some(link_a.as_str()), &link_a), Some(link_a.clone()));
+        assert_eq!(import_save_link(None, &link_a), None);
     }
 
     #[test]
