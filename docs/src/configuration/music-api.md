@@ -469,13 +469,14 @@ number answers 400, a larger limit clamps to 500) and answer `{ "items": [...], 
 | `GET /api/v1/me/music/genres` | Genres with counts from visible tracks and albums | - |
 | `GET /api/v1/me/music/genres/{name}` | Genre with one page of its albums and songs | - |
 | `GET /api/v1/me/music/playlists` | Own playlists plus public playlists of other users | - |
-| `GET /api/v1/me/music/playlists/{id}` | Playlist with its visible tracks; `offset`/`limit` page the tracks (without a `limit` every visible track answers, as before) | - |
+| `GET /api/v1/me/music/playlists/{id}` | Playlist with its visible tracks; `offset`/`limit` page the tracks (without a `limit` the default page of 50 tracks answers) | - |
 | `GET /api/v1/me/music/search?q=` | Songs, albums and artists per section, each section one page | - |
 | `GET /api/v1/me/music/lyrics/{track_id}` | Synced lines when a timed `.lrc` sidecar exists, else plain lines | - |
 | `POST /api/v1/me/music/import/spotify` | Import a public Spotify playlist or album into a playlist of the user | - |
 
 Stream and cover URLs keep a configured `web_ui.path` prefix (for example `/me/musicbox/api/v1/music/...`), also
-when the prefix itself contains `/me/music`. Updating a playlist with `track_ids` replaces the visible tracks and
+when the prefix itself contains `/me/music`. Redeeming a stream or cover URL rechecks the account, including the
+effective Player API access: disabling it stops already issued URLs with 403. Updating a playlist with `track_ids` replaces the visible tracks and
 keeps the stored entries the user cannot currently see: a hidden entry takes the place after its nearest
 surviving visible predecessor in the submitted list, or the front when none survives. For example, the stored
 playlist `[A, hidden, B]` updated with `[B, A]` becomes `[B, A, hidden]`, because B moved ahead of A.
@@ -646,8 +647,7 @@ fences) as the Subsonic handlers, so both APIs always show the same stars, ratin
 | `DELETE /api/v1/me/music/star/{kind}/{id}` | Same kinds; answers `starred: false` |
 | `PUT /api/v1/me/music/rating/{id}` | `{ "rating": 0..5 }` (0 clears); answers the stored rating |
 | `POST /api/v1/me/music/playlists` | `{ "name", "track_ids"? }`; answers 201 with the playlist detail |
-| `PUT /api/v1/me/music/playlists/{id}` | `{ "name"?, "public"?, "track_ids"? }` (rename, flag, replace entries); owner only |
-| `POST /api/v1/me/music/playlists/{id}/tracks` | `{ "track_ids": [...] }` appended in order; owner only |
+| `POST /api/v1/me/music/playlists/{id}/ops` | `{ "ops": [...] }`; atomic playlist edits, see below. Answers the playlist header only; owner only |
 | `DELETE /api/v1/me/music/playlists/{id}` | Answers 204; owner only |
 | `GET /api/v1/me/music/queue` | One page `{ "revision", "total", "current_entry_id"?, "current_index"?, "position_ms", "offset", "limit", "entries": [{ "entry_id", "track" }] }`; `offset` and `limit` (default 100, maximum 500) page the visible entries, `around=current` returns the page holding the current entry; CBOR on `Accept: application/cbor` |
 | `PUT /api/v1/me/music/queue/position` | `{ "revision", "entry_id", "position_ms" }`; answers the same fields back. A stale revision or an unknown entry answers `409 { "error": "queue_superseded" }` |
@@ -664,14 +664,43 @@ superseded write answers `409 { "error": "queue_superseded" }` and stores nothin
 Queue edits go through `POST /api/v1/me/music/queue/ops` as one atomic batch: either every edit applies or none
 does. The edits are `append` (`track_ids`), `insert_after` (`entry_id` or `null` for the front, `track_ids`),
 `remove` (`entry_ids`), `move` (`entry_id`, `after` or `null` for the front), `clear`, `play` (`track_ids`,
-`start_index`), `set_current` (`entry_id`, `position_ms`), `remove_after` (`entry_id`; drops every entry after it,
-hidden entries included) and `shuffle_after` (`entry_id` or `null` for the whole queue, `seed`; shuffles the entries
-after it server side, hidden entries included), each tagged with its `"op"` name. A batch may omit
+`start_index`), `append_source` and `play_source` (see below), `set_current` (`entry_id`, `position_ms`),
+`remove_after` (`entry_id`; drops every entry after it, hidden entries included) and `shuffle_after`
+(`entry_id` or `null` for the whole queue, `seed`; shuffles the entries after it server side, hidden entries
+included), each tagged with its `"op"` name. A batch may omit
 `"revision"`; when it is given it must still match, which the player uses for moves and current changes from a
 stale window. An unknown entry id answers `409 { "error": "queue_superseded" }`, a track id outside the user's
 target answers 404, and a batch whose result would pass the 5000-entry limit answers
 `400 { "error": "limit" }` with no change. The answer carries the new revision and the entry ids the batch
 created, never the whole queue.
+
+`append_source` and `play_source` carry one source instead of a track list:
+`{ "source": "playlist" | "album" | "artist" | "genre", "id": ..., "start_index"?: ..., "shuffle_seed"?: ... }`
+(the genre name for a genre). The server expands the visible tracks of the source, so the browser sends no
+track list for a whole playlist, album, artist or genre play. A playlist source names an own playlist or
+another user's public playlist; an album source keeps album order; an artist source keeps the top-tracks
+ranking (most played first), like the artist detail answer; a genre source keeps title order. `play_source`
+caps the expansion at 5000 tracks, then shuffles it with `shuffle_seed` when given, and `start_index` counts
+the expanded list (default 0) and becomes the current entry. `append_source` shuffles the same way when a
+seed is given and stops at the room the queue leaves under the 5000-entry limit. An unknown or invisible
+source, or one without visible tracks, answers 404 and stores nothing; an out-of-range `start_index`
+answers `400 { "error": "invalid_start_index" }`. The Web UI plays and shuffles the album, artist, genre and
+playlist heroes through these source edits and refetches only the queue page around the new current entry.
+
+Playlist edits go through `POST /api/v1/me/music/playlists/{id}/ops` as one atomic batch of small operations,
+each tagged with its `"op"` name: `rename` (`name`), `set_public` (`public`), `set_comment` (`comment` or
+`null` to clear), `append` (`track_ids` in order), `append_source` (`source`, a playlist, album, artist or
+genre descriptor without start or shuffle fields; the server appends its visible tracks), `remove_at`
+(`positions`) and `move` (`from`, `to`). `remove_at` positions and the `move` endpoints count the visible
+entries only: the server maps each visible position to its stored entry, so hidden entries stay stored in
+place through removals and moves. A position outside the visible entries answers
+`400 { "error": "invalid_position" }`, a track id outside the user's target answers 404, and a batch whose
+result would pass the 10000-entry limit (or the 256-character name or 1024-character comment limit) answers
+400 with no change: a rejected batch keeps the old name, public flag, comment and entries. The answer carries
+the playlist header only (`id`, `name`, `comment`, `owner`, `public`, `song_count`, `duration_secs`,
+`created_ms`, `changed_ms`, `cover_url`, `source_url`), never the track list; the Web UI applies the header
+locally and keeps its loaded page. The Subsonic `updatePlaylist` route keeps its protocol replace semantics
+for external clients.
 
 Hidden entries (tracks the user's target cannot currently see) stay stored. Reads skip them server side:
 `total`, `current_index` and the page count visible entries only, and a hidden current entry answers no current
@@ -776,7 +805,9 @@ Retries: each service queue holds 1000 jobs and drops further scrobbles for that
 submission is sent with a 10-second timeout and up to 5 attempts in total, with exponential backoff (capped at
 60 seconds per step) that honors a server `Retry-After`. Now-playing notes are sent once, without retry.
 Last.fm skips tracks of 30 seconds or shorter, and an invalid-session answer clears the stored Last.fm
-session instead of retrying.
+session instead of retrying. Plays only queue for a service that is enabled and connected for the user. A queued
+job captures the connection it was queued for: replacing the token or session, or disconnecting, before the send
+or a retry drops the job instead of sending it under the new credential.
 
 ## Limitations
 

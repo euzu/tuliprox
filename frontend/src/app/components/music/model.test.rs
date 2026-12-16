@@ -1,5 +1,7 @@
 use super::*;
-use shared::model::{MusicAlbumDto, MusicArtistDto, MusicGenreDto};
+use shared::model::{
+    MusicAlbumDto, MusicArtistDto, MusicGenreDto, MusicPlaylistOp, MusicPlaylistOpsRequestDto, MusicQueueOp,
+};
 
 fn track(id: &str) -> MusicTrackDto {
     MusicTrackDto {
@@ -648,4 +650,97 @@ fn one_shared_star_map_blocks_and_shows_both_surfaces() {
     let second = stars.begin_toggle("tr-1", false).unwrap_or(0);
     assert!(stars.restore_if_current("tr-1", second), "the menu surface unstar fails");
     assert!(stars.effective("tr-1", false), "the column surface still reads starred");
+}
+
+#[test]
+fn first_page_replaces_rows_and_window_instead_of_appending() {
+    let existing = vec!["old-1".to_string(), "old-2".to_string()];
+    let page = vec!["new-1".to_string()];
+    assert_eq!(paged_rows(&existing, page.clone(), 0), page, "offset zero builds rows from the page alone");
+    assert_eq!(
+        paged_rows(&existing, page.clone(), 2),
+        vec!["old-1".to_string(), "old-2".to_string(), "new-1".to_string()],
+        "later offsets append to the loaded rows"
+    );
+
+    let mut window = PageWindow::new();
+    assert!(window.append(2, 10));
+    let restarted = paged_window(&window, 1, 7, 0);
+    assert_eq!(restarted.loaded(), 1, "offset zero restarts the window at the new page");
+    assert_eq!(restarted.next_offset(), 1);
+    let appended = paged_window(&window, 1, 10, 2);
+    assert_eq!(appended.loaded(), 3, "later offsets keep counting loaded items");
+    assert_eq!(appended.next_offset(), 3);
+}
+
+#[test]
+fn live_star_owner_settles_past_a_stale_render_snapshot() {
+    let cell = StarOwnerCell::new();
+    let render_snapshot = cell.snapshot();
+    let generation = std::cell::Cell::new(0_u64);
+    cell.apply(&|current| match current.begin_toggle("tr-1", true) {
+        Some(gen) => {
+            generation.set(gen);
+            true
+        }
+        None => false,
+    });
+    let generation = generation.get();
+    assert!(generation != 0, "the toggle applies synchronously");
+    assert_eq!(render_snapshot.write_revision(), 0, "the render snapshot stays stale");
+    let fetch_revision = cell.write_revision();
+    assert!(fetch_revision != 0, "the fetch start reads the live revision");
+    assert!(cell.apply(&|current| current.confirm_if_current("tr-1", generation, true)), "the settle applies");
+    cell.apply(&|current| {
+        current.reconcile_fresh_at(&[("tr-1".to_string(), false)], fetch_revision);
+        true
+    });
+    let settled = cell.snapshot();
+    assert!(!settled.is_pending("tr-1"), "the settled item is no longer pending");
+    assert!(settled.effective("tr-1", false), "the settled value survives the stale fetch answer");
+    let second = std::cell::Cell::new(0_u64);
+    cell.apply(&|current| match current.begin_toggle("tr-1", false) {
+        Some(gen) => {
+            second.set(gen);
+            true
+        }
+        None => false,
+    });
+    let second = second.get();
+    assert!(second != 0 && second != generation, "the item toggles again after the settle");
+}
+
+#[test]
+fn source_builders_carry_exactly_the_chosen_fields() {
+    assert_eq!(shuffle_seed_for(true, 42), Some(42));
+    assert_eq!(shuffle_seed_for(false, 42), None);
+    let ordered = queue_source("album", "al-1", None, shuffle_seed_for(false, 42));
+    assert_eq!(
+        serde_json::to_string(&ordered).expect("ordered source serializes"),
+        "{\"source\":\"album\",\"id\":\"al-1\"}"
+    );
+    let shuffled = queue_source("playlist", "pl-1", Some(2), shuffle_seed_for(true, 7));
+    assert_eq!(
+        shuffled,
+        MusicQueueSourceDto {
+            source: "playlist".to_string(),
+            id: "pl-1".to_string(),
+            start_index: Some(2),
+            shuffle_seed: Some(7),
+        }
+    );
+    assert_eq!(
+        serde_json::to_string(&MusicQueueOp::PlaySource { source: shuffled }).expect("play source serializes"),
+        "{\"op\":\"play_source\",\"source\":{\"source\":\"playlist\",\"id\":\"pl-1\",\"start_index\":2,\"shuffle_seed\":7}}"
+    );
+    let append = playlist_source("artist", "ar-1");
+    assert_eq!(
+        serde_json::to_string(&MusicPlaylistOp::AppendSource { source: append }).expect("append source serializes"),
+        "{\"op\":\"append_source\",\"source\":{\"source\":\"artist\",\"id\":\"ar-1\"}}"
+    );
+    let batch = MusicPlaylistOpsRequestDto { ops: vec![MusicPlaylistOp::RemoveAt { positions: vec![3] }] };
+    assert_eq!(
+        serde_json::to_string(&batch).expect("playlist ops serialize"),
+        "{\"ops\":[{\"op\":\"remove_at\",\"positions\":[3]}]}"
+    );
 }

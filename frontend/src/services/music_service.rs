@@ -9,11 +9,10 @@ use shared::{
     model::{
         MusicAlbumDetailDto, MusicAlbumDto, MusicArtistDetailDto, MusicArtistDto, MusicErrorDto, MusicGenreDetailDto,
         MusicGenreDto, MusicHomeDto, MusicLyricsDto, MusicPageDto, MusicPlaylistCreateRequestDto,
-        MusicPlaylistDetailDto, MusicPlaylistDto, MusicPlaylistTracksRequestDto, MusicPlaylistUpdateRequestDto,
-        MusicQueueOpsRequestDto, MusicQueueOpsResponseDto, MusicQueuePageDto, MusicQueuePositionRequestDto,
-        MusicQueuePositionResponseDto, MusicRatingRequestDto, MusicScrobbleRequestDto, MusicSearchDto,
-        MusicSpotifyImportRequestDto, MusicSpotifyImportResponseDto, MusicStreamUrlDto, MusicTrackDto,
-        PlayerCapabilitiesDto,
+        MusicPlaylistDetailDto, MusicPlaylistDto, MusicPlaylistOpsRequestDto, MusicQueueOpsRequestDto,
+        MusicQueueOpsResponseDto, MusicQueuePageDto, MusicQueuePositionRequestDto, MusicQueuePositionResponseDto,
+        MusicRatingRequestDto, MusicScrobbleRequestDto, MusicSearchDto, MusicSpotifyImportRequestDto,
+        MusicSpotifyImportResponseDto, MusicStreamUrlDto, MusicTrackDto, PlayerCapabilitiesDto,
     },
     utils::concat_path_leading_slash,
 };
@@ -237,8 +236,14 @@ impl MusicService {
             .inspect_err(|err| error!("{err}"))
     }
 
-    pub async fn get_playlist(&self, id: &str) -> Result<Option<Rc<MusicPlaylistDetailDto>>, Error> {
-        let url = self.path(&format!("playlists/{}", encode_path_segment(id)));
+    pub async fn get_playlist(
+        &self,
+        id: &str,
+        offset: usize,
+        limit: usize,
+    ) -> Result<Option<Rc<MusicPlaylistDetailDto>>, Error> {
+        let url =
+            format!("{}?{}", self.path(&format!("playlists/{}", encode_path_segment(id))), paging_query(offset, limit));
         request_get::<Rc<MusicPlaylistDetailDto>>(&url, None, Some(Encoding::Cbor))
             .await
             .inspect_err(|err| error!("{err}"))
@@ -310,24 +315,17 @@ impl MusicService {
         .inspect_err(|err| error!("{err}"))
     }
 
-    pub async fn update_playlist(
+    /// Applies one batch of playlist edits atomically. The
+    /// answer carries the playlist header only, never the track
+    /// list, so callers keep their loaded page and apply the
+    /// header locally.
+    pub async fn post_playlist_ops(
         &self,
         id: &str,
-        body: &MusicPlaylistUpdateRequestDto,
-    ) -> Result<Option<Rc<MusicPlaylistDetailDto>>, Error> {
-        let url = self.path(&format!("playlists/{}", encode_path_segment(id)));
-        request_put::<&MusicPlaylistUpdateRequestDto, Rc<MusicPlaylistDetailDto>>(&url, body, None, None)
-            .await
-            .inspect_err(|err| error!("{err}"))
-    }
-
-    pub async fn add_playlist_tracks(
-        &self,
-        id: &str,
-        body: &MusicPlaylistTracksRequestDto,
-    ) -> Result<Option<Rc<MusicPlaylistDetailDto>>, Error> {
-        let url = self.path(&format!("playlists/{}/tracks", encode_path_segment(id)));
-        request_post::<&MusicPlaylistTracksRequestDto, Rc<MusicPlaylistDetailDto>>(&url, body, None, None)
+        body: &MusicPlaylistOpsRequestDto,
+    ) -> Result<Option<MusicPlaylistDto>, Error> {
+        let url = self.path(&format!("playlists/{}/ops", encode_path_segment(id)));
+        request_post::<&MusicPlaylistOpsRequestDto, MusicPlaylistDto>(&url, body, None, None)
             .await
             .inspect_err(|err| error!("{err}"))
     }

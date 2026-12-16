@@ -8,7 +8,6 @@ use super::{
 };
 use crate::{
     app::components::{AppIcon, IconButton, TextButton},
-    hooks::use_service_context,
     i18n::use_translation,
     services::cover_url_with_size,
 };
@@ -154,7 +153,7 @@ pub fn TrackGrid(props: &TrackGridProps) -> Html {
     // One star owner for every tile of the grid (or the page
     // owner when given): the same track shows and blocks
     // consistently in each tile menu.
-    let (own_overrides, own_apply) = use_star_overrides();
+    let (own_overrides, own_apply, _own_live) = use_star_overrides();
     let overrides = props.overrides.clone().unwrap_or_else(|| own_overrides.clone());
     let on_overrides = props.on_overrides.clone().unwrap_or_else(|| own_apply.clone());
     // A shared page owner reconciles at its fetch completions.
@@ -243,7 +242,6 @@ pub struct AlbumCardProps {
 
 #[component]
 pub fn AlbumCard(props: &AlbumCardProps) -> Html {
-    let services = use_service_context();
     let translate = use_translation();
     let engine = use_music_player();
     let album = &props.album;
@@ -254,11 +252,10 @@ pub fn AlbumCard(props: &AlbumCardProps) -> Html {
         Callback::from(move |_: String| on_open_album.emit(target.clone()))
     };
     let play = {
-        let service = Rc::clone(&services.music);
         let engine = engine.clone();
         let album_id = album.id.clone();
         Callback::from(move |_: (String, MouseEvent)| {
-            play_album(service.clone(), engine.clone(), album_id.clone(), false);
+            play_album(engine.clone(), album_id.clone(), false);
         })
     };
     let artist_label = album.artist.clone().unwrap_or_default();

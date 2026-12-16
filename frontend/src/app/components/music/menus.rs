@@ -1,4 +1,4 @@
-use super::model::{shuffled_tracks, StarOverrides};
+use super::model::{playlist_source, queue_source, shuffle_seed_for, StarOverrides, StarOwnerCell};
 use crate::{
     app::components::{
         input::Input, selection_first, CustomDialog, DropDownIconButton, DropDownOption, DropDownSelection, IconButton,
@@ -8,7 +8,9 @@ use crate::{
     i18n::{use_translation, YewI18n},
     services::{STAR_KIND_ALBUM, STAR_KIND_ARTIST, STAR_KIND_TRACK},
 };
-use shared::model::{MusicAlbumDto, MusicArtistDto, MusicTrackDto};
+use shared::model::{
+    MusicAlbumDto, MusicArtistDto, MusicPlaylistOp, MusicPlaylistOpsRequestDto, MusicPlaylistSourceDto, MusicTrackDto,
+};
 use std::{cell::Cell, rc::Rc};
 use yew::{platform::spawn_local, prelude::*};
 
@@ -21,31 +23,38 @@ pub struct StarToggleRequest {
     pub kind: &'static str,
     pub id: String,
     pub server_starred: bool,
-    pub overrides: Rc<StarOverrides>,
 }
 
 /// One star-overrides update against the current overrides:
 /// mutates the live map and reports whether the entry applied.
 pub type StarOverrideUpdate = Rc<dyn Fn(&mut StarOverrides) -> bool>;
 
-/// The shared star-overrides owner of one table or page: the
-/// current map plus the callback that applies an update to the
-/// live map. Every star surface of the owner (star column, row
-/// menu, hero button, cards) uses this pair, so a write started
-/// on one surface blocks the others and a confirmed value shows
-/// on all of them.
+/// The shared star-overrides owner of one table or page: a
+/// render snapshot of the live map, the callback that applies
+/// an update to the live cell, and the cell itself for live
+/// revision reads at fetch dispatch. Every star surface of the
+/// owner (star column, row menu, hero button, cards) writes
+/// through the callback, so a write started on one surface
+/// blocks the others and a confirmed value shows on all of
+/// them. Updates mutate the cell synchronously; the version
+/// bump only publishes the next render snapshot.
 #[hook]
-pub fn use_star_overrides() -> (Rc<StarOverrides>, Callback<StarOverrideUpdate>) {
-    let overrides = use_state(|| Rc::new(StarOverrides::new()));
+pub fn use_star_overrides() -> (Rc<StarOverrides>, Callback<StarOverrideUpdate>, Rc<StarOwnerCell>) {
+    let live = use_state(|| Rc::new(StarOwnerCell::new()));
+    let live_cell = (*live).clone();
+    let version = use_state(|| 0u64);
     let apply = {
-        let overrides = overrides.clone();
+        let live_cell = live_cell.clone();
+        let version = version.clone();
         Callback::from(move |update: StarOverrideUpdate| {
-            let mut next = (**overrides).clone();
-            let _ = update(&mut next);
-            overrides.set(Rc::new(next));
+            if live_cell.apply(update.as_ref()) {
+                version.set(*version + 1);
+            }
         })
     };
-    ((*overrides).clone(), apply)
+    let _ = *version;
+    let snapshot = Rc::new(live_cell.snapshot());
+    (snapshot, apply, live_cell)
 }
 
 /// Reconciles the shared overrides with one freshly accepted DTO
@@ -85,10 +94,10 @@ pub fn reconcile_star_overrides_at(
 /// generation, so a slow older answer cannot overwrite a newer
 /// toggle or drop an unrelated entry.
 pub fn apply_star_toggle(request: StarToggleRequest, apply: impl Fn(StarOverrideUpdate) + 'static) {
-    let StarToggleRequest { service, toastr, translate, kind, id, server_starred, overrides } = request;
-    if overrides.is_pending(&id) {
-        return;
-    }
+    // The snapshot in the request never gates the toggle: it can
+    // still show a settled write as pending. The live update
+    // below decides, and its generation comes back synchronously.
+    let StarToggleRequest { service, toastr, translate, kind, id, server_starred } = request;
     let accepted_generation = Rc::new(Cell::new(0));
     let accepted_value = Rc::new(Cell::new(false));
     {
@@ -149,23 +158,21 @@ pub struct MusicStarButtonProps {
 pub fn MusicStarButton(props: &MusicStarButtonProps) -> Html {
     let services = use_service_context();
     let translate = use_translation();
-    let own_overrides = use_state(|| Rc::new(StarOverrides::new()));
+    let (own_overrides, own_apply, _own_live) = use_star_overrides();
     // Without a shared owner the button reconciles its own map
     // whenever the DTO star value changes to a fresh server value.
     // A shared owner reconciles centrally on its fetch results.
     let shared = props.overrides.is_some();
     {
-        let own_overrides = own_overrides.clone();
+        let own_apply = own_apply.clone();
         use_effect_with((props.id.clone(), props.starred, shared), move |(id, starred, shared)| {
             if !*shared {
-                let mut next = (**own_overrides).clone();
-                next.reconcile_fresh(&[(id.clone(), *starred)]);
-                own_overrides.set(Rc::new(next));
+                reconcile_star_overrides(&own_apply, vec![(id.clone(), *starred)]);
             }
             || ()
         });
     }
-    let overrides = props.overrides.clone().unwrap_or_else(|| (*own_overrides).clone());
+    let overrides = props.overrides.clone().unwrap_or_else(|| own_overrides.clone());
     let effective = overrides.effective(&props.id, props.starred);
     let label = translate.t(if effective { "LABEL.MUSIC_UNSTAR" } else { "LABEL.MUSIC_STAR" });
 
@@ -173,15 +180,14 @@ pub fn MusicStarButton(props: &MusicStarButtonProps) -> Html {
         let service = Rc::clone(&services.music);
         let toastr = Rc::clone(&services.toastr);
         let on_overrides = props.on_overrides.clone();
-        let own_overrides = own_overrides.clone();
-        let overrides = overrides.clone();
+        let own_apply = own_apply.clone();
         let kind = props.kind;
         let id = props.id.clone();
         let starred = props.starred;
         let translate = translate.clone();
         Callback::from(move |_: (String, MouseEvent)| {
             let apply_overrides = on_overrides.clone();
-            let apply_own = own_overrides.clone();
+            let apply_own = own_apply.clone();
             apply_star_toggle(
                 StarToggleRequest {
                     service: service.clone(),
@@ -190,15 +196,12 @@ pub fn MusicStarButton(props: &MusicStarButtonProps) -> Html {
                     kind,
                     id: id.clone(),
                     server_starred: starred,
-                    overrides: overrides.clone(),
                 },
                 move |update| {
                     if let Some(callback) = &apply_overrides {
                         callback.emit(update);
                     } else {
-                        let mut next = (**apply_own).clone();
-                        let _ = update(&mut next);
-                        apply_own.set(Rc::new(next));
+                        apply_own.emit(update);
                     }
                 },
             );
@@ -230,7 +233,7 @@ pub struct TrackMenuButtonProps {
     #[prop_or_default]
     pub on_open_artist: Option<Callback<(String, String)>>,
     #[prop_or_default]
-    pub on_remove: Option<Callback<MusicTrackDto>>,
+    pub on_remove: Option<Callback<(MusicTrackDto, usize)>>,
     /// Shared star owner of the enclosing table or page. Without
     /// one the menu keeps its own star state.
     #[prop_or_default]
@@ -244,22 +247,20 @@ pub fn TrackMenuButton(props: &TrackMenuButtonProps) -> Html {
     let services = use_service_context();
     let translate = use_translation();
     let engine = super::player::provider::use_music_player();
-    let own_overrides = use_state(|| Rc::new(StarOverrides::new()));
+    let (own_overrides, own_apply, _own_live) = use_star_overrides();
     let shared = props.overrides.is_some();
     {
-        let own_overrides = own_overrides.clone();
+        let own_apply = own_apply.clone();
         let track_id = props.track.id.clone();
         let starred = props.track.starred;
         use_effect_with((track_id, starred, shared), move |(id, starred, shared)| {
             if !*shared {
-                let mut next = (**own_overrides).clone();
-                next.reconcile_fresh(&[(id.clone(), *starred)]);
-                own_overrides.set(Rc::new(next));
+                reconcile_star_overrides(&own_apply, vec![(id.clone(), *starred)]);
             }
             || ()
         });
     }
-    let overrides = props.overrides.clone().unwrap_or_else(|| (*own_overrides).clone());
+    let overrides = props.overrides.clone().unwrap_or_else(|| own_overrides.clone());
     let track = &props.track;
     let effective_starred = overrides.effective(&track.id, track.starred);
 
@@ -296,9 +297,8 @@ pub fn TrackMenuButton(props: &TrackMenuButtonProps) -> Html {
         let on_remove = props.on_remove.clone();
         let service = Rc::clone(&services.music);
         let toastr = Rc::clone(&services.toastr);
-        let own_overrides = own_overrides.clone();
+        let own_apply = own_apply.clone();
         let on_overrides = props.on_overrides.clone();
-        let overrides = overrides.clone();
         let translate = translate.clone();
         Callback::from(move |(_, selection): (String, DropDownSelection)| {
             let track = track.clone();
@@ -315,7 +315,7 @@ pub fn TrackMenuButton(props: &TrackMenuButtonProps) -> Html {
                 Some("add_playlist") => on_add_to_playlist.emit(track),
                 Some("star") => {
                     let apply_shared = on_overrides.clone();
-                    let apply_own = own_overrides.clone();
+                    let apply_own = own_apply.clone();
                     apply_star_toggle(
                         StarToggleRequest {
                             service: service.clone(),
@@ -324,15 +324,12 @@ pub fn TrackMenuButton(props: &TrackMenuButtonProps) -> Html {
                             kind: STAR_KIND_TRACK,
                             id: track.id.clone(),
                             server_starred: track.starred,
-                            overrides: overrides.clone(),
                         },
                         move |update| {
                             if let Some(callback) = &apply_shared {
                                 callback.emit(update);
                             } else {
-                                let mut next = (**apply_own).clone();
-                                let _ = update(&mut next);
-                                apply_own.set(Rc::new(next));
+                                apply_own.emit(update);
                             }
                         },
                     );
@@ -349,7 +346,7 @@ pub fn TrackMenuButton(props: &TrackMenuButtonProps) -> Html {
                 }
                 Some("remove") => {
                     if let Some(callback) = &on_remove {
-                        callback.emit(track);
+                        callback.emit((track, play_index));
                     }
                 }
                 _ => {}
@@ -368,64 +365,28 @@ pub fn TrackMenuButton(props: &TrackMenuButtonProps) -> Html {
     }
 }
 
-/// Plays a whole album or top-track list right away, optionally shuffled.
-pub fn play_list(engine: &Rc<super::player::engine::MusicPlayerEngine>, tracks: Vec<MusicTrackDto>, shuffle: bool) {
-    play_list_if_current(engine, None, tracks, shuffle);
+/// Plays one server-side source (a playlist, album, artist or
+/// genre), optionally shuffled with a fresh seed. The server
+/// expands the visible tracks capped at the queue limit, so
+/// the browser sends no track list for the play.
+pub fn play_source(engine: &Rc<super::player::engine::MusicPlayerEngine>, kind: &str, id: &str, shuffle: bool) {
+    let seed = shuffle_seed_for(shuffle, js_sys::Date::now() as u64);
+    engine.play_source(queue_source(kind, id, None, seed));
 }
 
-/// Plays a fetched list only while its play intent is still the
-/// latest one, so a slow detail answer cannot replace a queue the
-/// user has since chosen. A `None` intent plays unconditionally.
-pub fn play_list_if_current(
-    engine: &Rc<super::player::engine::MusicPlayerEngine>,
-    intent: Option<u64>,
-    tracks: Vec<MusicTrackDto>,
-    shuffle: bool,
-) -> bool {
-    if tracks.is_empty() {
-        return false;
-    }
-    let queue = if shuffle {
-        let seed = js_sys::Date::now() as u64;
-        shuffled_tracks(&tracks, seed)
-    } else {
-        tracks
-    };
-    match intent {
-        Some(intent) => engine.play_now_if_current(intent, queue, 0),
-        None => engine.play_now(queue, 0),
-    }
+/// Appends one server-side source at the queue end.
+pub fn append_source(engine: &Rc<super::player::engine::MusicPlayerEngine>, kind: &str, id: &str) {
+    engine.append_source(queue_source(kind, id, None, None));
 }
 
-/// Loads an album and plays it, optionally shuffled. The play
-/// intent is taken at click time, before the detail request runs.
-pub fn play_album(
-    service: Rc<crate::services::MusicService>,
-    engine: Rc<super::player::engine::MusicPlayerEngine>,
-    album_id: String,
-    shuffle: bool,
-) {
-    let intent = engine.begin_play_intent();
-    spawn_local(async move {
-        if let Ok(Some(detail)) = service.get_album(&album_id).await {
-            play_list_if_current(&engine, Some(intent), detail.tracks.clone(), shuffle);
-        }
-    });
+/// Plays an album right away, optionally shuffled.
+pub fn play_album(engine: Rc<super::player::engine::MusicPlayerEngine>, album_id: String, shuffle: bool) {
+    play_source(&engine, "album", &album_id, shuffle);
 }
 
-/// Loads an artist and plays its top tracks, optionally shuffled.
-pub fn play_artist(
-    service: Rc<crate::services::MusicService>,
-    engine: Rc<super::player::engine::MusicPlayerEngine>,
-    artist_id: String,
-    shuffle: bool,
-) {
-    let intent = engine.begin_play_intent();
-    spawn_local(async move {
-        if let Ok(Some(detail)) = service.get_artist(&artist_id, 0, 10).await {
-            play_list_if_current(&engine, Some(intent), detail.top_tracks.clone(), shuffle);
-        }
-    });
+/// Plays an artist top tracks right away, optionally shuffled.
+pub fn play_artist(engine: Rc<super::player::engine::MusicPlayerEngine>, artist_id: String, shuffle: bool) {
+    play_source(&engine, "artist", &artist_id, shuffle);
 }
 
 /// The drop-down of an album card: play, shuffle, star, and the
@@ -448,28 +409,29 @@ pub fn AlbumMenuButton(props: &AlbumMenuButtonProps) -> Html {
     let services = use_service_context();
     let translate = use_translation();
     let engine = super::player::provider::use_music_player();
-    let own_overrides = use_state(|| Rc::new(StarOverrides::new()));
+    let (own_overrides, own_apply, _own_live) = use_star_overrides();
     let shared = props.overrides.is_some();
     {
-        let own_overrides = own_overrides.clone();
+        let own_apply = own_apply.clone();
         let album_id = props.album.id.clone();
         let starred = props.album.starred;
         use_effect_with((album_id, starred, shared), move |(id, starred, shared)| {
             if !*shared {
-                let mut next = (**own_overrides).clone();
-                next.reconcile_fresh(&[(id.clone(), *starred)]);
-                own_overrides.set(Rc::new(next));
+                reconcile_star_overrides(&own_apply, vec![(id.clone(), *starred)]);
             }
             || ()
         });
     }
-    let overrides = props.overrides.clone().unwrap_or_else(|| (*own_overrides).clone());
+    let overrides = props.overrides.clone().unwrap_or_else(|| own_overrides.clone());
     let album = &props.album;
     let effective_starred = overrides.effective(&album.id, album.starred);
+    let show_add = use_state(|| false);
 
     let mut options: Vec<DropDownOption> = vec![
         DropDownOption::new("play", html! { translate.t("LABEL.MUSIC_PLAY") }, false),
         DropDownOption::new("shuffle", html! { translate.t("LABEL.MUSIC_SHUFFLE") }, false),
+        DropDownOption::new("add_queue", html! { translate.t("LABEL.MUSIC_ADD_TO_QUEUE") }, false),
+        DropDownOption::new("add_playlist", html! { translate.t("LABEL.MUSIC_BROWSE_ADD_TO_PLAYLIST") }, false),
         DropDownOption::new(
             "star",
             html! { translate.t(if effective_starred { "LABEL.MUSIC_UNSTAR" } else { "LABEL.MUSIC_STAR" }) },
@@ -490,16 +452,18 @@ pub fn AlbumMenuButton(props: &AlbumMenuButtonProps) -> Html {
         let album_artist_name = album.artist.clone().unwrap_or_default();
         let starred = album.starred;
         let on_open_artist = props.on_open_artist.clone();
-        let own_overrides = own_overrides.clone();
+        let own_apply = own_apply.clone();
         let on_overrides = props.on_overrides.clone();
-        let overrides = overrides.clone();
         let translate = translate.clone();
+        let show_add = show_add.clone();
         Callback::from(move |(_, selection): (String, DropDownSelection)| match selection_first(&selection) {
-            Some("play") => play_album(service.clone(), engine.clone(), album_id.clone(), false),
-            Some("shuffle") => play_album(service.clone(), engine.clone(), album_id.clone(), true),
+            Some("play") => play_album(engine.clone(), album_id.clone(), false),
+            Some("shuffle") => play_album(engine.clone(), album_id.clone(), true),
+            Some("add_queue") => append_source(&engine, "album", &album_id),
+            Some("add_playlist") => show_add.set(true),
             Some("star") => {
                 let apply_shared = on_overrides.clone();
-                let apply_own = own_overrides.clone();
+                let apply_own = own_apply.clone();
                 apply_star_toggle(
                     StarToggleRequest {
                         service: service.clone(),
@@ -508,15 +472,12 @@ pub fn AlbumMenuButton(props: &AlbumMenuButtonProps) -> Html {
                         kind: STAR_KIND_ALBUM,
                         id: album_id.clone(),
                         server_starred: starred,
-                        overrides: overrides.clone(),
                     },
                     move |update| {
                         if let Some(callback) = &apply_shared {
                             callback.emit(update);
                         } else {
-                            let mut next = (**apply_own).clone();
-                            let _ = update(&mut next);
-                            apply_own.set(Rc::new(next));
+                            apply_own.emit(update);
                         }
                     },
                 );
@@ -530,14 +491,31 @@ pub fn AlbumMenuButton(props: &AlbumMenuButtonProps) -> Html {
         })
     };
 
+    let close_add = {
+        let show_add = show_add.clone();
+        Callback::from(move |()| show_add.set(false))
+    };
+    let add_dialog = if *show_add {
+        html! {
+            <AddToPlaylistDialog
+                target={AddToPlaylistTarget::Source(playlist_source("album", &album.id), album.name.clone())}
+                on_close={close_add}
+            />
+        }
+    } else {
+        html! {}
+    };
     html! {
-        <DropDownIconButton
-            name={format!("album-menu-{}", album.id)}
-            icon="Popup"
-            aria_label={Some(translate.t("LABEL.MUSIC_BROWSE_ACTIONS"))}
-            options={options}
-            on_select={on_select}
-        />
+        <>
+            <DropDownIconButton
+                name={format!("album-menu-{}", album.id)}
+                icon="Popup"
+                aria_label={Some(translate.t("LABEL.MUSIC_BROWSE_ACTIONS"))}
+                options={options}
+                on_select={on_select}
+            />
+            { add_dialog }
+        </>
     }
 }
 
@@ -560,27 +538,28 @@ pub fn ArtistMenuButton(props: &ArtistMenuButtonProps) -> Html {
     let services = use_service_context();
     let translate = use_translation();
     let engine = super::player::provider::use_music_player();
-    let own_overrides = use_state(|| Rc::new(StarOverrides::new()));
+    let (own_overrides, own_apply, _own_live) = use_star_overrides();
     let shared = props.overrides.is_some();
     {
-        let own_overrides = own_overrides.clone();
+        let own_apply = own_apply.clone();
         let artist_id = props.artist.id.clone();
         let starred = props.artist.starred;
         use_effect_with((artist_id, starred, shared), move |(id, starred, shared)| {
             if !*shared {
-                let mut next = (**own_overrides).clone();
-                next.reconcile_fresh(&[(id.clone(), *starred)]);
-                own_overrides.set(Rc::new(next));
+                reconcile_star_overrides(&own_apply, vec![(id.clone(), *starred)]);
             }
             || ()
         });
     }
-    let overrides = props.overrides.clone().unwrap_or_else(|| (*own_overrides).clone());
+    let overrides = props.overrides.clone().unwrap_or_else(|| own_overrides.clone());
     let artist = &props.artist;
     let effective_starred = overrides.effective(&artist.id, artist.starred);
+    let show_add = use_state(|| false);
 
     let options = Rc::new(vec![
         DropDownOption::new("play", html! { translate.t("LABEL.MUSIC_PLAY") }, false),
+        DropDownOption::new("add_queue", html! { translate.t("LABEL.MUSIC_ADD_TO_QUEUE") }, false),
+        DropDownOption::new("add_playlist", html! { translate.t("LABEL.MUSIC_BROWSE_ADD_TO_PLAYLIST") }, false),
         DropDownOption::new(
             "star",
             html! { translate.t(if effective_starred { "LABEL.MUSIC_UNSTAR" } else { "LABEL.MUSIC_STAR" }) },
@@ -597,15 +576,17 @@ pub fn ArtistMenuButton(props: &ArtistMenuButtonProps) -> Html {
         let artist_name = artist.name.clone();
         let starred = artist.starred;
         let on_open_artist = props.on_open_artist.clone();
-        let own_overrides = own_overrides.clone();
+        let own_apply = own_apply.clone();
         let on_overrides = props.on_overrides.clone();
-        let overrides = overrides.clone();
         let translate = translate.clone();
+        let show_add = show_add.clone();
         Callback::from(move |(_, selection): (String, DropDownSelection)| match selection_first(&selection) {
-            Some("play") => play_artist(service.clone(), engine.clone(), artist_id.clone(), false),
+            Some("play") => play_artist(engine.clone(), artist_id.clone(), false),
+            Some("add_queue") => append_source(&engine, "artist", &artist_id),
+            Some("add_playlist") => show_add.set(true),
             Some("star") => {
                 let apply_shared = on_overrides.clone();
-                let apply_own = own_overrides.clone();
+                let apply_own = own_apply.clone();
                 apply_star_toggle(
                     StarToggleRequest {
                         service: service.clone(),
@@ -614,15 +595,12 @@ pub fn ArtistMenuButton(props: &ArtistMenuButtonProps) -> Html {
                         kind: STAR_KIND_ARTIST,
                         id: artist_id.clone(),
                         server_starred: starred,
-                        overrides: overrides.clone(),
                     },
                     move |update| {
                         if let Some(callback) = &apply_shared {
                             callback.emit(update);
                         } else {
-                            let mut next = (**apply_own).clone();
-                            let _ = update(&mut next);
-                            apply_own.set(Rc::new(next));
+                            apply_own.emit(update);
                         }
                     },
                 );
@@ -632,24 +610,62 @@ pub fn ArtistMenuButton(props: &ArtistMenuButtonProps) -> Html {
         })
     };
 
+    let close_add = {
+        let show_add = show_add.clone();
+        Callback::from(move |()| show_add.set(false))
+    };
+    let add_dialog = if *show_add {
+        html! {
+            <AddToPlaylistDialog
+                target={AddToPlaylistTarget::Source(playlist_source("artist", &artist.id), artist.name.clone())}
+                on_close={close_add}
+            />
+        }
+    } else {
+        html! {}
+    };
     html! {
-        <DropDownIconButton
-            name={format!("artist-menu-{}", artist.id)}
-            icon="Popup"
-            aria_label={Some(translate.t("LABEL.MUSIC_BROWSE_ACTIONS"))}
-            options={options}
-            on_select={on_select}
-        />
+        <>
+            <DropDownIconButton
+                name={format!("artist-menu-{}", artist.id)}
+                icon="Popup"
+                aria_label={Some(translate.t("LABEL.MUSIC_BROWSE_ACTIONS"))}
+                options={options}
+                on_select={on_select}
+            />
+            { add_dialog }
+        </>
     }
 }
 
-/// Dialog that adds one track to an own playlist or to a new one.
-/// Own playlists come from the paged playlist list filtered by the
-/// signed-in user.
+/// What one add-to-playlist dialog appends: one track the user
+/// picked, or every visible track of one source (an album or
+/// artist) with its display label for the dialog hint.
+#[derive(Debug, Clone, PartialEq)]
+pub enum AddToPlaylistTarget {
+    Track(Box<MusicTrackDto>),
+    Source(MusicPlaylistSourceDto, String),
+}
+
+/// Dialog that adds one track or one whole source to an own
+/// playlist or to a new one. Own playlists come from the paged
+/// playlist list filtered by the signed-in user. A source target
+/// travels as a source descriptor, so the server expands it.
 #[derive(Properties, PartialEq)]
 pub struct AddToPlaylistDialogProps {
-    pub track: MusicTrackDto,
+    pub target: AddToPlaylistTarget,
     pub on_close: Callback<()>,
+}
+
+/// The hint line of the add-to-playlist dialog: the track line
+/// for a track target, the source label for a source target.
+fn dialog_hint(target: &AddToPlaylistTarget) -> String {
+    match target {
+        AddToPlaylistTarget::Track(track) => {
+            format!("{} - {}", track.title, track.artist.as_deref().unwrap_or_default())
+        }
+        AddToPlaylistTarget::Source(_, label) => label.clone(),
+    }
 }
 
 #[component]
@@ -661,7 +677,7 @@ pub fn AddToPlaylistDialog(props: &AddToPlaylistDialogProps) -> Html {
     let new_name = use_state(String::new);
     let busy = use_state(|| false);
     let username = services.auth.get_username();
-    let track = props.track.clone();
+    let target = props.target.clone();
 
     {
         let playlists = playlists.clone();
@@ -693,7 +709,7 @@ pub fn AddToPlaylistDialog(props: &AddToPlaylistDialogProps) -> Html {
         let translate = translate.clone();
         let busy = busy.clone();
         let close = close.clone();
-        let track_id = track.id.clone();
+        let target = target.clone();
         Callback::from(move |playlist_id: String| {
             if *busy {
                 return;
@@ -704,10 +720,14 @@ pub fn AddToPlaylistDialog(props: &AddToPlaylistDialogProps) -> Html {
             let translate = translate.clone();
             let busy = busy.clone();
             let close = close.clone();
-            let track_id = track_id.clone();
+            let target = target.clone();
             spawn_local(async move {
-                let body = shared::model::MusicPlaylistTracksRequestDto { track_ids: vec![track_id] };
-                if service.add_playlist_tracks(&playlist_id, &body).await.is_ok() {
+                let op = match &target {
+                    AddToPlaylistTarget::Track(track) => MusicPlaylistOp::Append { track_ids: vec![track.id.clone()] },
+                    AddToPlaylistTarget::Source(source, _) => MusicPlaylistOp::AppendSource { source: source.clone() },
+                };
+                let body = MusicPlaylistOpsRequestDto { ops: vec![op] };
+                if service.post_playlist_ops(&playlist_id, &body).await.is_ok() {
                     toastr.success(translate.t("LABEL.MUSIC_BROWSE_ADDED_TO_PLAYLIST"));
                     busy.set(false);
                     close.emit(());
@@ -726,7 +746,7 @@ pub fn AddToPlaylistDialog(props: &AddToPlaylistDialogProps) -> Html {
         let translate = translate.clone();
         let busy = busy.clone();
         let close = close.clone();
-        let track_id = track.id.clone();
+        let target = target.clone();
         Callback::from(move |_: String| {
             let name = (*new_name).trim().to_string();
             if name.is_empty() || *busy {
@@ -738,10 +758,25 @@ pub fn AddToPlaylistDialog(props: &AddToPlaylistDialogProps) -> Html {
             let translate = translate.clone();
             let busy = busy.clone();
             let close = close.clone();
-            let track_id = track_id.clone();
+            let target = target.clone();
             spawn_local(async move {
-                let body = shared::model::MusicPlaylistCreateRequestDto { name, track_ids: vec![track_id] };
-                if service.create_playlist(&body).await.is_ok() {
+                let track_ids = match &target {
+                    AddToPlaylistTarget::Track(track) => vec![track.id.clone()],
+                    AddToPlaylistTarget::Source(_, _) => Vec::new(),
+                };
+                let body = shared::model::MusicPlaylistCreateRequestDto { name, track_ids };
+                let created = service.create_playlist(&body).await;
+                let appended = match (&created, &target) {
+                    (Ok(Some(created)), AddToPlaylistTarget::Source(source, _)) => {
+                        let body = MusicPlaylistOpsRequestDto {
+                            ops: vec![MusicPlaylistOp::AppendSource { source: source.clone() }],
+                        };
+                        service.post_playlist_ops(&created.playlist.id, &body).await.is_ok()
+                    }
+                    (Ok(Some(_)), AddToPlaylistTarget::Track(_)) => true,
+                    _ => false,
+                };
+                if appended {
                     toastr.success(translate.t("LABEL.MUSIC_BROWSE_PLAYLIST_CREATED"));
                     busy.set(false);
                     close.emit(());
@@ -810,7 +845,7 @@ pub fn AddToPlaylistDialog(props: &AddToPlaylistDialogProps) -> Html {
         >
             <h2>{ translate.t("LABEL.MUSIC_BROWSE_ADD_TO_PLAYLIST") }</h2>
             <div class="tp__music-tab__dialog-body">
-                <p class="tp__music-tab__dialog-hint">{ format!("{} - {}", track.title, track.artist.as_deref().unwrap_or_default()) }</p>
+                <p class="tp__music-tab__dialog-hint">{ dialog_hint(&target) }</p>
                 { list }
                 <div class="tp__music-tab__dialog-new">
                     <Input

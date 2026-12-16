@@ -39,14 +39,14 @@ pub fn SearchPage(props: &SearchPageProps) -> Html {
     let guard = use_mut_ref(SearchGuard::new);
     // One star owner for every hit section. Each accepted search
     // response reconciles its own items at fetch completion.
-    let (star_overrides, on_star_overrides) = use_star_overrides();
+    let (star_overrides, on_star_overrides, star_live) = use_star_overrides();
 
     {
         let guard = guard.clone();
         let results = results.clone();
         let searching = searching.clone();
         let service = Rc::clone(&services.music);
-        let star_overrides = star_overrides.clone();
+        let star_live = star_live.clone();
         let on_star_overrides = on_star_overrides.clone();
         let query_value = (*query).clone();
         use_effect_with(query_value.clone(), move |query_value| {
@@ -63,7 +63,7 @@ pub fn SearchPage(props: &SearchPageProps) -> Html {
             let guard = guard.clone();
             let results = results.clone();
             let searching = searching.clone();
-            let star_overrides = star_overrides.clone();
+            let star_live = star_live.clone();
             let on_star_overrides = on_star_overrides.clone();
             let timeout = Timeout::new(SEARCH_DEBOUNCE_MS, move || {
                 let service = service.clone();
@@ -71,7 +71,10 @@ pub fn SearchPage(props: &SearchPageProps) -> Html {
                 let results = results.clone();
                 let searching = searching.clone();
                 let on_star_overrides = on_star_overrides.clone();
-                let fetch_revision = star_overrides.write_revision();
+                // The revision reads the live owner at dispatch,
+                // after the debounce, not the snapshot from when
+                // this effect ran.
+                let fetch_revision = star_live.write_revision();
                 let query_value = query_value.clone();
                 spawn_local(async move {
                     let fetched = service.search(&query_value, 0, SEARCH_LIMIT).await;

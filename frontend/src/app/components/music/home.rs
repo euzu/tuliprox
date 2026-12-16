@@ -32,18 +32,18 @@ pub fn HomePage(props: &HomePageProps) -> Html {
     let retry = use_state(|| 0u32);
     // One star owner for every shelf of the page. Each accepted
     // home response reconciles its own items at fetch completion.
-    let (star_overrides, on_star_overrides) = use_star_overrides();
+    let (star_overrides, on_star_overrides, star_live) = use_star_overrides();
 
     {
         let home = home.clone();
         let failed = failed.clone();
         let music = Rc::clone(&services.music);
-        let star_overrides = star_overrides.clone();
+        let star_live = star_live.clone();
         let on_star_overrides = on_star_overrides.clone();
         use_effect_with(*retry, move |_| {
             home.set(None);
             failed.set(false);
-            let fetch_revision = star_overrides.write_revision();
+            let fetch_revision = star_live.write_revision();
             let music = music.clone();
             let home = home.clone();
             let failed = failed.clone();

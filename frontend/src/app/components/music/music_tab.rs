@@ -2,7 +2,7 @@ use super::{
     detail::{AlbumPage, ArtistPage, GenrePage, PlaylistPage},
     home::HomePage,
     library::{AlbumsPage, ArtistsPage, GenresPage, PlaylistsPage, SongsPage},
-    menus::AddToPlaylistDialog,
+    menus::{AddToPlaylistDialog, AddToPlaylistTarget},
     model::{BackAction, HistoryBookkeeper, MusicRoute, MusicSection, RouteEntry, RouteStack},
     player::provider::{use_music_player_context, MusicNavCallbacks},
     search::SearchPage,
@@ -289,7 +289,7 @@ pub fn MusicTab() -> Html {
             let add_track = add_track.clone();
             html! {
                 <AddToPlaylistDialog
-                    track={track.clone()}
+                    target={AddToPlaylistTarget::Track(Box::new(track.clone()))}
                     on_close={Callback::from(move |()| add_track.set(None))}
                 />
             }

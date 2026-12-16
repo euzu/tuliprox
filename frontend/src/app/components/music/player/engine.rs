@@ -2,7 +2,7 @@ use super::{
     super::model::SearchGuard,
     queue::{
         format_track_time, resolve_edit, should_scrobble, HeardTracker, MusicQueue, PendingEdit, PositionSave,
-        PositionSyncDebouncer, RestoreGuard, SeekCoalescer, WindowFetch, PRELOAD_REMAINING_SECS,
+        PositionSyncDebouncer, RestoreGuard, SeekCoalescer, WindowFetch, MAX_QUEUE_ENTRIES, PRELOAD_REMAINING_SECS,
         QUEUE_SYNC_DEBOUNCE_MS, QUEUE_WINDOW_PAGE, SEEK_COALESCE_MS,
     },
 };
@@ -15,7 +15,8 @@ use gloo_timers::{
 };
 use log::warn;
 use shared::model::{
-    MusicQueueOpsRequestDto, MusicQueuePageDto, MusicQueuePositionRequestDto, MusicScrobbleRequestDto, MusicTrackDto,
+    MusicQueueOpsRequestDto, MusicQueuePageDto, MusicQueuePositionRequestDto, MusicQueueSourceDto,
+    MusicScrobbleRequestDto, MusicTrackDto,
 };
 use std::{
     cell::RefCell,
@@ -504,6 +505,40 @@ impl MusicPlayerEngine {
         self.play_now(tracks, start_index)
     }
 
+    /// Plays one server-side source (a playlist, album, artist
+    /// or genre). The server expands the visible tracks capped
+    /// at the queue limit, so no track list travels to the
+    /// queue. The confirm refetches the page around the new
+    /// current entry, which then starts while this selection is
+    /// still the latest play intent.
+    pub fn play_source(&self, source: MusicQueueSourceDto) {
+        let intent = self.begin_play_intent();
+        self.state.borrow_mut().queue.push_edit(PendingEdit::PlaySource { source, intent });
+        self.kick_ops();
+    }
+
+    /// Appends one server-side source at the queue end. The
+    /// server caps the expansion at the room the queue leaves
+    /// under its limit. Returns false at the limit, leaving the
+    /// queue unchanged.
+    pub fn append_source(&self, source: MusicQueueSourceDto) -> bool {
+        let accepted = {
+            let mut state = self.state.borrow_mut();
+            if state.queue.total() >= MAX_QUEUE_ENTRIES {
+                false
+            } else {
+                state.queue.push_edit(PendingEdit::AppendSource { source });
+                true
+            }
+        };
+        if !accepted {
+            self.flag_queue_limit();
+            return false;
+        }
+        self.kick_ops();
+        true
+    }
+
     /// Plays on an audio element and routes a rejected `play()`
     /// promise back. A rejection of a retired generation leaves
     /// the newer playback alone.
@@ -666,7 +701,14 @@ impl MusicPlayerEngine {
             _ => None,
         };
         let created_keys = edit.created_local_keys().to_vec();
-        let refetch_after = matches!(edit, PendingEdit::RemoveAfter { .. } | PendingEdit::ShuffleAfter { .. });
+        let refetch_after = matches!(
+            edit,
+            PendingEdit::RemoveAfter { .. } | PendingEdit::ShuffleAfter { .. } | PendingEdit::AppendSource { .. }
+        );
+        let source_play_intent = match &edit {
+            PendingEdit::PlaySource { intent, .. } => Some(*intent),
+            _ => None,
+        };
         let body = MusicQueueOpsRequestDto { revision, ops: vec![op] };
         let service = self.service.clone();
         let engine = self.clone();
@@ -692,6 +734,11 @@ impl MusicPlayerEngine {
                         && engine.state.borrow().ops_pending.is_empty()
                     {
                         engine.refetch_around_current();
+                    }
+                    if let Some(intent) = source_play_intent {
+                        if !engine.state.borrow().ops_in_flight && engine.state.borrow().ops_pending.is_empty() {
+                            engine.refetch_after_source_play(intent);
+                        }
                     }
                 }
                 Either::Left((Ok(None), _)) => {
@@ -720,6 +767,13 @@ impl MusicPlayerEngine {
                         engine.send_next_op();
                     } else {
                         engine.refetch_around_current();
+                    }
+                    // The timed-out source play may have landed;
+                    // the refetch shows the queue it left behind.
+                    if let Some(intent) = source_play_intent {
+                        if !engine.state.borrow().ops_in_flight && engine.state.borrow().ops_pending.is_empty() {
+                            engine.refetch_after_source_play(intent);
+                        }
                     }
                 }
             }
@@ -787,6 +841,53 @@ impl MusicPlayerEngine {
                 engine.load_current_track(was_playing, (position_secs > 0.0).then_some(position_secs));
             }
             engine.maybe_prefetch_edge();
+        });
+    }
+
+    /// Refetches the page around the current entry after a
+    /// source play landed and starts the new current track
+    /// while its play intent is still the latest selection.
+    fn refetch_after_source_play(&self, intent: u64) {
+        if self.state.borrow().window_fetch_in_flight {
+            return;
+        }
+        self.state.borrow_mut().window_fetch_in_flight = true;
+        let service = self.service.clone();
+        let engine = self.clone();
+        spawn_local(async move {
+            let fetched = fetch_queue_page(&service, 0, true).await;
+            let page = match fetched {
+                Ok(page) => page,
+                Err(err) => {
+                    warn!("music queue source refetch failed: {err}");
+                    engine.state.borrow_mut().window_fetch_in_flight = false;
+                    return;
+                }
+            };
+            let current = {
+                let mut state = engine.state.borrow_mut();
+                state.window_fetch_in_flight = false;
+                state.queue.merge_page(&page);
+                state.queue.set_shuffle(false);
+                Self::touch_queue_locked(&mut state);
+                Self::current_track_locked(&state).map(|track| track.id)
+            };
+            engine.notify(PlayerEvent::Queue);
+            if engine.retry_pending_advance() {
+                return;
+            }
+            if current.is_some() && engine.is_current_play_intent(intent) {
+                {
+                    let mut state = engine.state.borrow_mut();
+                    state.position_secs = 0.0;
+                    Self::reset_track_flags_locked(&mut state);
+                    state.position_secs = 0.0;
+                    state.last_position_save_secs = 0.0;
+                }
+                engine.notify(PlayerEvent::Track);
+                engine.load_current_track(true, None);
+                engine.maybe_prefetch_edge();
+            }
         });
     }
 

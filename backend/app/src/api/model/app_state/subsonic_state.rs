@@ -186,7 +186,7 @@ fn orders_for_insert(entries: &[QueueEntryData], at: usize, count: usize) -> Opt
 
 /// Fisher-Yates shuffle driven by one linear generator. The
 /// seed keeps shuffles of the same segment reproducible.
-fn seeded_shuffle<T>(items: &mut [T], seed: u64) {
+pub(crate) fn seeded_shuffle<T>(items: &mut [T], seed: u64) {
     let mut state = if seed == 0 { 0x9e37_79b9_7f4a_7c15 } else { seed };
     for index in (1..items.len()).rev() {
         state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
@@ -461,6 +461,16 @@ pub struct UserStateData {
     /// only when the attempt it was bound to still equals this value.
     #[serde(default)]
     pub lastfm_auth_attempt: u64,
+    /// Generation of the current `ListenBrainz` connection. Every
+    /// token change grows it, so a queued scrobble can tell the
+    /// connection it was queued for from a replacement.
+    #[serde(default)]
+    pub listenbrainz_connection_id: u64,
+    /// Generation of the current `Last.fm` connection. Every session
+    /// install, disconnect and clearing grows it, for the same
+    /// reason as the `ListenBrainz` generation.
+    #[serde(default)]
+    pub lastfm_connection_id: u64,
     /// Counted plays, oldest first, capped at `MAX_RECENT_PLAYS`.
     /// Each entry serializes as a compact `[track_id, played_at_ms]`
     /// array.
@@ -483,6 +493,16 @@ pub struct UserStateData {
 }
 
 impl UserStateData {
+    /// Marks the next `ListenBrainz` connection generation.
+    pub fn bump_listenbrainz_connection(&mut self) {
+        self.listenbrainz_connection_id = self.listenbrainz_connection_id.saturating_add(1);
+    }
+
+    /// Marks the next `Last.fm` connection generation.
+    pub fn bump_lastfm_connection(&mut self) {
+        self.lastfm_connection_id = self.lastfm_connection_id.saturating_add(1);
+    }
+
     /// Append one counted play, keep the history ordered by play
     /// time, and drop the oldest entries past the cap. Each play
     /// takes the next per-user sequence, which stays with the play
@@ -532,6 +552,8 @@ impl fmt::Debug for UserStateData {
             .field("listenbrainz_token", &self.listenbrainz_token.as_ref().map(|_| "<redacted>"))
             .field("lastfm", &self.lastfm)
             .field("lastfm_auth_attempt", &self.lastfm_auth_attempt)
+            .field("listenbrainz_connection_id", &self.listenbrainz_connection_id)
+            .field("lastfm_connection_id", &self.lastfm_connection_id)
             .field("recent_plays", &self.recent_plays)
             .field("next_playlist_order", &self.next_playlist_order)
             .field("next_play_seq", &self.next_play_seq)
@@ -596,6 +618,13 @@ struct MetaRecord {
     /// queue content change; position writes leave it alone.
     #[serde(default)]
     queue_revision: u64,
+    /// Scrobble connection generations, appended last. They grow
+    /// whenever the matching credential changes, so queued jobs
+    /// can drop instead of sending under a replacement credential.
+    #[serde(default)]
+    listenbrainz_connection_id: u64,
+    #[serde(default)]
+    lastfm_connection_id: u64,
 }
 
 /// One queue entry as stored: the stable entry id and the track
@@ -716,6 +745,17 @@ pub trait ScrobbleHook: Send + Sync {
     fn on_scrobble(&self, event: &ScrobbleEvent);
 }
 
+/// The scrobble connection state of one loaded user state: which
+/// providers hold a credential, and the generation of each
+/// connection. Credentials themselves never leave the store here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ScrobbleConnections {
+    pub listenbrainz_connected: bool,
+    pub listenbrainz_connection_id: u64,
+    pub lastfm_connected: bool,
+    pub lastfm_connection_id: u64,
+}
+
 /// One now playing entry. In memory only, never persisted.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NowPlayingEntry {
@@ -749,6 +789,8 @@ pub enum UserStateError {
     /// same client already passed. The stored queue stays as the
     /// newer save left it.
     Superseded,
+    /// A visible playlist position outside the visible entries.
+    InvalidPosition,
 }
 
 impl UserStateError {
@@ -763,6 +805,7 @@ impl fmt::Display for UserStateError {
             Self::Stale => write!(f, "stale authorization attempt"),
             Self::Retired => write!(f, "user state key is not configured"),
             Self::Superseded => write!(f, "queue save superseded by a newer save"),
+            Self::InvalidPosition => write!(f, "invalid position"),
         }
     }
 }
@@ -1318,6 +1361,28 @@ impl SubsonicUserState {
         if let Some(hook) = hook {
             hook.on_scrobble(event);
         }
+    }
+
+    /// The scrobble connections of one key for its captured
+    /// incarnation, read synchronously from the loaded cache. The
+    /// scrobble hook runs outside async code, so an unloaded,
+    /// retired or recreated state answers `None` and the caller
+    /// drops the event instead of queueing it.
+    pub fn scrobble_connections(&self, key: &str, epoch: u64) -> Option<ScrobbleConnections> {
+        let entry = lock(&self.users).get(key).cloned()?;
+        if entry.retired.load(Ordering::SeqCst) || !entry.loaded.load(Ordering::SeqCst) {
+            return None;
+        }
+        if !self.is_configured(key) || self.epoch(key) != epoch {
+            return None;
+        }
+        let data = lock(&entry.data);
+        Some(ScrobbleConnections {
+            listenbrainz_connected: data.listenbrainz_token.is_some(),
+            listenbrainz_connection_id: data.listenbrainz_connection_id,
+            lastfm_connected: data.lastfm.is_some(),
+            lastfm_connection_id: data.lastfm_connection_id,
+        })
     }
 
     /// The incarnation epoch of one state key. The first sight of a
@@ -2138,6 +2203,8 @@ fn state_records(data: &UserStateData) -> BTreeMap<StateKey, StateRecord> {
         queue_current_entry_id: data.play_queue.current_entry_id,
         queue_next_entry_id: data.play_queue.next_entry_id,
         queue_revision: data.play_queue.revision,
+        listenbrainz_connection_id: data.listenbrainz_connection_id,
+        lastfm_connection_id: data.lastfm_connection_id,
     };
     records.insert((KIND_META, String::new()), StateRecord::Meta(meta));
     for (id, starred_ms) in &data.starred {
@@ -2279,6 +2346,8 @@ fn records_to_data(records: impl Iterator<Item = io::Result<(StateKey, StateReco
                 data.play_queue.revision = meta.queue_revision;
                 data.next_playlist_order = meta.next_playlist_order;
                 data.next_play_seq = meta.next_play_seq;
+                data.listenbrainz_connection_id = meta.listenbrainz_connection_id;
+                data.lastfm_connection_id = meta.lastfm_connection_id;
             }
             (KIND_STAR, StateRecord::Star(starred_ms)) => {
                 data.starred.insert(id, starred_ms);

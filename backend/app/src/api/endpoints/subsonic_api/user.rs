@@ -41,6 +41,7 @@ fn store_error(err: UserStateError) -> SubsonicError {
         UserStateError::Stale | UserStateError::Retired => SubsonicError::not_authorized(),
         UserStateError::Limit(message) => SubsonicError::generic(message),
         UserStateError::Superseded => SubsonicError::conflict(),
+        UserStateError::InvalidPosition => SubsonicError::generic("Invalid position"),
         other @ UserStateError::Io(_) => {
             log::warn!("Subsonic user state failed: {other}");
             SubsonicError::generic("Internal server error")

@@ -31,15 +31,16 @@ use super::subsonic_api::{
 use crate::{
     api::{
         api_utils::{object_array_section, object_header_field, stream_json_or_bin_object_response, ObjectHeaderField},
-        auth_middleware::ApiUserContext,
+        auth_middleware::{can_api_user_access, ApiUserAccess, ApiUserContext},
         endpoints::extract_accept_header::ExtractAcceptHeader,
         model::{
-            ensure_name_len, ensure_playlist_entries, ensure_playlist_room, ensure_queue_entries,
+            ensure_comment_len, ensure_name_len, ensure_playlist_entries, ensure_playlist_room, ensure_queue_entries,
             music_import::{
                 embed_url, parse_embed_page, parse_spotify_link, CatalogTrack, EmbedFetchError, HttpEmbedFetcher,
                 MatchIndex, ParseError, SpotifyEmbedFetcher, SpotifyTrack,
             },
-            AppState, MusicView, PlaylistData, QueueData, UserStateData, UserStateError,
+            seeded_shuffle, AppState, MusicView, PlaylistData, QueueData, UserStateData, UserStateError,
+            MAX_PLAYLIST_ENTRIES, MAX_PLAY_QUEUE_ENTRIES,
         },
     },
     auth::{
@@ -63,11 +64,11 @@ use shared::{
     model::{
         MusicAlbumDetailDto, MusicAlbumDto, MusicArtistDetailDto, MusicArtistDto, MusicErrorDto, MusicGenreDetailDto,
         MusicGenreDto, MusicHomeDto, MusicLyricsDto, MusicLyricsLineDto, MusicPageDto, MusicPlaylistCreateRequestDto,
-        MusicPlaylistDetailDto, MusicPlaylistDto, MusicPlaylistTracksRequestDto, MusicPlaylistUpdateRequestDto,
-        MusicQueueEntryDto, MusicQueueOp, MusicQueueOpsRequestDto, MusicQueueOpsResponseDto,
-        MusicQueuePositionRequestDto, MusicQueuePositionResponseDto, MusicRatingRequestDto, MusicScrobbleRequestDto,
-        MusicSearchDto, MusicSpotifyImportRequestDto, MusicSpotifyImportResponseDto, MusicSpotifyMatchedDto,
-        MusicSpotifyMissingDto, MusicStreamUrlDto, MusicTrackDto,
+        MusicPlaylistDetailDto, MusicPlaylistDto, MusicPlaylistOp, MusicPlaylistOpsRequestDto, MusicQueueEntryDto,
+        MusicQueueOp, MusicQueueOpsRequestDto, MusicQueueOpsResponseDto, MusicQueuePositionRequestDto,
+        MusicQueuePositionResponseDto, MusicRatingRequestDto, MusicScrobbleRequestDto, MusicSearchDto,
+        MusicSpotifyImportRequestDto, MusicSpotifyImportResponseDto, MusicSpotifyMatchedDto, MusicSpotifyMissingDto,
+        MusicStreamUrlDto, MusicTrackDto,
     },
     utils::sanitize_sensitive_info,
 };
@@ -361,6 +362,7 @@ fn store_error_response(err: UserStateError) -> Response {
         UserStateError::NotFound => not_found(),
         UserStateError::Stale | UserStateError::Retired => forbidden(),
         UserStateError::Superseded => error_response(StatusCode::CONFLICT, "queue_superseded"),
+        UserStateError::InvalidPosition => bad_request("invalid_position"),
         UserStateError::Limit(message) => bad_request(&message),
         UserStateError::Io(message) => {
             log::warn!("music user state write failed: {}", sanitize_sensitive_info(&message));
@@ -1081,8 +1083,7 @@ async fn get_playlists(
 }
 
 /// Parses the playlist detail paging: `offset` (default 0) and
-/// `limit` (maximum 500). Without a `limit` the answer carries
-/// every visible track, as it did before paging existed.
+/// `limit` (default 50, maximum 500).
 #[allow(clippy::result_large_err)]
 fn parse_playlist_paging(params: &Params) -> Result<(usize, usize), Response> {
     let offset = match params.get("offset") {
@@ -1097,7 +1098,7 @@ fn parse_playlist_paging(params: &Params) -> Result<(usize, usize), Response> {
             }
             parsed.min(MAX_LIMIT)
         }
-        None => usize::MAX,
+        None => DEFAULT_LIMIT,
     };
     Ok((offset, limit))
 }
@@ -1412,22 +1413,6 @@ fn playlist_detail_dto(
     }
 }
 
-/// The updated playlist as a detail answer, reloaded under the
-/// access incarnation after its commit.
-async fn playlist_detail_response(
-    state: &Arc<AppState>,
-    access: &MusicAccess,
-    ctx: &CoverCtx,
-    username: &str,
-    playlist: PlaylistData,
-    status: StatusCode,
-) -> Response {
-    match load_data(state, access).await {
-        Ok(data) => (status, Json(playlist_detail_dto(access, &data, &playlist, username, ctx))).into_response(),
-        Err(response) => response,
-    }
-}
-
 /// Answers one failed own-playlist commit: another owner means the
 /// caller may not change the playlist (403), no owner means the
 /// playlist does not exist (404).
@@ -1487,144 +1472,196 @@ async fn post_playlist(
     (StatusCode::CREATED, Json(dto)).into_response()
 }
 
-/// The stored entries of one playlist update: the submitted
-/// visible list in its order, with the hidden entries of the
-/// stored list kept behind their nearest surviving visible
-/// predecessor (at the front when none survives). Hidden entries
-/// were never shown, so an update of the visible tracks cannot
-/// remove them by accident.
-fn preserved_playlist_entries(old: &[String], submitted: &[String], is_visible: impl Fn(&str) -> bool) -> Vec<String> {
-    let mut result: Vec<String> = submitted.to_vec();
-    let mut leading = 0_usize;
-    for (position, entry) in old.iter().enumerate() {
-        if is_visible(entry) {
-            continue;
-        }
-        let mut insert_at = leading;
-        let mut anchored = false;
-        for anchor_pos in (0..position).rev() {
-            if !is_visible(&old[anchor_pos]) {
-                continue;
-            }
-            let rank = old[..=anchor_pos].iter().filter(|candidate| *candidate == &old[anchor_pos]).count();
-            let mut seen = 0_usize;
-            let mut found_at = None;
-            for (index, candidate) in result.iter().enumerate() {
-                if candidate == &old[anchor_pos] {
-                    seen += 1;
-                    if seen == rank {
-                        found_at = Some(index);
-                        break;
-                    }
-                }
-            }
-            if let Some(index) = found_at {
-                insert_at = index + 1;
-                while insert_at < result.len() && !is_visible(&result[insert_at]) {
-                    insert_at += 1;
-                }
-                anchored = true;
-                break;
-            }
-        }
-        result.insert(insert_at, entry.clone());
-        if !anchored {
-            leading += 1;
-        }
-    }
-    result
+/// Stored indices of the visible entries, in playlist order.
+/// Visible positions in playlist ops count this list; hidden
+/// entries between visible ones keep their stored places.
+fn visible_stored_indices(entries: &[String], view: &MusicView) -> Vec<usize> {
+    entries.iter().enumerate().filter(|(_, track_id)| view.track_visible(track_id)).map(|(index, _)| index).collect()
 }
 
-async fn put_playlist(
+/// Applies one playlist edit to a working copy. The caller
+/// commits the copy only when every edit applied and the entry
+/// limit holds, so a rejected batch changes nothing. Source
+/// appends arrive resolved to track ids; the handler expands
+/// them before this point.
+fn apply_playlist_op(
+    playlist: &mut PlaylistData,
+    op: &MusicPlaylistOp,
+    view: &MusicView,
+) -> Result<(), UserStateError> {
+    match op {
+        MusicPlaylistOp::Rename { name } => {
+            ensure_name_len(name)?;
+            playlist.name.clone_from(name);
+        }
+        MusicPlaylistOp::SetPublic { public } => playlist.public = *public,
+        MusicPlaylistOp::SetComment { comment } => {
+            if let Some(comment) = comment {
+                ensure_comment_len(comment)?;
+            }
+            playlist.comment.clone_from(comment);
+        }
+        MusicPlaylistOp::Append { track_ids } => {
+            if track_ids.iter().any(|track_id| !view.track_visible(track_id)) {
+                return Err(UserStateError::NotFound);
+            }
+            playlist.entries.extend(track_ids.iter().cloned());
+        }
+        MusicPlaylistOp::AppendSource { .. } => return Err(UserStateError::NotFound),
+        MusicPlaylistOp::RemoveAt { positions } => {
+            let visible = visible_stored_indices(&playlist.entries, view);
+            let mut drop: HashSet<usize> = HashSet::with_capacity(positions.len());
+            for position in positions {
+                let stored = visible.get(*position).ok_or(UserStateError::InvalidPosition)?;
+                drop.insert(*stored);
+            }
+            let old = std::mem::take(&mut playlist.entries);
+            playlist.entries = old
+                .into_iter()
+                .enumerate()
+                .filter(|(index, _)| !drop.contains(index))
+                .map(|(_, track_id)| track_id)
+                .collect();
+        }
+        MusicPlaylistOp::Move { from, to } => {
+            let visible = visible_stored_indices(&playlist.entries, view);
+            if *from >= visible.len() || *to >= visible.len() {
+                return Err(UserStateError::InvalidPosition);
+            }
+            if from != to {
+                let entry = playlist.entries.remove(visible[*from]);
+                let remaining = visible_stored_indices(&playlist.entries, view);
+                let insert_at =
+                    if *to < remaining.len() { remaining[*to] } else { remaining.last().map_or(0, |index| index + 1) };
+                playlist.entries.insert(insert_at, entry);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Expands one track source to visible track ids, capped at
+/// `cap` ids in source order. The answer also carries the
+/// visible total before the cap, so a play start index counts
+/// the whole source. An artist source expands to the artist
+/// top-tracks ranking (most played first), like the artist
+/// detail answer. Unknown or invisible sources answer 404.
+#[allow(clippy::result_large_err)]
+async fn expand_source_ids(
+    state: &Arc<AppState>,
+    access: &MusicAccess,
+    data: &UserStateData,
+    source: &str,
+    id: &str,
+    cap: usize,
+) -> Result<(Vec<String>, usize), Response> {
+    let view = &access.view;
+    let index = view.index();
+    let mut ids: Vec<String> = match source {
+        "playlist" => {
+            let entries = match data.playlists.iter().find(|playlist| playlist.id == id) {
+                Some(playlist) => playlist.entries.clone(),
+                None => match playlist_owner(state, id).await {
+                    Some((_, playlist)) if playlist.public => playlist.entries.clone(),
+                    _ => return Err(not_found()),
+                },
+            };
+            entries.into_iter().filter(|track_id| view.track_visible(track_id)).collect()
+        }
+        "album" => {
+            let Some(album) = view.album_by_id(id) else { return Err(not_found()) };
+            album
+                .track_ids
+                .iter()
+                .filter_map(|position| index.tracks().get(*position))
+                .filter(|track| view.track_visible(&track.id))
+                .map(|track| track.id.to_string())
+                .collect()
+        }
+        "artist" => {
+            let Some(artist) = view.artist_by_id(id) else { return Err(not_found()) };
+            let Some(position) = index.artists().iter().position(|candidate| candidate.id == artist.id) else {
+                return Err(not_found());
+            };
+            top_track_indices(view, data, position)
+                .iter()
+                .filter_map(|track_position| index.tracks().get(*track_position))
+                .map(|track| track.id.to_string())
+                .collect()
+        }
+        "genre" => {
+            let wanted = id.trim().to_lowercase();
+            let Some(genre) = view.genres().iter().find(|genre| genre.name.to_lowercase() == wanted) else {
+                return Err(not_found());
+            };
+            let song_indices = view.songs_by_genre(genre.name.as_ref(), cap, 0, None);
+            let capped: Vec<String> = song_indices
+                .iter()
+                .filter_map(|position| index.tracks().get(*position))
+                .filter(|track| view.track_visible(&track.id))
+                .map(|track| track.id.to_string())
+                .collect();
+            return Ok((capped, genre.song_count));
+        }
+        _ => return Err(bad_request("invalid_source")),
+    };
+    let total = ids.len();
+    ids.truncate(cap);
+    Ok((ids, total))
+}
+
+async fn post_playlist_ops(
     State(state): State<Arc<AppState>>,
     api_user: ApiUserContext,
     OriginalUri(uri): OriginalUri,
     Path(id): Path<String>,
-    body: Result<Json<MusicPlaylistUpdateRequestDto>, JsonRejection>,
+    body: Result<Json<MusicPlaylistOpsRequestDto>, JsonRejection>,
 ) -> Response {
     let body = match json_body(body) {
         Ok(body) => body,
         Err(response) => return response,
     };
+    for op in &body.ops {
+        if let MusicPlaylistOp::Rename { name } = op {
+            if name.trim().is_empty() {
+                return bad_request("missing_name");
+            }
+        }
+    }
     let access = match resolve_access(&state, &api_user).await {
         Ok(access) => access,
         Err(response) => return response,
     };
+    let data = match load_data(&state, &access).await {
+        Ok(data) => data,
+        Err(response) => return response,
+    };
+    // Sources expand against this snapshot before any edit
+    // applies, so an unknown or empty source stores nothing.
+    let mut ops: Vec<MusicPlaylistOp> = Vec::with_capacity(body.ops.len());
+    for op in body.ops {
+        match op {
+            MusicPlaylistOp::AppendSource { source } => {
+                let (ids, total) =
+                    match expand_source_ids(&state, &access, &data, &source.source, &source.id, MAX_PLAYLIST_ENTRIES)
+                        .await
+                    {
+                        Ok(expanded) => expanded,
+                        Err(response) => return response,
+                    };
+                if total == 0 {
+                    return not_found();
+                }
+                ops.push(MusicPlaylistOp::Append { track_ids: ids });
+            }
+            other => ops.push(other),
+        }
+    }
     let ctx = CoverCtx::new(&state, &access, &uri);
-    if let Some(name) = &body.name {
-        if let Err(err) = ensure_name_len(name) {
-            return store_error_response(err);
-        }
-    }
-    if let Some(track_ids) = &body.track_ids {
-        if let Err(err) = ensure_playlist_entries(track_ids.len()) {
-            return store_error_response(err);
-        }
-        if track_ids.iter().any(|track_id| !access.view.track_visible(track_id)) {
-            return not_found();
-        }
-    }
-    let rename = body.name.filter(|name| !name.is_empty());
-    let public = body.public;
-    let entries = body.track_ids;
-    let now = now_ms();
-    let playlist_id = id.clone();
     let view = Arc::clone(&access.view);
-    let result = state
-        .subsonic_users
-        .update_if_epoch(&access.key, access.epoch, |data| {
-            let view = &view;
-            let playlist = data
-                .playlists
-                .iter_mut()
-                .find(|playlist| playlist.id == playlist_id)
-                .ok_or(UserStateError::NotFound)?;
-            if let Some(name) = &rename {
-                playlist.name.clone_from(name);
-            }
-            if let Some(public) = public {
-                playlist.public = public;
-            }
-            if let Some(entries) = &entries {
-                let merged =
-                    preserved_playlist_entries(&playlist.entries, entries, |track_id| view.track_visible(track_id));
-                ensure_playlist_entries(merged.len())?;
-                playlist.entries = merged;
-            }
-            playlist.changed_ms = now;
-            Ok(playlist.clone())
-        })
-        .await;
-    match result {
-        Ok(playlist) => {
-            playlist_detail_response(&state, &access, &ctx, &api_user.user.username, playlist, StatusCode::OK).await
-        }
-        Err(err) => playlist_not_owned_response(&state, &id, err).await,
-    }
-}
-
-async fn post_playlist_tracks(
-    State(state): State<Arc<AppState>>,
-    api_user: ApiUserContext,
-    OriginalUri(uri): OriginalUri,
-    Path(id): Path<String>,
-    body: Result<Json<MusicPlaylistTracksRequestDto>, JsonRejection>,
-) -> Response {
-    let body = match json_body(body) {
-        Ok(body) => body,
-        Err(response) => return response,
-    };
-    let access = match resolve_access(&state, &api_user).await {
-        Ok(access) => access,
-        Err(response) => return response,
-    };
-    let ctx = CoverCtx::new(&state, &access, &uri);
-    if body.track_ids.iter().any(|track_id| !access.view.track_visible(track_id)) {
-        return not_found();
-    }
-    let additions = body.track_ids;
-    let now = now_ms();
     let playlist_id = id.clone();
+    let has_ops = !ops.is_empty();
+    let now = now_ms();
     let result = state
         .subsonic_users
         .update_if_epoch(&access.key, access.epoch, |data| {
@@ -1633,16 +1670,31 @@ async fn post_playlist_tracks(
                 .iter_mut()
                 .find(|playlist| playlist.id == playlist_id)
                 .ok_or(UserStateError::NotFound)?;
-            ensure_playlist_entries(playlist.entries.len() + additions.len())?;
-            playlist.entries.extend(additions.iter().cloned());
-            playlist.changed_ms = now;
+            // Every edit runs on a copy first; the stored record
+            // moves only when the whole batch applied within the
+            // entry limit, so a rejected batch keeps the old name,
+            // public flag and entries.
+            let mut work = playlist.clone();
+            for op in &ops {
+                apply_playlist_op(&mut work, op, &view)?;
+            }
+            ensure_playlist_entries(work.entries.len())?;
+            if has_ops {
+                work.changed_ms = now;
+            }
+            *playlist = work;
             Ok(playlist.clone())
         })
         .await;
     match result {
-        Ok(playlist) => {
-            playlist_detail_response(&state, &access, &ctx, &api_user.user.username, playlist, StatusCode::OK).await
-        }
+        // The answer carries the header only; the track list
+        // stays with the paged detail read.
+        Ok(playlist) => Json(playlist_dto(&access.view, &playlist, &api_user.user.username, &ctx)).into_response(),
+        // A not-found from the batch itself (a track outside the
+        // target) answers 404 like the feeds before it; only a
+        // playlist outside the caller's own list takes the
+        // owner check below.
+        Err(UserStateError::NotFound) if data.playlists.iter().any(|playlist| playlist.id == id) => not_found(),
         Err(err) => playlist_not_owned_response(&state, &id, err).await,
     }
 }
@@ -1738,9 +1790,6 @@ async fn save_spotify_playlist(
     entries: &[String],
     destination_playlist_id: Option<&str>,
 ) -> Result<PlaylistData, Response> {
-    if let Err(err) = ensure_name_len(name) {
-        return Err(store_error_response(err));
-    }
     let now = now_ms();
     let name = name.to_string();
     let source_url = source_url.to_string();
@@ -1772,6 +1821,9 @@ async fn save_spotify_playlist(
                 existing.changed_ms = now;
                 return Ok(existing.clone());
             }
+            // Only the create branch uses the submitted name, so
+            // only it checks the name length.
+            ensure_name_len(&name)?;
             ensure_playlist_room(data.playlists.len())?;
             ensure_playlist_entries(entries.len())?;
             let order = data.next_playlist_order;
@@ -2047,6 +2099,11 @@ fn apply_queue_op(
             }
             created.extend(ids);
         }
+        // Source edits expand to track ids in the handler before
+        // this point; they never reach the working copy directly.
+        MusicQueueOp::AppendSource { .. } | MusicQueueOp::PlaySource { .. } => {
+            return Err(UserStateError::NotFound);
+        }
         MusicQueueOp::SetCurrent { entry_id, position_ms } => queue.set_current_entry(*entry_id, *position_ms)?,
         MusicQueueOp::RemoveAfter { entry_id } => {
             queue.remove_after(*entry_id)?;
@@ -2056,6 +2113,67 @@ fn apply_queue_op(
         }
     }
     Ok(())
+}
+
+/// Expands the source edits of one queue batch against the
+/// loaded snapshot. A play source caps at the queue limit and
+/// then shuffles; an append source additionally stops at the
+/// room the snapshot queue leaves under the limit. An unknown
+/// or empty source, or a start index past the expansion,
+/// rejects the whole batch before any edit applies.
+#[allow(clippy::result_large_err)]
+async fn resolve_queue_source_ops(
+    state: &Arc<AppState>,
+    access: &MusicAccess,
+    data: &UserStateData,
+    ops: Vec<MusicQueueOp>,
+) -> Result<Vec<MusicQueueOp>, Response> {
+    let room = MAX_PLAY_QUEUE_ENTRIES.saturating_sub(data.play_queue.entries.len());
+    let mut resolved: Vec<MusicQueueOp> = Vec::with_capacity(ops.len());
+    for op in ops {
+        match op {
+            MusicQueueOp::PlaySource { source } => {
+                let (mut ids, total) =
+                    match expand_source_ids(state, access, data, &source.source, &source.id, MAX_PLAY_QUEUE_ENTRIES)
+                        .await
+                    {
+                        Ok(expanded) => expanded,
+                        Err(response) => return Err(response),
+                    };
+                if total == 0 {
+                    return Err(not_found());
+                }
+                let start = source.start_index.unwrap_or(0);
+                if start >= total {
+                    return Err(bad_request("invalid_start_index"));
+                }
+                if let Some(seed) = source.shuffle_seed {
+                    seeded_shuffle(&mut ids, seed);
+                }
+                let start = start.min(ids.len().saturating_sub(1));
+                resolved.push(MusicQueueOp::Play { track_ids: ids, start_index: start });
+            }
+            MusicQueueOp::AppendSource { source } => {
+                let (mut ids, total) =
+                    match expand_source_ids(state, access, data, &source.source, &source.id, MAX_PLAY_QUEUE_ENTRIES)
+                        .await
+                    {
+                        Ok(expanded) => expanded,
+                        Err(response) => return Err(response),
+                    };
+                if total == 0 {
+                    return Err(not_found());
+                }
+                if let Some(seed) = source.shuffle_seed {
+                    seeded_shuffle(&mut ids, seed);
+                }
+                ids.truncate(room);
+                resolved.push(MusicQueueOp::Append { track_ids: ids });
+            }
+            other => resolved.push(other),
+        }
+    }
+    Ok(resolved)
 }
 
 async fn post_queue_ops(
@@ -2086,9 +2204,16 @@ async fn post_queue_ops(
         Ok(access) => access,
         Err(response) => return response,
     };
+    let data = match load_data(&state, &access).await {
+        Ok(data) => data,
+        Err(response) => return response,
+    };
+    let ops = match resolve_queue_source_ops(&state, &access, &data, body.ops).await {
+        Ok(ops) => ops,
+        Err(response) => return response,
+    };
     let view = Arc::clone(&access.view);
     let revision = body.revision;
-    let ops = body.ops;
     let now = now_ms();
     let result = state
         .subsonic_users
@@ -2261,7 +2386,12 @@ async fn resolve_media_user(
     }
     // The token proved the subject; the account itself must still
     // be allowed, with the same checks the Subsonic stream uses.
-    if credentials.permission_denied(&state.app_config) || !credentials.player_features.music {
+    // The Player API check is the predicate the authenticated
+    // issuance routes run, so a revoked Player API access stops
+    // redemption of already issued URLs as well.
+    let loaded = state.app_config.config.load();
+    let player_api_allowed = can_api_user_access(loaded.web_ui.as_ref(), &credentials, ApiUserAccess::PlayerApi);
+    if credentials.permission_denied(&state.app_config) || !player_api_allowed || !credentials.player_features.music {
         return Err(media_error(StatusCode::FORBIDDEN, "forbidden"));
     }
     let fingerprint = Fingerprint::from_headers_and_addr(headers, addr);
@@ -2469,8 +2599,8 @@ pub fn me_music_api_router() -> Router<Arc<AppState>> {
         .route("/star/{kind}/{id}", axum::routing::put(put_star).delete(delete_star))
         .route("/rating/{id}", axum::routing::put(put_rating))
         .route("/playlists", axum::routing::post(post_playlist))
-        .route("/playlists/{id}", axum::routing::put(put_playlist).delete(delete_playlist))
-        .route("/playlists/{id}/tracks", axum::routing::post(post_playlist_tracks))
+        .route("/playlists/{id}", axum::routing::delete(delete_playlist))
+        .route("/playlists/{id}/ops", axum::routing::post(post_playlist_ops))
         .route("/import/spotify", axum::routing::post(post_spotify_import))
         .route("/queue", axum::routing::get(get_queue))
         .route("/queue/position", axum::routing::put(put_queue_position))
@@ -3953,22 +4083,32 @@ mod tests {
         let (status, body) = call_jwt(
             &env.state,
             &env.alice,
-            "PUT",
-            &format!("/api/v1/me/music/playlists/{playlist_id}"),
-            Some(serde_json::json!({ "name": "Renamed", "public": true, "track_ids": [ids.middle] })),
+            "POST",
+            &format!("/api/v1/me/music/playlists/{playlist_id}/ops"),
+            Some(serde_json::json!({
+                "ops": [
+                    { "op": "rename", "name": "Renamed" },
+                    { "op": "set_public", "public": true },
+                    { "op": "append", "track_ids": [ids.middle] },
+                    { "op": "remove_at", "positions": [0, 1] },
+                ]
+            })),
         )
         .await;
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(body["name"], "Renamed");
         assert_eq!(body["public"], true);
-        assert_eq!(titles(body["tracks"].as_array().expect("tracks")), vec!["Middle Song"]);
+        assert_eq!(body["song_count"], 1);
+        assert!(body.get("tracks").is_none(), "the ops answer carries no track list: {body}");
+        let (_, detail) = get(&env.state, &env.alice, &format!("/api/v1/me/music/playlists/{playlist_id}")).await;
+        assert_eq!(titles(detail["tracks"].as_array().expect("tracks")), vec!["Middle Song"]);
 
         let (status, body) = call_jwt(
             &env.state,
             &env.mallory,
-            "PUT",
-            &format!("/api/v1/me/music/playlists/{playlist_id}"),
-            Some(serde_json::json!({ "name": "Hacked" })),
+            "POST",
+            &format!("/api/v1/me/music/playlists/{playlist_id}/ops"),
+            Some(serde_json::json!({ "ops": [{ "op": "rename", "name": "Hacked" }] })),
         )
         .await;
         assert_eq!(status, StatusCode::FORBIDDEN, "non-owner edit: {body}");
@@ -3980,18 +4120,19 @@ mod tests {
             &env.state,
             &env.alice,
             "POST",
-            &format!("/api/v1/me/music/playlists/{playlist_id}/tracks"),
-            Some(serde_json::json!({ "track_ids": [ids.zulu] })),
+            &format!("/api/v1/me/music/playlists/{playlist_id}/ops"),
+            Some(serde_json::json!({ "ops": [{ "op": "append", "track_ids": [ids.zulu] }] })),
         )
         .await;
         assert_eq!(status, StatusCode::OK, "{body}");
-        assert_eq!(titles(body["tracks"].as_array().expect("tracks")), vec!["Middle Song", "Zulu Song"]);
+        assert_eq!(body["song_count"], 2);
+        assert!(body.get("tracks").is_none(), "the ops answer carries no track list: {body}");
         let (status, _) = call_jwt(
             &env.state,
             &env.alice,
             "POST",
-            &format!("/api/v1/me/music/playlists/{playlist_id}/tracks"),
-            Some(serde_json::json!({ "track_ids": [ids.other] })),
+            &format!("/api/v1/me/music/playlists/{playlist_id}/ops"),
+            Some(serde_json::json!({ "ops": [{ "op": "append", "track_ids": [ids.other] }] })),
         )
         .await;
         assert_eq!(status, StatusCode::NOT_FOUND, "appending an invisible track");
@@ -4246,58 +4387,38 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn playlist_update_preserves_hidden_entries() {
+    async fn playlist_ops_remove_at_preserves_hidden_entries() {
         let env = setup_env().await;
         let ids = &env.ids;
+        // pl-mine holds [abbey_one, other (hidden), zulu]; visible
+        // position 1 is zulu, so removing it keeps the hidden entry.
         let (status, body) = call_jwt(
             &env.state,
             &env.alice,
-            "PUT",
-            "/api/v1/me/music/playlists/pl-mine",
-            Some(serde_json::json!({ "track_ids": [ids.abbey_one] })),
+            "POST",
+            "/api/v1/me/music/playlists/pl-mine/ops",
+            Some(serde_json::json!({ "ops": [{ "op": "remove_at", "positions": [1] }] })),
         )
         .await;
         assert_eq!(status, StatusCode::OK, "{body}");
-        assert_eq!(titles(body["tracks"].as_array().expect("tracks")), vec!["Abbey One"]);
+        assert_eq!(body["song_count"], 1);
+        assert!(body.get("tracks").is_none(), "the ops answer carries no track list: {body}");
         let snapshot = env.state.subsonic_users.snapshot("music:alice-id").await.expect("snapshot");
         let playlist = snapshot.playlists.iter().find(|playlist| playlist.id == "pl-mine").expect("playlist");
         assert_eq!(playlist.entries, vec![ids.abbey_one.clone(), ids.other.clone()]);
         let (status, body) = call_jwt(
             &env.state,
             &env.alice,
-            "PUT",
-            "/api/v1/me/music/playlists/pl-mine",
-            Some(serde_json::json!({ "track_ids": [] })),
+            "POST",
+            "/api/v1/me/music/playlists/pl-mine/ops",
+            Some(serde_json::json!({ "ops": [{ "op": "remove_at", "positions": [0] }] })),
         )
         .await;
         assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["song_count"], 0);
         let snapshot = env.state.subsonic_users.snapshot("music:alice-id").await.expect("snapshot");
         let playlist = snapshot.playlists.iter().find(|playlist| playlist.id == "pl-mine").expect("playlist");
         assert_eq!(playlist.entries, vec![ids.other.clone()]);
-    }
-
-    #[test]
-    fn preserved_entries_keep_hidden_tracks_behind_surviving_neighbours() {
-        let ids = |values: &[&str]| values.iter().map(ToString::to_string).collect::<Vec<String>>();
-        let visible = |id: &str| id != "hidden" && id != "hidden-two";
-        assert_eq!(
-            preserved_playlist_entries(&ids(&["a", "hidden", "c"]), &ids(&["a"]), visible),
-            ids(&["a", "hidden"])
-        );
-        assert_eq!(
-            preserved_playlist_entries(&ids(&["a", "hidden", "c"]), &ids(&["c", "a"]), visible),
-            ids(&["c", "a", "hidden"])
-        );
-        assert_eq!(preserved_playlist_entries(&ids(&["a", "hidden", "c"]), &ids(&[]), visible), ids(&["hidden"]));
-        assert_eq!(preserved_playlist_entries(&ids(&["hidden", "a"]), &ids(&["a"]), visible), ids(&["hidden", "a"]));
-        assert_eq!(
-            preserved_playlist_entries(&ids(&["a", "hidden", "hidden-two", "c"]), &ids(&["a", "c"]), visible),
-            ids(&["a", "hidden", "hidden-two", "c"])
-        );
-        assert_eq!(
-            preserved_playlist_entries(&ids(&["a", "hidden", "a"]), &ids(&["a"]), visible),
-            ids(&["a", "hidden"])
-        );
     }
 
     #[tokio::test]
@@ -4919,7 +5040,7 @@ mod tests {
 
         let (status, body) = get(&env.state, &env.alice, &format!("/api/v1/me/music/playlists/{playlist_id}")).await;
         assert_eq!(status, StatusCode::OK, "{body}");
-        assert_eq!(body["tracks"].as_array().expect("tracks").len(), 3, "no paging params keep every track");
+        assert_eq!(body["tracks"].as_array().expect("tracks").len(), 3, "no paging params answer the default page");
         let (status, body) =
             get(&env.state, &env.alice, &format!("/api/v1/me/music/playlists/{playlist_id}?limit=0")).await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
@@ -5290,13 +5411,14 @@ mod tests {
         let (status, body) = call_jwt(
             &env.state,
             &env.alice,
-            "PUT",
-            &format!("/api/v1/me/music/playlists/{playlist_id}"),
-            Some(serde_json::json!({ "public": true })),
+            "POST",
+            &format!("/api/v1/me/music/playlists/{playlist_id}/ops"),
+            Some(serde_json::json!({ "ops": [{ "op": "set_public", "public": true }] })),
         )
         .await;
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(body["public"], true);
+        assert!(body.get("tracks").is_none(), "the ops answer carries no track list: {body}");
 
         fake.set(Ok(spotify_page(
             "Second Page",
@@ -5451,5 +5573,795 @@ mod tests {
         assert_eq!(body["missing"].as_array().expect("missing array").len(), 99);
         assert_eq!(body["missing"][0]["index"], 1);
         assert_eq!(body["missing"][98]["index"], 99);
+    }
+
+    #[tokio::test]
+    async fn rejected_playlist_update_keeps_name_and_private_flag() {
+        let env = setup_env().await;
+        let ids = &env.ids;
+        let hidden = ids.other.clone();
+        env.state
+            .subsonic_users
+            .update("music:alice-id", move |data| {
+                data.playlists.push(PlaylistData {
+                    id: "pl-f1".to_string(),
+                    name: "Mine F1".to_string(),
+                    comment: None,
+                    public: false,
+                    created_ms: 1_000,
+                    changed_ms: 2_000,
+                    entries: vec![hidden; 9_999],
+                    source_url: None,
+                    order: 99,
+                });
+                Ok(())
+            })
+            .await
+            .expect("seed playlist");
+        let (status, body) = call_jwt(
+            &env.state,
+            &env.alice,
+            "POST",
+            "/api/v1/me/music/playlists/pl-f1/ops",
+            Some(serde_json::json!({
+                "ops": [
+                    { "op": "rename", "name": "Renamed" },
+                    { "op": "set_public", "public": true },
+                    { "op": "append", "track_ids": [ids.abbey_one, ids.zulu] },
+                ]
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(body, serde_json::json!({ "error": "playlist entry limit of 10000 exceeded" }));
+        let snapshot = env.state.subsonic_users.snapshot("music:alice-id").await.expect("snapshot");
+        let playlist = snapshot.playlists.iter().find(|playlist| playlist.id == "pl-f1").expect("playlist");
+        assert_eq!(playlist.name, "Mine F1", "a rejected update keeps the old name");
+        assert!(!playlist.public, "a rejected update keeps the playlist private");
+        assert_eq!(playlist.entries.len(), 9_999, "a rejected update keeps the stored entries");
+    }
+
+    #[tokio::test]
+    async fn bound_spotify_save_ignores_the_unused_name() {
+        let env = setup_env().await;
+        let ids = &env.ids;
+        let source_url = "https://open.spotify.com/playlist/dest1";
+        let first = ids.abbey_one.clone();
+        env.state
+            .subsonic_users
+            .update("music:alice-id", move |data| {
+                data.playlists.push(PlaylistData {
+                    id: "pl-dest".to_string(),
+                    name: "Dest Old".to_string(),
+                    comment: None,
+                    public: false,
+                    created_ms: 1_000,
+                    changed_ms: 2_000,
+                    entries: vec![first],
+                    source_url: Some(source_url.to_string()),
+                    order: 99,
+                });
+                Ok(())
+            })
+            .await
+            .expect("seed destination");
+        let view = env.state.music_view("main", env.state.music_index.load()).await;
+        let access = MusicAccess {
+            key: "music:alice-id".to_string(),
+            epoch: env.state.subsonic_users.epoch("music:alice-id"),
+            view,
+        };
+        let long_name = "x".repeat(257);
+        let entries = vec![ids.zulu.clone()];
+
+        // An unknown destination answers 409, never the unused name.
+        let result =
+            save_spotify_playlist(&env.state, &access, &long_name, source_url, &entries, Some("pl-nope")).await;
+        let response = result.expect_err("unknown destination is rejected");
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        let bytes = to_bytes(response.into_body(), 100_000).await.expect("error body reads");
+        let body: serde_json::Value = serde_json::from_slice(&bytes).expect("error json");
+        assert_eq!(body, serde_json::json!({ "error": "import_destination_mismatch" }));
+
+        // A matching destination saves without a name check.
+        let saved = save_spotify_playlist(&env.state, &access, &long_name, source_url, &entries, Some("pl-dest"))
+            .await
+            .expect("bound save keeps the destination");
+        assert_eq!(saved.name, "Dest Old", "the bound save never uses the submitted name");
+        assert_eq!(saved.entries, entries);
+
+        // Creating a playlist still checks the name it uses.
+        let result = save_spotify_playlist(
+            &env.state,
+            &access,
+            &long_name,
+            "https://open.spotify.com/playlist/new1",
+            &entries,
+            None,
+        )
+        .await;
+        let response = result.expect_err("creation checks its name");
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let bytes = to_bytes(response.into_body(), 100_000).await.expect("error body reads");
+        let body: serde_json::Value = serde_json::from_slice(&bytes).expect("error json");
+        assert_eq!(body, serde_json::json!({ "error": "name exceeds 256 characters" }));
+    }
+
+    #[tokio::test]
+    async fn playlist_detail_without_limit_answers_the_default_page() {
+        let env = setup_env().await;
+        let track = env.ids.abbey_one.clone();
+        env.state
+            .subsonic_users
+            .update("music:alice-id", move |data| {
+                data.playlists.push(PlaylistData {
+                    id: "pl-p1".to_string(),
+                    name: "Paged Sixty".to_string(),
+                    comment: None,
+                    public: false,
+                    created_ms: 1_000,
+                    changed_ms: 2_000,
+                    entries: vec![track; 60],
+                    source_url: None,
+                    order: 99,
+                });
+                Ok(())
+            })
+            .await
+            .expect("seed playlist");
+        let (status, body) = get(&env.state, &env.alice, "/api/v1/me/music/playlists/pl-p1").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["song_count"], 60);
+        assert_eq!(body["tracks"].as_array().expect("tracks").len(), 50, "no limit answers the default page");
+        let (status, body) = get(&env.state, &env.alice, "/api/v1/me/music/playlists/pl-p1?limit=100").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["tracks"].as_array().expect("tracks").len(), 60);
+        let (status, body) = get(&env.state, &env.alice, "/api/v1/me/music/playlists/pl-p1?offset=55&limit=100").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["tracks"].as_array().expect("tracks").len(), 5);
+    }
+
+    #[tokio::test]
+    async fn media_url_stops_redeeming_after_player_api_disable() {
+        let env = setup_env().await;
+        write_media_files(&env);
+        let id = env.ids.abbey_one.clone();
+        let alice = subject_handle("music:alice-id");
+        let token = stream_token(&env, "music:alice-id", &id);
+        let uri = format!("/api/v1/music/stream/{id}?s={alice}&token={token}");
+        let (status, _, bytes) = call_media(&env.state, &uri, &[]).await;
+        assert_eq!(status, StatusCode::OK, "issued url redeems while the player api is on");
+        assert_eq!(&bytes[..MEDIA_SONG_BYTES.len().min(bytes.len())], MEDIA_SONG_BYTES);
+
+        let mut alice_user = music_user("alice", true, Some("alice-id"));
+        alice_user.player_features =
+            Some(PlayerFeaturesDto { music: Some(true), api_enabled: Some(false), ..Default::default() });
+        let dto = ApiProxyConfigDto {
+            user: vec![
+                TargetUserDto {
+                    target: "main".to_string(),
+                    credentials: vec![
+                        alice_user,
+                        music_user("carol", false, Some("carol-id")),
+                        music_user("eve", true, None),
+                    ],
+                },
+                TargetUserDto {
+                    target: "other".to_string(),
+                    credentials: vec![music_user("mallory", true, Some("mallory-id"))],
+                },
+                TargetUserDto {
+                    target: "empty".to_string(),
+                    credentials: vec![music_user("nora", true, Some("nora-id"))],
+                },
+            ],
+            ..Default::default()
+        };
+        let mut api_proxy = ApiProxyConfig::from(&dto);
+        for target_user in &mut api_proxy.user {
+            for credentials in &mut target_user.credentials {
+                Arc::make_mut(credentials).resolve_plan(&std::collections::HashMap::new());
+            }
+        }
+        env.state.app_config.set_api_proxy(api_proxy).expect("api proxy stays valid");
+        let (status, _, bytes) = call_media(&env.state, &uri, &[]).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "revoked player api access stops redemption");
+        let body: serde_json::Value = serde_json::from_slice(&bytes).expect("error json");
+        assert_eq!(body, serde_json::json!({ "error": "forbidden" }));
+    }
+
+    #[tokio::test]
+    async fn playlist_ops_apply_each_edit_and_answer_the_header_only() {
+        let env = setup_env().await;
+        let ids = &env.ids;
+        let seeded =
+            vec![ids.abbey_one.clone(), ids.other.clone(), ids.zulu.clone(), ids.other.clone(), ids.middle.clone()];
+        let seed_entries = seeded.clone();
+        env.state
+            .subsonic_users
+            .update("music:alice-id", move |data| {
+                data.playlists.push(PlaylistData {
+                    id: "pl-ops".to_string(),
+                    name: "Ops".to_string(),
+                    comment: None,
+                    public: false,
+                    created_ms: 1_000,
+                    changed_ms: 2_000,
+                    entries: seed_entries,
+                    source_url: None,
+                    order: 90,
+                });
+                Ok(())
+            })
+            .await
+            .expect("seed playlist");
+        let stored = |env: &Env| {
+            let state = env.state.clone();
+            async move {
+                state
+                    .subsonic_users
+                    .snapshot("music:alice-id")
+                    .await
+                    .expect("snapshot")
+                    .playlists
+                    .into_iter()
+                    .find(|playlist| playlist.id == "pl-ops")
+                    .expect("playlist")
+                    .entries
+            }
+        };
+        let (status, body) = call_jwt(
+            &env.state,
+            &env.alice,
+            "POST",
+            "/api/v1/me/music/playlists/pl-ops/ops",
+            Some(serde_json::json!({
+                "ops": [
+                    { "op": "rename", "name": "Ops Renamed" },
+                    { "op": "set_public", "public": true },
+                    { "op": "set_comment", "comment": "hi" },
+                ]
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["id"], "pl-ops");
+        assert_eq!(body["name"], "Ops Renamed");
+        assert_eq!(body["public"], true);
+        assert_eq!(body["comment"], "hi");
+        assert_eq!(body["owner"], "alice");
+        assert_eq!(body["song_count"], 3);
+        assert_eq!(body["duration_secs"], 320);
+        assert!(body.get("tracks").is_none(), "the ops answer carries no track list: {body}");
+        assert!(body["changed_ms"].as_i64().expect("changed") > 2_000, "a landed batch stamps the change");
+        assert_eq!(stored(&env).await, seeded);
+
+        let (status, body) = call_jwt(
+            &env.state,
+            &env.alice,
+            "POST",
+            "/api/v1/me/music/playlists/pl-ops/ops",
+            Some(serde_json::json!({ "ops": [{ "op": "append", "track_ids": [ids.alpha] }] })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["song_count"], 4);
+        assert_eq!(body["duration_secs"], 440);
+        assert!(body.get("tracks").is_none(), "the ops answer carries no track list: {body}");
+        let mut with_alpha = seeded.clone();
+        with_alpha.push(ids.alpha.clone());
+        assert_eq!(stored(&env).await, with_alpha);
+
+        // Visible position 1 is zulu; the hidden entries around it stay.
+        let (status, body) = call_jwt(
+            &env.state,
+            &env.alice,
+            "POST",
+            "/api/v1/me/music/playlists/pl-ops/ops",
+            Some(serde_json::json!({ "ops": [{ "op": "remove_at", "positions": [1] }] })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["song_count"], 3);
+        assert_eq!(body["duration_secs"], 310);
+        assert_eq!(
+            stored(&env).await,
+            vec![ids.abbey_one.clone(), ids.other.clone(), ids.other.clone(), ids.middle.clone(), ids.alpha.clone()]
+        );
+
+        // Visible [abbey_one, middle, alpha]; moving alpha to the front
+        // lands before abbey_one while leading hidden entries stay put.
+        let (status, body) = call_jwt(
+            &env.state,
+            &env.alice,
+            "POST",
+            "/api/v1/me/music/playlists/pl-ops/ops",
+            Some(serde_json::json!({ "ops": [{ "op": "move", "from": 2, "to": 0 }] })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(
+            stored(&env).await,
+            vec![ids.alpha.clone(), ids.abbey_one.clone(), ids.other.clone(), ids.other.clone(), ids.middle.clone()]
+        );
+
+        let (status, body) = call_jwt(
+            &env.state,
+            &env.alice,
+            "POST",
+            "/api/v1/me/music/playlists/pl-ops/ops",
+            Some(serde_json::json!({ "ops": [{ "op": "set_comment", "comment": null }] })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(body["comment"].is_null(), "a null comment clears it: {body}");
+    }
+
+    #[tokio::test]
+    async fn playlist_ops_move_to_the_last_visible_position_keeps_hidden_entries() {
+        let env = setup_env().await;
+        let ids = &env.ids;
+        let entries =
+            vec![ids.abbey_one.clone(), ids.other.clone(), ids.zulu.clone(), ids.other.clone(), ids.middle.clone()];
+        env.state
+            .subsonic_users
+            .update("music:alice-id", move |data| {
+                data.playlists.push(PlaylistData {
+                    id: "pl-move".to_string(),
+                    name: "Move".to_string(),
+                    comment: None,
+                    public: false,
+                    created_ms: 1_000,
+                    changed_ms: 2_000,
+                    entries,
+                    source_url: None,
+                    order: 91,
+                });
+                Ok(())
+            })
+            .await
+            .expect("seed playlist");
+        let (status, body) = call_jwt(
+            &env.state,
+            &env.alice,
+            "POST",
+            "/api/v1/me/music/playlists/pl-move/ops",
+            Some(serde_json::json!({ "ops": [{ "op": "move", "from": 0, "to": 2 }] })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["song_count"], 3);
+        assert_eq!(body["duration_secs"], 320);
+        let snapshot = env.state.subsonic_users.snapshot("music:alice-id").await.expect("snapshot");
+        let playlist = snapshot.playlists.iter().find(|playlist| playlist.id == "pl-move").expect("playlist");
+        assert_eq!(
+            playlist.entries,
+            vec![ids.other.clone(), ids.zulu.clone(), ids.other.clone(), ids.middle.clone(), ids.abbey_one.clone()]
+        );
+    }
+
+    #[tokio::test]
+    async fn playlist_ops_reject_atomically_and_the_old_routes_are_gone() {
+        let env = setup_env().await;
+        let ids = &env.ids;
+        let entries = vec![ids.abbey_one.clone(), ids.zulu.clone()];
+        env.state
+            .subsonic_users
+            .update("music:alice-id", move |data| {
+                data.playlists.push(PlaylistData {
+                    id: "pl-keep".to_string(),
+                    name: "Keep".to_string(),
+                    comment: None,
+                    public: false,
+                    created_ms: 1_000,
+                    changed_ms: 2_000,
+                    entries,
+                    source_url: None,
+                    order: 92,
+                });
+                Ok(())
+            })
+            .await
+            .expect("seed playlist");
+        let unchanged = |env: &Env| {
+            let state = env.state.clone();
+            async move {
+                let snapshot = state.subsonic_users.snapshot("music:alice-id").await.expect("snapshot");
+                let playlist = snapshot.playlists.iter().find(|playlist| playlist.id == "pl-keep").expect("playlist");
+                (playlist.name.clone(), playlist.public, playlist.entries.clone())
+            }
+        };
+        let expect_kept = vec![ids.abbey_one.clone(), ids.zulu.clone()];
+        let (status, body) = call_jwt(
+            &env.state,
+            &env.alice,
+            "POST",
+            "/api/v1/me/music/playlists/pl-keep/ops",
+            Some(serde_json::json!({
+                "ops": [
+                    { "op": "rename", "name": "Changed" },
+                    { "op": "remove_at", "positions": [5] },
+                ]
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(body, serde_json::json!({ "error": "invalid_position" }));
+        assert_eq!(unchanged(&env).await, ("Keep".to_string(), false, expect_kept.clone()));
+
+        let (status, body) = call_jwt(
+            &env.state,
+            &env.alice,
+            "POST",
+            "/api/v1/me/music/playlists/pl-keep/ops",
+            Some(serde_json::json!({ "ops": [{ "op": "move", "from": 0, "to": 2 }] })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(body, serde_json::json!({ "error": "invalid_position" }));
+        assert_eq!(unchanged(&env).await, ("Keep".to_string(), false, expect_kept.clone()));
+
+        let (status, body) = call_jwt(
+            &env.state,
+            &env.alice,
+            "POST",
+            "/api/v1/me/music/playlists/pl-keep/ops",
+            Some(serde_json::json!({ "ops": [{ "op": "append", "track_ids": [ids.other] }] })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+        assert_eq!(unchanged(&env).await, ("Keep".to_string(), false, expect_kept.clone()));
+
+        let (status, body) = call_jwt(
+            &env.state,
+            &env.alice,
+            "POST",
+            "/api/v1/me/music/playlists/pl-keep/ops",
+            Some(serde_json::json!({ "ops": [{ "op": "rename", "name": " " }] })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(body, serde_json::json!({ "error": "missing_name" }));
+
+        let (status, _) = call_jwt(
+            &env.state,
+            &env.alice,
+            "POST",
+            "/api/v1/me/music/playlists/pl-nope/ops",
+            Some(serde_json::json!({ "ops": [{ "op": "rename", "name": "Nope" }] })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "an unknown playlist answers 404");
+
+        let (status, body) = call_jwt(
+            &env.state,
+            &env.alice,
+            "POST",
+            "/api/v1/me/music/playlists/pl-private/ops",
+            Some(serde_json::json!({ "ops": [{ "op": "rename", "name": "Hacked" }] })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        assert_eq!(body, serde_json::json!({ "error": "forbidden" }));
+
+        let (status, _) = call_jwt(
+            &env.state,
+            &env.alice,
+            "PUT",
+            "/api/v1/me/music/playlists/pl-keep",
+            Some(serde_json::json!({ "name": "Old" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED, "the full-list PUT is gone");
+        let (status, _) = call_jwt(
+            &env.state,
+            &env.alice,
+            "POST",
+            "/api/v1/me/music/playlists/pl-keep/tracks",
+            Some(serde_json::json!({ "track_ids": [ids.alpha] })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "the tracks append route is gone");
+        assert_eq!(unchanged(&env).await, ("Keep".to_string(), false, expect_kept));
+    }
+
+    #[tokio::test]
+    async fn playlist_ops_append_source_expands_visible_tracks_only() {
+        let env = setup_env().await;
+        let ids = &env.ids;
+        let (status, body) = call_jwt(
+            &env.state,
+            &env.alice,
+            "POST",
+            "/api/v1/me/music/playlists/pl-mine/ops",
+            Some(
+                serde_json::json!({ "ops": [{ "op": "append_source", "source": { "source": "album", "id": ids.zoo_album } }] }),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["song_count"], 4);
+        assert!(body.get("tracks").is_none(), "the ops answer carries no track list: {body}");
+        let snapshot = env.state.subsonic_users.snapshot("music:alice-id").await.expect("snapshot");
+        let playlist = snapshot.playlists.iter().find(|playlist| playlist.id == "pl-mine").expect("playlist");
+        let expected =
+            vec![ids.abbey_one.clone(), ids.other.clone(), ids.zulu.clone(), ids.alpha.clone(), ids.zulu.clone()];
+        assert_eq!(playlist.entries, expected);
+
+        let (status, _) = call_jwt(
+            &env.state,
+            &env.alice,
+            "POST",
+            "/api/v1/me/music/playlists/pl-mine/ops",
+            Some(
+                serde_json::json!({ "ops": [{ "op": "append_source", "source": { "source": "album", "id": "al-nope" } }] }),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "an unknown source answers 404");
+        let snapshot = env.state.subsonic_users.snapshot("music:alice-id").await.expect("snapshot");
+        let playlist = snapshot.playlists.iter().find(|playlist| playlist.id == "pl-mine").expect("playlist");
+        assert_eq!(playlist.entries, expected, "a rejected source append stored nothing");
+    }
+
+    #[tokio::test]
+    async fn queue_play_source_expands_visible_tracks_without_the_browser() {
+        let env = setup_env().await;
+        let ids = &env.ids;
+        let queue_tracks = |env: &Env| {
+            let state = env.state.clone();
+            async move {
+                let snapshot = state.subsonic_users.snapshot("music:alice-id").await.expect("snapshot");
+                (
+                    snapshot.play_queue.entries.iter().map(|entry| entry.track_id.clone()).collect::<Vec<String>>(),
+                    snapshot.play_queue.current_entry_id,
+                    snapshot.play_queue.revision,
+                )
+            }
+        };
+        let play_source = |env: &Env, source: serde_json::Value| {
+            let state = env.state.clone();
+            let token = env.alice.clone();
+            async move {
+                call_jwt(
+                    &state,
+                    &token,
+                    "POST",
+                    "/api/v1/me/music/queue/ops",
+                    Some(serde_json::json!({ "ops": [{ "op": "play_source", "source": source }] })),
+                )
+                .await
+            }
+        };
+
+        // pl-mine holds [abbey_one, other (hidden for alice), zulu].
+        let (status, body) = play_source(&env, serde_json::json!({ "source": "playlist", "id": "pl-mine" })).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body, serde_json::json!({ "revision": 1, "created_entry_ids": [1, 2] }));
+        assert_eq!(
+            queue_tracks(&env).await,
+            (vec![ids.abbey_one.clone(), ids.zulu.clone()], Some(1), 1),
+            "hidden tracks never enter the played queue"
+        );
+
+        let (status, body) =
+            play_source(&env, serde_json::json!({ "source": "album", "id": ids.abbey_album, "start_index": 1 })).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body, serde_json::json!({ "revision": 2, "created_entry_ids": [3, 4] }));
+        assert_eq!(
+            queue_tracks(&env).await,
+            (vec![ids.abbey_one.clone(), ids.abbey_two.clone()], Some(4), 2),
+            "the start track becomes current"
+        );
+
+        // Seed 42 shuffles [abbey_one, zulu] to [zulu, abbey_one].
+        let (status, body) =
+            play_source(&env, serde_json::json!({ "source": "playlist", "id": "pl-mine", "shuffle_seed": 42 })).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body, serde_json::json!({ "revision": 3, "created_entry_ids": [5, 6] }));
+        assert_eq!(
+            queue_tracks(&env).await,
+            (vec![ids.zulu.clone(), ids.abbey_one.clone()], Some(5), 3),
+            "the seed fixes the shuffled order"
+        );
+
+        // Beta Band top tracks by play count: alpha (4) before zulu (2).
+        let (status, body) = play_source(&env, serde_json::json!({ "source": "artist", "id": ids.beta_artist })).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(
+            queue_tracks(&env).await,
+            (vec![ids.alpha.clone(), ids.zulu.clone()], Some(7), 4),
+            "an artist source plays its top tracks"
+        );
+
+        let (status, body) = play_source(&env, serde_json::json!({ "source": "genre", "id": "Rock" })).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(
+            queue_tracks(&env).await,
+            (vec![ids.alpha.clone(), ids.zulu.clone()], Some(9), 5),
+            "a genre source plays its songs by title"
+        );
+
+        // Mallory public playlist holds [other (hidden), abbey_one].
+        let (status, body) = play_source(&env, serde_json::json!({ "source": "playlist", "id": "pl-public" })).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body, serde_json::json!({ "revision": 6, "created_entry_ids": [11] }));
+        assert_eq!(
+            queue_tracks(&env).await,
+            (vec![ids.abbey_one.clone()], Some(11), 6),
+            "a public playlist plays its visible tracks only"
+        );
+    }
+
+    #[tokio::test]
+    async fn queue_sources_reject_unknown_empty_and_out_of_range_sources() {
+        let env = setup_env().await;
+        let ids = &env.ids;
+        let hidden = ids.other.clone();
+        env.state
+            .subsonic_users
+            .update("music:alice-id", move |data| {
+                data.playlists.push(PlaylistData {
+                    id: "pl-empty".to_string(),
+                    name: "Empty Visible".to_string(),
+                    comment: None,
+                    public: false,
+                    created_ms: 1_000,
+                    changed_ms: 2_000,
+                    entries: vec![hidden.clone(), hidden],
+                    source_url: None,
+                    order: 93,
+                });
+                Ok(())
+            })
+            .await
+            .expect("seed empty playlist");
+        let cases: Vec<(serde_json::Value, StatusCode, Option<&str>)> = vec![
+            (serde_json::json!({ "source": "playlist", "id": "pl-nope" }), StatusCode::NOT_FOUND, None),
+            (serde_json::json!({ "source": "playlist", "id": "pl-empty" }), StatusCode::NOT_FOUND, None),
+            (serde_json::json!({ "source": "album", "id": "al-nope" }), StatusCode::NOT_FOUND, None),
+            (serde_json::json!({ "source": "genre", "id": "Nope" }), StatusCode::NOT_FOUND, None),
+            (
+                serde_json::json!({ "source": "album", "id": ids.abbey_album, "start_index": 2 }),
+                StatusCode::BAD_REQUEST,
+                Some("invalid_start_index"),
+            ),
+            (serde_json::json!({ "source": "bogus", "id": "x" }), StatusCode::BAD_REQUEST, Some("invalid_source")),
+        ];
+        for (source, expected_status, expected_error) in cases {
+            let (status, body) = call_jwt(
+                &env.state,
+                &env.alice,
+                "POST",
+                "/api/v1/me/music/queue/ops",
+                Some(serde_json::json!({ "ops": [{ "op": "play_source", "source": source }] })),
+            )
+            .await;
+            assert_eq!(status, expected_status, "{body}");
+            if let Some(error) = expected_error {
+                assert_eq!(body, serde_json::json!({ "error": error }));
+            }
+            let snapshot = env.state.subsonic_users.snapshot("music:alice-id").await.expect("snapshot");
+            assert_eq!(snapshot.play_queue.entries.len(), 0, "a rejected source stores nothing");
+            assert_eq!(snapshot.play_queue.revision, 0, "a rejected source keeps the revision");
+        }
+    }
+
+    #[tokio::test]
+    async fn queue_append_source_appends_shuffled_and_stops_at_the_limit() {
+        let env = setup_env().await;
+        let ids = &env.ids;
+        let (status, body) = call_jwt(
+            &env.state,
+            &env.alice,
+            "POST",
+            "/api/v1/me/music/queue/ops",
+            Some(
+                serde_json::json!({ "ops": [{ "op": "append_source", "source": { "source": "album", "id": ids.zoo_album } }] }),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body, serde_json::json!({ "revision": 1, "created_entry_ids": [1, 2] }));
+        // Seed 42 shuffles [alpha, zulu] to [zulu, alpha].
+        let (status, body) = call_jwt(
+            &env.state,
+            &env.alice,
+            "POST",
+            "/api/v1/me/music/queue/ops",
+            Some(serde_json::json!({
+                "ops": [{
+                    "op": "append_source",
+                    "source": { "source": "album", "id": ids.zoo_album, "shuffle_seed": 42 },
+                }]
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body, serde_json::json!({ "revision": 2, "created_entry_ids": [3, 4] }));
+        let snapshot = env.state.subsonic_users.snapshot("music:alice-id").await.expect("snapshot");
+        let queued: Vec<String> = snapshot.play_queue.entries.iter().map(|entry| entry.track_id.clone()).collect();
+        assert_eq!(
+            queued,
+            vec![ids.alpha.clone(), ids.zulu.clone(), ids.zulu.clone(), ids.alpha.clone()],
+            "the appended source lands shuffled"
+        );
+
+        // A queue one below the cap takes only the first source track.
+        let env = setup_env().await;
+        let ids = &env.ids;
+        let filler = vec![ids.abbey_one.clone(); 4_999];
+        env.state
+            .subsonic_users
+            .update("music:alice-id", move |data| {
+                data.play_queue.insert_at(0, &filler);
+                Ok(())
+            })
+            .await
+            .expect("seed queue");
+        let (status, body) = call_jwt(
+            &env.state,
+            &env.alice,
+            "POST",
+            "/api/v1/me/music/queue/ops",
+            Some(
+                serde_json::json!({ "ops": [{ "op": "append_source", "source": { "source": "album", "id": ids.zoo_album } }] }),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["created_entry_ids"].as_array().expect("created").len(), 1, "only the room left appends");
+        let snapshot = env.state.subsonic_users.snapshot("music:alice-id").await.expect("snapshot");
+        assert_eq!(snapshot.play_queue.entries.len(), 5_000);
+        assert_eq!(
+            snapshot.play_queue.entries.last().expect("last entry").track_id,
+            ids.alpha,
+            "the expansion stops at the limit in source order"
+        );
+    }
+
+    #[tokio::test]
+    async fn queue_play_source_caps_at_the_queue_limit() {
+        let env = setup_env().await;
+        let ids = &env.ids;
+        let big = ids.abbey_one.clone();
+        env.state
+            .subsonic_users
+            .update("music:alice-id", move |data| {
+                data.playlists.push(PlaylistData {
+                    id: "pl-big".to_string(),
+                    name: "Big".to_string(),
+                    comment: None,
+                    public: false,
+                    created_ms: 1_000,
+                    changed_ms: 2_000,
+                    entries: vec![big; 6_000],
+                    source_url: None,
+                    order: 94,
+                });
+                Ok(())
+            })
+            .await
+            .expect("seed big playlist");
+        let (status, body) = call_jwt(
+            &env.state,
+            &env.alice,
+            "POST",
+            "/api/v1/me/music/queue/ops",
+            Some(
+                serde_json::json!({ "ops": [{ "op": "play_source", "source": { "source": "playlist", "id": "pl-big" } }] }),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["revision"], 1);
+        assert_eq!(body["created_entry_ids"].as_array().expect("created").len(), 5_000);
+        let snapshot = env.state.subsonic_users.snapshot("music:alice-id").await.expect("snapshot");
+        assert_eq!(snapshot.play_queue.entries.len(), 5_000, "the played queue caps at the limit");
+        assert_eq!(snapshot.play_queue.current_entry_id, Some(1));
+        assert!(
+            snapshot.play_queue.entries.iter().all(|entry| entry.track_id == ids.abbey_one),
+            "every capped entry is the seeded track"
+        );
     }
 }

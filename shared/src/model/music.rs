@@ -190,25 +190,54 @@ pub struct MusicPlaylistCreateRequestDto {
     pub track_ids: Vec<String>,
 }
 
-/// Update body of `PUT /playlists/{id}`: every field stays unset
-/// when the request does not change it; `track_ids` replaces the
-/// entries when present.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
-pub struct MusicPlaylistUpdateRequestDto {
-    #[serde(default)]
-    pub name: Option<String>,
-    #[serde(default)]
-    pub public: Option<bool>,
-    #[serde(default)]
-    pub track_ids: Option<Vec<String>>,
+/// A track source the server expands for an append: one of
+/// `playlist`, `album`, `artist` or `genre`, plus its id (the
+/// genre name for a genre). Only visible tracks travel into the
+/// target playlist.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MusicPlaylistSourceDto {
+    pub source: String,
+    pub id: String,
 }
 
-/// Append body of `POST /playlists/{id}/tracks`: track ids added at
-/// the end of the playlist in the given order.
+/// One edit of `POST /playlists/{id}/ops`. The batch applies
+/// atomically: one failing edit leaves the playlist unchanged.
+/// `remove_at` positions and `move` endpoints count the visible
+/// entries only; hidden entries stay stored in place. `append`
+/// adds track ids at the end; `append_source` adds the visible
+/// tracks of one source instead, so a whole album or artist
+/// reaches the playlist without the browser sending every id.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "op")]
+pub enum MusicPlaylistOp {
+    #[serde(rename = "rename")]
+    Rename { name: String },
+    #[serde(rename = "set_public")]
+    SetPublic { public: bool },
+    #[serde(rename = "set_comment")]
+    SetComment { comment: Option<String> },
+    #[serde(rename = "append")]
+    Append {
+        #[serde(default)]
+        track_ids: Vec<String>,
+    },
+    #[serde(rename = "append_source")]
+    AppendSource { source: MusicPlaylistSourceDto },
+    #[serde(rename = "remove_at")]
+    RemoveAt {
+        #[serde(default)]
+        positions: Vec<usize>,
+    },
+    #[serde(rename = "move")]
+    Move { from: usize, to: usize },
+}
+
+/// Body of `POST /playlists/{id}/ops`. The answer carries the
+/// playlist header only, never the track list.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
-pub struct MusicPlaylistTracksRequestDto {
+pub struct MusicPlaylistOpsRequestDto {
     #[serde(default)]
-    pub track_ids: Vec<String>,
+    pub ops: Vec<MusicPlaylistOp>,
 }
 
 /// One entry of a queue page: the stable entry id plus its track.
@@ -268,6 +297,25 @@ pub struct MusicQueuePositionResponseDto {
     pub position_ms: i64,
 }
 
+/// A track source the server expands for a queue edit: one of
+/// `playlist`, `album`, `artist` or `genre`, plus its id (the
+/// genre name for a genre). `start_index` counts the expanded
+/// visible tracks and defaults to the front; `shuffle_seed`
+/// shuffles the capped expansion with that seed before the
+/// start track is taken. The browser sends no track list for a
+/// source edit.
+/// An unknown or invisible source, or one without visible
+/// tracks, answers 404 and stores nothing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MusicQueueSourceDto {
+    pub source: String,
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_index: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shuffle_seed: Option<u64>,
+}
+
 /// One edit of `POST /me/music/queue/ops`. The batch applies
 /// atomically: one failing edit leaves the queue unchanged.
 /// `insert_after` with no entry id and `move` with no `after`
@@ -308,6 +356,15 @@ pub enum MusicQueueOp {
         track_ids: Vec<String>,
         start_index: usize,
     },
+    /// Appends the visible tracks of one source, capped so the
+    /// queue stays within its entry limit. The answer carries
+    /// only the created entry ids.
+    #[serde(rename = "append_source")]
+    AppendSource { source: MusicQueueSourceDto },
+    /// Replaces the queue with the visible tracks of one source,
+    /// capped at the queue entry limit, optionally shuffled.
+    #[serde(rename = "play_source")]
+    PlaySource { source: MusicQueueSourceDto },
     #[serde(rename = "set_current")]
     SetCurrent { entry_id: u64, position_ms: i64 },
     /// Drops every entry after the named one, hidden entries
@@ -482,8 +539,9 @@ mod tests {
         assert_eq!(position, MusicQueuePositionRequestDto { revision: 2, entry_id: 9, position_ms: 42 });
         let report: MusicScrobbleRequestDto = serde_json::from_str("{}").expect("empty report body");
         assert_eq!(report, MusicScrobbleRequestDto { time_ms: None });
-        let update: MusicPlaylistUpdateRequestDto = serde_json::from_str("{\"public\":true}").expect("update body");
-        assert_eq!(update, MusicPlaylistUpdateRequestDto { name: None, public: Some(true), track_ids: None });
+        let update: MusicPlaylistOpsRequestDto =
+            serde_json::from_str("{\"ops\":[{\"op\":\"set_public\",\"public\":true}]}").expect("playlist ops body");
+        assert_eq!(update, MusicPlaylistOpsRequestDto { ops: vec![MusicPlaylistOp::SetPublic { public: true }] });
         let stream = MusicStreamUrlDto { url: "/api/v1/music/stream/tr-1?token=abc".to_string(), expires_in: 3600 };
         let json = serde_json::to_string(&stream).expect("serialize stream url");
         assert_eq!(json, "{\"url\":\"/api/v1/music/stream/tr-1?token=abc\",\"expires_in\":3600}");
@@ -501,6 +559,70 @@ mod tests {
         assert_eq!(
             serde_json::to_string(&batch.ops[0]).expect("remove_after serializes"),
             "{\"op\":\"remove_after\",\"entry_id\":9}"
+        );
+    }
+
+    #[test]
+    fn playlist_ops_and_queue_sources_roundtrip_exactly() {
+        let batch: MusicPlaylistOpsRequestDto = serde_json::from_str(
+            "{\"ops\":[{\"op\":\"rename\",\"name\":\"New\"},{\"op\":\"set_public\",\"public\":true},\
+             {\"op\":\"set_comment\",\"comment\":null},{\"op\":\"append\",\"track_ids\":[\"a\"]},\
+             {\"op\":\"append_source\",\"source\":{\"source\":\"album\",\"id\":\"al-1\"}},\
+             {\"op\":\"remove_at\",\"positions\":[0,2]},{\"op\":\"move\",\"from\":1,\"to\":0}]}",
+        )
+        .expect("playlist ops parse");
+        assert_eq!(batch.ops.len(), 7);
+        assert_eq!(batch.ops[0], MusicPlaylistOp::Rename { name: "New".to_string() });
+        assert_eq!(batch.ops[2], MusicPlaylistOp::SetComment { comment: None });
+        assert_eq!(
+            batch.ops[4],
+            MusicPlaylistOp::AppendSource {
+                source: MusicPlaylistSourceDto { source: "album".to_string(), id: "al-1".to_string() }
+            }
+        );
+        assert_eq!(batch.ops[6], MusicPlaylistOp::Move { from: 1, to: 0 });
+        assert_eq!(
+            serde_json::to_string(&batch.ops[5]).expect("remove_at serializes"),
+            "{\"op\":\"remove_at\",\"positions\":[0,2]}"
+        );
+        let queue: MusicQueueOpsRequestDto = serde_json::from_str(
+            "{\"ops\":[{\"op\":\"play_source\",\"source\":{\"source\":\"playlist\",\"id\":\"pl-1\",\"shuffle_seed\":42}},\
+             {\"op\":\"append_source\",\"source\":{\"source\":\"genre\",\"id\":\"Rock\",\"start_index\":2}}]}",
+        )
+        .expect("queue source ops parse");
+        assert_eq!(
+            queue.ops[0],
+            MusicQueueOp::PlaySource {
+                source: MusicQueueSourceDto {
+                    source: "playlist".to_string(),
+                    id: "pl-1".to_string(),
+                    start_index: None,
+                    shuffle_seed: Some(42),
+                }
+            }
+        );
+        assert_eq!(
+            serde_json::to_string(&queue.ops[0]).expect("play_source serializes"),
+            "{\"op\":\"play_source\",\"source\":{\"source\":\"playlist\",\"id\":\"pl-1\",\"shuffle_seed\":42}}"
+        );
+        assert_eq!(
+            serde_json::to_string(&queue.ops[1]).expect("append_source serializes"),
+            "{\"op\":\"append_source\",\"source\":{\"source\":\"genre\",\"id\":\"Rock\",\"start_index\":2}}"
+        );
+        let bare: MusicQueueOpsRequestDto = serde_json::from_str(
+            "{\"ops\":[{\"op\":\"append_source\",\"source\":{\"source\":\"album\",\"id\":\"al-1\"}}]}",
+        )
+        .expect("bare source parses");
+        assert_eq!(
+            bare.ops[0],
+            MusicQueueOp::AppendSource {
+                source: MusicQueueSourceDto {
+                    source: "album".to_string(),
+                    id: "al-1".to_string(),
+                    start_index: None,
+                    shuffle_seed: None,
+                }
+            }
         );
     }
 

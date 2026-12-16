@@ -155,7 +155,10 @@ async fn put_listenbrainz(
     let saved = state
         .subsonic_users
         .update_if_epoch(&key, epoch, |data| {
-            data.listenbrainz_token.clone_from(&token);
+            if data.listenbrainz_token != token {
+                data.listenbrainz_token.clone_from(&token);
+                data.bump_listenbrainz_connection();
+            }
             Ok((data.listenbrainz_token.is_some(), data.lastfm.as_ref().map(|session| session.username.clone())))
         })
         .await;
@@ -364,6 +367,7 @@ async fn lastfm_callback_with_base(state: &AppState, token: &str, base: &str) ->
                 return Err(crate::api::model::UserStateError::Stale);
             }
             data.lastfm = Some(LastFmSessionData { session_key: session_key.clone(), username: stored_username });
+            data.bump_lastfm_connection();
             Ok(())
         })
         .await;
@@ -468,6 +472,7 @@ async fn delete_lastfm(
         .subsonic_users
         .update_if_epoch(&key, epoch, |data| {
             data.lastfm = None;
+            data.bump_lastfm_connection();
             data.lastfm_auth_attempt = attempt;
             Ok((data.listenbrainz_token.is_some(), data.lastfm.as_ref().map(|session| session.username.clone())))
         })

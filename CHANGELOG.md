@@ -2,12 +2,32 @@
 
 ## Unreleased
 
+- **Playlist edits and whole-list queue plays travel as operations and sources, not track lists.** Playlist
+  changes now go through `POST /api/v1/me/music/playlists/{id}/ops` as one atomic batch (`rename`, `set_public`,
+  `set_comment`, `append`, `append_source`, `remove_at`, `move`): positions count the visible entries, hidden
+  entries stay stored, a rejected batch changes nothing, and the answer carries the playlist header only. The
+  full-list playlist PUT and the tracks append route are gone; Subsonic `updatePlaylist` keeps its protocol
+  replace semantics. Queue `play_source` and `append_source` name a playlist, album, artist or genre and the
+  server expands the visible tracks capped at the 5000-entry queue limit, optionally shuffled by seed, so
+  play, shuffle and add-to-queue of whole lists send no track list and the player refetches only the page
+  around the new current entry. Add-to-playlist from an album or artist sends a source the same way.
+
+- **Playlist detail pages by default, issued media URLs follow the Player API switch, and queued scrobbles
+  stay bound to their connection.** `GET /api/v1/me/music/playlists/{id}` without a `limit` now answers the
+  default page of 50 tracks, and the Web UI playlist page loads further pages on scroll (play, shuffle and track
+  removal fetch the whole list first). Redeeming a stream or cover URL rechecks the effective Player API access,
+  so disabling it stops already issued URLs with 403. A queued ListenBrainz or Last.fm job captures the connection
+  generation at enqueue and drops instead of sending when the token or session was replaced, disconnected or
+  cleared in between; plays for a disabled or unconnected service no longer fill the provider queues. A rejected
+  playlist edit now keeps the old name and public flag, and a bound Spotify re-save no longer fails on the
+  submitted name it never uses (an unknown destination answers 409).
+
 - **Music list answers stream as JSON or CBOR, and queue tail edits reach the whole queue.** The Web UI music list
   routes (home, albums, album, artists, artist, songs, genres, genre, playlists, playlist detail, search and the
   queue page) now stream their answers through the shared serialization helpers and answer CBOR on
   `Accept: application/cbor`, which the Web UI requests for these routes; both shapes decode to the same DTOs.
-  `GET /api/v1/me/music/playlists/{id}` gained `offset`/`limit` paging for its tracks (without a `limit` it still
-  answers every visible track). The queue ops gained `remove_after` and `shuffle_after`, which act on every entry
+  `GET /api/v1/me/music/playlists/{id}` gained `offset`/`limit` paging for its tracks (without a `limit` it
+  answers the default page). The queue ops gained `remove_after` and `shuffle_after`, which act on every entry
   after the named one server side, hidden entries included, so clear-upcoming and shuffle no longer stop at the
   loaded player window. The player prefetches the next queue page when the current entry nears the window edge and
   fetches around the current entry when a move runs past the window, instead of stalling at its edge.

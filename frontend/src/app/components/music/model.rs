@@ -1,4 +1,4 @@
-use shared::model::{MusicHomeDto, MusicTrackDto, SortOrder};
+use shared::model::{MusicHomeDto, MusicPlaylistSourceDto, MusicQueueSourceDto, MusicTrackDto, SortOrder};
 use std::collections::HashMap;
 
 /// Page size of the infinite-scroll library lists.
@@ -255,6 +255,7 @@ pub fn format_duration_secs(duration_secs: Option<u64>) -> String {
 }
 
 /// Total duration of a track list in seconds; unknown durations count zero.
+#[cfg(test)]
 pub fn total_duration_secs(tracks: &[MusicTrackDto]) -> u64 {
     tracks.iter().filter_map(|track| track.duration_secs).sum()
 }
@@ -356,6 +357,28 @@ impl PageWindow {
     /// Drops the loaded pages, for example after a sort change.
     #[cfg(test)]
     pub fn reset(&mut self) { *self = Self::default(); }
+}
+
+/// The rows after one accepted page of an infinite list. Offset
+/// zero starts a new list, so its rows come from the page alone
+/// and never from whatever a previous render still held; later
+/// offsets append the page to the loaded rows.
+pub fn paged_rows<T: Clone>(existing: &[T], page: Vec<T>, offset: usize) -> Vec<T> {
+    if offset == 0 {
+        return page;
+    }
+    let mut next = existing.to_vec();
+    next.extend(page);
+    next
+}
+
+/// The page window after one accepted page. Offset zero restarts
+/// the window from empty before counting the new page; later
+/// offsets keep counting from the loaded pages.
+pub fn paged_window(window: &PageWindow, page_items: usize, total: usize, offset: usize) -> PageWindow {
+    let mut next = if offset == 0 { PageWindow::new() } else { window.clone() };
+    next.append(page_items, total);
+    next
 }
 
 /// The page count of a paged table: zero items stay at zero pages.
@@ -473,6 +496,7 @@ pub struct StarOverrides {
 }
 
 impl StarOverrides {
+    #[cfg(test)]
     pub fn new() -> Self { Self::default() }
 
     /// The shown star state of one item.
@@ -513,6 +537,7 @@ impl StarOverrides {
     }
 
     /// Whether a toggle write of one item is still in flight.
+    #[cfg(test)]
     pub fn is_pending(&self, id: &str) -> bool { self.pending.contains_key(id) }
 
     /// The current local-write revision: every toggle start and
@@ -629,9 +654,56 @@ impl StarOverrides {
     pub fn is_empty(&self) -> bool { self.values.is_empty() }
 }
 
+/// The live owner of one `StarOverrides` map. Every update mutates
+/// the cell synchronously, so a toggle, its settle and a fetch
+/// reconcile always act on the newest state, never on a render
+/// snapshot. Renders read `snapshot`, fetches read
+/// `write_revision` from the cell at dispatch time.
+#[derive(Debug, Default)]
+pub struct StarOwnerCell {
+    overrides: std::cell::RefCell<StarOverrides>,
+}
+
+impl StarOwnerCell {
+    pub fn new() -> Self { Self::default() }
+
+    /// A copy of the current overrides for one render.
+    pub fn snapshot(&self) -> StarOverrides { self.overrides.borrow().clone() }
+
+    /// The live write revision, read at fetch dispatch time.
+    pub fn write_revision(&self) -> u64 { self.overrides.borrow().write_revision() }
+
+    /// Runs one update against the live overrides and reports
+    /// whether the entry applied.
+    pub fn apply(&self, update: &dyn Fn(&mut StarOverrides) -> bool) -> bool {
+        update(&mut self.overrides.borrow_mut())
+    }
+}
+
+/// The shuffle seed of one source play: the chosen seed for a
+/// shuffled play, none for an ordered one. The server shuffles
+/// its expansion with the seed, so no track list travels.
+pub fn shuffle_seed_for(shuffle: bool, seed: u64) -> Option<u64> { shuffle.then_some(seed) }
+
+/// One queue source descriptor for a server-side play or append.
+pub fn queue_source(
+    source: &str,
+    id: &str,
+    start_index: Option<usize>,
+    shuffle_seed: Option<u64>,
+) -> MusicQueueSourceDto {
+    MusicQueueSourceDto { source: source.to_string(), id: id.to_string(), start_index, shuffle_seed }
+}
+
+/// One playlist source descriptor for a server-side append.
+pub fn playlist_source(source: &str, id: &str) -> MusicPlaylistSourceDto {
+    MusicPlaylistSourceDto { source: source.to_string(), id: id.to_string() }
+}
+
 /// A shuffled copy of a track list. The seed keeps the order stable
 /// for one call site and testable; seeds of zero take a fixed nonzero
 /// mixer constant so the sequence never degenerates.
+#[cfg(test)]
 pub fn shuffled_tracks(tracks: &[MusicTrackDto], mut seed: u64) -> Vec<MusicTrackDto> {
     let mut shuffled = tracks.to_vec();
     if shuffled.len() < 2 {

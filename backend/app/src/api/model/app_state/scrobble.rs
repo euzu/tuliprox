@@ -81,11 +81,15 @@ pub struct ScrobbleJob {
     pub recording_mbid: Option<String>,
     pub release_mbid: Option<String>,
     pub artist_mbids: Vec<String>,
+    /// `ListenBrainz` connection generation captured at enqueue.
+    pub listenbrainz_connection_id: u64,
+    /// `Last.fm` connection generation captured at enqueue.
+    pub lastfm_connection_id: u64,
 }
 
 /// Resolves the track metadata of one event from the index snapshot.
 /// Returns None for a track that left the index or has no artist.
-fn resolve_job(index: &MusicIndex, event: &ScrobbleEvent) -> Option<ScrobbleJob> {
+fn resolve_job(index: &MusicIndex, event: &ScrobbleEvent, connection_ids: (u64, u64)) -> Option<ScrobbleJob> {
     let track = index.track(&event.track_id)?;
     let artist_name = |id: usize| index.artists().get(id).map(|artist| artist.name.to_string());
     let artist = track.artist_ids.first().and_then(|id| artist_name(*id))?;
@@ -119,6 +123,8 @@ fn resolve_job(index: &MusicIndex, event: &ScrobbleEvent) -> Option<ScrobbleJob>
             .map(ToString::to_string)
             .filter(|mbid| !mbid.is_empty()),
         artist_mbids,
+        listenbrainz_connection_id: connection_ids.0,
+        lastfm_connection_id: connection_ids.1,
     })
 }
 
@@ -137,14 +143,39 @@ pub struct ScrobbleForwarder {
     listenbrainz_tx: mpsc::Sender<ScrobbleJob>,
     lastfm_tx: mpsc::Sender<ScrobbleJob>,
     index: Arc<MusicIndexHolder>,
+    app_config: Option<Arc<AppConfig>>,
+    users: Option<Arc<SubsonicUserState>>,
     dropped: AtomicU64,
     last_drop_warn_ms: AtomicU64,
 }
 
 impl ScrobbleForwarder {
     /// A forwarder on one channel of the given capacity per provider,
-    /// plus the receivers the workers drain.
+    /// plus the receivers the workers drain. Without config and user
+    /// state the hook queues for both providers; the production
+    /// wiring uses `with_state`, which gates the enqueue.
     pub fn with_capacity(index: Arc<MusicIndexHolder>, capacity: usize) -> (Arc<Self>, ScrobbleChannels) {
+        Self::build(index, capacity, None, None)
+    }
+
+    /// A forwarder that checks the provider switch and the stored
+    /// connection before enqueueing, and captures the connection
+    /// generation into each job.
+    pub fn with_state(
+        index: Arc<MusicIndexHolder>,
+        capacity: usize,
+        app_config: Arc<AppConfig>,
+        users: Arc<SubsonicUserState>,
+    ) -> (Arc<Self>, ScrobbleChannels) {
+        Self::build(index, capacity, Some(app_config), Some(users))
+    }
+
+    fn build(
+        index: Arc<MusicIndexHolder>,
+        capacity: usize,
+        app_config: Option<Arc<AppConfig>>,
+        users: Option<Arc<SubsonicUserState>>,
+    ) -> (Arc<Self>, ScrobbleChannels) {
         let (listenbrainz_tx, listenbrainz) = mpsc::channel(capacity);
         let (lastfm_tx, lastfm) = mpsc::channel(capacity);
         (
@@ -152,11 +183,25 @@ impl ScrobbleForwarder {
                 listenbrainz_tx,
                 lastfm_tx,
                 index,
+                app_config,
+                users,
                 dropped: AtomicU64::new(0),
                 last_drop_warn_ms: AtomicU64::new(0),
             }),
             ScrobbleChannels { listenbrainz, lastfm },
         )
+    }
+
+    /// The provider switches of the loaded config, in
+    /// `ListenBrainz`, `Last.fm` order.
+    fn provider_enabled(&self) -> (bool, bool) {
+        let Some(app_config) = &self.app_config else { return (true, true) };
+        let loaded = app_config.config.load();
+        let scrobbling = loaded
+            .subsonic
+            .as_ref()
+            .map_or_else(crate::model::ScrobblingConfig::default, |subsonic| subsonic.scrobbling.clone());
+        (scrobbling.listenbrainz.enabled, scrobbling.lastfm.enabled)
     }
 
     /// Jobs dropped because the channel was full.
@@ -176,12 +221,29 @@ impl ScrobbleForwarder {
 
 impl ScrobbleHook for ScrobbleForwarder {
     fn on_scrobble(&self, event: &ScrobbleEvent) {
+        // With state attached, a provider only receives the job when
+        // it is enabled and the user is connected to it, and the job
+        // carries the connection generations of this moment. A
+        // state that is not loaded for the captured incarnation
+        // drops the event whole, like the worker would.
+        let (connection_ids, listenbrainz_ok, lastfm_ok) = match &self.users {
+            Some(users) => {
+                let Some(connections) = users.scrobble_connections(&event.key, event.epoch) else { return };
+                let (listenbrainz_on, lastfm_on) = self.provider_enabled();
+                (
+                    (connections.listenbrainz_connection_id, connections.lastfm_connection_id),
+                    listenbrainz_on && connections.listenbrainz_connected,
+                    lastfm_on && connections.lastfm_connected,
+                )
+            }
+            None => ((0, 0), true, true),
+        };
         let index = self.index.load();
-        let Some(job) = resolve_job(&index, event) else { return };
-        if self.listenbrainz_tx.try_send(job.clone()).is_err() {
+        let Some(job) = resolve_job(&index, event, connection_ids) else { return };
+        if listenbrainz_ok && self.listenbrainz_tx.try_send(job.clone()).is_err() {
             self.note_drop();
         }
-        if self.lastfm_tx.try_send(job).is_err() {
+        if lastfm_ok && self.lastfm_tx.try_send(job).is_err() {
             self.note_drop();
         }
     }
@@ -627,6 +689,7 @@ async fn clear_lastfm_session_if_matches(
         .update_if_epoch(key, epoch, |data| {
             if data.lastfm.as_ref().is_some_and(|session| session.session_key == used_session_key) {
                 data.lastfm = None;
+                data.bump_lastfm_connection();
             }
             Ok(())
         })
@@ -661,7 +724,12 @@ async fn process_attempt(
             if !scrobbling.listenbrainz.enabled {
                 return None;
             }
-            let stored = match users.read_if_epoch(&job.key, job.epoch, |data| data.listenbrainz_token.clone()).await {
+            let stored = match users
+                .read_if_epoch(&job.key, job.epoch, |data| {
+                    (data.listenbrainz_token.clone(), data.listenbrainz_connection_id)
+                })
+                .await
+            {
                 Ok(Some(stored)) => stored,
                 Ok(None) => return None,
                 Err(err) => {
@@ -669,7 +737,12 @@ async fn process_attempt(
                     return None;
                 }
             };
-            let token = stored.as_deref()?;
+            let (token, connection_id) = stored;
+            let token = token.as_deref()?;
+            if connection_id != job.listenbrainz_connection_id {
+                log::debug!("dropping queued ListenBrainz scrobble of {}: the connection changed", job.username);
+                return None;
+            }
             let client = http_clients.default.load_full();
             match send_listenbrainz(&client, &scrobbling.listenbrainz.api_url, token, job).await {
                 SendOutcome::Retryable(asked) => retry_delay(job, attempt, asked, config.backoff_base),
@@ -680,7 +753,10 @@ async fn process_attempt(
             if !scrobbling.lastfm.enabled {
                 return None;
             }
-            let stored = match users.read_if_epoch(&job.key, job.epoch, |data| data.lastfm.clone()).await {
+            let stored = match users
+                .read_if_epoch(&job.key, job.epoch, |data| (data.lastfm.clone(), data.lastfm_connection_id))
+                .await
+            {
                 Ok(Some(stored)) => stored,
                 Ok(None) => return None,
                 Err(err) => {
@@ -688,8 +764,16 @@ async fn process_attempt(
                     return None;
                 }
             };
-            let (api_key, api_secret, session) =
-                (scrobbling.lastfm.api_key.as_deref()?, scrobbling.lastfm.api_secret.as_deref()?, stored.as_ref()?);
+            let (stored_session, connection_id) = stored;
+            if connection_id != job.lastfm_connection_id {
+                log::debug!("dropping queued Last.fm scrobble of {}: the connection changed", job.username);
+                return None;
+            }
+            let (api_key, api_secret, session) = (
+                scrobbling.lastfm.api_key.as_deref()?,
+                scrobbling.lastfm.api_secret.as_deref()?,
+                stored_session.as_ref()?,
+            );
             let long_enough = !job.submission || job.duration_secs.is_none_or(|secs| secs > LASTFM_MIN_DURATION_SECS);
             if !long_enough {
                 return None;
@@ -864,7 +948,8 @@ pub fn spawn_scrobble_forwarder(
     users: Arc<SubsonicUserState>,
     cancel: CancellationToken,
 ) -> Arc<ScrobbleForwarder> {
-    let (forwarder, channels) = ScrobbleForwarder::with_capacity(index, SCROBBLE_CHANNEL_CAPACITY);
+    let (forwarder, channels) =
+        ScrobbleForwarder::with_state(index, SCROBBLE_CHANNEL_CAPACITY, Arc::clone(&app_config), Arc::clone(&users));
     tokio::spawn(run_scrobble_worker(
         channels.listenbrainz,
         channels.lastfm,
@@ -1097,6 +1182,8 @@ mod tests {
             recording_mbid: Some("rec-mbid".to_string()),
             release_mbid: Some("alb-mbid".to_string()),
             artist_mbids: vec!["art-mbid".to_string()],
+            listenbrainz_connection_id: 0,
+            lastfm_connection_id: 0,
         }
     }
 
@@ -1292,7 +1379,12 @@ mod tests {
         track_id: String,
         lastfm_base: String,
     ) -> WorkerFixture {
-        let (forwarder, channels) = ScrobbleForwarder::with_capacity(holder, 1000);
+        let (forwarder, channels) = ScrobbleForwarder::with_state(
+            holder,
+            1000,
+            Arc::clone(&state.app_config),
+            Arc::clone(&state.subsonic_users),
+        );
         let cancel = CancellationToken::new();
         tokio::spawn(run_scrobble_worker(
             channels.listenbrainz,
@@ -1310,8 +1402,16 @@ mod tests {
         state
             .subsonic_users
             .update("music:alice-id", |data| {
-                data.listenbrainz_token = listenbrainz_token.map(str::to_string);
-                data.lastfm = lastfm.map(|(session_key, username)| LastFmSessionData { session_key, username });
+                let token = listenbrainz_token.map(str::to_string);
+                if data.listenbrainz_token != token {
+                    data.listenbrainz_token = token;
+                    data.bump_listenbrainz_connection();
+                }
+                let session = lastfm.map(|(session_key, username)| LastFmSessionData { session_key, username });
+                if data.lastfm != session {
+                    data.lastfm = session;
+                    data.bump_lastfm_connection();
+                }
                 Ok(())
             })
             .await
@@ -1400,7 +1500,12 @@ mod tests {
         let (holder, track_id) = fixture_holder(Some(200));
         let state = worker_state(dir.path(), Some(mock.url().to_string()), false);
         set_credentials(&state, Some("lb-token"), None).await;
-        let (forwarder, channels) = ScrobbleForwarder::with_capacity(holder, 1000);
+        let (forwarder, channels) = ScrobbleForwarder::with_state(
+            holder,
+            1000,
+            Arc::clone(&state.app_config),
+            Arc::clone(&state.subsonic_users),
+        );
         let tokens = state.cancel_tokens.load();
         let cancel = tokens.subsonic.clone();
         tokio::spawn(run_scrobble_worker(
@@ -1763,7 +1868,12 @@ mod tests {
         let (holder, track_id) = fixture_holder(Some(200));
         let state = worker_state(dir.path(), Some(mock.url().to_string()), false);
         set_credentials(&state, Some("lb-token"), None).await;
-        let (forwarder, channels) = ScrobbleForwarder::with_capacity(holder, 1000);
+        let (forwarder, channels) = ScrobbleForwarder::with_state(
+            holder,
+            1000,
+            Arc::clone(&state.app_config),
+            Arc::clone(&state.subsonic_users),
+        );
         let cancel = CancellationToken::new();
         tokio::spawn(run_scrobble_worker(
             channels.listenbrainz,
@@ -1808,7 +1918,12 @@ mod tests {
         let (holder, track_id) = fixture_holder(Some(200));
         let state = worker_state(dir.path(), Some(mock.url().to_string()), false);
         set_credentials(&state, Some("old-token"), None).await;
-        let (forwarder, channels) = ScrobbleForwarder::with_capacity(holder, 1000);
+        let (forwarder, channels) = ScrobbleForwarder::with_state(
+            holder,
+            1000,
+            Arc::clone(&state.app_config),
+            Arc::clone(&state.subsonic_users),
+        );
         let hook: Arc<dyn ScrobbleHook> = forwarder.clone();
         state.subsonic_users.set_scrobble_hook(Some(hook));
         let predecessor_epoch = state.subsonic_users.epoch("music:alice-id");
@@ -1900,5 +2015,111 @@ mod tests {
             "a popped slot accepts the rescheduled retry"
         );
         assert_eq!(heap.len() as u64, capacity);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn queued_listenbrainz_job_drops_after_token_replace() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let mock = MockServer::start(vec![MockResponse::new(200, "{}")]).await;
+        let (holder, track_id) = fixture_holder(Some(200));
+        let state = worker_state(dir.path(), Some(mock.url().to_string()), false);
+        set_credentials(&state, Some("token-a"), None).await;
+        let fixture = spawn_worker(state, holder, track_id, String::new());
+        fire(&fixture, true);
+        set_credentials(&fixture.state, Some("token-b"), None).await;
+        advance_steps(40).await;
+        assert_eq!(mock.request_count(), 0, "a job queued for the old token never sends with the new token");
+        fixture.cancel.cancel();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn queued_listenbrainz_job_sends_with_unchanged_token() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let mock = MockServer::start(vec![MockResponse::new(200, "{}")]).await;
+        let (holder, track_id) = fixture_holder(Some(200));
+        let state = worker_state(dir.path(), Some(mock.url().to_string()), false);
+        set_credentials(&state, Some("token-a"), None).await;
+        let fixture = spawn_worker(state, holder, track_id, String::new());
+        fire(&fixture, true);
+        assert!(wait_for_requests(&mock, 1).await, "unchanged token still sends");
+        let requests = mock.requests();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].header("authorization"), Some("Token token-a"));
+        fixture.cancel.cancel();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn queued_listenbrainz_retry_drops_after_token_replace() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let mock = MockServer::start(vec![MockResponse::new(503, "{}"), MockResponse::new(200, "{}")]).await;
+        let (holder, track_id) = fixture_holder(Some(200));
+        let state = worker_state(dir.path(), Some(mock.url().to_string()), false);
+        set_credentials(&state, Some("token-a"), None).await;
+        let fixture = spawn_worker(state, holder, track_id, String::new());
+        fire(&fixture, true);
+        assert!(wait_for_requests(&mock, 1).await, "first attempt sends with the queued token");
+        set_credentials(&fixture.state, Some("token-b"), None).await;
+        advance_steps(60).await;
+        assert_eq!(mock.request_count(), 1, "the retry never sends with the replaced token");
+        fixture.cancel.cancel();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn queued_lastfm_job_drops_after_session_replace() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let mock = MockServer::start(vec![MockResponse::new(200, "{}")]).await;
+        let (holder, track_id) = fixture_holder(Some(200));
+        let state = worker_state(dir.path(), None, true);
+        set_credentials(&state, None, Some(("session-a".to_string(), "lfuser".to_string()))).await;
+        let fixture = spawn_worker(Arc::clone(&state), holder, track_id, mock.url().to_string());
+        fire(&fixture, true);
+        set_credentials(&fixture.state, None, Some(("session-b".to_string(), "lfuser".to_string()))).await;
+        advance_steps(40).await;
+        assert_eq!(mock.request_count(), 0, "a job queued for the old session never sends with the new session");
+        fixture.cancel.cancel();
+    }
+
+    #[tokio::test]
+    async fn forwarder_enqueues_nothing_without_a_connection_or_when_disabled() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let (holder, track_id) = fixture_holder(Some(200));
+        let state = worker_state(dir.path(), Some("http://127.0.0.1:9".to_string()), true);
+        set_credentials(&state, None, None).await;
+        let (forwarder, mut channels) = ScrobbleForwarder::with_state(
+            Arc::clone(&holder),
+            10,
+            Arc::clone(&state.app_config),
+            Arc::clone(&state.subsonic_users),
+        );
+        let event = ScrobbleEvent {
+            key: "music:alice-id".to_string(),
+            username: "alice".to_string(),
+            track_id: track_id.clone(),
+            played_at_ms: 1_700_000_000_000,
+            submission: true,
+            epoch: state.subsonic_users.epoch("music:alice-id"),
+        };
+        forwarder.on_scrobble(&event);
+        assert!(channels.listenbrainz.try_recv().is_err(), "no ListenBrainz job without a connection");
+        assert!(channels.lastfm.try_recv().is_err(), "no Last.fm job without a connection");
+
+        // A connected but disabled provider also stays empty, while
+        // the enabled provider receives its job.
+        let (holder, track_id) = fixture_holder(Some(200));
+        let state = worker_state(dir.path(), None, true);
+        set_credentials(&state, Some("lb-token"), Some(("lf-session".to_string(), "lfuser".to_string()))).await;
+        let (forwarder, mut channels) =
+            ScrobbleForwarder::with_state(holder, 10, Arc::clone(&state.app_config), Arc::clone(&state.subsonic_users));
+        let event = ScrobbleEvent {
+            key: "music:alice-id".to_string(),
+            username: "alice".to_string(),
+            track_id,
+            played_at_ms: 1_700_000_000_000,
+            submission: true,
+            epoch: state.subsonic_users.epoch("music:alice-id"),
+        };
+        forwarder.on_scrobble(&event);
+        assert!(channels.listenbrainz.try_recv().is_err(), "no ListenBrainz job while the provider is disabled");
+        assert!(channels.lastfm.try_recv().is_ok(), "the enabled connected provider receives its job");
     }
 }

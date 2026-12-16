@@ -68,7 +68,7 @@ struct TrackTableWiring {
     on_add_to_playlist: Callback<MusicTrackDto>,
     on_open_album: Option<Callback<(String, String)>>,
     on_open_artist: Option<Callback<(String, String)>>,
-    on_remove: Option<Callback<MusicTrackDto>>,
+    on_remove: Option<Callback<(MusicTrackDto, usize)>>,
     on_sort: Callback<Option<(usize, SortOrder)>, ()>,
     overrides: Rc<StarOverrides>,
     on_overrides: Callback<StarOverrideUpdate>,
@@ -246,7 +246,7 @@ fn use_track_table_context(props: &TrackTableProps) -> TrackTableContext {
     // One star owner for the whole table: the star column and the
     // row Actions menu read and write the same map. A page may
     // pass its own owner; otherwise the table owns it.
-    let (own_overrides, own_apply) = use_star_overrides();
+    let (own_overrides, own_apply, _own_live) = use_star_overrides();
     let overrides = props.overrides.clone().unwrap_or_else(|| own_overrides.clone());
     let on_overrides = props.on_overrides.clone().unwrap_or_else(|| own_apply.clone());
     // A shared page owner reconciles at its fetch completions.
@@ -305,7 +305,7 @@ pub struct TrackTableProps {
     pub on_open_artist: Option<Callback<(String, String)>>,
     /// Extra menu entry that removes the track from its playlist.
     #[prop_or_default]
-    pub on_remove: Option<Callback<MusicTrackDto>>,
+    pub on_remove: Option<Callback<(MusicTrackDto, usize)>>,
     #[prop_or_default]
     pub on_sort: Option<Callback<Option<(usize, SortOrder)>, ()>>,
     /// Plays from one global song offset across pages instead of

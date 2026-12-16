@@ -1,4 +1,4 @@
-use shared::model::{MusicQueueOp, MusicQueuePageDto, MusicTrackDto};
+use shared::model::{MusicQueueOp, MusicQueuePageDto, MusicQueueSourceDto, MusicTrackDto};
 use std::collections::{HashMap, HashSet};
 
 /// Seconds of playback after which a play counts as a scrobble.
@@ -390,13 +390,45 @@ pub struct QueuedTrack {
 /// it has landed and its entry id is known.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PendingEdit {
-    Append { local_keys: Vec<u64>, track_ids: Vec<String> },
-    InsertAfter { after_local_key: Option<u64>, local_keys: Vec<u64>, track_ids: Vec<String> },
-    Remove { local_keys: Vec<u64> },
-    Move { local_key: u64, after_local_key: Option<u64> },
-    Play { local_keys: Vec<u64>, track_ids: Vec<String>, start_index: usize },
-    RemoveAfter { after_local_key: Option<u64> },
-    ShuffleAfter { after_local_key: Option<u64>, seed: u64 },
+    Append {
+        local_keys: Vec<u64>,
+        track_ids: Vec<String>,
+    },
+    InsertAfter {
+        after_local_key: Option<u64>,
+        local_keys: Vec<u64>,
+        track_ids: Vec<String>,
+    },
+    Remove {
+        local_keys: Vec<u64>,
+    },
+    Move {
+        local_key: u64,
+        after_local_key: Option<u64>,
+    },
+    Play {
+        local_keys: Vec<u64>,
+        track_ids: Vec<String>,
+        start_index: usize,
+    },
+    /// Plays one server-side source. No local entries exist for
+    /// it until the queue refetch after the edit lands, so it
+    /// creates no local keys; the intent guards the autoplay.
+    PlaySource {
+        source: MusicQueueSourceDto,
+        intent: u64,
+    },
+    /// Appends one server-side source at the queue end.
+    AppendSource {
+        source: MusicQueueSourceDto,
+    },
+    RemoveAfter {
+        after_local_key: Option<u64>,
+    },
+    ShuffleAfter {
+        after_local_key: Option<u64>,
+        seed: u64,
+    },
 }
 
 impl PendingEdit {
@@ -408,7 +440,12 @@ impl PendingEdit {
             Self::Append { local_keys, .. } => local_keys,
             Self::InsertAfter { local_keys, .. } => local_keys,
             Self::Play { local_keys, .. } => local_keys,
-            Self::Remove { .. } | Self::Move { .. } | Self::RemoveAfter { .. } | Self::ShuffleAfter { .. } => &[],
+            Self::Remove { .. }
+            | Self::Move { .. }
+            | Self::RemoveAfter { .. }
+            | Self::ShuffleAfter { .. }
+            | Self::PlaySource { .. }
+            | Self::AppendSource { .. } => &[],
         }
     }
 
@@ -777,6 +814,9 @@ impl MusicQueue {
         changed
     }
 
+    /// Queues one server edit behind every edit made before it.
+    pub fn push_edit(&mut self, edit: PendingEdit) { self.pending_edits.push(edit); }
+
     /// Takes the queued server edits in the order they were made.
     pub fn drain_pending_edits(&mut self) -> Vec<PendingEdit> { std::mem::take(&mut self.pending_edits) }
 
@@ -938,6 +978,8 @@ pub fn resolve_edit(edit: &PendingEdit, queue: &MusicQueue) -> Option<MusicQueue
         PendingEdit::Play { track_ids, start_index, .. } => {
             Some(MusicQueueOp::Play { track_ids: track_ids.clone(), start_index: *start_index })
         }
+        PendingEdit::PlaySource { source, .. } => Some(MusicQueueOp::PlaySource { source: source.clone() }),
+        PendingEdit::AppendSource { source } => Some(MusicQueueOp::AppendSource { source: source.clone() }),
         PendingEdit::RemoveAfter { after_local_key } => {
             let resolved_after = match after_local_key {
                 None => None,
@@ -1693,5 +1735,29 @@ mod tests {
         assert_eq!(guard.sequence_revision(), None, "cancelling clears the sequence");
         assert_eq!(guard.begin(6), None, "a cancelled guard never restarts");
         assert!(!guard.cancel_sequence(), "a settled guard has no sequence left");
+    }
+
+    #[test]
+    fn source_edits_resolve_without_local_entries() {
+        let queue = MusicQueue::new();
+        let source = MusicQueueSourceDto {
+            source: "album".to_string(),
+            id: "al-1".to_string(),
+            start_index: Some(1),
+            shuffle_seed: Some(42),
+        };
+        let play = PendingEdit::PlaySource { source: source.clone(), intent: 9 };
+        assert!(play.created_local_keys().is_empty(), "a source play creates no local entries");
+        assert_eq!(
+            resolve_edit(&play, &queue),
+            Some(MusicQueueOp::PlaySource { source: source.clone() }),
+            "a source play resolves with no server ids known"
+        );
+        let append = PendingEdit::AppendSource { source: source.clone() };
+        assert_eq!(
+            resolve_edit(&append, &queue),
+            Some(MusicQueueOp::AppendSource { source }),
+            "a source append resolves with no server ids known"
+        );
     }
 }
