@@ -5,13 +5,7 @@ use super::{
     SortedLeafIndexCollector, StoredDatabase, VerificationReport, VerifiedIdentity,
 };
 use serde::{Deserialize, Serialize};
-use std::{
-    borrow::Borrow,
-    collections::BTreeMap,
-    fs::{File, OpenOptions},
-    io,
-    path::Path,
-};
+use std::{borrow::Borrow, collections::BTreeMap, fs::File, io, path::Path};
 
 impl<K: Ord, V> Default for BPlusTree<K, V> {
     fn default() -> Self { Self::new() }
@@ -164,7 +158,9 @@ where
         // The builder streams into the temp file, so it exists from here on - every error
         // path below has to remove it again.
         let prepared = (|| {
-            let mut sink = PageSink::new(OpenOptions::new().write(true).create_new(true).open(&temp_path)?);
+            let mut sink = PageSink::new(
+                super::super::wal::owner_only_create_options().write(true).create_new(true).open(&temp_path)?,
+            );
             let root_page_id = build_pages(entries, &mut sink, collector)?;
             let header = DatabaseHeader {
                 root_page_id,

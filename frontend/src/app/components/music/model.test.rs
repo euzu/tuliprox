@@ -738,7 +738,8 @@ fn source_builders_carry_exactly_the_chosen_fields() {
         serde_json::to_string(&MusicPlaylistOp::AppendSource { source: append }).expect("append source serializes"),
         "{\"op\":\"append_source\",\"source\":{\"source\":\"artist\",\"id\":\"ar-1\"}}"
     );
-    let batch = MusicPlaylistOpsRequestDto { ops: vec![MusicPlaylistOp::RemoveAt { positions: vec![3] }] };
+    let batch =
+        MusicPlaylistOpsRequestDto { revision: None, ops: vec![MusicPlaylistOp::RemoveAt { positions: vec![3] }] };
     assert_eq!(
         serde_json::to_string(&batch).expect("playlist ops serialize"),
         "{\"ops\":[{\"op\":\"remove_at\",\"positions\":[3]}]}"

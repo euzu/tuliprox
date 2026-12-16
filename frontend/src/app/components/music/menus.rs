@@ -709,6 +709,7 @@ pub fn AddToPlaylistDialog(props: &AddToPlaylistDialogProps) -> Html {
         let translate = translate.clone();
         let busy = busy.clone();
         let close = close.clone();
+        let playlists = playlists.clone();
         let target = target.clone();
         Callback::from(move |playlist_id: String| {
             if *busy {
@@ -720,13 +721,18 @@ pub fn AddToPlaylistDialog(props: &AddToPlaylistDialogProps) -> Html {
             let translate = translate.clone();
             let busy = busy.clone();
             let close = close.clone();
+            let playlists = playlists.clone();
             let target = target.clone();
             spawn_local(async move {
                 let op = match &target {
                     AddToPlaylistTarget::Track(track) => MusicPlaylistOp::Append { track_ids: vec![track.id.clone()] },
                     AddToPlaylistTarget::Source(source, _) => MusicPlaylistOp::AppendSource { source: source.clone() },
                 };
-                let body = MusicPlaylistOpsRequestDto { ops: vec![op] };
+                let revision = (*playlists)
+                    .as_ref()
+                    .and_then(|own| own.iter().find(|playlist| playlist.id == playlist_id))
+                    .map(|playlist| playlist.revision);
+                let body = MusicPlaylistOpsRequestDto { revision, ops: vec![op] };
                 if service.post_playlist_ops(&playlist_id, &body).await.is_ok() {
                     toastr.success(translate.t("LABEL.MUSIC_BROWSE_ADDED_TO_PLAYLIST"));
                     busy.set(false);
@@ -760,23 +766,16 @@ pub fn AddToPlaylistDialog(props: &AddToPlaylistDialogProps) -> Html {
             let close = close.clone();
             let target = target.clone();
             spawn_local(async move {
-                let track_ids = match &target {
-                    AddToPlaylistTarget::Track(track) => vec![track.id.clone()],
-                    AddToPlaylistTarget::Source(_, _) => Vec::new(),
+                // One create carries the source, so a failed
+                // expansion leaves no empty playlist behind and a
+                // retry never creates a second one.
+                let (track_ids, source) = match &target {
+                    AddToPlaylistTarget::Track(track) => (vec![track.id.clone()], None),
+                    AddToPlaylistTarget::Source(source, _) => (Vec::new(), Some(source.clone())),
                 };
-                let body = shared::model::MusicPlaylistCreateRequestDto { name, track_ids };
-                let created = service.create_playlist(&body).await;
-                let appended = match (&created, &target) {
-                    (Ok(Some(created)), AddToPlaylistTarget::Source(source, _)) => {
-                        let body = MusicPlaylistOpsRequestDto {
-                            ops: vec![MusicPlaylistOp::AppendSource { source: source.clone() }],
-                        };
-                        service.post_playlist_ops(&created.playlist.id, &body).await.is_ok()
-                    }
-                    (Ok(Some(_)), AddToPlaylistTarget::Track(_)) => true,
-                    _ => false,
-                };
-                if appended {
+                let body = shared::model::MusicPlaylistCreateRequestDto { name, track_ids, source };
+                let created = matches!(service.create_playlist(&body).await, Ok(Some(_)));
+                if created {
                     toastr.success(translate.t("LABEL.MUSIC_BROWSE_PLAYLIST_CREATED"));
                     busy.set(false);
                     close.emit(());

@@ -395,7 +395,8 @@ each: `<storage_dir>/subsonic/users/<hash>.db`, where `<hash>` is the hex BLAKE3
 `music:<music_id>`. Only accounts with a `music_id` have music state. The state is kept
 in memory while the server runs; a flush writes only the records that changed, debounced about 2 seconds behind the
 last change and flushed on shutdown. Older JSON state files (`<hash>.json`) are ignored and not migrated. Because the
-file also holds the scrobbling credentials, treat `storage_dir` as confidential.
+file also holds the scrobbling credentials, treat `storage_dir` as confidential. The users directory and
+every database and write-ahead log file in it are owner-only (`0700`/`0600`) from creation.
 
 Limits per user: 1000 playlists with at most 10000 entries each (names up to 256 characters, comments up to 1024),
 a play queue of at most 5000 entries, and at most 1000 bookmarks. Ratings run from 0 to 5; 0 clears the rating. A
@@ -469,17 +470,17 @@ number answers 400, a larger limit clamps to 500) and answer `{ "items": [...], 
 | `GET /api/v1/me/music/genres` | Genres with counts from visible tracks and albums | - |
 | `GET /api/v1/me/music/genres/{name}` | Genre with one page of its albums and songs | - |
 | `GET /api/v1/me/music/playlists` | Own playlists plus public playlists of other users | - |
-| `GET /api/v1/me/music/playlists/{id}` | Playlist with its visible tracks; `offset`/`limit` page the tracks (without a `limit` the default page of 50 tracks answers) | - |
+| `GET /api/v1/me/music/playlists/{id}` | Playlist header fields plus `total` and one `items` page of its visible tracks, like the list envelope; `offset`/`limit` page the items (without a `limit` the default page of 50 tracks answers) | - |
 | `GET /api/v1/me/music/search?q=` | Songs, albums and artists per section, each section one page | - |
 | `GET /api/v1/me/music/lyrics/{track_id}` | Synced lines when a timed `.lrc` sidecar exists, else plain lines | - |
 | `POST /api/v1/me/music/import/spotify` | Import a public Spotify playlist or album into a playlist of the user | - |
 
 Stream and cover URLs keep a configured `web_ui.path` prefix (for example `/me/musicbox/api/v1/music/...`), also
 when the prefix itself contains `/me/music`. Redeeming a stream or cover URL rechecks the account, including the
-effective Player API access: disabling it stops already issued URLs with 403. Updating a playlist with `track_ids` replaces the visible tracks and
-keeps the stored entries the user cannot currently see: a hidden entry takes the place after its nearest
-surviving visible predecessor in the submitted list, or the front when none survives. For example, the stored
-playlist `[A, hidden, B]` updated with `[B, A]` becomes `[B, A, hidden]`, because B moved ahead of A.
+effective Player API access: disabling it stops already issued URLs with 403. Playlist edits go through the
+ops route documented below; there is no full-list playlist update on this API. The playlist detail answer
+carries the header fields (including the edit `revision`), the visible `total`, and one streamed `items`
+page, in JSON or CBOR like the other list routes.
 
 Home ranking reads the recorded play history: quick picks weight each play with a two-week half-life, listen again
 follows the most recent plays album by album, forgotten favourites are starred or often played tracks idle for
@@ -646,20 +647,23 @@ fences) as the Subsonic handlers, so both APIs always show the same stars, ratin
 | `PUT /api/v1/me/music/star/{kind}/{id}` | `kind` is `track`, `album` or `artist`; answers `{ "id", "kind", "starred": true }` |
 | `DELETE /api/v1/me/music/star/{kind}/{id}` | Same kinds; answers `starred: false` |
 | `PUT /api/v1/me/music/rating/{id}` | `{ "rating": 0..5 }` (0 clears); answers the stored rating |
-| `POST /api/v1/me/music/playlists` | `{ "name", "track_ids"? }`; answers 201 with the playlist detail |
-| `POST /api/v1/me/music/playlists/{id}/ops` | `{ "ops": [...] }`; atomic playlist edits, see below. Answers the playlist header only; owner only |
+| `POST /api/v1/me/music/playlists` | `{ "name", "track_ids"?, "source"? }`; answers 201 with the playlist detail. A `source` expands in this one request, so a failed expansion leaves no playlist behind |
+| `POST /api/v1/me/music/playlists/{id}/ops` | `{ "revision"?, "ops": [...] }`; atomic playlist edits bound to the read revision, see below. Answers the playlist header only; owner only |
 | `DELETE /api/v1/me/music/playlists/{id}` | Answers 204; owner only |
-| `GET /api/v1/me/music/queue` | One page `{ "revision", "total", "current_entry_id"?, "current_index"?, "position_ms", "offset", "limit", "entries": [{ "entry_id", "track" }] }`; `offset` and `limit` (default 100, maximum 500) page the visible entries, `around=current` returns the page holding the current entry; CBOR on `Accept: application/cbor` |
-| `PUT /api/v1/me/music/queue/position` | `{ "revision", "entry_id", "position_ms" }`; answers the same fields back. A stale revision or an unknown entry answers `409 { "error": "queue_superseded" }` |
-| `POST /api/v1/me/music/queue/ops` | `{ "revision"?, "ops": [...] }`; atomic edits, see below. Answers `{ "revision", "created_entry_ids" }` |
+| `GET /api/v1/me/music/queue` | One page `{ "revision", "total", "current_entry_id"?, "current_index"?, "position_ms", "position_version", "offset", "limit", "entries": [{ "entry_id", "track" }] }`; `offset` and `limit` (default 100, maximum 500) page the visible entries, `around=current` returns the page holding the current entry; CBOR on `Accept: application/cbor` |
+| `PUT /api/v1/me/music/queue/position` | `{ "revision", "entry_id", "position_ms", "position_version" }`; answers the same fields back with the bumped `position_version`. A stale revision or an unknown entry answers `409 { "error": "queue_superseded" }`, a stale position version answers `409 { "error": "position_superseded" }` |
+| `POST /api/v1/me/music/queue/ops` | `{ "revision"?, "ops": [...] }`; atomic edits, see below. Answers `{ "revision", "position_version", "created_entry_ids" }` |
 | `POST /api/v1/me/music/now-playing/{id}` | `{ "time_ms"? }`; notes now playing without counting a play |
 | `POST /api/v1/me/music/scrobble/{id}` | `{ "time_ms"? }`; counts the play, records the history and forwards to external scrobblers |
 
 The queue is shared with the Subsonic play queue, so other clients resume the same queue. Every entry carries
 a stable per-user entry id and an order key; only the entries an edit names change on disk. The player tracks the
 queue `revision`, which grows on every content change (queue edits and Subsonic saves) and never on a position
-write. A position write lands only while its `revision` still matches and its entry still exists, so a stale or
-superseded write answers `409 { "error": "queue_superseded" }` and stores nothing.
+write. The queue also carries a `position_version` that grows on every accepted position write and on nothing
+else; queue pages and ops answers return its current value. A position write lands only while its `revision`
+and `position_version` still match and its entry still exists, so a delayed older seek inside one revision
+answers `409 { "error": "position_superseded" }` and stores nothing, while a stale revision or unknown entry
+answers `409 { "error": "queue_superseded" }`.
 
 Queue edits go through `POST /api/v1/me/music/queue/ops` as one atomic batch: either every edit applies or none
 does. The edits are `append` (`track_ids`), `insert_after` (`entry_id` or `null` for the front, `track_ids`),
@@ -671,8 +675,8 @@ included), each tagged with its `"op"` name. A batch may omit
 `"revision"`; when it is given it must still match, which the player uses for moves and current changes from a
 stale window. An unknown entry id answers `409 { "error": "queue_superseded" }`, a track id outside the user's
 target answers 404, and a batch whose result would pass the 5000-entry limit answers
-`400 { "error": "limit" }` with no change. The answer carries the new revision and the entry ids the batch
-created, never the whole queue.
+`400 { "error": "limit" }` with no change. The answer carries the new revision, the current
+`position_version`, and the entry ids the batch created, never the whole queue.
 
 `append_source` and `play_source` carry one source instead of a track list:
 `{ "source": "playlist" | "album" | "artist" | "genre", "id": ..., "start_index"?: ..., "shuffle_seed"?: ... }`
@@ -681,8 +685,10 @@ track list for a whole playlist, album, artist or genre play. A playlist source 
 another user's public playlist; an album source keeps album order; an artist source keeps the top-tracks
 ranking (most played first), like the artist detail answer; a genre source keeps title order. `play_source`
 caps the expansion at 5000 tracks, then shuffles it with `shuffle_seed` when given, and `start_index` counts
-the expanded list (default 0) and becomes the current entry. `append_source` shuffles the same way when a
-seed is given and stops at the room the queue leaves under the 5000-entry limit. An unknown or invisible
+the capped list (default 0) and becomes the current entry; an index at or past the capped list answers
+`400 { "error": "invalid_start_index" }`. `append_source` shuffles the same way when a seed is given and
+stops at the room the working queue leaves under the 5000-entry limit when the batch applies, so earlier
+removals in the same batch free room and earlier appends consume it. An unknown or invisible
 source, or one without visible tracks, answers 404 and stores nothing; an out-of-range `start_index`
 answers `400 { "error": "invalid_start_index" }`. The Web UI plays and shuffles the album, artist, genre and
 playlist heroes through these source edits and refetches only the queue page around the new current entry.
@@ -693,12 +699,17 @@ each tagged with its `"op"` name: `rename` (`name`), `set_public` (`public`), `s
 genre descriptor without start or shuffle fields; the server appends its visible tracks), `remove_at`
 (`positions`) and `move` (`from`, `to`). `remove_at` positions and the `move` endpoints count the visible
 entries only: the server maps each visible position to its stored entry, so hidden entries stay stored in
-place through removals and moves. A position outside the visible entries answers
+place through removals and moves. Every playlist carries an edit `revision` that grows on every successful
+edit (this route, Subsonic playlist writes and re-imports alike); a batch may send the `revision` it read,
+and a mismatch answers `409 { "error": "playlist_superseded" }` with nothing applied, so a stale tab reloads
+instead of removing the wrong track. Duplicate occurrences of one track stay independently editable by
+position while the revision matches. An `append_source` whose visible tracks would pass the 10000-entry
+limit answers `400 { "error": "limit" }` instead of truncating. A position outside the visible entries answers
 `400 { "error": "invalid_position" }`, a track id outside the user's target answers 404, and a batch whose
 result would pass the 10000-entry limit (or the 256-character name or 1024-character comment limit) answers
 400 with no change: a rejected batch keeps the old name, public flag, comment and entries. The answer carries
 the playlist header only (`id`, `name`, `comment`, `owner`, `public`, `song_count`, `duration_secs`,
-`created_ms`, `changed_ms`, `cover_url`, `source_url`), never the track list; the Web UI applies the header
+`created_ms`, `changed_ms`, `cover_url`, `source_url`, `revision`), never the track list; the Web UI applies the header
 locally and keeps its loaded page. The Subsonic `updatePlaylist` route keeps its protocol replace semantics
 for external clients.
 

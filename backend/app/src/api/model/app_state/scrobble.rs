@@ -50,6 +50,14 @@ const MAX_ATTEMPTS: u32 = 5;
 /// `Last.fm` accepts scrobbles of tracks longer than this many seconds.
 const LASTFM_MIN_DURATION_SECS: u32 = 30;
 
+/// Whether one report may go to `Last.fm`: now-playing notes always
+/// pass, submissions only above the duration threshold (unknown
+/// duration passes). Admission and the worker share this predicate,
+/// so a job the worker would drop never fills the channel.
+pub(crate) fn lastfm_long_enough(submission: bool, duration_secs: Option<u32>) -> bool {
+    !submission || duration_secs.is_none_or(|secs| secs > LASTFM_MIN_DURATION_SECS)
+}
+
 /// `Last.fm` body error for an invalid session key.
 const LASTFM_ERROR_INVALID_SESSION: i64 = 9;
 
@@ -243,6 +251,7 @@ impl ScrobbleHook for ScrobbleForwarder {
         if listenbrainz_ok && self.listenbrainz_tx.try_send(job.clone()).is_err() {
             self.note_drop();
         }
+        let lastfm_ok = lastfm_ok && lastfm_long_enough(job.submission, job.duration_secs);
         if lastfm_ok && self.lastfm_tx.try_send(job).is_err() {
             self.note_drop();
         }
@@ -774,8 +783,7 @@ async fn process_attempt(
                 scrobbling.lastfm.api_secret.as_deref()?,
                 stored_session.as_ref()?,
             );
-            let long_enough = !job.submission || job.duration_secs.is_none_or(|secs| secs > LASTFM_MIN_DURATION_SECS);
-            if !long_enough {
+            if !lastfm_long_enough(job.submission, job.duration_secs) {
                 return None;
             }
             let used_session_key = session.session_key.clone();
@@ -2121,5 +2129,77 @@ mod tests {
         forwarder.on_scrobble(&event);
         assert!(channels.listenbrainz.try_recv().is_err(), "no ListenBrainz job while the provider is disabled");
         assert!(channels.lastfm.try_recv().is_ok(), "the enabled connected provider receives its job");
+    }
+
+    #[test]
+    fn lastfm_admission_applies_the_duration_rule() {
+        for (duration, submission, expect_lastfm) in
+            [(Some(30_u32), true, false), (Some(31_u32), true, true), (None, true, true), (Some(30_u32), false, true)]
+        {
+            let (holder, track_id) = fixture_holder(duration);
+            let (forwarder, mut channels) = ScrobbleForwarder::with_capacity(holder, 10);
+            forwarder.on_scrobble(&ScrobbleEvent {
+                key: "music:alice-id".to_string(),
+                username: "alice".to_string(),
+                track_id,
+                played_at_ms: 1_700_000_000_000,
+                submission,
+                epoch: 1,
+            });
+            assert!(channels.listenbrainz.try_recv().is_ok(), "ListenBrainz receives duration {duration:?}");
+            assert_eq!(
+                channels.lastfm.try_recv().is_ok(),
+                expect_lastfm,
+                "duration {duration:?} submission {submission} Last.fm admission"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn unloaded_state_loads_connections_before_admission() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let (holder, track_id) = fixture_holder(Some(200));
+        let state = worker_state(dir.path(), None, true);
+        set_credentials(&state, None, Some(("lf-session".to_string(), "lfuser".to_string()))).await;
+        state.subsonic_users.flush_user("music:alice-id").await.expect("flush credentials");
+
+        // A fresh store over the same directory stands for a restart:
+        // the persisted connection exists, but nothing loaded it yet.
+        let fresh = Arc::new(crate::api::model::SubsonicUserState::new({
+            let root = dir.path().to_path_buf();
+            move || root.clone()
+        }));
+        fresh.seed_accounts_for_test(&[("alice", Some("alice-id"))]);
+        let epoch = fresh.epoch("music:alice-id");
+        let (forwarder, mut channels) =
+            ScrobbleForwarder::with_state(holder, 10, Arc::clone(&state.app_config), Arc::clone(&fresh));
+        let event = ScrobbleEvent {
+            key: "music:alice-id".to_string(),
+            username: "alice".to_string(),
+            track_id,
+            played_at_ms: 1_700_000_000_000,
+            submission: false,
+            epoch,
+        };
+        forwarder.on_scrobble(&event);
+        assert!(channels.lastfm.try_recv().is_err(), "the synchronous admission drops while unloaded");
+
+        let connections = fresh.scrobble_connections_loaded("music:alice-id", epoch).await;
+        assert_eq!(
+            connections,
+            Some(crate::api::model::ScrobbleConnections {
+                listenbrainz_connected: false,
+                listenbrainz_connection_id: 0,
+                lastfm_connected: true,
+                lastfm_connection_id: 1,
+            })
+        );
+        forwarder.on_scrobble(&event);
+        assert!(channels.lastfm.try_recv().is_ok(), "the loaded connection enqueues the now playing report");
+        assert_eq!(
+            fresh.scrobble_connections_loaded("music:alice-id", epoch + 999).await,
+            None,
+            "a wrong epoch loads nothing"
+        );
     }
 }

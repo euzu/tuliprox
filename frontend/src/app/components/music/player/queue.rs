@@ -486,6 +486,7 @@ pub struct MusicQueue {
     total: usize,
     current_local_key: Option<u64>,
     server_revision: Option<u64>,
+    server_position_version: Option<u64>,
     shuffle: bool,
     pending_edits: Vec<PendingEdit>,
     resolved_ids: HashMap<u64, u64>,
@@ -523,6 +524,14 @@ impl MusicQueue {
     pub fn server_revision(&self) -> Option<u64> { self.server_revision }
 
     pub fn set_server_revision(&mut self, revision: u64) { self.server_revision = Some(revision); }
+
+    /// The position version the last accepted position write (or
+    /// page or ops answer) carried. The next position write sends
+    /// it back, so the server can reject a delayed older save.
+    #[must_use]
+    pub fn server_position_version(&self) -> Option<u64> { self.server_position_version }
+
+    pub fn set_position_version(&mut self, version: u64) { self.server_position_version = Some(version); }
 
     #[must_use]
     pub fn current_local_key(&self) -> Option<u64> { self.current_local_key }
@@ -851,6 +860,7 @@ impl MusicQueue {
     /// page on either side of the current entry.
     pub fn merge_page(&mut self, page: &MusicQueuePageDto) {
         self.server_revision = Some(page.revision);
+        self.server_position_version = Some(page.position_version);
         self.total = page.total;
         let mut by_id: HashMap<u64, u64> = HashMap::new();
         for entry in &self.entries {
@@ -1228,6 +1238,7 @@ mod tests {
                 .zip(["a", "b", "c", "d", "e"])
                 .map(|(entry_id, id)| shared::model::MusicQueueEntryDto { entry_id: *entry_id, track: track(id) })
                 .collect(),
+            position_version: 0,
         };
         let mut queue = MusicQueue::restore_window(&page);
         queue.shuffle_upcoming(42);
@@ -1250,6 +1261,7 @@ mod tests {
             entries: (1..=100u64)
                 .map(|entry_id| shared::model::MusicQueueEntryDto { entry_id, track: track(&format!("t{entry_id}")) })
                 .collect(),
+            position_version: 0,
         };
         let mut queue = MusicQueue::restore_window(&page);
         assert!(queue.upcoming_beyond_window(), "150 entries sit past the loaded window");
@@ -1278,6 +1290,7 @@ mod tests {
                     track: track(&format!("t{}", offset + index + 1)),
                 })
                 .collect(),
+            position_version: 0,
         };
 
         let near_end = MusicQueue::restore_window(&page(0, 100, 250, 96));
@@ -1362,6 +1375,7 @@ mod tests {
                 shared::model::MusicQueueEntryDto { entry_id: 10, track: track("b") },
                 shared::model::MusicQueueEntryDto { entry_id: 20, track: track("a") },
             ],
+            position_version: 0,
         };
         let queue = MusicQueue::restore_window(&saved);
         assert_eq!(ids(&queue), ["b", "a"]);
@@ -1402,6 +1416,7 @@ mod tests {
                 .iter()
                 .map(|(entry_id, id)| shared::model::MusicQueueEntryDto { entry_id: *entry_id, track: track(id) })
                 .collect(),
+            position_version: 0,
         };
         let mut queue = MusicQueue::restore_window(&page_of(0, &[(1, "a"), (2, "b"), (3, "c")], 10, Some(2)));
         assert_eq!(ids(&queue), ["a", "b", "c"]);
@@ -1437,6 +1452,7 @@ mod tests {
                 .iter()
                 .map(|(entry_id, id)| shared::model::MusicQueueEntryDto { entry_id: *entry_id, track: track(id) })
                 .collect(),
+            position_version: 0,
         };
         wide.limit = 500;
         let queue = MusicQueue::restore_window(&wide);

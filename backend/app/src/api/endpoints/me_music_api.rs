@@ -362,6 +362,8 @@ fn store_error_response(err: UserStateError) -> Response {
         UserStateError::NotFound => not_found(),
         UserStateError::Stale | UserStateError::Retired => forbidden(),
         UserStateError::Superseded => error_response(StatusCode::CONFLICT, "queue_superseded"),
+        UserStateError::PlaylistSuperseded => error_response(StatusCode::CONFLICT, "playlist_superseded"),
+        UserStateError::PositionSuperseded => error_response(StatusCode::CONFLICT, "position_superseded"),
         UserStateError::InvalidPosition => bad_request("invalid_position"),
         UserStateError::Limit(message) => bad_request(&message),
         UserStateError::Io(message) => {
@@ -463,6 +465,7 @@ fn playlist_dto(view: &MusicView, playlist: &PlaylistData, owner: &str, ctx: &Co
         changed_ms: playlist.changed_ms,
         cover_url,
         source_url: playlist.source_url.clone(),
+        revision: playlist.revision,
     }
 }
 
@@ -1119,16 +1122,25 @@ fn playlist_header_fields(playlist: &MusicPlaylistDto) -> Vec<ObjectHeaderField>
         object_header_field("changed_ms", &playlist.changed_ms),
         object_header_field("cover_url", &playlist.cover_url),
         object_header_field("source_url", &playlist.source_url),
+        object_header_field("revision", &playlist.revision),
     ]
 }
 
-/// Streams one playlist detail answer: the flattened playlist
-/// fields first, then its tracks one at a time.
-fn stream_playlist_detail(accept: Option<&str>, playlist: &MusicPlaylistDto, tracks: Vec<MusicTrackDto>) -> Response {
+/// Streams one playlist detail answer in the list envelope shape:
+/// the flattened playlist fields and the visible `total` first,
+/// then one page of `items` one at a time.
+fn stream_playlist_detail(
+    accept: Option<&str>,
+    playlist: &MusicPlaylistDto,
+    total: usize,
+    tracks: Vec<MusicTrackDto>,
+) -> Response {
+    let mut header = playlist_header_fields(playlist);
+    header.push(object_header_field("total", &total));
     stream_json_or_bin_object_response(
         accept,
-        playlist_header_fields(playlist),
-        vec![object_array_section("tracks", tracks.into_iter())],
+        header,
+        vec![object_array_section("items", tracks.into_iter())],
         Vec::new(),
     )
 }
@@ -1156,29 +1168,19 @@ async fn get_playlist(
     let ctx = CoverCtx::new(&state, &access, &uri);
     let view = &access.view;
     if let Some(playlist) = data.playlists.iter().find(|playlist| playlist.id == id) {
-        let dto = MusicPlaylistDetailDto {
-            playlist: playlist_dto(view, playlist, &api_user.user.username, &ctx),
-            tracks: track_dtos(
-                view,
-                &data,
-                visible_tracks(view, &playlist.entries).into_iter().skip(offset).take(limit),
-                &ctx,
-            ),
-        };
-        return stream_playlist_detail(accept.as_deref(), &dto.playlist, dto.tracks);
+        let visible = visible_tracks(view, &playlist.entries);
+        let total = visible.len();
+        let dto = playlist_dto(view, playlist, &api_user.user.username, &ctx);
+        let tracks = track_dtos(view, &data, visible.into_iter().skip(offset).take(limit), &ctx);
+        return stream_playlist_detail(accept.as_deref(), &dto, total, tracks);
     }
     if let Some((owner, playlist)) = playlist_owner(&state, &id).await {
         if playlist.public {
-            let dto = MusicPlaylistDetailDto {
-                playlist: playlist_dto(view, &playlist, &owner, &ctx),
-                tracks: track_dtos(
-                    view,
-                    &data,
-                    visible_tracks(view, &playlist.entries).into_iter().skip(offset).take(limit),
-                    &ctx,
-                ),
-            };
-            return stream_playlist_detail(accept.as_deref(), &dto.playlist, dto.tracks);
+            let visible = visible_tracks(view, &playlist.entries);
+            let total = visible.len();
+            let dto = playlist_dto(view, &playlist, &owner, &ctx);
+            let tracks = track_dtos(view, &data, visible.into_iter().skip(offset).take(limit), &ctx);
+            return stream_playlist_detail(accept.as_deref(), &dto, total, tracks);
         }
     }
     not_found()
@@ -1407,9 +1409,12 @@ fn playlist_detail_dto(
     username: &str,
     ctx: &CoverCtx,
 ) -> MusicPlaylistDetailDto {
+    let visible = visible_tracks(&access.view, &playlist.entries);
+    let total = visible.len();
     MusicPlaylistDetailDto {
         playlist: playlist_dto(&access.view, playlist, username, ctx),
-        tracks: track_dtos(&access.view, data, visible_tracks(&access.view, &playlist.entries).into_iter(), ctx),
+        total,
+        items: track_dtos(&access.view, data, visible.into_iter(), ctx),
     }
 }
 
@@ -1447,8 +1452,29 @@ async fn post_playlist(
         Err(response) => return response,
     };
     let ctx = CoverCtx::new(&state, &access, &uri);
+    // A source expands into this one create, so a failed expansion
+    // or an over-cap source leaves no playlist behind.
+    let mut track_ids: Vec<String> = body.track_ids.clone();
+    if let Some(source) = &body.source {
+        let data = match load_data(&state, &access).await {
+            Ok(data) => data,
+            Err(response) => return response,
+        };
+        let (ids, total) =
+            match expand_source_ids(&state, &access, &data, &source.source, &source.id, MAX_PLAYLIST_ENTRIES).await {
+                Ok(expanded) => expanded,
+                Err(response) => return response,
+            };
+        if total == 0 {
+            return not_found();
+        }
+        if track_ids.len() + total > MAX_PLAYLIST_ENTRIES {
+            return error_response(StatusCode::BAD_REQUEST, "limit");
+        }
+        track_ids.extend(ids);
+    }
     let mut pairs: Vec<(&str, &str)> = vec![("name", body.name.as_str())];
-    for track_id in &body.track_ids {
+    for track_id in &track_ids {
         pairs.push(("songId", track_id.as_str()));
     }
     let params = subsonic_params(&pairs);
@@ -1637,8 +1663,12 @@ async fn post_playlist_ops(
         Err(response) => return response,
     };
     // Sources expand against this snapshot before any edit
-    // applies, so an unknown or empty source stores nothing.
+    // applies, so an unknown or empty source stores nothing. The
+    // visible total travels with each resolved append: a source
+    // larger than the room the playlist leaves answers the limit
+    // error instead of truncating silently.
     let mut ops: Vec<MusicPlaylistOp> = Vec::with_capacity(body.ops.len());
+    let mut source_totals: Vec<Option<usize>> = Vec::with_capacity(body.ops.len());
     for op in body.ops {
         match op {
             MusicPlaylistOp::AppendSource { source } => {
@@ -1652,14 +1682,19 @@ async fn post_playlist_ops(
                 if total == 0 {
                     return not_found();
                 }
+                source_totals.push(Some(total));
                 ops.push(MusicPlaylistOp::Append { track_ids: ids });
             }
-            other => ops.push(other),
+            other => {
+                source_totals.push(None);
+                ops.push(other);
+            }
         }
     }
     let ctx = CoverCtx::new(&state, &access, &uri);
     let view = Arc::clone(&access.view);
     let playlist_id = id.clone();
+    let expected_revision = body.revision;
     let has_ops = !ops.is_empty();
     let now = now_ms();
     let result = state
@@ -1670,17 +1705,28 @@ async fn post_playlist_ops(
                 .iter_mut()
                 .find(|playlist| playlist.id == playlist_id)
                 .ok_or(UserStateError::NotFound)?;
+            if let Some(expected) = expected_revision {
+                if expected != playlist.revision {
+                    return Err(UserStateError::PlaylistSuperseded);
+                }
+            }
             // Every edit runs on a copy first; the stored record
             // moves only when the whole batch applied within the
             // entry limit, so a rejected batch keeps the old name,
             // public flag and entries.
             let mut work = playlist.clone();
-            for op in &ops {
+            for (op, total) in ops.iter().zip(source_totals.iter()) {
+                if let Some(total) = total {
+                    if work.entries.len() + *total > MAX_PLAYLIST_ENTRIES {
+                        return Err(UserStateError::limit("limit"));
+                    }
+                }
                 apply_playlist_op(&mut work, op, &view)?;
             }
             ensure_playlist_entries(work.entries.len())?;
             if has_ops {
                 work.changed_ms = now;
+                work.bump_revision();
             }
             *playlist = work;
             Ok(playlist.clone())
@@ -1811,6 +1857,7 @@ async fn save_spotify_playlist(
                 ensure_playlist_entries(entries.len())?;
                 existing.entries.clone_from(&entries);
                 existing.changed_ms = now;
+                existing.bump_revision();
                 return Ok(existing.clone());
             }
             if let Some(existing) =
@@ -1819,6 +1866,7 @@ async fn save_spotify_playlist(
                 ensure_playlist_entries(entries.len())?;
                 existing.entries.clone_from(&entries);
                 existing.changed_ms = now;
+                existing.bump_revision();
                 return Ok(existing.clone());
             }
             // Only the create branch uses the submitted name, so
@@ -1838,6 +1886,7 @@ async fn save_spotify_playlist(
                 entries: entries.clone(),
                 source_url: Some(source_url.clone()),
                 order,
+                revision: 1,
             };
             data.playlists.push(playlist.clone());
             Ok(playlist)
@@ -2009,6 +2058,7 @@ async fn get_queue(
         header.push(object_header_field("current_index", &current));
     }
     header.push(object_header_field("position_ms", &position_ms));
+    header.push(object_header_field("position_version", &queue.position_version));
     header.push(object_header_field("offset", &page_offset));
     header.push(object_header_field("limit", &limit));
     stream_json_or_bin_object_response(
@@ -2038,6 +2088,7 @@ async fn put_queue_position(
     let revision = body.revision;
     let entry_id = body.entry_id;
     let position_ms = body.position_ms;
+    let position_version = body.position_version;
     let now = now_ms();
     let result = state
         .subsonic_users
@@ -2045,10 +2096,19 @@ async fn put_queue_position(
             if data.play_queue.revision != revision {
                 return Err(UserStateError::Superseded);
             }
+            if data.play_queue.position_version != position_version {
+                return Err(UserStateError::PositionSuperseded);
+            }
             data.play_queue.set_current_entry(entry_id, position_ms)?;
+            data.play_queue.bump_position_version();
             data.play_queue.changed_ms = now;
             data.play_queue.changed_by = "webui".to_string();
-            Ok(MusicQueuePositionResponseDto { revision: data.play_queue.revision, entry_id, position_ms })
+            Ok(MusicQueuePositionResponseDto {
+                revision: data.play_queue.revision,
+                entry_id,
+                position_ms,
+                position_version: data.play_queue.position_version,
+            })
         })
         .await;
     match result {
@@ -2115,21 +2175,30 @@ fn apply_queue_op(
     Ok(())
 }
 
+/// One queue edit with its sources already expanded to track
+/// ids. Source appends keep every capped id here and truncate
+/// against the working queue while the batch applies, so a
+/// remove earlier in the same batch frees room a snapshot-based
+/// truncation would have missed.
+enum ResolvedQueueOp {
+    AppendSource(Vec<String>),
+    PlaySource { track_ids: Vec<String>, start_index: usize },
+    Other(MusicQueueOp),
+}
+
 /// Expands the source edits of one queue batch against the
 /// loaded snapshot. A play source caps at the queue limit and
-/// then shuffles; an append source additionally stops at the
-/// room the snapshot queue leaves under the limit. An unknown
-/// or empty source, or a start index past the expansion,
-/// rejects the whole batch before any edit applies.
+/// then shuffles; its start index counts the capped list. An
+/// unknown or empty source, or a start index past the capped
+/// expansion, rejects the whole batch before any edit applies.
 #[allow(clippy::result_large_err)]
 async fn resolve_queue_source_ops(
     state: &Arc<AppState>,
     access: &MusicAccess,
     data: &UserStateData,
     ops: Vec<MusicQueueOp>,
-) -> Result<Vec<MusicQueueOp>, Response> {
-    let room = MAX_PLAY_QUEUE_ENTRIES.saturating_sub(data.play_queue.entries.len());
-    let mut resolved: Vec<MusicQueueOp> = Vec::with_capacity(ops.len());
+) -> Result<Vec<ResolvedQueueOp>, Response> {
+    let mut resolved: Vec<ResolvedQueueOp> = Vec::with_capacity(ops.len());
     for op in ops {
         match op {
             MusicQueueOp::PlaySource { source } => {
@@ -2144,14 +2213,13 @@ async fn resolve_queue_source_ops(
                     return Err(not_found());
                 }
                 let start = source.start_index.unwrap_or(0);
-                if start >= total {
+                if start >= ids.len() {
                     return Err(bad_request("invalid_start_index"));
                 }
                 if let Some(seed) = source.shuffle_seed {
                     seeded_shuffle(&mut ids, seed);
                 }
-                let start = start.min(ids.len().saturating_sub(1));
-                resolved.push(MusicQueueOp::Play { track_ids: ids, start_index: start });
+                resolved.push(ResolvedQueueOp::PlaySource { track_ids: ids, start_index: start });
             }
             MusicQueueOp::AppendSource { source } => {
                 let (mut ids, total) =
@@ -2167,13 +2235,41 @@ async fn resolve_queue_source_ops(
                 if let Some(seed) = source.shuffle_seed {
                     seeded_shuffle(&mut ids, seed);
                 }
-                ids.truncate(room);
-                resolved.push(MusicQueueOp::Append { track_ids: ids });
+                resolved.push(ResolvedQueueOp::AppendSource(ids));
             }
-            other => resolved.push(other),
+            other => resolved.push(ResolvedQueueOp::Other(other)),
         }
     }
     Ok(resolved)
+}
+
+/// Applies one resolved source edit to the working queue. An
+/// append source takes only the room the working queue leaves,
+/// so earlier edits in the batch count; a play source replaces
+/// the queue with its capped tracks.
+fn apply_source_queue_op(
+    queue: &mut QueueData,
+    op: &ResolvedQueueOp,
+    created: &mut Vec<u64>,
+) -> Result<(), UserStateError> {
+    match op {
+        ResolvedQueueOp::AppendSource(track_ids) => {
+            let room = MAX_PLAY_QUEUE_ENTRIES.saturating_sub(queue.entries.len());
+            let take = room.min(track_ids.len());
+            created.extend(queue.insert_at(queue.entries.len(), &track_ids[..take]));
+        }
+        ResolvedQueueOp::PlaySource { track_ids, start_index } => {
+            queue.clear_entries();
+            let ids = queue.insert_at(0, track_ids);
+            if let Some(entry_id) = ids.get(*start_index) {
+                queue.current_entry_id = Some(*entry_id);
+                queue.position_ms = 0;
+            }
+            created.extend(ids);
+        }
+        ResolvedQueueOp::Other(_) => return Err(UserStateError::NotFound),
+    }
+    Ok(())
 }
 
 async fn post_queue_ops(
@@ -2226,7 +2322,10 @@ async fn post_queue_ops(
             let mut queue = data.play_queue.clone();
             let mut created: Vec<u64> = Vec::new();
             for op in &ops {
-                apply_queue_op(&mut queue, op, &view, &mut created)?;
+                match op {
+                    ResolvedQueueOp::Other(other) => apply_queue_op(&mut queue, other, &view, &mut created)?,
+                    source_op => apply_source_queue_op(&mut queue, source_op, &mut created)?,
+                }
             }
             ensure_queue_entries(queue.entries.len())?;
             if !ops.is_empty() {
@@ -2235,8 +2334,9 @@ async fn post_queue_ops(
                 queue.changed_by = "webui".to_string();
             }
             let revision = queue.revision;
+            let position_version = queue.position_version;
             data.play_queue = queue;
-            Ok(MusicQueueOpsResponseDto { revision, created_entry_ids: created })
+            Ok(MusicQueueOpsResponseDto { revision, created_entry_ids: created, position_version })
         })
         .await;
     match result {
@@ -3119,6 +3219,7 @@ mod tests {
                     entries: vec![abbey_one.clone(), other.clone(), zulu.clone()],
                     source_url: None,
                     order: 0,
+                    revision: 0,
                 });
                 data.playlists.push(PlaylistData {
                     id: "pl-alice-public".to_string(),
@@ -3130,6 +3231,7 @@ mod tests {
                     entries: vec![alpha.clone()],
                     source_url: None,
                     order: 1,
+                    revision: 0,
                 });
                 data.next_playlist_order = 2;
                 Ok(())
@@ -3149,6 +3251,7 @@ mod tests {
                     entries: vec![other_kept.clone(), abbey_one_kept],
                     source_url: None,
                     order: 0,
+                    revision: 0,
                 });
                 data.playlists.push(PlaylistData {
                     id: "pl-private".to_string(),
@@ -3160,6 +3263,7 @@ mod tests {
                     entries: vec![other_kept],
                     source_url: None,
                     order: 1,
+                    revision: 0,
                 });
                 data.next_playlist_order = 2;
                 Ok(())
@@ -3469,12 +3573,12 @@ mod tests {
         let (status, body) = get(&env.state, &env.alice, "/api/v1/me/music/playlists/pl-mine").await;
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(body["name"], "Mine");
-        assert_eq!(titles(body["tracks"].as_array().expect("tracks")), vec!["Abbey One", "Zulu Song"]);
+        assert_eq!(titles(body["items"].as_array().expect("tracks")), vec!["Abbey One", "Zulu Song"]);
 
         let (status, body) = get(&env.state, &env.alice, "/api/v1/me/music/playlists/pl-public").await;
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(body["owner"], "mallory");
-        assert_eq!(titles(body["tracks"].as_array().expect("tracks")), vec!["Abbey One"]);
+        assert_eq!(titles(body["items"].as_array().expect("tracks")), vec!["Abbey One"]);
 
         for uri in ["/api/v1/me/music/playlists/pl-private", "/api/v1/me/music/playlists/pl-nope"] {
             let (status, body) = get(&env.state, &env.alice, uri).await;
@@ -4061,11 +4165,11 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::CREATED, "{body}");
         assert_eq!(body["name"], "New List");
-        assert_eq!(titles(body["tracks"].as_array().expect("tracks")), vec!["Alpha Song", "Zulu Song"]);
+        assert_eq!(titles(body["items"].as_array().expect("tracks")), vec!["Alpha Song", "Zulu Song"]);
         let playlist_id = body["id"].as_str().expect("playlist id").to_string();
         let (status, detail) = get(&env.state, &env.alice, &format!("/api/v1/me/music/playlists/{playlist_id}")).await;
         assert_eq!(status, StatusCode::OK, "{detail}");
-        assert_eq!(titles(detail["tracks"].as_array().expect("tracks")), vec!["Alpha Song", "Zulu Song"]);
+        assert_eq!(titles(detail["items"].as_array().expect("tracks")), vec!["Alpha Song", "Zulu Song"]);
 
         let (status, _) = call_jwt(
             &env.state,
@@ -4101,7 +4205,7 @@ mod tests {
         assert_eq!(body["song_count"], 1);
         assert!(body.get("tracks").is_none(), "the ops answer carries no track list: {body}");
         let (_, detail) = get(&env.state, &env.alice, &format!("/api/v1/me/music/playlists/{playlist_id}")).await;
-        assert_eq!(titles(detail["tracks"].as_array().expect("tracks")), vec!["Middle Song"]);
+        assert_eq!(titles(detail["items"].as_array().expect("tracks")), vec!["Middle Song"]);
 
         let (status, body) = call_jwt(
             &env.state,
@@ -4137,7 +4241,7 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::NOT_FOUND, "appending an invisible track");
         let (_, detail) = get(&env.state, &env.alice, &format!("/api/v1/me/music/playlists/{playlist_id}")).await;
-        assert_eq!(titles(detail["tracks"].as_array().expect("tracks")), vec!["Middle Song", "Zulu Song"]);
+        assert_eq!(titles(detail["items"].as_array().expect("tracks")), vec!["Middle Song", "Zulu Song"]);
 
         let (status, body) = call_jwt(
             &env.state,
@@ -4150,7 +4254,7 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::OK, "{body}");
-        assert_eq!(body, serde_json::json!({ "revision": 1, "created_entry_ids": [1, 2] }));
+        assert_eq!(body, serde_json::json!({ "revision": 1, "created_entry_ids": [1, 2], "position_version": 0 }));
         let (status, body) = call_jwt(
             &env.state,
             &env.alice,
@@ -4160,7 +4264,10 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::OK, "{body}");
-        assert_eq!(body, serde_json::json!({ "revision": 1, "entry_id": 2, "position_ms": 42000 }));
+        assert_eq!(
+            body,
+            serde_json::json!({ "revision": 1, "entry_id": 2, "position_ms": 42000, "position_version": 1 })
+        );
         let expected_queue_ids = vec![ids.alpha.clone(), ids.zulu.clone()];
         let expected_titles = vec!["Alpha Song".to_string(), "Zulu Song".to_string()];
         let assert_queue = |queue: &serde_json::Value| {
@@ -4446,7 +4553,7 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::OK, "{body}");
-        assert_eq!(body, serde_json::json!({ "revision": 1, "created_entry_ids": [1, 2] }));
+        assert_eq!(body, serde_json::json!({ "revision": 1, "created_entry_ids": [1, 2], "position_version": 0 }));
 
         let (status, body) = call_jwt(
             &env.state,
@@ -4457,7 +4564,7 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::OK, "{body}");
-        assert_eq!(body, serde_json::json!({ "revision": 2, "created_entry_ids": [3] }));
+        assert_eq!(body, serde_json::json!({ "revision": 2, "created_entry_ids": [3], "position_version": 0 }));
         let data = snapshot(&env).await;
         assert_eq!(tracks_of(&data), vec![ids.alpha.clone(), ids.middle.clone(), ids.zulu.clone()]);
         assert_eq!(entry_ids_of(&data), vec![1, 3, 2]);
@@ -4471,7 +4578,7 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::OK, "{body}");
-        assert_eq!(body, serde_json::json!({ "revision": 3, "created_entry_ids": [4] }));
+        assert_eq!(body, serde_json::json!({ "revision": 3, "created_entry_ids": [4], "position_version": 0 }));
         let data = snapshot(&env).await;
         assert_eq!(
             tracks_of(&data),
@@ -4487,7 +4594,7 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::OK, "{body}");
-        assert_eq!(body, serde_json::json!({ "revision": 4, "created_entry_ids": [] }));
+        assert_eq!(body, serde_json::json!({ "revision": 4, "created_entry_ids": [], "position_version": 0 }));
         let data = snapshot(&env).await;
         assert_eq!(data.play_queue.current_entry_id, Some(3));
         assert_eq!(data.play_queue.position_ms, 7000);
@@ -4501,7 +4608,7 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::OK, "{body}");
-        assert_eq!(body, serde_json::json!({ "revision": 5, "created_entry_ids": [] }));
+        assert_eq!(body, serde_json::json!({ "revision": 5, "created_entry_ids": [], "position_version": 0 }));
         let data = snapshot(&env).await;
         assert_eq!(
             tracks_of(&data),
@@ -4519,7 +4626,7 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::OK, "{body}");
-        assert_eq!(body, serde_json::json!({ "revision": 6, "created_entry_ids": [] }));
+        assert_eq!(body, serde_json::json!({ "revision": 6, "created_entry_ids": [], "position_version": 0 }));
         let data = snapshot(&env).await;
         assert_eq!(tracks_of(&data), vec![ids.zulu.clone(), ids.alpha.clone(), ids.middle.clone()]);
         assert_eq!(entry_ids_of(&data), vec![2, 1, 3]);
@@ -4535,7 +4642,7 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::OK, "{body}");
-        assert_eq!(body, serde_json::json!({ "revision": 7, "created_entry_ids": [5, 6] }));
+        assert_eq!(body, serde_json::json!({ "revision": 7, "created_entry_ids": [5, 6], "position_version": 0 }));
         let data = snapshot(&env).await;
         assert_eq!(tracks_of(&data), vec![ids.alpha.clone(), ids.abbey_two.clone()]);
         assert_eq!(data.play_queue.current_entry_id, Some(6));
@@ -4550,7 +4657,7 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::OK, "{body}");
-        assert_eq!(body, serde_json::json!({ "revision": 8, "created_entry_ids": [] }));
+        assert_eq!(body, serde_json::json!({ "revision": 8, "created_entry_ids": [], "position_version": 0 }));
         let data = snapshot(&env).await;
         assert_eq!(data.play_queue.entries.len(), 0, "clear stored no entries");
         assert_eq!(data.play_queue.current_entry_id, None);
@@ -4679,9 +4786,13 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::OK, "{body}");
-        assert_eq!(body, serde_json::json!({ "revision": 3, "entry_id": 2, "position_ms": 42000 }));
+        assert_eq!(
+            body,
+            serde_json::json!({ "revision": 3, "entry_id": 2, "position_ms": 42000, "position_version": 1 })
+        );
         let data = env.state.subsonic_users.snapshot("music:alice-id").await.expect("snapshot");
         assert_eq!(data.play_queue.revision, 3, "a position write never bumps the revision");
+        assert_eq!(data.play_queue.position_version, 1, "a position write bumps only the position version");
         assert_eq!(data.play_queue.current_entry_id, Some(2));
         assert_eq!(data.play_queue.position_ms, 42000);
 
@@ -4718,7 +4829,7 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::OK, "{body}");
-        assert_eq!(body, serde_json::json!({ "revision": 5, "created_entry_ids": [4] }));
+        assert_eq!(body, serde_json::json!({ "revision": 5, "created_entry_ids": [4], "position_version": 0 }));
         let data = env.state.subsonic_users.snapshot("music:alice-id").await.expect("snapshot");
         assert_eq!(
             stored_tracks(&data),
@@ -4775,7 +4886,7 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::OK, "{body}");
-        assert_eq!(body, serde_json::json!({ "revision": 5, "created_entry_ids": [4] }));
+        assert_eq!(body, serde_json::json!({ "revision": 5, "created_entry_ids": [4], "position_version": 0 }));
         let data = env.state.subsonic_users.snapshot("music:alice-id").await.expect("snapshot");
         assert_eq!(stored_tracks(&data), vec![ids.alpha.clone()], "play drops hidden entries too");
         assert_eq!(data.play_queue.current_entry_id, Some(4));
@@ -5017,7 +5128,8 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::CREATED, "{created}");
         let playlist_id = created["id"].as_str().expect("created playlist id").to_string();
-        assert_eq!(created["tracks"].as_array().expect("created tracks").len(), 3);
+        assert_eq!(created["items"].as_array().expect("created items").len(), 3);
+        assert_eq!(created["total"], 3);
 
         let uri = format!("/api/v1/me/music/playlists/{playlist_id}?offset=1&limit=1");
         let (status, headers, bytes) = get_raw(&env.state, &env.alice, &uri, None).await;
@@ -5026,8 +5138,9 @@ mod tests {
         let json_detail: MusicPlaylistDetailDto = serde_json::from_slice(&bytes).expect("json detail parses");
         assert_eq!(json_detail.playlist.id, playlist_id);
         assert_eq!(json_detail.playlist.song_count, 3, "the count covers the whole playlist, not the page");
+        assert_eq!(json_detail.total, 3, "the total covers the whole playlist, not the page");
         assert_eq!(
-            json_detail.tracks.iter().map(|track| track.id.clone()).collect::<Vec<_>>(),
+            json_detail.items.iter().map(|track| track.id.clone()).collect::<Vec<_>>(),
             vec![ids.zulu.clone()],
             "offset 1 with limit 1 holds the second visible track"
         );
@@ -5040,7 +5153,8 @@ mod tests {
 
         let (status, body) = get(&env.state, &env.alice, &format!("/api/v1/me/music/playlists/{playlist_id}")).await;
         assert_eq!(status, StatusCode::OK, "{body}");
-        assert_eq!(body["tracks"].as_array().expect("tracks").len(), 3, "no paging params answer the default page");
+        assert_eq!(body["items"].as_array().expect("items").len(), 3, "no paging params answer the default page");
+        assert_eq!(body["total"], 3);
         let (status, body) =
             get(&env.state, &env.alice, &format!("/api/v1/me/music/playlists/{playlist_id}?limit=0")).await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
@@ -5075,7 +5189,7 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::OK, "{body}");
-        assert_eq!(body, serde_json::json!({ "revision": 3, "created_entry_ids": [] }));
+        assert_eq!(body, serde_json::json!({ "revision": 3, "created_entry_ids": [], "position_version": 0 }));
         let data = snapshot(&env).await;
         assert_eq!(data.play_queue.entries.len(), 2500, "entries past one window page are gone too");
         assert_eq!(data.play_queue.entries.last().expect("last entry").entry_id, 2500);
@@ -5381,7 +5495,7 @@ mod tests {
         let (status, detail) = get(&env.state, &env.alice, &format!("/api/v1/me/music/playlists/{playlist_id}")).await;
         assert_eq!(status, StatusCode::OK, "{detail}");
         assert_eq!(detail["source_url"], IMPORT_PLAYLIST_SOURCE);
-        let track_ids: Vec<String> = detail["tracks"]
+        let track_ids: Vec<String> = detail["items"]
             .as_array()
             .expect("detail tracks")
             .iter()
@@ -5593,6 +5707,7 @@ mod tests {
                     entries: vec![hidden; 9_999],
                     source_url: None,
                     order: 99,
+                    revision: 0,
                 });
                 Ok(())
             })
@@ -5640,6 +5755,7 @@ mod tests {
                     entries: vec![first],
                     source_url: Some(source_url.to_string()),
                     order: 99,
+                    revision: 0,
                 });
                 Ok(())
             })
@@ -5704,6 +5820,7 @@ mod tests {
                     entries: vec![track; 60],
                     source_url: None,
                     order: 99,
+                    revision: 0,
                 });
                 Ok(())
             })
@@ -5712,13 +5829,16 @@ mod tests {
         let (status, body) = get(&env.state, &env.alice, "/api/v1/me/music/playlists/pl-p1").await;
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(body["song_count"], 60);
-        assert_eq!(body["tracks"].as_array().expect("tracks").len(), 50, "no limit answers the default page");
+        assert_eq!(body["total"], 60, "the envelope total covers the whole playlist");
+        assert_eq!(body["items"].as_array().expect("items").len(), 50, "no limit answers the default page");
         let (status, body) = get(&env.state, &env.alice, "/api/v1/me/music/playlists/pl-p1?limit=100").await;
         assert_eq!(status, StatusCode::OK, "{body}");
-        assert_eq!(body["tracks"].as_array().expect("tracks").len(), 60);
+        assert_eq!(body["total"], 60);
+        assert_eq!(body["items"].as_array().expect("items").len(), 60);
         let (status, body) = get(&env.state, &env.alice, "/api/v1/me/music/playlists/pl-p1?offset=55&limit=100").await;
         assert_eq!(status, StatusCode::OK, "{body}");
-        assert_eq!(body["tracks"].as_array().expect("tracks").len(), 5);
+        assert_eq!(body["total"], 60);
+        assert_eq!(body["items"].as_array().expect("items").len(), 5);
     }
 
     #[tokio::test]
@@ -5790,6 +5910,7 @@ mod tests {
                     entries: seed_entries,
                     source_url: None,
                     order: 90,
+                    revision: 0,
                 });
                 Ok(())
             })
@@ -5916,6 +6037,7 @@ mod tests {
                     entries,
                     source_url: None,
                     order: 91,
+                    revision: 0,
                 });
                 Ok(())
             })
@@ -5958,6 +6080,7 @@ mod tests {
                     entries,
                     source_url: None,
                     order: 92,
+                    revision: 0,
                 });
                 Ok(())
             })
@@ -6137,7 +6260,7 @@ mod tests {
         // pl-mine holds [abbey_one, other (hidden for alice), zulu].
         let (status, body) = play_source(&env, serde_json::json!({ "source": "playlist", "id": "pl-mine" })).await;
         assert_eq!(status, StatusCode::OK, "{body}");
-        assert_eq!(body, serde_json::json!({ "revision": 1, "created_entry_ids": [1, 2] }));
+        assert_eq!(body, serde_json::json!({ "revision": 1, "created_entry_ids": [1, 2], "position_version": 0 }));
         assert_eq!(
             queue_tracks(&env).await,
             (vec![ids.abbey_one.clone(), ids.zulu.clone()], Some(1), 1),
@@ -6147,7 +6270,7 @@ mod tests {
         let (status, body) =
             play_source(&env, serde_json::json!({ "source": "album", "id": ids.abbey_album, "start_index": 1 })).await;
         assert_eq!(status, StatusCode::OK, "{body}");
-        assert_eq!(body, serde_json::json!({ "revision": 2, "created_entry_ids": [3, 4] }));
+        assert_eq!(body, serde_json::json!({ "revision": 2, "created_entry_ids": [3, 4], "position_version": 0 }));
         assert_eq!(
             queue_tracks(&env).await,
             (vec![ids.abbey_one.clone(), ids.abbey_two.clone()], Some(4), 2),
@@ -6158,7 +6281,7 @@ mod tests {
         let (status, body) =
             play_source(&env, serde_json::json!({ "source": "playlist", "id": "pl-mine", "shuffle_seed": 42 })).await;
         assert_eq!(status, StatusCode::OK, "{body}");
-        assert_eq!(body, serde_json::json!({ "revision": 3, "created_entry_ids": [5, 6] }));
+        assert_eq!(body, serde_json::json!({ "revision": 3, "created_entry_ids": [5, 6], "position_version": 0 }));
         assert_eq!(
             queue_tracks(&env).await,
             (vec![ids.zulu.clone(), ids.abbey_one.clone()], Some(5), 3),
@@ -6185,7 +6308,7 @@ mod tests {
         // Mallory public playlist holds [other (hidden), abbey_one].
         let (status, body) = play_source(&env, serde_json::json!({ "source": "playlist", "id": "pl-public" })).await;
         assert_eq!(status, StatusCode::OK, "{body}");
-        assert_eq!(body, serde_json::json!({ "revision": 6, "created_entry_ids": [11] }));
+        assert_eq!(body, serde_json::json!({ "revision": 6, "created_entry_ids": [11], "position_version": 0 }));
         assert_eq!(
             queue_tracks(&env).await,
             (vec![ids.abbey_one.clone()], Some(11), 6),
@@ -6211,6 +6334,7 @@ mod tests {
                     entries: vec![hidden.clone(), hidden],
                     source_url: None,
                     order: 93,
+                    revision: 0,
                 });
                 Ok(())
             })
@@ -6262,7 +6386,7 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::OK, "{body}");
-        assert_eq!(body, serde_json::json!({ "revision": 1, "created_entry_ids": [1, 2] }));
+        assert_eq!(body, serde_json::json!({ "revision": 1, "created_entry_ids": [1, 2], "position_version": 0 }));
         // Seed 42 shuffles [alpha, zulu] to [zulu, alpha].
         let (status, body) = call_jwt(
             &env.state,
@@ -6278,7 +6402,7 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::OK, "{body}");
-        assert_eq!(body, serde_json::json!({ "revision": 2, "created_entry_ids": [3, 4] }));
+        assert_eq!(body, serde_json::json!({ "revision": 2, "created_entry_ids": [3, 4], "position_version": 0 }));
         let snapshot = env.state.subsonic_users.snapshot("music:alice-id").await.expect("snapshot");
         let queued: Vec<String> = snapshot.play_queue.entries.iter().map(|entry| entry.track_id.clone()).collect();
         assert_eq!(
@@ -6338,6 +6462,7 @@ mod tests {
                     entries: vec![big; 6_000],
                     source_url: None,
                     order: 94,
+                    revision: 0,
                 });
                 Ok(())
             })
@@ -6363,5 +6488,356 @@ mod tests {
             snapshot.play_queue.entries.iter().all(|entry| entry.track_id == ids.abbey_one),
             "every capped entry is the seeded track"
         );
+    }
+
+    #[tokio::test]
+    async fn playlist_detail_answers_total_and_items_page() {
+        let env = setup_env().await;
+        // pl-mine holds [abbey_one, other (hidden), zulu]: two visible tracks.
+        let (status, body) = get(&env.state, &env.alice, "/api/v1/me/music/playlists/pl-mine?offset=0&limit=1").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["id"], "pl-mine");
+        assert_eq!(body["total"], 2, "the detail envelope carries the visible total: {body}");
+        assert_eq!(body["items"].as_array().expect("items array").len(), 1, "one page item: {body}");
+        assert_eq!(body["items"][0]["id"], env.ids.abbey_one);
+        assert!(body.get("tracks").is_none(), "the detail envelope has no tracks key: {body}");
+        let (status, body) = get(&env.state, &env.alice, "/api/v1/me/music/playlists/pl-mine?offset=1&limit=50").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["total"], 2);
+        assert_eq!(body["items"][0]["id"], env.ids.zulu);
+    }
+
+    #[tokio::test]
+    async fn playlist_ops_reject_a_stale_revision_and_edit_duplicates_by_position() {
+        let env = setup_env().await;
+        let ids = &env.ids;
+        env.state
+            .subsonic_users
+            .update("music:alice-id", |data| {
+                let playlist = data.playlists.iter_mut().find(|playlist| playlist.id == "pl-mine").expect("pl-mine");
+                playlist.entries = vec![ids.abbey_one.clone(), ids.abbey_one.clone(), ids.zulu.clone()];
+                Ok(())
+            })
+            .await
+            .expect("seed duplicates");
+        let (status, detail) = get(&env.state, &env.alice, "/api/v1/me/music/playlists/pl-mine").await;
+        assert_eq!(status, StatusCode::OK, "{detail}");
+        let revision = detail["revision"].as_u64().expect("detail carries the playlist revision");
+
+        let (status, body) = call_jwt(
+            &env.state,
+            &env.alice,
+            "POST",
+            "/api/v1/me/music/playlists/pl-mine/ops",
+            Some(serde_json::json!({ "revision": revision + 99, "ops": [{ "op": "remove_at", "positions": [0] }] })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(body, serde_json::json!({ "error": "playlist_superseded" }));
+        let snapshot = env.state.subsonic_users.snapshot("music:alice-id").await.expect("snapshot");
+        let playlist = snapshot.playlists.iter().find(|playlist| playlist.id == "pl-mine").expect("playlist");
+        assert_eq!(
+            playlist.entries,
+            vec![ids.abbey_one.clone(), ids.abbey_one.clone(), ids.zulu.clone()],
+            "a stale revision applies nothing"
+        );
+
+        let (status, body) = call_jwt(
+            &env.state,
+            &env.alice,
+            "POST",
+            "/api/v1/me/music/playlists/pl-mine/ops",
+            Some(serde_json::json!({ "revision": revision, "ops": [{ "op": "remove_at", "positions": [1] }] })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["revision"], revision + 1, "the answer carries the bumped revision: {body}");
+        let snapshot = env.state.subsonic_users.snapshot("music:alice-id").await.expect("snapshot");
+        let playlist = snapshot.playlists.iter().find(|playlist| playlist.id == "pl-mine").expect("playlist");
+        assert_eq!(
+            playlist.entries,
+            vec![ids.abbey_one.clone(), ids.zulu.clone()],
+            "only the second duplicate occurrence went"
+        );
+
+        let (status, body) = call_jwt(
+            &env.state,
+            &env.alice,
+            "POST",
+            "/api/v1/me/music/playlists/pl-mine/ops",
+            Some(serde_json::json!({ "revision": revision, "ops": [{ "op": "remove_at", "positions": [0] }] })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(body, serde_json::json!({ "error": "playlist_superseded" }));
+    }
+
+    #[tokio::test]
+    async fn playlist_append_source_over_the_cap_is_rejected() {
+        let env = setup_env().await;
+        let ids = &env.ids;
+        env.state
+            .subsonic_users
+            .update("music:alice-id", |data| {
+                let order = data.next_playlist_order;
+                data.next_playlist_order = data.next_playlist_order.saturating_add(2);
+                data.playlists.push(PlaylistData {
+                    id: "pl-source-big".to_string(),
+                    name: "Source Big".to_string(),
+                    comment: None,
+                    public: false,
+                    created_ms: 1,
+                    changed_ms: 1,
+                    entries: vec![ids.abbey_one.clone(); MAX_PLAYLIST_ENTRIES + 1],
+                    source_url: None,
+                    order,
+                    revision: 0,
+                });
+                data.playlists.push(PlaylistData {
+                    id: "pl-target".to_string(),
+                    name: "Target".to_string(),
+                    comment: None,
+                    public: false,
+                    created_ms: 1,
+                    changed_ms: 1,
+                    entries: Vec::new(),
+                    source_url: None,
+                    order: order + 1,
+                    revision: 0,
+                });
+                Ok(())
+            })
+            .await
+            .expect("seed playlists");
+        let (status, body) = call_jwt(
+            &env.state,
+            &env.alice,
+            "POST",
+            "/api/v1/me/music/playlists/pl-target/ops",
+            Some(serde_json::json!({
+                "ops": [{ "op": "append_source", "source": { "source": "playlist", "id": "pl-source-big" } }]
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(body, serde_json::json!({ "error": "limit" }), "an over-cap source answers the limit error");
+        let snapshot = env.state.subsonic_users.snapshot("music:alice-id").await.expect("snapshot");
+        let target = snapshot.playlists.iter().find(|playlist| playlist.id == "pl-target").expect("target");
+        assert!(target.entries.is_empty(), "nothing was appended: {:?}", target.entries.len());
+    }
+
+    #[tokio::test]
+    async fn queue_play_source_validates_start_index_against_the_capped_list() {
+        let env = setup_env().await;
+        let ids = &env.ids;
+        env.state
+            .subsonic_users
+            .update("music:alice-id", |data| {
+                let order = data.next_playlist_order;
+                data.next_playlist_order = data.next_playlist_order.saturating_add(1);
+                data.playlists.push(PlaylistData {
+                    id: "pl-huge".to_string(),
+                    name: "Huge".to_string(),
+                    comment: None,
+                    public: false,
+                    created_ms: 1,
+                    changed_ms: 1,
+                    entries: vec![ids.abbey_one.clone(); MAX_PLAY_QUEUE_ENTRIES + 1],
+                    source_url: None,
+                    order,
+                    revision: 0,
+                });
+                Ok(())
+            })
+            .await
+            .expect("seed huge playlist");
+        let (status, body) = call_jwt(
+            &env.state,
+            &env.alice,
+            "POST",
+            "/api/v1/me/music/queue/ops",
+            Some(serde_json::json!({
+                "ops": [{ "op": "play_source", "source": { "source": "playlist", "id": "pl-huge", "start_index": MAX_PLAY_QUEUE_ENTRIES } }]
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(body, serde_json::json!({ "error": "invalid_start_index" }));
+        let snapshot = env.state.subsonic_users.snapshot("music:alice-id").await.expect("snapshot");
+        assert!(snapshot.play_queue.entries.is_empty(), "the rejected play stored nothing");
+
+        let (status, body) = call_jwt(
+            &env.state,
+            &env.alice,
+            "POST",
+            "/api/v1/me/music/queue/ops",
+            Some(serde_json::json!({
+                "ops": [{ "op": "play_source", "source": { "source": "playlist", "id": "pl-huge", "start_index": MAX_PLAY_QUEUE_ENTRIES - 1 } }]
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let snapshot = env.state.subsonic_users.snapshot("music:alice-id").await.expect("snapshot");
+        assert_eq!(snapshot.play_queue.entries.len(), MAX_PLAY_QUEUE_ENTRIES);
+        assert_eq!(snapshot.play_queue.current_entry_id, Some(MAX_PLAY_QUEUE_ENTRIES as u64));
+    }
+
+    #[tokio::test]
+    async fn queue_source_append_truncates_against_the_working_queue() {
+        let env = setup_env().await;
+        let ids = &env.ids;
+        seed_queue(&env, queue_of(&vec![ids.alpha.clone(); MAX_PLAY_QUEUE_ENTRIES], Some(1), 0, 7)).await;
+        let (status, body) = call_jwt(
+            &env.state,
+            &env.alice,
+            "POST",
+            "/api/v1/me/music/queue/ops",
+            Some(serde_json::json!({ "ops": [
+                { "op": "remove", "entry_ids": [1] },
+                { "op": "append_source", "source": { "source": "album", "id": ids.abbey_album } }
+            ] })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(
+            body["created_entry_ids"].as_array().expect("created ids").len(),
+            1,
+            "one source track fits the freed slot: {body}"
+        );
+        let data = env.state.subsonic_users.snapshot("music:alice-id").await.expect("snapshot");
+        assert_eq!(data.play_queue.entries.len(), MAX_PLAY_QUEUE_ENTRIES);
+        assert_eq!(
+            data.play_queue.entries.last().expect("last entry").track_id,
+            ids.abbey_one,
+            "the first album track took the freed slot"
+        );
+
+        seed_queue(&env, queue_of(&vec![ids.alpha.clone(); MAX_PLAY_QUEUE_ENTRIES - 1], None, 0, 3)).await;
+        let (status, body) = call_jwt(
+            &env.state,
+            &env.alice,
+            "POST",
+            "/api/v1/me/music/queue/ops",
+            Some(serde_json::json!({ "ops": [
+                { "op": "append_source", "source": { "source": "album", "id": ids.abbey_album } },
+                { "op": "append_source", "source": { "source": "album", "id": ids.abbey_album } }
+            ] })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["created_entry_ids"].as_array().expect("created ids").len(), 1, "{body}");
+        let data = env.state.subsonic_users.snapshot("music:alice-id").await.expect("snapshot");
+        assert_eq!(data.play_queue.entries.len(), MAX_PLAY_QUEUE_ENTRIES);
+    }
+
+    #[tokio::test]
+    async fn queue_position_version_guards_position_writes() {
+        let env = setup_env().await;
+        let ids = &env.ids;
+        seed_queue(&env, queue_of(&[ids.alpha.clone(), ids.zulu.clone()], Some(1), 100, 3)).await;
+
+        let (status, body) = call_jwt(
+            &env.state,
+            &env.alice,
+            "PUT",
+            "/api/v1/me/music/queue/position",
+            Some(serde_json::json!({ "revision": 3, "entry_id": 2, "position_ms": 5000, "position_version": 7 })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(body, serde_json::json!({ "error": "position_superseded" }));
+
+        let (status, body) = call_jwt(
+            &env.state,
+            &env.alice,
+            "PUT",
+            "/api/v1/me/music/queue/position",
+            Some(serde_json::json!({ "revision": 3, "entry_id": 2, "position_ms": 5000, "position_version": 0 })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(
+            body,
+            serde_json::json!({ "revision": 3, "entry_id": 2, "position_ms": 5000, "position_version": 1 })
+        );
+
+        let (status, body) = call_jwt(
+            &env.state,
+            &env.alice,
+            "PUT",
+            "/api/v1/me/music/queue/position",
+            Some(serde_json::json!({ "revision": 3, "entry_id": 2, "position_ms": 9000, "position_version": 0 })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(body, serde_json::json!({ "error": "position_superseded" }));
+        let data = env.state.subsonic_users.snapshot("music:alice-id").await.expect("snapshot");
+        assert_eq!(data.play_queue.position_ms, 5000, "the delayed older save stored nothing");
+
+        let (status, body) = call_jwt(
+            &env.state,
+            &env.alice,
+            "PUT",
+            "/api/v1/me/music/queue/position",
+            Some(serde_json::json!({ "revision": 3, "entry_id": 2, "position_ms": 9000, "position_version": 1 })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["position_version"], 2);
+
+        let (status, body) = get(&env.state, &env.alice, "/api/v1/me/music/queue?offset=0&limit=10").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["position_version"], 2, "the queue page carries the current position version: {body}");
+
+        let (status, body) = call_jwt(
+            &env.state,
+            &env.alice,
+            "POST",
+            "/api/v1/me/music/queue/ops",
+            Some(serde_json::json!({ "ops": [{ "op": "append", "track_ids": [ids.middle] }] })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["position_version"], 2, "content ops return the current position version: {body}");
+    }
+
+    #[tokio::test]
+    async fn playlist_create_with_source_lands_in_one_op() {
+        let env = setup_env().await;
+        let ids = &env.ids;
+        let before = env.state.subsonic_users.snapshot("music:alice-id").await.expect("snapshot").playlists.len();
+        let (status, body) = call_jwt(
+            &env.state,
+            &env.alice,
+            "POST",
+            "/api/v1/me/music/playlists",
+            Some(serde_json::json!({
+                "name": "From Album",
+                "source": { "source": "album", "id": ids.abbey_album }
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        assert_eq!(body["total"], 2, "the created playlist holds the album tracks: {body}");
+        assert_eq!(body["items"].as_array().expect("items").len(), 2);
+        let created_id = body["id"].as_str().expect("created playlist id").to_string();
+        let snapshot = env.state.subsonic_users.snapshot("music:alice-id").await.expect("snapshot");
+        let created = snapshot.playlists.iter().find(|playlist| playlist.id == created_id).expect("created playlist");
+        assert_eq!(created.entries, vec![ids.abbey_one.clone(), ids.abbey_two.clone()]);
+
+        let (status, body) = call_jwt(
+            &env.state,
+            &env.alice,
+            "POST",
+            "/api/v1/me/music/playlists",
+            Some(serde_json::json!({
+                "name": "From Nowhere",
+                "source": { "source": "album", "id": "no-such-album" }
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+        let after = env.state.subsonic_users.snapshot("music:alice-id").await.expect("snapshot").playlists.len();
+        assert_eq!(after, before + 1, "the failed create left no orphan playlist");
     }
 }

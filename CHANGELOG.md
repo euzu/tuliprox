@@ -2,6 +2,25 @@
 
 ## Unreleased
 
+- **Playlist edits bind to the read revision, queue positions carry their own version, and the music state
+  files stay owner-only.** Every playlist now carries an edit `revision`; a `POST /playlists/{id}/ops` batch
+  that sends a stale one answers `409 { "error": "playlist_superseded" }` and applies nothing, so a stale tab
+  reloads instead of removing the wrong track. The playlist detail answer moved to the list envelope
+  (header fields plus `total` and streamed `items`, in JSON or CBOR), `POST /playlists` accepts an optional
+  `source` expanded in the same request, an over-cap `append_source` answers `400 { "error": "limit" }`
+  instead of truncating, and `play_source` validates `start_index` against the capped list. Queue position
+  writes send and bump a `position_version` (returned by queue pages and ops answers) and answer
+  `409 { "error": "position_superseded" }` for a delayed older save; source appends truncate against the
+  working queue while their batch applies. A music state file that fails to open for I/O reasons (for
+  example permissions) now fails the request and is retried untouched instead of being quarantined as
+  corrupt, an ambiguous flush error re-reads the database before the next diff, the first now-playing report
+  after a restart loads the scrobble connections before admission, short submissions never enter the Last.fm
+  queue, and the users directory, databases and WAL files are owner-only from creation.
+
+- **All B+Tree databases are created owner-only.** Database, temporary and WAL files written by the storage
+  layer (playlists, EPG, music state and the rest) are created with mode `0600` on Unix. Tools that read the
+  storage directory as another user need to run as the tuliprox user or get access through the directory.
+
 - **Playlist edits and whole-list queue plays travel as operations and sources, not track lists.** Playlist
   changes now go through `POST /api/v1/me/music/playlists/{id}/ops` as one atomic batch (`rename`, `set_public`,
   `set_comment`, `append`, `append_source`, `remove_at`, `move`): positions count the visible entries, hidden

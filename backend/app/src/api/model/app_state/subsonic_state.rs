@@ -92,6 +92,19 @@ pub struct PlaylistData {
     /// gap instead of rewriting the playlists behind it.
     #[serde(default)]
     pub order: u64,
+    /// Edit revision of this playlist. Every successful edit grows
+    /// it, so a client binding its edit to the revision it read
+    /// never applies positions to a playlist another write changed.
+    #[serde(default)]
+    pub revision: u64,
+}
+
+impl PlaylistData {
+    /// Grows the edit revision past zero on every change.
+    pub fn bump_revision(&mut self) {
+        let next = self.revision.wrapping_add(1);
+        self.revision = if next == 0 { 1 } else { next };
+    }
 }
 
 /// One queue entry in memory: its order key, its stable entry
@@ -129,6 +142,11 @@ pub struct QueueData {
     pub next_entry_id: u64,
     #[serde(default)]
     pub revision: u64,
+    /// Position write version, appended last. Every accepted
+    /// position write grows it, so a delayed older save within one
+    /// revision never overwrites a newer position.
+    #[serde(default)]
+    pub position_version: u64,
 }
 
 /// The orders for `count` entries inserted at `at`, spaced
@@ -401,6 +419,14 @@ impl QueueData {
         let next = self.revision.wrapping_add(1);
         self.revision = if next == 0 { 1 } else { next };
     }
+
+    /// Grows the position version past zero on every accepted
+    /// position write. Content edits leave it alone and return
+    /// the current value to the writer.
+    pub fn bump_position_version(&mut self) {
+        let next = self.position_version.wrapping_add(1);
+        self.position_version = if next == 0 { 1 } else { next };
+    }
 }
 
 /// One bookmark on a track.
@@ -625,6 +651,10 @@ struct MetaRecord {
     listenbrainz_connection_id: u64,
     #[serde(default)]
     lastfm_connection_id: u64,
+    /// Queue position write version, appended last. Grows on every
+    /// accepted position write; content edits return it unchanged.
+    #[serde(default)]
+    queue_position_version: u64,
 }
 
 /// One queue entry as stored: the stable entry id and the track
@@ -648,6 +678,9 @@ struct StoredPlaylist {
     changed_ms: i64,
     entries: Vec<String>,
     source_url: Option<String>,
+    /// Edit revision, appended last so older records decode at zero.
+    #[serde(default)]
+    revision: u64,
 }
 
 /// One bookmark as stored, without serialization skips.
@@ -791,6 +824,13 @@ pub enum UserStateError {
     Superseded,
     /// A visible playlist position outside the visible entries.
     InvalidPosition,
+    /// A playlist edit bound to a revision another write already
+    /// passed. The stored playlist stays as the newer write left it.
+    PlaylistSuperseded,
+    /// A position write bound to a position version an accepted
+    /// write already passed. The stored position stays as the
+    /// newer write left it.
+    PositionSuperseded,
 }
 
 impl UserStateError {
@@ -806,6 +846,8 @@ impl fmt::Display for UserStateError {
             Self::Retired => write!(f, "user state key is not configured"),
             Self::Superseded => write!(f, "queue save superseded by a newer save"),
             Self::InvalidPosition => write!(f, "invalid position"),
+            Self::PlaylistSuperseded => write!(f, "playlist edit superseded by a newer edit"),
+            Self::PositionSuperseded => write!(f, "position write superseded by a newer write"),
         }
     }
 }
@@ -871,6 +913,11 @@ struct UserEntry {
     /// writes only the records that changed. `None` until the first
     /// load or flush of this entry, read as an empty state.
     persisted_data: Mutex<Option<UserStateData>>,
+    /// Set when a commit error leaves it unknown whether the batch
+    /// landed on disk. The next flush re-reads the database and
+    /// diffs against what is really stored instead of trusting the
+    /// last snapshot this entry wrote.
+    baseline_unknown: AtomicBool,
     /// Bumped when the version wraps past `u64::MAX`. A flush snapshot
     /// from before the wrap must never mark the new version persisted.
     rollover_generation: AtomicU64,
@@ -884,6 +931,8 @@ struct UserEntry {
     write_lock: Arc<tokio::sync::Mutex<()>>,
     #[cfg(test)]
     test_flush_hold: Mutex<Option<Arc<TestLoadHold>>>,
+    #[cfg(test)]
+    test_fail_after_write: AtomicBool,
 }
 
 impl UserEntry {
@@ -893,12 +942,15 @@ impl UserEntry {
             loaded: AtomicBool::new(false),
             persisted: Mutex::new((0, 0)),
             persisted_data: Mutex::new(None),
+            baseline_unknown: AtomicBool::new(false),
             rollover_generation: AtomicU64::new(0),
             flush_generation: AtomicU64::new(0),
             retired: AtomicBool::new(false),
             write_lock,
             #[cfg(test)]
             test_flush_hold: Mutex::new(None),
+            #[cfg(test)]
+            test_fail_after_write: AtomicBool::new(false),
         }
     }
 
@@ -911,6 +963,12 @@ impl UserEntry {
     fn persisted_snapshot(&self) -> UserStateData { lock(&self.persisted_data).clone().unwrap_or_default() }
 
     fn store_persisted_snapshot(&self, data: UserStateData) { *lock(&self.persisted_data) = Some(data); }
+
+    fn baseline_is_unknown(&self) -> bool { self.baseline_unknown.load(Ordering::SeqCst) }
+
+    fn mark_baseline_unknown(&self) { self.baseline_unknown.store(true, Ordering::SeqCst); }
+
+    fn clear_baseline_unknown(&self) { self.baseline_unknown.store(false, Ordering::SeqCst); }
 
     fn capture(&self) -> FlushSnapshot {
         let data = lock(&self.data);
@@ -1385,6 +1443,27 @@ impl SubsonicUserState {
         })
     }
 
+    /// Loads the state of one key for its captured incarnation and
+    /// answers its scrobble connections. Work captured before a
+    /// restart or recreation answers `None` for an older epoch.
+    pub async fn scrobble_connections_loaded(&self, key: &str, epoch: u64) -> Option<ScrobbleConnections> {
+        match self
+            .read_if_epoch(key, epoch, |data| ScrobbleConnections {
+                listenbrainz_connected: data.listenbrainz_token.is_some(),
+                listenbrainz_connection_id: data.listenbrainz_connection_id,
+                lastfm_connected: data.lastfm.is_some(),
+                lastfm_connection_id: data.lastfm_connection_id,
+            })
+            .await
+        {
+            Ok(connections) => connections,
+            Err(err) => {
+                log::warn!("music scrobble connections of {key} could not be loaded: {err}");
+                None
+            }
+        }
+    }
+
     /// The incarnation epoch of one state key. The first sight of a
     /// key assigns the next store-wide incarnation id; a key that
     /// leaves the configured accounts loses its id in
@@ -1623,6 +1702,16 @@ impl SubsonicUserState {
             }
             Ok(None) => {}
             Err(err) => {
+                // Only a confirmed decode failure quarantines the
+                // file. An I/O error (permissions, recovery needs)
+                // keeps the entry unloaded so the next call retries
+                // against the untouched database.
+                if !is_corruption_error(&err) {
+                    return Err(UserStateError::Io(format!(
+                        "user state {} could not be loaded: {err}",
+                        path.display()
+                    )));
+                }
                 let secs = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |duration| duration.as_secs());
                 let mut corrupt_name = path.clone().into_os_string();
                 corrupt_name.push(format!(".corrupt-{secs}"));
@@ -2145,8 +2234,39 @@ async fn persist_snapshot(
     let mut effective = snapshot.data.clone();
     effective.username = username.to_string();
     effective.version = version;
-    let (upserts, deletes) = diff_records(&entry.persisted_snapshot(), &effective);
     let path = storage_dir.join("subsonic").join("users").join(format!("{}.db", state_stem(key)));
+    // After an ambiguous commit error the batch may or may not be
+    // durable, so the last snapshot this entry wrote no longer
+    // describes the disk. Re-read the database (opening it replays
+    // any pending log first) and diff against what is really
+    // stored; a later edit that reverts a record to its old value
+    // must still reach the disk.
+    if entry.baseline_is_unknown() {
+        let load_path = path.clone();
+        match tokio::task::spawn_blocking(move || load_user_db(&load_path)).await {
+            Ok(Ok(Some(mut data))) => {
+                data.username = username.to_string();
+                let loaded_version = data.version;
+                entry.store_persisted_snapshot(data);
+                entry.clear_baseline_unknown();
+                if version <= loaded_version {
+                    entry.mark_persisted(snapshot.generation, loaded_version);
+                    return Ok(PersistOutcome::AlreadyPersisted);
+                }
+            }
+            Ok(Ok(None)) => {
+                entry.store_persisted_snapshot(UserStateData::default());
+                entry.clear_baseline_unknown();
+            }
+            Ok(Err(err)) => {
+                return Err(UserStateError::Io(format!("could not reload user state {}: {err}", path.display())));
+            }
+            Err(err) => {
+                return Err(UserStateError::Io(format!("could not reload user state {}: {err}", path.display())));
+            }
+        }
+    }
+    let (upserts, deletes) = diff_records(&entry.persisted_snapshot(), &effective);
     #[cfg(test)]
     {
         let hold = lock(&entry.test_flush_hold).clone();
@@ -2163,11 +2283,23 @@ async fn persist_snapshot(
     // held across it, so writers of this user stay serialized.
     let write_path = path.clone();
     match tokio::task::spawn_blocking(move || write_user_diff(&write_path, &upserts, &deletes)).await {
-        Ok(Ok(())) => {}
+        Ok(Ok(())) =>
+        {
+            #[cfg(test)]
+            if entry.test_fail_after_write.swap(false, Ordering::SeqCst) {
+                entry.mark_baseline_unknown();
+                return Err(UserStateError::Io(format!(
+                    "could not write user state {}: injected commit error",
+                    path.display()
+                )));
+            }
+        }
         Ok(Err(err)) => {
+            entry.mark_baseline_unknown();
             return Err(UserStateError::Io(format!("could not write user state {}: {err}", path.display())));
         }
         Err(err) => {
+            entry.mark_baseline_unknown();
             return Err(UserStateError::Io(format!("could not write user state {}: {err}", path.display())));
         }
     }
@@ -2205,6 +2337,7 @@ fn state_records(data: &UserStateData) -> BTreeMap<StateKey, StateRecord> {
         queue_revision: data.play_queue.revision,
         listenbrainz_connection_id: data.listenbrainz_connection_id,
         lastfm_connection_id: data.lastfm_connection_id,
+        queue_position_version: data.play_queue.position_version,
     };
     records.insert((KIND_META, String::new()), StateRecord::Meta(meta));
     for (id, starred_ms) in &data.starred {
@@ -2227,6 +2360,7 @@ fn state_records(data: &UserStateData) -> BTreeMap<StateKey, StateRecord> {
             changed_ms: playlist.changed_ms,
             entries: playlist.entries.clone(),
             source_url: playlist.source_url.clone(),
+            revision: playlist.revision,
         };
         records.insert((KIND_PLAYLIST, playlist.id.clone()), StateRecord::Playlist(stored));
     }
@@ -2320,6 +2454,27 @@ fn resolve_legacy_queue_current(
     }
 }
 
+/// Applies the meta record scalars to the state being assembled
+/// and hands back the legacy queue current fields for resolution
+/// once the entries are in.
+fn apply_meta_record(data: &mut UserStateData, meta: MetaRecord) -> (Option<String>, Option<usize>) {
+    data.username = meta.username;
+    data.version = meta.version;
+    data.lastfm_auth_attempt = meta.lastfm_auth_attempt;
+    data.play_queue.current_entry_id = meta.queue_current_entry_id;
+    data.play_queue.position_ms = meta.queue_position_ms;
+    data.play_queue.changed_ms = meta.queue_changed_ms;
+    data.play_queue.changed_by = meta.queue_changed_by;
+    data.play_queue.next_entry_id = meta.queue_next_entry_id;
+    data.play_queue.revision = meta.queue_revision;
+    data.next_playlist_order = meta.next_playlist_order;
+    data.next_play_seq = meta.next_play_seq;
+    data.listenbrainz_connection_id = meta.listenbrainz_connection_id;
+    data.lastfm_connection_id = meta.lastfm_connection_id;
+    data.play_queue.position_version = meta.queue_position_version;
+    (meta.queue_current, meta.queue_current_index)
+}
+
 /// Assembles a state from its records in sorted key order,
 /// streaming one record at a time so the load never holds a full
 /// second copy of the file next to the state it builds. A record
@@ -2333,21 +2488,9 @@ fn records_to_data(records: impl Iterator<Item = io::Result<(StateKey, StateReco
         let ((kind, id), record) = entry?;
         match (kind, record) {
             (KIND_META, StateRecord::Meta(meta)) => {
-                data.username = meta.username;
-                data.version = meta.version;
-                data.lastfm_auth_attempt = meta.lastfm_auth_attempt;
-                legacy_queue_current = meta.queue_current;
-                legacy_queue_index = meta.queue_current_index;
-                data.play_queue.current_entry_id = meta.queue_current_entry_id;
-                data.play_queue.position_ms = meta.queue_position_ms;
-                data.play_queue.changed_ms = meta.queue_changed_ms;
-                data.play_queue.changed_by = meta.queue_changed_by;
-                data.play_queue.next_entry_id = meta.queue_next_entry_id;
-                data.play_queue.revision = meta.queue_revision;
-                data.next_playlist_order = meta.next_playlist_order;
-                data.next_play_seq = meta.next_play_seq;
-                data.listenbrainz_connection_id = meta.listenbrainz_connection_id;
-                data.lastfm_connection_id = meta.lastfm_connection_id;
+                let (legacy_current, legacy_index) = apply_meta_record(&mut data, meta);
+                legacy_queue_current = legacy_current;
+                legacy_queue_index = legacy_index;
             }
             (KIND_STAR, StateRecord::Star(starred_ms)) => {
                 data.starred.insert(id, starred_ms);
@@ -2371,6 +2514,7 @@ fn records_to_data(records: impl Iterator<Item = io::Result<(StateKey, StateReco
                         entries: stored.entries,
                         source_url: stored.source_url,
                         order: stored.order,
+                        revision: stored.revision,
                     },
                 ));
             }
@@ -2429,6 +2573,14 @@ fn records_to_data(records: impl Iterator<Item = io::Result<(StateKey, StateReco
     Ok(data)
 }
 
+/// Whether one load failure proves the stored bytes are corrupt:
+/// a decode or format error, or a truncated read. Every other
+/// error (permissions, pending recovery) may clear on its own, so
+/// it never quarantines a readable database.
+fn is_corruption_error(err: &io::Error) -> bool {
+    matches!(err.kind(), io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof)
+}
+
 /// Reads every record of one state database. A missing file reads
 /// as `None`. Opening the database replays a pending write-ahead
 /// log first, so an interrupted flush still lands.
@@ -2454,12 +2606,33 @@ fn chmod_owner_only(path: &Path) {
 #[cfg(not(unix))]
 fn chmod_owner_only(_path: &Path) {}
 
+/// Creates the users directory owner-only and tightens it when it
+/// already exists with wider permissions. The databases inside hold
+/// credentials, so other accounts on the host never list or open
+/// them.
+fn ensure_users_dir(parent: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::create_dir_all(parent)?;
+        // Tighten before any database file lands inside; the
+        // directory is still empty here, so no secret sits in a
+        // wider-moded directory.
+        let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::create_dir_all(parent)
+    }
+}
+
 /// Creates the state database as an empty tree when it is missing.
 /// The update handle needs an existing file; later writes only
 /// touch the pages of their records.
 fn ensure_user_db_file(path: &Path) -> io::Result<()> {
     if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
+        ensure_users_dir(parent)?;
     }
     if path.exists() {
         return Ok(());
@@ -2474,7 +2647,7 @@ fn ensure_user_db_file(path: &Path) -> io::Result<()> {
 #[cfg(test)]
 pub(crate) fn write_state_db_for_test(path: &Path, data: &UserStateData) {
     if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).expect("users dir");
+        ensure_users_dir(parent).expect("users dir");
     }
     let mut tree = BPlusTree::<StateKey, StateRecord>::new();
     for (key, value) in state_records(data) {
@@ -3560,6 +3733,7 @@ mod tests {
                     entries: vec!["song-1".to_string()],
                     source_url: None,
                     order: 0,
+                    revision: 0,
                 });
                 Ok(())
             })
@@ -4274,6 +4448,7 @@ mod tests {
                     entries: Vec::new(),
                     source_url: None,
                     order: 0,
+                    revision: 0,
                 }],
                 ..UserStateData::default()
             };
@@ -4367,6 +4542,7 @@ mod tests {
                     entries: vec!["song-2".to_string(), "song-1".to_string()],
                     source_url: Some("https://example.test/pl".to_string()),
                     order: 0,
+                    revision: 0,
                 });
                 data.playlists.push(super::PlaylistData {
                     id: "pl-a".to_string(),
@@ -4378,6 +4554,7 @@ mod tests {
                     entries: Vec::new(),
                     source_url: None,
                     order: 1,
+                    revision: 0,
                 });
                 data.play_queue.push_entry("song-1");
                 data.play_queue.push_entry("song-2");
@@ -4540,6 +4717,7 @@ mod tests {
                         entries: Vec::new(),
                         source_url: None,
                         order,
+                        revision: 0,
                     });
                 }
                 Ok(())
@@ -4603,6 +4781,7 @@ mod tests {
                         entries: vec!["song-1".to_string(), "song-2".to_string()],
                         source_url: None,
                         order,
+                        revision: 0,
                     });
                 }
                 Ok(())
@@ -4758,5 +4937,119 @@ mod tests {
         assert_eq!(loaded.version, 0);
         assert!(loaded.starred.is_empty(), "the legacy JSON state is not read");
         assert!(legacy.exists(), "the legacy file stays on disk");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn io_error_on_load_keeps_entry_unloaded_and_db_in_place() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = TempDir::new().expect("temp dir");
+        let store = test_store(dir.path());
+        store
+            .update("music:alice", |data| {
+                data.starred.insert("song-1".to_string(), 100);
+                Ok(())
+            })
+            .await
+            .expect("commit");
+        store.flush_user("music:alice").await.expect("flush");
+        let path = user_file(dir.path(), "music:alice");
+        let saved_mode = std::fs::metadata(&path).expect("metadata").permissions().mode() & 0o777;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).expect("chmod 000");
+        if std::fs::File::open(&path).is_ok() {
+            // Permission bits do not block this process (root): the
+            // case cannot be exercised, so restore and stop.
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(saved_mode)).expect("restore mode");
+            return;
+        }
+        let fresh = test_store(dir.path());
+        let result = fresh.snapshot("music:alice").await;
+        assert!(matches!(result, Err(UserStateError::Io(_))), "an io error surfaces as Io: {result:?}");
+        assert!(path.exists(), "the database stays in place");
+        let mut siblings: Vec<String> = Vec::new();
+        let listing = std::fs::read_dir(path.parent().expect("parent")).expect("users dir listing");
+        for entry in listing {
+            siblings.push(entry.expect("listing entry").file_name().to_string_lossy().into_owned());
+        }
+        assert!(
+            !siblings.iter().any(|name| name.contains(".corrupt-")),
+            "no quarantine file was created: {siblings:?}"
+        );
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(saved_mode)).expect("restore mode");
+        let loaded = fresh.snapshot("music:alice").await.expect("the next call retries and loads");
+        assert_eq!(loaded.starred.get("song-1"), Some(&100));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn users_dir_and_db_are_owner_only_after_first_flush() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = TempDir::new().expect("temp dir");
+        let store = test_store(dir.path());
+        store
+            .update("music:alice", |data| {
+                data.starred.insert("song-1".to_string(), 100);
+                Ok(())
+            })
+            .await
+            .expect("commit");
+        store.flush_user("music:alice").await.expect("flush");
+        let users_dir = dir.path().join("subsonic").join("users");
+        assert_eq!(
+            std::fs::metadata(&users_dir).expect("users dir metadata").permissions().mode() & 0o777,
+            0o700,
+            "the users directory is owner-only"
+        );
+        assert_eq!(
+            std::fs::metadata(user_file(dir.path(), "music:alice")).expect("db metadata").permissions().mode() & 0o777,
+            0o600,
+            "the database file is owner-only"
+        );
+    }
+
+    #[tokio::test]
+    async fn ambiguous_commit_error_reloads_baseline_before_next_diff() {
+        let dir = TempDir::new().expect("temp dir");
+        let store = test_store(dir.path());
+        store
+            .update("music:alice", |data| {
+                data.starred.insert("song-1".to_string(), 100);
+                Ok(())
+            })
+            .await
+            .expect("first commit");
+        store.flush_user("music:alice").await.expect("first flush");
+
+        let entry = store.entry_for("music:alice");
+        entry.test_fail_after_write.store(true, std::sync::atomic::Ordering::SeqCst);
+        store
+            .update("music:alice", |data| {
+                data.starred.insert("song-1".to_string(), 200);
+                Ok(())
+            })
+            .await
+            .expect("second commit");
+        let failed = store.flush_user("music:alice").await;
+        assert!(matches!(failed, Err(UserStateError::Io(_))), "the injected error surfaces: {failed:?}");
+        assert_eq!(
+            read_state_db(&user_file(dir.path(), "music:alice")).starred.get("song-1"),
+            Some(&200),
+            "the batch landed on disk despite the error"
+        );
+
+        // Reverting to the pre-error value must still reach the disk:
+        // the next diff runs against the reloaded baseline, not the
+        // snapshot from before the ambiguous write.
+        store
+            .update("music:alice", |data| {
+                data.starred.insert("song-1".to_string(), 100);
+                Ok(())
+            })
+            .await
+            .expect("revert commit");
+        store.flush_user("music:alice").await.expect("flush after revert");
+        let on_disk = read_state_db(&user_file(dir.path(), "music:alice"));
+        assert_eq!(on_disk.starred.get("song-1"), Some(&100));
+        assert_eq!(on_disk.version, 3);
     }
 }

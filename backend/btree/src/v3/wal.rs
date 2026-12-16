@@ -844,7 +844,7 @@ fn commit_ordered_page_refs_with_hook_under_existing_lock(
         original_database_len: original_length,
         original_generation: original_header.generation,
     };
-    let mut temporary = OpenOptions::new().write(true).create_new(true).open(&temporary_path)?;
+    let mut temporary = owner_only_create_options().write(true).create_new(true).open(&temporary_path)?;
     temporary.write_all(&wal_header.encode()?)?;
     temporary.sync_all()?;
     hook(CommitBoundary::WalTempSynced)?;
@@ -951,8 +951,25 @@ pub(crate) fn recovery_required(database: &Path, cause: io::Error) -> io::Error 
     io::Error::other(RecoveryRequired { database: database.to_path_buf(), pending, cause: Some(cause) })
 }
 
+/// Create options for files that hold database pages or WAL
+/// before-images: owner-only from creation on unix, so no window
+/// between creating the file and writing secrets into it.
+pub(crate) fn owner_only_create_options() -> OpenOptions {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut options = OpenOptions::new();
+        options.mode(0o600);
+        options
+    }
+    #[cfg(not(unix))]
+    {
+        OpenOptions::new()
+    }
+}
+
 fn open_sidecar(database: &Path) -> io::Result<File> {
-    OpenOptions::new().read(true).write(true).create(true).truncate(false).open(sidecar_lock_path(database))
+    owner_only_create_options().read(true).write(true).create(true).truncate(false).open(sidecar_lock_path(database))
 }
 
 pub(crate) struct SharedSidecarGuard {
@@ -2007,6 +2024,31 @@ mod tests {
         assert_eq!(fs::read(&path)?, database_before);
         assert!(!wal_path(&path).try_exists()?);
         assert!(!wal_temporary_path(&path).try_exists()?);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn wal_files_are_owner_only_from_creation() -> io::Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let (_directory, path, original, _) = create_database("owner-only-wal.db")?;
+        assert_eq!(fs::metadata(&path)?.permissions().mode() & 0o777, 0o600, "the stored database file is owner-only");
+        let prepared = [(0, prepared_header_page(&original)?)];
+        let observed_path = path.clone();
+        let mut modes: Vec<(&str, u32)> = Vec::new();
+        commit_prepared_pages_with_hook(&path, &prepared, |boundary| {
+            let (label, file) = match boundary {
+                CommitBoundary::WalTempSynced => ("wal.tmp", wal_temporary_path(&observed_path)),
+                CommitBoundary::WalActivated => ("wal", wal_path(&observed_path)),
+                _ => return Ok(()),
+            };
+            match fs::metadata(&file) {
+                Ok(metadata) => modes.push((label, metadata.permissions().mode() & 0o777)),
+                Err(err) => return Err(err),
+            }
+            Ok(())
+        })?;
+        assert_eq!(modes, vec![("wal.tmp", 0o600), ("wal", 0o600)], "WAL files are owner-only from creation");
         Ok(())
     }
 }

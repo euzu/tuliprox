@@ -40,7 +40,9 @@ fn store_error(err: UserStateError) -> SubsonicError {
         // credentials no longer authorize this write.
         UserStateError::Stale | UserStateError::Retired => SubsonicError::not_authorized(),
         UserStateError::Limit(message) => SubsonicError::generic(message),
-        UserStateError::Superseded => SubsonicError::conflict(),
+        UserStateError::Superseded | UserStateError::PlaylistSuperseded | UserStateError::PositionSuperseded => {
+            SubsonicError::conflict()
+        }
         UserStateError::InvalidPosition => SubsonicError::generic("Invalid position"),
         other @ UserStateError::Io(_) => {
             log::warn!("Subsonic user state failed: {other}");
@@ -396,6 +398,7 @@ pub async fn create_playlist(req: SubsonicRequest) -> SubsonicResult<Value> {
                 }
                 playlist.entries.clone_from(&song_ids);
                 playlist.changed_ms = now;
+                playlist.bump_revision();
                 // The answer snapshot comes from inside the commit,
                 // so no second read can miss or cross incarnations.
                 Ok((playlist.clone(), data.clone()))
@@ -429,6 +432,7 @@ pub async fn create_playlist(req: SubsonicRequest) -> SubsonicResult<Value> {
         entries: song_ids,
         source_url: None,
         order: 0,
+        revision: 1,
     };
     let (created, data) = req
         .state
@@ -527,6 +531,7 @@ pub async fn update_playlist(req: SubsonicRequest) -> SubsonicResult<Value> {
             }
             playlist.entries.extend(adds.iter().cloned());
             playlist.changed_ms = now;
+            playlist.bump_revision();
             Ok(())
         })
         .await;
@@ -841,6 +846,11 @@ pub async fn scrobble(req: SubsonicRequest) -> SubsonicResult<Value> {
         }
     } else if let Some(first) = ids.first() {
         if let Some(track) = req.view.track_by_id(first.as_str()) {
+            // Load the captured incarnation first: after a restart
+            // the provider connections are not in memory yet, and
+            // the synchronous scrobble admission would drop this
+            // now-playing report whole.
+            let _ = req.state.subsonic_users.scrobble_connections_loaded(&key, auth_epoch).await;
             // The authenticated incarnation travels with the update;
             // insertion drops it when the user was retired meanwhile.
             let expires_at_ms = now_playing_expiry(now, track.duration_secs);
@@ -990,6 +1000,7 @@ async fn save_queue(req: &SubsonicRequest, by_index: bool) -> SubsonicResult<Val
                 changed_by: client.clone(),
                 next_entry_id: data.play_queue.next_entry_id,
                 revision: data.play_queue.revision,
+                position_version: data.play_queue.position_version,
                 ..Default::default()
             };
             let mut created: Vec<u64> = Vec::with_capacity(entries.len());
@@ -998,6 +1009,7 @@ async fn save_queue(req: &SubsonicRequest, by_index: bool) -> SubsonicResult<Val
             }
             queue.current_entry_id = current_raw.and_then(|index| created.get(index).copied());
             queue.bump_revision();
+            queue.bump_position_version();
             data.play_queue = queue;
             Ok(())
         })

@@ -304,6 +304,7 @@ struct EngineState {
     loading_next: bool,
     scrobbled_track_id: Option<String>,
     position_debouncer: PositionSyncDebouncer,
+    position_in_flight: bool,
     seek_coalescer: SeekCoalescer,
     seek_base: Option<f64>,
     seek_timeout: Option<Timeout>,
@@ -365,6 +366,7 @@ impl MusicPlayerEngine {
             loading_next: false,
             scrobbled_track_id: None,
             position_debouncer: PositionSyncDebouncer::new(),
+            position_in_flight: false,
             seek_coalescer: SeekCoalescer::new(),
             seek_base: None,
             seek_timeout: None,
@@ -616,6 +618,13 @@ impl MusicPlayerEngine {
     }
 
     fn flush_position_sync(&self) {
+        // Exactly one position PUT runs at a time: a save that comes
+        // due while one is in flight stays in the debouncer as the
+        // pending latest and goes out when the flight ends, so this
+        // client's own writes never race each other.
+        if self.state.borrow().position_in_flight {
+            return;
+        }
         let snapshot = self.state.borrow_mut().position_debouncer.take_due(elapsed_ms());
         let Some(save) = snapshot else {
             let rearms = {
@@ -631,29 +640,58 @@ impl MusicPlayerEngine {
             }
             return;
         };
-        let (entry_id, revision) = {
+        let (entry_id, revision, position_version) = {
             let state = self.state.borrow();
-            (state.queue.entry_id_for_local_key(save.local_key), state.queue.server_revision())
+            (
+                state.queue.entry_id_for_local_key(save.local_key),
+                state.queue.server_revision(),
+                state.queue.server_position_version(),
+            )
         };
-        let (Some(entry_id), Some(revision)) = (entry_id, revision) else { return };
+        let (Some(entry_id), Some(revision), Some(position_version)) = (entry_id, revision, position_version) else {
+            return;
+        };
+        self.state.borrow_mut().position_in_flight = true;
         let service = self.service.clone();
         let engine = self.clone();
         spawn_local(async move {
-            let body = MusicQueuePositionRequestDto { revision, entry_id, position_ms: save.position_ms };
+            let body =
+                MusicQueuePositionRequestDto { revision, entry_id, position_ms: save.position_ms, position_version };
             let put = service.put_queue_position(&body).fuse();
             let deadline = TimeoutFuture::new(QUEUE_PUT_TIMEOUT_MS).fuse();
             futures::pin_mut!(put);
             futures::pin_mut!(deadline);
             match futures::future::select(put, deadline).await {
-                Either::Left((Ok(_), _)) => {}
+                Either::Left((Ok(Some(answer)), _)) => {
+                    engine.state.borrow_mut().queue.set_position_version(answer.position_version);
+                    engine.finish_position_send();
+                }
+                Either::Left((Ok(None), _)) => {
+                    warn!("music queue position save answered without a body");
+                    engine.finish_position_send();
+                }
                 Either::Left((Err(crate::error::Error::Conflict(_)), _)) => {
                     warn!("music queue position superseded by a newer queue");
+                    engine.state.borrow_mut().position_in_flight = false;
                     engine.handle_queue_superseded();
                 }
-                Either::Left((Err(err), _)) => warn!("music queue position save failed: {err}"),
-                Either::Right(((), _)) => warn!("music queue position save timed out after {QUEUE_PUT_TIMEOUT_MS} ms"),
+                Either::Left((Err(err), _)) => {
+                    warn!("music queue position save failed: {err}");
+                    engine.finish_position_send();
+                }
+                Either::Right(((), _)) => {
+                    warn!("music queue position save timed out after {QUEUE_PUT_TIMEOUT_MS} ms");
+                    engine.finish_position_send();
+                }
             }
         });
+    }
+
+    /// Ends the in-flight position write and sends the pending
+    /// latest save when one came due meanwhile.
+    fn finish_position_send(&self) {
+        self.state.borrow_mut().position_in_flight = false;
+        self.flush_position_sync();
     }
 
     /// Moves every edit the local queue queued into the ops
@@ -724,6 +762,7 @@ impl MusicPlayerEngine {
                         state.ops_in_flight = false;
                         state.queue.apply_created_ids(&created_keys, &answer.created_entry_ids);
                         state.queue.set_server_revision(answer.revision);
+                        state.queue.set_position_version(answer.position_version);
                         if state.ops_pending.is_empty() && !state.queue.has_pending_edits() {
                             state.queue.prune_resolved_ids();
                         }
@@ -788,6 +827,7 @@ impl MusicPlayerEngine {
             let mut state = self.state.borrow_mut();
             state.ops_pending.clear();
             state.position_debouncer = PositionSyncDebouncer::new();
+            state.position_in_flight = false;
             state.queue.drain_pending_edits();
         }
         self.refetch_around_current();

@@ -917,7 +917,7 @@ pub fn PlaylistsPage(props: &PlaylistsPageProps) -> Html {
             let translate = submit_translate.clone();
             let on_created = on_created.clone();
             spawn_local(async move {
-                let body = shared::model::MusicPlaylistCreateRequestDto { name, track_ids: Vec::new() };
+                let body = shared::model::MusicPlaylistCreateRequestDto { name, track_ids: Vec::new(), source: None };
                 match service.create_playlist(&body).await {
                     Ok(Some(detail)) => {
                         toastr.success(translate.t("LABEL.MUSIC_BROWSE_PLAYLIST_CREATED"));

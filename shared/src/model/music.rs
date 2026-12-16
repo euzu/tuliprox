@@ -89,7 +89,9 @@ pub struct MusicGenreDto {
 }
 
 /// One playlist visible to the user (own, or public). Counts cover
-/// visible tracks only.
+/// visible tracks only. `revision` grows on every edit of this
+/// playlist; an ops batch sends the revision it read and answers
+/// 409 while another write landed in between.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MusicPlaylistDto {
     pub id: String,
@@ -103,14 +105,19 @@ pub struct MusicPlaylistDto {
     pub changed_ms: i64,
     pub cover_url: Option<String>,
     pub source_url: Option<String>,
+    #[serde(default)]
+    pub revision: u64,
 }
 
-/// One playlist with its visible tracks in playlist order.
+/// One playlist with one page of its visible tracks in playlist
+/// order. `total` counts every visible track before paging, like
+/// the list envelope the detail answer follows.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MusicPlaylistDetailDto {
     #[serde(flatten)]
     pub playlist: MusicPlaylistDto,
-    pub tracks: Vec<MusicTrackDto>,
+    pub total: usize,
+    pub items: Vec<MusicTrackDto>,
 }
 
 /// One album with its visible tracks in album order.
@@ -181,13 +188,17 @@ pub struct MusicRatingRequestDto {
     pub rating: i64,
 }
 
-/// Create body of `POST /playlists`: a name and optional track ids
-/// in playlist order.
+/// Create body of `POST /playlists`: a name, optional track ids in
+/// playlist order, and an optional source the server expands like
+/// an append source. A source create lands in this one request, so
+/// a failed expansion leaves no empty playlist behind.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MusicPlaylistCreateRequestDto {
     pub name: String,
     #[serde(default)]
     pub track_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<MusicPlaylistSourceDto>,
 }
 
 /// A track source the server expands for an append: one of
@@ -233,9 +244,13 @@ pub enum MusicPlaylistOp {
 }
 
 /// Body of `POST /playlists/{id}/ops`. The answer carries the
-/// playlist header only, never the track list.
+/// playlist header only, never the track list. A given `revision`
+/// must still match the stored playlist; a mismatch answers 409
+/// `playlist_superseded` and applies nothing.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct MusicPlaylistOpsRequestDto {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<u64>,
     #[serde(default)]
     pub ops: Vec<MusicPlaylistOp>,
 }
@@ -251,7 +266,8 @@ pub struct MusicQueueEntryDto {
 /// the page itself count the visible entries only; hidden entries
 /// stay stored server side and never appear here. `revision`
 /// grows on every queue content change and anchors the position
-/// and move writes of the player.
+/// and move writes of the player. `position_version` grows on
+/// every accepted position write and anchors the next one.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct MusicQueuePageDto {
     #[serde(default)]
@@ -270,11 +286,15 @@ pub struct MusicQueuePageDto {
     pub limit: usize,
     #[serde(default)]
     pub entries: Vec<MusicQueueEntryDto>,
+    #[serde(default)]
+    pub position_version: u64,
 }
 
 /// Position-only write of `PUT /me/music/queue/position`. The
-/// server applies it only when `revision` still matches the
-/// stored queue and the entry exists; it never bumps the revision.
+/// server applies it only when `revision` and `position_version`
+/// still match the stored queue and the entry exists; it never
+/// bumps the revision, and a stale version answers 409
+/// `position_superseded`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct MusicQueuePositionRequestDto {
     #[serde(default)]
@@ -283,10 +303,13 @@ pub struct MusicQueuePositionRequestDto {
     pub entry_id: u64,
     #[serde(default)]
     pub position_ms: i64,
+    #[serde(default)]
+    pub position_version: u64,
 }
 
 /// Answer of the position write: the unchanged revision with the
-/// entry and position that landed.
+/// entry and position that landed, plus the bumped
+/// `position_version` the next write sends back.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct MusicQueuePositionResponseDto {
     #[serde(default)]
@@ -295,12 +318,14 @@ pub struct MusicQueuePositionResponseDto {
     pub entry_id: u64,
     #[serde(default)]
     pub position_ms: i64,
+    #[serde(default)]
+    pub position_version: u64,
 }
 
 /// A track source the server expands for a queue edit: one of
 /// `playlist`, `album`, `artist` or `genre`, plus its id (the
-/// genre name for a genre). `start_index` counts the expanded
-/// visible tracks and defaults to the front; `shuffle_seed`
+/// genre name for a genre). `start_index` counts the capped
+/// expanded visible tracks and defaults to the front; `shuffle_seed`
 /// shuffles the capped expansion with that seed before the
 /// start track is taken. The browser sends no track list for a
 /// source edit.
@@ -395,15 +420,17 @@ pub struct MusicQueueOpsRequestDto {
     pub ops: Vec<MusicQueueOp>,
 }
 
-/// Answer of the ops write: the new revision and the entry ids
-/// the batch created, in creation order. No queue list travels
-/// back.
+/// Answer of the ops write: the new revision, the current
+/// position version, and the entry ids the batch created, in
+/// creation order. No queue list travels back.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct MusicQueueOpsResponseDto {
     #[serde(default)]
     pub revision: u64,
     #[serde(default)]
     pub created_entry_ids: Vec<u64>,
+    #[serde(default)]
+    pub position_version: u64,
 }
 
 /// Play report body of the now-playing and scrobble routes: the
@@ -532,16 +559,22 @@ mod tests {
         assert_eq!(page, MusicQueuePageDto::default());
         assert_eq!(
             serde_json::to_string(&page).expect("serialize queue page"),
-            "{\"revision\":0,\"total\":0,\"position_ms\":0,\"offset\":0,\"limit\":0,\"entries\":[]}"
+            "{\"revision\":0,\"total\":0,\"position_ms\":0,\"offset\":0,\"limit\":0,\"entries\":[],\"position_version\":0}"
         );
         let position: MusicQueuePositionRequestDto =
             serde_json::from_str("{\"revision\":2,\"entry_id\":9,\"position_ms\":42}").expect("position body parses");
-        assert_eq!(position, MusicQueuePositionRequestDto { revision: 2, entry_id: 9, position_ms: 42 });
+        assert_eq!(
+            position,
+            MusicQueuePositionRequestDto { revision: 2, entry_id: 9, position_ms: 42, position_version: 0 }
+        );
         let report: MusicScrobbleRequestDto = serde_json::from_str("{}").expect("empty report body");
         assert_eq!(report, MusicScrobbleRequestDto { time_ms: None });
         let update: MusicPlaylistOpsRequestDto =
             serde_json::from_str("{\"ops\":[{\"op\":\"set_public\",\"public\":true}]}").expect("playlist ops body");
-        assert_eq!(update, MusicPlaylistOpsRequestDto { ops: vec![MusicPlaylistOp::SetPublic { public: true }] });
+        assert_eq!(
+            update,
+            MusicPlaylistOpsRequestDto { revision: None, ops: vec![MusicPlaylistOp::SetPublic { public: true }] }
+        );
         let stream = MusicStreamUrlDto { url: "/api/v1/music/stream/tr-1?token=abc".to_string(), expires_in: 3600 };
         let json = serde_json::to_string(&stream).expect("serialize stream url");
         assert_eq!(json, "{\"url\":\"/api/v1/music/stream/tr-1?token=abc\",\"expires_in\":3600}");
@@ -723,11 +756,12 @@ mod tests {
             changed_ms: 2,
             cover_url: None,
             source_url: Some("https://open.spotify.com/playlist/abc".to_string()),
+            revision: 7,
         };
         let json = serde_json::to_string(&playlist).expect("serialize playlist");
         assert!(
-            json.ends_with("\"source_url\":\"https://open.spotify.com/playlist/abc\"}"),
-            "source url trails: {json}"
+            json.ends_with("\"source_url\":\"https://open.spotify.com/playlist/abc\",\"revision\":7}"),
+            "revision trails: {json}"
         );
     }
 }
