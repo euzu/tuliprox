@@ -1,6 +1,6 @@
 use super::{
     cards::{AlbumCard, CoverImage, SkeletonCards, SkeletonRows},
-    menus::{play_list, MusicStarButton, TextInputDialog},
+    menus::{play_list, reconcile_star_overrides, use_star_overrides, MusicStarButton, TextInputDialog},
     model::{
         format_duration_secs, group_tracks_by_disc, mosaic_cover_urls, spans_multiple_discs, total_duration_secs,
         SearchGuard, COVER_SIZE_CARD, COVER_SIZE_LARGE, COVER_SIZE_SMALL,
@@ -81,6 +81,24 @@ pub fn AlbumPage(props: &AlbumPageProps) -> Html {
     let failed = use_state(|| None::<String>);
     let retry = use_state(|| 0u32);
     let generation = use_mut_ref(SearchGuard::new);
+    // One star owner for the hero button and the track tables,
+    // reconciled whenever an accepted detail changes star values.
+    let (star_overrides, on_star_overrides) = use_star_overrides();
+    {
+        let on_star_overrides = on_star_overrides.clone();
+        let fresh: Vec<(String, bool)> = (*detail)
+            .as_ref()
+            .map(|(_, dto)| {
+                std::iter::once((dto.album.id.clone(), dto.album.starred))
+                    .chain(dto.tracks.iter().map(|track| (track.id.clone(), track.starred)))
+                    .collect()
+            })
+            .unwrap_or_default();
+        use_effect_with(fresh, move |fresh| {
+            reconcile_star_overrides(&on_star_overrides, fresh.clone());
+            || ()
+        });
+    }
 
     {
         let detail = detail.clone();
@@ -182,6 +200,8 @@ pub fn AlbumPage(props: &AlbumPageProps) -> Html {
                                 on_add_to_playlist={nav.on_add_to_playlist.clone()}
                                 on_open_album={Some(nav.on_open_album.clone())}
                                 on_open_artist={Some(nav.on_open_artist.clone())}
+                                overrides={star_overrides.clone()}
+                                on_overrides={on_star_overrides.clone()}
                             />
                         </div>
                     }
@@ -195,6 +215,8 @@ pub fn AlbumPage(props: &AlbumPageProps) -> Html {
                 on_add_to_playlist={nav.on_add_to_playlist.clone()}
                 on_open_album={Some(nav.on_open_album.clone())}
                 on_open_artist={Some(nav.on_open_artist.clone())}
+                overrides={star_overrides.clone()}
+                on_overrides={on_star_overrides.clone()}
             />
         }
     };
@@ -210,7 +232,7 @@ pub fn AlbumPage(props: &AlbumPageProps) -> Html {
                     <div class="tp__music-tab__hero-actions">
                         <TextButton name="album-play" icon="Play" class="primary" title={translate.t("LABEL.MUSIC_PLAY")} onclick={play} />
                         <TextButton name="album-shuffle" icon="Shuffle" class="secondary" title={translate.t("LABEL.MUSIC_SHUFFLE")} onclick={shuffle} />
-                        <MusicStarButton kind={STAR_KIND_ALBUM} id={album.id.clone()} starred={album.starred} />
+                        <MusicStarButton kind={STAR_KIND_ALBUM} id={album.id.clone()} starred={album.starred} overrides={star_overrides.clone()} on_overrides={on_star_overrides.clone()} />
                     </div>
                 </div>
             </div>
@@ -237,6 +259,26 @@ pub fn ArtistPage(props: &ArtistPageProps) -> Html {
     let failed = use_state(|| None::<String>);
     let retry = use_state(|| 0u32);
     let generation = use_mut_ref(SearchGuard::new);
+    // One star owner for the hero button, the track table and
+    // the album cards, reconciled whenever an accepted detail
+    // changes its star values.
+    let (star_overrides, on_star_overrides) = use_star_overrides();
+    {
+        let on_star_overrides = on_star_overrides.clone();
+        let fresh: Vec<(String, bool)> = (*detail)
+            .as_ref()
+            .map(|(_, dto)| {
+                std::iter::once((dto.artist.id.clone(), dto.artist.starred))
+                    .chain(dto.top_tracks.iter().map(|track| (track.id.clone(), track.starred)))
+                    .chain(dto.albums.iter().map(|album| (album.id.clone(), album.starred)))
+                    .collect()
+            })
+            .unwrap_or_default();
+        use_effect_with(fresh, move |fresh| {
+            reconcile_star_overrides(&on_star_overrides, fresh.clone());
+            || ()
+        });
+    }
 
     {
         let detail = detail.clone();
@@ -311,7 +353,7 @@ pub fn ArtistPage(props: &ArtistPageProps) -> Html {
                     <div class="tp__music-tab__hero-actions">
                         <TextButton name="artist-play" icon="Play" class="primary" title={translate.t("LABEL.MUSIC_PLAY")} onclick={play} />
                         <TextButton name="artist-shuffle" icon="Shuffle" class="secondary" title={translate.t("LABEL.MUSIC_SHUFFLE")} onclick={shuffle} />
-                        <MusicStarButton kind={STAR_KIND_ARTIST} id={artist.id.clone()} starred={artist.starred} />
+                        <MusicStarButton kind={STAR_KIND_ARTIST} id={artist.id.clone()} starred={artist.starred} overrides={star_overrides.clone()} on_overrides={on_star_overrides.clone()} />
                     </div>
                 </div>
             </div>
@@ -322,6 +364,8 @@ pub fn ArtistPage(props: &ArtistPageProps) -> Html {
                     on_add_to_playlist={nav.on_add_to_playlist.clone()}
                     on_open_album={Some(nav.on_open_album.clone())}
                     on_open_artist={Some(nav.on_open_artist.clone())}
+                    overrides={star_overrides.clone()}
+                    on_overrides={on_star_overrides.clone()}
                 />
             }
             if !detail.albums.is_empty() {
@@ -333,6 +377,8 @@ pub fn ArtistPage(props: &ArtistPageProps) -> Html {
                             album={album.clone()}
                             on_open_album={nav.on_open_album.clone()}
                             on_open_artist={Some(nav.on_open_artist.clone())}
+                            overrides={star_overrides.clone()}
+                            on_overrides={on_star_overrides.clone()}
                         />
                     }) }
                 </div>
@@ -357,6 +403,26 @@ pub fn GenrePage(props: &GenrePageProps) -> Html {
     let failed = use_state(|| None::<String>);
     let retry = use_state(|| 0u32);
     let generation = use_mut_ref(SearchGuard::new);
+    // One star owner for the album cards and the songs table,
+    // reconciled whenever an accepted detail changes star values.
+    let (star_overrides, on_star_overrides) = use_star_overrides();
+    {
+        let on_star_overrides = on_star_overrides.clone();
+        let fresh: Vec<(String, bool)> = (*detail)
+            .as_ref()
+            .map(|(_, dto)| {
+                dto.songs
+                    .iter()
+                    .map(|track| (track.id.clone(), track.starred))
+                    .chain(dto.albums.iter().map(|album| (album.id.clone(), album.starred)))
+                    .collect()
+            })
+            .unwrap_or_default();
+        use_effect_with(fresh, move |fresh| {
+            reconcile_star_overrides(&on_star_overrides, fresh.clone());
+            || ()
+        });
+    }
 
     {
         let detail = detail.clone();
@@ -429,6 +495,8 @@ pub fn GenrePage(props: &GenrePageProps) -> Html {
                             album={album.clone()}
                             on_open_album={nav.on_open_album.clone()}
                             on_open_artist={Some(nav.on_open_artist.clone())}
+                            overrides={star_overrides.clone()}
+                            on_overrides={on_star_overrides.clone()}
                         />
                     }) }
                 </div>
@@ -445,6 +513,8 @@ pub fn GenrePage(props: &GenrePageProps) -> Html {
                     on_add_to_playlist={nav.on_add_to_playlist.clone()}
                     on_open_album={Some(nav.on_open_album.clone())}
                     on_open_artist={Some(nav.on_open_artist.clone())}
+                    overrides={star_overrides.clone()}
+                    on_overrides={on_star_overrides.clone()}
                 />
             }
             if detail.albums.is_empty() && detail.songs.is_empty() {

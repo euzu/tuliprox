@@ -1,5 +1,6 @@
 use super::{
     cards::{AlbumCard, ArtistCard, SkeletonRows, TrackGrid},
+    menus::{reconcile_star_overrides, use_star_overrides},
     model::SearchGuard,
     music_tab::MusicPageProps,
 };
@@ -36,6 +37,27 @@ pub fn SearchPage(props: &SearchPageProps) -> Html {
     let results = use_state(|| None::<Rc<MusicSearchDto>>);
     let searching = use_state(|| false);
     let guard = use_mut_ref(SearchGuard::new);
+    // One star owner for every hit section, reconciled whenever
+    // an accepted search result changes its star values.
+    let (star_overrides, on_star_overrides) = use_star_overrides();
+    {
+        let on_star_overrides = on_star_overrides.clone();
+        let fresh: Vec<(String, bool)> = (*results)
+            .as_ref()
+            .map(|dto| {
+                dto.songs
+                    .iter()
+                    .map(|track| (track.id.clone(), track.starred))
+                    .chain(dto.albums.iter().map(|album| (album.id.clone(), album.starred)))
+                    .chain(dto.artists.iter().map(|artist| (artist.id.clone(), artist.starred)))
+                    .collect()
+            })
+            .unwrap_or_default();
+        use_effect_with(fresh, move |fresh| {
+            reconcile_star_overrides(&on_star_overrides, fresh.clone());
+            || ()
+        });
+    }
 
     {
         let guard = guard.clone();
@@ -111,6 +133,8 @@ pub fn SearchPage(props: &SearchPageProps) -> Html {
                             on_add_to_playlist={nav.on_add_to_playlist.clone()}
                             on_open_album={Some(nav.on_open_album.clone())}
                             on_open_artist={Some(nav.on_open_artist.clone())}
+                            overrides={star_overrides.clone()}
+                            on_overrides={on_star_overrides.clone()}
                         />
                     }
                     if !dto.albums.is_empty() {
@@ -122,6 +146,8 @@ pub fn SearchPage(props: &SearchPageProps) -> Html {
                                     album={album.clone()}
                                     on_open_album={nav.on_open_album.clone()}
                                     on_open_artist={Some(nav.on_open_artist.clone())}
+                                    overrides={star_overrides.clone()}
+                                    on_overrides={on_star_overrides.clone()}
                                 />
                             }) }
                         </div>
@@ -134,6 +160,8 @@ pub fn SearchPage(props: &SearchPageProps) -> Html {
                                     key={artist.id.clone()}
                                     artist={artist.clone()}
                                     on_open_artist={nav.on_open_artist.clone()}
+                                    overrides={star_overrides.clone()}
+                                    on_overrides={on_star_overrides.clone()}
                                 />
                             }) }
                         </div>

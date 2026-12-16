@@ -18,8 +18,8 @@ use super::{
 };
 use crate::api::model::{
     ensure_bookmark_room, ensure_comment_len, ensure_name_len, ensure_playlist_entries, ensure_playlist_room,
-    ensure_queue_entries, queue_write_accepted, AppState, BookmarkData, MusicView, NowPlayingEntry, PlaylistData,
-    ScrobbleEvent, UserStateData, UserStateError,
+    ensure_queue_entries, queue_write_accepted, record_queue_client_seq, AppState, BookmarkData, MusicView,
+    NowPlayingEntry, PlaylistData, ScrobbleEvent, UserStateData, UserStateError,
 };
 use serde::Serialize;
 use serde_json::Value;
@@ -943,8 +943,7 @@ fn cleared_queue(client: &str, now: i64) -> crate::api::model::QueueData {
         position_ms: 0,
         changed_ms: now,
         changed_by: client.to_string(),
-        client_id: None,
-        queue_seq: 0,
+        client_seqs: Vec::new(),
     }
 }
 
@@ -989,8 +988,7 @@ async fn save_queue(req: &SubsonicRequest, by_index: bool) -> SubsonicResult<Val
             position_ms,
             changed_ms: now,
             changed_by: client,
-            client_id: None,
-            queue_seq: 0,
+            client_seqs: Vec::new(),
         }
     } else {
         // The spec makes `current` optional: without it the queue
@@ -1009,8 +1007,7 @@ async fn save_queue(req: &SubsonicRequest, by_index: bool) -> SubsonicResult<Val
             position_ms,
             changed_ms: now,
             changed_by: client,
-            client_id: None,
-            queue_seq: 0,
+            client_seqs: Vec::new(),
         }
     };
     let epoch = auth_epoch(req)?;
@@ -1022,25 +1019,18 @@ async fn save_queue(req: &SubsonicRequest, by_index: bool) -> SubsonicResult<Val
             // The stamp check and the save commit in one critical
             // section: a slow, timed-out save that lands after a
             // newer save of the same player mount is rejected
-            // here instead of overwriting it. An unstamped save
-            // keeps the stored stamp untouched.
+            // here instead of overwriting it, also when another
+            // mount saved in between. An unstamped save keeps the
+            // stored sequences untouched.
             if let Some((client_id, seq)) = &stamp {
-                if !queue_write_accepted(
-                    data.play_queue.client_id.as_deref(),
-                    data.play_queue.queue_seq,
-                    Some(client_id),
-                    Some(*seq),
-                ) {
+                if !queue_write_accepted(&data.play_queue.client_seqs, Some(client_id), Some(*seq)) {
                     return Err(UserStateError::Superseded);
                 }
             }
             let mut queue = queue.clone();
+            queue.client_seqs.clone_from(&data.play_queue.client_seqs);
             if let Some((client_id, seq)) = &stamp {
-                queue.client_id = Some(client_id.clone());
-                queue.queue_seq = *seq;
-            } else {
-                queue.client_id.clone_from(&data.play_queue.client_id);
-                queue.queue_seq = data.play_queue.queue_seq;
+                record_queue_client_seq(&mut queue.client_seqs, client_id, *seq);
             }
             data.play_queue = queue;
             Ok(())

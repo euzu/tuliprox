@@ -8,9 +8,13 @@
   (the newest target wins) instead of being dropped, and a direct seek leaves no stale target behind. The
   saved-queue restore runs under the same deadline as queue saves and compares every retry against the queue
   revision it started from, so a stalled restore retries on schedule and never overwrites an edit made while
-  it loaded. Queue saves carry a per-mount stamp with an increasing sequence; the server stores the last
-  accepted stamp and rejects a stale save from the same mount with `409 queue_superseded`, so a save that
-  timed out in the browser cannot overwrite a newer one. Unstamped saves keep the previous behavior.
+  it loaded. Queue saves carry a per-mount stamp with an increasing sequence; the server remembers the last
+  accepted sequence of up to eight mounts and rejects a stale save from the same mount with
+  `409 queue_superseded`, also when another mount saved in between, so a save that timed out in the browser
+  cannot overwrite a newer one. Unstamped saves keep the previous behavior and leave the remembered sequences
+  untouched. Star surfaces on one page (star column, row menu, cards, detail heroes) now share one star state,
+  so a write started in one place blocks the others and a confirmed star shows as Unstar everywhere; fresh
+  page data replaces a confirmed value another client has since changed.
 
 - **Music star toggles, the songs page, and the player recover from failed or out-of-order updates.** A failed
   star toggle restores the state from before that toggle, a slow older star answer no longer overwrites a newer

@@ -1,6 +1,6 @@
 use super::{
     cards::{AlbumCard, ArtistCard, CoverImage, GenreCard, ShelfHeading, SkeletonCards, SkeletonRows},
-    menus::TextInputDialog,
+    menus::{reconcile_star_overrides, use_star_overrides, TextInputDialog},
     model::{
         album_sort_label_key, format_duration_secs, page_change_action, page_count, page_offset, queue_from_offset,
         song_sort_state, LoadedPageKey, PageChangeAction, PageWindow, SearchGuard, ALBUM_SORTS, LIBRARY_PAGE_LIMIT,
@@ -95,6 +95,17 @@ pub fn AlbumsPage(props: &AlbumsPageProps) -> Html {
     let sort = use_state(|| "name".to_string());
     let seed = use_state(|| None::<u64>);
     let generation = use_mut_ref(SearchGuard::new);
+    // One star owner for the whole grid, reconciled whenever an
+    // accepted page changes its star values.
+    let (star_overrides, on_star_overrides) = use_star_overrides();
+    {
+        let on_star_overrides = on_star_overrides.clone();
+        let fresh: Vec<(String, bool)> = items.iter().map(|album| (album.id.clone(), album.starred)).collect();
+        use_effect_with(fresh, move |fresh| {
+            reconcile_star_overrides(&on_star_overrides, fresh.clone());
+            || ()
+        });
+    }
 
     // Loads one page for explicit sort, offset, and seed values.
     // Every load takes a new generation, so the completion of a
@@ -257,6 +268,8 @@ pub fn AlbumsPage(props: &AlbumsPageProps) -> Html {
                             album={album.clone()}
                             on_open_album={props.on_open_album.clone()}
                             on_open_artist={props.on_open_artist.clone()}
+                            overrides={star_overrides.clone()}
+                            on_overrides={on_star_overrides.clone()}
                         />
                     }) }
                 </div>
@@ -294,6 +307,17 @@ pub fn ArtistsPage(props: &ArtistsPageProps) -> Html {
     let loading = use_state(|| false);
     let failed = use_state(|| false);
     let generation = use_mut_ref(SearchGuard::new);
+    // One star owner for the whole grid, reconciled whenever an
+    // accepted page changes its star values.
+    let (star_overrides, on_star_overrides) = use_star_overrides();
+    {
+        let on_star_overrides = on_star_overrides.clone();
+        let fresh: Vec<(String, bool)> = items.iter().map(|artist| (artist.id.clone(), artist.starred)).collect();
+        use_effect_with(fresh, move |fresh| {
+            reconcile_star_overrides(&on_star_overrides, fresh.clone());
+            || ()
+        });
+    }
 
     let load_page: Rc<dyn Fn(usize)> = {
         let service = Rc::clone(&services.music);
@@ -401,6 +425,8 @@ pub fn ArtistsPage(props: &ArtistsPageProps) -> Html {
                             key={artist.id.clone()}
                             artist={artist.clone()}
                             on_open_artist={props.on_open_artist.clone()}
+                            overrides={star_overrides.clone()}
+                            on_overrides={on_star_overrides.clone()}
                         />
                     }) }
                 </div>

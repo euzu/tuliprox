@@ -1,6 +1,9 @@
 use super::{
-    menus::{play_album, AlbumMenuButton, ArtistMenuButton, TrackMenuButton},
-    model::{track_subtitle, COVER_SIZE_CARD, COVER_SIZE_SMALL},
+    menus::{
+        play_album, reconcile_star_overrides, use_star_overrides, AlbumMenuButton, ArtistMenuButton,
+        StarOverrideUpdate, TrackMenuButton,
+    },
+    model::{track_subtitle, StarOverrides, COVER_SIZE_CARD, COVER_SIZE_SMALL},
     player::provider::use_music_player,
 };
 use crate::{
@@ -59,6 +62,12 @@ pub struct TrackTileProps {
     pub on_open_album: Option<Callback<(String, String)>>,
     #[prop_or_default]
     pub on_open_artist: Option<Callback<(String, String)>>,
+    /// Shared star owner of the enclosing grid or page. Without
+    /// one the tile menu keeps its own star state.
+    #[prop_or_default]
+    pub overrides: Option<Rc<StarOverrides>>,
+    #[prop_or_default]
+    pub on_overrides: Option<Callback<StarOverrideUpdate>>,
 }
 
 #[component]
@@ -101,6 +110,8 @@ pub fn TrackTile(props: &TrackTileProps) -> Html {
                         on_add_to_playlist={props.on_add_to_playlist.clone()}
                         on_open_album={props.on_open_album.clone()}
                         on_open_artist={props.on_open_artist.clone()}
+                        overrides={props.overrides.clone()}
+                        on_overrides={props.on_overrides.clone()}
                     />
                 </span>
             </div>
@@ -128,12 +139,32 @@ pub struct TrackGridProps {
     pub on_open_album: Option<Callback<(String, String)>>,
     #[prop_or_default]
     pub on_open_artist: Option<Callback<(String, String)>>,
+    /// Shared star owner of the enclosing page. Without one the
+    /// grid owns the star state of its tiles.
+    #[prop_or_default]
+    pub overrides: Option<Rc<StarOverrides>>,
+    #[prop_or_default]
+    pub on_overrides: Option<Callback<StarOverrideUpdate>>,
 }
 
 #[component]
 pub fn TrackGrid(props: &TrackGridProps) -> Html {
     let translate = use_translation();
     let scroller_ref = use_node_ref();
+    // One star owner for every tile of the grid (or the page
+    // owner when given): the same track shows and blocks
+    // consistently in each tile menu.
+    let (own_overrides, own_apply) = use_star_overrides();
+    let overrides = props.overrides.clone().unwrap_or_else(|| own_overrides.clone());
+    let on_overrides = props.on_overrides.clone().unwrap_or_else(|| own_apply.clone());
+    {
+        let on_overrides = on_overrides.clone();
+        let fresh: Vec<(String, bool)> = props.tracks.iter().map(|track| (track.id.clone(), track.starred)).collect();
+        use_effect_with(fresh, move |fresh| {
+            reconcile_star_overrides(&on_overrides, fresh.clone());
+            || ()
+        });
+    }
 
     let scroll_by_page = |direction: f64| {
         let scroller_ref = scroller_ref.clone();
@@ -179,6 +210,8 @@ pub fn TrackGrid(props: &TrackGridProps) -> Html {
                         on_add_to_playlist={props.on_add_to_playlist.clone()}
                         on_open_album={props.on_open_album.clone()}
                         on_open_artist={props.on_open_artist.clone()}
+                        overrides={overrides.clone()}
+                        on_overrides={on_overrides.clone()}
                     />
                 }) }
             </div>
@@ -194,6 +227,12 @@ pub struct AlbumCardProps {
     pub on_open_album: Callback<(String, String)>,
     #[prop_or_default]
     pub on_open_artist: Option<Callback<(String, String)>>,
+    /// Shared star owner of the enclosing page. Without one the
+    /// card menu keeps its own star state.
+    #[prop_or_default]
+    pub overrides: Option<Rc<StarOverrides>>,
+    #[prop_or_default]
+    pub on_overrides: Option<Callback<StarOverrideUpdate>>,
 }
 
 #[component]
@@ -232,7 +271,12 @@ pub fn AlbumCard(props: &AlbumCardProps) -> Html {
                     />
                 </span>
                 <span class="tp__music-tab__tile-menu">
-                    <AlbumMenuButton album={album.clone()} on_open_artist={props.on_open_artist.clone()} />
+                    <AlbumMenuButton
+                        album={album.clone()}
+                        on_open_artist={props.on_open_artist.clone()}
+                        overrides={props.overrides.clone()}
+                        on_overrides={props.on_overrides.clone()}
+                    />
                 </span>
             </div>
             <TextButton
@@ -254,6 +298,12 @@ pub fn AlbumCard(props: &AlbumCardProps) -> Html {
 pub struct ArtistCardProps {
     pub artist: MusicArtistDto,
     pub on_open_artist: Callback<(String, String)>,
+    /// Shared star owner of the enclosing page. Without one the
+    /// card menu keeps its own star state.
+    #[prop_or_default]
+    pub overrides: Option<Rc<StarOverrides>>,
+    #[prop_or_default]
+    pub on_overrides: Option<Callback<StarOverrideUpdate>>,
 }
 
 #[component]
@@ -279,7 +329,12 @@ pub fn ArtistCard(props: &ArtistCardProps) -> Html {
                 onclick={open}
             />
             <span class="tp__music-tab__artist-menu">
-                <ArtistMenuButton artist={artist.clone()} on_open_artist={props.on_open_artist.clone()} />
+                <ArtistMenuButton
+                    artist={artist.clone()}
+                    on_open_artist={props.on_open_artist.clone()}
+                    overrides={props.overrides.clone()}
+                    on_overrides={props.on_overrides.clone()}
+                />
             </span>
         </div>
     }

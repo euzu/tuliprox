@@ -44,6 +44,9 @@ pub const MAX_NOW_PLAYING_TOTAL: usize = 1000;
 pub const MAX_NAME_CHARS: usize = 256;
 pub const MAX_COMMENT_CHARS: usize = 1024;
 pub const MAX_RECENT_PLAYS: usize = 1500;
+/// How many queue clients keep their last accepted sequence. The
+/// least recently written client leaves first.
+pub const MAX_QUEUE_CLIENT_SEQS: usize = 8;
 const FLUSH_DELAY: std::time::Duration = std::time::Duration::from_secs(2);
 /// How long one disk listing stays reusable. Writes in this process
 /// land in loaded memory first, so a short listing cache only delays
@@ -83,11 +86,12 @@ pub struct PlaylistData {
     pub source_url: Option<String>,
 }
 
-/// The saved play queue of one user. The client stamp at the end
-/// orders the writes of one Web UI player mount: `client_id` names
-/// the mount and `queue_seq` counts its accepted saves. Appended
-/// last and never skipped when serializing, so older files decode
-/// with a missing stamp and the field order stays stable.
+/// The saved play queue of one user. The client sequences at the
+/// end order the writes of each Web UI player mount: every mount
+/// counts its own accepted saves, so a late save stays stale even
+/// after another mount saved in between. Appended last and never
+/// skipped when serializing, so older files decode with a missing
+/// map and the field order stays stable.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct QueueData {
     #[serde(default)]
@@ -102,25 +106,38 @@ pub struct QueueData {
     pub changed_ms: i64,
     #[serde(default)]
     pub changed_by: String,
+    /// Last accepted sequence per queue client, least recently
+    /// written first. Bounded by `MAX_QUEUE_CLIENT_SEQS`.
     #[serde(default)]
-    pub client_id: Option<String>,
-    #[serde(default)]
-    pub queue_seq: u64,
+    pub client_seqs: Vec<(String, u64)>,
 }
 
-/// Whether a stamped queue write may land over the stored stamp.
-/// Only a write from the same client whose sequence does not
-/// advance past the last accepted save is stale; unstamped writes
+/// The last accepted sequence of one queue client, if it is still
+/// remembered.
+pub fn queue_client_seq(client_seqs: &[(String, u64)], client_id: &str) -> Option<u64> {
+    client_seqs.iter().rev().find(|(id, _)| id == client_id).map(|(_, seq)| *seq)
+}
+
+/// Whether a stamped queue write may land over the stored queue.
+/// Only a write whose sequence does not advance past the last
+/// accepted save of the same client is stale; unstamped writes
 /// and writes of other clients keep the plain last-write behavior.
-pub fn queue_write_accepted(
-    stored_client_id: Option<&str>,
-    stored_seq: u64,
-    client_id: Option<&str>,
-    seq: Option<u64>,
-) -> bool {
+pub fn queue_write_accepted(client_seqs: &[(String, u64)], client_id: Option<&str>, seq: Option<u64>) -> bool {
     match (client_id, seq) {
-        (Some(client_id), Some(seq)) => !(stored_client_id == Some(client_id) && seq <= stored_seq),
+        (Some(client_id), Some(seq)) => queue_client_seq(client_seqs, client_id).is_none_or(|stored| seq > stored),
         _ => true,
+    }
+}
+
+/// Remembers the accepted sequence of one queue client as the most
+/// recent entry. The map stays bounded: the least recently written
+/// client leaves first and starts its sequence over later.
+pub fn record_queue_client_seq(client_seqs: &mut Vec<(String, u64)>, client_id: &str, seq: u64) {
+    client_seqs.retain(|(id, _)| id != client_id);
+    client_seqs.push((client_id.to_string(), seq));
+    let excess = client_seqs.len().saturating_sub(MAX_QUEUE_CLIENT_SEQS);
+    if excess > 0 {
+        client_seqs.drain(0..excess);
     }
 }
 
@@ -1517,8 +1534,9 @@ async fn persist_snapshot(
 mod tests {
     use super::{
         ensure_bookmark_room, ensure_comment_len, ensure_name_len, ensure_playlist_entries, ensure_playlist_room,
-        ensure_queue_entries, persist_snapshot, queue_write_accepted, FlushSnapshot, NowPlayingEntry, ScrobbleEvent,
-        ScrobbleHook, SubsonicUserState, UserStateData, UserStateError,
+        ensure_queue_entries, persist_snapshot, queue_client_seq, queue_write_accepted, record_queue_client_seq,
+        FlushSnapshot, NowPlayingEntry, ScrobbleEvent, ScrobbleHook, SubsonicUserState, UserStateData, UserStateError,
+        MAX_QUEUE_CLIENT_SEQS,
     };
     use std::{path::PathBuf, sync::Arc};
     use tempfile::TempDir;
@@ -2190,14 +2208,43 @@ mod tests {
 
     #[test]
     fn queue_write_acceptance_only_rejects_stale_same_client_sequences() {
-        assert!(queue_write_accepted(Some("mount-a"), 2, Some("mount-a"), Some(3)), "an advancing save lands");
-        assert!(!queue_write_accepted(Some("mount-a"), 2, Some("mount-a"), Some(2)), "an equal save is stale");
-        assert!(!queue_write_accepted(Some("mount-a"), 2, Some("mount-a"), Some(1)), "an older save is stale");
-        assert!(queue_write_accepted(Some("mount-a"), 2, Some("mount-b"), Some(1)), "another client starts over");
-        assert!(queue_write_accepted(None, 0, Some("mount-a"), Some(1)), "the first stamped save lands");
-        assert!(queue_write_accepted(Some("mount-a"), 2, None, None), "an unstamped save keeps last-write");
-        assert!(queue_write_accepted(Some("mount-a"), 2, Some("mount-a"), None), "a half stamp keeps last-write");
-        assert!(queue_write_accepted(Some("mount-a"), 2, None, Some(1)), "a sequence alone keeps last-write");
+        let mut seqs: Vec<(String, u64)> = Vec::new();
+        assert!(queue_write_accepted(&seqs, Some("mount-a"), Some(1)), "the first stamped save lands");
+        record_queue_client_seq(&mut seqs, "mount-a", 2);
+        assert!(queue_write_accepted(&seqs, Some("mount-a"), Some(3)), "an advancing save lands");
+        assert!(!queue_write_accepted(&seqs, Some("mount-a"), Some(2)), "an equal save is stale");
+        assert!(!queue_write_accepted(&seqs, Some("mount-a"), Some(1)), "an older save is stale");
+        assert!(queue_write_accepted(&seqs, Some("mount-b"), Some(1)), "another client starts over");
+        assert!(queue_write_accepted(&seqs, None, None), "an unstamped save keeps last-write");
+        assert!(queue_write_accepted(&seqs, Some("mount-a"), None), "a half stamp keeps last-write");
+        assert!(queue_write_accepted(&seqs, None, Some(1)), "a sequence alone keeps last-write");
+        assert_eq!(queue_client_seq(&seqs, "mount-a"), Some(2));
+        assert_eq!(queue_client_seq(&seqs, "mount-b"), None);
+    }
+
+    #[test]
+    fn queue_client_sequences_survive_other_clients_and_evict_least_recent() {
+        let mut seqs: Vec<(String, u64)> = Vec::new();
+        record_queue_client_seq(&mut seqs, "mount-a", 2);
+        record_queue_client_seq(&mut seqs, "mount-b", 1);
+        assert_eq!(seqs, vec![("mount-a".to_string(), 2), ("mount-b".to_string(), 1)]);
+        assert!(!queue_write_accepted(&seqs, Some("mount-a"), Some(1)), "a late mount-a save stays stale");
+        record_queue_client_seq(&mut seqs, "mount-a", 3);
+        assert_eq!(
+            seqs,
+            vec![("mount-b".to_string(), 1), ("mount-a".to_string(), 3)],
+            "a rewrite moves its client to the most recent end"
+        );
+        assert!(!queue_write_accepted(&seqs, Some("mount-b"), Some(1)), "mount-b keeps its own sequence");
+
+        for index in 0..7 {
+            record_queue_client_seq(&mut seqs, &format!("mount-c{index}"), 1);
+        }
+        assert_eq!(seqs.len(), MAX_QUEUE_CLIENT_SEQS, "the ninth client evicts the least recently written");
+        assert_eq!(seqs.first().map(|(id, _)| id.as_str()), Some("mount-a"), "mount-b left first");
+        assert_eq!(queue_client_seq(&seqs, "mount-b"), None);
+        assert!(queue_write_accepted(&seqs, Some("mount-b"), Some(1)), "an evicted client starts over");
+        assert!(!queue_write_accepted(&seqs, Some("mount-a"), Some(3)), "mount-a is still remembered");
     }
 
     struct RecordingHook {

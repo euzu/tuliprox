@@ -512,3 +512,74 @@ fn failed_unstar_after_a_confirmed_star_stays_starred() {
     assert!(stars.restore_if_current("tr-1", second_gen), "the failed unstar applies");
     assert!(stars.effective("tr-1", false), "the confirmed star survives the failed unstar");
 }
+
+#[test]
+fn fresh_dto_reconciles_stale_confirmed_star_overrides() {
+    // A rerender with the same (old) DTO keeps the confirmed
+    // overlay: no reconcile runs, so the confirmed star still
+    // shows over the stale server value.
+    let mut stars = StarOverrides::new();
+    let gen = stars.begin_toggle("tr-1", true).unwrap_or(0);
+    assert!(stars.confirm_if_current("tr-1", gen, true), "the star write confirms");
+    assert!(stars.effective("tr-1", false), "the confirmed star shows over the old DTO");
+    assert_eq!(stars.confirmed_value("tr-1"), Some(true));
+
+    // Fresh DTO now reflects the confirmed value: the overlay is
+    // dropped and the DTO alone carries the state.
+    stars.reconcile_fresh(&[("tr-1".to_string(), true)]);
+    assert_eq!(stars.confirmed_value("tr-1"), None, "a confirmed value the DTO now shows is dropped");
+    assert!(stars.effective("tr-1", true), "the fresh DTO value shows starred");
+
+    // Fresh DTO disagrees with a stale confirmed value (another
+    // client unstarred): the fresh DTO wins and the confirmed
+    // value no longer serves as the rollback target.
+    let gen = stars.begin_toggle("tr-1", true).unwrap_or(0);
+    assert!(stars.confirm_if_current("tr-1", gen, true), "the star confirms again");
+    stars.reconcile_fresh(&[("tr-1".to_string(), false)]);
+    assert_eq!(stars.confirmed_value("tr-1"), None, "a stale confirmed value is dropped");
+    assert!(!stars.effective("tr-1", false), "the fresh unstarred DTO wins");
+
+    // An item absent from the fresh list keeps its overlay.
+    let gen = stars.begin_toggle("tr-2", true).unwrap_or(0);
+    assert!(stars.confirm_if_current("tr-2", gen, true));
+    stars.reconcile_fresh(&[("tr-1".to_string(), false)]);
+    assert_eq!(stars.confirmed_value("tr-2"), Some(true), "an absent item keeps its confirmed value");
+    assert!(stars.effective("tr-2", false), "an absent item keeps its shown overlay");
+}
+
+#[test]
+fn fresh_dto_reconcile_keeps_a_write_in_flight() {
+    let mut stars = StarOverrides::new();
+    let first = stars.begin_toggle("tr-1", true).unwrap_or(0);
+    assert!(stars.confirm_if_current("tr-1", first, true), "the star confirms");
+    let second = stars.begin_toggle("tr-1", false).unwrap_or(0);
+    assert!(stars.is_pending("tr-1"), "the unstar write is in flight");
+    assert!(!stars.effective("tr-1", false), "the optimistic unstar shows");
+
+    // A fresh DTO lands while the write runs: the pending entry
+    // keeps its optimistic value and its rollback target.
+    stars.reconcile_fresh(&[("tr-1".to_string(), true)]);
+    assert!(stars.is_pending("tr-1"), "the write stays in flight");
+    assert!(!stars.effective("tr-1", false), "the optimistic unstar survives the fresh DTO");
+    assert_eq!(stars.confirmed_value("tr-1"), Some(true), "the rollback target survives");
+
+    // Once the write settles, a later failed toggle restores the
+    // pre-write confirmed value, not the fresh DTO value alone.
+    assert!(stars.restore_if_current("tr-1", second), "the failed unstar applies");
+    assert!(stars.effective("tr-1", true), "rollback returns to the confirmed star");
+}
+
+#[test]
+fn one_shared_star_map_blocks_and_shows_both_surfaces() {
+    // The star column and the Actions menu write to one shared
+    // map: a toggle started by one surface blocks the other, and
+    // a confirmed star reads as starred on both surfaces.
+    let mut stars = StarOverrides::new();
+    let gen = stars.begin_toggle("tr-1", true).unwrap_or(0);
+    assert_eq!(stars.begin_toggle("tr-1", false), None, "the other surface waits while a write runs");
+    assert!(stars.confirm_if_current("tr-1", gen, true), "the first surface confirms");
+    assert!(stars.effective("tr-1", false), "the menu surface reads the confirmed star");
+    let second = stars.begin_toggle("tr-1", false).unwrap_or(0);
+    assert!(stars.restore_if_current("tr-1", second), "the menu surface unstar fails");
+    assert!(stars.effective("tr-1", false), "the column surface still reads starred");
+}

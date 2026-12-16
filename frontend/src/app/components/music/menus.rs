@@ -28,6 +28,37 @@ pub struct StarToggleRequest {
 /// mutates the live map and reports whether the entry applied.
 pub type StarOverrideUpdate = Rc<dyn Fn(&mut StarOverrides) -> bool>;
 
+/// The shared star-overrides owner of one table or page: the
+/// current map plus the callback that applies an update to the
+/// live map. Every star surface of the owner (star column, row
+/// menu, hero button, cards) uses this pair, so a write started
+/// on one surface blocks the others and a confirmed value shows
+/// on all of them.
+#[hook]
+pub fn use_star_overrides() -> (Rc<StarOverrides>, Callback<StarOverrideUpdate>) {
+    let overrides = use_state(|| Rc::new(StarOverrides::new()));
+    let apply = {
+        let overrides = overrides.clone();
+        Callback::from(move |update: StarOverrideUpdate| {
+            let mut next = (**overrides).clone();
+            let _ = update(&mut next);
+            overrides.set(Rc::new(next));
+        })
+    };
+    ((*overrides).clone(), apply)
+}
+
+/// Reconciles the shared overrides with one freshly accepted DTO
+/// list (id and server-starred pairs). Owners emit this from the
+/// fetch completion path, never during render, so a confirmed
+/// value stays visible over a stale DTO until fresh data lands.
+pub fn reconcile_star_overrides(apply: &Callback<StarOverrideUpdate>, fresh: Vec<(String, bool)>) {
+    apply.emit(Rc::new(move |current: &mut StarOverrides| {
+        current.reconcile_fresh(&fresh);
+        true
+    }));
+}
+
 /// Applies one optimistic star toggle: flips the shown state at
 /// once and writes to the server. Success confirms the new value
 /// in the overrides, so it stays visible until the DTO reflects
@@ -103,6 +134,21 @@ pub fn MusicStarButton(props: &MusicStarButtonProps) -> Html {
     let services = use_service_context();
     let translate = use_translation();
     let own_overrides = use_state(|| Rc::new(StarOverrides::new()));
+    // Without a shared owner the button reconciles its own map
+    // whenever the DTO star value changes to a fresh server value.
+    // A shared owner reconciles centrally on its fetch results.
+    let shared = props.overrides.is_some();
+    {
+        let own_overrides = own_overrides.clone();
+        use_effect_with((props.id.clone(), props.starred, shared), move |(id, starred, shared)| {
+            if !*shared {
+                let mut next = (**own_overrides).clone();
+                next.reconcile_fresh(&[(id.clone(), *starred)]);
+                own_overrides.set(Rc::new(next));
+            }
+            || ()
+        });
+    }
     let overrides = props.overrides.clone().unwrap_or_else(|| (*own_overrides).clone());
     let effective = overrides.effective(&props.id, props.starred);
     let label = translate.t(if effective { "LABEL.MUSIC_UNSTAR" } else { "LABEL.MUSIC_STAR" });
@@ -169,6 +215,12 @@ pub struct TrackMenuButtonProps {
     pub on_open_artist: Option<Callback<(String, String)>>,
     #[prop_or_default]
     pub on_remove: Option<Callback<MusicTrackDto>>,
+    /// Shared star owner of the enclosing table or page. Without
+    /// one the menu keeps its own star state.
+    #[prop_or_default]
+    pub overrides: Option<Rc<StarOverrides>>,
+    #[prop_or_default]
+    pub on_overrides: Option<Callback<StarOverrideUpdate>>,
 }
 
 #[component]
@@ -177,8 +229,23 @@ pub fn TrackMenuButton(props: &TrackMenuButtonProps) -> Html {
     let translate = use_translation();
     let engine = super::player::provider::use_music_player();
     let own_overrides = use_state(|| Rc::new(StarOverrides::new()));
+    let shared = props.overrides.is_some();
+    {
+        let own_overrides = own_overrides.clone();
+        let track_id = props.track.id.clone();
+        let starred = props.track.starred;
+        use_effect_with((track_id, starred, shared), move |(id, starred, shared)| {
+            if !*shared {
+                let mut next = (**own_overrides).clone();
+                next.reconcile_fresh(&[(id.clone(), *starred)]);
+                own_overrides.set(Rc::new(next));
+            }
+            || ()
+        });
+    }
+    let overrides = props.overrides.clone().unwrap_or_else(|| (*own_overrides).clone());
     let track = &props.track;
-    let effective_starred = (*own_overrides).effective(&track.id, track.starred);
+    let effective_starred = overrides.effective(&track.id, track.starred);
 
     let mut options: Vec<DropDownOption> = vec![
         DropDownOption::new("play", html! { translate.t("LABEL.MUSIC_PLAY") }, false),
@@ -214,7 +281,8 @@ pub fn TrackMenuButton(props: &TrackMenuButtonProps) -> Html {
         let service = Rc::clone(&services.music);
         let toastr = Rc::clone(&services.toastr);
         let own_overrides = own_overrides.clone();
-        let overrides = (*own_overrides).clone();
+        let on_overrides = props.on_overrides.clone();
+        let overrides = overrides.clone();
         let translate = translate.clone();
         Callback::from(move |(_, selection): (String, DropDownSelection)| {
             let track = track.clone();
@@ -230,7 +298,8 @@ pub fn TrackMenuButton(props: &TrackMenuButtonProps) -> Html {
                 }
                 Some("add_playlist") => on_add_to_playlist.emit(track),
                 Some("star") => {
-                    let apply_overrides = own_overrides.clone();
+                    let apply_shared = on_overrides.clone();
+                    let apply_own = own_overrides.clone();
                     apply_star_toggle(
                         StarToggleRequest {
                             service: service.clone(),
@@ -242,9 +311,13 @@ pub fn TrackMenuButton(props: &TrackMenuButtonProps) -> Html {
                             overrides: overrides.clone(),
                         },
                         move |update| {
-                            let mut next = (**apply_overrides).clone();
-                            let _ = update(&mut next);
-                            apply_overrides.set(Rc::new(next));
+                            if let Some(callback) = &apply_shared {
+                                callback.emit(update);
+                            } else {
+                                let mut next = (**apply_own).clone();
+                                let _ = update(&mut next);
+                                apply_own.set(Rc::new(next));
+                            }
                         },
                     );
                 }
@@ -346,6 +419,12 @@ pub struct AlbumMenuButtonProps {
     pub album: MusicAlbumDto,
     #[prop_or_default]
     pub on_open_artist: Option<Callback<(String, String)>>,
+    /// Shared star owner of the enclosing page. Without one the
+    /// menu keeps its own star state.
+    #[prop_or_default]
+    pub overrides: Option<Rc<StarOverrides>>,
+    #[prop_or_default]
+    pub on_overrides: Option<Callback<StarOverrideUpdate>>,
 }
 
 #[component]
@@ -354,8 +433,23 @@ pub fn AlbumMenuButton(props: &AlbumMenuButtonProps) -> Html {
     let translate = use_translation();
     let engine = super::player::provider::use_music_player();
     let own_overrides = use_state(|| Rc::new(StarOverrides::new()));
+    let shared = props.overrides.is_some();
+    {
+        let own_overrides = own_overrides.clone();
+        let album_id = props.album.id.clone();
+        let starred = props.album.starred;
+        use_effect_with((album_id, starred, shared), move |(id, starred, shared)| {
+            if !*shared {
+                let mut next = (**own_overrides).clone();
+                next.reconcile_fresh(&[(id.clone(), *starred)]);
+                own_overrides.set(Rc::new(next));
+            }
+            || ()
+        });
+    }
+    let overrides = props.overrides.clone().unwrap_or_else(|| (*own_overrides).clone());
     let album = &props.album;
-    let effective_starred = (*own_overrides).effective(&album.id, album.starred);
+    let effective_starred = overrides.effective(&album.id, album.starred);
 
     let mut options: Vec<DropDownOption> = vec![
         DropDownOption::new("play", html! { translate.t("LABEL.MUSIC_PLAY") }, false),
@@ -381,13 +475,15 @@ pub fn AlbumMenuButton(props: &AlbumMenuButtonProps) -> Html {
         let starred = album.starred;
         let on_open_artist = props.on_open_artist.clone();
         let own_overrides = own_overrides.clone();
-        let overrides = (*own_overrides).clone();
+        let on_overrides = props.on_overrides.clone();
+        let overrides = overrides.clone();
         let translate = translate.clone();
         Callback::from(move |(_, selection): (String, DropDownSelection)| match selection_first(&selection) {
             Some("play") => play_album(service.clone(), engine.clone(), album_id.clone(), false),
             Some("shuffle") => play_album(service.clone(), engine.clone(), album_id.clone(), true),
             Some("star") => {
-                let apply_overrides = own_overrides.clone();
+                let apply_shared = on_overrides.clone();
+                let apply_own = own_overrides.clone();
                 apply_star_toggle(
                     StarToggleRequest {
                         service: service.clone(),
@@ -399,9 +495,13 @@ pub fn AlbumMenuButton(props: &AlbumMenuButtonProps) -> Html {
                         overrides: overrides.clone(),
                     },
                     move |update| {
-                        let mut next = (**apply_overrides).clone();
-                        let _ = update(&mut next);
-                        apply_overrides.set(Rc::new(next));
+                        if let Some(callback) = &apply_shared {
+                            callback.emit(update);
+                        } else {
+                            let mut next = (**apply_own).clone();
+                            let _ = update(&mut next);
+                            apply_own.set(Rc::new(next));
+                        }
                     },
                 );
             }
@@ -431,6 +531,12 @@ pub fn AlbumMenuButton(props: &AlbumMenuButtonProps) -> Html {
 pub struct ArtistMenuButtonProps {
     pub artist: MusicArtistDto,
     pub on_open_artist: Callback<(String, String)>,
+    /// Shared star owner of the enclosing page. Without one the
+    /// menu keeps its own star state.
+    #[prop_or_default]
+    pub overrides: Option<Rc<StarOverrides>>,
+    #[prop_or_default]
+    pub on_overrides: Option<Callback<StarOverrideUpdate>>,
 }
 
 #[component]
@@ -439,8 +545,23 @@ pub fn ArtistMenuButton(props: &ArtistMenuButtonProps) -> Html {
     let translate = use_translation();
     let engine = super::player::provider::use_music_player();
     let own_overrides = use_state(|| Rc::new(StarOverrides::new()));
+    let shared = props.overrides.is_some();
+    {
+        let own_overrides = own_overrides.clone();
+        let artist_id = props.artist.id.clone();
+        let starred = props.artist.starred;
+        use_effect_with((artist_id, starred, shared), move |(id, starred, shared)| {
+            if !*shared {
+                let mut next = (**own_overrides).clone();
+                next.reconcile_fresh(&[(id.clone(), *starred)]);
+                own_overrides.set(Rc::new(next));
+            }
+            || ()
+        });
+    }
+    let overrides = props.overrides.clone().unwrap_or_else(|| (*own_overrides).clone());
     let artist = &props.artist;
-    let effective_starred = (*own_overrides).effective(&artist.id, artist.starred);
+    let effective_starred = overrides.effective(&artist.id, artist.starred);
 
     let options = Rc::new(vec![
         DropDownOption::new("play", html! { translate.t("LABEL.MUSIC_PLAY") }, false),
@@ -461,12 +582,14 @@ pub fn ArtistMenuButton(props: &ArtistMenuButtonProps) -> Html {
         let starred = artist.starred;
         let on_open_artist = props.on_open_artist.clone();
         let own_overrides = own_overrides.clone();
-        let overrides = (*own_overrides).clone();
+        let on_overrides = props.on_overrides.clone();
+        let overrides = overrides.clone();
         let translate = translate.clone();
         Callback::from(move |(_, selection): (String, DropDownSelection)| match selection_first(&selection) {
             Some("play") => play_artist(service.clone(), engine.clone(), artist_id.clone(), false),
             Some("star") => {
-                let apply_overrides = own_overrides.clone();
+                let apply_shared = on_overrides.clone();
+                let apply_own = own_overrides.clone();
                 apply_star_toggle(
                     StarToggleRequest {
                         service: service.clone(),
@@ -478,9 +601,13 @@ pub fn ArtistMenuButton(props: &ArtistMenuButtonProps) -> Html {
                         overrides: overrides.clone(),
                     },
                     move |update| {
-                        let mut next = (**apply_overrides).clone();
-                        let _ = update(&mut next);
-                        apply_overrides.set(Rc::new(next));
+                        if let Some(callback) = &apply_shared {
+                            callback.emit(update);
+                        } else {
+                            let mut next = (**apply_own).clone();
+                            let _ = update(&mut next);
+                            apply_own.set(Rc::new(next));
+                        }
                     },
                 );
             }

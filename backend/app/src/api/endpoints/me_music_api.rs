@@ -4021,8 +4021,7 @@ mod tests {
                             position_ms: 42000,
                             changed_ms: 9000,
                             changed_by: "test".to_string(),
-                            client_id: None,
-                            queue_seq: 0,
+                            client_seqs: Vec::new(),
                         };
                         Ok(())
                     })
@@ -4130,8 +4129,11 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::OK, "another client is not bound by mount-a sequences");
         let stored = env.state.subsonic_users.snapshot("music:alice-id").await.expect("snapshot");
-        assert_eq!(stored.play_queue.client_id.as_deref(), Some("mount-b"), "the stamp follows the last save");
-        assert_eq!(stored.play_queue.queue_seq, 1);
+        assert_eq!(
+            stored.play_queue.client_seqs,
+            vec![("mount-a".to_string(), 2), ("mount-b".to_string(), 1)],
+            "every client keeps its last accepted sequence"
+        );
 
         // A save without the stamp fields keeps the plain behavior
         // and leaves the stored stamp untouched.
@@ -4145,8 +4147,11 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::OK, "an unstamped save lands like before");
         let stored = env.state.subsonic_users.snapshot("music:alice-id").await.expect("snapshot");
-        assert_eq!(stored.play_queue.client_id.as_deref(), Some("mount-b"), "an unstamped save keeps the stamp");
-        assert_eq!(stored.play_queue.queue_seq, 1);
+        assert_eq!(
+            stored.play_queue.client_seqs,
+            vec![("mount-a".to_string(), 2), ("mount-b".to_string(), 1)],
+            "an unstamped save keeps every client sequence"
+        );
         assert_eq!(stored.play_queue.entries, vec![ids.alpha.clone(), ids.zulu.clone()]);
         let (status, _) = call_jwt(
             &env.state,
@@ -4157,6 +4162,91 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::CONFLICT, "mount-b still owes an advancing sequence");
+    }
+
+    #[tokio::test]
+    async fn queue_put_keeps_each_clients_sequence_across_other_clients() {
+        let env = setup_env().await;
+        let ids = &env.ids;
+        let stamped = |client_id: &str, seq: u64, track_ids: Vec<String>, position_ms: i64| {
+            serde_json::json!({
+                "track_ids": track_ids,
+                "current_index": 0,
+                "position_ms": position_ms,
+                "client_id": client_id,
+                "seq": seq,
+            })
+        };
+        let put = |client_id: String, seq: u64, track_ids: Vec<String>, position_ms: i64| {
+            let state = Arc::clone(&env.state);
+            let alice = env.alice.clone();
+            async move {
+                call_jwt(
+                    &state,
+                    &alice,
+                    "PUT",
+                    "/api/v1/me/music/queue",
+                    Some(stamped(&client_id, seq, track_ids, position_ms)),
+                )
+                .await
+            }
+        };
+
+        // mount-a at seq 2, then mount-b at seq 1: mount-a's late
+        // seq 1 save stays stale even though mount-b saved last.
+        let (status, _) = put("mount-a".to_string(), 2, vec![ids.alpha.clone()], 1000).await;
+        assert_eq!(status, StatusCode::OK, "mount-a seq 2 lands");
+        let (status, _) = put("mount-b".to_string(), 1, vec![ids.zulu.clone()], 2000).await;
+        assert_eq!(status, StatusCode::OK, "mount-b seq 1 lands");
+        let (status, body) = put("mount-a".to_string(), 1, vec![ids.alpha.clone(), ids.zulu.clone()], 9000).await;
+        assert_eq!(status, StatusCode::CONFLICT, "late mount-a seq 1 is stale: {body}");
+        assert_eq!(body, serde_json::json!({ "error": "queue_superseded" }), "the rejection body is exact");
+        let (status, _) = put("mount-a".to_string(), 3, vec![ids.alpha.clone()], 3000).await;
+        assert_eq!(status, StatusCode::OK, "mount-a seq 3 advances and lands");
+
+        // An unstamped save lands and keeps every client sequence.
+        let (status, _) = call_jwt(
+            &env.state,
+            &env.alice,
+            "PUT",
+            "/api/v1/me/music/queue",
+            Some(serde_json::json!({ "track_ids": [ids.zulu.clone()], "current_index": 0, "position_ms": 4000 })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "an unstamped save lands");
+        let (status, _) = put("mount-b".to_string(), 1, vec![ids.alpha.clone()], 5000).await;
+        assert_eq!(status, StatusCode::CONFLICT, "mount-b seq 1 stays stale after the unstamped save");
+        let (status, _) = put("mount-a".to_string(), 3, vec![ids.alpha.clone()], 6000).await;
+        assert_eq!(status, StatusCode::CONFLICT, "mount-a seq 3 stays stale after the unstamped save");
+
+        // Eight more clients fill the bounded map; the least
+        // recently written entry (mount-b) is evicted, so its next
+        // seq 1 save starts over instead of staying stale.
+        for index in 0..8 {
+            let (status, _) = put(format!("mount-c{index}"), 1, vec![ids.alpha.clone()], 7000 + index).await;
+            assert_eq!(status, StatusCode::OK, "mount-c{index} seq 1 lands");
+        }
+        let (status, _) = put("mount-b".to_string(), 1, vec![ids.zulu.clone()], 8000).await;
+        assert_eq!(status, StatusCode::OK, "evicted mount-b starts its sequence over");
+        let (status, queue) = get(&env.state, &env.alice, "/api/v1/me/music/queue").await;
+        assert_eq!(status, StatusCode::OK, "{queue}");
+        assert_eq!(item_ids(&serde_json::json!({ "items": queue["tracks"] })), vec![ids.zulu.clone()]);
+        assert_eq!(queue["position_ms"], 8000);
+        let stored = env.state.subsonic_users.snapshot("music:alice-id").await.expect("snapshot");
+        assert_eq!(
+            stored.play_queue.client_seqs,
+            vec![
+                ("mount-c1".to_string(), 1),
+                ("mount-c2".to_string(), 1),
+                ("mount-c3".to_string(), 1),
+                ("mount-c4".to_string(), 1),
+                ("mount-c5".to_string(), 1),
+                ("mount-c6".to_string(), 1),
+                ("mount-c7".to_string(), 1),
+                ("mount-b".to_string(), 1),
+            ],
+            "the map holds eight clients, least recently written first"
+        );
     }
 
     /// Fetcher double answering one canned embed result and recording

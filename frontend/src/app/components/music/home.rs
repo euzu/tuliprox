@@ -1,5 +1,6 @@
 use super::{
     cards::{AlbumCard, ShelfHeading, SkeletonRows, TrackGrid},
+    menus::{reconcile_star_overrides, use_star_overrides},
     model::{home_has_history, home_has_music},
     music_tab::MusicPageProps,
 };
@@ -29,6 +30,32 @@ pub fn HomePage(props: &HomePageProps) -> Html {
     let home = use_state(|| None::<Rc<MusicHomeDto>>);
     let failed = use_state(|| false);
     let retry = use_state(|| 0u32);
+    // One star owner for every shelf of the page, reconciled
+    // whenever an accepted home DTO changes its star values.
+    let (star_overrides, on_star_overrides) = use_star_overrides();
+    {
+        let on_star_overrides = on_star_overrides.clone();
+        let fresh: Vec<(String, bool)> = (*home)
+            .as_ref()
+            .map(|dto| {
+                dto.quick_picks
+                    .iter()
+                    .chain(dto.forgotten_favourites.iter())
+                    .map(|track| (track.id.clone(), track.starred))
+                    .chain(
+                        dto.listen_again
+                            .iter()
+                            .chain(dto.recently_added.iter())
+                            .map(|album| (album.id.clone(), album.starred)),
+                    )
+                    .collect()
+            })
+            .unwrap_or_default();
+        use_effect_with(fresh, move |fresh| {
+            reconcile_star_overrides(&on_star_overrides, fresh.clone());
+            || ()
+        });
+    }
 
     {
         let home = home.clone();
@@ -104,6 +131,8 @@ pub fn HomePage(props: &HomePageProps) -> Html {
                         on_add_to_playlist={props.on_add_to_playlist.clone()}
                         on_open_album={props.on_open_album.clone()}
                         on_open_artist={props.on_open_artist.clone()}
+                        overrides={star_overrides.clone()}
+                        on_overrides={on_star_overrides.clone()}
                     />
                 </section>
             }
@@ -116,6 +145,8 @@ pub fn HomePage(props: &HomePageProps) -> Html {
                                 album={album.clone()}
                                 on_open_album={props.on_open_album.clone()}
                                 on_open_artist={props.on_open_artist.clone()}
+                                overrides={star_overrides.clone()}
+                                on_overrides={on_star_overrides.clone()}
                             />
                         }) }
                     </div>
@@ -130,6 +161,8 @@ pub fn HomePage(props: &HomePageProps) -> Html {
                                 album={album.clone()}
                                 on_open_album={props.on_open_album.clone()}
                                 on_open_artist={props.on_open_artist.clone()}
+                                overrides={star_overrides.clone()}
+                                on_overrides={on_star_overrides.clone()}
                             />
                         }) }
                     </div>
@@ -144,6 +177,8 @@ pub fn HomePage(props: &HomePageProps) -> Html {
                         on_add_to_playlist={props.on_add_to_playlist.clone()}
                         on_open_album={props.on_open_album.clone()}
                         on_open_artist={props.on_open_artist.clone()}
+                        overrides={star_overrides.clone()}
+                        on_overrides={on_star_overrides.clone()}
                     />
                 </section>
             }

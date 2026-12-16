@@ -571,6 +571,26 @@ impl StarOverrides {
         }
     }
 
+    /// Reconciles the overlays with one freshly fetched DTO list.
+    /// An item with a write in flight keeps its optimistic value
+    /// and rollback target. Every other listed item drops its
+    /// overlay, so the fresh DTO wins: a confirmed value the DTO
+    /// now shows needs no overlay, and a stale confirmed value
+    /// from another client no longer masks the DTO. Items absent
+    /// from the list keep their overlay. Callers run this only on
+    /// a newly accepted fetch result, never on a rerender with
+    /// the same DTOs, so a confirmed value stays visible over a
+    /// stale DTO until fresh data arrives.
+    pub fn reconcile_fresh(&mut self, fresh: &[(String, bool)]) {
+        for (id, _) in fresh {
+            if self.pending.contains_key(id.as_str()) {
+                continue;
+            }
+            self.confirmed.remove(id.as_str());
+            self.values.remove(id.as_str());
+        }
+    }
+
     #[cfg(test)]
     pub fn is_empty(&self) -> bool { self.values.is_empty() }
 }

@@ -1,6 +1,6 @@
 use super::{
     cards::CoverImage,
-    menus::{MusicStarButton, StarOverrideUpdate, TrackMenuButton},
+    menus::{reconcile_star_overrides, use_star_overrides, MusicStarButton, StarOverrideUpdate, TrackMenuButton},
     model::{format_duration_secs, StarOverrides, COVER_SIZE_SMALL},
     player::engine::MusicPlayerEngine,
 };
@@ -115,6 +115,8 @@ fn build_track_definition(wiring: TrackTableWiring) -> Rc<TableDefinition<TrackR
                         on_open_album={on_open_album.clone()}
                         on_open_artist={on_open_artist.clone()}
                         on_remove={on_remove.clone()}
+                        overrides={overrides.clone()}
+                        on_overrides={on_overrides.clone()}
                     />
                 },
                 Some(TrackColumn::Number) => html! { <span class="tp__music-tab__cell">{ row.number }</span> },
@@ -241,15 +243,24 @@ fn use_track_table_context(props: &TrackTableProps) -> TrackTableContext {
     let translate = use_translation();
     let engine = super::player::provider::use_music_player();
     let columns = use_memo((), |()| TrackColumn::columns());
-    let overrides = use_state(|| Rc::new(StarOverrides::new()));
-    let on_overrides = {
-        let overrides = overrides.clone();
-        Callback::from(move |update: StarOverrideUpdate| {
-            let mut next = (**overrides).clone();
-            let _ = update(&mut next);
-            overrides.set(Rc::new(next));
-        })
-    };
+    // One star owner for the whole table: the star column and the
+    // row Actions menu read and write the same map. A page may
+    // pass its own owner; otherwise the table owns it.
+    let (own_overrides, own_apply) = use_star_overrides();
+    let overrides = props.overrides.clone().unwrap_or_else(|| own_overrides.clone());
+    let on_overrides = props.on_overrides.clone().unwrap_or_else(|| own_apply.clone());
+    // Reconcile when the accepted track list changes its star
+    // values (a fresh fetch that reflects a confirmed write, or
+    // another client's change). Rerenders with the same DTO
+    // values keep the confirmed overlay untouched.
+    {
+        let on_overrides = on_overrides.clone();
+        let fresh: Vec<(String, bool)> = props.tracks.iter().map(|track| (track.id.clone(), track.starred)).collect();
+        use_effect_with(fresh, move |fresh| {
+            reconcile_star_overrides(&on_overrides, fresh.clone());
+            || ()
+        });
+    }
     let rows = use_memo((props.tracks.clone(), props.first_number), |(tracks, first_number)| {
         track_rows(tracks, *first_number)
     });
@@ -264,7 +275,7 @@ fn use_track_table_context(props: &TrackTableProps) -> TrackTableContext {
             on_open_artist: props.on_open_artist.clone(),
             on_remove: props.on_remove.clone(),
             on_sort: props.on_sort.clone().unwrap_or_else(Callback::noop),
-            overrides: (*overrides).clone(),
+            overrides: overrides.clone(),
             on_overrides,
             translate,
         },
@@ -301,6 +312,12 @@ pub struct TrackTableProps {
     /// Controlled sort state (see `Table`).
     #[prop_or_default]
     pub controlled_sort: Option<Option<(usize, SortOrder)>>,
+    /// Shared star owner of the enclosing page. Without one the
+    /// table owns the star state of its star column and menus.
+    #[prop_or_default]
+    pub overrides: Option<Rc<StarOverrides>>,
+    #[prop_or_default]
+    pub on_overrides: Option<Callback<StarOverrideUpdate>>,
 }
 
 #[component]
@@ -338,6 +355,12 @@ pub struct TrackPagedTableProps {
     /// Controlled sort state (see `Table`).
     #[prop_or_default]
     pub controlled_sort: Option<Option<(usize, SortOrder)>>,
+    /// Shared star owner of the enclosing page. Without one the
+    /// table owns the star state of its star column and menus.
+    #[prop_or_default]
+    pub overrides: Option<Rc<StarOverrides>>,
+    #[prop_or_default]
+    pub on_overrides: Option<Callback<StarOverrideUpdate>>,
 }
 
 #[component]
@@ -352,6 +375,8 @@ pub fn TrackPagedTable(props: &TrackPagedTableProps) -> Html {
         on_sort: props.on_sort.clone(),
         on_play_from_offset: props.on_play_from_offset.clone(),
         controlled_sort: props.controlled_sort,
+        overrides: props.overrides.clone(),
+        on_overrides: props.on_overrides.clone(),
     };
     let context = use_track_table_context(&table_props);
     let definition = context.definition();
