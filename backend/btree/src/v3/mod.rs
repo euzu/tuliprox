@@ -14,6 +14,7 @@ pub use tree::{
     BPlusTreeRangeIterator, BPlusTreeSerialWriter, BPlusTreeUpdate, FlushPolicy,
 };
 pub(crate) use wal::sync_parent_directory;
+pub use wal::{is_wal_recovery_error, recover_pending_wal, WalRecoveryError};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum BPlusTreeMetadata {

@@ -1,4 +1,6 @@
-use super::model::{playlist_source, queue_source, shuffle_seed_for, StarOverrides, StarOwnerCell};
+use super::model::{
+    playlist_revision_in, playlist_source, queue_source, shuffle_seed_for, StarOverrides, StarOwnerCell,
+};
 use crate::{
     app::components::{
         input::Input, selection_first, CustomDialog, DropDownIconButton, DropDownOption, DropDownSelection, IconButton,
@@ -722,24 +724,37 @@ pub fn AddToPlaylistDialog(props: &AddToPlaylistDialogProps) -> Html {
             let busy = busy.clone();
             let close = close.clone();
             let playlists = playlists.clone();
+            let username = username.clone();
             let target = target.clone();
             spawn_local(async move {
                 let op = match &target {
                     AddToPlaylistTarget::Track(track) => MusicPlaylistOp::Append { track_ids: vec![track.id.clone()] },
                     AddToPlaylistTarget::Source(source, _) => MusicPlaylistOp::AppendSource { source: source.clone() },
                 };
-                let revision = (*playlists)
-                    .as_ref()
-                    .and_then(|own| own.iter().find(|playlist| playlist.id == playlist_id))
-                    .map(|playlist| playlist.revision);
+                let revision = (*playlists).as_deref().and_then(|own| playlist_revision_in(own, &playlist_id));
                 let body = MusicPlaylistOpsRequestDto { revision, ops: vec![op] };
-                if service.post_playlist_ops(&playlist_id, &body).await.is_ok() {
-                    toastr.success(translate.t("LABEL.MUSIC_BROWSE_ADDED_TO_PLAYLIST"));
-                    busy.set(false);
-                    close.emit(());
-                } else {
-                    toastr.error(translate.t("LABEL.MUSIC_BROWSE_PLAYLIST_FAILED"));
-                    busy.set(false);
+                match service.post_playlist_ops(&playlist_id, &body).await {
+                    Ok(_) => {
+                        toastr.success(translate.t("LABEL.MUSIC_BROWSE_ADDED_TO_PLAYLIST"));
+                        busy.set(false);
+                        close.emit(());
+                    }
+                    Err(crate::error::Error::Conflict(_)) => {
+                        // Another edit superseded the revision this
+                        // dialog bound to: refresh the list so the
+                        // retry adds under the current revision.
+                        if let Ok(Some(page)) = service.get_playlists(0, 500).await {
+                            let own: Vec<shared::model::MusicPlaylistDto> =
+                                page.items.into_iter().filter(|playlist| playlist.owner == username).collect();
+                            playlists.set(Some(Rc::new(own)));
+                        }
+                        toastr.error(translate.t("LABEL.MUSIC_BROWSE_PLAYLIST_FAILED"));
+                        busy.set(false);
+                    }
+                    Err(_) => {
+                        toastr.error(translate.t("LABEL.MUSIC_BROWSE_PLAYLIST_FAILED"));
+                        busy.set(false);
+                    }
                 }
             });
         })

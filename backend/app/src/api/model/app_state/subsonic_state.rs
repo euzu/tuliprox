@@ -22,7 +22,7 @@
 
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, VecDeque},
     fmt, io,
     path::{Path, PathBuf},
     sync::{
@@ -46,6 +46,10 @@ pub const MAX_NOW_PLAYING_TOTAL: usize = 1000;
 pub const MAX_NAME_CHARS: usize = 256;
 pub const MAX_COMMENT_CHARS: usize = 1024;
 pub const MAX_RECENT_PLAYS: usize = 1500;
+/// Admitted Web UI play reports per user per minute.
+pub const MAX_WEB_REPORTS_PER_MINUTE: usize = 60;
+/// Length of the Web UI play report window in milliseconds.
+pub const WEB_REPORT_WINDOW_MS: i64 = 60_000;
 /// Spacing of the queue order keys. An insert between two
 /// neighbours takes the midpoint of their orders; the whole
 /// queue renumbers in one batch when no gap is left.
@@ -1081,6 +1085,8 @@ pub struct SubsonicUserState {
     /// config at startup and after every accounts reload or change.
     accounts: Mutex<MusicAccounts>,
     now_playing: Mutex<Vec<NowPlayingEntry>>,
+    /// Arrival times of admitted Web UI play reports per key.
+    web_reports: Mutex<HashMap<String, VecDeque<i64>>>,
     scrobble_hook: Mutex<Option<Arc<dyn ScrobbleHook>>>,
     lastfm_pending: Mutex<HashMap<String, PendingLastFmAuth>>,
     shutdown: Option<CancellationToken>,
@@ -1124,6 +1130,7 @@ impl SubsonicUserState {
             write_locks: Mutex::new(HashMap::new()),
             accounts: Mutex::new(MusicAccounts::default()),
             now_playing: Mutex::new(Vec::new()),
+            web_reports: Mutex::new(HashMap::new()),
             scrobble_hook: Mutex::new(None),
             lastfm_pending: Mutex::new(HashMap::new()),
             shutdown,
@@ -1230,6 +1237,7 @@ impl SubsonicUserState {
             lock(&self.disk_cache).remove(&self.user_path(key));
             lock(&self.lastfm_pending).retain(|_, pending| &pending.key != key);
             lock(&self.now_playing).retain(|entry| &entry.key != key);
+            lock(&self.web_reports).remove(key);
         }
         for (key, name) in &renamed {
             if let Some(entry) = lock(&self.users).get(key).cloned() {
@@ -1702,11 +1710,11 @@ impl SubsonicUserState {
             }
             Ok(None) => {}
             Err(err) => {
-                // Only a confirmed decode failure quarantines the
-                // file. An I/O error (permissions, recovery needs)
-                // keeps the entry unloaded so the next call retries
-                // against the untouched database.
-                if !is_corruption_error(&err) {
+                // Only a confirmed decode failure of the main file
+                // quarantines it. A WAL recovery failure and every
+                // other I/O error keep the entry unloaded so the
+                // next call retries against the untouched database.
+                if tuliprox_repository::is_wal_recovery_error(&err) || !is_corruption_error(&err) {
                     return Err(UserStateError::Io(format!(
                         "user state {} could not be loaded: {err}",
                         path.display()
@@ -1962,6 +1970,37 @@ impl SubsonicUserState {
 
     /// A clone of the current now playing entries, oldest first.
     pub fn now_playing_entries(&self) -> Vec<NowPlayingEntry> { lock(&self.now_playing).clone() }
+
+    /// Admission bound for play reports that arrive through the Web
+    /// UI: a submission counts only with a live now playing entry
+    /// of the same user and track (started, inside its expiry of
+    /// one duration plus slack), and every admitted report spends
+    /// from the per-minute budget. A dropped report spends nothing.
+    pub fn admit_web_play_report(&self, key: &str, track_id: &str, submission: bool, now_ms: i64) -> bool {
+        if submission {
+            let entries = lock(&self.now_playing);
+            let evidenced = entries.iter().any(|entry| {
+                entry.key == key
+                    && entry.track_id == track_id
+                    && entry.started_ms <= now_ms
+                    && now_ms < entry.expires_at_ms
+            });
+            if !evidenced {
+                return false;
+            }
+        }
+        let mut reports = lock(&self.web_reports);
+        let times = reports.entry(key.to_string()).or_default();
+        let cutoff = now_ms.saturating_sub(WEB_REPORT_WINDOW_MS);
+        while times.front().is_some_and(|at| *at <= cutoff) {
+            times.pop_front();
+        }
+        if times.len() >= MAX_WEB_REPORTS_PER_MINUTE {
+            return false;
+        }
+        times.push_back(now_ms);
+        true
+    }
 
     /// How many user state files this store read from disk.
     pub fn disk_read_count(&self) -> u64 { self.disk_reads.load(Ordering::SeqCst) }
@@ -2246,11 +2285,18 @@ async fn persist_snapshot(
         match tokio::task::spawn_blocking(move || load_user_db(&load_path)).await {
             Ok(Ok(Some(mut data))) => {
                 data.username = username.to_string();
-                let loaded_version = data.version;
+                // The reloaded records are the new diff baseline.
+                // Only an exact match counts as persisted: after a
+                // version rollover the disk can still hold the old
+                // generation at u64::MAX while this snapshot waits
+                // at version 1 of the new one, and a version-only
+                // comparison would mark that unwritten state done.
+                let (upserts, deletes) = diff_records(&data, &effective);
+                let already_persisted = upserts.is_empty() && deletes.is_empty();
                 entry.store_persisted_snapshot(data);
                 entry.clear_baseline_unknown();
-                if version <= loaded_version {
-                    entry.mark_persisted(snapshot.generation, loaded_version);
+                if already_persisted {
+                    entry.mark_persisted(snapshot.generation, version);
                     return Ok(PersistOutcome::AlreadyPersisted);
                 }
             }
@@ -2575,7 +2621,7 @@ fn records_to_data(records: impl Iterator<Item = io::Result<(StateKey, StateReco
 
 /// Whether one load failure proves the stored bytes are corrupt:
 /// a decode or format error, or a truncated read. Every other
-/// error (permissions, pending recovery) may clear on its own, so
+/// error (permissions, recovery failures) may clear on its own, so
 /// it never quarantines a readable database.
 fn is_corruption_error(err: &io::Error) -> bool {
     matches!(err.kind(), io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof)
@@ -2585,6 +2631,19 @@ fn is_corruption_error(err: &io::Error) -> bool {
 /// as `None`. Opening the database replays a pending write-ahead
 /// log first, so an interrupted flush still lands.
 fn load_user_db(path: &Path) -> io::Result<Option<UserStateData>> {
+    match path.try_exists() {
+        Ok(false) => return Ok(None),
+        Ok(true) => {}
+        Err(err) => return Err(err),
+    }
+    // Recovery runs as its own step before the database opens, so
+    // a WAL failure answers as a recovery failure and never as a
+    // decode failure of the main file.
+    let wal_pending = tuliprox_repository::wal_path(path).try_exists()?
+        || tuliprox_repository::wal_temporary_path(path).try_exists()?;
+    if wal_pending {
+        tuliprox_repository::recover_pending_wal(path)?;
+    }
     let mut query = match BPlusTreeQuery::<StateKey, StateRecord>::try_new(path) {
         Ok(query) => query,
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -2613,12 +2672,14 @@ fn chmod_owner_only(_path: &Path) {}
 fn ensure_users_dir(parent: &Path) -> io::Result<()> {
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::create_dir_all(parent)?;
-        // Tighten before any database file lands inside; the
-        // directory is still empty here, so no secret sits in a
-        // wider-moded directory.
-        let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        // Create with the owner-only mode in the same step, then
+        // tighten a pre-existing directory; a failed tightening
+        // fails the caller instead of leaving secrets listed.
+        let mut builder = std::fs::DirBuilder::new();
+        builder.recursive(true).mode(0o700);
+        builder.create(parent)?;
+        std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))?;
         Ok(())
     }
     #[cfg(not(unix))]
@@ -3953,6 +4014,7 @@ mod tests {
             write_locks: std::sync::Mutex::new(std::collections::HashMap::new()),
             accounts: std::sync::Mutex::new(super::MusicAccounts::default()),
             now_playing: std::sync::Mutex::new(Vec::new()),
+            web_reports: std::sync::Mutex::new(std::collections::HashMap::new()),
             scrobble_hook: std::sync::Mutex::new(None),
             lastfm_pending: std::sync::Mutex::new(std::collections::HashMap::new()),
             shutdown: Some(token.clone()),
@@ -5051,5 +5113,74 @@ mod tests {
         let on_disk = read_state_db(&user_file(dir.path(), "music:alice"));
         assert_eq!(on_disk.starred.get("song-1"), Some(&100));
         assert_eq!(on_disk.version, 3);
+    }
+
+    #[tokio::test]
+    async fn invalid_wal_fails_as_io_and_keeps_the_main_database() {
+        let dir = TempDir::new().expect("temp dir");
+        let path = user_file(dir.path(), "music:alice");
+        let store = test_store(dir.path());
+        store
+            .update("music:alice", |data| {
+                data.starred.insert("song-1".to_string(), 100);
+                Ok(())
+            })
+            .await
+            .expect("commit");
+        store.flush_user("music:alice").await.expect("flush");
+        let db_bytes = std::fs::read(&path).expect("db bytes");
+        std::fs::write(tuliprox_repository::wal_path(&path), vec![0xff_u8; 128]).expect("wal written");
+
+        let fresh = test_store(dir.path());
+        let failed = fresh.snapshot("music:alice").await;
+        assert!(matches!(failed, Err(UserStateError::Io(_))), "wal failure is Io: {failed:?}");
+        assert_eq!(std::fs::read(&path).expect("db still there"), db_bytes, "main database untouched");
+        let siblings: Vec<String> = std::fs::read_dir(path.parent().expect("parent"))
+            .expect("users dir")
+            .filter_map(std::result::Result::ok)
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(!siblings.iter().any(|name| name.contains(".corrupt-")), "no quarantine file: {siblings:?}");
+
+        std::fs::remove_file(tuliprox_repository::wal_path(&path)).expect("wal removed");
+        let loaded = fresh.snapshot("music:alice").await.expect("retry after wal removal");
+        assert_eq!(loaded.starred.get("song-1"), Some(&100));
+    }
+
+    #[tokio::test]
+    async fn rollover_reload_does_not_mark_the_unwritten_version_persisted() {
+        let dir = TempDir::new().expect("temp dir");
+        let path = user_file(dir.path(), "music:alice");
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("users dir");
+        let stored = UserStateData { username: "alice".to_string(), version: u64::MAX, ..UserStateData::default() };
+        write_state_db(&path, &stored);
+        let store = test_store(dir.path());
+        assert_eq!(store.snapshot("music:alice").await.expect("snapshot at max").version, u64::MAX);
+        store
+            .update("music:alice", |data| {
+                data.starred.insert("song-1".to_string(), 100);
+                Ok(())
+            })
+            .await
+            .expect("rollover commit");
+        let entry = store.entry_for("music:alice");
+        assert_eq!(entry.persisted_marker(), (1, 0), "rollover reset the marker");
+
+        // The first flush of the new generation fails before its
+        // batch lands: a directory takes the database place, so the
+        // disk still holds the pre-rollover version u64::MAX.
+        let held = PathBuf::from(format!("{}-held", path.display()));
+        std::fs::rename(&path, &held).expect("db held aside");
+        std::fs::create_dir(&path).expect("directory in place of db");
+        let failed = store.flush_user("music:alice").await;
+        assert!(matches!(failed, Err(UserStateError::Io(_))), "blocked flush is Io: {failed:?}");
+        std::fs::remove_dir(&path).expect("directory removed");
+        std::fs::rename(&held, &path).expect("db restored");
+
+        store.flush_user("music:alice").await.expect("flush after restore");
+        let on_disk = read_state_db(&path);
+        assert_eq!(on_disk.version, 1, "the new generation version reaches disk");
+        assert_eq!(on_disk.starred.get("song-1"), Some(&100), "the rollover edit reaches disk");
+        assert_eq!(entry.persisted_marker(), (1, 1));
     }
 }

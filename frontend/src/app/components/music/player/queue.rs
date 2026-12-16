@@ -278,6 +278,17 @@ impl PositionSyncDebouncer {
     /// Drops the pending save without sending it.
     pub fn clear_pending(&mut self) { self.pending = None; }
 
+    /// Points the pending save at the row key its entry took when
+    /// the creating edit acknowledged, so the save stays sendable
+    /// after the temp key mapping prunes.
+    pub fn remap_local_key(&mut self, old: u64, new: u64) {
+        if let Some(save) = &mut self.pending {
+            if save.local_key == old {
+                save.local_key = new;
+            }
+        }
+    }
+
     #[must_use]
     pub fn pending(&self) -> Option<&PositionSave> { self.pending.as_ref() }
 
@@ -530,6 +541,7 @@ pub struct MusicQueue {
     pending_edits: Vec<PendingEdit>,
     resolved_ids: HashMap<u64, u64>,
     next_local_key: u64,
+    local_edit_epoch: u64,
     browse: Option<(usize, usize)>,
 }
 
@@ -610,7 +622,15 @@ impl MusicQueue {
     #[must_use]
     pub fn server_position_version(&self) -> Option<u64> { self.server_position_version }
 
-    pub fn set_position_version(&mut self, version: u64) { self.server_position_version = Some(version); }
+    pub fn set_position_version(&mut self, version: u64) { self.reconcile_position_version(version); }
+
+    /// Keeps the highest acknowledged position version: a page
+    /// captured before a position write acknowledged must never
+    /// lower the version the next write sends back.
+    fn reconcile_position_version(&mut self, page_version: u64) {
+        let current = self.server_position_version.unwrap_or(0);
+        self.server_position_version = Some(current.max(page_version));
+    }
 
     #[must_use]
     pub fn current_local_key(&self) -> Option<u64> { self.current_local_key }
@@ -681,7 +701,7 @@ impl MusicQueue {
         self.total = track_ids.len();
         self.shuffle = false;
         self.current_local_key = if self.entries.is_empty() { None } else { Some(local_keys[start]) };
-        self.pending_edits.push(PendingEdit::Play { local_keys, track_ids, start_index: start });
+        self.queue_edit(PendingEdit::Play { local_keys, track_ids, start_index: start });
         self.current_index()
     }
 
@@ -708,13 +728,13 @@ impl MusicQueue {
             self.current_local_key = Some(local_key);
         }
         if was_empty {
-            self.pending_edits.push(PendingEdit::Play {
+            self.queue_edit(PendingEdit::Play {
                 local_keys: vec![local_key],
                 track_ids: vec![track_id],
                 start_index: 0,
             });
         } else {
-            self.pending_edits.push(PendingEdit::Append { local_keys: vec![local_key], track_ids: vec![track_id] });
+            self.queue_edit(PendingEdit::Append { local_keys: vec![local_key], track_ids: vec![track_id] });
         }
         index
     }
@@ -737,13 +757,13 @@ impl MusicQueue {
             self.current_local_key = Some(local_key);
         }
         if was_empty {
-            self.pending_edits.push(PendingEdit::Play {
+            self.queue_edit(PendingEdit::Play {
                 local_keys: vec![local_key],
                 track_ids: vec![track_id],
                 start_index: 0,
             });
         } else {
-            self.pending_edits.push(PendingEdit::InsertAfter {
+            self.queue_edit(PendingEdit::InsertAfter {
                 after_local_key,
                 local_keys: vec![local_key],
                 track_ids: vec![track_id],
@@ -767,7 +787,7 @@ impl MusicQueue {
         let entry = self.entries.remove(from);
         self.entries.insert(to, entry);
         let after_local_key = (to > 0).then(|| self.entries[to - 1].local_key);
-        self.pending_edits.push(PendingEdit::Move { local_key: self.entries[to].local_key, after_local_key });
+        self.queue_edit(PendingEdit::Move { local_key: self.entries[to].local_key, after_local_key });
         true
     }
 
@@ -779,7 +799,7 @@ impl MusicQueue {
         let was_current = self.current_local_key == Some(entry.local_key);
         self.entries.remove(index);
         self.total = self.total.saturating_sub(1);
-        self.pending_edits.push(PendingEdit::Remove { local_keys: vec![entry.local_key] });
+        self.queue_edit(PendingEdit::Remove { local_keys: vec![entry.local_key] });
         if was_current {
             self.current_local_key =
                 self.entries.get(index).or_else(|| self.entries.last()).map(|entry| entry.local_key);
@@ -807,7 +827,7 @@ impl MusicQueue {
             let removed = removed_keys.len();
             self.entries.clear();
             self.total = self.total.saturating_sub(removed);
-            self.pending_edits.push(PendingEdit::Remove { local_keys: removed_keys });
+            self.queue_edit(PendingEdit::Remove { local_keys: removed_keys });
             return removed;
         };
         let after = current + 1;
@@ -817,7 +837,7 @@ impl MusicQueue {
         self.entries.truncate(after);
         self.total = self.window_offset + self.entries.len();
         if removed > 0 || beyond {
-            self.pending_edits.push(PendingEdit::RemoveAfter { after_local_key: anchor });
+            self.queue_edit(PendingEdit::RemoveAfter { after_local_key: anchor });
         }
         removed
     }
@@ -901,7 +921,7 @@ impl MusicQueue {
             Some(current) => shuffle_tracks(&mut self.entries[current + 1..], seed),
             None => shuffle_tracks(&mut self.entries, seed),
         }
-        self.pending_edits.push(PendingEdit::ShuffleAfter { after_local_key: anchor, seed });
+        self.queue_edit(PendingEdit::ShuffleAfter { after_local_key: anchor, seed });
     }
 
     /// Sets the star flag of every copy of one track in the window.
@@ -916,8 +936,21 @@ impl MusicQueue {
         changed
     }
 
+    /// Queues one local edit and counts it in the edit epoch
+    /// queue reads capture: a read that started before this edit
+    /// must not merge its page into the edited window.
+    fn queue_edit(&mut self, edit: PendingEdit) {
+        self.pending_edits.push(edit);
+        self.local_edit_epoch = self.local_edit_epoch.wrapping_add(1);
+    }
+
+    /// How many local edits this queue has made since it was
+    /// built. Reads and acknowledgements never count.
+    #[must_use]
+    pub fn local_edit_epoch(&self) -> u64 { self.local_edit_epoch }
+
     /// Queues one server edit behind every edit made before it.
-    pub fn push_edit(&mut self, edit: PendingEdit) { self.pending_edits.push(edit); }
+    pub fn push_edit(&mut self, edit: PendingEdit) { self.queue_edit(edit); }
 
     /// Takes the queued server edits in the order they were made.
     pub fn drain_pending_edits(&mut self) -> Vec<PendingEdit> { std::mem::take(&mut self.pending_edits) }
@@ -929,8 +962,11 @@ impl MusicQueue {
     /// created, by their mount-local keys. Only the matching
     /// creation remaps an optimistic row key: the row takes
     /// the key of its server entry id, and the temporary key
-    /// stays mapped for edits that still name it.
-    pub fn apply_created_ids(&mut self, local_keys: &[u64], created_entry_ids: &[u64]) {
+    /// stays mapped for edits that still name it. Returns the
+    /// row remaps (temp key, row key) for rows that changed,
+    /// so a pending position save can follow its entry.
+    pub fn apply_created_ids(&mut self, local_keys: &[u64], created_entry_ids: &[u64]) -> Vec<(u64, u64)> {
+        let mut remaps: Vec<(u64, u64)> = Vec::new();
         for (local_key, entry_id) in local_keys.iter().zip(created_entry_ids.iter()) {
             let key = self.key_for_entry_id(*entry_id);
             self.resolved_ids.insert(*local_key, *entry_id);
@@ -938,11 +974,15 @@ impl MusicQueue {
             if let Some(entry) = self.entries.iter_mut().find(|entry| entry.local_key == *local_key) {
                 entry.local_key = key;
                 entry.entry_id = *entry_id;
+                if key != *local_key {
+                    remaps.push((*local_key, key));
+                }
             }
             if self.current_local_key == Some(*local_key) {
                 self.current_local_key = Some(key);
             }
         }
+        remaps
     }
 
     /// Drops remembered entry ids that no live entry and no
@@ -961,7 +1001,7 @@ impl MusicQueue {
     /// server total. Keys follow server entry ids only.
     pub fn replace_window(&mut self, page: &MusicQueuePageDto) {
         self.server_revision = Some(page.revision);
-        self.server_position_version = Some(page.position_version);
+        self.reconcile_position_version(page.position_version);
         self.total = page.total;
         let by_id = self.key_by_entry_id();
         let previous_current = self.current_local_key;
@@ -1071,7 +1111,7 @@ impl MusicQueue {
         let Some(joined) = merged.into_iter().collect::<Option<Vec<QueuedTrack>>>() else { return false };
         self.entries = joined;
         self.window_offset = union_start;
-        self.server_position_version = Some(page.position_version);
+        self.reconcile_position_version(page.position_version);
         self.total = page.total;
         for entry in &self.entries {
             if entry.entry_id > 0 {
@@ -2125,5 +2165,83 @@ mod tests {
         assert!(!queue.has_local_key(9999));
         let head_key = queue.entries()[0].local_key;
         assert!(queue.has_local_key(head_key));
+    }
+
+    #[test]
+    fn position_save_remaps_its_temp_key_to_the_acknowledged_row_key() {
+        let mut debouncer = PositionSyncDebouncer::new();
+        debouncer.schedule(PositionSave { local_key: 7, position_ms: 42_000 }, 1000);
+        debouncer.remap_local_key(7, 9);
+        assert_eq!(debouncer.pending(), Some(&PositionSave { local_key: 9, position_ms: 42_000 }));
+        debouncer.remap_local_key(7, 3);
+        assert_eq!(
+            debouncer.pending(),
+            Some(&PositionSave { local_key: 9, position_ms: 42_000 }),
+            "a remap for another key leaves the save alone"
+        );
+        debouncer.clear_pending();
+        debouncer.remap_local_key(9, 11);
+        assert_eq!(debouncer.pending(), None, "remapping with no pending save stays empty");
+    }
+
+    #[test]
+    fn created_ids_report_row_remaps_and_keep_the_position_key_valid_after_prune() {
+        let mut queue = queue_with(&["a", "b"], 0);
+        let edits = queue.drain_pending_edits();
+        let created = edits[0].created_local_keys().to_vec();
+        let temp_current = queue.entries()[0].local_key;
+        let mut debouncer = PositionSyncDebouncer::new();
+        debouncer.schedule(PositionSave { local_key: temp_current, position_ms: 5000 }, 0);
+        let remaps = queue.apply_created_ids(&created, &[10, 11]);
+        assert_eq!(remaps.len(), 2, "both created rows remap: {remaps:?}");
+        assert_eq!(remaps[0].0, temp_current);
+        for (old_key, new_key) in &remaps {
+            debouncer.remap_local_key(*old_key, *new_key);
+        }
+        let row_key = queue.entries()[0].local_key;
+        assert_eq!(debouncer.pending().map(|save| save.local_key), Some(row_key));
+        queue.prune_resolved_ids();
+        assert_eq!(queue.entry_id_for_local_key(row_key), Some(10), "the remapped save key still resolves");
+        assert!(queue.has_local_key(row_key));
+        assert_eq!(queue.current_entry_id(), Some(10));
+        assert!(queue.apply_created_ids(&[9999], &[42]).is_empty(), "an ack without a live row remaps nothing");
+    }
+
+    #[test]
+    fn local_edit_epoch_counts_local_edits_only() {
+        let mut queue = MusicQueue::restore_window(&page_of(0, &[(1, "a"), (2, "b"), (3, "c")], 3, 1, Some(1)));
+        assert_eq!(queue.local_edit_epoch(), 0);
+        queue.add_to_queue(track("d"));
+        assert_eq!(queue.local_edit_epoch(), 1);
+        assert!(queue.move_track(0, 1));
+        assert_eq!(queue.local_edit_epoch(), 2);
+        queue.remove_at(0);
+        assert_eq!(queue.local_edit_epoch(), 3);
+        queue.push_edit(PendingEdit::RemoveAfter { after_local_key: None });
+        assert_eq!(queue.local_edit_epoch(), 4);
+        queue.drain_pending_edits();
+        assert_eq!(queue.local_edit_epoch(), 4, "draining into the sender is no new edit");
+        queue.replace_window(&page_of(0, &[(1, "a")], 1, 2, Some(1)));
+        assert_eq!(queue.local_edit_epoch(), 4, "a read never counts as a local edit");
+    }
+
+    #[test]
+    fn a_page_never_lowers_the_acknowledged_position_version() {
+        let mut queue = MusicQueue::restore_window(&page_of(0, &[(1, "a"), (2, "b")], 4, 1, Some(1)));
+        queue.set_position_version(5);
+        let mut stale = page_of(0, &[(1, "a"), (2, "b")], 4, 1, Some(1));
+        stale.position_version = 3;
+        queue.replace_window(&stale);
+        assert_eq!(queue.server_position_version(), Some(5), "a captured page keeps the acknowledged version");
+        let mut newer = page_of(2, &[(3, "c"), (4, "d")], 4, 1, Some(1));
+        newer.position_version = 7;
+        assert!(queue.merge_extend(&newer));
+        assert_eq!(queue.server_position_version(), Some(7), "a newer page advances the version");
+        let mut older = page_of(0, &[(1, "a"), (2, "b")], 4, 1, Some(1));
+        older.position_version = 4;
+        assert!(queue.merge_extend(&older));
+        assert_eq!(queue.server_position_version(), Some(7), "an extending page never lowers it either");
+        queue.set_position_version(6);
+        assert_eq!(queue.server_position_version(), Some(7), "a stale setter call never lowers it");
     }
 }

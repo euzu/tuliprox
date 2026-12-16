@@ -657,13 +657,14 @@ fences) as the Subsonic handlers, so both APIs always show the same stars, ratin
 | `PUT /api/v1/me/music/queue/position` | `{ "revision", "entry_id", "position_ms", "position_version" }`; answers the same fields back with the bumped `position_version`. A stale revision or an unknown entry answers `409 { "error": "queue_superseded" }`, a stale position version answers `409 { "error": "position_superseded" }` |
 | `POST /api/v1/me/music/queue/ops` | `{ "revision"?, "ops": [...] }`; atomic edits, see below. Answers `{ "revision", "position_version", "created_entry_ids" }` |
 | `POST /api/v1/me/music/now-playing/{id}` | `{ "time_ms"? }`; notes now playing without counting a play |
-| `POST /api/v1/me/music/scrobble/{id}` | `{ "time_ms"? }`; counts the play, records the history and forwards to external scrobblers |
+| `POST /api/v1/me/music/scrobble/{id}` | `{ "time_ms"? }`; counts the play, records the history and forwards to external scrobblers. A submission counts only with a live now-playing report of the same user for the track (inside its duration plus one minute of slack); at most 60 Web play reports per user per minute are admitted. A dropped report answers `{}` and counts and forwards nothing |
 
 The queue is shared with the Subsonic play queue, so other clients resume the same queue. Every entry carries
 a stable per-user entry id and an order key; only the entries an edit names change on disk. The player tracks the
 queue `revision`, which grows on every content change (queue edits and Subsonic saves) and never on a position
-write. The queue also carries a `position_version` that grows on every accepted position write and on nothing
-else; queue pages and ops answers return its current value. A position write lands only while its `revision`
+write. The queue also carries a `position_version` that grows on every accepted position write and on every
+Subsonic play-queue save (`savePlayQueue`/`savePlayQueueByIndex`), because that save replaces the current entry
+and position too; queue pages and ops answers return its current value. A position write lands only while its `revision`
 and `position_version` still match and its entry still exists, so a delayed older seek inside one revision
 answers `409 { "error": "position_superseded" }` and stores nothing, while a stale revision or unknown entry
 answers `409 { "error": "queue_superseded" }`.
@@ -678,8 +679,11 @@ included), each tagged with its `"op"` name. A batch may omit
 `"revision"`; when it is given it must still match, which the player uses for moves and current changes from a
 stale window. An unknown entry id answers `409 { "error": "queue_superseded" }`, a track id outside the user's
 target answers 404, and a batch whose result would pass the 5000-entry limit answers
-`400 { "error": "limit" }` with no change. The answer carries the new revision, the current
-`position_version`, and the entry ids the batch created, never the whole queue.
+`400 { "error": "limit" }` with no change. A batch carries at most 64 edits, and its source expansions
+retain at most 10000 track ids in total (identical sources share one expansion, a shuffled clone counts
+again); past either bound the batch answers `400 { "error": "limit" }` before anything applies. The
+answer carries the new revision, the current `position_version`, and the entry ids the batch created,
+never the whole queue.
 
 `append_source` and `play_source` carry one source instead of a track list:
 `{ "source": "playlist" | "album" | "artist" | "genre", "id": ..., "start_index"?: ..., "shuffle_seed"?: ... }`

@@ -56,14 +56,15 @@ pub use sorted_index::v4::OwnedIterator as SortedIndexIterator;
 // one holds, and what to do when a migration fails are application decisions and
 // live in the application that links this crate.
 pub use v3::migration as typed_migration;
-// --- Staged publication ----------------------------------------------------
-pub use v3::{publish_staged_database, BPlusTreeStagingArtifacts};
 pub use v3::{
+    is_wal_recovery_error, recover_pending_wal,
     wal::{wal_path, wal_temporary_path},
     BPlusTree, BPlusTreeDiskIterator, BPlusTreeDiskIteratorOwned, BPlusTreeKeyIterator, BPlusTreeMetadata,
     BPlusTreeQuery, BPlusTreeRangeIterator, BPlusTreeSerialWriter, BPlusTreeUpdate, FlushPolicy, RecoveryIdentity,
-    MAGIC, STORAGE_VERSION,
+    WalRecoveryError, MAGIC, STORAGE_VERSION,
 };
+// --- Staged publication ----------------------------------------------------
+pub use v3::{publish_staged_database, BPlusTreeStagingArtifacts};
 
 // --- Test support ----------------------------------------------------------
 /// Fixture builders for the tests of crates that depend on this one.

@@ -372,6 +372,50 @@ pub fn paged_rows<T: Clone>(existing: &[T], page: Vec<T>, offset: usize) -> Vec<
     next
 }
 
+/// How one fetched playlist page joins the rows already held.
+/// Offset zero replaces them; a later page appends only when it
+/// carries the revision of the held rows. Any other later page
+/// restarts from offset zero, so positional edits never bind a
+/// new revision to rows of the old one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlaylistPageAction {
+    Replace,
+    Append,
+    Restart,
+}
+
+pub fn playlist_page_action(held_revision: Option<u64>, page_revision: u64, offset: usize) -> PlaylistPageAction {
+    if offset == 0 {
+        return PlaylistPageAction::Replace;
+    }
+    match held_revision {
+        Some(held) if held == page_revision => PlaylistPageAction::Append,
+        _ => PlaylistPageAction::Restart,
+    }
+}
+
+/// What a failed-page retry runs: a prefix reload that failed
+/// reruns with its original target count; any other failed page
+/// reloads at the loaded length.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlaylistRetry {
+    ReloadPrefix(usize),
+    LoadNextPage,
+}
+
+pub fn playlist_retry_action(prefix_target: Option<usize>) -> PlaylistRetry {
+    match prefix_target {
+        Some(count) => PlaylistRetry::ReloadPrefix(count),
+        None => PlaylistRetry::LoadNextPage,
+    }
+}
+
+/// The revision one playlist carries in a playlist list, for
+/// binding an add-to-playlist retry to the refreshed list.
+pub fn playlist_revision_in(list: &[shared::model::MusicPlaylistDto], playlist_id: &str) -> Option<u64> {
+    list.iter().find(|playlist| playlist.id == playlist_id).map(|playlist| playlist.revision)
+}
+
 /// The page window after one accepted page. Offset zero restarts
 /// the window from empty before counting the new page; later
 /// offsets keep counting from the loaded pages.

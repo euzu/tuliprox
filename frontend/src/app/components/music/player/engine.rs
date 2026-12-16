@@ -273,6 +273,16 @@ enum RefreshAfterOps {
     None,
     Refetch,
     SourcePlay(u64),
+    DeferredRead,
+    DeferredSourcePlay(u64),
+}
+
+/// A queue read deferred across a local edit, with the source
+/// play intent it must recheck when it re-runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DeferredQueueRead {
+    Read,
+    SourcePlay(u64),
 }
 
 fn refresh_after_ops(
@@ -282,15 +292,86 @@ fn refresh_after_ops(
     fetch_in_flight: bool,
     source_intent: Option<u64>,
     needs_refresh: bool,
+    deferred: Option<DeferredQueueRead>,
 ) -> RefreshAfterOps {
     if ops_in_flight || !ops_pending_empty || has_queue_edits || fetch_in_flight {
         return RefreshAfterOps::None;
     }
     match source_intent {
         Some(intent) => RefreshAfterOps::SourcePlay(intent),
-        None if needs_refresh => RefreshAfterOps::Refetch,
-        None => RefreshAfterOps::None,
+        None => match deferred {
+            Some(DeferredQueueRead::SourcePlay(intent)) => RefreshAfterOps::DeferredSourcePlay(intent),
+            Some(DeferredQueueRead::Read) => RefreshAfterOps::DeferredRead,
+            None if needs_refresh => RefreshAfterOps::Refetch,
+            None => RefreshAfterOps::None,
+        },
     }
+}
+
+/// The deferred read state of one engine state, for the refresh
+/// decision after the ops sender drains.
+fn deferred_read(state: &EngineState) -> Option<DeferredQueueRead> {
+    match state.deferred_source_play {
+        Some(intent) => Some(DeferredQueueRead::SourcePlay(intent)),
+        None if state.queue_read_deferred => Some(DeferredQueueRead::Read),
+        None => None,
+    }
+}
+
+/// Whether a queue read that started earlier may apply its page:
+/// only while the local edit epoch stayed put, no local ops are
+/// pending, and the page is not older than the revision already
+/// acknowledged. Anything else defers and re-reads after the
+/// sender drains, so a stale page never merges into (or replaces)
+/// an optimistic window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum QueueReadAction {
+    Apply,
+    Defer,
+}
+
+fn queue_read_action(
+    captured_epoch: u64,
+    current_epoch: u64,
+    ops_pending: bool,
+    page_revision: u64,
+    known_revision: Option<u64>,
+) -> QueueReadAction {
+    if captured_epoch != current_epoch || ops_pending {
+        return QueueReadAction::Defer;
+    }
+    if known_revision.is_some_and(|known| page_revision < known) {
+        return QueueReadAction::Defer;
+    }
+    QueueReadAction::Apply
+}
+
+/// What a rejected page merge does next. A merged page chains the
+/// edge prefetch because the window advanced; a page of a newer
+/// revision reconciles with one guarded read around the current
+/// entry instead of prefetching the same offset again; any other
+/// rejection drops quietly.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MergeOutcome {
+    Merged,
+    Reconcile,
+    Dropped,
+}
+
+fn merge_outcome_action(merged: bool, page_revision: u64, known_revision: Option<u64>) -> MergeOutcome {
+    if merged {
+        return MergeOutcome::Merged;
+    }
+    match known_revision {
+        Some(known) if known == page_revision => MergeOutcome::Dropped,
+        _ => MergeOutcome::Reconcile,
+    }
+}
+
+/// Whether unacknowledged local ops exist right now: the sender
+/// in flight, its pending queue, or edits the queue still holds.
+fn read_ops_pending(state: &EngineState) -> bool {
+    state.ops_in_flight || !state.ops_pending.is_empty() || state.queue.has_pending_edits()
 }
 
 /// A source refetch may autoplay only on an acknowledged
@@ -383,6 +464,8 @@ struct EngineState {
     ops_pending: VecDeque<PendingEdit>,
     ops_in_flight: bool,
     window_fetch_in_flight: bool,
+    queue_read_deferred: bool,
+    deferred_source_play: Option<u64>,
     pending_advance: Option<(PendingAdvance, u8)>,
     last_position_save_secs: f64,
     heard: HeardTracker,
@@ -447,6 +530,8 @@ impl MusicPlayerEngine {
             ops_pending: VecDeque::new(),
             ops_in_flight: false,
             window_fetch_in_flight: false,
+            queue_read_deferred: false,
+            deferred_source_play: None,
             pending_advance: None,
             last_position_save_secs: 0.0,
             heard: HeardTracker::new(),
@@ -832,10 +917,21 @@ impl MusicPlayerEngine {
             futures::pin_mut!(deadline);
             match futures::future::select(post, deadline).await {
                 Either::Left((Ok(Some(answer)), _)) => {
-                    {
+                    let publish_rows = {
                         let mut state = engine.state.borrow_mut();
                         state.ops_in_flight = false;
-                        state.queue.apply_created_ids(&created_keys, &answer.created_entry_ids);
+                        let remaps = state.queue.apply_created_ids(&created_keys, &answer.created_entry_ids);
+                        for (old_key, new_key) in &remaps {
+                            state.position_debouncer.remap_local_key(*old_key, *new_key);
+                        }
+                        let publish_rows = !remaps.is_empty();
+                        if publish_rows {
+                            // The acknowledged rows carry their server
+                            // entry ids now: republish them to both
+                            // panels without counting an acknowledgement
+                            // as a local edit.
+                            state.queue_rows_snapshot = Rc::new(state.queue.entries().to_vec());
+                        }
                         state.queue.set_server_revision(answer.revision);
                         state.queue.set_position_version(answer.position_version);
                         if source_play_intent.is_some() {
@@ -847,6 +943,10 @@ impl MusicPlayerEngine {
                         if state.ops_pending.is_empty() && !state.queue.has_pending_edits() {
                             state.queue.prune_resolved_ids();
                         }
+                        publish_rows
+                    };
+                    if publish_rows {
+                        engine.notify(PlayerEvent::Queue);
                     }
                     engine.flush_position_sync();
                     engine.send_next_op();
@@ -908,6 +1008,7 @@ impl MusicPlayerEngine {
                 state.window_fetch_in_flight,
                 state.source_play_refresh,
                 state.queue_refresh_after_ops,
+                deferred_read(&state),
             )
         };
         match action {
@@ -918,6 +1019,14 @@ impl MusicPlayerEngine {
             }
             RefreshAfterOps::SourcePlay(intent) => {
                 self.state.borrow_mut().source_play_refresh = None;
+                self.refetch_after_source_play(intent);
+            }
+            RefreshAfterOps::DeferredRead => {
+                self.state.borrow_mut().queue_read_deferred = false;
+                self.refetch_around_current();
+            }
+            RefreshAfterOps::DeferredSourcePlay(intent) => {
+                self.state.borrow_mut().deferred_source_play = None;
                 self.refetch_after_source_play(intent);
             }
         }
@@ -934,6 +1043,8 @@ impl MusicPlayerEngine {
             state.position_in_flight = false;
             state.source_play_refresh = None;
             state.queue_refresh_after_ops = false;
+            state.queue_read_deferred = false;
+            state.deferred_source_play = None;
             state.queue.drain_pending_edits();
         }
         self.refetch_around_current();
@@ -941,15 +1052,21 @@ impl MusicPlayerEngine {
 
     /// Refetches the page around the server current entry and
     /// adopts it, reloading the track when the current changed.
-    /// A local edit made while the read ran turns the recovery
-    /// page into a plain extending read, so it never replaces
-    /// the edited window or changes the current track. Landing
+    /// The read captures the local edit epoch at its start: an
+    /// edit made while it ran (or ops still pending when it
+    /// lands) defers it instead of merging or replacing the
+    /// optimistic window, and the sender drain re-reads. Landing
     /// or failing also resumes the ops sender: a failed entry
     /// creation waits on this read before later edits send.
     fn refetch_around_current(&self) {
-        let (was_playing, previous_track_id, captured_revision) = {
+        let (was_playing, previous_track_id, captured_revision, captured_epoch) = {
             let state = self.state.borrow();
-            (state.playing, Self::current_track_locked(&state).map(|track| track.id), state.queue_revision)
+            (
+                state.playing,
+                Self::current_track_locked(&state).map(|track| track.id),
+                state.queue_revision,
+                state.queue.local_edit_epoch(),
+            )
         };
         if self.state.borrow().window_fetch_in_flight {
             return;
@@ -973,21 +1090,41 @@ impl MusicPlayerEngine {
                 }
             };
             let position_secs = if page.position_ms > 0 { page.position_ms as f64 / 1000.0 } else { 0.0 };
-            let changed = {
+            let (changed, deferred) = {
                 let mut state = engine.state.borrow_mut();
                 state.window_fetch_in_flight = false;
-                let applied = if state.queue_revision == captured_revision {
-                    state.queue.replace_window(&page);
-                    true
+                let action = queue_read_action(
+                    captured_epoch,
+                    state.queue.local_edit_epoch(),
+                    read_ops_pending(&state),
+                    page.revision,
+                    state.queue.server_revision(),
+                );
+                if action == QueueReadAction::Defer {
+                    state.queue_read_deferred = true;
+                    (false, true)
                 } else {
-                    state.queue.merge_extend(&page)
-                };
-                if applied {
-                    Self::touch_queue_locked(&mut state);
+                    let applied = if state.queue_revision == captured_revision {
+                        state.queue.replace_window(&page);
+                        true
+                    } else if state.queue.server_revision() == Some(page.revision) {
+                        state.queue.merge_extend(&page)
+                    } else {
+                        state.queue.replace_window(&page);
+                        true
+                    };
+                    if applied {
+                        Self::touch_queue_locked(&mut state);
+                    }
+                    let now_id = Self::current_track_locked(&state).map(|track| track.id);
+                    (applied && now_id != previous_track_id, false)
                 }
-                let now_id = Self::current_track_locked(&state).map(|track| track.id);
-                applied && now_id != previous_track_id
             };
+            if deferred {
+                engine.kick_ops();
+                engine.maybe_refetch_after_ops();
+                return;
+            }
             engine.notify(PlayerEvent::Queue);
             engine.kick_ops();
             if engine.retry_pending_advance() {
@@ -1017,6 +1154,7 @@ impl MusicPlayerEngine {
     /// stale source answer never replaces the queue, and the
     /// page replaces the window authoritatively.
     fn refetch_after_source_play(&self, intent: u64) {
+        let captured_epoch = self.state.borrow().queue.local_edit_epoch();
         if self.state.borrow().window_fetch_in_flight {
             return;
         }
@@ -1044,14 +1182,36 @@ impl MusicPlayerEngine {
                 engine.maybe_refetch_after_ops();
                 return;
             }
-            let current = {
+            let (current, deferred) = {
                 let mut state = engine.state.borrow_mut();
                 state.window_fetch_in_flight = false;
-                state.queue.replace_window(&page);
-                state.queue.set_shuffle(false);
-                Self::touch_queue_locked(&mut state);
-                Self::current_track_locked(&state).map(|track| track.id)
+                let action = queue_read_action(
+                    captured_epoch,
+                    state.queue.local_edit_epoch(),
+                    read_ops_pending(&state),
+                    page.revision,
+                    state.queue.server_revision(),
+                );
+                if action == QueueReadAction::Defer {
+                    // A later local edit (for example Add to Queue
+                    // after Play Album) owns the window now: keep
+                    // the source intent for the re-read after the
+                    // sender drains, and replace nothing here. The
+                    // re-read rechecks the intent before applying.
+                    state.deferred_source_play = Some(intent);
+                    (None, true)
+                } else {
+                    state.queue.replace_window(&page);
+                    state.queue.set_shuffle(false);
+                    Self::touch_queue_locked(&mut state);
+                    (Self::current_track_locked(&state).map(|track| track.id), false)
+                }
             };
+            if deferred {
+                engine.kick_ops();
+                engine.maybe_refetch_after_ops();
+                return;
+            }
             engine.notify(PlayerEvent::Queue);
             engine.kick_ops();
             if engine.retry_pending_advance() {
@@ -1104,14 +1264,21 @@ impl MusicPlayerEngine {
     }
 
     /// Fetches one queue page at `offset` into the window. The
-    /// page extends the window only when it belongs to the
-    /// known queue revision; a stale page is discarded and the
-    /// pending advance retries against a fresh capture. Panel
-    /// scroll fetches also join the browse range.
+    /// page extends the window only when it belongs to the known
+    /// queue revision and no local edit landed while it ran; a
+    /// read across an edit defers and re-reads after the sender
+    /// drains. Panel scroll fetches also join the browse range.
+    /// A merge rejected by a newer revision reconciles with one
+    /// guarded read around the current entry; the edge prefetch
+    /// only chains after a page actually advanced the window.
     fn load_queue_page_at(&self, offset: usize, browse: QueueBrowse) {
-        if self.state.borrow().window_fetch_in_flight {
-            return;
-        }
+        let captured_epoch = {
+            let state = self.state.borrow();
+            if state.window_fetch_in_flight {
+                return;
+            }
+            state.queue.local_edit_epoch()
+        };
         self.state.borrow_mut().window_fetch_in_flight = true;
         let service = self.service.clone();
         let engine = self.clone();
@@ -1119,25 +1286,56 @@ impl MusicPlayerEngine {
             let fetched = fetch_queue_page(&service, offset, false).await;
             match fetched {
                 Ok(page) => {
-                    let merged = {
+                    let page_revision = page.revision;
+                    let (merged, outcome, deferred) = {
                         let mut state = engine.state.borrow_mut();
                         state.window_fetch_in_flight = false;
-                        let merged = match browse {
-                            QueueBrowse::Down => state.queue.merge_extend_down(&page),
-                            QueueBrowse::Up => state.queue.merge_extend_up(&page),
-                            QueueBrowse::Plain => state.queue.merge_extend(&page),
-                        };
-                        if merged {
-                            Self::touch_queue_locked(&mut state);
+                        let action = queue_read_action(
+                            captured_epoch,
+                            state.queue.local_edit_epoch(),
+                            read_ops_pending(&state),
+                            page.revision,
+                            state.queue.server_revision(),
+                        );
+                        if action == QueueReadAction::Defer {
+                            state.queue_read_deferred = true;
+                            (false, MergeOutcome::Dropped, true)
+                        } else {
+                            let known_revision = state.queue.server_revision();
+                            let merged = match browse {
+                                QueueBrowse::Down => state.queue.merge_extend_down(&page),
+                                QueueBrowse::Up => state.queue.merge_extend_up(&page),
+                                QueueBrowse::Plain => state.queue.merge_extend(&page),
+                            };
+                            if merged {
+                                Self::touch_queue_locked(&mut state);
+                            }
+                            (merged, merge_outcome_action(merged, page_revision, known_revision), false)
                         }
-                        merged
                     };
+                    if deferred {
+                        engine.kick_ops();
+                        engine.maybe_refetch_after_ops();
+                        return;
+                    }
                     if merged {
                         engine.notify(PlayerEvent::Queue);
                     }
                     engine.kick_ops();
-                    if !engine.retry_pending_advance() {
-                        engine.maybe_prefetch_edge();
+                    match outcome {
+                        MergeOutcome::Merged => {
+                            if !engine.retry_pending_advance() {
+                                engine.maybe_prefetch_edge();
+                            }
+                        }
+                        MergeOutcome::Reconcile => {
+                            engine.refetch_around_current();
+                        }
+                        MergeOutcome::Dropped => {
+                            if !engine.retry_pending_advance() {
+                                engine.maybe_refetch_after_ops();
+                            }
+                        }
                     }
                     engine.maybe_refetch_after_ops();
                 }
@@ -2614,26 +2812,29 @@ mod tests {
     #[test]
     fn refresh_after_ops_waits_for_sender_and_reader() {
         let idle = (false, true, false, false);
-        assert_eq!(refresh_after_ops(idle.0, idle.1, idle.2, idle.3, Some(9), true), RefreshAfterOps::SourcePlay(9));
-        assert_eq!(refresh_after_ops(idle.0, idle.1, idle.2, idle.3, None, true), RefreshAfterOps::Refetch);
-        assert_eq!(refresh_after_ops(idle.0, idle.1, idle.2, idle.3, None, false), RefreshAfterOps::None);
         assert_eq!(
-            refresh_after_ops(true, idle.1, idle.2, idle.3, Some(9), true),
+            refresh_after_ops(idle.0, idle.1, idle.2, idle.3, Some(9), true, None),
+            RefreshAfterOps::SourcePlay(9)
+        );
+        assert_eq!(refresh_after_ops(idle.0, idle.1, idle.2, idle.3, None, true, None), RefreshAfterOps::Refetch);
+        assert_eq!(refresh_after_ops(idle.0, idle.1, idle.2, idle.3, None, false, None), RefreshAfterOps::None);
+        assert_eq!(
+            refresh_after_ops(true, idle.1, idle.2, idle.3, Some(9), true, None),
             RefreshAfterOps::None,
             "a busy sender keeps the refresh pending"
         );
         assert_eq!(
-            refresh_after_ops(idle.0, false, idle.2, idle.3, Some(9), true),
+            refresh_after_ops(idle.0, false, idle.2, idle.3, Some(9), true, None),
             RefreshAfterOps::None,
             "queued edits keep the refresh pending"
         );
         assert_eq!(
-            refresh_after_ops(idle.0, idle.1, true, idle.3, None, true),
+            refresh_after_ops(idle.0, idle.1, true, idle.3, None, true, None),
             RefreshAfterOps::None,
             "unsent local edits keep the refresh pending"
         );
         assert_eq!(
-            refresh_after_ops(idle.0, idle.1, idle.2, true, Some(9), true),
+            refresh_after_ops(idle.0, idle.1, idle.2, true, Some(9), true, None),
             RefreshAfterOps::None,
             "a running queue read keeps the refresh pending"
         );
@@ -2645,6 +2846,68 @@ mod tests {
         assert!(!should_autoplay_source_refetch(false, true), "a timed-out source write never autoplays");
         assert!(!should_autoplay_source_refetch(true, false), "a stale intent never autoplays");
         assert!(!should_autoplay_source_refetch(false, false));
+    }
+
+    #[test]
+    fn queue_reads_defer_across_a_local_edit_or_a_stale_revision() {
+        assert_eq!(queue_read_action(3, 3, false, 5, Some(5)), QueueReadAction::Apply);
+        assert_eq!(
+            queue_read_action(3, 4, false, 5, Some(5)),
+            QueueReadAction::Defer,
+            "an edit during the read defers it"
+        );
+        assert_eq!(queue_read_action(3, 3, true, 5, Some(5)), QueueReadAction::Defer, "pending ops defer the read");
+        assert_eq!(
+            queue_read_action(3, 3, false, 4, Some(5)),
+            QueueReadAction::Defer,
+            "a page captured before an acknowledged revision defers"
+        );
+        assert_eq!(
+            queue_read_action(3, 3, false, 6, Some(5)),
+            QueueReadAction::Apply,
+            "a newer page from another client applies"
+        );
+        assert_eq!(queue_read_action(0, 0, false, 1, None), QueueReadAction::Apply);
+    }
+
+    #[test]
+    fn a_rejected_merge_reconciles_once_instead_of_prefetching_the_same_page() {
+        assert_eq!(merge_outcome_action(true, 5, Some(5)), MergeOutcome::Merged);
+        assert_eq!(merge_outcome_action(true, 9, Some(5)), MergeOutcome::Merged);
+        assert_eq!(
+            merge_outcome_action(false, 9, Some(5)),
+            MergeOutcome::Reconcile,
+            "a newer revision reconciles around the current entry"
+        );
+        assert_eq!(
+            merge_outcome_action(false, 5, Some(5)),
+            MergeOutcome::Dropped,
+            "a disjoint page of the known revision drops without a refetch loop"
+        );
+        assert_eq!(merge_outcome_action(false, 5, None), MergeOutcome::Reconcile);
+    }
+
+    #[test]
+    fn deferred_reads_rerun_only_when_the_sender_drains() {
+        let idle = (false, true, false, false);
+        assert_eq!(
+            refresh_after_ops(idle.0, idle.1, idle.2, idle.3, None, false, Some(DeferredQueueRead::Read)),
+            RefreshAfterOps::DeferredRead
+        );
+        assert_eq!(
+            refresh_after_ops(idle.0, idle.1, idle.2, idle.3, None, false, Some(DeferredQueueRead::SourcePlay(9))),
+            RefreshAfterOps::DeferredSourcePlay(9)
+        );
+        assert_eq!(
+            refresh_after_ops(true, idle.1, idle.2, idle.3, None, false, Some(DeferredQueueRead::Read)),
+            RefreshAfterOps::None,
+            "a busy sender keeps the deferred read pending"
+        );
+        assert_eq!(
+            refresh_after_ops(idle.0, idle.1, idle.2, idle.3, Some(9), false, Some(DeferredQueueRead::SourcePlay(4))),
+            RefreshAfterOps::SourcePlay(9),
+            "an acknowledged source play keeps priority"
+        );
     }
 
     #[test]

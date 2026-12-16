@@ -846,11 +846,13 @@ pub async fn scrobble(req: SubsonicRequest) -> SubsonicResult<Value> {
         }
     } else if let Some(first) = ids.first() {
         if let Some(track) = req.view.track_by_id(first.as_str()) {
-            // Load the captured incarnation first: after a restart
-            // the provider connections are not in memory yet, and
-            // the synchronous scrobble admission would drop this
-            // now-playing report whole.
-            let _ = req.state.subsonic_users.scrobble_connections_loaded(&key, auth_epoch).await;
+            // The local row lands first, in report order: two
+            // reports racing here must not let the later one's
+            // slower connection load reorder them. The connection
+            // load then runs before the provider forward, because
+            // after a restart the connections are not in memory
+            // yet and the synchronous scrobble admission would
+            // drop this report whole.
             // The authenticated incarnation travels with the update;
             // insertion drops it when the user was retired meanwhile.
             let expires_at_ms = now_playing_expiry(now, track.duration_secs);
@@ -864,6 +866,7 @@ pub async fn scrobble(req: SubsonicRequest) -> SubsonicResult<Value> {
                 expires_at_ms,
                 epoch: auth_epoch,
             });
+            let _ = req.state.subsonic_users.scrobble_connections_loaded(&key, auth_epoch).await;
             req.state.subsonic_users.fire_scrobble(&ScrobbleEvent {
                 key: key.clone(),
                 username: name.clone(),

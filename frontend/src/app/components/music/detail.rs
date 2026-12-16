@@ -3,8 +3,9 @@ use super::{
     library::InfiniteScrollTrigger,
     menus::{play_source, reconcile_star_overrides_at, use_star_overrides, MusicStarButton, TextInputDialog},
     model::{
-        format_duration_secs, group_tracks_by_disc, mosaic_cover_urls, paged_rows, spans_multiple_discs, SearchGuard,
-        COVER_SIZE_CARD, COVER_SIZE_LARGE, COVER_SIZE_SMALL, LIBRARY_PAGE_LIMIT,
+        format_duration_secs, group_tracks_by_disc, mosaic_cover_urls, paged_rows, playlist_page_action,
+        playlist_retry_action, spans_multiple_discs, PlaylistPageAction, PlaylistRetry, SearchGuard, COVER_SIZE_CARD,
+        COVER_SIZE_LARGE, COVER_SIZE_SMALL, LIBRARY_PAGE_LIMIT,
     },
     music_tab::MusicPageProps,
     spotify_import::SpotifyImportDialog,
@@ -548,6 +549,7 @@ pub fn PlaylistPage(props: &PlaylistPageProps) -> Html {
     let detail = use_state(|| None::<(String, Rc<MusicPlaylistDetailDto>)>);
     let failed = use_state(|| None::<String>);
     let page_failed = use_state(|| false);
+    let prefix_target = use_state(|| None::<usize>);
     let retry = use_state(|| 0u32);
     let renaming = use_state(|| false);
     let reimporting = use_state(|| false);
@@ -564,6 +566,7 @@ pub fn PlaylistPage(props: &PlaylistPageProps) -> Html {
         let detail = detail.clone();
         let failed = failed.clone();
         let page_failed = page_failed.clone();
+        let prefix_target = prefix_target.clone();
         let loading_more = loading_more.clone();
         let generation = generation.clone();
         let playlist_id = props.playlist_id.clone();
@@ -574,6 +577,7 @@ pub fn PlaylistPage(props: &PlaylistPageProps) -> Html {
             let detail = detail.clone();
             let failed = failed.clone();
             let page_failed = page_failed.clone();
+            let prefix_target = prefix_target.clone();
             let loading_more = loading_more.clone();
             let generation = generation.clone();
             let playlist_id = playlist_id.clone();
@@ -587,21 +591,44 @@ pub fn PlaylistPage(props: &PlaylistPageProps) -> Html {
                     Ok(Some(dto)) => {
                         page_failed.set(false);
                         if offset == 0 {
+                            prefix_target.set(None);
                             detail.set(Some((playlist_id, dto)));
                         } else {
                             let loaded_now = (*detail).clone().filter(|(id, _)| id == &playlist_id);
-                            let merged = loaded_now.map_or_else(
-                                || dto.clone(),
-                                |(_, current)| {
+                            let held_revision = loaded_now.as_ref().map(|(_, current)| current.playlist.revision);
+                            match playlist_page_action(held_revision, dto.playlist.revision, offset) {
+                                PlaylistPageAction::Append => {
+                                    let Some((_, current)) = loaded_now else { return };
                                     let items = paged_rows(&current.items, dto.items.clone(), offset);
-                                    Rc::new(MusicPlaylistDetailDto {
-                                        playlist: dto.playlist.clone(),
-                                        total: dto.total,
-                                        items,
-                                    })
-                                },
-                            );
-                            detail.set(Some((playlist_id, merged)));
+                                    detail.set(Some((
+                                        playlist_id,
+                                        Rc::new(MusicPlaylistDetailDto {
+                                            playlist: dto.playlist.clone(),
+                                            total: dto.total,
+                                            items,
+                                        }),
+                                    )));
+                                }
+                                PlaylistPageAction::Restart => {
+                                    // The page carries a newer revision than
+                                    // the held rows: discard the held rows
+                                    // and restart from offset zero before
+                                    // any positional edit can bind to them.
+                                    loading_more.set(true);
+                                    let restarted = music.get_playlist(&playlist_id, 0, LIBRARY_PAGE_LIMIT).await;
+                                    if !generation.borrow().is_current(gen) {
+                                        return;
+                                    }
+                                    loading_more.set(false);
+                                    match restarted {
+                                        Ok(Some(first)) => detail.set(Some((playlist_id, first))),
+                                        _ => page_failed.set(true),
+                                    }
+                                }
+                                PlaylistPageAction::Replace => {
+                                    detail.set(Some((playlist_id, dto)));
+                                }
+                            }
                         }
                     }
                     _ => {
@@ -625,6 +652,7 @@ pub fn PlaylistPage(props: &PlaylistPageProps) -> Html {
         let music = Rc::clone(&services.music);
         let detail = detail.clone();
         let page_failed = page_failed.clone();
+        let prefix_target = prefix_target.clone();
         let loading_more = loading_more.clone();
         let generation = generation.clone();
         let playlist_id = props.playlist_id.clone();
@@ -632,9 +660,11 @@ pub fn PlaylistPage(props: &PlaylistPageProps) -> Html {
             let gen = generation.borrow_mut().begin();
             loading_more.set(true);
             page_failed.set(false);
+            prefix_target.set(Some(count));
             let music = music.clone();
             let detail = detail.clone();
             let page_failed = page_failed.clone();
+            let prefix_target = prefix_target.clone();
             let loading_more = loading_more.clone();
             let generation = generation.clone();
             let playlist_id = playlist_id.clone();
@@ -642,12 +672,28 @@ pub fn PlaylistPage(props: &PlaylistPageProps) -> Html {
                 let mut items: Vec<MusicTrackDto> = Vec::new();
                 let mut header: Option<MusicPlaylistDto>;
                 let mut total: usize;
+                let mut revision: Option<u64> = None;
                 let mut offset = 0usize;
                 loop {
                     if !generation.borrow().is_current(gen) {
                         return;
                     }
-                    if let Ok(Some(dto)) = music.get_playlist(&playlist_id, offset, LIBRARY_PAGE_LIMIT).await {
+                    let result = music.get_playlist(&playlist_id, offset, LIBRARY_PAGE_LIMIT).await;
+                    if !generation.borrow().is_current(gen) {
+                        return;
+                    }
+                    if let Ok(Some(dto)) = result {
+                        if playlist_page_action(revision, dto.playlist.revision, offset) == PlaylistPageAction::Restart
+                        {
+                            // Every accumulated page shares one
+                            // revision: a page of another revision
+                            // restarts the reload from offset zero.
+                            items.clear();
+                            revision = Some(dto.playlist.revision);
+                            offset = 0;
+                            continue;
+                        }
+                        revision = Some(dto.playlist.revision);
                         total = dto.total;
                         header = Some(dto.playlist.clone());
                         let page_len = dto.items.len();
@@ -658,9 +704,7 @@ pub fn PlaylistPage(props: &PlaylistPageProps) -> Html {
                         }
                     } else {
                         loading_more.set(false);
-                        if offset > 0 {
-                            page_failed.set(true);
-                        }
+                        page_failed.set(true);
                         return;
                     }
                 }
@@ -669,6 +713,7 @@ pub fn PlaylistPage(props: &PlaylistPageProps) -> Html {
                 }
                 loading_more.set(false);
                 if let Some(playlist) = header {
+                    prefix_target.set(None);
                     detail.set(Some((playlist_id, Rc::new(MusicPlaylistDetailDto { playlist, total, items }))));
                 }
             });
@@ -680,9 +725,11 @@ pub fn PlaylistPage(props: &PlaylistPageProps) -> Html {
         let failed = failed.clone();
         let load_page = load_page.clone();
         let playlist_id = props.playlist_id.clone();
+        let prefix_target = prefix_target.clone();
         use_effect_with((playlist_id.clone(), *retry), move |(_, _)| {
             detail.set(None);
             failed.set(None);
+            prefix_target.set(None);
             load_page(0);
             || ()
         });
@@ -1028,12 +1075,17 @@ pub fn PlaylistPage(props: &PlaylistPageProps) -> Html {
 
     let on_retry_page = {
         let load_page = load_page.clone();
+        let reload_prefix = reload_prefix.clone();
         let detail = detail.clone();
+        let prefix_target = prefix_target.clone();
         let playlist_id = playlist.id.clone();
-        Callback::from(move |_: String| {
-            let loaded_now = (*detail).clone().filter(|(id, _)| id == &playlist_id);
-            if let Some((_, current)) = loaded_now {
-                load_page(current.items.len());
+        Callback::from(move |_: String| match playlist_retry_action(*prefix_target) {
+            PlaylistRetry::ReloadPrefix(count) => reload_prefix(count),
+            PlaylistRetry::LoadNextPage => {
+                let loaded_now = (*detail).clone().filter(|(id, _)| id == &playlist_id);
+                if let Some((_, current)) = loaded_now {
+                    load_page(current.items.len());
+                }
             }
         })
     };

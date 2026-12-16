@@ -28,6 +28,30 @@ const WAL_VERSION: u32 = 1;
 
 fn invalid_data(message: impl Into<String>) -> io::Error { io::Error::new(io::ErrorKind::InvalidData, message.into()) }
 
+/// Marker carried by every error the public pending-WAL recovery
+/// step returns. Callers can tell a recovery failure (the main
+/// database may still be intact) from a main-file decode failure
+/// by kind alone would be ambiguous: both answer `InvalidData`.
+#[derive(Debug)]
+pub struct WalRecoveryError {
+    cause: io::Error,
+}
+
+impl fmt::Display for WalRecoveryError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "WAL recovery failed: {}", self.cause)
+    }
+}
+
+impl Error for WalRecoveryError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> { Some(&self.cause) }
+}
+
+/// Whether one error came from the pending-WAL recovery step.
+pub fn is_wal_recovery_error(error: &io::Error) -> bool {
+    error.get_ref().is_some_and(|inner| inner.downcast_ref::<WalRecoveryError>().is_some())
+}
+
 fn invalid_input(message: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, message.into())
 }
@@ -1181,6 +1205,15 @@ pub(crate) fn recover_pending(database: &Path) -> io::Result<()> {
     with_exclusive_sidecar(database, || recover_pending_under_existing_lock(database))
 }
 
+/// Replays or rolls back a pending write-ahead log of one
+/// database, as its own step before the database opens. Every
+/// failure carries the `WalRecoveryError` marker, so a caller can
+/// keep the main database untouched instead of treating the
+/// failure as main-file corruption.
+pub fn recover_pending_wal(database: &Path) -> io::Result<()> {
+    recover_pending(database).map_err(|err| io::Error::new(err.kind(), WalRecoveryError { cause: err }))
+}
+
 pub(crate) fn recover_pending_under_existing_lock(database_path: &Path) -> io::Result<()> {
     recover_pending_with_hook_under_existing_lock(database_path, |_| Ok(()))
 }
@@ -1848,6 +1881,10 @@ mod tests {
 
         let error = recover_pending(&path).err().ok_or_else(|| io::Error::other("corrupt WAL record was accepted"))?;
         assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        let marked =
+            recover_pending_wal(&path).err().ok_or_else(|| io::Error::other("marked recovery was accepted"))?;
+        assert!(is_wal_recovery_error(&marked), "the public recovery step marks its failures: {marked}");
+        assert!(!is_wal_recovery_error(&error), "the inner recovery carries no public marker: {error}");
         let context = error
             .get_ref()
             .and_then(|source| source.downcast_ref::<WalReadError>())

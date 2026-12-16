@@ -11,6 +11,17 @@
   page that stops early. Clear Upcoming enables whenever tracks follow the current one on the server, loaded
   or not, and a drag to the first loaded row does nothing while unloaded entries sit before it.
 
+- **Queue batches are bounded, Web play reports need playback evidence, and stale player reads never
+  overwrite fresh edits.** A queue or playlist ops batch carries at most 64 edits, and one queue batch
+  retains at most twice the queue limit in expanded source ids (identical sources share one expansion);
+  past either bound the batch answers `400 { "error": "limit" }` and stores nothing, while a remove or
+  clear earlier in the batch still frees room for a later append. A Web UI scrobble submission counts
+  only after a now-playing report of the same user for that track inside its duration plus slack, and
+  every user admits at most 60 Web play reports per minute; a dropped report answers ok and forwards
+  nothing to the providers. A music state database whose write-ahead log cannot be replayed now fails
+  its request untouched instead of being quarantined, and the playlist page and the player queue window
+  restart or defer reads that arrive across an edit instead of mixing two revisions.
+
 - **Playlist edits bind to the read revision, queue positions carry their own version, and the music state
   files stay owner-only.** Every playlist now carries an edit `revision`; a `POST /playlists/{id}/ops` batch
   that sends a stale one answers `409 { "error": "playlist_superseded" }` and applies nothing, so a stale tab
@@ -27,8 +38,9 @@
   queue, and the users directory, databases and WAL files are owner-only from creation.
 
 - **All B+Tree databases are created owner-only.** Database, temporary and WAL files written by the storage
-  layer (playlists, EPG, music state and the rest) are created with mode `0600` on Unix. Tools that read the
-  storage directory as another user need to run as the tuliprox user or get access through the directory.
+  layer (playlists, EPG, music state and the rest) are created with mode `0600` on Unix. Directory access
+  alone does not let another user read a `0600` file: tools that read the storage directory as another user
+  must run as the file owner, or the operator must grant file access (for example through ACLs).
 
 - **Playlist edits and whole-list queue plays travel as operations and sources, not track lists.** Playlist
   changes now go through `POST /api/v1/me/music/playlists/{id}/ops` as one atomic batch (`rename`, `set_public`,

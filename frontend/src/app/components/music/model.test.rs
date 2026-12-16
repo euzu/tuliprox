@@ -745,3 +745,52 @@ fn source_builders_carry_exactly_the_chosen_fields() {
         "{\"ops\":[{\"op\":\"remove_at\",\"positions\":[3]}]}"
     );
 }
+
+#[test]
+fn playlist_pages_restart_when_the_revision_moves_under_loaded_rows() {
+    assert_eq!(playlist_page_action(None, 7, 0), PlaylistPageAction::Replace);
+    assert_eq!(playlist_page_action(Some(7), 9, 0), PlaylistPageAction::Replace);
+    assert_eq!(playlist_page_action(Some(7), 7, 100), PlaylistPageAction::Append);
+    assert_eq!(
+        playlist_page_action(Some(7), 9, 100),
+        PlaylistPageAction::Restart,
+        "a later page of a newer revision never joins rows of the old one"
+    );
+    assert_eq!(
+        playlist_page_action(None, 9, 100),
+        PlaylistPageAction::Restart,
+        "a later page without held rows restarts at offset zero"
+    );
+}
+
+#[test]
+fn playlist_page_retry_reruns_the_failed_prefix_reload_with_its_count() {
+    assert_eq!(playlist_retry_action(Some(37)), PlaylistRetry::ReloadPrefix(37));
+    assert_eq!(playlist_retry_action(Some(0)), PlaylistRetry::ReloadPrefix(0));
+    assert_eq!(playlist_retry_action(None), PlaylistRetry::LoadNextPage);
+}
+
+#[test]
+fn refreshed_playlist_list_gives_the_retry_the_new_revision() {
+    fn playlist(id: &str, revision: u64) -> shared::model::MusicPlaylistDto {
+        shared::model::MusicPlaylistDto {
+            id: id.to_string(),
+            name: id.to_string(),
+            comment: None,
+            owner: "alice".to_string(),
+            public: false,
+            song_count: 0,
+            duration_secs: 0,
+            created_ms: 0,
+            changed_ms: 0,
+            cover_url: None,
+            source_url: None,
+            revision,
+        }
+    }
+    let stale = vec![playlist("pl-1", 3)];
+    assert_eq!(playlist_revision_in(&stale, "pl-1"), Some(3));
+    let refreshed = vec![playlist("pl-1", 9), playlist("pl-2", 1)];
+    assert_eq!(playlist_revision_in(&refreshed, "pl-1"), Some(9), "the retry binds to the refreshed revision");
+    assert_eq!(playlist_revision_in(&refreshed, "pl-missing"), None);
+}

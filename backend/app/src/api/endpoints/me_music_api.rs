@@ -66,9 +66,9 @@ use shared::{
         MusicGenreDto, MusicHomeDto, MusicLyricsDto, MusicLyricsLineDto, MusicPageDto, MusicPlaylistCreateRequestDto,
         MusicPlaylistDetailDto, MusicPlaylistDto, MusicPlaylistOp, MusicPlaylistOpsRequestDto, MusicQueueEntryDto,
         MusicQueueOp, MusicQueueOpsRequestDto, MusicQueueOpsResponseDto, MusicQueuePositionRequestDto,
-        MusicQueuePositionResponseDto, MusicRatingRequestDto, MusicScrobbleRequestDto, MusicSearchDto,
-        MusicSpotifyImportRequestDto, MusicSpotifyImportResponseDto, MusicSpotifyMatchedDto, MusicSpotifyMissingDto,
-        MusicStreamUrlDto, MusicTrackDto,
+        MusicQueuePositionResponseDto, MusicQueueSourceDto, MusicRatingRequestDto, MusicScrobbleRequestDto,
+        MusicSearchDto, MusicSpotifyImportRequestDto, MusicSpotifyImportResponseDto, MusicSpotifyMatchedDto,
+        MusicSpotifyMissingDto, MusicStreamUrlDto, MusicTrackDto,
     },
     utils::sanitize_sensitive_info,
 };
@@ -83,6 +83,16 @@ use tuliprox_library::library::music_index::{
 };
 
 const DEFAULT_LIMIT: usize = 50;
+/// Most edits one ops batch may carry, for both queue and
+/// playlist batches. A larger batch answers the limit error
+/// before anything expands or applies.
+const MAX_OPS_PER_BATCH: usize = 64;
+/// Most expanded track ids one queue batch retains across all
+/// its source expansions; identical sources share one expansion.
+const MAX_RETAINED_SOURCE_IDS: usize = 2 * MAX_PLAY_QUEUE_ENTRIES;
+/// Most expanded track ids one playlist batch retains across all
+/// its source expansions.
+const MAX_RETAINED_PLAYLIST_SOURCE_IDS: usize = 2 * MAX_PLAYLIST_ENTRIES;
 const MAX_LIMIT: usize = 500;
 const DAY_MS: i64 = 24 * 60 * 60 * 1000;
 const QUICK_PICKS_CAP: usize = 20;
@@ -1647,6 +1657,9 @@ async fn post_playlist_ops(
         Ok(body) => body,
         Err(response) => return response,
     };
+    if body.ops.len() > MAX_OPS_PER_BATCH {
+        return error_response(StatusCode::BAD_REQUEST, "limit");
+    }
     for op in &body.ops {
         if let MusicPlaylistOp::Rename { name } = op {
             if name.trim().is_empty() {
@@ -1669,9 +1682,13 @@ async fn post_playlist_ops(
     // error instead of truncating silently.
     let mut ops: Vec<MusicPlaylistOp> = Vec::with_capacity(body.ops.len());
     let mut source_totals: Vec<Option<usize>> = Vec::with_capacity(body.ops.len());
+    let mut retained_source_ids: usize = 0;
     for op in body.ops {
         match op {
             MusicPlaylistOp::AppendSource { source } => {
+                if retained_source_ids >= MAX_RETAINED_PLAYLIST_SOURCE_IDS {
+                    return error_response(StatusCode::BAD_REQUEST, "limit");
+                }
                 let (ids, total) =
                     match expand_source_ids(&state, &access, &data, &source.source, &source.id, MAX_PLAYLIST_ENTRIES)
                         .await
@@ -1682,6 +1699,10 @@ async fn post_playlist_ops(
                 if total == 0 {
                     return not_found();
                 }
+                if retained_source_ids.saturating_add(ids.len()) > MAX_RETAINED_PLAYLIST_SOURCE_IDS {
+                    return error_response(StatusCode::BAD_REQUEST, "limit");
+                }
+                retained_source_ids += ids.len();
                 source_totals.push(Some(total));
                 ops.push(MusicPlaylistOp::Append { track_ids: ids });
             }
@@ -2180,10 +2201,76 @@ fn apply_queue_op(
 /// against the working queue while the batch applies, so a
 /// remove earlier in the same batch frees room a snapshot-based
 /// truncation would have missed.
+/// Expanded sources of one queue batch, by source kind and id,
+/// each with the visible total before the cap.
+type SourceExpansionCache = HashMap<(String, String), (Arc<Vec<String>>, usize)>;
+
 enum ResolvedQueueOp {
-    AppendSource(Vec<String>),
-    PlaySource { track_ids: Vec<String>, start_index: usize },
+    AppendSource(Arc<Vec<String>>),
+    PlaySource { track_ids: Arc<Vec<String>>, start_index: usize },
     Other(MusicQueueOp),
+}
+
+/// Expands one source for one queue batch, sharing the expansion
+/// with every later op that names the same source. The retained
+/// counter grows by the ids this batch keeps: a new expansion
+/// counts once, a shuffle clone counts again. Past the retained
+/// bound the batch answers the limit error before further
+/// expansions run; an unknown or empty source answers 404.
+#[allow(clippy::result_large_err)]
+async fn shared_source_expansion(
+    state: &Arc<AppState>,
+    access: &MusicAccess,
+    data: &UserStateData,
+    source: &MusicQueueSourceDto,
+    cache: &mut SourceExpansionCache,
+    retained: &mut usize,
+) -> Result<(Arc<Vec<String>>, usize), Response> {
+    let key = (source.source.clone(), source.id.clone());
+    if let Some(hit) = cache.get(&key) {
+        return Ok(hit.clone());
+    }
+    if *retained >= MAX_RETAINED_SOURCE_IDS {
+        return Err(error_response(StatusCode::BAD_REQUEST, "limit"));
+    }
+    let (ids, total) =
+        match expand_source_ids(state, access, data, &source.source, &source.id, MAX_PLAY_QUEUE_ENTRIES).await {
+            Ok(expanded) => expanded,
+            Err(response) => return Err(response),
+        };
+    if total == 0 {
+        return Err(not_found());
+    }
+    if retained.saturating_add(ids.len()) > MAX_RETAINED_SOURCE_IDS {
+        return Err(error_response(StatusCode::BAD_REQUEST, "limit"));
+    }
+    *retained += ids.len();
+    let shared = Arc::new(ids);
+    cache.insert(key, (Arc::clone(&shared), total));
+    Ok((shared, total))
+}
+
+/// The track ids one resolved source op applies: the shared
+/// expansion itself, or a shuffled clone when the op shuffles
+/// (the clone is retained second copy and counts again).
+#[allow(clippy::result_large_err)]
+fn materialize_expansion(
+    base: &Arc<Vec<String>>,
+    shuffle_seed: Option<u64>,
+    retained: &mut usize,
+) -> Result<Arc<Vec<String>>, Response> {
+    match shuffle_seed {
+        None => Ok(Arc::clone(base)),
+        Some(seed) => {
+            if retained.saturating_add(base.len()) > MAX_RETAINED_SOURCE_IDS {
+                return Err(error_response(StatusCode::BAD_REQUEST, "limit"));
+            }
+            *retained += base.len();
+            let mut ids = (**base).clone();
+            seeded_shuffle(&mut ids, seed);
+            Ok(Arc::new(ids))
+        }
+    }
 }
 
 /// Expands the source edits of one queue batch against the
@@ -2199,42 +2286,24 @@ async fn resolve_queue_source_ops(
     ops: Vec<MusicQueueOp>,
 ) -> Result<Vec<ResolvedQueueOp>, Response> {
     let mut resolved: Vec<ResolvedQueueOp> = Vec::with_capacity(ops.len());
+    let mut cache: SourceExpansionCache = HashMap::new();
+    let mut retained: usize = 0;
     for op in ops {
         match op {
             MusicQueueOp::PlaySource { source } => {
-                let (mut ids, total) =
-                    match expand_source_ids(state, access, data, &source.source, &source.id, MAX_PLAY_QUEUE_ENTRIES)
-                        .await
-                    {
-                        Ok(expanded) => expanded,
-                        Err(response) => return Err(response),
-                    };
-                if total == 0 {
-                    return Err(not_found());
-                }
+                let (base, _total) =
+                    shared_source_expansion(state, access, data, &source, &mut cache, &mut retained).await?;
                 let start = source.start_index.unwrap_or(0);
-                if start >= ids.len() {
+                if start >= base.len() {
                     return Err(bad_request("invalid_start_index"));
                 }
-                if let Some(seed) = source.shuffle_seed {
-                    seeded_shuffle(&mut ids, seed);
-                }
+                let ids = materialize_expansion(&base, source.shuffle_seed, &mut retained)?;
                 resolved.push(ResolvedQueueOp::PlaySource { track_ids: ids, start_index: start });
             }
             MusicQueueOp::AppendSource { source } => {
-                let (mut ids, total) =
-                    match expand_source_ids(state, access, data, &source.source, &source.id, MAX_PLAY_QUEUE_ENTRIES)
-                        .await
-                    {
-                        Ok(expanded) => expanded,
-                        Err(response) => return Err(response),
-                    };
-                if total == 0 {
-                    return Err(not_found());
-                }
-                if let Some(seed) = source.shuffle_seed {
-                    seeded_shuffle(&mut ids, seed);
-                }
+                let (base, _total) =
+                    shared_source_expansion(state, access, data, &source, &mut cache, &mut retained).await?;
+                let ids = materialize_expansion(&base, source.shuffle_seed, &mut retained)?;
                 resolved.push(ResolvedQueueOp::AppendSource(ids));
             }
             other => resolved.push(ResolvedQueueOp::Other(other)),
@@ -2281,6 +2350,9 @@ async fn post_queue_ops(
         Ok(body) => body,
         Err(response) => return response,
     };
+    if body.ops.len() > MAX_OPS_PER_BATCH {
+        return error_response(StatusCode::BAD_REQUEST, "limit");
+    }
     for op in &body.ops {
         match op {
             MusicQueueOp::SetCurrent { position_ms, .. } if *position_ms < 0 => {
@@ -2381,6 +2453,18 @@ async fn report_play(
         Ok(access) => access,
         Err(response) => return response,
     };
+    // Web reports pass the per-user admission bound before they
+    // can touch the shared provider queues: a submission needs a
+    // live now-playing note of the same user for the track, and
+    // every admitted report spends from the per-minute budget.
+    // A dropped report answers ok and enqueues nothing. An
+    // invisible track skips admission so the handler below keeps
+    // its not-found answer.
+    if access.view.track_visible(id)
+        && !state.subsonic_users.admit_web_play_report(&access.key, id, submission, now_ms())
+    {
+        return Json(serde_json::json!({})).into_response();
+    }
     let submission_value = if submission { "true" } else { "false" };
     let time = body.time_ms.map(|time_ms| time_ms.to_string());
     let mut pairs: Vec<(&str, &str)> = vec![("id", id), ("submission", submission_value)];
@@ -4204,6 +4288,7 @@ mod tests {
         assert_eq!(body["public"], true);
         assert_eq!(body["song_count"], 1);
         assert!(body.get("tracks").is_none(), "the ops answer carries no track list: {body}");
+        assert!(body.get("items").is_none(), "the ops answer carries no item list: {body}");
         let (_, detail) = get(&env.state, &env.alice, &format!("/api/v1/me/music/playlists/{playlist_id}")).await;
         assert_eq!(titles(detail["items"].as_array().expect("tracks")), vec!["Middle Song"]);
 
@@ -4231,6 +4316,7 @@ mod tests {
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(body["song_count"], 2);
         assert!(body.get("tracks").is_none(), "the ops answer carries no track list: {body}");
+        assert!(body.get("items").is_none(), "the ops answer carries no item list: {body}");
         let (status, _) = call_jwt(
             &env.state,
             &env.alice,
@@ -4510,6 +4596,7 @@ mod tests {
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(body["song_count"], 1);
         assert!(body.get("tracks").is_none(), "the ops answer carries no track list: {body}");
+        assert!(body.get("items").is_none(), "the ops answer carries no item list: {body}");
         let snapshot = env.state.subsonic_users.snapshot("music:alice-id").await.expect("snapshot");
         let playlist = snapshot.playlists.iter().find(|playlist| playlist.id == "pl-mine").expect("playlist");
         assert_eq!(playlist.entries, vec![ids.abbey_one.clone(), ids.other.clone()]);
@@ -5533,6 +5620,7 @@ mod tests {
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(body["public"], true);
         assert!(body.get("tracks").is_none(), "the ops answer carries no track list: {body}");
+        assert!(body.get("items").is_none(), "the ops answer carries no item list: {body}");
 
         fake.set(Ok(spotify_page(
             "Second Page",
@@ -5954,6 +6042,7 @@ mod tests {
         assert_eq!(body["song_count"], 3);
         assert_eq!(body["duration_secs"], 320);
         assert!(body.get("tracks").is_none(), "the ops answer carries no track list: {body}");
+        assert!(body.get("items").is_none(), "the ops answer carries no item list: {body}");
         assert!(body["changed_ms"].as_i64().expect("changed") > 2_000, "a landed batch stamps the change");
         assert_eq!(stored(&env).await, seeded);
 
@@ -5969,6 +6058,7 @@ mod tests {
         assert_eq!(body["song_count"], 4);
         assert_eq!(body["duration_secs"], 440);
         assert!(body.get("tracks").is_none(), "the ops answer carries no track list: {body}");
+        assert!(body.get("items").is_none(), "the ops answer carries no item list: {body}");
         let mut with_alpha = seeded.clone();
         with_alpha.push(ids.alpha.clone());
         assert_eq!(stored(&env).await, with_alpha);
@@ -6205,6 +6295,7 @@ mod tests {
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(body["song_count"], 4);
         assert!(body.get("tracks").is_none(), "the ops answer carries no track list: {body}");
+        assert!(body.get("items").is_none(), "the ops answer carries no item list: {body}");
         let snapshot = env.state.subsonic_users.snapshot("music:alice-id").await.expect("snapshot");
         let playlist = snapshot.playlists.iter().find(|playlist| playlist.id == "pl-mine").expect("playlist");
         let expected =
@@ -6839,5 +6930,170 @@ mod tests {
         assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
         let after = env.state.subsonic_users.snapshot("music:alice-id").await.expect("snapshot").playlists.len();
         assert_eq!(after, before + 1, "the failed create left no orphan playlist");
+    }
+
+    #[tokio::test]
+    async fn queue_ops_batch_over_the_op_limit_answers_limit_and_stores_nothing() {
+        let env = setup_env().await;
+        let ids = &env.ids;
+        let (_, before) = get(&env.state, &env.alice, "/api/v1/me/music/queue").await;
+        let ops: Vec<serde_json::Value> =
+            (0..65).map(|_| serde_json::json!({ "op": "append", "track_ids": [ids.alpha] })).collect();
+        let (status, body) = call_jwt(
+            &env.state,
+            &env.alice,
+            "POST",
+            "/api/v1/me/music/queue/ops",
+            Some(serde_json::json!({ "ops": ops })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(body, serde_json::json!({ "error": "limit" }));
+        let (_, after) = get(&env.state, &env.alice, "/api/v1/me/music/queue").await;
+        assert_eq!(after["total"], before["total"], "the rejected batch stored nothing");
+    }
+
+    #[tokio::test]
+    async fn queue_ops_retained_expansions_are_bounded_and_a_remove_frees_room() {
+        let env = setup_env().await;
+        let ids = &env.ids;
+        let big = ids.alpha.clone();
+        env.state
+            .subsonic_users
+            .update("music:alice-id", move |data| {
+                for (index, id) in ["pl-big-1", "pl-big-2", "pl-big-3"].iter().enumerate() {
+                    data.playlists.push(PlaylistData {
+                        id: id.to_string(),
+                        name: "Big".to_string(),
+                        comment: None,
+                        public: false,
+                        created_ms: 1_000,
+                        changed_ms: 2_000,
+                        entries: vec![big.clone(); MAX_PLAY_QUEUE_ENTRIES],
+                        source_url: None,
+                        order: 90 + index as u64,
+                        revision: 0,
+                    });
+                }
+                Ok(())
+            })
+            .await
+            .expect("seed big playlists");
+        let source_op =
+            |id: &str| serde_json::json!({ "op": "append_source", "source": { "source": "playlist", "id": id } });
+
+        // The same source twice shares one expansion: 5000 retained
+        // ids fit the bound and the second append finds no room.
+        let (status, body) = call_jwt(
+            &env.state,
+            &env.alice,
+            "POST",
+            "/api/v1/me/music/queue/ops",
+            Some(serde_json::json!({ "ops": [source_op("pl-big-1"), source_op("pl-big-1")] })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["created_entry_ids"].as_array().expect("created").len(), MAX_PLAY_QUEUE_ENTRIES);
+
+        // Three distinct 5000-id expansions retain 15000 ids and
+        // answer limit before anything applies.
+        let (status, body) = call_jwt(
+            &env.state,
+            &env.alice,
+            "POST",
+            "/api/v1/me/music/queue/ops",
+            Some(serde_json::json!({ "ops": [source_op("pl-big-1"), source_op("pl-big-2"), source_op("pl-big-3")] })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(body, serde_json::json!({ "error": "limit" }));
+        let (_, queue) = get(&env.state, &env.alice, "/api/v1/me/music/queue").await;
+        assert_eq!(queue["total"], MAX_PLAY_QUEUE_ENTRIES, "the rejected batch stored nothing");
+
+        // A clear earlier in the batch frees the room a later
+        // append source then fills.
+        let (status, body) = call_jwt(
+            &env.state,
+            &env.alice,
+            "POST",
+            "/api/v1/me/music/queue/ops",
+            Some(serde_json::json!({ "ops": [{ "op": "clear" }, source_op("pl-big-2")] })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["created_entry_ids"].as_array().expect("created").len(), MAX_PLAY_QUEUE_ENTRIES);
+    }
+
+    #[tokio::test]
+    async fn web_scrobble_without_a_now_playing_report_counts_no_play() {
+        let env = setup_env().await;
+        let ids = &env.ids;
+        let before = env.state.subsonic_users.snapshot("music:alice-id").await.expect("snapshot");
+        let recent_before = before.recent_plays.len();
+        let (status, _) = call_jwt(
+            &env.state,
+            &env.alice,
+            "POST",
+            &format!("/api/v1/me/music/scrobble/{}", ids.alpha),
+            Some(serde_json::json!({ "time_ms": 5000 })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "a dropped report still answers ok");
+        let after = env.state.subsonic_users.snapshot("music:alice-id").await.expect("snapshot");
+        assert_eq!(after.recent_plays.len(), recent_before, "no now-playing evidence, no counted play");
+        assert_eq!(
+            after.plays.get(&ids.alpha).map(|stat| stat.count),
+            before.plays.get(&ids.alpha).map(|stat| stat.count)
+        );
+
+        let (status, _) = call_jwt(
+            &env.state,
+            &env.alice,
+            "POST",
+            &format!("/api/v1/me/music/now-playing/{}", ids.alpha),
+            Some(serde_json::json!({})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, _) = call_jwt(
+            &env.state,
+            &env.alice,
+            "POST",
+            &format!("/api/v1/me/music/scrobble/{}", ids.alpha),
+            Some(serde_json::json!({ "time_ms": 6000 })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let after = env.state.subsonic_users.snapshot("music:alice-id").await.expect("snapshot");
+        assert_eq!(after.recent_plays.len(), recent_before + 1, "the evidenced scrobble counts");
+    }
+
+    #[tokio::test]
+    async fn web_reports_over_the_minute_bound_are_dropped() {
+        let env = setup_env().await;
+        let ids = &env.ids;
+        for _ in 0..60 {
+            let (status, _) = call_jwt(
+                &env.state,
+                &env.alice,
+                "POST",
+                &format!("/api/v1/me/music/now-playing/{}", ids.alpha),
+                Some(serde_json::json!({})),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK);
+        }
+        let before = env.state.subsonic_users.snapshot("music:alice-id").await.expect("snapshot");
+        let (status, _) = call_jwt(
+            &env.state,
+            &env.alice,
+            "POST",
+            &format!("/api/v1/me/music/scrobble/{}", ids.alpha),
+            Some(serde_json::json!({ "time_ms": 7000 })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "a rate-dropped report still answers ok");
+        let after = env.state.subsonic_users.snapshot("music:alice-id").await.expect("snapshot");
+        assert_eq!(after.recent_plays.len(), before.recent_plays.len(), "the 61st report in a minute counts no play");
     }
 }

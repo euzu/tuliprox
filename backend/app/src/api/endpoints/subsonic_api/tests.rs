@@ -2541,6 +2541,84 @@ async fn scrobble_now_playing_counts_and_hook() {
 }
 
 #[tokio::test]
+async fn now_playing_rows_land_before_the_connection_load_in_report_order() {
+    let dir = tempfile::TempDir::new().expect("temp dir");
+    let (state, fixture) = state_with_fixture_in(Some(dir.path()));
+    let auth = auth_query("alice", "musicpass");
+    let alpha = fixture.track_id("Alpha Song");
+    let beta = fixture.track_id("Beta Song");
+    let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+    state.subsonic_users.set_scrobble_hook(Some(Arc::new(RecordedScrobbles { events: Arc::clone(&events) })));
+    let hold = state.subsonic_users.arm_test_hold("music:alice-id", crate::api::model::TestGatePoint::Load);
+
+    let first_state = Arc::clone(&state);
+    let first_alpha = alpha.clone();
+    let first_auth = auth.clone();
+    let first = tokio::spawn(async move {
+        call(
+            &first_state,
+            Method::GET,
+            &format!("/rest/scrobble?f=json&id={first_alpha}&submission=false&c=PhoneA&{first_auth}"),
+            None,
+        )
+        .await
+    });
+    for _ in 0..1000 {
+        if hold.entered_count() >= 1 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+    }
+    assert_eq!(hold.entered_count(), 1, "the first report reached the connection load");
+    let second_state = Arc::clone(&state);
+    let second_beta = beta.clone();
+    let second_auth = auth.clone();
+    let second = tokio::spawn(async move {
+        call(
+            &second_state,
+            Method::GET,
+            &format!("/rest/scrobble?f=json&id={second_beta}&submission=false&c=PhoneB&{second_auth}"),
+            None,
+        )
+        .await
+    });
+    for _ in 0..1000 {
+        if hold.entered_count() >= 2 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+    }
+    assert_eq!(hold.entered_count(), 2, "the second report reached the connection load");
+
+    // Both reports parked on the load, yet their rows already
+    // landed in arrival order.
+    let rows: Vec<String> =
+        state.subsonic_users.now_playing_entries().iter().map(|entry| entry.track_id.clone()).collect();
+    assert_eq!(rows, vec![alpha.clone(), beta.clone()], "rows landed before the load await, in order");
+
+    hold.release();
+    let (first_status, first_body) = tokio::time::timeout(std::time::Duration::from_secs(10), first)
+        .await
+        .expect("first report finishes")
+        .expect("first task");
+    assert_eq!(first_status, StatusCode::OK, "{first_body}");
+    let (second_status, second_body) = tokio::time::timeout(std::time::Duration::from_secs(10), second)
+        .await
+        .expect("second report finishes")
+        .expect("second task");
+    assert_eq!(second_status, StatusCode::OK, "{second_body}");
+
+    let recorded = events.lock().expect("hook lock").clone();
+    assert_eq!(recorded.len(), 2, "both reports fire after the load");
+    assert!(recorded.iter().all(|event| !event.submission));
+    let mut fired: Vec<String> = recorded.iter().map(|event| event.track_id.clone()).collect();
+    fired.sort();
+    let mut expected = vec![alpha, beta];
+    expected.sort();
+    assert_eq!(fired, expected);
+}
+
+#[tokio::test]
 async fn scrobble_submission_appends_recent_plays_and_now_playing_does_not() {
     let dir = tempfile::TempDir::new().expect("temp dir");
     let (state, fixture) = state_with_fixture_in(Some(dir.path()));
