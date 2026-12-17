@@ -540,6 +540,38 @@ fn history_stack_only_back_keeps_forward_details_with_their_prefix() {
 }
 
 #[test]
+fn history_first_detail_after_retired_back_is_left_by_one_back() {
+    // Album A, Artists (root 2), Artist B, Genres (root 4), browser
+    // Back onto the retired root 2, open Genre C. The tab shell
+    // restamps the entry below C with the active root, so one Back
+    // from C arrives at that root and restores Genres.
+    let mut bookkeeper = HistoryBookkeeper::new();
+    let albums = RouteEntry::section(MusicSection::Albums);
+    let artists = RouteEntry::section(MusicSection::Artists);
+    let genres = RouteEntry::section(MusicSection::Genres);
+    let album = RouteEntry::detail(MusicRoute::Album("al-a".to_string()), "A".to_string());
+    let artist = RouteEntry::detail(MusicRoute::Artist("ar-b".to_string()), "B".to_string());
+    let genre = RouteEntry::detail(MusicRoute::Genre("Jazz".to_string()), "C".to_string());
+
+    bookkeeper.on_detail_opened(1, 2, &[albums, album]);
+    let artists_root = bookkeeper.reset(std::slice::from_ref(&artists));
+    bookkeeper.on_detail_opened(1, 2, &[artists, artist]);
+    let genres_root = bookkeeper.reset(std::slice::from_ref(&genres));
+    assert_eq!(bookkeeper.on_popstate(Some(artists_root), std::slice::from_ref(&genres)), None);
+    assert!(bookkeeper.at_root(), "a retired arrival leaves no pushed entry");
+    assert_eq!(bookkeeper.root_id(), genres_root, "the entry below the next detail gets the active root");
+
+    let genre_stack = vec![genres.clone(), genre];
+    let opened = bookkeeper.on_detail_opened(1, 2, &genre_stack).expect("detail push");
+    assert_eq!(
+        bookkeeper.on_popstate(Some(bookkeeper.root_id()), &genre_stack),
+        Some(vec![genres]),
+        "one Back from the detail restores the active root"
+    );
+    assert_eq!(bookkeeper.on_popstate(Some(opened), &[]), Some(genre_stack));
+}
+
+#[test]
 fn history_new_push_after_back_drops_the_forward_branch() {
     let mut bookkeeper = HistoryBookkeeper::new();
     let section = RouteEntry::section(MusicSection::Albums);

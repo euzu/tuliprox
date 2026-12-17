@@ -24,39 +24,67 @@ use yew::prelude::*;
 /// entry on Back and Forward alike.
 const HISTORY_STATE_KEY: &str = "tuliproxMusicHistoryId";
 
+/// The history state key that carries the mount token. Browser
+/// history outlives a reload or a sign-out, and a new mount
+/// counts its ids from the start again, so an entry from an
+/// earlier mount must never match.
+const HISTORY_MOUNT_KEY: &str = "tuliproxMusicMount";
+
+fn music_history_state(mount: u64, history_id: u64) -> JsValue {
+    let state = js_sys::Object::new();
+    let _ = js_sys::Reflect::set(&state, &JsValue::from(HISTORY_STATE_KEY), &JsValue::from(history_id as f64));
+    let _ = js_sys::Reflect::set(&state, &JsValue::from(HISTORY_MOUNT_KEY), &JsValue::from(mount as f64));
+    state.into()
+}
+
 /// Pushes one history entry for a detail page, stamped with
 /// the id of the stack at push time. The URL stays untouched
 /// (no hash change).
-fn push_music_history_entry(history_id: u64) {
+fn push_music_history_entry(mount: u64, history_id: u64) {
     if let Some(win) = window() {
         if let Ok(history) = win.history() {
-            let state = js_sys::Object::new();
-            let _ = js_sys::Reflect::set(&state, &JsValue::from(HISTORY_STATE_KEY), &JsValue::from(history_id as f64));
-            let _ = history.push_state_with_url(&state.into(), "", None);
+            let _ = history.push_state_with_url(&music_history_state(mount, history_id), "", None);
         }
     }
 }
 
-/// Restamps the current browser entry with the root id a reset
-/// allocated for the new root there. The next detail
-/// push then lands above a root entry, so one Back restores the
-/// reset root and Forward still restores the detail.
-fn replace_music_history_entry(history_id: u64) {
+/// Restamps the current browser entry with a root id: after a
+/// reset allocated a new root there, and before the first detail
+/// push above a root, so one Back from that detail lands on an
+/// entry carrying the active root.
+fn replace_music_history_entry(mount: u64, history_id: u64) {
     if let Some(win) = window() {
         if let Ok(history) = win.history() {
-            let state = js_sys::Object::new();
-            let _ = js_sys::Reflect::set(&state, &JsValue::from(HISTORY_STATE_KEY), &JsValue::from(history_id as f64));
-            let _ = history.replace_state_with_url(&state.into(), "", None);
+            let _ = history.replace_state_with_url(&music_history_state(mount, history_id), "", None);
         }
     }
 }
+
+/// Publishes one detail opening: restamps the root entry below a
+/// first detail, then pushes the detail entry.
+fn publish_detail_opening(mount: u64, opened: Option<DetailOpening>) {
+    let Some(opened) = opened else { return };
+    if let Some(root_id) = opened.restamp_root {
+        replace_music_history_entry(mount, root_id);
+    }
+    push_music_history_entry(mount, opened.history_id);
+}
+
+/// A fresh token per music tab mount, kept within the integer
+/// range a JS number holds exactly.
+fn new_mount_token() -> u64 { (js_sys::Math::random() * 9_007_199_254_740_991.0) as u64 }
 
 /// Reads the music stack id a popstate arrival carries, or
-/// none when the destination entry is no music entry.
-fn history_destination(event: &web_sys::Event) -> Option<u64> {
+/// none when the destination entry is no music entry of this
+/// mount.
+fn history_destination(event: &web_sys::Event, mount: u64) -> Option<u64> {
     let object: &JsValue = event.as_ref();
     let state = js_sys::Reflect::get(object, &JsValue::from("state")).ok()?;
     if state.is_null() || state.is_undefined() {
+        return None;
+    }
+    let entry_mount = js_sys::Reflect::get(&state, &JsValue::from(HISTORY_MOUNT_KEY)).ok()?.as_f64()?;
+    if entry_mount != mount as f64 {
         return None;
     }
     let value = js_sys::Reflect::get(&state, &JsValue::from(HISTORY_STATE_KEY)).ok()?;
@@ -77,20 +105,33 @@ struct NavState {
     stack: RouteStack,
     history: HistoryBookkeeper,
     version: u64,
+    mount: u64,
 }
 
 impl Default for NavState {
-    fn default() -> Self { Self { stack: RouteStack::default(), history: HistoryBookkeeper::new(), version: 0 } }
+    fn default() -> Self {
+        Self { stack: RouteStack::default(), history: HistoryBookkeeper::new(), version: 0, mount: new_mount_token() }
+    }
+}
+
+/// The history writes one detail opening needs.
+struct DetailOpening {
+    restamp_root: Option<u64>,
+    history_id: u64,
 }
 
 /// Opens one detail entry on both live stacks in place and
-/// reports the id to stamp on the history entry when one must
-/// be pushed. No stack or bookkeeper clone crosses the update.
-fn open_in_place(state: &mut NavState, entry: RouteEntry) -> Option<u64> {
+/// reports the history writes for it when one must be pushed.
+/// A first detail above a root also restamps the root entry.
+/// No stack or bookkeeper clone crosses the update.
+fn open_in_place(state: &mut NavState, entry: RouteEntry) -> Option<DetailOpening> {
+    let at_root = state.history.at_root();
+    let root_id = state.history.root_id();
     let before = state.stack.depth();
     state.stack.open(entry);
     let after = state.stack.depth();
-    state.history.on_detail_opened(before, after, state.stack.entries())
+    let history_id = state.history.on_detail_opened(before, after, state.stack.entries())?;
+    Some(DetailOpening { restamp_root: at_root.then_some(root_id), history_id })
 }
 
 /// Runs one navigation update in the shared cell, bumps its
@@ -144,7 +185,7 @@ pub fn MusicTab() -> Html {
                 let entries = state.stack.entries().to_vec();
                 state.history.reset(&entries)
             });
-            replace_music_history_entry(root_id);
+            replace_music_history_entry(nav_state.borrow().mount, root_id);
         })
     };
 
@@ -153,10 +194,9 @@ pub fn MusicTab() -> Html {
         let nav_tick = nav_tick.clone();
         Callback::from(move |(id, name): (String, String)| {
             let entry = RouteEntry::detail(route(id), name);
-            let pushed = with_nav(&nav_state, &nav_tick, move |state| open_in_place(state, entry));
-            if let Some(history_id) = pushed {
-                push_music_history_entry(history_id);
-            }
+            let (mount, opened) =
+                with_nav(&nav_state, &nav_tick, move |state| (state.mount, open_in_place(state, entry)));
+            publish_detail_opening(mount, opened);
         })
     };
     let open_album = make_open(MusicRoute::Album);
@@ -167,10 +207,9 @@ pub fn MusicTab() -> Html {
         let nav_tick = nav_tick.clone();
         Callback::from(move |name: String| {
             let entry = RouteEntry::detail(MusicRoute::Genre(name.clone()), name);
-            let pushed = with_nav(&nav_state, &nav_tick, move |state| open_in_place(state, entry));
-            if let Some(history_id) = pushed {
-                push_music_history_entry(history_id);
-            }
+            let (mount, opened) =
+                with_nav(&nav_state, &nav_tick, move |state| (state.mount, open_in_place(state, entry)));
+            publish_detail_opening(mount, opened);
         })
     };
 
@@ -179,10 +218,9 @@ pub fn MusicTab() -> Html {
         let nav_tick = nav_tick.clone();
         Callback::from(move |playlist: MusicPlaylistDto| {
             let entry = RouteEntry::detail(MusicRoute::Playlist(playlist.id.clone()), playlist.name.clone());
-            let pushed = with_nav(&nav_state, &nav_tick, move |state| open_in_place(state, entry));
-            if let Some(history_id) = pushed {
-                push_music_history_entry(history_id);
-            }
+            let (mount, opened) =
+                with_nav(&nav_state, &nav_tick, move |state| (state.mount, open_in_place(state, entry)));
+            publish_detail_opening(mount, opened);
         })
     };
 
@@ -203,7 +241,8 @@ pub fn MusicTab() -> Html {
             let nav_state = nav_state.clone();
             let nav_tick = nav_tick.clone();
             let closure = Closure::<dyn FnMut(web_sys::Event)>::wrap(Box::new(move |event: web_sys::Event| {
-                let destination = history_destination(&event);
+                let mount = nav_state.borrow().mount;
+                let destination = history_destination(&event, mount);
                 with_nav(&nav_state, &nav_tick, move |state| {
                     if let Some(entries) = state.history.on_popstate(destination, state.stack.entries()) {
                         state.stack.restore(entries);
@@ -274,7 +313,7 @@ pub fn MusicTab() -> Html {
                 }
             });
             if let Some(root_id) = root_id {
-                replace_music_history_entry(root_id);
+                replace_music_history_entry(nav_state.borrow().mount, root_id);
             }
         })
     };
@@ -288,7 +327,7 @@ pub fn MusicTab() -> Html {
                 let entries = state.stack.entries().to_vec();
                 state.history.reset(&entries)
             });
-            replace_music_history_entry(root_id);
+            replace_music_history_entry(nav_state.borrow().mount, root_id);
         })
     };
 
@@ -360,7 +399,7 @@ pub fn MusicTab() -> Html {
                         }
                     });
                     if let Some(root_id) = reset_root {
-                        replace_music_history_entry(root_id);
+                        replace_music_history_entry(nav_state.borrow().mount, root_id);
                     }
                 })
             };
