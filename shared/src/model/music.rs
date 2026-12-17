@@ -476,10 +476,10 @@ pub struct MusicScrobbleRequestDto {
 }
 
 /// Answer of the scrobble route: `recorded` tells a stored play
-/// from a dropped report. A dropped submission (an expired or
-/// evicted playback attempt, or a spent per-minute budget)
-/// stores and forwards nothing, so the caller may refresh its
-/// evidence and retry it without repeating a recorded play.
+/// from a submission that stored nothing. Unrecorded also covers
+/// a concurrent duplicate whose first submission is still
+/// recording, so the caller may refresh its evidence and retry
+/// it without repeating a recorded play.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct MusicScrobbleResponseDto {
     #[serde(default)]
@@ -492,6 +492,14 @@ pub struct MusicScrobbleResponseDto {
 pub struct MusicNowPlayingResponseDto {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub playback_id: Option<String>,
+}
+
+/// Body of the playback refresh route: renews the evidence of
+/// one named playback attempt without publishing now playing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MusicPlaybackRefreshRequestDto {
+    pub playback_id: String,
+    pub track_id: String,
 }
 
 /// Import body of `POST /import/spotify`: a pasted Spotify playlist

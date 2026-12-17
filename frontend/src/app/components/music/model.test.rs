@@ -885,6 +885,28 @@ fn a_failed_list_restart_retries_from_zero_and_blocks_paging_until_it_succeeds()
     assert_eq!(failed_restart_retry_offset(false, 0), 0);
     assert!(paging_blocked_by_failed_restart(true), "automatic paging waits behind the failed restart");
     assert!(!paging_blocked_by_failed_restart(false), "ordinary paging is not blocked");
+    assert!(
+        failed_page_keeps_restart_pending(true, 0),
+        "a repeated offset-zero failure keeps the restart pending for the next retry"
+    );
+    assert!(failed_page_keeps_restart_pending(false, 0), "a failed first load retries from zero");
+    assert!(failed_page_keeps_restart_pending(true, 100), "any failure keeps a pending restart pending");
+    assert!(!failed_page_keeps_restart_pending(false, 100), "an ordinary later page failure stays ordinary");
+}
+
+#[test]
+fn an_artist_pages_albums_while_its_top_restart_is_pending() {
+    assert_eq!(
+        artist_next_page(200, 230, 100, 230, true),
+        Some((200, 100, false)),
+        "albums advance at their own offset without touching the stale top list"
+    );
+    assert_eq!(artist_next_page(200, 230, 230, 230, true), None, "no albums remain and top paging waits");
+    assert_eq!(artist_next_page(100, 230, 100, 230, false), Some((100, 100, true)), "both lists page together");
+    assert_eq!(artist_next_page(230, 230, 100, 230, false), Some((230, 100, true)), "albums page past the top end");
+    assert_eq!(artist_next_page(100, 230, 230, 230, false), Some((100, 230, true)), "top tracks page past albums");
+    assert_eq!(artist_next_page(230, 230, 230, 230, false), None, "nothing remains anywhere");
+    assert_eq!(artist_next_page(0, 0, 0, 0, true), None, "an empty artist loads nothing");
 }
 
 #[test]

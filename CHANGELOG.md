@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+- **Scrobble retries dedup on the recorded play, evidence refresh never publishes now playing, and a
+  missing state database rewrites in full.** The Web playback id lands with the recorded play, so a
+  resubmission naming it answers `{ "recorded": true }` without counting again - also after the live
+  evidence expired, was evicted, or the server restarted, for as long as the play sits in the bounded
+  history; `{ "recorded": false }` now reads as "this submission stored nothing", since a concurrent
+  submission may still record the play. `POST /api/v1/me/music/playback/refresh` renews one attempt's
+  evidence for retained retries without publishing now playing, a live playback id stays bound to its
+  track, and a dropped submission handler releases its claim so the retry can count. Flushes hold the
+  per-user write gate until the dispatched blocking write returns and rewrite the complete state when a
+  previously persisted database is missing instead of losing every unnamed record. The per-user
+  scrobbling control shows whenever music is usable (Web or REST), account-state Io failures answer
+  `500 internal_error` on the Web routes, and a Spotify import with an unknown destination id answers
+  `import_destination_mismatch` with or without a sent revision.
+
 - **Web scrobble retries cannot count twice, Spotify saves bind to the destination they first saw, and
   playlist pages count only the playlists they can still serve.** A Web playback attempt is consumed by its
   first recorded play and stays in the bounded per-user map until it expires: resubmitting its playback id
@@ -28,8 +42,8 @@
 
 - **Scrobble answers say whether the play landed, queue conflicts carry the position version, Spotify
   re-imports respect intervening playlist edits, and playlist listings summarize only the page.** The Web
-  scrobble route answers `{ "recorded": true }` for a stored play and `{ "recorded": false }` for a dropped
-  submission, so the player retries a confirmed drop without repeating a recorded one. Queue conflict
+  scrobble route answers `{ "recorded": true }` for a stored play and `{ "recorded": false }` for a
+  submission that stored nothing, so the player retries it without repeating a recorded play. Queue conflict
   answers carry the stored `position_version`, so a tab that outlived a restart adopts the server version
   instead of failing every later write. A Spotify re-import can send the destination playlist revision read
   before fetching and answers `409 playlist_superseded` when the playlist changed meanwhile; when the

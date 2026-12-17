@@ -201,6 +201,15 @@ pub fn import_save_destination_revision(bound: Option<Option<u64>>, live: Option
     }
 }
 
+/// Whether an import error retires the preview it was saved
+/// from: a save the server superseded proves the destination
+/// moved after the preview bound it, so the preview is stale
+/// evidence. The dialog drops it and offers a destination
+/// reload; a fresh preview must bind the reloaded revision
+/// before Save can send again. Any other error keeps the
+/// preview bound.
+pub fn import_save_superseded(code: &str, save: bool) -> bool { save && code == "playlist_superseded" }
+
 /// The meter values of a preview result: the found count against
 /// the total, with the total lifted to one so an empty source
 /// still renders a zero meter.
@@ -244,11 +253,27 @@ pub fn SpotifyImportDialog(props: &SpotifyImportDialogProps) -> Html {
     // The destination revision the preview bound when it
     // fetched; the outer option is the binding itself.
     let preview_revision = use_state(|| None::<Option<u64>>);
+    // The live destination revision a preview binds: the prop
+    // at open, replaced by a reload after a superseded save.
+    // The playlist page behind the dialog may stay stale, so
+    // the dialog reloads the destination itself instead of
+    // re-previewing against the same stale prop forever.
+    let live_destination_revision = use_state(|| props.destination_revision);
     let error = use_state(|| None::<MusicImportError>);
     let countdown = use_state(|| 0u64);
     let hide_name = props.hide_name;
     let destination_playlist_id = props.destination_playlist_id.clone();
-    let destination_revision = props.destination_revision;
+
+    {
+        let live_destination_revision = live_destination_revision.clone();
+        let preview_revision = preview_revision.clone();
+        use_effect_with(props.destination_revision, move |revision| {
+            if (*preview_revision).is_none() {
+                live_destination_revision.set(*revision);
+            }
+            || ()
+        });
+    }
 
     {
         let countdown = countdown.clone();
@@ -287,6 +312,7 @@ pub fn SpotifyImportDialog(props: &SpotifyImportDialogProps) -> Html {
         let on_saved = props.on_saved.clone();
         let close = close.clone();
         let destination_playlist_id = destination_playlist_id.clone();
+        let live_destination_revision = live_destination_revision.clone();
         Rc::new(move |save: bool| {
             if *busy || *countdown > 0 {
                 return;
@@ -332,14 +358,16 @@ pub fn SpotifyImportDialog(props: &SpotifyImportDialogProps) -> Html {
             let destination_playlist_id = destination_playlist_id.clone();
             let previewed_link = link_text.clone();
             // A save sends the revision its preview bound, never
-            // the live prop: paging may have refreshed the
+            // the live revision: paging may have refreshed the
             // playlist while the dialog stayed open, and the
             // refreshed revision must not overwrite the edit it
-            // followed. A preview binds the live revision now.
+            // followed. A preview binds the live revision now,
+            // which a destination reload supplies after a
+            // superseded save retired the old preview.
             let request_revision = if save {
-                import_save_destination_revision(*preview_revision, destination_revision)
+                import_save_destination_revision(*preview_revision, *live_destination_revision)
             } else {
-                destination_revision
+                *live_destination_revision
             };
             spawn_local(async move {
                 let body = MusicSpotifyImportRequestDto {
@@ -381,7 +409,13 @@ pub fn SpotifyImportDialog(props: &SpotifyImportDialogProps) -> Html {
                     }
                     Err(err) => {
                         busy.set(false);
-                        if !save {
+                        // A superseded save retires its preview:
+                        // the destination moved, so Save stays
+                        // disabled until a reload and a fresh
+                        // preview bind the new revision.
+                        let superseded =
+                            matches!(&err, MusicImportError::Api { code, .. } if import_save_superseded(code, save));
+                        if !save || superseded {
                             preview.set(None);
                             preview_link.set(None);
                             preview_revision.set(None);
@@ -406,6 +440,39 @@ pub fn SpotifyImportDialog(props: &SpotifyImportDialogProps) -> Html {
     let run_save = {
         let start_import = start_import.clone();
         Callback::from(move |_: String| start_import(true))
+    };
+
+    // Reloads the destination playlist after a superseded save:
+    // the fresh revision becomes the live one the next preview
+    // binds. The retired preview stays retired, so Save needs
+    // that fresh preview first; the old preview is never
+    // retried against the newer revision.
+    let reload_destination = {
+        let service = Rc::clone(&services.music);
+        let busy = busy.clone();
+        let error = error.clone();
+        let live_destination_revision = live_destination_revision.clone();
+        let destination_playlist_id = destination_playlist_id.clone();
+        Callback::from(move |_: String| {
+            let Some(destination_id) = destination_playlist_id.clone() else {
+                return;
+            };
+            if *busy {
+                return;
+            }
+            busy.set(true);
+            let service = service.clone();
+            let busy = busy.clone();
+            let error = error.clone();
+            let live_destination_revision = live_destination_revision.clone();
+            spawn_local(async move {
+                if let Ok(Some(detail)) = service.get_playlist(&destination_id, 0, 1).await {
+                    live_destination_revision.set(Some(detail.playlist.revision));
+                    error.set(None);
+                }
+                busy.set(false);
+            });
+        })
     };
 
     let on_link_keydown = {
@@ -571,6 +638,8 @@ pub fn SpotifyImportDialog(props: &SpotifyImportDialogProps) -> Html {
     let preview_disabled = *busy || *countdown > 0 || link_check != SpotifyLinkCheck::Valid;
     let save_disabled =
         *busy || *countdown > 0 || preview.is_none() || import_preview_stale((*preview_link).as_deref(), &link_text);
+    let superseded_error = destination_playlist_id.is_some()
+        && matches!(&*error, Some(MusicImportError::Api { code, .. }) if code == "playlist_superseded");
 
     if !*is_open {
         return html! {};
@@ -617,6 +686,16 @@ pub fn SpotifyImportDialog(props: &SpotifyImportDialogProps) -> Html {
                         disabled={preview_disabled}
                         onclick={run_preview}
                     />
+                    if superseded_error {
+                        <TextButton
+                            name="music-import-reload-destination"
+                            icon="Refresh"
+                            class="secondary"
+                            title={translate.t("LABEL.MUSIC_IMPORT_RELOAD_DESTINATION")}
+                            disabled={*busy}
+                            onclick={reload_destination}
+                        />
+                    }
                     if *countdown > 0 {
                         <span class="tp__music-tab__import-countdown" role="status" aria-live="polite">
                             { translate.t("LABEL.MUSIC_IMPORT_ERROR_RATE_LIMITED").replace("{wait}", &format_countdown(*countdown)) }
@@ -800,6 +879,30 @@ mod tests {
             "without a preview binding the live revision applies"
         );
         assert_eq!(import_save_destination_revision(None, None), None);
+    }
+
+    #[test]
+    fn only_a_superseded_save_retires_its_preview() {
+        assert!(import_save_superseded("playlist_superseded", true), "a superseded save retires the preview");
+        assert!(!import_save_superseded("playlist_superseded", false), "a preview answer keeps its binding");
+        assert!(!import_save_superseded("rate_limited", true), "a rate limit keeps the bound preview");
+        assert!(!import_save_superseded("upstream", true), "a transport failure keeps the bound preview");
+        assert!(!import_save_superseded("", true));
+        // The recovery flow the dialog runs: the retired preview
+        // sends no link, the reload supplies the live revision,
+        // and only a fresh preview (bound None until it lands)
+        // lets a later save send that reloaded revision.
+        assert_eq!(import_save_link(None, "https://open.spotify.com/playlist/x"), None);
+        assert_eq!(
+            import_save_destination_revision(None, Some(11)),
+            Some(11),
+            "after the reload the next preview binds the fresh revision"
+        );
+        assert_eq!(
+            import_save_destination_revision(Some(Some(11)), Some(12)),
+            Some(11),
+            "the fresh preview then binds its own revision against later edits"
+        );
     }
 
     #[test]

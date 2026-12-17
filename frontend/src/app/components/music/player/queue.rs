@@ -136,6 +136,7 @@ pub struct RestoreGuard {
     done: bool,
     failures: u32,
     sequence_revision: Option<u64>,
+    retry_armed: bool,
 }
 
 impl RestoreGuard {
@@ -165,12 +166,30 @@ impl RestoreGuard {
     #[must_use]
     pub fn in_flight(&self) -> bool { self.in_flight.is_some() }
 
+    /// Marks the delayed retry timer of this sequence as armed.
+    /// The writer waits behind it only while this is set: the
+    /// timer callback clears it before the next attempt starts,
+    /// and giving up or cancelling clears it too, so a fired
+    /// timer can never strand the writer read forever.
+    pub fn arm_retry(&mut self) { self.retry_armed = true; }
+
+    /// Whether the delayed retry timer is still pending.
+    #[must_use]
+    pub fn retry_armed(&self) -> bool { self.retry_armed }
+
+    /// Clears the armed retry because its timer fired. The
+    /// caller drops the timer slot and starts the next attempt
+    /// right after, so the writer read stays unblocked while
+    /// that attempt runs.
+    pub fn retry_fired(&mut self) { self.retry_armed = false; }
+
     /// Settles the guard after a successful answer.
     pub fn succeed(&mut self, generation: u64) -> bool {
         if self.in_flight == Some(generation) {
             self.in_flight = None;
             self.done = true;
             self.sequence_revision = None;
+            self.retry_armed = false;
             true
         } else {
             false
@@ -190,6 +209,7 @@ impl RestoreGuard {
         if self.failures >= MAX_RESTORE_FAILURES {
             self.done = true;
             self.sequence_revision = None;
+            self.retry_armed = false;
             false
         } else {
             true
@@ -207,6 +227,7 @@ impl RestoreGuard {
         self.in_flight = None;
         self.done = true;
         self.sequence_revision = None;
+        self.retry_armed = false;
         true
     }
 
@@ -219,6 +240,7 @@ impl RestoreGuard {
         self.in_flight = None;
         self.done = true;
         self.sequence_revision = None;
+        self.retry_armed = false;
         true
     }
 
@@ -239,6 +261,17 @@ impl RestoreGuard {
 pub struct PositionSave {
     pub local_key: u64,
     pub position_ms: i64,
+}
+
+/// Whether a queued position save still belongs to the current
+/// entry. A save scheduled for an entry that is no longer
+/// current must never send: the position write names its entry
+/// as current on the server, so a stale save would undo a newer
+/// selection behind the client that made it. Existence of the
+/// entry alone is not enough.
+#[must_use]
+pub fn position_save_is_current(save_local_key: u64, current_local_key: Option<u64>) -> bool {
+    current_local_key == Some(save_local_key)
 }
 
 /// The latest position save waiting for its debounced server
@@ -1048,6 +1081,15 @@ impl MusicQueue {
     /// outside the page leave, and no row stays past the
     /// server total. Keys follow server entry ids only.
     pub fn replace_window(&mut self, page: &MusicQueuePageDto) {
+        // A page older than the acknowledged position version was
+        // captured before that acknowledgement landed: its current
+        // entry predates the acknowledged selection, so adopting
+        // it would pair the newer held version with the older
+        // entry and persist the rollback on the next save. Such a
+        // page keeps the acknowledged current while its rows hold
+        // it. Only a conflict recovery (versions cleared first)
+        // holds no acknowledged version and adopts any page.
+        let page_older = self.server_position_version.is_some_and(|held| page.position_version < held);
         self.server_revision = Some(page.revision);
         // Ordinary replacement reads reconcile monotonically: a
         // page captured before a position write acknowledged must
@@ -1072,13 +1114,15 @@ impl MusicQueue {
                 self.resolved_ids.insert(entry.local_key, entry.entry_id);
             }
         }
-        self.current_local_key = page
-            .current_entry_id
-            .and_then(|entry_id| {
-                self.entries.iter().find(|entry| entry.entry_id == entry_id).map(|entry| entry.local_key)
-            })
-            .or_else(|| previous_current.filter(|key| self.entries.iter().any(|entry| entry.local_key == *key)))
-            .or_else(|| self.entries.first().map(|entry| entry.local_key));
+        let page_current = page.current_entry_id.and_then(|entry_id| {
+            self.entries.iter().find(|entry| entry.entry_id == entry_id).map(|entry| entry.local_key)
+        });
+        let kept_current = previous_current.filter(|key| self.entries.iter().any(|entry| entry.local_key == *key));
+        self.current_local_key = if page_older {
+            kept_current.or(page_current).or_else(|| self.entries.first().map(|entry| entry.local_key))
+        } else {
+            page_current.or(kept_current).or_else(|| self.entries.first().map(|entry| entry.local_key))
+        };
         if self.entries.is_empty() {
             self.current_local_key = None;
         }
@@ -1173,6 +1217,10 @@ impl MusicQueue {
             self.window_offset = page_start;
         }
         self.entries.extend(tail);
+        // Same version fence as the replacing read: an older page
+        // names a current from before the acknowledged selection,
+        // so it joins rows and total only, never the current.
+        let page_older = self.server_position_version.is_some_and(|held| page.position_version < held);
         self.reconcile_position_version(page.position_version);
         self.total = page.total;
         for (local_key, entry_id) in page_keys {
@@ -1181,12 +1229,14 @@ impl MusicQueue {
             }
         }
         if self.current_local_key.is_none_or(|key| !self.entries.iter().any(|entry| entry.local_key == key)) {
-            self.current_local_key = page
-                .current_entry_id
-                .and_then(|entry_id| {
+            let page_current = if page_older {
+                None
+            } else {
+                page.current_entry_id.and_then(|entry_id| {
                     self.entries.iter().find(|entry| entry.entry_id == entry_id).map(|entry| entry.local_key)
                 })
-                .or_else(|| self.entries.first().map(|entry| entry.local_key));
+            };
+            self.current_local_key = page_current.or_else(|| self.entries.first().map(|entry| entry.local_key));
         }
         if self.entries.is_empty() {
             self.current_local_key = None;
@@ -2059,6 +2109,42 @@ mod tests {
     }
 
     #[test]
+    fn restore_guard_retry_arm_clears_when_the_timer_fires_or_the_sequence_gives_up() {
+        let mut guard = RestoreGuard::new();
+        assert!(!guard.retry_armed(), "no retry is armed before the first failure");
+        assert_eq!(guard.begin(7), Some(1));
+        assert!(guard.fail(1), "the first failure may retry");
+        guard.arm_retry();
+        assert!(guard.retry_armed(), "the armed retry blocks the writer read");
+        guard.retry_fired();
+        assert!(!guard.retry_armed(), "a fired timer clears the slot before the next attempt starts");
+        assert_eq!(guard.begin(7), Some(2));
+        assert!(guard.fail(2), "the second failure may retry");
+        guard.arm_retry();
+        assert!(guard.retry_armed());
+        guard.retry_fired();
+        assert_eq!(guard.begin(7), Some(3));
+        assert!(!guard.fail(3), "the third failure gives up");
+        assert!(!guard.retry_armed(), "giving up leaves no armed retry behind");
+        assert!(guard.is_done());
+
+        let mut cancelled = RestoreGuard::new();
+        assert_eq!(cancelled.begin(7), Some(1));
+        assert!(cancelled.fail(1));
+        cancelled.arm_retry();
+        assert!(cancelled.retry_armed());
+        assert!(cancelled.cancel_sequence(), "a local edit cancels the armed sequence");
+        assert!(!cancelled.retry_armed(), "cancelling clears the armed retry");
+    }
+
+    #[test]
+    fn a_position_save_sends_only_for_the_still_current_entry() {
+        assert!(position_save_is_current(7, Some(7)), "the scheduled entry is still current");
+        assert!(!position_save_is_current(7, Some(9)), "a newer selection makes the save stale");
+        assert!(!position_save_is_current(7, None), "no current entry sends nothing");
+    }
+
+    #[test]
     fn restore_sequence_keeps_the_first_revision_across_retries() {
         let mut guard = RestoreGuard::new();
         assert_eq!(guard.sequence_revision(), None, "no sequence before the first attempt");
@@ -2395,6 +2481,41 @@ mod tests {
         assert_eq!(queue.server_position_version(), Some(7), "an extending page never lowers it either");
         queue.set_position_version(6);
         assert_eq!(queue.server_position_version(), Some(7), "a stale setter call never lowers it");
+    }
+
+    #[test]
+    fn an_older_replacing_page_keeps_the_acknowledged_current_entry() {
+        let mut queue = MusicQueue::restore_window(&page_of(0, &[(1, "a"), (2, "b"), (3, "c")], 3, 1, Some(1)));
+        assert_eq!(queue.current_entry_id(), Some(1));
+        assert!(queue.select_entry_id(2), "the acknowledged selection moves to entry 2");
+        queue.set_position_version(7);
+        // A page captured before that acknowledgement still names
+        // entry 1 current: adopting it would pair the held newer
+        // version with the older entry and persist the rollback.
+        let mut stale = page_of(0, &[(1, "a"), (2, "b"), (3, "c")], 3, 1, Some(1));
+        stale.position_version = 3;
+        queue.replace_window(&stale);
+        assert_eq!(queue.server_position_version(), Some(7), "the acknowledged version stays held");
+        assert_eq!(
+            queue.current_entry_id(),
+            Some(2),
+            "the older page keeps the acknowledged selection while its rows hold it"
+        );
+        // A newer page is the server truth again and moves the
+        // current entry with its version.
+        let mut newer = page_of(0, &[(1, "a"), (2, "b"), (3, "c")], 3, 1, Some(3));
+        newer.position_version = 8;
+        queue.replace_window(&newer);
+        assert_eq!(queue.current_entry_id(), Some(3), "a newer page adopts its current entry");
+        assert_eq!(queue.server_position_version(), Some(8));
+        // After a conflict cleared the versions, even a lower
+        // recovery page adopts its current entry again.
+        queue.clear_server_versions();
+        let mut recovered = page_of(0, &[(1, "a"), (2, "b"), (3, "c")], 3, 1, Some(1));
+        recovered.position_version = 2;
+        queue.replace_window(&recovered);
+        assert_eq!(queue.current_entry_id(), Some(1), "conflict recovery adopts the lower page current and version");
+        assert_eq!(queue.server_position_version(), Some(2));
     }
 
     #[test]

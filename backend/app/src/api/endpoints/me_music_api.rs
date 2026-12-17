@@ -38,8 +38,8 @@ use crate::{
                 embed_url, parse_embed_page, parse_spotify_link, EmbedFetchError, HttpEmbedFetcher, ParseError,
                 SpotifyEmbedFetcher, SpotifyTrack,
             },
-            seeded_shuffle, AppState, MusicView, PlaylistData, QueueData, UserStateData, UserStateError,
-            WebPlayAdmission, MAX_PLAYLIST_ENTRIES, MAX_PLAY_QUEUE_ENTRIES,
+            seeded_shuffle, web_playback_id, AppState, MusicView, PlaylistData, QueueData, SubsonicUserState,
+            UserStateData, UserStateError, WebPlayAdmission, MAX_PLAYLIST_ENTRIES, MAX_PLAY_QUEUE_ENTRIES,
         },
     },
     auth::{
@@ -63,12 +63,12 @@ use shared::{
     model::{
         MusicAlbumDetailDto, MusicAlbumDto, MusicArtistDetailDto, MusicArtistDto, MusicErrorDto, MusicGenreDetailDto,
         MusicGenreDto, MusicHomeDto, MusicLyricsDto, MusicLyricsLineDto, MusicNowPlayingResponseDto, MusicPageDto,
-        MusicPlaylistCreateRequestDto, MusicPlaylistDto, MusicPlaylistOp, MusicPlaylistOpsRequestDto,
-        MusicQueueEntryDto, MusicQueueOp, MusicQueueOpsRequestDto, MusicQueueOpsResponseDto,
-        MusicQueuePositionRequestDto, MusicQueuePositionResponseDto, MusicQueueSourceDto, MusicRatingRequestDto,
-        MusicScrobbleRequestDto, MusicScrobbleResponseDto, MusicSearchDto, MusicSpotifyImportRequestDto,
-        MusicSpotifyImportResponseDto, MusicSpotifyMatchedDto, MusicSpotifyMissingDto, MusicStreamUrlDto,
-        MusicTrackDto,
+        MusicPlaybackRefreshRequestDto, MusicPlaylistCreateRequestDto, MusicPlaylistDto, MusicPlaylistOp,
+        MusicPlaylistOpsRequestDto, MusicQueueEntryDto, MusicQueueOp, MusicQueueOpsRequestDto,
+        MusicQueueOpsResponseDto, MusicQueuePositionRequestDto, MusicQueuePositionResponseDto, MusicQueueSourceDto,
+        MusicRatingRequestDto, MusicScrobbleRequestDto, MusicScrobbleResponseDto, MusicSearchDto,
+        MusicSpotifyImportRequestDto, MusicSpotifyImportResponseDto, MusicSpotifyMatchedDto, MusicSpotifyMissingDto,
+        MusicStreamUrlDto, MusicTrackDto,
     },
     utils::sanitize_sensitive_info,
 };
@@ -385,8 +385,11 @@ fn jwt_subsonic_request(
 /// Answers one Subsonic handler error as a JSON API error: unknown
 /// or invisible ids 404, a lost incarnation 403, bad parameters 400.
 fn subsonic_error_response(err: SubsonicError) -> Response {
-    let SubsonicError { code, message, .. } = err;
-    if code == SubsonicErrorCode::NotFound.code() {
+    let SubsonicError { code, message, internal, .. } = err;
+    if internal {
+        log::warn!("music user state write failed: {}", sanitize_sensitive_info(&message));
+        error_response(StatusCode::INTERNAL_SERVER_ERROR, "internal_error")
+    } else if code == SubsonicErrorCode::NotFound.code() {
         not_found()
     } else if code == SubsonicErrorCode::Conflict.code() {
         error_response(StatusCode::CONFLICT, "queue_superseded")
@@ -2359,18 +2362,17 @@ fn spotify_destination_snapshot(
     source_url: &str,
 ) -> SpotifyDestination {
     if let Some(destination_id) = destination_id {
-        return match destination_revision {
-            Some(revision) => {
-                SpotifyDestination::Bound { playlist_id: destination_id.to_string(), revision, named: true }
-            }
-            None => match data.playlists.iter().find(|playlist| playlist.id == destination_id) {
-                Some(playlist) => SpotifyDestination::Bound {
-                    playlist_id: destination_id.to_string(),
-                    revision: playlist.revision,
-                    named: true,
-                },
-                None => SpotifyDestination::NamedAbsent { playlist_id: destination_id.to_string() },
+        // The named destination is looked up before the fetch with
+        // or without a sent revision: an id that never existed
+        // mismatches either way, while a sent revision stays the
+        // commit precondition for a playlist that exists.
+        return match data.playlists.iter().find(|playlist| playlist.id == destination_id) {
+            Some(playlist) => SpotifyDestination::Bound {
+                playlist_id: destination_id.to_string(),
+                revision: destination_revision.unwrap_or(playlist.revision),
+                named: true,
             },
+            None => SpotifyDestination::NamedAbsent { playlist_id: destination_id.to_string() },
         };
     }
     match data.playlists.iter().find(|playlist| playlist.source_url.as_deref() == Some(source_url)) {
@@ -2510,12 +2512,12 @@ async fn post_spotify_import(
     // revision, or no playlist for the source. The commit
     // compares that state again, so an edit, deletion,
     // replacement, or concurrent import landing meanwhile
-    // answers 409 instead of being overwritten. A named id sent
-    // with a revision needs no read to name its bound state.
+    // answers 409 instead of being overwritten. The named
+    // destination is looked up before the fetch even when a
+    // revision was sent, so an unknown id mismatches instead of
+    // reading as deleted during the fetch.
     let destination = if body.preview {
         None
-    } else if let (Some(playlist_id), Some(revision)) = (&body.destination_playlist_id, body.destination_revision) {
-        Some(SpotifyDestination::Bound { playlist_id: playlist_id.clone(), revision, named: true })
     } else {
         let source_url = format!("https://open.spotify.com/{}/{}", reference.kind.as_str(), reference.id);
         let destination_id = body.destination_playlist_id.as_deref();
@@ -3083,6 +3085,38 @@ async fn post_queue_ops(
     }
 }
 
+/// Owns one admitted named submission claim. Dropping it without
+/// a confirm releases the claim, so a handler future dropped in
+/// the scrobble await (a client disconnect) frees the attempt for
+/// its retry; a landed play confirms instead, so no retry can
+/// count it twice.
+struct PlaybackClaimGuard {
+    store: Arc<SubsonicUserState>,
+    key: String,
+    track_id: String,
+    playback_id: String,
+    armed: bool,
+}
+
+impl PlaybackClaimGuard {
+    fn new(store: Arc<SubsonicUserState>, key: &str, track_id: &str, playback_id: String) -> Self {
+        Self { store, key: key.to_string(), track_id: track_id.to_string(), playback_id, armed: true }
+    }
+
+    fn confirm(mut self) {
+        self.store.confirm_web_playback_recorded(&self.key, &self.track_id, Some(&self.playback_id));
+        self.armed = false;
+    }
+}
+
+impl Drop for PlaybackClaimGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            self.store.release_web_playback_recording(&self.key, &self.track_id, Some(&self.playback_id));
+        }
+    }
+}
+
 async fn post_now_playing(
     State(state): State<Arc<AppState>>,
     api_user: ApiUserContext,
@@ -3090,6 +3124,45 @@ async fn post_now_playing(
     body: Result<Json<MusicScrobbleRequestDto>, JsonRejection>,
 ) -> Response {
     report_play(state, api_user, &id, body, false).await
+}
+
+/// Renews the evidence of one named playback attempt for a
+/// retained retry. It never publishes now playing: the now
+/// playing row and the provider hook stay with the track that is
+/// playing now. Answers the renewed attempt id, or an empty
+/// object when the budget is spent or the id is bound to another
+/// track's live attempt.
+async fn post_playback_refresh(
+    State(state): State<Arc<AppState>>,
+    api_user: ApiUserContext,
+    body: Result<Json<MusicPlaybackRefreshRequestDto>, JsonRejection>,
+) -> Response {
+    let body = match json_body(body) {
+        Ok(body) => body,
+        Err(response) => return response,
+    };
+    let access = match resolve_access(&state, &api_user).await {
+        Ok(access) => access,
+        Err(response) => return response,
+    };
+    if !access.view.track_visible(&body.track_id) {
+        return not_found();
+    }
+    let Some(playback_id) = web_playback_id(Some(&body.playback_id)) else {
+        return Json(serde_json::json!({})).into_response();
+    };
+    let now = now_ms();
+    if state.subsonic_users.admit_web_play_report(&access.key, &body.track_id, false, None, now)
+        == WebPlayAdmission::Dropped
+    {
+        return Json(serde_json::json!({})).into_response();
+    }
+    let duration = access.view.track_by_id(&body.track_id).and_then(|track| track.duration_secs);
+    if state.subsonic_users.refresh_web_playback(&access.key, &body.track_id, &playback_id, duration, now) {
+        Json(MusicNowPlayingResponseDto { playback_id: Some(playback_id) }).into_response()
+    } else {
+        Json(serde_json::json!({})).into_response()
+    }
 }
 
 async fn post_scrobble(
@@ -3127,12 +3200,25 @@ async fn report_play(
     // so its caller can refresh the evidence and retry. A retry
     // naming an attempt whose play already landed answers
     // recorded true and enqueues nothing, so a lost response
-    // cannot count or forward the play twice; a dropped
-    // now-playing note answers empty and registers no attempt.
-    // An invisible track skips admission so the handler below
-    // keeps its not-found answer.
+    // cannot count or forward the play twice; the recorded
+    // history carries the playback id, so that answer holds
+    // after the live evidence expired, was evicted, or the
+    // process restarted, for as long as the play sits in the
+    // bounded history. A dropped now-playing note answers empty
+    // and registers no attempt. An invisible track skips
+    // admission so the handler below keeps its not-found answer.
     let visible = access.view.track_visible(id);
     let now = now_ms();
+    let named_id = web_playback_id(body.playback_id.as_deref());
+    if submission && visible {
+        if let Some(playback_id) = &named_id {
+            match state.subsonic_users.has_recorded_web_playback(&access.key, id, playback_id).await {
+                Ok(true) => return Json(MusicScrobbleResponseDto { recorded: true }).into_response(),
+                Ok(false) => {}
+                Err(err) => return store_error_response(err),
+            }
+        }
+    }
     let mut admission = WebPlayAdmission::Dropped;
     if visible {
         admission =
@@ -3153,41 +3239,54 @@ async fn report_play(
     }
     // An admitted now-playing note registers or refreshes its
     // playback attempt, so a resume after a long pause evidences
-    // again before the qualifying submission.
+    // again before the qualifying submission. A live id bound to
+    // another track registers nothing and publishes nothing.
     let attempt_id = if visible && !submission {
         let duration = access.view.track_by_id(id).and_then(|track| track.duration_secs);
         Some(state.subsonic_users.register_web_playback(&access.key, id, body.playback_id.as_deref(), duration, now))
     } else {
         None
     };
+    if attempt_id.as_deref() == Some("") {
+        return Json(serde_json::json!({})).into_response();
+    }
     let submission_value = if submission { "true" } else { "false" };
     let time = body.time_ms.map(|time_ms| time_ms.to_string());
     let mut pairs: Vec<(&str, &str)> = vec![("id", id), ("submission", submission_value)];
     if let Some(time) = &time {
         pairs.push(("time", time.as_str()));
     }
+    if submission {
+        if let Some(playback_id) = &named_id {
+            pairs.push(("playback_id", playback_id.as_str()));
+        }
+    }
     let params = subsonic_params(&pairs);
     let request = jwt_subsonic_request(Arc::clone(&state), &access, &api_user, params);
+    // The guard releases the claim when this handler stops before
+    // the play lands; a landed play confirms it below.
+    let mut claim_guard = if submission && admission == WebPlayAdmission::Admitted {
+        named_id.as_ref().map(|playback_id| {
+            PlaybackClaimGuard::new(Arc::clone(&state.subsonic_users), &access.key, id, playback_id.clone())
+        })
+    } else {
+        None
+    };
     match ss_scrobble(request).await {
         Ok(_) => {
             if submission {
                 // Consume the claimed attempt only after its play
                 // landed, so a failed submission stays retryable
                 // and a landed one answers recorded on every retry.
-                if admission == WebPlayAdmission::Admitted {
-                    state.subsonic_users.confirm_web_playback_recorded(&access.key, id, body.playback_id.as_deref());
+                if let Some(guard) = claim_guard.take() {
+                    guard.confirm();
                 }
                 Json(MusicScrobbleResponseDto { recorded: true }).into_response()
             } else {
                 Json(MusicNowPlayingResponseDto { playback_id: attempt_id }).into_response()
             }
         }
-        Err(err) => {
-            if submission && admission == WebPlayAdmission::Admitted {
-                state.subsonic_users.release_web_playback_recording(&access.key, id, body.playback_id.as_deref());
-            }
-            subsonic_error_response(err)
-        }
+        Err(err) => subsonic_error_response(err),
     }
 }
 
@@ -3502,6 +3601,7 @@ pub fn me_music_api_router() -> Router<Arc<AppState>> {
         .route("/queue/position", axum::routing::put(put_queue_position))
         .route("/queue/ops", axum::routing::post(post_queue_ops))
         .route("/now-playing/{id}", axum::routing::post(post_now_playing))
+        .route("/playback/refresh", axum::routing::post(post_playback_refresh))
         .route("/scrobble/{id}", axum::routing::post(post_scrobble))
 }
 
@@ -9019,6 +9119,283 @@ mod tests {
         assert_eq!(submissions.len(), 1, "the retry enqueues no second provider report: {recorded:?}");
         assert_eq!(submissions[0].track_id, ids.alpha);
         assert_eq!(submissions[0].played_at_ms, 9000);
+    }
+
+    #[tokio::test]
+    async fn web_scrobble_retry_after_evidence_expiry_stays_recorded() {
+        let env = setup_env().await;
+        let ids = &env.ids;
+        let before = env.state.subsonic_users.snapshot("music:alice-id").await.expect("snapshot");
+        let alpha_before = before.plays.get(&ids.alpha).map_or(0, |stat| stat.count);
+        let (status, body) = call_jwt(
+            &env.state,
+            &env.alice,
+            "POST",
+            &format!("/api/v1/me/music/now-playing/{}", ids.alpha),
+            Some(serde_json::json!({ "playback_id": "expire-1" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let (status, body) = call_jwt(
+            &env.state,
+            &env.alice,
+            "POST",
+            &format!("/api/v1/me/music/scrobble/{}", ids.alpha),
+            Some(serde_json::json!({ "time_ms": 9000, "playback_id": "expire-1" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, serde_json::json!({ "recorded": true }), "the first submission records");
+        // Expire the live evidence: a retry after the window still
+        // answers recorded and counts nothing again, because the
+        // playback id landed with the recorded play.
+        env.state.subsonic_users.register_web_playback(
+            "music:alice-id",
+            &ids.alpha,
+            Some("expire-1"),
+            Some(0),
+            now_ms() - 120_000,
+        );
+        let (status, body) = call_jwt(
+            &env.state,
+            &env.alice,
+            "POST",
+            &format!("/api/v1/me/music/scrobble/{}", ids.alpha),
+            Some(serde_json::json!({ "time_ms": 9100, "playback_id": "expire-1" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, serde_json::json!({ "recorded": true }), "the expired-evidence retry stays recorded");
+        let after = env.state.subsonic_users.snapshot("music:alice-id").await.expect("snapshot");
+        assert_eq!(after.plays.get(&ids.alpha).map_or(0, |stat| stat.count), alpha_before + 1, "one play counted");
+    }
+
+    #[tokio::test]
+    async fn playback_refresh_renews_evidence_without_publishing_now_playing() {
+        let env = setup_env().await;
+        let ids = &env.ids;
+        let (status, body) = call_jwt(
+            &env.state,
+            &env.alice,
+            "POST",
+            &format!("/api/v1/me/music/now-playing/{}", ids.alpha),
+            Some(serde_json::json!({ "playback_id": "refresh-1" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let (status, body) = call_jwt(
+            &env.state,
+            &env.alice,
+            "POST",
+            &format!("/api/v1/me/music/now-playing/{}", ids.zulu),
+            Some(serde_json::json!({ "playback_id": "refresh-2" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let (status, body) = call_jwt(
+            &env.state,
+            &env.alice,
+            "POST",
+            "/api/v1/me/music/playback/refresh",
+            Some(serde_json::json!({ "playback_id": "refresh-1", "track_id": ids.alpha })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body, serde_json::json!({ "playback_id": "refresh-1" }), "the refresh confirms its attempt");
+        let entries = env.state.subsonic_users.now_playing_entries();
+        assert_eq!(entries.len(), 1, "the refresh publishes no now playing row: {entries:?}");
+        assert_eq!(entries[0].track_id, ids.zulu, "the current track stays now playing");
+        let (status, body) = call_jwt(
+            &env.state,
+            &env.alice,
+            "POST",
+            &format!("/api/v1/me/music/scrobble/{}", ids.alpha),
+            Some(serde_json::json!({ "time_ms": 9000, "playback_id": "refresh-1" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, serde_json::json!({ "recorded": true }), "the refreshed attempt still submits");
+    }
+
+    #[tokio::test]
+    async fn live_playback_id_stays_bound_to_its_track() {
+        let env = setup_env().await;
+        let ids = &env.ids;
+        let (status, body) = call_jwt(
+            &env.state,
+            &env.alice,
+            "POST",
+            &format!("/api/v1/me/music/now-playing/{}", ids.alpha),
+            Some(serde_json::json!({ "playback_id": "bind-1" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["playback_id"], "bind-1");
+        let (status, body) = call_jwt(
+            &env.state,
+            &env.alice,
+            "POST",
+            &format!("/api/v1/me/music/now-playing/{}", ids.zulu),
+            Some(serde_json::json!({ "playback_id": "bind-1" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body, serde_json::json!({}), "re-registering a live id for another track is rejected");
+        let (status, body) = call_jwt(
+            &env.state,
+            &env.alice,
+            "POST",
+            &format!("/api/v1/me/music/scrobble/{}", ids.alpha),
+            Some(serde_json::json!({ "time_ms": 9000, "playback_id": "bind-1" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, serde_json::json!({ "recorded": true }), "the original track still submits");
+        let (status, body) = call_jwt(
+            &env.state,
+            &env.alice,
+            "POST",
+            &format!("/api/v1/me/music/scrobble/{}", ids.zulu),
+            Some(serde_json::json!({ "time_ms": 9200, "playback_id": "bind-1" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, serde_json::json!({ "recorded": false }), "the id never binds the other track");
+    }
+
+    #[tokio::test]
+    async fn dropped_scrobble_submission_releases_its_claim() {
+        let env = setup_env().await;
+        let ids = &env.ids;
+        write_catalog(&env.state, "empty", std::slice::from_ref(&ids.alpha));
+        env.state.subsonic_users.register_web_playback(
+            "music:nora-id",
+            &ids.alpha,
+            Some("drop-1"),
+            Some(100),
+            now_ms(),
+        );
+        // Park the first submission inside the state load, then drop
+        // its handler future as a client disconnect would. The claim
+        // must free so the retry can still count the play.
+        let hold = env.state.subsonic_users.arm_test_hold("music:nora-id", crate::api::model::TestGatePoint::Load);
+        // Keeps one receiver alive so the release below still
+        // stores its value after the dropped request lets go of
+        // its own receiver.
+        let _release_keepalive = hold.subscribe_released();
+        let state = Arc::clone(&env.state);
+        let token = env.nora.clone();
+        let uri = format!("/api/v1/me/music/scrobble/{}", ids.alpha);
+        let dropped = tokio::spawn(async move {
+            let request = Request::builder()
+                .method("POST")
+                .uri(uri)
+                .header("Authorization", format!("Bearer {token}"))
+                .header("Content-Type", "application/json")
+                .body(Body::from(serde_json::json!({ "time_ms": 9000, "playback_id": "drop-1" }).to_string()))
+                .expect("request builds");
+            let _ = router(&state).oneshot(request).await;
+        });
+        for _ in 0..5000 {
+            if hold.entered_count() >= 1 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+        assert_eq!(hold.entered_count(), 1, "the submission parks in the state load");
+        dropped.abort();
+        let _ = dropped.await;
+        hold.release();
+        let (status, body) = call_jwt(
+            &env.state,
+            &env.nora,
+            "POST",
+            &format!("/api/v1/me/music/scrobble/{}", ids.alpha),
+            Some(serde_json::json!({ "time_ms": 9100, "playback_id": "drop-1" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body, serde_json::json!({ "recorded": true }), "the retry counts after the drop");
+        let after = env.state.subsonic_users.snapshot("music:nora-id").await.expect("snapshot");
+        assert_eq!(after.plays.get(&ids.alpha).map_or(0, |stat| stat.count), 1, "the dropped play counts once");
+    }
+
+    #[test]
+    fn playback_claim_guard_releases_on_drop_and_confirms_on_confirm() {
+        let dir = TempDir::new().expect("temp dir");
+        let storage_dir = dir.path().to_path_buf();
+        let store = Arc::new(crate::api::model::SubsonicUserState::new(move || storage_dir.clone()));
+        store.register_web_playback("music:alice", "song-1", Some("guard-1"), Some(100), 10_000);
+        assert_eq!(
+            store.admit_web_play_report("music:alice", "song-1", true, Some("guard-1"), 11_000),
+            WebPlayAdmission::Admitted,
+            "the first submission claims the attempt"
+        );
+        assert_eq!(
+            store.admit_web_play_report("music:alice", "song-1", true, Some("guard-1"), 11_500),
+            WebPlayAdmission::Dropped,
+            "a concurrent duplicate drops while the claim is held"
+        );
+        // Dropping the guard without a confirm frees the claim.
+        let guard = PlaybackClaimGuard::new(Arc::clone(&store), "music:alice", "song-1", "guard-1".to_string());
+        drop(guard);
+        assert_eq!(
+            store.admit_web_play_report("music:alice", "song-1", true, Some("guard-1"), 12_000),
+            WebPlayAdmission::Admitted,
+            "the retry claims again after the drop"
+        );
+        let guard = PlaybackClaimGuard::new(Arc::clone(&store), "music:alice", "song-1", "guard-1".to_string());
+        guard.confirm();
+        assert_eq!(
+            store.admit_web_play_report("music:alice", "song-1", true, Some("guard-1"), 13_000),
+            WebPlayAdmission::AlreadyRecorded,
+            "a confirmed play answers recorded and never releases"
+        );
+    }
+
+    #[tokio::test]
+    async fn account_state_io_failure_answers_500_on_web_routes() {
+        let env = setup_env().await;
+        let ids = &env.ids;
+        write_catalog(&env.state, "empty", std::slice::from_ref(&ids.alpha));
+        // A directory where the account database belongs: the cold
+        // load fails with an Io error before anything commits.
+        let stem = tuliprox_core::model::music_state_stem("music:nora-id");
+        #[allow(clippy::used_underscore_binding)]
+        let db_dir = env._dir.path().join("subsonic").join("users").join(format!("{stem}.db"));
+        std::fs::create_dir_all(&db_dir).expect("database path is a directory");
+        let (status, body) =
+            call_jwt(&env.state, &env.nora, "PUT", &format!("/api/v1/me/music/star/track/{}", ids.alpha), None).await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+        assert_eq!(body, serde_json::json!({ "error": "internal_error" }));
+    }
+
+    #[tokio::test]
+    async fn spotify_unknown_destination_with_revision_answers_mismatch() {
+        let env = setup_env().await;
+        let fake = Arc::new(FakeEmbedFetcher::new(Ok(spotify_page(
+            "First Page",
+            "playlist",
+            &[("Abbey One", "Alpha Artist", 100_000)],
+        ))));
+        let (status, _, body) = import_call(
+            &env.state,
+            &fake,
+            &env.alice,
+            serde_json::json!({
+                "link": IMPORT_PLAYLIST_LINK,
+                "preview": false,
+                "destination_playlist_id": "pl-nope",
+                "destination_revision": 7,
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(
+            body,
+            serde_json::json!({ "error": "import_destination_mismatch" }),
+            "an unknown destination mismatches with or without a revision"
+        );
     }
 
     #[tokio::test]

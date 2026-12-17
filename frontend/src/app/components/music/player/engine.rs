@@ -1,10 +1,10 @@
 use super::{
     super::model::SearchGuard,
     queue::{
-        edit_may_write_current, format_track_time, resolve_edit, should_scrobble, take_edit_batch, window_fetch_offset,
-        HeardTracker, MusicQueue, PendingEdit, PositionSave, PositionSyncDebouncer, QueuedTrack, RestoreGuard,
-        SeekCoalescer, MAX_QUEUE_ENTRIES, PRELOAD_REMAINING_SECS, QUEUE_SYNC_DEBOUNCE_MS, QUEUE_WINDOW_PAGE,
-        SEEK_COALESCE_MS,
+        edit_may_write_current, format_track_time, position_save_is_current, resolve_edit, should_scrobble,
+        take_edit_batch, window_fetch_offset, HeardTracker, MusicQueue, PendingEdit, PositionSave,
+        PositionSyncDebouncer, QueuedTrack, RestoreGuard, SeekCoalescer, MAX_QUEUE_ENTRIES, PRELOAD_REMAINING_SECS,
+        QUEUE_SYNC_DEBOUNCE_MS, QUEUE_WINDOW_PAGE, SEEK_COALESCE_MS,
     },
 };
 use crate::services::{cover_url_with_size, media_url_with_param, MusicService, STAR_KIND_TRACK};
@@ -16,8 +16,9 @@ use gloo_timers::{
 };
 use log::warn;
 use shared::model::{
-    MusicNowPlayingResponseDto, MusicQueueOpsRequestDto, MusicQueuePageDto, MusicQueuePositionRequestDto,
-    MusicQueueSourceDto, MusicScrobbleRequestDto, MusicScrobbleResponseDto, MusicTrackDto,
+    MusicNowPlayingResponseDto, MusicPlaybackRefreshRequestDto, MusicQueueOpsRequestDto, MusicQueuePageDto,
+    MusicQueuePositionRequestDto, MusicQueueSourceDto, MusicScrobbleRequestDto, MusicScrobbleResponseDto,
+    MusicTrackDto,
 };
 use std::{
     cell::RefCell,
@@ -158,6 +159,20 @@ fn stored_volume() -> f64 { LocalStorage::get::<f64>(VOLUME_STORAGE_KEY).map_or(
 
 fn now_ms() -> i64 { js_sys::Date::now() as i64 }
 
+/// Mints a playback id into an empty slot and returns it. A
+/// slot that already holds an id keeps it: one play start names
+/// the same attempt for registration and every retry.
+fn mint_if_missing(playback_id: &mut Option<String>, sequence: &mut u64, mint: impl Fn(u64) -> String) -> String {
+    if playback_id.is_none() {
+        *sequence = sequence.wrapping_add(1);
+        *playback_id = Some(mint(*sequence));
+    }
+    match playback_id {
+        Some(id) => id.clone(),
+        None => String::new(),
+    }
+}
+
 /// One client playback attempt id for one play start. The
 /// sequence keeps starts apart in one tab; time and random
 /// keep tabs apart.
@@ -196,8 +211,9 @@ fn scrobble_was_recorded(answer: Option<&MusicScrobbleResponseDto>) -> bool {
 }
 
 /// Submissions one scrobble attempt may make before it drops:
-/// a confirmed drop refreshes its evidence and retries within
-/// this budget, and a failed refresh spends from the same one.
+/// an unrecorded answer refreshes its evidence and retries
+/// within this budget, and a failed refresh spends from the
+/// same one.
 const MAX_SCROBBLE_SUBMISSIONS: u8 = 3;
 
 /// Whether an attempt with the given submissions already made
@@ -675,6 +691,32 @@ async fn scrobble_call<T>(
     }
 }
 
+/// Renews the evidence of one retained attempt through the
+/// refresh route, which never publishes now playing for the old
+/// track. Every Web attempt carries a minted playback id by the
+/// time it drives, so a retained retry never falls back to the
+/// now-playing registration that would claim the current slot.
+async fn refresh_playback_evidence(
+    service: &MusicService,
+    track_id: &str,
+    playback_id: &str,
+) -> Result<Option<MusicNowPlayingResponseDto>, crate::error::Error> {
+    let body = MusicPlaybackRefreshRequestDto { playback_id: playback_id.to_string(), track_id: track_id.to_string() };
+    service.post_playback_refresh(&body).await
+}
+
+/// The attempt id a confirmed registration answer binds this
+/// drive to: the answer id when it confirms the sent attempt,
+/// and a server-minted replacement when the sent id was missing
+/// or unusable. A dropped answer binds nothing.
+fn adopted_playback_id(answer: Option<&MusicNowPlayingResponseDto>, sent: Option<&str>) -> Option<String> {
+    if playback_registration_confirmed(answer, sent) {
+        answer.and_then(|answer| answer.playback_id.clone()).filter(|id| !id.is_empty())
+    } else {
+        None
+    }
+}
+
 /// The map key of one playback attempt. An attempt without a
 /// playback id shares the empty key of its single play start.
 fn scrobble_attempt_key(playback_id: Option<&str>) -> String { playback_id.unwrap_or_default().to_string() }
@@ -807,6 +849,43 @@ impl ScrobbleAttempts {
         }
     }
 
+    /// Names a still-unnamed attempt with the id its drive
+    /// minted or the server returned, so the next drive and
+    /// every submission retry send that same attempt. Returns
+    /// false for an unknown key or an attempt that loses its
+    /// existing name to a different one.
+    fn set_playback_id(&mut self, key: &str, playback_id: &str) -> bool {
+        if playback_id.is_empty() {
+            return false;
+        }
+        let Some(attempt) = self.by_key.get_mut(key) else {
+            return false;
+        };
+        match &attempt.playback_id {
+            Some(existing) if existing != playback_id => false,
+            Some(_) => true,
+            None => {
+                attempt.playback_id = Some(playback_id.to_string());
+                true
+            }
+        }
+    }
+
+    /// Replaces the name of one attempt with the id the server
+    /// returned for its registration, so retries submit the
+    /// attempt the server holds. Returns false for an unknown
+    /// key.
+    fn replace_playback_id(&mut self, key: &str, playback_id: &str) -> bool {
+        if playback_id.is_empty() {
+            return false;
+        }
+        let Some(attempt) = self.by_key.get_mut(key) else {
+            return false;
+        };
+        attempt.playback_id = Some(playback_id.to_string());
+        true
+    }
+
     /// Whether the attempt of one playback already counted or
     /// spent its budget, so ticks leave it alone.
     #[cfg(test)]
@@ -897,6 +976,15 @@ struct EngineState {
     transcode_offset_secs: f64,
     source_generation: u64,
     queue_limit_notice: u64,
+}
+
+impl EngineState {
+    /// Names the current play start when it has no playback id
+    /// yet, so qualification and every submission retry send
+    /// the same attempt.
+    fn ensure_playback_id(&mut self) {
+        let _ = mint_if_missing(&mut self.playback_id, &mut self.playback_seq, mint_playback_id);
+    }
 }
 
 /// The music player engine. It owns the two audio elements and the
@@ -1231,6 +1319,19 @@ impl MusicPlayerEngine {
             }
             return;
         };
+        // Revalidate against the current entry before sending:
+        // the write names its entry as current on the server, so
+        // a save scheduled for an entry a newer selection replaced
+        // would undo that selection. Drop the stale save; the new
+        // current entry schedules its own saves.
+        {
+            let state = self.state.borrow();
+            if !position_save_is_current(save.local_key, state.queue.current_local_key()) {
+                drop(state);
+                self.state.borrow_mut().position_debouncer.clear_pending();
+                return;
+            }
+        }
         let (entry_id, revision, position_version, known) = {
             let state = self.state.borrow();
             (
@@ -1566,7 +1667,7 @@ impl MusicPlayerEngine {
                 state.queue.server_position_version().is_some(),
                 state.window_fetch_in_flight || state.writer_read_in_flight,
                 state.restore_guard.in_flight(),
-                state.restore_retry.is_some() || state.writer_read_retry.is_some(),
+                state.restore_guard.retry_armed() || state.writer_read_retry.is_some(),
             )
         };
         if needed {
@@ -1691,33 +1792,50 @@ impl MusicPlayerEngine {
                     // selection held right before applying.
                     let before_entry = state.queue.current_entry_id();
                     let before_track = Self::current_track_locked(&state).map(|track| track.id);
-                    let applied = if state.queue_revision == captured_revision {
-                        state.queue.replace_window(&page);
-                        true
-                    } else if state.queue.server_revision() == Some(page.revision) {
-                        state.queue.merge_extend(&page)
+                    // A page older than the acknowledged position
+                    // version predates the acknowledged selection.
+                    // While its rows hold that entry the queue
+                    // keeps it; when they do not, deferring hands
+                    // the read to a fresh fetch instead of pairing
+                    // the newer held version with the older page
+                    // current (and its older position).
+                    let page_older =
+                        state.queue.server_position_version().is_some_and(|held| page.position_version < held);
+                    let selection_missing = page_older
+                        && before_entry
+                            .is_some_and(|entry| !page.entries.iter().any(|queued| queued.entry_id == entry));
+                    if selection_missing {
+                        state.queue_read_deferred = true;
+                        (false, true)
                     } else {
-                        state.queue.replace_window(&page);
-                        true
-                    };
-                    if applied {
-                        if should_preserve_selection(captured_entry, before_entry) {
-                            if let Some(entry_id) = before_entry {
-                                state.queue.select_entry_id(entry_id);
+                        let applied = if state.queue_revision == captured_revision {
+                            state.queue.replace_window(&page);
+                            true
+                        } else if state.queue.server_revision() == Some(page.revision) {
+                            state.queue.merge_extend(&page)
+                        } else {
+                            state.queue.replace_window(&page);
+                            true
+                        };
+                        if applied {
+                            if should_preserve_selection(captured_entry, before_entry) || page_older {
+                                if let Some(entry_id) = before_entry {
+                                    state.queue.select_entry_id(entry_id);
+                                }
                             }
+                            Self::touch_queue_locked(&mut state);
                         }
-                        Self::touch_queue_locked(&mut state);
+                        let after_entry = state.queue.current_entry_id();
+                        let after_track = Self::current_track_locked(&state).map(|track| track.id);
+                        let changed = applied
+                            && selection_changed(
+                                before_entry,
+                                after_entry,
+                                before_track.as_deref(),
+                                after_track.as_deref(),
+                            );
+                        (changed, false)
                     }
-                    let after_entry = state.queue.current_entry_id();
-                    let after_track = Self::current_track_locked(&state).map(|track| track.id);
-                    let changed = applied
-                        && selection_changed(
-                            before_entry,
-                            after_entry,
-                            before_track.as_deref(),
-                            after_track.as_deref(),
-                        );
-                    (changed, false)
                 }
             };
             if deferred {
@@ -2098,6 +2216,10 @@ impl MusicPlayerEngine {
     fn load_current_track(&self, autoplay: bool, seek_to: Option<f64>) {
         let (track, generation) = {
             let mut state = self.state.borrow_mut();
+            // A first track loaded paused into an empty queue gets
+            // its playback id here, so qualification and every
+            // submission retry name the same attempt.
+            state.ensure_playback_id();
             state.generation += 1;
             state.pending_seek = seek_to;
             state.pending_play = autoplay;
@@ -2196,10 +2318,7 @@ impl MusicPlayerEngine {
 
     fn current_playback_id(&self) -> Option<String> {
         let mut state = self.state.borrow_mut();
-        if state.playback_id.is_none() {
-            state.playback_seq = state.playback_seq.wrapping_add(1);
-            state.playback_id = Some(mint_playback_id(state.playback_seq));
-        }
+        state.ensure_playback_id();
         state.playback_id.clone()
     }
 
@@ -2278,7 +2397,7 @@ impl MusicPlayerEngine {
     /// Submits one qualifying play under its own playback
     /// attempt. The submission counts only with a confirmed
     /// registration, and only a recorded answer marks the play:
-    /// a confirmed drop refreshes the evidence and retries
+    /// an unrecorded answer refreshes the evidence and retries
     /// within the same bounded budget, and any attempt that
     /// still has budget keeps its place in the attempt map, so
     /// a track that ended meanwhile keeps its retry without a
@@ -2288,90 +2407,135 @@ impl MusicPlayerEngine {
         let state_handle = self.state.clone();
         let engine = self.clone();
         let track_id = due.track_id;
-        let playback_id = due.playback_id;
+        let mut playback_id = due.playback_id;
         let attempt_key = due.key;
         let prior_submissions = due.submissions_made;
-        let needs_registration = {
-            let state = self.state.borrow();
-            scrobble_needs_registration(
-                state.playback_confirmed_id.as_deref(),
-                state.playback_confirmed_at_ms,
-                state.evidence_stale,
-                elapsed_ms(),
-                playback_id.as_deref(),
-            )
-        };
         spawn_local(async move {
             let work_handle = state_handle.clone();
             async move {
                 let mut submissions_made = prior_submissions;
+                // An unnamed attempt mints its id here, before any
+                // registration or submission, so every retry names
+                // the same attempt and the server can deduplicate
+                // it. The mint only fills the shared slot while it
+                // is empty: a retained retry of an older track
+                // must never take the current track's id.
+                if playback_id.as_deref().is_none_or(str::is_empty) {
+                    let mut state = work_handle.borrow_mut();
+                    state.playback_seq = state.playback_seq.wrapping_add(1);
+                    let minted = mint_playback_id(state.playback_seq);
+                    state.scrobble_attempts.set_playback_id(&attempt_key, &minted);
+                    if state.playback_id.is_none() {
+                        state.playback_id = Some(minted.clone());
+                    }
+                    drop(state);
+                    playback_id = Some(minted);
+                }
+                let needs_registration = {
+                    let state = work_handle.borrow();
+                    scrobble_needs_registration(
+                        state.playback_confirmed_id.as_deref(),
+                        state.playback_confirmed_at_ms,
+                        state.evidence_stale,
+                        elapsed_ms(),
+                        playback_id.as_deref(),
+                    )
+                };
                 // Settles this drive into the attempt's own map
                 // entry: recorded or spent turns it terminal,
                 // a kept retry stays qualifying with its budget.
-                let settle = |state: &mut EngineState, submissions_made: u8, recorded: bool| {
-                    state.scrobble_attempts.settle(&attempt_key, submissions_made, recorded, elapsed_ms());
-                    if recorded && state.playback_id == playback_id {
-                        state.evidence_stale = false;
-                    }
-                };
-                if needs_registration {
-                    let refresh =
-                        MusicScrobbleRequestDto { time_ms: Some(now_ms()), playback_id: playback_id.clone() };
-                    let dispatched_at_ms = elapsed_ms();
-                    let answer = scrobble_call(service.post_now_playing(&track_id, &refresh)).await;
-                    let confirmed = matches!(&answer, Ok(answer) if playback_registration_confirmed(answer.as_ref(), playback_id.as_deref()));
-                    if !confirmed {
-                        submissions_made = submissions_made.saturating_add(1);
-                        settle(&mut work_handle.borrow_mut(), submissions_made, false);
-                        return;
-                    }
-                    let mut state = work_handle.borrow_mut();
-                    if state.playback_id == playback_id {
-                        state.playback_confirmed_id = playback_id.clone();
-                        state.playback_confirmed_at_ms =
-                            Some(playback_evidence_stamp(dispatched_at_ms, elapsed_ms()));
-                        state.evidence_stale = false;
-                    }
-                    drop(state);
-                }
-                loop {
-                    let body =
-                        MusicScrobbleRequestDto { time_ms: Some(now_ms()), playback_id: playback_id.clone() };
-                    let answer = scrobble_call(service.post_scrobble(&track_id, &body)).await;
-                    let recorded = matches!(&answer, Ok(answer) if scrobble_was_recorded(answer.as_ref()));
+                let settle =
+                    |state: &mut EngineState, submissions_made: u8, recorded: bool, playback_id: &Option<String>| {
+                        state.scrobble_attempts.settle(&attempt_key, submissions_made, recorded, elapsed_ms());
+                        if recorded && state.playback_id == *playback_id {
+                            state.evidence_stale = false;
+                        }
+                    };
+                let named_id = playback_id.clone().unwrap_or_default();
+                if named_id.is_empty() {
+                    // Unreachable after the mint above; spend the
+                    // attempt instead of submitting unnamed.
                     submissions_made = submissions_made.saturating_add(1);
-                    if recorded {
-                        settle(&mut work_handle.borrow_mut(), submissions_made, true);
-                        return;
-                    }
-                    if !scrobble_keeps_retry(submissions_made) {
-                        settle(&mut work_handle.borrow_mut(), submissions_made, false);
-                        return;
-                    }
-                    if answer.is_err() {
-                        settle(&mut work_handle.borrow_mut(), submissions_made, false);
-                        return;
-                    }
-                    // A confirmed drop: refresh the evidence,
-                    // then submit again within the same budget.
-                    let refresh =
-                        MusicScrobbleRequestDto { time_ms: Some(now_ms()), playback_id: playback_id.clone() };
+                    settle(&mut work_handle.borrow_mut(), submissions_made, false, &playback_id);
+                    return;
+                }
+                if needs_registration {
                     let dispatched_at_ms = elapsed_ms();
-                    let refresh_answer = scrobble_call(service.post_now_playing(&track_id, &refresh)).await;
-                    let confirmed = matches!(&refresh_answer, Ok(answer) if playback_registration_confirmed(answer.as_ref(), playback_id.as_deref()));
-                    if !confirmed {
-                        settle(&mut work_handle.borrow_mut(), submissions_made, false);
+                    let answer = scrobble_call(refresh_playback_evidence(&service, &track_id, &named_id)).await;
+                    let adopted = match &answer {
+                        Ok(answer) => adopted_playback_id(answer.as_ref(), Some(&named_id)),
+                        Err(_) => None,
+                    };
+                    let Some(adopted_id) = adopted else {
+                        submissions_made = submissions_made.saturating_add(1);
+                        settle(&mut work_handle.borrow_mut(), submissions_made, false, &playback_id);
                         return;
-                    }
+                    };
                     {
                         let mut state = work_handle.borrow_mut();
-                        if state.playback_id == playback_id {
-                            state.playback_confirmed_id = playback_id.clone();
+                        if adopted_id != named_id {
+                            state.scrobble_attempts.replace_playback_id(&attempt_key, &adopted_id);
+                            if state.playback_id.as_deref() == Some(named_id.as_str()) {
+                                state.playback_id = Some(adopted_id.clone());
+                            }
+                        }
+                        if state.playback_id.as_deref() == Some(adopted_id.as_str()) {
+                            state.playback_confirmed_id = Some(adopted_id.clone());
                             state.playback_confirmed_at_ms =
                                 Some(playback_evidence_stamp(dispatched_at_ms, elapsed_ms()));
                             state.evidence_stale = false;
                         }
                     }
+                    playback_id = Some(adopted_id);
+                }
+                loop {
+                    let body = MusicScrobbleRequestDto { time_ms: Some(now_ms()), playback_id: playback_id.clone() };
+                    let answer = scrobble_call(service.post_scrobble(&track_id, &body)).await;
+                    let recorded = matches!(&answer, Ok(answer) if scrobble_was_recorded(answer.as_ref()));
+                    submissions_made = submissions_made.saturating_add(1);
+                    if recorded {
+                        settle(&mut work_handle.borrow_mut(), submissions_made, true, &playback_id);
+                        return;
+                    }
+                    if !scrobble_keeps_retry(submissions_made) {
+                        settle(&mut work_handle.borrow_mut(), submissions_made, false, &playback_id);
+                        return;
+                    }
+                    if answer.is_err() {
+                        settle(&mut work_handle.borrow_mut(), submissions_made, false, &playback_id);
+                        return;
+                    }
+                    // An unrecorded submission stores nothing here;
+                    // a concurrent duplicate may still record the
+                    // play. Refresh the evidence, then submit
+                    // again within the same budget.
+                    let sent_id = playback_id.clone().unwrap_or_default();
+                    let dispatched_at_ms = elapsed_ms();
+                    let refresh_answer = scrobble_call(refresh_playback_evidence(&service, &track_id, &sent_id)).await;
+                    let adopted = match &refresh_answer {
+                        Ok(answer) => adopted_playback_id(answer.as_ref(), Some(&sent_id)),
+                        Err(_) => None,
+                    };
+                    let Some(adopted_id) = adopted else {
+                        settle(&mut work_handle.borrow_mut(), submissions_made, false, &playback_id);
+                        return;
+                    };
+                    {
+                        let mut state = work_handle.borrow_mut();
+                        if adopted_id != sent_id {
+                            state.scrobble_attempts.replace_playback_id(&attempt_key, &adopted_id);
+                            if state.playback_id.as_deref() == Some(sent_id.as_str()) {
+                                state.playback_id = Some(adopted_id.clone());
+                            }
+                        }
+                        if state.playback_id.as_deref() == Some(adopted_id.as_str()) {
+                            state.playback_confirmed_id = Some(adopted_id.clone());
+                            state.playback_confirmed_at_ms =
+                                Some(playback_evidence_stamp(dispatched_at_ms, elapsed_ms()));
+                            state.evidence_stale = false;
+                        }
+                    }
+                    playback_id = Some(adopted_id);
                 }
             }
             .await;
@@ -2993,19 +3157,36 @@ impl MusicPlayerEngine {
         };
         if retry {
             self.arm_restore_retry();
+        } else {
+            // Giving up clears the armed slot and wakes the
+            // writer: an edit waiting for the position version
+            // starts its own read instead of waiting behind a
+            // retry that will never run.
+            self.state.borrow_mut().restore_retry = None;
+            self.kick_ops();
         }
     }
 
     /// Arms one delayed restore retry after a failed attempt.
+    /// The timer clears its own slot and the guard flag before
+    /// the next attempt starts, so a fired timer never leaves
+    /// an armed retry behind.
     fn arm_restore_retry(&self) {
         let weak: Weak<RefCell<EngineState>> = Rc::downgrade(&self.state);
         let service = self.service.clone();
         let timeout = Timeout::new(RESTORE_RETRY_MS, move || {
             if let Some(engine) = Self::upgrade(&weak, &service) {
+                {
+                    let mut state = engine.state.borrow_mut();
+                    state.restore_retry = None;
+                    state.restore_guard.retry_fired();
+                }
                 engine.restore();
             }
         });
-        self.state.borrow_mut().restore_retry = Some(timeout);
+        let mut state = self.state.borrow_mut();
+        state.restore_guard.arm_retry();
+        state.restore_retry = Some(timeout);
     }
 
     /// One position tick: refreshes the position from the audio
@@ -3048,7 +3229,12 @@ impl MusicPlayerEngine {
             }
             let current = state.queue.current_track().map(|track| (track.id.clone(), track.duration_secs));
             // The tick only marks the current playback qualifying
-            // in its attempt entry; the one driver sends.
+            // in its attempt entry; the one driver sends. A track
+            // that never minted an id (a paused first load) mints
+            // one here, before it can qualify unnamed.
+            if current.is_some() {
+                state.ensure_playback_id();
+            }
             let playback_id = state.playback_id.clone();
             let newly_qualifying = current.is_some_and(|(track_id, duration_secs)| {
                 state.playing
@@ -3200,6 +3386,9 @@ impl MusicPlayerEngine {
             let playing = state.playing;
             state.heard.observe(final_position, playing, false);
             let track = Self::current_track_locked(&state);
+            if track.is_some() {
+                state.ensure_playback_id();
+            }
             let playback_id = state.playback_id.clone();
             track.is_some_and(|track| {
                 let duration = track.duration_secs.or_else(|| {
@@ -4055,6 +4244,56 @@ mod tests {
             "another attempt does not confirm"
         );
         assert!(!playback_registration_confirmed(None, Some("pb-1")), "no answer confirms nothing");
+    }
+
+    #[test]
+    fn a_confirmed_answer_adopts_the_server_attempt_id() {
+        let dto =
+            |playback_id: Option<&str>| MusicNowPlayingResponseDto { playback_id: playback_id.map(str::to_string) };
+        assert_eq!(
+            adopted_playback_id(Some(&dto(Some("pb-1"))), Some("pb-1")),
+            Some("pb-1".to_string()),
+            "the sent attempt confirms itself"
+        );
+        assert_eq!(
+            adopted_playback_id(Some(&dto(Some("pb-9"))), None),
+            Some("pb-9".to_string()),
+            "an unnamed registration adopts the server-minted id"
+        );
+        assert_eq!(adopted_playback_id(Some(&dto(None)), Some("pb-1")), None, "a dropped report binds nothing");
+        assert_eq!(adopted_playback_id(Some(&dto(Some("pb-2"))), Some("pb-1")), None, "another attempt binds nothing");
+        assert_eq!(adopted_playback_id(None, Some("pb-1")), None);
+    }
+
+    #[test]
+    fn mint_if_missing_names_an_empty_slot_once() {
+        let mut slot: Option<String> = None;
+        let mut sequence = 0u64;
+        let minted = mint_if_missing(&mut slot, &mut sequence, |seq| format!("pb-test-{seq}"));
+        assert_eq!(minted, "pb-test-1");
+        assert_eq!(sequence, 1, "the first mint spends one sequence");
+        assert_eq!(slot.as_deref(), Some("pb-test-1"), "the slot holds the minted id");
+        let again = mint_if_missing(&mut slot, &mut sequence, |seq| format!("pb-test-{seq}"));
+        assert_eq!(again, minted, "a named slot keeps its attempt");
+        assert_eq!(sequence, 1, "a named slot spends no sequence");
+    }
+
+    #[test]
+    fn an_unnamed_attempt_takes_a_minted_or_returned_name_once() {
+        let mut attempts = ScrobbleAttempts::new();
+        assert!(attempts.mark_qualifying("track-a", None), "the unnamed play qualifies");
+        assert!(attempts.set_playback_id("", "pb-minted"), "the drive mint names the attempt");
+        assert!(attempts.set_playback_id("", "pb-minted"), "the same name sets again");
+        assert!(!attempts.set_playback_id("", "pb-other"), "a different mint never renames it");
+        assert!(!attempts.set_playback_id("", ""), "an empty name sets nothing");
+        assert!(!attempts.set_playback_id("missing", "pb-x"), "an unknown attempt stays unknown");
+        let due = attempts.take_due(0).expect("the named attempt drives");
+        assert_eq!(due.playback_id.as_deref(), Some("pb-minted"), "the drive sends the minted id");
+        assert!(attempts.replace_playback_id("", "pb-returned"), "a returned server id replaces the name");
+        assert!(!attempts.replace_playback_id("missing", "pb-x"));
+        attempts.settle("", 1, false, 0);
+        let retry = attempts.take_due(SCROBBLE_RETRY_DELAY_MS).expect("the kept retry drives again");
+        assert_eq!(retry.playback_id.as_deref(), Some("pb-returned"), "the retry sends the returned id");
     }
 
     #[test]

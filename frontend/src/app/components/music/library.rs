@@ -2,10 +2,10 @@ use super::{
     cards::{AlbumCard, ArtistCard, CoverImage, GenreCard, ShelfHeading, SkeletonCards, SkeletonRows},
     menus::{reconcile_star_overrides_at, use_star_overrides, TextInputDialog},
     model::{
-        album_sort_label_key, append_page, failed_restart_retry_offset, format_duration_secs, page_change_action,
-        page_count, page_offset, page_restarts_exhausted, paged_window, paging_blocked_by_failed_restart,
-        playlist_list_page_action, queue_from_offset, song_sort_state, LoadedPageKey, PageChangeAction, PageWindow,
-        PlaylistListPageAction, SearchGuard, ALBUM_SORTS, LIBRARY_PAGE_LIMIT,
+        album_sort_label_key, append_page, failed_page_keeps_restart_pending, failed_restart_retry_offset,
+        format_duration_secs, page_change_action, page_count, page_offset, page_restarts_exhausted, paged_window,
+        paging_blocked_by_failed_restart, playlist_list_page_action, queue_from_offset, song_sort_state, LoadedPageKey,
+        PageChangeAction, PageWindow, PlaylistListPageAction, SearchGuard, ALBUM_SORTS, LIBRARY_PAGE_LIMIT,
     },
     music_tab::MusicPageProps,
     spotify_import::SpotifyImportDialog,
@@ -924,14 +924,13 @@ pub fn PlaylistsPage(props: &PlaylistsPageProps) -> Html {
                     }
                     if fetch_offset == 0 {
                         failed.set(true);
-                        if restarts_used > 0 {
-                            // The offset-zero recovery itself
-                            // failed: Retry must refresh from
-                            // zero instead of appending past the
-                            // stale prefix at the loaded offset.
-                            restart_failed.set(true);
-                        }
                     }
+                    // The restart stays pending until an offset
+                    // zero page succeeds: a failed recovery (direct
+                    // or retried) must leave Retry refreshing from
+                    // zero instead of appending past the stale
+                    // prefix at the loaded offset.
+                    restart_failed.set(failed_page_keeps_restart_pending(*restart_failed, fetch_offset));
                     break;
                 }
                 loading.set(false);
@@ -983,7 +982,9 @@ pub fn PlaylistsPage(props: &PlaylistsPageProps) -> Html {
 
     // Retry after a failed restart refreshes from offset zero
     // instead of appending to the stale prefix; any other failed
-    // page retries at the loaded length.
+    // page retries at the loaded length. The restart flag stays
+    // pending while the retry runs: only its success clears it,
+    // so a repeated failure keeps the next retry at offset zero.
     let on_retry = {
         let load_page = load_page.clone();
         let window = window.clone();
@@ -991,7 +992,6 @@ pub fn PlaylistsPage(props: &PlaylistsPageProps) -> Html {
         let restart_failed = restart_failed.clone();
         Callback::from(move |()| {
             let offset = failed_restart_retry_offset(*restart_failed, window.next_offset());
-            restart_failed.set(false);
             failed.set(false);
             load_page(offset);
         })
@@ -1004,7 +1004,6 @@ pub fn PlaylistsPage(props: &PlaylistsPageProps) -> Html {
         let restart_failed = restart_failed.clone();
         Callback::from(move |_: String| {
             let offset = failed_restart_retry_offset(*restart_failed, window.next_offset());
-            restart_failed.set(false);
             failed.set(false);
             load_page(offset);
         })

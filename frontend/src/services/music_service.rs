@@ -9,11 +9,11 @@ use shared::{
     model::{
         MusicAlbumDetailDto, MusicAlbumDto, MusicArtistDetailDto, MusicArtistDto, MusicErrorDto, MusicGenreDetailDto,
         MusicGenreDto, MusicHomeDto, MusicLyricsDto, MusicNowPlayingResponseDto, MusicPageDto,
-        MusicPlaylistCreateRequestDto, MusicPlaylistDetailDto, MusicPlaylistDto, MusicPlaylistOpsRequestDto,
-        MusicQueueOpsRequestDto, MusicQueueOpsResponseDto, MusicQueuePageDto, MusicQueuePositionRequestDto,
-        MusicQueuePositionResponseDto, MusicRatingRequestDto, MusicScrobbleRequestDto, MusicScrobbleResponseDto,
-        MusicSearchDto, MusicSpotifyImportRequestDto, MusicSpotifyImportResponseDto, MusicStreamUrlDto, MusicTrackDto,
-        PlayerCapabilitiesDto,
+        MusicPlaybackRefreshRequestDto, MusicPlaylistCreateRequestDto, MusicPlaylistDetailDto, MusicPlaylistDto,
+        MusicPlaylistOpsRequestDto, MusicQueueOpsRequestDto, MusicQueueOpsResponseDto, MusicQueuePageDto,
+        MusicQueuePositionRequestDto, MusicQueuePositionResponseDto, MusicRatingRequestDto, MusicScrobbleRequestDto,
+        MusicScrobbleResponseDto, MusicSearchDto, MusicSpotifyImportRequestDto, MusicSpotifyImportResponseDto,
+        MusicStreamUrlDto, MusicTrackDto, PlayerCapabilitiesDto,
     },
     utils::concat_path_leading_slash,
 };
@@ -425,9 +425,26 @@ impl MusicService {
             .inspect_err(|err| error!("{err}"))
     }
 
+    /// Renews the evidence of one retained playback attempt
+    /// without publishing now playing.
+    pub async fn post_playback_refresh(
+        &self,
+        body: &MusicPlaybackRefreshRequestDto,
+    ) -> Result<Option<MusicNowPlayingResponseDto>, Error> {
+        request_post::<&MusicPlaybackRefreshRequestDto, MusicNowPlayingResponseDto>(
+            &self.path("playback/refresh"),
+            body,
+            None,
+            None,
+        )
+        .await
+        .inspect_err(|err| error!("{err}"))
+    }
+
     /// Submits one play. The answer tells a recorded play from
-    /// a dropped submission, so the caller can refresh its
-    /// evidence and retry a drop without repeating a play.
+    /// a submission that stored nothing, so the caller can
+    /// refresh its evidence and retry it without repeating a
+    /// recorded play.
     pub async fn post_scrobble(
         &self,
         track_id: &str,

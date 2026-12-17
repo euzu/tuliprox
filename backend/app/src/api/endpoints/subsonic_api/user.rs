@@ -46,7 +46,7 @@ fn store_error(err: UserStateError) -> SubsonicError {
         UserStateError::InvalidPosition => SubsonicError::generic("Invalid position"),
         other @ UserStateError::Io(_) => {
             log::warn!("Subsonic user state failed: {other}");
-            SubsonicError::generic("Internal server error")
+            SubsonicError::internal_error()
         }
     }
 }
@@ -843,13 +843,20 @@ pub async fn scrobble(req: SubsonicRequest) -> SubsonicResult<Value> {
                 known.push((id.clone(), played_at(index)));
             }
         }
+        // The Web adapter passes its playback id along so the
+        // recorded play carries it and a retry can dedup on the
+        // history; REST clients send none.
+        let playback_id = crate::api::model::web_playback_id(req.params.get("playback_id"));
         // The commit runs only for the incarnation that authenticated.
         req.state
             .subsonic_users
             .update_if_epoch(&key, auth_epoch, |data| {
                 for (id, at) in &known {
                     data.record_play(id, *at);
-                    data.record_recent_play(id, *at);
+                    match &playback_id {
+                        Some(playback_id) => data.record_recent_play_with_playback(id, *at, playback_id),
+                        None => data.record_recent_play(id, *at),
+                    }
                 }
                 Ok(())
             })

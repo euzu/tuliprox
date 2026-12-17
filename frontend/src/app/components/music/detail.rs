@@ -3,7 +3,7 @@ use super::{
     library::InfiniteScrollTrigger,
     menus::{play_source, reconcile_star_overrides_at, use_star_overrides, MusicStarButton, TextInputDialog},
     model::{
-        append_page, format_duration_secs, group_tracks_by_disc, mosaic_cover_urls, paging_blocked_by_failed_restart,
+        append_page, artist_next_page, format_duration_secs, group_tracks_by_disc, mosaic_cover_urls,
         playlist_header_applies, playlist_header_keeps_rows, playlist_page_action, playlist_paging_blocked,
         playlist_retry_action, spans_multiple_discs, top_tracks_page_needs_restart, PlaylistPageAction, PlaylistRetry,
         SearchGuard, COVER_SIZE_CARD, COVER_SIZE_LARGE, COVER_SIZE_SMALL, LIBRARY_PAGE_LIMIT,
@@ -399,8 +399,11 @@ pub fn ArtistPage(props: &ArtistPageProps) -> Html {
 
     // Loads one page of top tracks and one of albums. Zero
     // offsets replace the loaded lists; later offsets append
-    // into the held rows buffers.
-    let load_page: Rc<dyn Fn(usize, usize)> = {
+    // into the held rows buffers. While a top-track restart is
+    // pending the caller passes advance_top false: the album
+    // page of the answer still appends, the top page stays out
+    // of the stale top list until the restart retry succeeds.
+    let load_page: Rc<dyn Fn(usize, usize, bool)> = {
         let music = Rc::clone(&services.music);
         let detail = detail.clone();
         let failed = failed.clone();
@@ -410,7 +413,7 @@ pub fn ArtistPage(props: &ArtistPageProps) -> Html {
         let top_restart_failed = top_restart_failed.clone();
         let on_star_overrides = on_star_overrides.clone();
         let artist_id = props.artist_id.clone();
-        Rc::new(move |top_offset: usize, albums_offset: usize| {
+        Rc::new(move |top_offset: usize, albums_offset: usize, advance_top: bool| {
             let gen = generation.borrow_mut().begin();
             let fetch_revision = star_live.write_revision();
             loading_more.set(true);
@@ -459,7 +462,8 @@ pub fn ArtistPage(props: &ArtistPageProps) -> Html {
                             // the top list from zero; the album
                             // page of the same answer appends as
                             // usual, independent of the ranking.
-                            let top_restart = top_offset > 0
+                            let top_restart = advance_top
+                                && top_offset > 0
                                 && top_tracks_page_needs_restart(
                                     &held_tracks,
                                     held_top_total,
@@ -506,8 +510,10 @@ pub fn ArtistPage(props: &ArtistPageProps) -> Html {
                                     top_restart_failed.set(true);
                                     (held_tracks, held_top_total)
                                 }
-                            } else {
+                            } else if advance_top {
                                 (append_page(held_tracks, dto.top_tracks, top_offset), dto.top_tracks_total)
+                            } else {
+                                (held_tracks, held_top_total)
                             };
                             let loaded = ArtistDetail {
                                 artist: dto.artist,
@@ -592,7 +598,7 @@ pub fn ArtistPage(props: &ArtistPageProps) -> Html {
             detail.set(None);
             failed.set(None);
             top_restart_failed.set(false);
-            load_page(0, 0);
+            load_page(0, 0, true);
             || ()
         });
     }
@@ -629,13 +635,19 @@ pub fn ArtistPage(props: &ArtistPageProps) -> Html {
         let top_restart_failed = top_restart_failed.clone();
         let artist_id = props.artist_id.clone();
         Rc::new(move || {
-            if *loading_more || paging_blocked_by_failed_restart(*top_restart_failed) {
+            if *loading_more {
                 return;
             }
             let loaded_now = (*detail_handle).clone().filter(|(id, _)| id == &artist_id);
             if let Some((_, current)) = loaded_now {
-                if current.top_tracks.len() < current.top_tracks_total || current.albums.len() < current.albums_total {
-                    load_page(current.top_tracks.len(), current.albums.len());
+                if let Some((top_offset, albums_offset, advance_top)) = artist_next_page(
+                    current.top_tracks.len(),
+                    current.top_tracks_total,
+                    current.albums.len(),
+                    current.albums_total,
+                    *top_restart_failed,
+                ) {
+                    load_page(top_offset, albums_offset, advance_top);
                 }
             }
         })
@@ -723,7 +735,7 @@ pub fn ArtistPage(props: &ArtistPageProps) -> Html {
                         name="artist-more"
                         class="secondary"
                         title={translate.t("LABEL.MUSIC_BROWSE_LOAD_MORE")}
-                        disabled={*loading_more}
+                        disabled={*loading_more || (*top_restart_failed && !has_more_albums)}
                         onclick={load_more}
                     />
                 </div>

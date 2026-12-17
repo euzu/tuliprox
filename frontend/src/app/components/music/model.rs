@@ -516,6 +516,37 @@ pub fn failed_restart_retry_offset(restart_failed: bool, loaded: usize) -> usize
 /// replaces, so only the offset-zero retry may load.
 pub fn paging_blocked_by_failed_restart(restart_failed: bool) -> bool { restart_failed }
 
+/// Whether a failed page keeps the failed-restart state pending:
+/// a failure at offset zero is a failed restart recovery (or a
+/// failed first load), and a failure while a restart was already
+/// pending keeps it pending. Only a success clears the state, so
+/// a repeated failure can never turn the next retry into an
+/// append past the stale prefix.
+pub fn failed_page_keeps_restart_pending(restart_failed: bool, fetch_offset: usize) -> bool {
+    restart_failed || fetch_offset == 0
+}
+
+/// The next artist page to load as `(top_offset, albums_offset,
+/// advance_top_tracks)`, or none when nothing remains to load.
+/// While a top-track restart is pending only the album list may
+/// page: the top page of that answer stays out of the stale top
+/// list until the restart retry succeeds, so the returned flag
+/// is false and the caller keeps the held top tracks untouched.
+pub fn artist_next_page(
+    top_loaded: usize,
+    top_total: usize,
+    albums_loaded: usize,
+    albums_total: usize,
+    top_restart_failed: bool,
+) -> Option<(usize, usize, bool)> {
+    let albums_remain = albums_loaded < albums_total;
+    if top_restart_failed {
+        return albums_remain.then_some((top_loaded, albums_loaded, false));
+    }
+    let top_remain = top_loaded < top_total;
+    (top_remain || albums_remain).then_some((top_loaded, albums_loaded, true))
+}
+
 /// The revision one playlist carries in a playlist list, for
 /// binding an add-to-playlist retry to the refreshed list.
 pub fn playlist_revision_in(list: &[shared::model::MusicPlaylistDto], playlist_id: &str) -> Option<u64> {
