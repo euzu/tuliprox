@@ -617,6 +617,13 @@ pub struct UserStateData {
     /// counting again, also after the live attempt expired.
     #[serde(skip)]
     pub recent_playback_ids: Vec<String>,
+    /// Whether each recent play arrived through the Web adapter,
+    /// parallel to `recent_plays`. Memory only: the stored record
+    /// carries its own copy. Only a Web-recorded play satisfies
+    /// the Web receipt lookup, so an id a REST caller supplied
+    /// never answers a Web submission.
+    #[serde(skip)]
+    pub recent_playback_from_web: Vec<bool>,
     /// Records this state changed since the last flush took them.
     /// Memory only; equality ignores both tracking sets.
     #[serde(skip)]
@@ -646,6 +653,7 @@ impl PartialEq for UserStateData {
             && self.next_play_seq == other.next_play_seq
             && self.recent_play_seqs == other.recent_play_seqs
             && self.recent_playback_ids == other.recent_playback_ids
+            && self.recent_playback_from_web == other.recent_playback_from_web
     }
 }
 
@@ -923,12 +931,15 @@ impl UserStateData {
     /// takes the next per-user sequence, which stays with the play
     /// for its whole life in the history.
     pub fn record_recent_play(&mut self, track_id: &str, played_at_ms: i64) {
-        self.record_recent_play_with_playback(track_id, played_at_ms, "");
+        self.record_recent_play_with_playback_source(track_id, played_at_ms, "", false);
     }
 
     /// Whether the recorded history already holds this playback
-    /// id for this track. Newest first, so a retry finds its play
-    /// at the head of the bounded history.
+    /// id for this track through the Web adapter. Newest first,
+    /// so a retry finds its play at the head of the bounded
+    /// history. A play a REST caller recorded under the same id
+    /// never matches: the stored source decides which receipt
+    /// namespace the id belongs to.
     pub fn recorded_playback_in(&self, track_id: &str, playback_id: &str) -> bool {
         if playback_id.is_empty() {
             return false;
@@ -936,8 +947,9 @@ impl UserStateData {
         self.recent_plays
             .iter()
             .zip(&self.recent_playback_ids)
+            .zip(&self.recent_playback_from_web)
             .rev()
-            .any(|((track, _), id)| track == track_id && id == playback_id)
+            .any(|(((track, _), id), from_web)| track == track_id && id == playback_id && *from_web)
     }
 
     /// Append one counted play under its Web playback id (empty
@@ -945,6 +957,19 @@ impl UserStateData {
     /// stored record, so a retry answers recorded for as long as
     /// the play sits in the history.
     pub fn record_recent_play_with_playback(&mut self, track_id: &str, played_at_ms: i64, playback_id: &str) {
+        self.record_recent_play_with_playback_source(track_id, played_at_ms, playback_id, true);
+    }
+
+    /// Append one counted play under a playback id and its
+    /// source. `from_web` marks plays the trusted Web adapter
+    /// recorded; only they satisfy the Web receipt lookup.
+    pub fn record_recent_play_with_playback_source(
+        &mut self,
+        track_id: &str,
+        played_at_ms: i64,
+        playback_id: &str,
+        from_web: bool,
+    ) {
         // Plays pushed outside this method have no sequence yet;
         // give them the next ones so both lists stay aligned.
         if self.recent_play_seqs.len() < self.recent_plays.len() {
@@ -967,46 +992,55 @@ impl UserStateData {
         }
         self.recent_play_seqs.truncate(self.recent_plays.len());
         // Plays pushed outside this method carry no playback id;
-        // pad the parallel list so it stays aligned.
+        // pad the parallel lists so they stay aligned.
         while self.recent_playback_ids.len() < self.recent_plays.len() {
             self.recent_playback_ids.push(String::new());
         }
         self.recent_playback_ids.truncate(self.recent_plays.len());
+        while self.recent_playback_from_web.len() < self.recent_plays.len() {
+            self.recent_playback_from_web.push(false);
+        }
+        self.recent_playback_from_web.truncate(self.recent_plays.len());
         let seq = self.next_play_seq;
         self.next_play_seq = self.next_play_seq.saturating_add(1);
         self.recent_plays.push((track_id.to_string(), played_at_ms));
         self.recent_play_seqs.push(seq);
         self.recent_playback_ids.push(playback_id.to_string());
-        // Sort plays together with their sequences and ids, so
-        // neither leaves the play it was assigned to.
-        let mut paired: Vec<((String, i64), u64, String)> = std::mem::take(&mut self.recent_plays)
+        self.recent_playback_from_web.push(from_web);
+        // Sort plays together with their sequences, ids and
+        // sources, so neither leaves the play it was assigned to.
+        let mut paired: Vec<((String, i64), u64, String, bool)> = std::mem::take(&mut self.recent_plays)
             .into_iter()
             .zip(std::mem::take(&mut self.recent_play_seqs))
             .zip(std::mem::take(&mut self.recent_playback_ids))
-            .map(|((play, seq), playback_id)| (play, seq, playback_id))
+            .zip(std::mem::take(&mut self.recent_playback_from_web))
+            .map(|(((play, seq), playback_id), from_web)| (play, seq, playback_id, from_web))
             .collect();
-        paired.sort_by_key(|((_, played_at_ms), _, _)| *played_at_ms);
+        paired.sort_by_key(|((_, played_at_ms), _, _, _)| *played_at_ms);
         let excess = paired.len().saturating_sub(MAX_RECENT_PLAYS);
-        for ((_, played_at_ms), evicted_seq, _) in &paired[..excess] {
+        for ((_, played_at_ms), evicted_seq, _, _) in &paired[..excess] {
             self.mark_removed(recent_play_key(*played_at_ms, *evicted_seq));
         }
         paired.drain(..excess);
         // The new play tracks even when it sorted past the cap
         // and left again in the same call.
-        if paired.iter().any(|(_, play_seq, _)| *play_seq == seq) {
+        if paired.iter().any(|(_, play_seq, _, _)| *play_seq == seq) {
             self.mark_dirty(recent_play_key(played_at_ms, seq));
         }
         let mut plays = Vec::with_capacity(paired.len());
         let mut seqs = Vec::with_capacity(paired.len());
         let mut playback_ids = Vec::with_capacity(paired.len());
-        for (play, play_seq, play_id) in paired {
+        let mut playback_from_web = Vec::with_capacity(paired.len());
+        for (play, play_seq, play_id, play_from_web) in paired {
             plays.push(play);
             seqs.push(play_seq);
             playback_ids.push(play_id);
+            playback_from_web.push(play_from_web);
         }
         self.recent_plays = plays;
         self.recent_play_seqs = seqs;
         self.recent_playback_ids = playback_ids;
+        self.recent_playback_from_web = playback_from_web;
     }
 }
 
@@ -1031,6 +1065,7 @@ impl fmt::Debug for UserStateData {
             .field("next_play_seq", &self.next_play_seq)
             .field("recent_play_seqs", &self.recent_play_seqs)
             .field("recent_playback_ids", &self.recent_playback_ids)
+            .field("recent_playback_from_web", &self.recent_playback_from_web)
             .field("dirty_records", &self.dirty_records)
             .field("removed_records", &self.removed_records)
             .finish()
@@ -1169,6 +1204,11 @@ struct StoredRecentPlay {
     /// positional, so older records decode with an empty id.
     #[serde(default)]
     playback_id: String,
+    /// Whether the Web adapter recorded this play. Appended
+    /// after the id for the same positional reason: older
+    /// records decode as not from the Web adapter.
+    #[serde(default)]
+    from_web: bool,
 }
 
 /// One stored record value. The variant must match the kind byte of
@@ -1602,6 +1642,8 @@ pub enum TestGatePoint {
     Load,
     /// In `read` and `update`, after loading and before the data lock.
     BeforeDataLock,
+    /// In `update_if_epoch`, after loading and before the commit.
+    BeforeCommit,
     /// In the flush write, after the retired check and before the
     /// database write, with the entry write lock held.
     BeforeAtomicWrite,
@@ -2426,6 +2468,8 @@ impl SubsonicUserState {
     ) -> Result<T, UserStateError> {
         let entry = self.entry_for_active(key)?;
         self.ensure_loaded(&entry, key).await?;
+        #[cfg(test)]
+        self.test_gate(key, TestGatePoint::BeforeCommit).await;
         let result = {
             let mut data = lock(&entry.data);
             if entry.retired.load(Ordering::SeqCst) || !self.is_configured(key) || self.epoch(key) != epoch {
@@ -2623,10 +2667,12 @@ impl SubsonicUserState {
     }
 
     /// Whether the recorded history of one key already holds this
-    /// playback id for this track, so a submission naming it
-    /// answers recorded without counting again. The history is
-    /// the bounded recent plays, newest first; Io failures of the
-    /// cold load surface to the caller.
+    /// playback id for this track through the Web adapter, so a
+    /// submission naming it answers recorded without counting
+    /// again. Plays a REST caller recorded under the same id
+    /// never answer here. The history is the bounded recent
+    /// plays, newest first; Io failures of the cold load surface
+    /// to the caller.
     pub async fn has_recorded_web_playback(
         &self,
         key: &str,
@@ -2662,13 +2708,16 @@ impl SubsonicUserState {
                 return None;
             }
         }
-        // A minted id must not collide with a live client id: the
-        // sequence does not know ids clients picked freely, so
-        // pick under the lock and skip every live attempt.
+        // A minted id is a fresh random id, unique across
+        // restarts: a per-process sequence would repeat its
+        // first value after a restart and could satisfy the
+        // receipt of a play recorded before it. It must still
+        // not collide with a live client id, so pick under the
+        // lock and skip every live attempt.
         let playback_id = match wanted {
             Some(id) => id,
             None => loop {
-                let candidate = format!("web-{}", self.next_now_playing_report());
+                let candidate = format!("web-{}", uuid::Uuid::new_v4());
                 if !owned.iter().any(|attempt| attempt.playback_id == candidate) {
                     break candidate;
                 }
@@ -3195,11 +3244,6 @@ async fn persist_snapshot(
         key_guard.restore_now();
         return Ok(PersistOutcome::Stale);
     }
-    let (persisted_generation, persisted_version) = entry.persisted_marker();
-    if snapshot.generation == persisted_generation && snapshot.version <= persisted_version {
-        key_guard.restore_now();
-        return Ok(PersistOutcome::AlreadyPersisted);
-    }
     let path = storage_dir.join("subsonic").join("users").join(format!("{}.db", state_stem(key)));
     // After an ambiguous commit error the batch may or may not be
     // durable, so the tracked keys no longer describe the disk.
@@ -3215,7 +3259,25 @@ async fn persist_snapshot(
     let database_missing = tokio::fs::metadata(&path).await.is_err();
     let reconcile = entry.baseline_is_unknown()
         || (database_missing && (entry.persisted_marker() != (0, 0) || entry.loaded_from_disk.load(Ordering::SeqCst)));
-    let (upserts, deletes) = if reconcile {
+    // The already persisted shortcut runs only against an intact
+    // database: when the file vanished, the reconcile above turns
+    // this flush into a complete rewrite instead. A new account
+    // that never persisted and loaded nothing from disk holds no
+    // database to lose, so its empty flush stays a no-op here
+    // and creates no file.
+    let (persisted_generation, persisted_version) = entry.persisted_marker();
+    if !reconcile && snapshot.generation == persisted_generation && snapshot.version <= persisted_version {
+        key_guard.restore_now();
+        return Ok(PersistOutcome::AlreadyPersisted);
+    }
+    // An incremental batch opens the database in existing
+    // required mode, so a file lost after the check above fails
+    // the open instead of silently becoming an empty tree that
+    // only the changed records land in. Creation stays allowed
+    // for a reconciled full write and for a genuinely new state.
+    let mut allow_create =
+        reconcile || (entry.persisted_marker() == (0, 0) && !entry.loaded_from_disk.load(Ordering::SeqCst));
+    let (mut upserts, mut deletes) = if reconcile {
         match reconciled_diff(entry, username, &path, snapshot.generation, &mut key_guard).await? {
             BaselineDiff::Stale => return Ok(PersistOutcome::Stale),
             BaselineDiff::AlreadyPersisted => return Ok(PersistOutcome::AlreadyPersisted),
@@ -3237,22 +3299,81 @@ async fn persist_snapshot(
             let _ = released.wait_for(|value| *value).await;
         }
     }
-    let upsert_count = upserts.len();
-    let delete_count = deletes.len();
-    // The batch commit blocks on disk, so it runs on the blocking
-    // pool instead of the async executor. The owned write gate
-    // moves into the closure, so it stays held until the blocking
-    // write returns even when this future is dropped (a timed-out
-    // shutdown flush): a retry then waits for that commit before
-    // it reads its baseline instead of diffing against a stale
-    // file the old write is about to overwrite.
-    let write_path = path.clone();
+    let mut upsert_count = upserts.len();
+    let mut delete_count = deletes.len();
+    let mut write_guard = Some(write_guard);
+    loop {
+        let gate = match write_guard.take() {
+            Some(gate) => gate,
+            None => entry.write_lock.clone().lock_owned().await,
+        };
+        let dispatched = dispatch_snapshot_write(entry, key, &path, gate, upserts, deletes, allow_create).await;
+        match dispatched {
+            Ok(()) => {
+                #[cfg(test)]
+                if entry.test_fail_after_write.swap(false, Ordering::SeqCst) {
+                    key_guard.restore_and_mark_unknown();
+                    return Err(UserStateError::Io(format!(
+                        "could not write user state {}: injected commit error",
+                        path.display()
+                    )));
+                }
+                break;
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound && !allow_create => {
+                // The database vanished after the check above.
+                // Reconcile against what is really on disk (a
+                // missing file diffs against the empty state)
+                // and let the retry create the complete write.
+                match reconciled_diff(entry, username, &path, snapshot.generation, &mut key_guard).await? {
+                    BaselineDiff::Stale => return Ok(PersistOutcome::Stale),
+                    BaselineDiff::AlreadyPersisted => return Ok(PersistOutcome::AlreadyPersisted),
+                    BaselineDiff::Diff { upserts: full_upserts, deletes: full_deletes, generation, version } => {
+                        upserts = full_upserts;
+                        deletes = full_deletes;
+                        write_generation = generation;
+                        write_version = version;
+                        upsert_count = upserts.len();
+                        delete_count = deletes.len();
+                    }
+                }
+                allow_create = true;
+            }
+            Err(err) => {
+                key_guard.restore_and_mark_unknown();
+                return Err(UserStateError::Io(format!("could not write user state {}: {err}", path.display())));
+            }
+        }
+    }
+    key_guard.disarm();
+    entry.mark_persisted(write_generation, write_version);
+    Ok(PersistOutcome::Written { upserts: upsert_count, deletes: delete_count })
+}
+
+/// Runs one batch commit on the blocking pool instead of the
+/// async executor. The owned write gate moves into the closure,
+/// so it stays held until the blocking write returns even when
+/// the awaiting future is dropped (a timed-out shutdown flush):
+/// a retry then waits for that commit before it reads its
+/// baseline instead of diffing against a stale file the old
+/// write is about to overwrite.
+#[cfg_attr(not(test), allow(unused_variables))]
+async fn dispatch_snapshot_write(
+    entry: &Arc<UserEntry>,
+    key: &str,
+    path: &Path,
+    gate: tokio::sync::OwnedMutexGuard<()>,
+    upserts: Vec<(StateKey, StateRecord)>,
+    deletes: Vec<StateKey>,
+    create_if_missing: bool,
+) -> io::Result<()> {
     #[cfg(test)]
     let write_hold = lock(&entry.test_flush_hold)
         .clone()
         .filter(|hold| hold.key == key && hold.point == TestGatePoint::DuringAtomicWrite);
+    let write_path = path.to_path_buf();
     let dispatched = tokio::task::spawn_blocking(move || {
-        let _gate = write_guard;
+        let _gate = gate;
         #[cfg(test)]
         if let Some(hold) = &write_hold {
             hold.entered.fetch_add(1, Ordering::SeqCst);
@@ -3261,33 +3382,13 @@ async fn persist_snapshot(
                 std::thread::sleep(std::time::Duration::from_millis(1));
             }
         }
-        write_user_diff(&write_path, &upserts, &deletes)
+        write_user_diff(&write_path, &upserts, &deletes, create_if_missing)
     })
     .await;
     match dispatched {
-        Ok(Ok(())) =>
-        {
-            #[cfg(test)]
-            if entry.test_fail_after_write.swap(false, Ordering::SeqCst) {
-                key_guard.restore_and_mark_unknown();
-                return Err(UserStateError::Io(format!(
-                    "could not write user state {}: injected commit error",
-                    path.display()
-                )));
-            }
-        }
-        Ok(Err(err)) => {
-            key_guard.restore_and_mark_unknown();
-            return Err(UserStateError::Io(format!("could not write user state {}: {err}", path.display())));
-        }
-        Err(err) => {
-            key_guard.restore_and_mark_unknown();
-            return Err(UserStateError::Io(format!("could not write user state {}: {err}", path.display())));
-        }
+        Ok(result) => result,
+        Err(err) => Err(io::Error::other(format!("blocking write failed: {err}"))),
     }
-    key_guard.disarm();
-    entry.mark_persisted(write_generation, write_version);
-    Ok(PersistOutcome::Written { upserts: upsert_count, deletes: delete_count })
 }
 
 /// Re-reads the database at `path` and diffs the live state
@@ -3414,6 +3515,12 @@ fn recent_playback_id(data: &UserStateData, index: usize) -> String {
     data.recent_playback_ids.get(index).cloned().unwrap_or_default()
 }
 
+/// The Web source flag of one recent play by index. Plays
+/// without one count as not from the Web adapter.
+fn recent_playback_from_web(data: &UserStateData, index: usize) -> bool {
+    data.recent_playback_from_web.get(index).copied().unwrap_or(false)
+}
+
 fn recent_play_seq(data: &UserStateData, index: usize) -> u64 {
     data.recent_play_seqs
         .get(index)
@@ -3438,6 +3545,7 @@ fn recent_records_index(data: &UserStateData, dirty: &BTreeSet<StateKey>) -> Opt
                     played_at_ms: *played_at_ms,
                     seq,
                     playback_id: recent_playback_id(data, index),
+                    from_web: recent_playback_from_web(data, index),
                 };
                 (recent_play_key(*played_at_ms, seq), StateRecord::RecentPlay(stored))
             })
@@ -3499,6 +3607,7 @@ fn record_value(
                         played_at_ms: *played_at_ms,
                         seq,
                         playback_id: recent_playback_id(data, index),
+                        from_web: recent_playback_from_web(data, index),
                     })
                 })
             })
@@ -3567,6 +3676,7 @@ fn state_records(data: &UserStateData) -> BTreeMap<StateKey, StateRecord> {
             played_at_ms: *played_at_ms,
             seq,
             playback_id: recent_playback_id(data, index),
+            from_web: recent_playback_from_web(data, index),
         };
         records.insert(recent_play_key(*played_at_ms, seq), StateRecord::RecentPlay(stored));
     }
@@ -3716,6 +3826,7 @@ fn records_to_data(records: impl Iterator<Item = io::Result<(StateKey, StateReco
                 data.recent_plays.push((stored.track_id, stored.played_at_ms));
                 data.recent_play_seqs.push(stored.seq);
                 data.recent_playback_ids.push(stored.playback_id);
+                data.recent_playback_from_web.push(stored.from_web);
             }
             (kind, _) => {
                 return Err(io::Error::new(
@@ -3844,9 +3955,21 @@ pub(crate) fn write_state_db_for_test(path: &Path, data: &UserStateData) {
     tree.store(path).expect("state db");
 }
 
-/// Writes one record diff as a single batch commit.
-fn write_user_diff(path: &Path, upserts: &[(StateKey, StateRecord)], deletes: &[StateKey]) -> io::Result<()> {
-    ensure_user_db_file(path)?;
+/// Writes one record diff as a single batch commit. With
+/// `create_if_missing` a missing database starts empty first;
+/// without it the open requires the existing database and a
+/// vanished file fails with `NotFound`, so the caller can
+/// reconcile instead of landing an incremental batch in a
+/// fresh empty tree.
+fn write_user_diff(
+    path: &Path,
+    upserts: &[(StateKey, StateRecord)],
+    deletes: &[StateKey],
+    create_if_missing: bool,
+) -> io::Result<()> {
+    if create_if_missing {
+        ensure_user_db_file(path)?;
+    }
     if upserts.is_empty() && deletes.is_empty() {
         return Ok(());
     }
@@ -3908,6 +4031,14 @@ mod tests {
 
     fn read_state_db(path: &std::path::Path) -> UserStateData {
         super::load_user_db(path).expect("state db loads").expect("state db exists")
+    }
+
+    /// Releases its hold on drop, so a panicking assertion can
+    /// never leave a parked blocking write waiting forever.
+    struct HoldReleaseGuard(Arc<super::TestLoadHold>);
+
+    impl Drop for HoldReleaseGuard {
+        fn drop(&mut self) { self.0.release(); }
     }
 
     /// Moves the mtime past a cached copy, so a rewritten database
@@ -6675,6 +6806,105 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn explicit_flush_after_database_loss_without_edit_recreates_database() {
+        let dir = TempDir::new().expect("temp dir");
+        let store = test_store(dir.path());
+        store.flush_user("music:bob").await.expect("empty flush");
+        assert!(!user_file(dir.path(), "music:bob").exists(), "a new account without state creates no database");
+        store
+            .update("music:alice", |data| {
+                data.set_starred("song-1".to_string(), 100);
+                Ok(())
+            })
+            .await
+            .expect("first commit");
+        store.flush_user("music:alice").await.expect("first flush");
+        let path = user_file(dir.path(), "music:alice");
+        std::fs::remove_file(&path).expect("database removed");
+        let _ = std::fs::remove_file(tuliprox_repository::wal_path(&path));
+        let _ = std::fs::remove_file(tuliprox_repository::wal_temporary_path(&path));
+        store.flush_user("music:alice").await.expect("flush after loss without edit");
+        assert!(path.exists(), "the explicit flush recreates the lost database instead of skipping the write");
+        let reopened = test_store(dir.path());
+        let loaded = reopened.snapshot("music:alice").await.expect("reopened snapshot");
+        assert_eq!(loaded.starred.get("song-1"), Some(&100), "the complete state lands after the loss");
+    }
+
+    #[tokio::test]
+    async fn database_loss_after_the_flush_check_reconciles_instead_of_an_incremental_write() {
+        let dir = TempDir::new().expect("temp dir");
+        let store = Arc::new(test_store(dir.path()));
+        store
+            .update("music:alice", |data| {
+                data.set_starred("song-1".to_string(), 100);
+                Ok(())
+            })
+            .await
+            .expect("first commit");
+        store.flush_user("music:alice").await.expect("first flush");
+        store
+            .update("music:alice", |data| {
+                data.set_starred("song-2".to_string(), 200);
+                Ok(())
+            })
+            .await
+            .expect("second commit");
+        let hold = store.arm_test_hold("music:alice", super::TestGatePoint::BeforeAtomicWrite);
+        let _release_keepalive = hold.released.subscribe();
+        let release_guard = HoldReleaseGuard(Arc::clone(&hold));
+        let flush_store = Arc::clone(&store);
+        let flush = tokio::spawn(async move { flush_store.flush_user("music:alice").await });
+        for _ in 0..5000 {
+            if hold.entered_count() >= 1 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+        assert_eq!(hold.entered_count(), 1, "the flush parks after its database check");
+        let path = user_file(dir.path(), "music:alice");
+        std::fs::remove_file(&path).expect("database removed while the flush parks");
+        let _ = std::fs::remove_file(tuliprox_repository::wal_path(&path));
+        let _ = std::fs::remove_file(tuliprox_repository::wal_temporary_path(&path));
+        drop(release_guard);
+        flush.await.expect("flush task").expect("flush after loss");
+        let reopened = test_store(dir.path());
+        let loaded = reopened.snapshot("music:alice").await.expect("reopened snapshot");
+        assert_eq!(loaded.starred.get("song-1"), Some(&100), "the earlier star survives an incremental-looking write");
+        assert_eq!(loaded.starred.get("song-2"), Some(&200), "the later star lands");
+    }
+
+    #[test]
+    fn minted_playback_ids_do_not_repeat_after_restart() {
+        let dir = TempDir::new().expect("temp dir");
+        let store = test_store(dir.path());
+        let first = store.register_web_playback("music:alice", "song-1", None, Some(100), 10_000);
+        assert!(first.starts_with("web-"), "an unset id gets minted: {first}");
+        let reopened = test_store(dir.path());
+        let second = reopened.register_web_playback("music:alice", "song-1", None, Some(100), 20_000);
+        assert_ne!(first, second, "a restarted process mints a fresh id instead of repeating the first one");
+        assert_eq!(
+            reopened.register_web_playback("music:alice", "song-1", Some(&second), Some(100), 21_000),
+            second,
+            "refreshing an attempt keeps its minted id"
+        );
+    }
+
+    #[test]
+    fn rest_recorded_playback_id_does_not_answer_the_web_receipt() {
+        let mut data = UserStateData::default();
+        data.record_recent_play_with_playback_source("song-1", 5_000, "pb-rest", false);
+        assert!(
+            !data.recorded_playback_in("song-1", "pb-rest"),
+            "a play recorded outside the Web adapter never satisfies the Web receipt lookup"
+        );
+        data.record_recent_play_with_playback("song-1", 6_000, "pb-rest");
+        assert!(
+            data.recorded_playback_in("song-1", "pb-rest"),
+            "the same id recorded through the Web adapter answers the receipt"
+        );
+    }
+
+    #[tokio::test]
     async fn timed_out_dispatched_write_keeps_the_gate_until_it_commits() {
         let dir = TempDir::new().expect("temp dir");
         let store = Arc::new(test_store(dir.path()));
@@ -6695,6 +6925,7 @@ mod tests {
             .expect("second commit");
         let hold = store.arm_test_hold("music:alice", super::TestGatePoint::DuringAtomicWrite);
         let _release_keepalive = hold.released.subscribe();
+        let release_guard = HoldReleaseGuard(Arc::clone(&hold));
         let flush_store = Arc::clone(&store);
         let flush = tokio::spawn(async move { flush_store.flush_user("music:alice").await });
         for _ in 0..5000 {
@@ -6718,8 +6949,11 @@ mod tests {
         let retry_store = Arc::clone(&store);
         let mut retry = tokio::spawn(async move { retry_store.flush_user("music:alice").await });
         let waited = tokio::time::timeout(std::time::Duration::from_millis(150), &mut retry).await;
+        // Release before asserting: if the retry finished early,
+        // the assertion panics and the parked blocking write must
+        // still be let go instead of hanging the test process.
+        drop(release_guard);
         assert!(waited.is_err(), "the retry waits for the dispatched write instead of reading a stale baseline");
-        hold.release();
         let retried = retry.await.expect("retry task");
         retried.expect("retry flush completes");
         store.flush_all().await;
@@ -6756,6 +6990,7 @@ mod tests {
         );
         let loaded = reopened.snapshot("music:alice").await.expect("snapshot");
         assert_eq!(loaded.recent_playback_ids, vec!["pb-1".to_string(), String::new()]);
+        assert_eq!(loaded.recent_playback_from_web, vec![true, false], "the stored source survives the restart");
     }
 
     #[tokio::test]

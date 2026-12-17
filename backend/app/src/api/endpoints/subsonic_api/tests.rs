@@ -2585,6 +2585,39 @@ async fn scrobble_now_playing_counts_and_hook() {
 }
 
 #[tokio::test]
+async fn rest_scrobble_playback_id_never_answers_the_web_receipt() {
+    let dir = tempfile::TempDir::new().expect("temp dir");
+    let (state, fixture) = state_with_fixture_in(Some(dir.path()));
+    let auth = auth_query("alice", "musicpass");
+    let alpha = fixture.track_id("Alpha Song");
+    // A live Web attempt of the same track exists, as a Web
+    // now-playing report would have registered it.
+    let registered =
+        state.subsonic_users.register_web_playback("music:alice-id", &alpha, Some("pb-rest"), Some(100), 1_000_000);
+    assert_eq!(registered, "pb-rest");
+    let (_, body) = call(
+        &state,
+        Method::GET,
+        &format!("/rest/scrobble?f=json&id={alpha}&time=1000&playback_id=pb-rest&{auth}"),
+        None,
+    )
+    .await;
+    assert_eq!(status_field(&body), "ok", "{body}");
+    assert!(
+        !state
+            .subsonic_users
+            .has_recorded_web_playback("music:alice-id", &alpha, "pb-rest")
+            .await
+            .expect("web receipt lookup"),
+        "the REST recorded play does not satisfy the Web receipt"
+    );
+    let snapshot = state.subsonic_users.snapshot("music:alice-id").await.expect("snapshot");
+    assert_eq!(snapshot.plays.get(&alpha).map_or(0, |stat| stat.count), 1, "the REST report still counts its play");
+    assert_eq!(snapshot.recent_playback_ids, vec!["pb-rest".to_string()]);
+    assert_eq!(snapshot.recent_playback_from_web, vec![false], "the stored source marks the REST play");
+}
+
+#[tokio::test]
 async fn now_playing_rows_land_before_the_connection_load_in_report_order() {
     let dir = tempfile::TempDir::new().expect("temp dir");
     let (state, fixture) = state_with_fixture_in(Some(dir.path()));
@@ -2793,6 +2826,7 @@ async fn scrobble_keeps_the_epoch_captured_at_authentication() {
             view,
             state: Arc::clone(&state),
             params,
+            web_adapter: false,
             user: Some(auth_user.clone()),
             headers: HeaderMap::new(),
             fingerprint: crate::auth::Fingerprint::from_headers_and_addr(&HeaderMap::new(), addr),
@@ -2848,6 +2882,7 @@ async fn user_state_writes_keep_the_epoch_captured_at_authentication() {
             view,
             state: Arc::clone(&state),
             params: super::params::SubsonicParams::from_query_and_body(Some(&full), None),
+            web_adapter: false,
             user: Some(auth_user.clone()),
             headers: HeaderMap::new(),
             fingerprint: crate::auth::Fingerprint::from_headers_and_addr(&HeaderMap::new(), addr),
@@ -3052,6 +3087,7 @@ async fn stale_epoch_reads_do_not_leak_recreated_user_state() {
             view,
             state: Arc::clone(&state),
             params: super::params::SubsonicParams::from_query_and_body(Some(&full), None),
+            web_adapter: false,
             user: Some(auth_user.clone()),
             headers: HeaderMap::new(),
             fingerprint: crate::auth::Fingerprint::from_headers_and_addr(&HeaderMap::new(), addr),
@@ -3127,6 +3163,7 @@ async fn get_playlists_fails_when_the_account_is_deleted_mid_call() {
         view,
         state: Arc::clone(&state),
         params: super::params::SubsonicParams::from_query_and_body(Some(&query), None),
+        web_adapter: false,
         user: Some(auth_user),
         headers: HeaderMap::new(),
         fingerprint: crate::auth::Fingerprint::from_headers_and_addr(&HeaderMap::new(), addr),
@@ -3261,6 +3298,7 @@ async fn get_playlists_disk_pass_skips_owner_loaded_mid_call() {
         view,
         state: Arc::clone(&state),
         params: super::params::SubsonicParams::from_query_and_body(Some(&query), None),
+        web_adapter: false,
         user: Some(auth_user),
         headers: HeaderMap::new(),
         fingerprint: crate::auth::Fingerprint::from_headers_and_addr(&HeaderMap::new(), addr),

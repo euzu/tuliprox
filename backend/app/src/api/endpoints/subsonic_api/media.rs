@@ -2023,6 +2023,7 @@ mod tests {
         let req = super::super::SubsonicRequest {
             state,
             params: super::super::params::SubsonicParams::from_query_and_body(Some("id=tr-1"), None),
+            web_adapter: false,
             user: None,
             index: Arc::new(tuliprox_library::library::music_index::MusicIndex::empty()),
             view: crate::api::model::MusicView::build(

@@ -367,6 +367,7 @@ fn jwt_subsonic_request(
     SubsonicRequest {
         state,
         params,
+        web_adapter: true,
         user: Some(SubsonicUser {
             username: api_user.user.username.clone(),
             credentials: Arc::clone(&api_user.user),
@@ -2527,6 +2528,12 @@ async fn post_spotify_import(
         })
         .await
         {
+            // An already absent named destination mismatches at
+            // once, before any fetch can mask it with a 502; the
+            // commit keeps its check for a mid-fetch deletion.
+            Ok(SpotifyDestination::NamedAbsent { .. }) => {
+                return error_response(StatusCode::CONFLICT, "import_destination_mismatch");
+            }
             Ok(snapshot) => Some(snapshot),
             Err(response) => return response,
         }
@@ -3221,8 +3228,7 @@ async fn report_play(
     }
     let mut admission = WebPlayAdmission::Dropped;
     if visible {
-        admission =
-            state.subsonic_users.admit_web_play_report(&access.key, id, submission, body.playback_id.as_deref(), now);
+        admission = state.subsonic_users.admit_web_play_report(&access.key, id, submission, named_id.as_deref(), now);
         match admission {
             WebPlayAdmission::AlreadyRecorded => {
                 return Json(MusicScrobbleResponseDto { recorded: true }).into_response();
@@ -3442,6 +3448,7 @@ fn media_request(
     SubsonicRequest {
         state,
         params,
+        web_adapter: false,
         user: Some(resolved.user),
         index,
         view: resolved.view,
@@ -9275,10 +9282,12 @@ mod tests {
             Some(100),
             now_ms(),
         );
-        // Park the first submission inside the state load, then drop
-        // its handler future as a client disconnect would. The claim
-        // must free so the retry can still count the play.
-        let hold = env.state.subsonic_users.arm_test_hold("music:nora-id", crate::api::model::TestGatePoint::Load);
+        // Warm the state load, then park the first submission
+        // between its claim and its commit. A second submission
+        // must not claim the attempt while the first one parks.
+        env.state.subsonic_users.snapshot("music:nora-id").await.expect("warm load");
+        let hold =
+            env.state.subsonic_users.arm_test_hold("music:nora-id", crate::api::model::TestGatePoint::BeforeCommit);
         // Keeps one receiver alive so the release below still
         // stores its value after the dropped request lets go of
         // its own receiver.
@@ -9302,7 +9311,14 @@ mod tests {
             }
             tokio::time::sleep(std::time::Duration::from_millis(1)).await;
         }
-        assert_eq!(hold.entered_count(), 1, "the submission parks in the state load");
+        assert_eq!(hold.entered_count(), 1, "the submission parks between claim and commit");
+        assert_eq!(
+            env.state
+                .subsonic_users
+                .admit_web_play_report("music:nora-id", &ids.alpha, true, Some("drop-1"), now_ms(),),
+            WebPlayAdmission::Dropped,
+            "no second submission claims the attempt while the first one parks"
+        );
         dropped.abort();
         let _ = dropped.await;
         hold.release();
@@ -9368,6 +9384,66 @@ mod tests {
             call_jwt(&env.state, &env.nora, "PUT", &format!("/api/v1/me/music/star/track/{}", ids.alpha), None).await;
         assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
         assert_eq!(body, serde_json::json!({ "error": "internal_error" }));
+    }
+
+    #[tokio::test]
+    async fn overlong_playback_id_submission_uses_the_live_now_playing_row() {
+        let env = setup_env().await;
+        let ids = &env.ids;
+        write_catalog(&env.state, "empty", std::slice::from_ref(&ids.alpha));
+        let (status, body) = call_jwt(
+            &env.state,
+            &env.nora,
+            "POST",
+            &format!("/api/v1/me/music/now-playing/{}", ids.alpha),
+            Some(serde_json::json!({})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(
+            body["playback_id"].as_str().is_some_and(|id| id.starts_with("web-")),
+            "now playing mints an attempt id: {body}"
+        );
+        let (status, body) = call_jwt(
+            &env.state,
+            &env.nora,
+            "POST",
+            &format!("/api/v1/me/music/scrobble/{}", ids.alpha),
+            Some(serde_json::json!({ "time_ms": 9000, "playback_id": "x".repeat(129) })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(
+            body,
+            serde_json::json!({ "recorded": true }),
+            "an overlong id counts as unnamed and uses the live row"
+        );
+        let after = env.state.subsonic_users.snapshot("music:nora-id").await.expect("snapshot");
+        assert_eq!(after.plays.get(&ids.alpha).map_or(0, |stat| stat.count), 1, "the evidenced play counts once");
+    }
+
+    #[tokio::test]
+    async fn spotify_absent_named_destination_mismatches_without_fetching() {
+        let env = setup_env().await;
+        let fake = Arc::new(FakeEmbedFetcher::new(Err(EmbedFetchError::Upstream)));
+        let (status, _, body) = import_call(
+            &env.state,
+            &fake,
+            &env.alice,
+            serde_json::json!({
+                "link": IMPORT_PLAYLIST_LINK,
+                "preview": false,
+                "destination_playlist_id": "pl-nope",
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(
+            body,
+            serde_json::json!({ "error": "import_destination_mismatch" }),
+            "an already absent named destination mismatches before any fetch"
+        );
+        assert!(fake.seen_urls().is_empty(), "the embed is never fetched: {:?}", fake.seen_urls());
     }
 
     #[tokio::test]

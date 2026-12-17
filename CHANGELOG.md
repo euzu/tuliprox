@@ -2,6 +2,31 @@
 
 ## Unreleased
 
+- **Web player queue reconciliation, now playing on resume, and Spotify re-import reload.** A queue page older
+  than the acknowledged position version now gets one fresh read, then the client recovers to the server page
+  instead of re-reading the same page forever after a restart. Pressing Play or Resume publishes now playing for
+  the current track again, so a resume after the now-playing row expired shows the track; scrobble retries still
+  refresh silently. A late queue-restore answer only fills a missing server version or revision and never
+  replaces one a read or write already established. On the artist page, a discarded top-track page no longer
+  reconciles star states. In the Spotify import dialog, a failed destination Reload now says so and keeps Reload
+  available, and Preview stays blocked until Reload succeeds, after which a fresh preview is required before
+  saving.
+
+- **Web scrobble receipts only match Web-recorded plays, minted playback ids never repeat after a restart,
+  and a vanished state database is rewritten in full.** Each recorded play now stores whether the Web adapter
+  recorded it, so an id a Subsonic REST caller supplies can no longer satisfy the Web receipt for the same
+  account and track; REST reports still count and forward as before. Server-minted playback ids are fresh
+  random ids, so the first unnamed report after a restart cannot repeat the id of a play recorded before it,
+  and an overlong submitted id counts as unnamed at admission, so it can submit on the live now-playing
+  evidence. A Spotify save whose named destination is already absent answers `import_destination_mismatch`
+  before fetching, instead of a fetch failure masking it. State flushes check for a lost database before
+  skipping an up-to-date write and open incremental batches against the existing database only, reconciling
+  against disk when the file vanished mid-flush, so an explicit flush recreates a removed database in full
+  while a new account without state still creates none. Two documented limits of the retry receipt: the
+  history keeps the 1500 plays with the newest playback times, so an older-timestamped submission can leave
+  the window at once, and an acknowledgement can land before its scheduled flush, so a stop in between loses
+  the history record and a retry after the restart can count the play again.
+
 - **Scrobble retries dedup on the recorded play, evidence refresh never publishes now playing, and a
   missing state database rewrites in full.** The Web playback id lands with the recorded play, so a
   resubmission naming it answers `{ "recorded": true }` without counting again - also after the live

@@ -3,10 +3,11 @@ use super::{
     library::InfiniteScrollTrigger,
     menus::{play_source, reconcile_star_overrides_at, use_star_overrides, MusicStarButton, TextInputDialog},
     model::{
-        append_page, artist_next_page, format_duration_secs, group_tracks_by_disc, mosaic_cover_urls,
-        playlist_header_applies, playlist_header_keeps_rows, playlist_page_action, playlist_paging_blocked,
-        playlist_retry_action, spans_multiple_discs, top_tracks_page_needs_restart, PlaylistPageAction, PlaylistRetry,
-        SearchGuard, COVER_SIZE_CARD, COVER_SIZE_LARGE, COVER_SIZE_SMALL, LIBRARY_PAGE_LIMIT,
+        append_page, artist_next_page, artist_page_reconciles_top_tracks, format_duration_secs, group_tracks_by_disc,
+        mosaic_cover_urls, playlist_header_applies, playlist_header_keeps_rows, playlist_page_action,
+        playlist_paging_blocked, playlist_retry_action, spans_multiple_discs, top_tracks_page_needs_restart,
+        PlaylistPageAction, PlaylistRetry, SearchGuard, COVER_SIZE_CARD, COVER_SIZE_LARGE, COVER_SIZE_SMALL,
+        LIBRARY_PAGE_LIMIT,
     },
     music_tab::MusicPageProps,
     spotify_import::SpotifyImportDialog,
@@ -437,10 +438,22 @@ pub fn ArtistPage(props: &ArtistPageProps) -> Html {
                 match result {
                     Ok(Some(dto)) => {
                         let dto = owned(dto);
-                        let fresh: Vec<(String, bool)> = std::iter::once((dto.artist.id.clone(), dto.artist.starred))
-                            .chain(dto.top_tracks.iter().map(|track| (track.id.clone(), track.starred)))
-                            .chain(dto.albums.iter().map(|album| (album.id.clone(), album.starred)))
-                            .collect();
+                        let held_now = (*detail).clone().filter(|(id, _)| id == &artist_id);
+                        let top_restart = advance_top
+                            && top_offset > 0
+                            && held_now.as_ref().is_some_and(|(_, current)| {
+                                top_tracks_page_needs_restart(
+                                    &current.top_tracks,
+                                    current.top_tracks_total,
+                                    &dto.top_tracks,
+                                    dto.top_tracks_total,
+                                )
+                            });
+                        let mut fresh: Vec<(String, bool)> = vec![(dto.artist.id.clone(), dto.artist.starred)];
+                        if artist_page_reconciles_top_tracks(advance_top, top_offset, albums_offset, top_restart) {
+                            fresh.extend(dto.top_tracks.iter().map(|track| (track.id.clone(), track.starred)));
+                        }
+                        fresh.extend(dto.albums.iter().map(|album| (album.id.clone(), album.starred)));
                         reconcile_star_overrides_at(&on_star_overrides, fresh, fetch_revision);
                         if top_offset == 0 && albums_offset == 0 {
                             let loaded = ArtistDetail {
@@ -453,7 +466,6 @@ pub fn ArtistPage(props: &ArtistPageProps) -> Html {
                             top_restart_failed.set(false);
                             detail.set(Some((artist_id, Rc::new(loaded))));
                         } else {
-                            let held_now = (*detail).clone().filter(|(id, _)| id == &artist_id);
                             let Some((_, current)) = held_now else { return };
                             let held_tracks = current.top_tracks.clone();
                             let held_albums = current.albums.clone();
@@ -462,14 +474,6 @@ pub fn ArtistPage(props: &ArtistPageProps) -> Html {
                             // the top list from zero; the album
                             // page of the same answer appends as
                             // usual, independent of the ranking.
-                            let top_restart = advance_top
-                                && top_offset > 0
-                                && top_tracks_page_needs_restart(
-                                    &held_tracks,
-                                    held_top_total,
-                                    &dto.top_tracks,
-                                    dto.top_tracks_total,
-                                );
                             // Release the held references first so
                             // the appends reuse the buffers; no
                             // await separates the sets, so the page

@@ -910,6 +910,30 @@ fn an_artist_pages_albums_while_its_top_restart_is_pending() {
 }
 
 #[test]
+fn only_installed_artist_top_tracks_reconcile_star_overrides() {
+    assert!(
+        artist_page_reconciles_top_tracks(true, 0, 0, false),
+        "the first page installs its top tracks and reconciles them"
+    );
+    assert!(
+        artist_page_reconciles_top_tracks(false, 0, 0, false),
+        "an offset-zero page installs its top tracks even without advance"
+    );
+    assert!(
+        artist_page_reconciles_top_tracks(true, 100, 100, false),
+        "an appended page installs its top tracks and reconciles them"
+    );
+    assert!(
+        !artist_page_reconciles_top_tracks(true, 100, 100, true),
+        "a restarting page discards its top tracks until the restart lands"
+    );
+    assert!(
+        !artist_page_reconciles_top_tracks(false, 100, 100, false),
+        "album paging past a failed restart discards its top tracks"
+    );
+}
+
+#[test]
 fn a_top_tracks_page_restarts_when_the_ranking_shifted() {
     let held = vec![track("t-1"), track("t-2")];
     let shifted = vec![track("t-2"), track("t-3")];

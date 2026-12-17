@@ -645,6 +645,24 @@ impl MusicQueue {
 
     pub fn set_server_revision(&mut self, revision: u64) { self.server_revision = Some(revision); }
 
+    /// Fills the held server revision only while none is held: a
+    /// late restore answer supplies a missing prerequisite but
+    /// never replaces a revision another read or write set.
+    pub fn fill_missing_server_revision(&mut self, revision: u64) {
+        if self.server_revision.is_none() {
+            self.server_revision = Some(revision);
+        }
+    }
+
+    /// Fills the held position version only while none is held:
+    /// a late restore answer supplies a missing prerequisite but
+    /// never replaces a version another read or write set.
+    pub fn fill_missing_position_version(&mut self, version: u64) {
+        if self.server_position_version.is_none() {
+            self.server_position_version = Some(version);
+        }
+    }
+
     /// The position version the last accepted position write (or
     /// page or ops answer) carried. The next position write sends
     /// it back, so the server can reject a delayed older save.
@@ -652,13 +670,6 @@ impl MusicQueue {
     pub fn server_position_version(&self) -> Option<u64> { self.server_position_version }
 
     pub fn set_position_version(&mut self, version: u64) { self.reconcile_position_version(version); }
-
-    /// Adopts one server position version as the held one,
-    /// lower included: an authoritative recovery page or an
-    /// empty restore is the server truth after a restart, and
-    /// keeping a higher in-memory acknowledgement would strand
-    /// every later write on a version the server never stored.
-    pub fn adopt_position_version(&mut self, version: u64) { self.server_position_version = Some(version); }
 
     /// Forgets the acknowledged revision and position version
     /// after a conflict: the next authoritative page applies
@@ -2481,6 +2492,26 @@ mod tests {
         assert_eq!(queue.server_position_version(), Some(7), "an extending page never lowers it either");
         queue.set_position_version(6);
         assert_eq!(queue.server_position_version(), Some(7), "a stale setter call never lowers it");
+    }
+
+    #[test]
+    fn a_cancelled_restore_fills_only_missing_server_versions() {
+        let mut queue = MusicQueue::restore_window(&page_of(0, &[(1, "a")], 1, 1, Some(1)));
+        queue.set_position_version(7);
+        queue.set_server_revision(9);
+        queue.fill_missing_position_version(3);
+        queue.fill_missing_server_revision(4);
+        assert_eq!(
+            queue.server_position_version(),
+            Some(7),
+            "a late restore never replaces an established position version"
+        );
+        assert_eq!(queue.server_revision(), Some(9), "a late restore never replaces an established revision");
+        let mut missing = MusicQueue::new();
+        missing.fill_missing_position_version(3);
+        missing.fill_missing_server_revision(4);
+        assert_eq!(missing.server_position_version(), Some(3), "a missing version takes the restore answer");
+        assert_eq!(missing.server_revision(), Some(4), "a missing revision takes the restore answer");
     }
 
     #[test]

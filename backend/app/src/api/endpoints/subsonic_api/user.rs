@@ -845,8 +845,11 @@ pub async fn scrobble(req: SubsonicRequest) -> SubsonicResult<Value> {
         }
         // The Web adapter passes its playback id along so the
         // recorded play carries it and a retry can dedup on the
-        // history; REST clients send none.
+        // history. The trusted adapter flag decides the stored
+        // source: a REST supplied id lands under the REST source
+        // and never satisfies the Web receipt lookup.
         let playback_id = crate::api::model::web_playback_id(req.params.get("playback_id"));
+        let from_web = req.web_adapter;
         // The commit runs only for the incarnation that authenticated.
         req.state
             .subsonic_users
@@ -854,7 +857,9 @@ pub async fn scrobble(req: SubsonicRequest) -> SubsonicResult<Value> {
                 for (id, at) in &known {
                     data.record_play(id, *at);
                     match &playback_id {
-                        Some(playback_id) => data.record_recent_play_with_playback(id, *at, playback_id),
+                        Some(playback_id) => {
+                            data.record_recent_play_with_playback_source(id, *at, playback_id, from_web);
+                        }
                         None => data.record_recent_play(id, *at),
                     }
                 }

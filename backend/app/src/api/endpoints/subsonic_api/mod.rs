@@ -50,6 +50,11 @@ mod tests;
 pub struct SubsonicRequest {
     pub state: Arc<AppState>,
     pub params: SubsonicParams,
+    /// Set only by the trusted Web UI adapter, never from wire
+    /// parameters. A handler records a supplied playback id as a
+    /// Web play only under this flag, so a REST caller cannot
+    /// populate the Web receipt namespace.
+    pub web_adapter: bool,
     pub user: Option<SubsonicUser>,
     pub index: Arc<MusicIndex>,
     pub view: Arc<crate::api::model::MusicView>,
@@ -350,6 +355,7 @@ async fn dispatch(def: Arc<EndpointDef>, state: Arc<AppState>, req: Request<Body
             let request = SubsonicRequest {
                 state,
                 params: params.clone(),
+                web_adapter: false,
                 user,
                 index,
                 view,

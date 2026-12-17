@@ -595,6 +595,49 @@ fn read_ops_pending(state: &EngineState) -> bool {
 /// paused player shows the track it actually holds.
 fn source_refetch_should_load(intent_current: bool, _stopped_while_reading: bool) -> bool { intent_current }
 
+/// Fresh reads an older page earns before reconciliation
+/// recovers to the server page: a first older answer may be a
+/// delayed response, so it gets exactly one retry.
+const MAX_OLDER_PAGE_RETRIES: u8 = 1;
+
+/// What reconciliation does with a page older than the held
+/// position version whose rows lack the held selection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OlderPageAction {
+    RetryOnce,
+    Recover,
+}
+
+/// Bounds older-page reconciliation: retry once for a delayed
+/// answer, then recover to the server page as the truth instead
+/// of deferring and re-reading the same page forever.
+fn older_page_action(retries_used: u8) -> OlderPageAction {
+    if retries_used < MAX_OLDER_PAGE_RETRIES {
+        OlderPageAction::RetryOnce
+    } else {
+        OlderPageAction::Recover
+    }
+}
+
+/// How an explicit Play or Resume publishes now playing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ExplicitPlayNowPlaying {
+    Direct,
+    ViaLoad,
+}
+
+/// An explicit Play always publishes now playing for the current
+/// playback id: a loaded stream reports directly, an unloaded
+/// one reports when its load lands playing. Scrobble retries
+/// never take this path; they stay on the silent refresh route.
+fn explicit_play_now_playing_action(needs_load: bool) -> ExplicitPlayNowPlaying {
+    if needs_load {
+        ExplicitPlayNowPlaying::ViaLoad
+    } else {
+        ExplicitPlayNowPlaying::Direct
+    }
+}
+
 /// A failed page read releases the pending past-window move:
 /// no later fetch retries it against a window that stayed put.
 fn settle_pending_advance(pending: Option<(PendingAdvance, u8)>, fetch_ok: bool) -> Option<(PendingAdvance, u8)> {
@@ -971,6 +1014,7 @@ struct EngineState {
     deferred_source_play: Option<u64>,
     position_emit_second: Option<i64>,
     pending_advance: Option<(PendingAdvance, u8)>,
+    older_page_retries: u8,
     last_position_save_secs: f64,
     heard: HeardTracker,
     transcode_offset_secs: f64,
@@ -1057,6 +1101,7 @@ impl MusicPlayerEngine {
             deferred_source_play: None,
             position_emit_second: None,
             pending_advance: None,
+            older_page_retries: 0,
             last_position_save_secs: 0.0,
             heard: HeardTracker::new(),
             transcode_offset_secs: 0.0,
@@ -1747,6 +1792,7 @@ impl MusicPlayerEngine {
                     let was_writer_read = {
                         let mut state = engine.state.borrow_mut();
                         state.window_fetch_in_flight = false;
+                        state.older_page_retries = 0;
                         state.pending_advance = settle_pending_advance(state.pending_advance, false);
                         let was_writer_read = state.writer_read_in_flight;
                         state.writer_read_in_flight = false;
@@ -1778,9 +1824,7 @@ impl MusicPlayerEngine {
                     // edit still hands over the server version:
                     // held current-writing edits wait on it, and
                     // the deferred re-read adopts the window.
-                    if state.queue.server_position_version().is_none() {
-                        state.queue.adopt_position_version(page.position_version);
-                    }
+                    state.queue.fill_missing_position_version(page.position_version);
                     (false, true)
                 } else {
                     // A local selection made while this read ran
@@ -1799,15 +1843,31 @@ impl MusicPlayerEngine {
                     // the read to a fresh fetch instead of pairing
                     // the newer held version with the older page
                     // current (and its older position).
-                    let page_older =
+                    let mut page_older =
                         state.queue.server_position_version().is_some_and(|held| page.position_version < held);
                     let selection_missing = page_older
                         && before_entry
                             .is_some_and(|entry| !page.entries.iter().any(|queued| queued.entry_id == entry));
-                    if selection_missing {
+                    let recover_older =
+                        selection_missing && older_page_action(state.older_page_retries) == OlderPageAction::Recover;
+                    if selection_missing && !recover_older {
+                        state.older_page_retries = state.older_page_retries.saturating_add(1);
                         state.queue_read_deferred = true;
                         (false, true)
                     } else {
+                        if recover_older {
+                            // The fresh read is still older: the
+                            // held acknowledgement names state the
+                            // server never stored (for example
+                            // across a restart), so the page is
+                            // the truth. Clearing the held
+                            // versions lets it apply instead of
+                            // deferring into the same read forever.
+                            warn!("music queue page stayed older than the held position version; recovering to it");
+                            state.queue.clear_server_versions();
+                            page_older = false;
+                        }
+                        state.older_page_retries = 0;
                         let applied = if state.queue_revision == captured_revision {
                             state.queue.replace_window(&page);
                             true
@@ -2335,6 +2395,7 @@ impl MusicPlayerEngine {
                 if playback_registration_confirmed(answer.as_ref(), sent_id.as_deref()) {
                     let mut state = state_handle.borrow_mut();
                     if state.playback_id == sent_id {
+                        state.evidence_stale = false;
                         state.playback_confirmed_id = sent_id;
                         state.playback_confirmed_at_ms = Some(playback_evidence_stamp(dispatched_at_ms, elapsed_ms()));
                     }
@@ -2756,29 +2817,34 @@ impl MusicPlayerEngine {
             let state = self.state.borrow();
             (Self::current_track_locked(&state), state.current_stream_url.is_none(), state.position_secs)
         };
-        if track.is_none() {
-            return;
-        }
-        if needs_load {
-            let seek = (position > 0.0).then_some(position);
-            self.load_current_track(true, seek);
-        } else {
-            let generation = {
-                let mut state = self.state.borrow_mut();
-                state.playing = true;
-                state.pending_play = true;
-                // Resuming reuses the loaded stream without a new
-                // now-playing report, so the next qualifying
-                // submission refreshes its evidence first.
-                state.evidence_stale = true;
-                state.generation
-            };
-            if let Some(audio) = self.state.borrow().current_audio.clone() {
-                self.play_audio_element(audio, generation);
+        let Some(track) = track else { return };
+        match explicit_play_now_playing_action(needs_load) {
+            ExplicitPlayNowPlaying::ViaLoad => {
+                let seek = (position > 0.0).then_some(position);
+                self.load_current_track(true, seek);
             }
-            self.start_tick_interval();
-            self.update_media_session();
-            self.notify(PlayerEvent::Playback);
+            ExplicitPlayNowPlaying::Direct => {
+                let generation = {
+                    let mut state = self.state.borrow_mut();
+                    state.playing = true;
+                    state.pending_play = true;
+                    // Resuming publishes now playing for the
+                    // current playback id: the loaded row may
+                    // have expired while paused. Until that
+                    // report confirms, the evidence stays stale,
+                    // so a qualifying submission refreshes it
+                    // silently before sending.
+                    state.evidence_stale = true;
+                    state.generation
+                };
+                if let Some(audio) = self.state.borrow().current_audio.clone() {
+                    self.play_audio_element(audio, generation);
+                }
+                self.start_tick_interval();
+                self.update_media_session();
+                self.notify(PlayerEvent::Playback);
+                self.report_now_playing(&track.id);
+            }
         }
         self.schedule_position_save();
     }
@@ -3095,9 +3161,12 @@ impl MusicPlayerEngine {
                     let _ = state.restore_guard.succeed(attempt);
                     // Even an empty restore carries the server
                     // versions: a play intent made while this
-                    // read ran waits on them and sends now.
-                    state.queue.set_server_revision(page.revision);
-                    state.queue.adopt_position_version(page.position_version);
+                    // read ran waits on them and sends now. They
+                    // only fill missing slots, so a late answer
+                    // never replaces versions a read or write
+                    // already established while this one ran.
+                    state.queue.fill_missing_server_revision(page.revision);
+                    state.queue.fill_missing_position_version(page.position_version);
                 }
                 engine.kick_ops();
                 return;
@@ -3107,8 +3176,8 @@ impl MusicPlayerEngine {
                 {
                     let mut state = engine.state.borrow_mut();
                     let _ = state.restore_guard.succeed(attempt);
-                    state.queue.set_server_revision(page.revision);
-                    state.queue.adopt_position_version(page.position_version);
+                    state.queue.fill_missing_server_revision(page.revision);
+                    state.queue.fill_missing_position_version(page.position_version);
                 }
                 engine.kick_ops();
                 return;
@@ -3120,9 +3189,11 @@ impl MusicPlayerEngine {
                 if state.queue_revision != sequence_revision || state.queue.has_pending_edits() {
                     // The user already changed the queue while the
                     // saved one was loading; never restore over it.
-                    // Its held edits still take the page version,
-                    // so a play intent made during the read sends.
-                    state.queue.adopt_position_version(page.position_version);
+                    // Its held edits still take the page version
+                    // while none is held, so a play intent made
+                    // during the read sends; an established
+                    // version stays untouched.
+                    state.queue.fill_missing_position_version(page.position_version);
                     drop(state);
                     engine.kick_ops();
                     return;
@@ -4345,6 +4416,37 @@ mod tests {
             MusicPlayerEngine::current_track_id_of(&MusicQueue::new()),
             None,
             "an empty queue has no current id"
+        );
+    }
+
+    #[test]
+    fn an_older_page_reconciles_once_then_recovers_instead_of_looping() {
+        assert_eq!(
+            older_page_action(0),
+            OlderPageAction::RetryOnce,
+            "a first older page may be a delayed answer and earns one fresh read"
+        );
+        assert_eq!(
+            older_page_action(1),
+            OlderPageAction::Recover,
+            "a second older page recovers to the server page instead of looping"
+        );
+        assert_eq!(older_page_action(2), OlderPageAction::Recover);
+        assert_eq!(older_page_action(u8::MAX), OlderPageAction::Recover);
+        assert_eq!(MAX_OLDER_PAGE_RETRIES, 1);
+    }
+
+    #[test]
+    fn explicit_play_publishes_now_playing_on_both_load_paths() {
+        assert_eq!(
+            explicit_play_now_playing_action(false),
+            ExplicitPlayNowPlaying::Direct,
+            "resuming a loaded stream publishes now playing directly"
+        );
+        assert_eq!(
+            explicit_play_now_playing_action(true),
+            ExplicitPlayNowPlaying::ViaLoad,
+            "an unloaded stream publishes when its load lands playing"
         );
     }
 

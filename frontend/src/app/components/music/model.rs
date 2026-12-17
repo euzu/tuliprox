@@ -547,6 +547,22 @@ pub fn artist_next_page(
     (top_remain || albums_remain).then_some((top_loaded, albums_loaded, true))
 }
 
+/// Whether the top tracks of one fetched artist page join star
+/// reconciliation: only when this answer installs them. Offset
+/// zero replaces the held list and an advancing later page
+/// appends; a discarded page reconciles nothing. Album paging
+/// past a failed top-track restart discards its top page, and a
+/// page that triggers a restart keeps the held tracks until the
+/// restart answer lands and reconciles its own.
+pub fn artist_page_reconciles_top_tracks(
+    advance_top: bool,
+    top_offset: usize,
+    albums_offset: usize,
+    top_restart: bool,
+) -> bool {
+    (top_offset == 0 && albums_offset == 0) || (advance_top && !top_restart)
+}
+
 /// The revision one playlist carries in a playlist list, for
 /// binding an add-to-playlist retry to the refreshed list.
 pub fn playlist_revision_in(list: &[shared::model::MusicPlaylistDto], playlist_id: &str) -> Option<u64> {

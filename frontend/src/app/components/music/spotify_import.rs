@@ -210,6 +210,34 @@ pub fn import_save_destination_revision(bound: Option<Option<u64>>, live: Option
 /// preview bound.
 pub fn import_save_superseded(code: &str, save: bool) -> bool { save && code == "playlist_superseded" }
 
+/// Whether an import error makes the dialog require a
+/// destination reload before any fresh preview: a save superseded
+/// against a named destination. Without a destination there is
+/// no revision to reload. The requirement lives apart from the
+/// displayed error, so clearing the message never lifts it.
+pub fn import_reload_required_on_error(code: &str, save: bool, has_destination: bool) -> bool {
+    has_destination && import_save_superseded(code, save)
+}
+
+/// Whether Preview may run now: no reload outstanding, the dialog
+/// idle, no rate-limit countdown, and a valid link. The button
+/// and the request handler read the same gate, so neither path
+/// can preview against a stale destination revision.
+pub fn import_preview_may_run(reload_required: bool, busy: bool, countdown_active: bool, link_valid: bool) -> bool {
+    !reload_required && !busy && !countdown_active && link_valid
+}
+
+/// The reload state after one destination reload attempt, as
+/// `(required, failed)`: only a successful reload clears the
+/// requirement; a failure keeps it and reports itself.
+pub fn import_reload_settled(reloaded: bool) -> (bool, bool) {
+    if reloaded {
+        (false, false)
+    } else {
+        (true, true)
+    }
+}
+
 /// The meter values of a preview result: the found count against
 /// the total, with the total lifted to one so an empty source
 /// still renders a zero meter.
@@ -260,6 +288,12 @@ pub fn SpotifyImportDialog(props: &SpotifyImportDialogProps) -> Html {
     // re-previewing against the same stale prop forever.
     let live_destination_revision = use_state(|| props.destination_revision);
     let error = use_state(|| None::<MusicImportError>);
+    // A superseded save against a destination: Preview stays
+    // blocked until Reload succeeds, whatever the displayed
+    // error state does. A failed reload shows its own message
+    // while the requirement stands.
+    let reload_required = use_state(|| false);
+    let reload_failed = use_state(|| false);
     let countdown = use_state(|| 0u64);
     let hide_name = props.hide_name;
     let destination_playlist_id = props.destination_playlist_id.clone();
@@ -313,6 +347,8 @@ pub fn SpotifyImportDialog(props: &SpotifyImportDialogProps) -> Html {
         let close = close.clone();
         let destination_playlist_id = destination_playlist_id.clone();
         let live_destination_revision = live_destination_revision.clone();
+        let reload_required = reload_required.clone();
+        let reload_failed = reload_failed.clone();
         Rc::new(move |save: bool| {
             if *busy || *countdown > 0 {
                 return;
@@ -328,7 +364,11 @@ pub fn SpotifyImportDialog(props: &SpotifyImportDialogProps) -> Html {
             } else {
                 (*link).trim().to_string()
             };
-            if check_spotify_link(&link_text) != SpotifyLinkCheck::Valid {
+            let link_valid = check_spotify_link(&link_text) == SpotifyLinkCheck::Valid;
+            if !link_valid {
+                return;
+            }
+            if !save && !import_preview_may_run(*reload_required, *busy, *countdown > 0, link_valid) {
                 return;
             }
             let playlist_name = if save && !hide_name {
@@ -356,6 +396,8 @@ pub fn SpotifyImportDialog(props: &SpotifyImportDialogProps) -> Html {
             let on_saved = on_saved.clone();
             let close = close.clone();
             let destination_playlist_id = destination_playlist_id.clone();
+            let reload_required = reload_required.clone();
+            let reload_failed = reload_failed.clone();
             let previewed_link = link_text.clone();
             // A save sends the revision its preview bound, never
             // the live revision: paging may have refreshed the
@@ -413,12 +455,21 @@ pub fn SpotifyImportDialog(props: &SpotifyImportDialogProps) -> Html {
                         // the destination moved, so Save stays
                         // disabled until a reload and a fresh
                         // preview bind the new revision.
-                        let superseded =
-                            matches!(&err, MusicImportError::Api { code, .. } if import_save_superseded(code, save));
+                        let (superseded, reload_needed) = match &err {
+                            MusicImportError::Api { code, .. } => (
+                                import_save_superseded(code, save),
+                                import_reload_required_on_error(code, save, destination_playlist_id.is_some()),
+                            ),
+                            MusicImportError::Transport => (false, false),
+                        };
                         if !save || superseded {
                             preview.set(None);
                             preview_link.set(None);
                             preview_revision.set(None);
+                        }
+                        if reload_needed {
+                            reload_required.set(true);
+                            reload_failed.set(false);
                         }
                         if let MusicImportError::Api { code, retry_after_secs } = &err {
                             if code == "rate_limited" {
@@ -453,6 +504,8 @@ pub fn SpotifyImportDialog(props: &SpotifyImportDialogProps) -> Html {
         let error = error.clone();
         let live_destination_revision = live_destination_revision.clone();
         let destination_playlist_id = destination_playlist_id.clone();
+        let reload_required = reload_required.clone();
+        let reload_failed = reload_failed.clone();
         Callback::from(move |_: String| {
             let Some(destination_id) = destination_playlist_id.clone() else {
                 return;
@@ -461,14 +514,24 @@ pub fn SpotifyImportDialog(props: &SpotifyImportDialogProps) -> Html {
                 return;
             }
             busy.set(true);
+            reload_failed.set(false);
             let service = service.clone();
             let busy = busy.clone();
             let error = error.clone();
             let live_destination_revision = live_destination_revision.clone();
+            let reload_required = reload_required.clone();
+            let reload_failed = reload_failed.clone();
             spawn_local(async move {
                 if let Ok(Some(detail)) = service.get_playlist(&destination_id, 0, 1).await {
+                    let (required, failed) = import_reload_settled(true);
                     live_destination_revision.set(Some(detail.playlist.revision));
+                    reload_required.set(required);
+                    reload_failed.set(failed);
                     error.set(None);
+                } else {
+                    let (required, failed) = import_reload_settled(false);
+                    reload_required.set(required);
+                    reload_failed.set(failed);
                 }
                 busy.set(false);
             });
@@ -635,11 +698,11 @@ pub fn SpotifyImportDialog(props: &SpotifyImportDialogProps) -> Html {
     let title_key = if hide_name { "LABEL.MUSIC_IMPORT_REIMPORT" } else { "LABEL.MUSIC_IMPORT_SPOTIFY" };
     let title = translate.t(title_key);
     let save_title = translate.t(if hide_name { "LABEL.MUSIC_IMPORT_UPDATE" } else { "LABEL.MUSIC_IMPORT_SAVE" });
-    let preview_disabled = *busy || *countdown > 0 || link_check != SpotifyLinkCheck::Valid;
+    let preview_disabled =
+        !import_preview_may_run(*reload_required, *busy, *countdown > 0, link_check == SpotifyLinkCheck::Valid);
     let save_disabled =
         *busy || *countdown > 0 || preview.is_none() || import_preview_stale((*preview_link).as_deref(), &link_text);
-    let superseded_error = destination_playlist_id.is_some()
-        && matches!(&*error, Some(MusicImportError::Api { code, .. }) if code == "playlist_superseded");
+    let destination_reload_required = destination_playlist_id.is_some() && *reload_required;
 
     if !*is_open {
         return html! {};
@@ -686,7 +749,7 @@ pub fn SpotifyImportDialog(props: &SpotifyImportDialogProps) -> Html {
                         disabled={preview_disabled}
                         onclick={run_preview}
                     />
-                    if superseded_error {
+                    if destination_reload_required {
                         <TextButton
                             name="music-import-reload-destination"
                             icon="Refresh"
@@ -704,6 +767,11 @@ pub fn SpotifyImportDialog(props: &SpotifyImportDialogProps) -> Html {
                 </div>
                 if let Some(text) = &error_text {
                     <p class="tp__music-tab__import-error" role="alert">{ text }</p>
+                }
+                if *reload_failed {
+                    <p class="tp__music-tab__import-error" role="alert">
+                        { translate.t("LABEL.MUSIC_IMPORT_RELOAD_FAILED") }
+                    </p>
                 }
                 { preview_html }
             </div>
@@ -903,6 +971,37 @@ mod tests {
             Some(11),
             "the fresh preview then binds its own revision against later edits"
         );
+    }
+
+    #[test]
+    fn a_superseded_save_requires_a_destination_reload_before_preview() {
+        assert!(
+            import_reload_required_on_error("playlist_superseded", true, true),
+            "a superseded save against a destination requires reloading it"
+        );
+        assert!(
+            !import_reload_required_on_error("playlist_superseded", true, false),
+            "without a destination there is nothing to reload"
+        );
+        assert!(
+            !import_reload_required_on_error("playlist_superseded", false, true),
+            "a preview answer never requires a reload"
+        );
+        assert!(!import_reload_required_on_error("upstream", true, true));
+        assert!(import_preview_may_run(false, false, false, true));
+        assert!(
+            !import_preview_may_run(true, false, false, true),
+            "a required reload blocks preview until the reload succeeds"
+        );
+        assert!(!import_preview_may_run(false, true, false, true), "a busy dialog runs no preview");
+        assert!(!import_preview_may_run(false, false, true, true), "a rate-limit countdown runs no preview");
+        assert!(!import_preview_may_run(false, false, false, false), "an invalid link runs no preview");
+        assert_eq!(
+            import_reload_settled(true),
+            (false, false),
+            "a successful reload clears the requirement and any failure"
+        );
+        assert_eq!(import_reload_settled(false), (true, true), "a failed reload stays required and shows its failure");
     }
 
     #[test]
