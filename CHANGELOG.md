@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+- **Bounded creation sync chain, generation-tagged pending syncs, and epoch-bound credential flushes.** A
+  music database creation now syncs only the containing directories of the configured storage directory,
+  `subsonic`, `users` and the database itself; ancestors above the storage directory are the operator's
+  provisioned path and never sync, and a denied sync of the storage directory's entry in its parent warns
+  once and continues instead of failing every flush. Each pending chain sync carries an obligation
+  generation, so a retry clears only the flag generation it started with and never a newer publication's.
+  A Last.fm disconnect and a ListenBrainz token change now bind their flush to the account epoch that
+  committed the change: when the account was removed and re-added under the same music id before the
+  flush, the answer is HTTP 409 instead of certifying the successor entry. The music documentation now
+  distinguishes a failed token replacement, which keeps the new token active in memory, from a failed
+  clear or disconnect, which leaves forwarding off in this process.
+
 - **One full-chain directory sync rule for music databases, a flush-before-answer disconnect, and a
   shutdown flush that ignores retired writers.** A database creation now syncs the containing directory of
   every path component from the filesystem root down to `users` and the database itself, whether the

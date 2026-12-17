@@ -397,12 +397,15 @@ each: `<storage_dir>/subsonic/users/<hash>.db`, where `<hash>` is the hex BLAKE3
 in memory while the server runs; a flush writes only the records that changed, debounced about 2 seconds behind the
 last change and flushed on shutdown. A first creation builds the complete state in a staging file beside the
 database and moves that complete file onto the final name without replacing an existing file, then syncs the
-containing directory of every path component from the filesystem root down to `subsonic`, `users` and the
-database itself before the flush counts as written. The whole chain syncs on every creation, whether the
-directories already existed or this creation made them. On Windows there is no directory sync: the sync is a
+containing directories of the storage directory, `subsonic`, `users` and the database itself before the flush
+counts as written. The chain starts at the configured storage directory and syncs on every creation, whether the
+directories already existed or this creation made them; ancestors above the storage directory are the operator's
+provisioned path and are never synced. If syncing the storage directory's entry in its parent is denied, the
+flush warns once and continues without that sync, because the operator provisioned the parent path. On Windows
+there is no directory sync: the sync is a
 no-op there, and the durability of the publication comes
 from the write-through move instead. A failed directory sync stays pending for that database: the next flush
-retries the whole chain before acknowledging the state, even when no record changed, until the sync succeeds.
+retries the bounded chain before acknowledging the state, even when no record changed, until the sync succeeds.
 Live in-memory state wins: if a database appears at the path while the flush runs, the flush
 reconciles that file to the live state, so records present only in the appearing file are removed and the live
 records are written. A backup must be consistent: stop the source tuliprox before copying files under
@@ -902,8 +905,14 @@ Privacy: status answers say only whether a ListenBrainz token is configured, whe
 Last.fm username), and whether each service is enabled in the server config. The token and the Last.fm session key
 are never returned by any API and never written to the log; they exist only in the per-user state file described
 above. A disconnect and a token change answer only after the change is flushed to that file; when the flush
-fails they answer an error instead. The in-memory state is already disconnected or cleared in this process, so
-forwarding stays off here, and the client can retry.
+fails they answer an error instead, but what stayed active in memory depends on the change. A failed clear or
+disconnect leaves the provider off in this process: the in-memory state is already cleared or disconnected and
+forwarding stays off here until a retry flushes it. A failed replacement of a ListenBrainz token keeps the new
+token active in memory instead: the token passed validation and stays stored in this process, so new scrobbles
+can forward to it while ListenBrainz forwarding is enabled, and the error is no confirmation that forwarding
+stopped. When the account is removed and re-added under the same music id between the change and the flush, the
+answer is HTTP 409 instead: the flush of the successor entry is never acknowledged as the changed entry, the
+client can retry the request, and the change reaches disk only through a flush of the account that committed it.
 
 Retries: each service queue holds 1000 jobs and drops further scrobbles for that service when full. Each
 submission is sent with a 10-second timeout and up to 5 attempts in total, with exponential backoff (capped at
