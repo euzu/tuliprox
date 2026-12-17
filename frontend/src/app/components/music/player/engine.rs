@@ -1351,7 +1351,20 @@ impl MusicPlayerEngine {
         was_showing
     }
 
-    /// Clears a showing seek preview for a pause save: the
+    /// Playback position of the current source, when its audio
+    /// element is the live one.
+    fn current_source_secs_locked(state: &EngineState) -> Option<f64> {
+        if Self::source_is_current(state) {
+            state
+                .current_audio
+                .as_ref()
+                .map(|audio| effective_position(audio.current_time(), state.transcode_offset_secs))
+        } else {
+            None
+        }
+    }
+
+    /// Clears a showing seek preview for Pause and Previous: the
     /// restored position is the real playhead (or the pending
     /// committed seek), not the position held when the drag
     /// started. Reports whether one was showing.
@@ -3361,14 +3374,7 @@ impl MusicPlayerEngine {
             // cancelled preview restores the source position
             // (or the pending committed seek) before the save
             // reads the position.
-            let source_secs = if Self::source_is_current(&state) {
-                state
-                    .current_audio
-                    .as_ref()
-                    .map(|audio| effective_position(audio.current_time(), state.transcode_offset_secs))
-            } else {
-                None
-            };
+            let source_secs = Self::current_source_secs_locked(&state);
             Self::cancel_preview_at_real_position_locked(&mut state, source_secs);
             state.stop_generation = state.stop_generation.wrapping_add(1);
             if let Some(audio) = state.current_audio.clone() {
@@ -3403,9 +3409,13 @@ impl MusicPlayerEngine {
     }
 
     pub fn previous(&self) {
+        // A showing seek preview resolves to the real playhead (or
+        // the pending committed seek) before the restart check, so
+        // the threshold and the published position follow the audio.
         let was_showing = {
             let mut state = self.state.borrow_mut();
-            Self::clear_position_preview_locked(&mut state)
+            let source_secs = Self::current_source_secs_locked(&state);
+            Self::cancel_preview_at_real_position_locked(&mut state, source_secs)
         };
         if self.state.borrow().position_secs > RESTART_THRESHOLD_SECS {
             self.seek_to(0.0);

@@ -418,7 +418,7 @@ fn history_snapshots_stay_linear_over_600_alternating_opens() {
 }
 
 #[test]
-fn history_reset_root_arrives_under_id_zero_and_clears_pushed() {
+fn history_reset_root_arrives_under_its_fresh_id_and_clears_pushed() {
     let mut bookkeeper = HistoryBookkeeper::new();
     let section = RouteEntry::section(MusicSection::Artists);
     let album = RouteEntry::detail(MusicRoute::Album("al-1".to_string()), "Album".to_string());
@@ -428,23 +428,77 @@ fn history_reset_root_arrives_under_id_zero_and_clears_pushed() {
     let root_stack = vec![section];
 
     assert_eq!(bookkeeper.on_detail_opened(1, 2, &album_stack), Some(1));
-    bookkeeper.reset(&root_stack);
+    let root_id = bookkeeper.reset(&root_stack);
+    assert_eq!(root_id, 2, "a reset allocates a fresh root id from the shared counter");
     assert_eq!(
-        bookkeeper.on_popstate(Some(0), &root_stack),
+        bookkeeper.on_popstate(Some(root_id), &root_stack),
         Some(root_stack.clone()),
-        "the reset root restores on an id zero arrival"
+        "the reset root restores on an arrival at its id"
     );
     assert_eq!(bookkeeper.pushed(), 0, "a root arrival clears every pushed entry");
-    assert_eq!(bookkeeper.on_detail_opened(1, 2, &artist_stack), Some(2));
+    assert_eq!(bookkeeper.on_detail_opened(1, 2, &artist_stack), Some(3));
     assert_eq!(
-        bookkeeper.on_popstate(Some(0), &artist_stack),
+        bookkeeper.on_popstate(Some(root_id), &artist_stack),
         Some(root_stack.clone()),
         "back from the new detail restores the reset root"
     );
     assert_eq!(bookkeeper.pushed(), 0);
-    assert_eq!(bookkeeper.on_popstate(Some(2), &root_stack), Some(artist_stack.clone()), "forward restores the detail");
+    assert_eq!(bookkeeper.on_popstate(Some(3), &root_stack), Some(artist_stack.clone()), "forward restores the detail");
     assert_eq!(bookkeeper.pushed(), 1);
     assert_eq!(artist_stack.len(), 2);
+}
+
+#[test]
+fn history_retired_root_ids_restore_nothing() {
+    // Album A, switch to Artists, open Artist B, switch to Genres,
+    // open Genre C: a two entry Back lands on the retired Artists
+    // root entry, which must not clear the active branch.
+    let mut bookkeeper = HistoryBookkeeper::new();
+    let albums = RouteEntry::section(MusicSection::Albums);
+    let artists = RouteEntry::section(MusicSection::Artists);
+    let genres = RouteEntry::section(MusicSection::Genres);
+    let album = RouteEntry::detail(MusicRoute::Album("al-a".to_string()), "A".to_string());
+    let artist = RouteEntry::detail(MusicRoute::Artist("ar-b".to_string()), "B".to_string());
+    let genre = RouteEntry::detail(MusicRoute::Genre("Jazz".to_string()), "C".to_string());
+
+    assert_eq!(bookkeeper.on_detail_opened(1, 2, &[albums, album]), Some(1));
+    let artists_root = bookkeeper.reset(std::slice::from_ref(&artists));
+    assert_eq!(bookkeeper.on_detail_opened(1, 2, &[artists.clone(), artist]), Some(3));
+    let genres_root = bookkeeper.reset(std::slice::from_ref(&genres));
+    assert_ne!(artists_root, genres_root, "every reset gets its own root id");
+    let genre_stack = vec![genres.clone(), genre];
+    assert_eq!(bookkeeper.on_detail_opened(1, 2, &genre_stack), Some(5));
+
+    assert_eq!(bookkeeper.on_popstate(Some(artists_root), &genre_stack), None, "a retired root id restores nothing");
+    assert_eq!(bookkeeper.pushed(), 1, "the active branch stays");
+    assert_eq!(bookkeeper.on_popstate(Some(genres_root), &genre_stack), Some(vec![genres]));
+}
+
+#[test]
+fn history_stack_only_back_rebases_the_root_on_the_live_prefix() {
+    // Breadcrumb jump to [Albums, A], in-app Back to [Albums],
+    // reopen A: Back shows Albums and Forward shows [Albums, A].
+    let mut bookkeeper = HistoryBookkeeper::new();
+    let albums = RouteEntry::section(MusicSection::Albums);
+    let album = RouteEntry::detail(MusicRoute::Album("al-a".to_string()), "A".to_string());
+    let album_stack = vec![albums.clone(), album];
+
+    let jump_root = bookkeeper.reset(&album_stack);
+    assert_eq!(bookkeeper.internal_back(), BackAction::RouteStack);
+    let back_root = bookkeeper.reset(std::slice::from_ref(&albums));
+    assert_ne!(jump_root, back_root);
+    let reopened = bookkeeper.on_detail_opened(1, 2, &album_stack);
+    assert_eq!(reopened, Some(back_root + 1));
+    assert_eq!(
+        bookkeeper.on_popstate(Some(back_root), &album_stack),
+        Some(vec![albums.clone()]),
+        "back restores the live prefix"
+    );
+    assert_eq!(
+        bookkeeper.on_popstate(reopened, &[albums]),
+        Some(album_stack.clone()),
+        "forward restores the reopened album once"
+    );
 }
 
 #[test]

@@ -37,8 +37,8 @@ fn push_music_history_entry(history_id: u64) {
     }
 }
 
-/// Restamps the current browser entry with the root id zero
-/// after a reset established a new root there. The next detail
+/// Restamps the current browser entry with the root id a reset
+/// allocated for the new root there. The next detail
 /// push then lands above a root entry, so one Back restores the
 /// reset root and Forward still restores the detail.
 fn replace_music_history_entry(history_id: u64) {
@@ -139,12 +139,12 @@ pub fn MusicTab() -> Html {
         let nav_state = nav_state.clone();
         let nav_tick = nav_tick.clone();
         Callback::from(move |section: MusicSection| {
-            with_nav(&nav_state, &nav_tick, move |state| {
+            let root_id = with_nav(&nav_state, &nav_tick, move |state| {
                 state.stack.go_section(section);
                 let entries = state.stack.entries().to_vec();
-                state.history.reset(&entries);
+                state.history.reset(&entries)
             });
-            replace_music_history_entry(0);
+            replace_music_history_entry(root_id);
         })
     };
 
@@ -262,9 +262,20 @@ pub fn MusicTab() -> Html {
                     }
                 }
             }
-            with_nav(&nav_state, &nav_tick, move |state| {
-                state.stack.back();
+            // A stack only Back rebases the history root on the
+            // shortened stack, so a later detail opening and its
+            // browser Back and Forward start from the live prefix.
+            let root_id = with_nav(&nav_state, &nav_tick, move |state| {
+                if state.stack.back() {
+                    let entries = state.stack.entries().to_vec();
+                    Some(state.history.reset(&entries))
+                } else {
+                    None
+                }
             });
+            if let Some(root_id) = root_id {
+                replace_music_history_entry(root_id);
+            }
         })
     };
 
@@ -272,12 +283,12 @@ pub fn MusicTab() -> Html {
         let nav_state = nav_state.clone();
         let nav_tick = nav_tick.clone();
         Callback::from(move |(_name, index): (String, usize)| {
-            with_nav(&nav_state, &nav_tick, move |state| {
+            let root_id = with_nav(&nav_state, &nav_tick, move |state| {
                 state.stack.jump_to(index);
                 let entries = state.stack.entries().to_vec();
-                state.history.reset(&entries);
+                state.history.reset(&entries)
             });
-            replace_music_history_entry(0);
+            replace_music_history_entry(root_id);
         })
     };
 
@@ -334,7 +345,7 @@ pub fn MusicTab() -> Html {
                 let deleted_id = playlist_id.clone();
                 Callback::from(move |()| {
                     let deleted_id = deleted_id.clone();
-                    let reset_done = with_nav(&nav_state, &nav_tick, move |state| {
+                    let reset_root = with_nav(&nav_state, &nav_tick, move |state| {
                         // The delete may finish after the user
                         // picked another route: only a still
                         // current deleted playlist leaves.
@@ -343,14 +354,13 @@ pub fn MusicTab() -> Html {
                                 state.stack.go_section(MusicSection::Playlists);
                             }
                             let entries = state.stack.entries().to_vec();
-                            state.history.reset(&entries);
-                            true
+                            Some(state.history.reset(&entries))
                         } else {
-                            false
+                            None
                         }
                     });
-                    if reset_done {
-                        replace_music_history_entry(0);
+                    if let Some(root_id) = reset_root {
+                        replace_music_history_entry(root_id);
                     }
                 })
             };

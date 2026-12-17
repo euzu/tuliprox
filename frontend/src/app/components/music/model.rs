@@ -182,10 +182,12 @@ struct HistoryNode {
 /// pushed. Opening a detail page pushes one entry stamped with
 /// the next id and stores one node for it, so a browser arrival
 /// restores its destination entry for Back and Forward alike.
-/// The root stack rides under id zero: a reset stores the new
-/// root there and the tab shell stamps it on the current
-/// browser entry, and a back arrival with no music state also
-/// lands there. Opening a detail after a Back drops the forward
+/// The root stack rides under its own id: every reset stores
+/// the new root under a fresh id that the tab shell stamps on
+/// the current browser entry, so an older entry stamped with a
+/// retired root id never matches. The first root, before any
+/// reset, uses id zero; a back arrival with no music state also
+/// lands on the root. Opening a detail after a Back drops the forward
 /// branch nodes, because the new browser entry replaces them;
 /// an ordinary Back keeps them for Forward. Stack only
 /// navigations (section change, breadcrumb jump) forget every
@@ -196,6 +198,7 @@ struct HistoryNode {
 pub struct HistoryBookkeeper {
     pushed: Vec<u64>,
     next_id: u64,
+    root_id: u64,
     root: Vec<RouteEntry>,
     nodes: HashMap<u64, HistoryNode>,
 }
@@ -214,15 +217,15 @@ impl HistoryBookkeeper {
     pub fn stored_route_count(&self) -> usize { self.root.len() + self.nodes.len() }
 
     /// Rebuilds the stack of one entry from its parent chain.
-    /// Id zero answers the root stack; an unknown id answers
-    /// none.
+    /// The current root id answers the root stack; an unknown or
+    /// retired id answers none.
     fn reconstruct(&self, id: u64) -> Option<Vec<RouteEntry>> {
-        if id == 0 {
+        if id == self.root_id {
             return if self.root.is_empty() { None } else { Some(self.root.clone()) };
         }
         let mut entries: Vec<RouteEntry> = Vec::new();
         let mut current = id;
-        while current != 0 {
+        while current != self.root_id {
             let node = self.nodes.get(&current)?;
             entries.push(node.entry.clone());
             current = node.parent;
@@ -246,10 +249,10 @@ impl HistoryBookkeeper {
         if self.root.is_empty() {
             self.root = vec![stack[0].clone()];
         }
-        let parent = self.pushed.last().copied().unwrap_or(0);
+        let parent = self.pushed.last().copied().unwrap_or(self.root_id);
         let mut ancestors: Vec<u64> = Vec::new();
         let mut current = parent;
-        while current != 0 {
+        while current != self.root_id {
             ancestors.push(current);
             match self.nodes.get(&current) {
                 Some(node) => current = node.parent,
@@ -257,8 +260,7 @@ impl HistoryBookkeeper {
             }
         }
         self.nodes.retain(|id, _| ancestors.contains(id));
-        self.next_id = self.next_id.wrapping_add(1).max(1);
-        let id = self.next_id;
+        let id = self.allocate_id();
         self.nodes.insert(id, HistoryNode { parent, entry: last.clone() });
         self.pushed.push(id);
         Some(id)
@@ -267,14 +269,15 @@ impl HistoryBookkeeper {
     /// Records one browser arrival and returns the stack to
     /// restore for its destination entry. An unknown or
     /// forgotten destination restores nothing and the stack
-    /// stays, as does an arrival with nothing pushed. An id
-    /// zero arrival restores the root and clears the pushed
-    /// entries, so the next detail opening starts a fresh
-    /// branch from the root.
+    /// stays, as does an arrival with nothing pushed. An
+    /// arrival at the current root id restores the root and
+    /// clears the pushed entries, so the next detail opening
+    /// starts a fresh branch from the root. A retired root id
+    /// restores nothing.
     pub fn on_popstate(&mut self, destination: Option<u64>, _current: &[RouteEntry]) -> Option<Vec<RouteEntry>> {
         match destination {
-            Some(0) => {
-                let snapshot = self.reconstruct(0)?;
+            Some(id) if id == self.root_id => {
+                let snapshot = self.reconstruct(id)?;
                 self.pushed.clear();
                 Some(snapshot)
             }
@@ -291,7 +294,7 @@ impl HistoryBookkeeper {
                     None
                 } else {
                     self.pushed.clear();
-                    self.reconstruct(0)
+                    self.reconstruct(self.root_id)
                 }
             }
         }
@@ -309,12 +312,23 @@ impl HistoryBookkeeper {
     }
 
     /// Forgets every pushed entry and node after a stack only
-    /// navigation, keeping the given stack as the root under id
-    /// zero.
-    pub fn reset(&mut self, stack: &[RouteEntry]) {
+    /// navigation (section change, breadcrumb jump, in-app Back
+    /// without a pushed entry, playlist deletion) and keeps the
+    /// given stack as the new root. Returns the fresh root id the
+    /// caller stamps on the current browser entry.
+    pub fn reset(&mut self, stack: &[RouteEntry]) -> u64 {
         self.pushed.clear();
         self.nodes.clear();
         self.root = if stack.is_empty() { Vec::new() } else { stack.to_vec() };
+        self.root_id = self.allocate_id();
+        self.root_id
+    }
+
+    /// Next id from the shared counter; zero stays reserved for
+    /// the first root.
+    fn allocate_id(&mut self) -> u64 {
+        self.next_id = self.next_id.wrapping_add(1).max(1);
+        self.next_id
     }
 }
 
