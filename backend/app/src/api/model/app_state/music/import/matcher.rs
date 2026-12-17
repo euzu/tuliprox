@@ -30,7 +30,8 @@ const DURATION_WEIGHT: f64 = 0.10;
 pub struct CatalogTrack {
     pub id: String,
     pub title: String,
-    pub artist: String,
+    /// Every credited track artist, in credit order.
+    pub artists: Vec<String>,
     pub album_artist: String,
     pub duration_secs: Option<u32>,
 }
@@ -45,7 +46,7 @@ pub struct Match {
 struct IndexedTrack {
     id: String,
     norm_title: String,
-    norm_artist: String,
+    norm_artists: Vec<String>,
     norm_album_artist: String,
     duration_secs: Option<u64>,
 }
@@ -77,7 +78,7 @@ impl MatchIndex {
             entries.push(IndexedTrack {
                 id: track.id.clone(),
                 norm_title,
-                norm_artist: normalize_artist(&track.artist),
+                norm_artists: track.artists.iter().map(|artist| normalize_artist(artist)).collect(),
                 norm_album_artist: normalize_artist(&track.album_artist),
                 duration_secs: track.duration_secs.map(u64::from),
             });
@@ -178,7 +179,7 @@ fn fallback_match(index: &MatchIndex, norm_title: &str, spotify_secs: Option<u64
 fn artist_component(entry: &IndexedTrack, artists: &[String]) -> Option<f64> {
     let mut best: Option<f64> = None;
     for artist in artists {
-        for candidate in [&entry.norm_artist, &entry.norm_album_artist] {
+        for candidate in entry.norm_artists.iter().chain(std::iter::once(&entry.norm_album_artist)) {
             if candidate.is_empty() {
                 continue;
             }
@@ -330,7 +331,7 @@ mod tests {
         CatalogTrack {
             id: id.to_string(),
             title: title.to_string(),
-            artist: artist.to_string(),
+            artists: vec![artist.to_string()],
             album_artist: album_artist.to_string(),
             duration_secs,
         }
@@ -495,6 +496,14 @@ mod tests {
     fn fallback_rejects_three_second_gap() {
         let index = MatchIndex::build(&[catalog("t1", "Song", "Other Artist", "Other Artist", Some(200))]);
         assert_eq!(index.best_match(&spotify("Song", &["Different Artist"], Some(203_000))), None);
+    }
+
+    #[test]
+    fn second_credited_artist_matches() {
+        let mut track = catalog("t1", "Song", "Artist A", "", Some(200));
+        track.artists.push("Artist B".to_string());
+        let index = MatchIndex::build(&[track]);
+        assert_eq!(matched_id(&index, &spotify("Song", &["Artist B"], Some(200_000))), Some("t1".to_string()));
     }
 
     #[test]

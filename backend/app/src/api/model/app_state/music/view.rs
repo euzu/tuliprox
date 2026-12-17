@@ -495,16 +495,22 @@ impl MusicView {
                     .iter()
                     .filter_map(|position| {
                         let track = self.index.tracks().get(*position)?;
-                        let artist_name = |ids: &[usize]| {
-                            ids.first()
-                                .and_then(|artist_id| self.index.artists().get(*artist_id))
-                                .map_or_else(String::new, |artist| artist.name.to_string())
+                        let artist_names = |ids: &[usize]| -> Vec<String> {
+                            ids.iter()
+                                .filter_map(|artist_id| self.index.artists().get(*artist_id))
+                                .map(|artist| artist.name.to_string())
+                                .collect()
                         };
+                        let album_artist = track
+                            .album_artist_ids
+                            .first()
+                            .and_then(|artist_id| self.index.artists().get(*artist_id))
+                            .map_or_else(String::new, |artist| artist.name.to_string());
                         Some(super::import::CatalogTrack {
                             id: track.id.to_string(),
                             title: track.title.to_string(),
-                            artist: artist_name(&track.artist_ids),
-                            album_artist: artist_name(&track.album_artist_ids),
+                            artists: artist_names(&track.artist_ids),
+                            album_artist,
                             duration_secs: track.duration_secs,
                         })
                     })
