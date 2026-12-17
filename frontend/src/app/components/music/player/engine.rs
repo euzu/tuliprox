@@ -3996,11 +3996,17 @@ impl MusicPlayerEngine {
     fn update_media_session(&self) {
         let Some(session) = media_session() else { return };
         let snapshot = self.snapshot();
-        let Some(track) = snapshot.current_track.clone() else { return };
-        if let Some(metadata) = media_metadata_for(&track) {
-            let _ = js_sys::Reflect::set(&session, &JsValue::from("metadata"), &metadata);
+        match snapshot.current_track.clone() {
+            Some(track) => {
+                if let Some(metadata) = media_metadata_for(&track) {
+                    let _ = js_sys::Reflect::set(&session, &JsValue::from("metadata"), &metadata);
+                }
+            }
+            None => {
+                let _ = js_sys::Reflect::set(&session, &JsValue::from("metadata"), &JsValue::NULL);
+            }
         }
-        let state_name = if snapshot.playing { "playing" } else { "paused" };
+        let state_name = media_session_state(snapshot.current_track.is_some(), snapshot.playing);
         let _ = js_sys::Reflect::set(&session, &JsValue::from("playbackState"), &JsValue::from(state_name));
     }
 
@@ -4063,6 +4069,19 @@ fn is_current_audio(state: &EngineState, fired: &HtmlAudioElement) -> bool {
     state.current_audio.as_ref().is_some_and(|audio| JsValue::from(audio.clone()) == JsValue::from(fired.clone()))
 }
 
+/// The playback state name for the browser media session. With
+/// no current track the session reads none, so a vanished track
+/// never keeps showing as playing.
+fn media_session_state(has_track: bool, playing: bool) -> &'static str {
+    if !has_track {
+        "none"
+    } else if playing {
+        "playing"
+    } else {
+        "paused"
+    }
+}
+
 /// The browser media session object when the browser offers one.
 /// The typed web-sys binding sits behind an unstable flag, so the
 /// player reads the object dynamically instead.
@@ -4119,6 +4138,14 @@ mod tests {
         assert_eq!(clamp_seek_target(150.0, 100.0), 100.0);
         assert_eq!(clamp_seek_target(-5.0, 0.0), 0.0);
         assert_eq!(clamp_seek_target(50.0, 0.0), 50.0);
+    }
+
+    #[test]
+    fn media_session_state_is_none_without_a_current_track() {
+        assert_eq!(media_session_state(false, true), "none");
+        assert_eq!(media_session_state(false, false), "none");
+        assert_eq!(media_session_state(true, true), "playing");
+        assert_eq!(media_session_state(true, false), "paused");
     }
 
     #[test]

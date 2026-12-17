@@ -3223,9 +3223,7 @@ async fn post_playback_refresh(
         return Json(serde_json::json!({})).into_response();
     };
     let now = now_ms();
-    if state.subsonic_users.admit_web_play_report(&access.key, &body.track_id, false, None, now)
-        == WebPlayAdmission::Dropped
-    {
+    if !state.subsonic_users.spend_web_report_budget(&access.key) {
         return Json(serde_json::json!({})).into_response();
     }
     let duration = access.view.track_by_id(&body.track_id).and_then(|track| track.duration_secs);
@@ -9570,7 +9568,8 @@ mod tests {
         assert_eq!(
             env.state
                 .subsonic_users
-                .admit_web_play_report("music:nora-id", &ids.alpha, true, Some("drop-1"), now_ms(),),
+                .admit_web_play_report_with_claim("music:nora-id", &ids.alpha, true, Some("drop-1"), now_ms(),)
+                .0,
             WebPlayAdmission::Dropped,
             "no second submission claims the attempt while the first one parks"
         );
@@ -9602,7 +9601,7 @@ mod tests {
         assert_eq!(admission, WebPlayAdmission::Admitted, "the first submission claims the attempt");
         assert_ne!(claim_token, 0, "admission returns its claim token");
         assert_eq!(
-            store.admit_web_play_report("music:alice", "song-1", true, Some("guard-1"), 11_500),
+            store.admit_web_play_report_with_claim("music:alice", "song-1", true, Some("guard-1"), 11_500).0,
             WebPlayAdmission::Dropped,
             "a concurrent duplicate drops while the claim is held"
         );
@@ -9617,7 +9616,7 @@ mod tests {
             PlaybackClaimGuard::new(Arc::clone(&store), "music:alice", "song-1", "guard-1".to_string(), claim_token);
         guard.confirm();
         assert_eq!(
-            store.admit_web_play_report("music:alice", "song-1", true, Some("guard-1"), 13_000),
+            store.admit_web_play_report_with_claim("music:alice", "song-1", true, Some("guard-1"), 13_000).0,
             WebPlayAdmission::AlreadyRecorded,
             "a confirmed play answers recorded and never releases"
         );
@@ -9646,7 +9645,7 @@ mod tests {
         assert_ne!(successor_token, retiring_token, "each admission takes a fresh token");
         drop(retiring);
         assert_eq!(
-            store.admit_web_play_report("music:alice", "song-1", true, Some("guard-1"), 13_000),
+            store.admit_web_play_report_with_claim("music:alice", "song-1", true, Some("guard-1"), 13_000).0,
             WebPlayAdmission::Dropped,
             "the retiring guard leaves the successor claim held"
         );
@@ -9659,7 +9658,7 @@ mod tests {
         );
         successor.confirm();
         assert_eq!(
-            store.admit_web_play_report("music:alice", "song-1", true, Some("guard-1"), 13_500),
+            store.admit_web_play_report_with_claim("music:alice", "song-1", true, Some("guard-1"), 13_500).0,
             WebPlayAdmission::AlreadyRecorded,
             "the successor confirm records its claim exactly once"
         );
@@ -9692,7 +9691,7 @@ mod tests {
             PlaybackClaimGuard::new(Arc::clone(&store), "music:alice", "song-1", "guard-1".to_string(), first_token);
         drop(delayed);
         assert_eq!(
-            store.admit_web_play_report("music:alice", "song-1", true, Some("guard-1"), 13_000),
+            store.admit_web_play_report_with_claim("music:alice", "song-1", true, Some("guard-1"), 13_000).0,
             WebPlayAdmission::Dropped,
             "the delayed guard leaves the successor claim held"
         );

@@ -1470,6 +1470,8 @@ struct UserEntry {
     test_flush_hold: Mutex<Option<Arc<TestLoadHold>>>,
     #[cfg(test)]
     test_fail_after_write: AtomicBool,
+    #[cfg(test)]
+    test_fail_dir_sync: AtomicBool,
 }
 
 impl UserEntry {
@@ -1489,6 +1491,8 @@ impl UserEntry {
             test_flush_hold: Mutex::new(None),
             #[cfg(test)]
             test_fail_after_write: AtomicBool::new(false),
+            #[cfg(test)]
+            test_fail_dir_sync: AtomicBool::new(false),
         }
     }
 
@@ -2772,8 +2776,10 @@ impl SubsonicUserState {
     /// Answers false without spending when the budget is spent.
     /// The monotonic clock is sampled under the budget lock, so
     /// arrival order and clock order agree; the wall clock stays
-    /// for play history and evidence expiry.
-    fn spend_web_report_budget(&self, key: &str) -> bool {
+    /// for play history and evidence expiry. Playback refresh
+    /// reports take this budget-only admission; they take no
+    /// claim, so no token can be discarded on their path.
+    pub(crate) fn spend_web_report_budget(&self, key: &str) -> bool {
         let mut reports = lock(&self.web_reports);
         let now = std::time::Instant::now();
         let window = std::time::Duration::from_millis(u64::try_from(WEB_REPORT_WINDOW_MS).unwrap_or(0));
@@ -2798,7 +2804,7 @@ impl SubsonicUserState {
         }
     }
 
-    /// Releases the claim `admit_web_play_report` took on one
+    /// Releases the claim `admit_web_play_report_with_claim` took on one
     /// named attempt without recording it, so a retry can count.
     /// Only the exact claim token settles: a stale guard whose
     /// key, track and playback id a successor reclaimed releases
@@ -2866,17 +2872,6 @@ impl SubsonicUserState {
     /// back to a live now playing entry; it has no id to consume,
     /// so it counts on its evidence alone. A dropped report
     /// spends nothing.
-    pub fn admit_web_play_report(
-        &self,
-        key: &str,
-        track_id: &str,
-        submission: bool,
-        playback_id: Option<&str>,
-        now_ms: i64,
-    ) -> WebPlayAdmission {
-        self.admit_web_play_report_with_claim(key, track_id, submission, playback_id, now_ms).0
-    }
-
     /// Admission with its claim token. The token is the exact
     /// claim this call took (zero for unnamed reports and every
     /// non-admitted answer), returned under the same lock step
@@ -3578,6 +3573,8 @@ async fn dispatch_snapshot_write(
     let write_hold = lock(&entry.test_flush_hold)
         .clone()
         .filter(|hold| hold.key == key && hold.point == TestGatePoint::DuringAtomicWrite);
+    #[cfg(test)]
+    let fail_dir_sync = entry.test_fail_dir_sync.load(Ordering::SeqCst);
     let write_path = path.to_path_buf();
     let dispatched = tokio::task::spawn_blocking(move || {
         let _gate = gate;
@@ -3589,7 +3586,18 @@ async fn dispatch_snapshot_write(
                 std::thread::sleep(std::time::Duration::from_millis(1));
             }
         }
-        write_user_diff(&write_path, &upserts, &deletes, create_if_missing)
+        #[cfg(test)]
+        let sync_dir = |path: &Path| -> io::Result<()> {
+            if fail_dir_sync {
+                return Err(io::Error::other("injected directory sync failure"));
+            }
+            tuliprox_repository::sync_parent_directory(path)
+        };
+        #[cfg(test)]
+        let result = write_user_diff_inner(&write_path, &upserts, &deletes, create_if_missing, &sync_dir, &|| Ok(()));
+        #[cfg(not(test))]
+        let result = write_user_diff(&write_path, &upserts, &deletes, create_if_missing);
+        result
     })
     .await;
     match dispatched {
@@ -4168,38 +4176,50 @@ fn remove_db_staging(path: &Path, staging: &Path) -> io::Result<()> {
 /// exclusively, so a database that appeared meanwhile answers
 /// `AlreadyExists` and stays exact. Filesystems without hard
 /// links fall back to an exclusive copy under `create_new`,
-/// which claims the name the same way.
-fn publish_db_staging(staging: &Path, path: &Path) -> io::Result<()> {
-    match std::fs::hard_link(staging, path) {
-        Ok(()) => Ok(()),
-        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => Err(err),
-        Err(_) => {
-            let mut options = std::fs::OpenOptions::new();
-            options.write(true).create_new(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                options.mode(0o600);
+/// which claims the name the same way. The parent directory is
+/// synced after the final name exists and before success, so an
+/// OS crash cannot lose the entry the caller already counts as
+/// persisted; a sync failure surfaces as an error and the caller
+/// treats the baseline as unknown.
+fn publish_db_staging(staging: &Path, path: &Path, sync_dir: &dyn Fn(&Path) -> io::Result<()>) -> io::Result<()> {
+    tuliprox_repository::with_exclusive_sidecar_lock(path, || {
+        // A WAL at the destination belongs to a database this
+        // creation plan never saw; publishing beside it leaves a
+        // database whose next cold load recovers that WAL.
+        for wal in [tuliprox_repository::wal_path(path), tuliprox_repository::wal_temporary_path(path)] {
+            if wal.try_exists()? {
+                return Err(io::Error::other(format!("destination write-ahead log exists: {}", wal.display())));
             }
-            let mut dest = options.open(path)?;
-            let copied = (|| -> io::Result<()> {
-                let mut source = std::fs::File::open(staging)?;
-                std::io::copy(&mut source, &mut dest)?;
-                dest.sync_all()
-            })();
-            drop(dest);
-            match copied {
-                Ok(()) => Ok(()),
-                Err(err) => {
+        }
+        match std::fs::hard_link(staging, path) {
+            Ok(()) => {}
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => return Err(err),
+            Err(_) => {
+                let mut options = std::fs::OpenOptions::new();
+                options.write(true).create_new(true);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::OpenOptionsExt;
+                    options.mode(0o600);
+                }
+                let mut dest = options.open(path)?;
+                let copied = (|| -> io::Result<()> {
+                    let mut source = std::fs::File::open(staging)?;
+                    std::io::copy(&mut source, &mut dest)?;
+                    dest.sync_all()
+                })();
+                drop(dest);
+                if let Err(err) = copied {
                     // The destination is the file the exclusive
                     // open above just created, so removing it
                     // removes only this operation's own file.
                     let _ = std::fs::remove_file(path);
-                    Err(err)
+                    return Err(err);
                 }
             }
         }
-    }
+        sync_dir(path)
+    })
 }
 
 /// Creates the state database from the complete record set. The
@@ -4208,9 +4228,17 @@ fn publish_db_staging(staging: &Path, path: &Path) -> io::Result<()> {
 /// destination. An existing database answers `AlreadyExists`,
 /// so a creation plan never lands in a database that appeared
 /// after the plan was built, and no incremental write follows
-/// the publication. On failure only the staging artifacts are
-/// removed; the destination stays untouched.
-fn create_user_db_from_records(path: &Path, upserts: &[(StateKey, StateRecord)]) -> io::Result<()> {
+/// the publication. A destination WAL refuses publication and
+/// stays in place. On failure only the staging artifacts are
+/// removed; a directory sync failure after the link keeps the
+/// published file and surfaces through the caller's
+/// unknown-baseline path instead.
+fn create_user_db_from_records(
+    path: &Path,
+    upserts: &[(StateKey, StateRecord)],
+    sync_dir: &dyn Fn(&Path) -> io::Result<()>,
+    after_staging: &dyn Fn() -> io::Result<()>,
+) -> io::Result<()> {
     if let Some(parent) = path.parent() {
         ensure_users_dir(parent)?;
     }
@@ -4221,7 +4249,8 @@ fn create_user_db_from_records(path: &Path, upserts: &[(StateKey, StateRecord)])
             tree.insert(key.clone(), value.clone());
         }
         tree.store(&staging)?;
-        publish_db_staging(&staging, path)
+        after_staging()?;
+        publish_db_staging(&staging, path, sync_dir)
     })();
     match staged {
         Ok(()) => {
@@ -4265,8 +4294,32 @@ fn write_user_diff(
     deletes: &[StateKey],
     create_if_missing: bool,
 ) -> io::Result<()> {
+    write_user_diff_inner(
+        path,
+        upserts,
+        deletes,
+        create_if_missing,
+        &tuliprox_repository::sync_parent_directory,
+        &|| Ok(()),
+    )
+}
+
+/// The write above with the publication hooks explicit: the
+/// directory sync runs after the final name exists, and
+/// `after_staging` runs after the staging writer created its
+/// artifact and before publication. Production passes the real
+/// sync and a no-op hook; tests inject failures at both points.
+#[allow(clippy::too_many_arguments)]
+fn write_user_diff_inner(
+    path: &Path,
+    upserts: &[(StateKey, StateRecord)],
+    deletes: &[StateKey],
+    create_if_missing: bool,
+    sync_dir: &dyn Fn(&Path) -> io::Result<()>,
+    after_staging: &dyn Fn() -> io::Result<()>,
+) -> io::Result<()> {
     if create_if_missing {
-        return create_user_db_from_records(path, upserts);
+        return create_user_db_from_records(path, upserts, sync_dir, after_staging);
     }
     if upserts.is_empty() && deletes.is_empty() {
         return Ok(());
@@ -6915,28 +6968,31 @@ mod tests {
         assert_eq!(store.register_web_playback(key, "song-1", Some("tab-a"), Some(100), 10_000), "tab-a");
         assert_eq!(store.register_web_playback(key, "song-2", Some("tab-b"), Some(100), 11_000), "tab-b");
         assert_eq!(
-            store.admit_web_play_report(key, "song-1", true, Some("tab-a"), 20_000),
+            store.admit_web_play_report_with_claim(key, "song-1", true, Some("tab-a"), 20_000).0,
             WebPlayAdmission::Admitted,
             "tab A counts after tab B"
         );
         assert_eq!(
-            store.admit_web_play_report(key, "song-1", true, Some("tab-b"), 20_000),
+            store.admit_web_play_report_with_claim(key, "song-1", true, Some("tab-b"), 20_000).0,
             WebPlayAdmission::Dropped,
             "tab B cannot count tab A track"
         );
         assert_eq!(
-            store.admit_web_play_report(key, "song-1", true, Some("unknown"), 20_000),
+            store.admit_web_play_report_with_claim(key, "song-1", true, Some("unknown"), 20_000).0,
             WebPlayAdmission::Dropped
         );
         let minted = store.register_web_playback(key, "song-3", None, Some(100), 21_000);
         assert!(minted.starts_with("web-"), "an unset id gets minted: {minted}");
-        assert_eq!(store.admit_web_play_report(key, "song-3", true, Some(&minted), 22_000), WebPlayAdmission::Admitted);
+        assert_eq!(
+            store.admit_web_play_report_with_claim(key, "song-3", true, Some(&minted), 22_000).0,
+            WebPlayAdmission::Admitted
+        );
         let overlong = "x".repeat(super::MAX_PLAYBACK_ID_CHARS + 1);
         let reminted = store.register_web_playback(key, "song-4", Some(&overlong), Some(100), 23_000);
         assert_ne!(reminted, overlong, "an overlong id gets minted instead");
         store.register_web_playback(key, "song-1", Some("tab-a"), Some(100), 200_000);
         assert_eq!(
-            store.admit_web_play_report(key, "song-1", true, Some("tab-a"), 200_000),
+            store.admit_web_play_report_with_claim(key, "song-1", true, Some("tab-a"), 200_000).0,
             WebPlayAdmission::Admitted,
             "resume refresh re-evidences"
         );
@@ -6950,7 +7006,7 @@ mod tests {
             );
         }
         assert_eq!(
-            store.admit_web_play_report(key, "song-1", true, Some("tab-a"), 301_000),
+            store.admit_web_play_report_with_claim(key, "song-1", true, Some("tab-a"), 301_000).0,
             WebPlayAdmission::Dropped,
             "the oldest attempt is evicted past the cap"
         );
@@ -6969,7 +7025,7 @@ mod tests {
         assert_ne!(web_claim, 0, "admission holds a claim token");
         store.confirm_web_playback_recorded(key, "song-1", Some("web-1"), web_claim);
         assert_eq!(
-            store.admit_web_play_report(key, "song-2", true, Some(&minted), 12_000),
+            store.admit_web_play_report_with_claim(key, "song-2", true, Some(&minted), 12_000).0,
             WebPlayAdmission::Admitted,
             "the minted attempt counts"
         );
@@ -6979,7 +7035,7 @@ mod tests {
             "an explicit refresh reuses its id"
         );
         assert_eq!(
-            store.admit_web_play_report(key, "song-1", true, Some("web-1"), 14_000),
+            store.admit_web_play_report_with_claim(key, "song-1", true, Some("web-1"), 14_000).0,
             WebPlayAdmission::AlreadyRecorded,
             "a refresh keeps the consumed attempt consumed"
         );
@@ -6998,7 +7054,7 @@ mod tests {
         // and spends no budget; its retry after landing answers
         // already recorded.
         assert_eq!(
-            store.admit_web_play_report(key, "song-1", true, Some("tab-a"), 20_500),
+            store.admit_web_play_report_with_claim(key, "song-1", true, Some("tab-a"), 20_500).0,
             WebPlayAdmission::Dropped,
             "a concurrent duplicate drops"
         );
@@ -7007,13 +7063,13 @@ mod tests {
         for index in 0..super::MAX_WEB_REPORTS_PER_MINUTE {
             let now_ms = 21_000 + i64::try_from(index).expect("loop index fits");
             assert_eq!(
-                store.admit_web_play_report(key, "song-1", true, Some("tab-a"), now_ms),
+                store.admit_web_play_report_with_claim(key, "song-1", true, Some("tab-a"), now_ms).0,
                 WebPlayAdmission::AlreadyRecorded,
                 "retries answer already recorded past the budget"
             );
         }
         assert_eq!(
-            store.admit_web_play_report(key, "song-2", true, Some("tab-a"), 22_000),
+            store.admit_web_play_report_with_claim(key, "song-2", true, Some("tab-a"), 22_000).0,
             WebPlayAdmission::Dropped,
             "the consumed attempt stays bound to its track"
         );
@@ -7033,19 +7089,19 @@ mod tests {
         // A refresh of the same track keeps the consumption.
         store.register_web_playback(key, "song-2", Some("tab-b"), Some(100), 26_000);
         assert_eq!(
-            store.admit_web_play_report(key, "song-2", true, Some("tab-b"), 27_000),
+            store.admit_web_play_report_with_claim(key, "song-2", true, Some("tab-b"), 27_000).0,
             WebPlayAdmission::AlreadyRecorded,
             "a resume refresh does not free a consumed attempt"
         );
         // tab-a expires at 170_000 (10_000 + 100s + 60s slack).
         assert_eq!(
-            store.admit_web_play_report(key, "song-1", true, Some("tab-a"), 170_000),
+            store.admit_web_play_report_with_claim(key, "song-1", true, Some("tab-a"), 170_000).0,
             WebPlayAdmission::Dropped,
             "after expiry the attempt must register again"
         );
         store.register_web_playback(key, "song-1", Some("tab-a"), Some(100), 171_000);
         assert_eq!(
-            store.admit_web_play_report(key, "song-3", true, Some("tab-a"), 172_000),
+            store.admit_web_play_report_with_claim(key, "song-3", true, Some("tab-a"), 172_000).0,
             WebPlayAdmission::Dropped,
             "a fresh attempt binds to its new track"
         );
@@ -7062,19 +7118,19 @@ mod tests {
         assert_ne!(claim, 0, "admission holds a claim token");
         store.release_web_playback_recording(key, "song-1", Some("tok-1"), claim + 1);
         assert_eq!(
-            store.admit_web_play_report(key, "song-1", true, Some("tok-1"), 11_500),
+            store.admit_web_play_report_with_claim(key, "song-1", true, Some("tok-1"), 11_500).0,
             WebPlayAdmission::Dropped,
             "a wrong-token release keeps the claim held"
         );
         store.confirm_web_playback_recorded(key, "song-1", Some("tok-1"), claim + 1);
         assert_eq!(
-            store.admit_web_play_report(key, "song-1", true, Some("tok-1"), 11_750),
+            store.admit_web_play_report_with_claim(key, "song-1", true, Some("tok-1"), 11_750).0,
             WebPlayAdmission::Dropped,
             "a wrong-token confirm records nothing"
         );
         store.release_web_playback_recording(key, "song-1", Some("tok-1"), claim);
         assert_eq!(
-            store.admit_web_play_report(key, "song-1", true, Some("tok-1"), 12_000),
+            store.admit_web_play_report_with_claim(key, "song-1", true, Some("tok-1"), 12_000).0,
             WebPlayAdmission::Admitted,
             "the exact token releases for the retry"
         );
@@ -7108,12 +7164,12 @@ mod tests {
             "a live id stays bound to its track"
         );
         assert_eq!(
-            store.admit_web_play_report(key, "song-1", true, Some("tab-x"), 12_000),
+            store.admit_web_play_report_with_claim(key, "song-1", true, Some("tab-x"), 12_000).0,
             WebPlayAdmission::Admitted,
             "the original binding still counts"
         );
         assert_eq!(
-            store.admit_web_play_report(key, "song-2", true, Some("tab-x"), 12_000),
+            store.admit_web_play_report_with_claim(key, "song-2", true, Some("tab-x"), 12_000).0,
             WebPlayAdmission::Dropped,
             "the other track never claimed the id"
         );
@@ -7125,10 +7181,13 @@ mod tests {
         let store = test_store(dir.path());
         let key = "music:alice";
         for _ in 0..super::MAX_WEB_REPORTS_PER_MINUTE {
-            assert_eq!(store.admit_web_play_report(key, "song-1", false, None, 0), WebPlayAdmission::Admitted);
+            assert_eq!(
+                store.admit_web_play_report_with_claim(key, "song-1", false, None, 0).0,
+                WebPlayAdmission::Admitted
+            );
         }
         assert_eq!(
-            store.admit_web_play_report(key, "song-1", false, None, 10_000_000_000),
+            store.admit_web_play_report_with_claim(key, "song-1", false, None, 10_000_000_000).0,
             WebPlayAdmission::Dropped,
             "a wall clock jump does not refill the spent budget"
         );
@@ -7248,49 +7307,144 @@ mod tests {
     }
 
     #[test]
-    fn creation_publish_does_not_open_the_destination_for_an_incremental_write() {
+    fn creation_publish_refuses_a_wal_directory_at_the_destination() {
         let dir = TempDir::new().expect("temp dir");
         let path = user_file(dir.path(), "music:alice");
         std::fs::create_dir_all(path.parent().expect("users dir")).expect("users dir");
-        // A directory at the destination WAL path breaks any write
-        // that opens the destination incrementally; publishing the
-        // staged tree never opens it.
-        std::fs::create_dir(tuliprox_repository::wal_path(&path)).expect("wal directory");
+        // Anything at the destination WAL path blocks publication:
+        // a database published beside it would fail its next cold
+        // load while recovering that WAL.
+        let wal = tuliprox_repository::wal_path(&path);
+        std::fs::create_dir(&wal).expect("wal directory");
         let mut data = UserStateData { username: "alice".to_string(), ..Default::default() };
         data.set_starred("song-1".to_string(), 100);
-        super::write_user_diff(&path, &complete_records(&data), &[], true).expect("creation publishes staged state");
-        std::fs::remove_dir(tuliprox_repository::wal_path(&path)).expect("blocking wal directory removed");
-        let mut query = tuliprox_repository::BPlusTreeQuery::<super::StateKey, super::StateRecord>::try_new(&path)
-            .expect("published database opens");
-        let loaded = super::records_to_data(query.iter()).expect("published records decode");
-        assert_eq!(loaded.starred.len(), 1);
-        assert_eq!(loaded.starred.get("song-1"), Some(&100));
+        let err = super::write_user_diff(&path, &complete_records(&data), &[], true)
+            .expect_err("creation beside a destination wal fails");
+        assert_eq!(err.kind(), std::io::ErrorKind::Other);
+        assert_eq!(err.to_string(), format!("destination write-ahead log exists: {}", wal.display()));
+        assert!(!path.exists(), "no database is published beside the wal");
+        assert!(wal.is_dir(), "the wal stays in place");
         let names = dir_names(path.parent().expect("users dir"));
-        assert!(names.iter().all(|name| !name.contains("staging")), "no staging file survives publication: {names:?}");
+        assert!(names.iter().all(|name| !name.contains("staging")), "no staging file survives: {names:?}");
     }
 
-    #[cfg(unix)]
     #[test]
-    fn failed_creation_removes_only_its_staging_file() {
-        use std::os::unix::fs::PermissionsExt;
+    fn creation_publish_refuses_an_existing_destination_wal() {
+        for wal_temporary in [false, true] {
+            let dir = TempDir::new().expect("temp dir");
+            let path = user_file(dir.path(), "music:alice");
+            std::fs::create_dir_all(path.parent().expect("users dir")).expect("users dir");
+            let wal = if wal_temporary {
+                tuliprox_repository::wal_temporary_path(&path)
+            } else {
+                tuliprox_repository::wal_path(&path)
+            };
+            std::fs::write(&wal, b"wal-bytes").expect("wal written");
+            let mut data = UserStateData { username: "alice".to_string(), ..Default::default() };
+            data.set_starred("song-1".to_string(), 100);
+            let err = super::write_user_diff(&path, &complete_records(&data), &[], true)
+                .expect_err("creation beside a destination wal fails");
+            assert_eq!(err.kind(), std::io::ErrorKind::Other);
+            assert_eq!(err.to_string(), format!("destination write-ahead log exists: {}", wal.display()));
+            assert!(!path.exists(), "no database is published beside the wal");
+            assert_eq!(std::fs::read(&wal).expect("wal still there"), b"wal-bytes", "the wal stays in place");
+            let names = dir_names(path.parent().expect("users dir"));
+            assert!(names.iter().all(|name| !name.contains("staging")), "no staging file survives: {names:?}");
+        }
+    }
+
+    #[test]
+    fn publication_syncs_the_parent_directory_once() {
+        let dir = TempDir::new().expect("temp dir");
+        let staging = dir.path().join("state.db.staging-1-0");
+        std::fs::write(&staging, b"staged").expect("staging written");
+        let dest = dir.path().join("state.db");
+        let synced = Arc::new(std::sync::Mutex::new(Vec::<PathBuf>::new()));
+        let sync = {
+            let synced = Arc::clone(&synced);
+            move |path: &std::path::Path| -> std::io::Result<()> {
+                synced.lock().expect("sync log").push(path.to_path_buf());
+                Ok(())
+            }
+        };
+        super::publish_db_staging(&staging, &dest, &sync).expect("publication publishes");
+        assert_eq!(*synced.lock().expect("sync log"), vec![dest.clone()], "the directory sync runs once");
+        assert_eq!(std::fs::read(&dest).expect("dest read"), b"staged");
+    }
+
+    #[test]
+    fn publication_sync_failure_surfaces_and_the_linked_database_stays() {
+        let dir = TempDir::new().expect("temp dir");
+        let staging = dir.path().join("state.db.staging-1-0");
+        std::fs::write(&staging, b"staged").expect("staging written");
+        let dest = dir.path().join("state.db");
+        let err = super::publish_db_staging(&staging, &dest, &|_| {
+            Err(std::io::Error::other("injected directory sync failure"))
+        })
+        .expect_err("the sync failure surfaces");
+        assert_eq!(err.kind(), std::io::ErrorKind::Other);
+        assert_eq!(err.to_string(), "injected directory sync failure");
+        assert_eq!(std::fs::read(&dest).expect("dest read"), b"staged", "the linked database stays published");
+    }
+
+    #[test]
+    fn failed_staging_write_surfaces_the_injected_error_and_removes_the_artifact() {
         let dir = TempDir::new().expect("temp dir");
         let path = user_file(dir.path(), "music:alice");
-        let mut restored = UserStateData { username: "alice".to_string(), ..Default::default() };
-        restored.set_starred("song-1".to_string(), 100);
-        write_state_db(&path, &restored);
-        let users_dir = path.parent().expect("users dir").to_path_buf();
-        let names_before = dir_names(&users_dir);
-        std::fs::set_permissions(&users_dir, std::fs::Permissions::from_mode(0o500)).expect("dir read-only");
         let mut current = UserStateData { username: "alice".to_string(), ..Default::default() };
         current.set_starred("song-2".to_string(), 200);
-        let result = super::write_user_diff(&path, &complete_records(&current), &[], true);
-        std::fs::set_permissions(&users_dir, std::fs::Permissions::from_mode(0o700)).expect("dir writable again");
-        assert!(result.is_err(), "staging in a read-only directory fails");
-        let loaded = read_state_db(&path);
-        assert_eq!(loaded.starred.len(), 1, "the restored database survives the failed creation exact");
-        assert_eq!(loaded.starred.get("song-1"), Some(&100));
-        assert!(!loaded.starred.contains_key("song-2"));
-        assert_eq!(dir_names(&users_dir), names_before, "only staging could have been removed, nothing else");
+        // The hook runs after the staging writer created its
+        // artifact and before publication, so the failure is a
+        // staging failure, not a publication refusal.
+        let err = super::write_user_diff_inner(
+            &path,
+            &complete_records(&current),
+            &[],
+            true,
+            &|path| tuliprox_repository::sync_parent_directory(path),
+            &|| Err(std::io::Error::other("injected staging failure")),
+        )
+        .expect_err("the injected staging error reaches the caller");
+        assert_eq!(err.kind(), std::io::ErrorKind::Other);
+        assert_eq!(err.to_string(), "injected staging failure");
+        assert!(!path.exists(), "nothing is published");
+        let names = dir_names(path.parent().expect("users dir"));
+        assert!(names.iter().all(|name| !name.contains("staging")), "the staging artifact is removed: {names:?}");
+    }
+
+    #[tokio::test]
+    async fn directory_sync_failure_after_publication_marks_the_baseline_unknown() {
+        let dir = TempDir::new().expect("temp dir");
+        let store = test_store(dir.path());
+        store
+            .update("music:alice", |data| {
+                data.set_starred("song-1".to_string(), 100);
+                Ok(())
+            })
+            .await
+            .expect("commit");
+        let entry = store.entry_for("music:alice");
+        entry.test_fail_dir_sync.store(true, std::sync::atomic::Ordering::SeqCst);
+        let failed = store.flush_user("music:alice").await;
+        assert!(matches!(failed, Err(UserStateError::Io(_))), "the sync failure surfaces: {failed:?}");
+        assert!(entry.baseline_is_unknown(), "the sync failure leaves the baseline unknown");
+        let path = user_file(dir.path(), "music:alice");
+        assert!(path.exists(), "the database was published before the sync failed");
+        assert_eq!(read_state_db(&path).starred.get("song-1"), Some(&100));
+        store.flush_user("music:alice").await.expect("next flush reconciles");
+        assert!(!entry.baseline_is_unknown(), "the reconciled flush clears the unknown baseline");
+        assert_eq!(read_state_db(&path).starred.get("song-1"), Some(&100));
+    }
+
+    #[test]
+    fn web_report_budget_spending_stops_at_the_limit() {
+        let dir = TempDir::new().expect("temp dir");
+        let store = test_store(dir.path());
+        for _ in 0..super::MAX_WEB_REPORTS_PER_MINUTE {
+            assert!(store.spend_web_report_budget("music:alice"), "each report within the limit spends");
+        }
+        assert!(!store.spend_web_report_budget("music:alice"), "the budget is spent at the limit");
+        assert!(store.spend_web_report_budget("music:bob"), "another key keeps its own budget");
     }
 
     #[tokio::test]

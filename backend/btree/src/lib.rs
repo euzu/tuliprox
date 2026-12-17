@@ -57,11 +57,11 @@ pub use sorted_index::v4::OwnedIterator as SortedIndexIterator;
 // live in the application that links this crate.
 pub use v3::migration as typed_migration;
 pub use v3::{
-    is_wal_recovery_error, recover_pending_wal,
+    is_wal_recovery_error, recover_pending_wal, sync_parent_directory,
     wal::{wal_path, wal_temporary_path},
-    BPlusTree, BPlusTreeDiskIterator, BPlusTreeDiskIteratorOwned, BPlusTreeKeyIterator, BPlusTreeMetadata,
-    BPlusTreeQuery, BPlusTreeRangeIterator, BPlusTreeSerialWriter, BPlusTreeUpdate, FlushPolicy, RecoveryIdentity,
-    WalRecoveryError, MAGIC, STORAGE_VERSION,
+    with_exclusive_sidecar_lock, BPlusTree, BPlusTreeDiskIterator, BPlusTreeDiskIteratorOwned, BPlusTreeKeyIterator,
+    BPlusTreeMetadata, BPlusTreeQuery, BPlusTreeRangeIterator, BPlusTreeSerialWriter, BPlusTreeUpdate, FlushPolicy,
+    RecoveryIdentity, WalRecoveryError, MAGIC, STORAGE_VERSION,
 };
 // --- Staged publication ----------------------------------------------------
 pub use v3::{publish_staged_database, BPlusTreeStagingArtifacts};

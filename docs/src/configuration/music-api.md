@@ -396,9 +396,14 @@ each: `<storage_dir>/subsonic/users/<hash>.db`, where `<hash>` is the hex BLAKE3
 `music:<music_id>`. Only accounts with a `music_id` have music state. The state is kept
 in memory while the server runs; a flush writes only the records that changed, debounced about 2 seconds behind the
 last change and flushed on shutdown. A first creation builds the complete state in a staging file beside the
-database and publishes it without replacing an existing file, so a database restored while the flush ran keeps
-its exact records and the flush reconciles against it instead of writing the creation records into it; a failed
-creation removes only its staging file. Older JSON state files (`<hash>.json`) are ignored and not migrated. Because the
+database and publishes it without replacing an existing file, then syncs the parent directory before the flush
+counts as written. Live in-memory state wins: if a database appears at the path while the flush runs, the flush
+reconciles that file to the live state, so records present only in the appearing file are removed and the live
+records are written. Stop tuliprox before restoring or replacing files under `subsonic/users/`; a file restored
+while it runs does not govern the state. Creation also refuses to publish beside a destination write-ahead log,
+which stays in place. A failed staging write removes only its staging artifacts; the copy fallback removes the
+destination file it created when copying fails, so a file restored over that path in between is removed too
+instead of kept. Older JSON state files (`<hash>.json`) are ignored and not migrated. Because the
 file also holds the scrobbling credentials, treat `storage_dir` as confidential. The users directory and
 every database and write-ahead log file in it are owner-only (`0700`/`0600`) from creation.
 

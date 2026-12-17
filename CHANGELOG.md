@@ -2,13 +2,19 @@
 
 ## Unreleased
 
+- **Durable first flush, live state wins over a restored database, and media session clear on an empty
+  queue.** Publication now syncs the parent directory after the final database name exists and refuses to
+  publish beside a destination write-ahead log; playback refresh spends only the report budget and takes
+  no admission claim. In the player, a refetch that leaves no current track now clears the browser media
+  session (`none`, no metadata) instead of leaving the vanished track shown as playing.
 - **Exact Web play claim tokens, staged database creation, and player recovery stops.** Admission now
   returns the claim token it took and the submitting request moves that exact token into its guard, so a
   request that builds its guard only after a successor reclaimed the same track and playback id can no
   longer release the successor's live claim. A first flush builds the complete state in a staging file and
-  publishes it without replacing an existing database, so a database restored meanwhile keeps its exact
-  records and the flush reconciles against it instead of writing creation records into it; a failed
-  creation removes only its staging file. In the player, a due position save now recovers when either
+  publishes it without replacing an existing database. Live in-memory state wins: a database that appears
+  at the path while the flush runs is reconciled to the live state, so records present only in that file
+  are removed; stop tuliprox before restoring files under `subsonic/users/`. A failed staging write
+  removes only its staging artifacts. In the player, a due position save now recovers when either
   version slot is missing, a pending seek revalidates the track as well as the entry before sending, and
   a source recovery that leaves an empty queue stops playback and notifies subscribers instead of letting
   the lost track keep sounding.

@@ -571,14 +571,14 @@ fn new_transaction_id() -> io::Result<u64> {
 }
 
 #[cfg(unix)]
-pub(crate) fn sync_parent_directory(path: &Path) -> io::Result<()> {
+pub fn sync_parent_directory(path: &Path) -> io::Result<()> {
     let parent = path.parent().filter(|parent| !parent.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
     File::open(parent)?.sync_all()
 }
 
 #[cfg(not(unix))]
 #[allow(clippy::unnecessary_wraps)]
-pub(crate) fn sync_parent_directory(_path: &Path) -> io::Result<()> { Ok(()) }
+pub fn sync_parent_directory(_path: &Path) -> io::Result<()> { Ok(()) }
 
 pub(crate) fn invalidate_sorted_index(database: &Path) -> io::Result<()> {
     let index = crate::common::get_file_path_for_db_index(database);
@@ -1043,6 +1043,13 @@ impl ExclusiveSidecarGuard {
 pub(crate) fn with_exclusive_sidecar<T>(database: &Path, operation: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
     let _guard = ExclusiveSidecarGuard::acquire(database)?;
     operation()
+}
+
+/// Runs one operation under the exclusive sidecar lock of a
+/// database, so a caller that publishes or inspects the companion
+/// files serializes against engine writers of that database.
+pub fn with_exclusive_sidecar_lock<T>(database: &Path, operation: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
+    with_exclusive_sidecar(database, operation)
 }
 
 fn validate_recovery_before_images(
