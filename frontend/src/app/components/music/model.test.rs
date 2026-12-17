@@ -558,17 +558,37 @@ fn history_first_detail_after_retired_back_is_left_by_one_back() {
     bookkeeper.on_detail_opened(1, 2, &[artists, artist]);
     let genres_root = bookkeeper.reset(std::slice::from_ref(&genres));
     assert_eq!(bookkeeper.on_popstate(Some(artists_root), std::slice::from_ref(&genres)), None);
-    assert!(bookkeeper.at_root(), "a retired arrival leaves no pushed entry");
-    assert_eq!(bookkeeper.root_id(), genres_root, "the entry below the next detail gets the active root");
+    assert_eq!(bookkeeper.current_id(), genres_root, "the entry below the next detail gets the active root");
 
     let genre_stack = vec![genres.clone(), genre];
     let opened = bookkeeper.on_detail_opened(1, 2, &genre_stack).expect("detail push");
     assert_eq!(
-        bookkeeper.on_popstate(Some(bookkeeper.root_id()), &genre_stack),
+        bookkeeper.on_popstate(Some(genres_root), &genre_stack),
         Some(vec![genres]),
         "one Back from the detail restores the active root"
     );
     assert_eq!(bookkeeper.on_popstate(Some(opened), &[]), Some(genre_stack));
+}
+
+#[test]
+fn history_nested_detail_after_foreign_back_is_left_by_one_back() {
+    // Albums, open A (1) and B (2), browser Back onto an entry with
+    // an unknown id: nothing restores and B stays pushed. Opening C
+    // restamps the entry below with B, so one Back from C restores B.
+    let mut bookkeeper = HistoryBookkeeper::new();
+    let albums = RouteEntry::section(MusicSection::Albums);
+    let a = RouteEntry::detail(MusicRoute::Album("al-a".to_string()), "A".to_string());
+    let b = RouteEntry::detail(MusicRoute::Artist("ar-b".to_string()), "B".to_string());
+    let c = RouteEntry::detail(MusicRoute::Album("al-c".to_string()), "C".to_string());
+    let b_stack = vec![albums.clone(), a.clone(), b];
+    bookkeeper.on_detail_opened(1, 2, &[albums.clone(), a]);
+    let b_id = bookkeeper.on_detail_opened(2, 3, &b_stack).expect("push b");
+    assert_eq!(bookkeeper.on_popstate(Some(999), &b_stack), None, "a foreign entry restores nothing");
+    assert_eq!(bookkeeper.current_id(), b_id, "the entry below the next detail gets the active parent");
+    let mut c_stack = b_stack.clone();
+    c_stack.push(c);
+    bookkeeper.on_detail_opened(3, 4, &c_stack).expect("push c");
+    assert_eq!(bookkeeper.on_popstate(Some(b_id), &c_stack), Some(b_stack));
 }
 
 #[test]

@@ -213,12 +213,9 @@ impl HistoryBookkeeper {
     #[cfg(test)]
     pub fn pushed(&self) -> usize { self.pushed.len() }
 
-    /// Whether no detail entry is pushed, so the current browser
-    /// entry is the root entry.
-    pub fn at_root(&self) -> bool { self.pushed.is_empty() }
-
-    /// Id of the active root, to stamp on its browser entry.
-    pub fn root_id(&self) -> u64 { self.root_id }
+    /// Id the current browser entry should carry: the last pushed
+    /// detail, or the active root when nothing is pushed.
+    pub fn current_id(&self) -> u64 { self.pushed.last().copied().unwrap_or(self.root_id) }
 
     /// Route entries held across the root and every node. Each
     /// node holds exactly one entry, so the count grows linearly

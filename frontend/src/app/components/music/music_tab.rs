@@ -60,13 +60,11 @@ fn replace_music_history_entry(mount: u64, history_id: u64) {
     }
 }
 
-/// Publishes one detail opening: restamps the root entry below a
-/// first detail, then pushes the detail entry.
+/// Publishes one detail opening: restamps the entry below with
+/// the active parent id, then pushes the detail entry.
 fn publish_detail_opening(mount: u64, opened: Option<DetailOpening>) {
     let Some(opened) = opened else { return };
-    if let Some(root_id) = opened.restamp_root {
-        replace_music_history_entry(mount, root_id);
-    }
+    replace_music_history_entry(mount, opened.parent_id);
     push_music_history_entry(mount, opened.history_id);
 }
 
@@ -116,22 +114,23 @@ impl Default for NavState {
 
 /// The history writes one detail opening needs.
 struct DetailOpening {
-    restamp_root: Option<u64>,
+    parent_id: u64,
     history_id: u64,
 }
 
 /// Opens one detail entry on both live stacks in place and
 /// reports the history writes for it when one must be pushed.
-/// A first detail above a root also restamps the root entry.
+/// The entry below the new detail is restamped with the active
+/// parent id, so one Back from the detail always lands on a known
+/// entry, even after a Back onto a retired or foreign entry.
 /// No stack or bookkeeper clone crosses the update.
 fn open_in_place(state: &mut NavState, entry: RouteEntry) -> Option<DetailOpening> {
-    let at_root = state.history.at_root();
-    let root_id = state.history.root_id();
+    let parent_id = state.history.current_id();
     let before = state.stack.depth();
     state.stack.open(entry);
     let after = state.stack.depth();
     let history_id = state.history.on_detail_opened(before, after, state.stack.entries())?;
-    Some(DetailOpening { restamp_root: at_root.then_some(root_id), history_id })
+    Some(DetailOpening { parent_id, history_id })
 }
 
 /// Runs one navigation update in the shared cell, bumps its
