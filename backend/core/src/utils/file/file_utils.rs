@@ -451,8 +451,13 @@ pub fn require_same_parent_directory(staging: &Path, published: &Path) -> std::i
 /// destination answers `AlreadyExists` and stays exact; with true
 /// an occupied destination is replaced. On Windows the move runs
 /// write-through either way, which is the durability step for the
-/// final name. A platform with no safe move answers `Unsupported`
-/// and creates no destination.
+/// final name. On the Unix hard-link fallback the destination is
+/// published first and the staging name is removed afterwards on
+/// a best-effort basis, so `Ok(())` means the destination was
+/// published and the staging name may still remain when its
+/// removal fails; callers that own the staging name may need to
+/// clean it up themselves. A platform with no safe move answers
+/// `Unsupported` and creates no destination.
 pub fn move_file_platform(source: &Path, destination: &Path, replace_existing: bool) -> std::io::Result<()> {
     require_same_parent_directory(source, destination)?;
     move_file_platform_inner(source, destination, replace_existing)

@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- **Music state creation syncs the storage directory chain, the shutdown flush retries pending syncs of
+  restored accounts, and account deletion keeps an unconfirmed pending sync.** A first flush now also
+  syncs the parent of the storage directory and of every missing ancestor directory it creates. The
+  shutdown flush retries pending directory syncs for a configured account that was restored under the
+  same music id even when no music request loaded it again, while retired accounts stay excluded.
+  Deleting an account clears the database pending sync target only after the database is confirmed
+  gone. The music documentation now states that a database-only restore is safe only when the source
+  had no pending write-ahead log at backup time.
 - **Full directory chain sync on creation, pending syncs kept at store level, and hard-link publication
   cleanup.** Every first flush now syncs the containing directories of `subsonic`, `users` and the database,
   whether the directories already existed or the flush created them; on Windows the sync is a no-op and the

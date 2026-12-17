@@ -2029,7 +2029,10 @@ impl SubsonicUserState {
             }
         }
         let mut deleted_any = false;
+        let main_path = dir.join(&main_name);
+        let mut main_gone = false;
         for path in paths {
+            let is_main = path == main_path;
             let Some(name) = path.file_name().map(|name| name.to_string_lossy().into_owned()) else { continue };
             // The main file, its write-ahead log, index and lock
             // sidecars, quarantine files and a leftover legacy JSON
@@ -2048,33 +2051,48 @@ impl SubsonicUserState {
                 Ok(metadata) if metadata.is_file() => match tokio::fs::remove_file(&path).await {
                     Ok(()) => {
                         deleted_any = true;
+                        main_gone |= is_main;
                         lock(&self.disk_cache).remove(&path);
                     }
                     Err(err) if err.kind() != std::io::ErrorKind::NotFound => {
                         log::warn!("could not delete music state {}: {err}", path.display());
                     }
-                    Err(_) => {}
+                    Err(_) => {
+                        main_gone |= is_main;
+                    }
                 },
                 Ok(metadata) if metadata.is_dir() => match tokio::fs::remove_dir(&path).await {
                     Ok(()) => {
                         deleted_any = true;
+                        main_gone |= is_main;
                         lock(&self.disk_cache).remove(&path);
                     }
                     Err(err) if err.kind() != std::io::ErrorKind::NotFound => {
                         log::warn!("could not delete music state dir {}: {err}", path.display());
                     }
-                    Err(_) => {}
+                    Err(_) => {
+                        main_gone |= is_main;
+                    }
                 },
                 Ok(_) => log::warn!("music state {} is not a file or directory; leaving it", path.display()),
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    main_gone |= is_main;
+                }
                 Err(err) => log::warn!("could not stat music state {}: {err}", path.display()),
             }
         }
-        // A database that is gone takes its own pending sync
+        // A database confirmed gone takes its own pending sync
         // target with it; the shared ancestor targets stay for
-        // the accounts that remain.
-        let main_path = dir.join(&main_name);
-        if tokio::fs::metadata(&main_path).await.is_err() {
+        // the accounts that remain. Any other stat error leaves
+        // the target pending: the file may still be there, and a
+        // later flush of a recreated account must retry the sync
+        // instead of trusting the restored marker.
+        let confirmed_gone = main_gone
+            || matches!(
+                tokio::fs::metadata(&main_path).await,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound
+            );
+        if confirmed_gone {
             self.pending_dir_syncs.forget(&main_path);
         }
         if let Some(entry) = &entry {
@@ -2616,11 +2634,34 @@ impl SubsonicUserState {
     }
 
     /// Writes every configured key whose committed version is not
-    /// persisted yet. A key that fails to load or flush logs a warning
-    /// and stays dirty, so one bad file cannot block the others on
-    /// shutdown.
+    /// persisted yet. A configured key with pending directory
+    /// syncs joins the flush even without a loaded entry, so a
+    /// restored account retries its sync at shutdown instead of
+    /// acknowledging a publication nobody confirmed. Retired and
+    /// blocked keys stay excluded. A key that fails to load or
+    /// flush logs a warning and stays dirty, so one bad file
+    /// cannot block the others on shutdown.
     pub async fn flush_all(&self) {
-        let keys: Vec<String> = lock(&self.users).keys().filter(|key| self.is_configured(key)).cloned().collect();
+        let pending = self.pending_dir_syncs.targets();
+        let configured: Vec<String> = {
+            let accounts = lock(&self.accounts);
+            if accounts.loaded {
+                accounts.by_key.keys().filter(|key| !accounts.blocked.contains_key(*key)).cloned().collect()
+            } else {
+                Vec::new()
+            }
+        };
+        let entry_keys: Vec<String> = lock(&self.users).keys().cloned().collect();
+        let keys: Vec<String> = configured
+            .into_iter()
+            .filter(|key| {
+                if entry_keys.contains(key) {
+                    return true;
+                }
+                let path = self.user_path(key);
+                pending.iter().any(|target| target == &path || path.starts_with(target))
+            })
+            .collect();
         for key in keys {
             if let Err(err) = self.flush_user(&key).await {
                 let username = self.username_for_key(&key).unwrap_or_else(|| key.clone());
@@ -4260,8 +4301,29 @@ fn chmod_owner_only(_path: &Path) {}
 /// Creates the users directory owner-only and tightens it when it
 /// already exists with wider permissions. The databases inside hold
 /// credentials, so other accounts on the host never list or open
-/// them.
-fn ensure_users_dir(parent: &Path) -> io::Result<()> {
+/// them. Returns every directory the creation makes, ancestor
+/// first: the deepest new directory up to, not including, the
+/// first existing ancestor. The list includes the storage
+/// directory and any missing ancestors above it, so the caller
+/// can sync the parent of each one before counting a publication
+/// below them as durable.
+fn ensure_users_dir(parent: &Path) -> io::Result<Vec<PathBuf>> {
+    let mut created = Vec::new();
+    let mut current = Some(parent);
+    while let Some(path) = current {
+        if path.as_os_str().is_empty() {
+            break;
+        }
+        match path.try_exists() {
+            Ok(true) => break,
+            Ok(false) => {
+                created.push(path.to_path_buf());
+                current = path.parent();
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    created.reverse();
     #[cfg(unix)]
     {
         use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
@@ -4272,12 +4334,12 @@ fn ensure_users_dir(parent: &Path) -> io::Result<()> {
         builder.recursive(true).mode(0o700);
         builder.create(parent)?;
         std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))?;
-        Ok(())
     }
     #[cfg(not(unix))]
     {
-        std::fs::create_dir_all(parent)
+        std::fs::create_dir_all(parent)?;
     }
+    Ok(created)
 }
 
 /// Sequence for staging file names. One name per creation keeps
@@ -4377,10 +4439,16 @@ fn create_user_db_from_records(
     after_staging: &dyn Fn() -> io::Result<()>,
     pending: &PendingDirSyncs,
 ) -> io::Result<()> {
-    let sync_targets = creation_sync_targets(path);
+    let mut sync_targets = creation_sync_targets(path);
     if let Some(parent) = path.parent() {
-        ensure_users_dir(parent)?;
+        // Each directory this creation makes joins the chain as a
+        // target, so its parent syncs too: the storage directory
+        // and any missing ancestors above it included. Publication
+        // appends the database file itself last.
+        sync_targets.extend(ensure_users_dir(parent)?);
     }
+    sort_ancestor_first(&mut sync_targets);
+    sync_targets.dedup();
     let staging = db_staging_path(path);
     let staged = (|| -> io::Result<()> {
         let mut tree = BPlusTree::<StateKey, StateRecord>::new();
@@ -4414,7 +4482,7 @@ fn create_user_db_from_records(
 #[cfg(test)]
 pub(crate) fn write_state_db_for_test(path: &Path, data: &UserStateData) {
     if let Some(parent) = path.parent() {
-        ensure_users_dir(parent).expect("users dir");
+        let _ = ensure_users_dir(parent).expect("users dir");
     }
     let mut tree = BPlusTree::<StateKey, StateRecord>::new();
     for (key, value) in state_records(data) {
@@ -7600,6 +7668,24 @@ mod tests {
     }
 
     #[test]
+    fn ensure_users_dir_records_every_directory_it_creates() {
+        let dir = TempDir::new().expect("temp dir");
+        let existing = dir.path().join("a");
+        std::fs::create_dir(&existing).expect("existing ancestor");
+        let storage = existing.join("b").join("storage");
+        let users_dir = storage.join("subsonic").join("users");
+        let created = super::ensure_users_dir(&users_dir).expect("users dir created");
+        assert_eq!(
+            created,
+            vec![existing.join("b"), storage.clone(), storage.join("subsonic"), users_dir.clone()],
+            "every missing directory records, ancestor first, up to the first existing ancestor"
+        );
+        assert!(users_dir.is_dir(), "the users directory exists");
+        let again = super::ensure_users_dir(&users_dir).expect("existing users dir accepted");
+        assert_eq!(again, Vec::<PathBuf>::new(), "an existing hierarchy creates nothing");
+    }
+
+    #[test]
     fn publication_across_directories_fails_without_creating_the_final_file() {
         let dir = TempDir::new().expect("temp dir");
         let staging_dir = dir.path().join("staging");
@@ -7802,6 +7888,42 @@ mod tests {
         );
     }
 
+    #[test]
+    fn creation_syncs_the_parent_of_every_directory_it_creates() {
+        let dir = TempDir::new().expect("temp dir");
+        let storage = dir.path().join("a").join("b").join("storage");
+        let path = user_file(&storage, "music:alice");
+        let subsonic_dir = storage.join("subsonic");
+        let users_dir = subsonic_dir.join("users");
+        assert!(!storage.exists(), "the storage directory starts missing");
+        let synced = Arc::new(std::sync::Mutex::new(Vec::<PathBuf>::new()));
+        let sync = {
+            let synced = Arc::clone(&synced);
+            move |target: &std::path::Path| -> std::io::Result<()> {
+                synced.lock().expect("sync log").push(target.to_path_buf());
+                Ok(())
+            }
+        };
+        let mut data = UserStateData { username: "alice".to_string(), ..Default::default() };
+        data.set_starred("song-1".to_string(), 100);
+        super::write_user_diff_inner(
+            &path,
+            &complete_records(&data),
+            &[],
+            true,
+            &sync,
+            &|| Ok(()),
+            &super::PendingDirSyncs::default(),
+        )
+        .expect("creation publishes");
+        assert_eq!(
+            *synced.lock().expect("sync log"),
+            vec![dir.path().join("a"), dir.path().join("a").join("b"), storage, subsonic_dir, users_dir, path.clone()],
+            "the parent of every created directory syncs, ancestor first, before the database entry"
+        );
+        assert_eq!(read_state_db(&path).starred.get("song-1"), Some(&100));
+    }
+
     #[tokio::test]
     async fn failed_recreation_keeps_earlier_pending_sync_targets() {
         let dir = TempDir::new().expect("temp dir");
@@ -7897,6 +8019,98 @@ mod tests {
         replacement.test_fail_dir_sync.store(false, std::sync::atomic::Ordering::SeqCst);
         store.flush_user("music:alice").await.expect("the retry syncs the pending chain");
         assert!(store.pending_dir_syncs.targets_for(&path).is_empty(), "the retry clears the pending chain");
+    }
+
+    #[tokio::test]
+    async fn flush_all_retries_pending_syncs_of_a_restored_account_without_a_request() {
+        let dir = TempDir::new().expect("temp dir");
+        let store = test_store(dir.path());
+        store
+            .update("music:alice", |data| {
+                data.set_starred("song-1".to_string(), 100);
+                Ok(())
+            })
+            .await
+            .expect("commit");
+        let entry = store.entry_for("music:alice");
+        entry.test_fail_dir_sync.store(true, std::sync::atomic::Ordering::SeqCst);
+        let failed = store.flush_user("music:alice").await;
+        assert!(matches!(failed, Err(UserStateError::Io(_))), "the sync failure surfaces: {failed:?}");
+        let path = user_file(dir.path(), "music:alice");
+        let expected = vec![dir.path().join("subsonic"), dir.path().join("subsonic").join("users"), path.clone()];
+        assert_eq!(store.pending_dir_syncs.targets_for(&path), expected, "the failed flush keeps the chain pending");
+        store.seed_accounts_for_test(&[]);
+        store.flush_all().await;
+        assert_eq!(
+            store.pending_dir_syncs.targets_for(&path),
+            expected,
+            "the shutdown flush leaves a retired account pending"
+        );
+        store.seed_accounts_for_test(&[("alice", Some("alice"))]);
+        // No music request loads the restored account before this
+        // shutdown flush; the flush alone must retry the sync.
+        store.flush_all().await;
+        assert!(
+            store.pending_dir_syncs.targets_for(&path).is_empty(),
+            "the shutdown flush retries the pending sync without a loaded entry"
+        );
+        assert_eq!(read_state_db(&path).starred.get("song-1"), Some(&100));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn delete_keeps_pending_sync_until_the_database_is_confirmed_gone() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = TempDir::new().expect("temp dir");
+        let store = test_store(dir.path());
+        store
+            .update("music:alice", |data| {
+                data.set_starred("song-1".to_string(), 100);
+                Ok(())
+            })
+            .await
+            .expect("commit");
+        let entry = store.entry_for("music:alice");
+        entry.test_fail_dir_sync.store(true, std::sync::atomic::Ordering::SeqCst);
+        let failed = store.flush_user("music:alice").await;
+        assert!(matches!(failed, Err(UserStateError::Io(_))), "the sync failure surfaces: {failed:?}");
+        let path = user_file(dir.path(), "music:alice");
+        let subsonic_dir = dir.path().join("subsonic");
+        let users_dir = subsonic_dir.join("users");
+        let expected = vec![subsonic_dir.clone(), users_dir.clone(), path.clone()];
+        assert_eq!(store.pending_dir_syncs.targets_for(&path), expected, "the failed flush keeps the chain pending");
+        // Listing needs read permission, stating a child also needs
+        // search permission: with read only, enumeration succeeds
+        // while every stat answers PermissionDenied.
+        std::fs::set_permissions(&users_dir, std::fs::Permissions::from_mode(0o400)).expect("chmod users dir");
+        if std::fs::metadata(&path).is_ok() {
+            // Permission bits do not block this process (root): the
+            // case cannot be exercised, so restore and stop.
+            std::fs::set_permissions(&users_dir, std::fs::Permissions::from_mode(0o700)).expect("restore mode");
+            return;
+        }
+        store.delete_state_for_key("music:alice").await;
+        std::fs::set_permissions(&users_dir, std::fs::Permissions::from_mode(0o700)).expect("restore mode");
+        assert!(path.exists(), "the database stays in place behind the denied stat");
+        assert_eq!(
+            store.pending_dir_syncs.targets_for(&path),
+            expected,
+            "an unconfirmed database keeps its pending sync target"
+        );
+        store.delete_state_for_key("music:alice").await;
+        assert!(!path.exists(), "the second delete unlinks the database");
+        assert_eq!(
+            store.pending_dir_syncs.targets_for(&path),
+            vec![subsonic_dir.clone(), users_dir.clone()],
+            "a successful unlink clears only the database target"
+        );
+        super::lock(&store.pending_dir_syncs.targets).insert(path.clone());
+        store.delete_state_for_key("music:alice").await;
+        assert_eq!(
+            store.pending_dir_syncs.targets_for(&path),
+            vec![subsonic_dir, users_dir],
+            "a NotFound result clears the database target"
+        );
     }
 
     #[test]
