@@ -163,6 +163,13 @@ async fn put_listenbrainz(
         .await;
     match saved {
         Ok((listenbrainz_configured, lastfm_username)) => {
+            // The token change answers only after it is on disk:
+            // after a stop before a debounced flush, the stored
+            // credential must not come back as the active one.
+            if let Err(err) = state.subsonic_users.flush_user(&key).await {
+                log::warn!("Flushing the ListenBrainz token of {username} failed: {err}");
+                return error_response(StatusCode::INTERNAL_SERVER_ERROR, "Could not save the user state");
+            }
             Json(status_json(&state, listenbrainz_configured, lastfm_username.as_deref())).into_response()
         }
         Err(err) => {
@@ -478,6 +485,14 @@ async fn delete_lastfm(
         .await;
     match cleared {
         Ok((listenbrainz_configured, lastfm_username)) => {
+            // The disconnect answers only after it is on disk: a
+            // stop before a debounced flush must not resurrect
+            // the stored session for fresh browser reports that
+            // forward with the Web UI even with REST off.
+            if let Err(err) = state.subsonic_users.flush_user(&key).await {
+                log::warn!("Flushing the Last.fm disconnect of {username} failed: {err}");
+                return error_response(StatusCode::INTERNAL_SERVER_ERROR, "Could not save the user state");
+            }
             Json(status_json(&state, listenbrainz_configured, lastfm_username.as_deref())).into_response()
         }
         Err(err) => {
@@ -677,6 +692,48 @@ mod tests {
         assert_eq!(body["lastfm"]["connected"], false);
         let stored = state.subsonic_users.snapshot("music:alice-id").await.expect("snapshot");
         assert!(stored.lastfm.is_none());
+    }
+
+    #[tokio::test]
+    async fn delete_lastfm_persists_the_disconnect_before_answering() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let state = test_state(dir.path(), "https://api.listenbrainz.org", false);
+        set_credentials(&state).await;
+        state.subsonic_users.flush_user("music:alice-id").await.expect("credentials on disk");
+        let (status, body) =
+            call(open_router(&state), "DELETE", "/subsonic/users/alice/scrobbling/lastfm", None, None).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["lastfm"]["connected"], false);
+        let reopened = test_state(dir.path(), "https://api.listenbrainz.org", false);
+        let stored = reopened.subsonic_users.snapshot("music:alice-id").await.expect("snapshot");
+        assert!(stored.lastfm.is_none(), "the disconnect is on disk before the answer");
+        assert_eq!(stored.listenbrainz_token.as_deref(), Some("lb-secret-token"), "the other credential stays");
+    }
+
+    #[tokio::test]
+    async fn disconnect_and_token_clear_answer_an_error_when_the_flush_fails() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let state = test_state(dir.path(), "https://api.listenbrainz.org", false);
+        set_credentials(&state).await;
+        state.subsonic_users.set_test_fail_dir_sync("music:alice-id", true);
+        let first = state.subsonic_users.flush_user("music:alice-id").await;
+        assert!(first.is_err(), "the injected chain sync failure surfaces: {first:?}");
+        let (status, _) =
+            call(open_router(&state), "DELETE", "/subsonic/users/alice/scrobbling/lastfm", None, None).await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "a failed flush must not answer disconnected");
+        let stored = state.subsonic_users.snapshot("music:alice-id").await.expect("snapshot");
+        assert!(stored.lastfm.is_none(), "the in-memory state stays disconnected in this process");
+        let (status, _) = call(
+            open_router(&state),
+            "PUT",
+            "/subsonic/users/alice/scrobbling/listenbrainz",
+            None,
+            Some(json!({ "token": null })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "a failed flush must not answer cleared");
+        let stored = state.subsonic_users.snapshot("music:alice-id").await.expect("snapshot");
+        assert_eq!(stored.listenbrainz_token, None, "the in-memory token stays cleared in this process");
     }
 
     #[tokio::test]

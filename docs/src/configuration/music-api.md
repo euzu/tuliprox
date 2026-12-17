@@ -397,14 +397,13 @@ each: `<storage_dir>/subsonic/users/<hash>.db`, where `<hash>` is the hex BLAKE3
 in memory while the server runs; a flush writes only the records that changed, debounced about 2 seconds behind the
 last change and flushed on shutdown. A first creation builds the complete state in a staging file beside the
 database and moves that complete file onto the final name without replacing an existing file, then syncs the
-containing directory of `subsonic`, of `users` and of the database and the parent of every directory the
-creation made above them (the storage directory and any missing ancestors above it) before the flush counts
-as written. The whole chain syncs on every creation, whether the directories already existed or this creation made
-them. A creation records the sync target of every directory it creates before staging, so a failed staging write
-keeps those targets pending and the next flush retries them. On Windows there is no directory sync: the sync is a
+containing directory of every path component from the filesystem root down to `subsonic`, `users` and the
+database itself before the flush counts as written. The whole chain syncs on every creation, whether the
+directories already existed or this creation made them. On Windows there is no directory sync: the sync is a
 no-op there, and the durability of the publication comes
-from the write-through move instead. A failed directory sync stays pending: the next flush retries the sync
-before acknowledging the state, even when no record changed. Live in-memory state wins: if a database appears at the path while the flush runs, the flush
+from the write-through move instead. A failed directory sync stays pending for that database: the next flush
+retries the whole chain before acknowledging the state, even when no record changed, until the sync succeeds.
+Live in-memory state wins: if a database appears at the path while the flush runs, the flush
 reconciles that file to the live state, so records present only in the appearing file are removed and the live
 records are written. A backup must be consistent: stop the source tuliprox before copying files under
 `subsonic/users/`, or take an atomic filesystem snapshot of the database and its logs together. A copy made
@@ -902,7 +901,9 @@ need `user.write`; with web authentication off there is no layer):
 Privacy: status answers say only whether a ListenBrainz token is configured, whether Last.fm is connected (plus the
 Last.fm username), and whether each service is enabled in the server config. The token and the Last.fm session key
 are never returned by any API and never written to the log; they exist only in the per-user state file described
-above.
+above. A disconnect and a token change answer only after the change is flushed to that file; when the flush
+fails they answer an error instead. The in-memory state is already disconnected or cleared in this process, so
+forwarding stays off here, and the client can retry.
 
 Retries: each service queue holds 1000 jobs and drops further scrobbles for that service when full. Each
 submission is sent with a 10-second timeout and up to 5 attempts in total, with exponential backoff (capped at

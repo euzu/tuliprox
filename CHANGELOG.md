@@ -2,39 +2,41 @@
 
 ## Unreleased
 
-- **Music state sync targets stay pending from directory creation, the shutdown flush waits for admitted
-  writers, and a gone users directory clears only the database sync target.** A first creation records the
-  sync target of every directory it creates under one store lock before staging, so a failed staging write
-  or a concurrent second account cannot acknowledge a hierarchy nobody synced; config startup syncs the
-  parent of every directory it creates, best effort. The shutdown flush waits for admitted writers before
-  its final pending sync scan, and a flush retries pending directory syncs under the write gate even when
-  the database cannot be loaded. Deleting an account whose users directory is already gone clears only the
-  database sync target. The music documentation now requires a consistent backup (source stopped, or an
+- **One full-chain directory sync rule for music databases, a flush-before-answer disconnect, and a
+  shutdown flush that ignores retired writers.** A database creation now syncs the containing directory of
+  every path component from the filesystem root down to `users` and the database itself, whether the
+  directories already existed or the creation made them; a failed sync stays pending per database and every
+  acknowledging flush retries the whole chain until it succeeds. A Last.fm disconnect and a ListenBrainz
+  token change now answer only after the change is flushed to disk, and answer an error when the flush
+  fails, so a disconnected credential cannot come back after a restart. The shutdown flush starts the
+  configured accounts directly and waits only for their writers, so a blocked writer of a retired account
+  no longer delays it. A flush retries a pending chain sync under the write gate even when the database
+  cannot be loaded, and deleting an account whose users directory is already gone clears the pending flag.
+  The music documentation now requires a consistent backup (source stopped, or an
   atomic snapshot of database and logs together) and states that the now-playing current-row check runs
   when a note is queued, not when the provider worker sends it, so a note superseded or expired while
   queued can still be sent, as with a Subsonic REST report.
 
 - **Music state creation syncs the storage directory chain, the shutdown flush retries pending syncs of
-  restored accounts, and account deletion keeps an unconfirmed pending sync.** A first flush now also
-  syncs the parent of the storage directory and of every missing ancestor directory it creates. The
+  restored accounts, and account deletion keeps an unconfirmed pending sync.** The
   shutdown flush retries pending directory syncs for a configured account that was restored under the
   same music id even when no music request loaded it again, while retired accounts stay excluded.
-  Deleting an account clears the database pending sync target only after the database is confirmed
+  Deleting an account clears the pending chain flag only after the database is confirmed
   gone. The music documentation now states that a database-only restore is safe only when the source
   had no pending write-ahead log at backup time.
 - **Full directory chain sync on creation, pending syncs kept at store level, and hard-link publication
   cleanup.** Every first flush now syncs the containing directories of `subsonic`, `users` and the database,
   whether the directories already existed or the flush created them; on Windows the sync is a no-op and the
-  write-through move carries the durability instead. A failed sync stays pending in one store-level set keyed
-  by path, merged across publications and kept across account reloads, and the next acknowledging flush
+  write-through move carries the durability instead. A failed sync stays pending per database at store
+  level, kept across account reloads, and the next acknowledging flush
   retries it before counting the state as written. On the hard-link publication fallback, a failed removal of
   the staging name now only logs instead of failing the publication. Restoring a music database now documents
   the write-ahead log as part of the set: restore the database with its `.wal`, or move stale logs aside,
   while tuliprox is stopped.
 - **No partial database at the final name, fresh-install directory syncs, and retried publication syncs.**
   A first flush now moves its complete staging file onto the final name in one no-replace operation
-  (write-through on Windows) instead of copying into that name, syncs the containing directory of the
-  database and of each directory the flush created, and keeps a failed directory sync pending: the next
+  (write-through on Windows) instead of copying into that name, syncs the containing directories of the
+  database chain, and keeps a failed directory sync pending: the next
   flush retries it before acknowledging the state, even when no record changed.
 - **Durable first flush, live state wins over a restored database, and media session clear on an empty
   queue.** Publication now syncs the parent directory after the final database name exists and refuses to
