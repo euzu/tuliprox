@@ -395,7 +395,10 @@ Playlists, stars, ratings, play counts, the play queue and bookmarks are stored 
 each: `<storage_dir>/subsonic/users/<hash>.db`, where `<hash>` is the hex BLAKE3 hash of the account state key
 `music:<music_id>`. Only accounts with a `music_id` have music state. The state is kept
 in memory while the server runs; a flush writes only the records that changed, debounced about 2 seconds behind the
-last change and flushed on shutdown. Older JSON state files (`<hash>.json`) are ignored and not migrated. Because the
+last change and flushed on shutdown. A first creation builds the complete state in a staging file beside the
+database and publishes it without replacing an existing file, so a database restored while the flush ran keeps
+its exact records and the flush reconciles against it instead of writing the creation records into it; a failed
+creation removes only its staging file. Older JSON state files (`<hash>.json`) are ignored and not migrated. Because the
 file also holds the scrobbling credentials, treat `storage_dir` as confidential. The users directory and
 every database and write-ahead log file in it are owner-only (`0700`/`0600`) from creation.
 
@@ -802,7 +805,10 @@ and a periodic save while playing send position-only updates two seconds after t
 paused at the saved position on the next visit from the page around the current entry, so other Subsonic clients
 resume the same queue. When a write answers `queue_superseded`, the player refetches that page instead of
 overwriting the newer queue. A queue page older than the acknowledged position version earns one fresh read;
-when it is still older, the player recovers to the server page instead of re-reading the same page. Dragging the seek slider
+when it is still older, the player recovers to the server page instead of re-reading the same page. A pending
+position save revalidates the current entry and its track before sending, and a source recovery that leaves an
+empty queue stops playback and clears the player state instead of letting the lost track keep sounding.
+Dragging the seek slider
 only moves the displayed position; the seek follows on release, so transcoded playback reloads once per drag
 instead of once per step. Starting a track posts now-playing with a fresh playback id, and a play scrobbles
 once through the same id after half of the track (at most four minutes); resuming after a pause publishes

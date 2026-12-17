@@ -779,30 +779,40 @@ fn queue_write_may_send(writer_busy: bool, writes_current: bool, position_versio
     !writer_busy && (!writes_current || position_version_known)
 }
 
-/// Whether the queue writer starts a version read itself: the
-/// version is unknown and no other reader (window read, restore
-/// read, or an armed retry) is already on its way.
+/// Whether the queue writer starts a version read itself: a
+/// version the next write needs is unknown and no other reader
+/// (window read, restore read, or an armed retry) is already
+/// on its way. A position save needs both version slots, the
+/// ops writer only the position version; the caller passes
+/// which set it is missing.
 fn queue_writer_read_needed(
-    position_version_known: bool,
+    versions_known: bool,
     read_in_flight: bool,
     restore_in_flight: bool,
     retry_armed: bool,
 ) -> bool {
-    !position_version_known && !read_in_flight && !restore_in_flight && !retry_armed
+    !versions_known && !read_in_flight && !restore_in_flight && !retry_armed
 }
 
 /// Whether a due position save whose versions are missing
 /// requests version recovery: same readerless state the queue
 /// writer starts a read for, so a failed recovery read cannot
 /// strand the pending save behind rearmed timers forever.
+/// Both version slots must be known before a save can send.
 fn due_save_requests_version_recovery(
-    position_version_known: bool,
+    versions_known: bool,
     read_in_flight: bool,
     restore_in_flight: bool,
     retry_armed: bool,
 ) -> bool {
-    queue_writer_read_needed(position_version_known, read_in_flight, restore_in_flight, retry_armed)
+    queue_writer_read_needed(versions_known, read_in_flight, restore_in_flight, retry_armed)
 }
+
+/// Whether a source refetch that leaves no current track stops
+/// playback instead of loading one: the recovered queue is
+/// empty, so the track the player still holds is gone on the
+/// server and must not keep sounding under a hidden bar.
+fn source_refetch_stops_without_current(current_is_some: bool) -> bool { !current_is_some }
 
 /// Runs one scrobble request under its deadline, body read
 /// included. A timeout answers like a failed request: the
@@ -1399,10 +1409,13 @@ impl MusicPlayerEngine {
     fn schedule_position_save(&self) {
         let save = {
             let state = self.state.borrow();
-            state
-                .queue
-                .current_local_key()
-                .map(|local_key| PositionSave { local_key, position_ms: Self::position_ms_locked(&state) })
+            state.queue.current_local_key().and_then(|local_key| {
+                state.queue.track_id_for_local_key(local_key).map(|track_id| PositionSave {
+                    local_key,
+                    track_id: track_id.to_string(),
+                    position_ms: Self::position_ms_locked(&state),
+                })
+            })
         };
         let Some(save) = save else { return };
         self.state.borrow_mut().position_debouncer.schedule(save, elapsed_ms());
@@ -1460,7 +1473,11 @@ impl MusicPlayerEngine {
         // current entry schedules its own saves.
         {
             let state = self.state.borrow();
-            if !position_save_is_current(save.local_key, state.queue.current_local_key()) {
+            if !position_save_is_current(
+                &save,
+                state.queue.current_local_key(),
+                state.queue.current_track().map(|track| track.id.as_str()),
+            ) {
                 drop(state);
                 self.state.borrow_mut().position_debouncer.clear_pending();
                 return;
@@ -1485,16 +1502,16 @@ impl MusicPlayerEngine {
                 // The save stays pending and revalidates its
                 // entry above before it sends with the recovered
                 // versions.
-                let (version_known, read_in_flight, restore_in_flight, retry_armed) = {
+                let (versions_known, read_in_flight, restore_in_flight, retry_armed) = {
                     let state = self.state.borrow();
                     (
-                        state.queue.server_position_version().is_some(),
+                        state.queue.server_revision().is_some() && state.queue.server_position_version().is_some(),
                         state.window_fetch_in_flight || state.writer_read_in_flight,
                         state.restore_guard.in_flight(),
                         state.restore_guard.retry_armed() || state.writer_read_retry.is_some(),
                     )
                 };
-                if due_save_requests_version_recovery(version_known, read_in_flight, restore_in_flight, retry_armed) {
+                if due_save_requests_version_recovery(versions_known, read_in_flight, restore_in_flight, retry_armed) {
                     self.maybe_start_writer_read();
                 }
             } else {
@@ -1828,7 +1845,7 @@ impl MusicPlayerEngine {
         let needed = {
             let state = self.state.borrow();
             queue_writer_read_needed(
-                state.queue.server_position_version().is_some(),
+                state.queue.server_revision().is_some() && state.queue.server_position_version().is_some(),
                 state.window_fetch_in_flight || state.writer_read_in_flight,
                 state.restore_guard.in_flight(),
                 state.restore_guard.retry_armed() || state.writer_read_retry.is_some(),
@@ -2189,7 +2206,9 @@ impl MusicPlayerEngine {
                     let stopped = engine.state.borrow().stop_generation != captured_stop;
                     let intent_current = engine.is_current_play_intent(intent);
                     let autoplay = source_refetch_autoplay(intent_current, stopped);
-                    if current.is_some() && source_refetch_should_load(intent_current, stopped) {
+                    if source_refetch_stops_without_current(current.is_some()) {
+                        engine.stop_playback_without_current();
+                    } else if source_refetch_should_load(intent_current, stopped) {
                         {
                             let mut state = engine.state.borrow_mut();
                             state.position_secs = 0.0;
@@ -2207,7 +2226,9 @@ impl MusicPlayerEngine {
                     // its current track at the saved position only
                     // when the selection actually changed, with
                     // the reconciled (latest) play state.
-                    if selection_recovered && current.is_some() {
+                    if source_refetch_stops_without_current(current.is_some()) {
+                        engine.stop_playback_without_current();
+                    } else if selection_recovered {
                         {
                             let mut state = engine.state.borrow_mut();
                             state.position_secs = saved_position_secs;
@@ -2224,6 +2245,28 @@ impl MusicPlayerEngine {
             }
             engine.maybe_refetch_after_ops();
         });
+    }
+
+    /// Stops audio, tick and playback state after a refetch
+    /// left no current track, and tells subscribers: the
+    /// recovered queue is empty, so the sounding track is gone
+    /// on the server and the bar must not hide a live pause.
+    fn stop_playback_without_current(&self) {
+        {
+            let mut state = self.state.borrow_mut();
+            Self::stop_current_audio_locked(&mut state);
+            state.playing = false;
+            state.pending_play = false;
+            state.position_debouncer.clear_pending();
+            Self::reset_track_flags_locked(&mut state);
+            state.position_secs = 0.0;
+            state.last_position_save_secs = 0.0;
+        }
+        self.stop_tick_interval();
+        self.update_media_session();
+        self.notify(PlayerEvent::Queue);
+        self.notify(PlayerEvent::Playback);
+        self.notify(PlayerEvent::Track);
     }
 
     /// Loads more queue entries below the window on scroll.
@@ -4352,8 +4395,8 @@ mod tests {
 
     #[test]
     fn the_writer_starts_a_version_read_only_when_no_reader_runs() {
-        assert!(queue_writer_read_needed(false, false, false, false), "no version and no reader starts one");
-        assert!(!queue_writer_read_needed(true, false, false, false), "a known version needs no read");
+        assert!(queue_writer_read_needed(false, false, false, false), "a missing version and no reader starts one");
+        assert!(!queue_writer_read_needed(true, false, false, false), "both known versions need no read");
         assert!(!queue_writer_read_needed(false, true, false, false), "a running window read is the reader");
         assert!(!queue_writer_read_needed(false, false, true, false), "a running restore read is the reader");
         assert!(!queue_writer_read_needed(false, false, false, true), "an armed retry read suppresses a second read");
@@ -4361,14 +4404,25 @@ mod tests {
 
     #[test]
     fn a_due_save_without_versions_recovers_only_when_no_reader_runs() {
-        assert!(due_save_requests_version_recovery(false, false, false, false), "missing versions, no reader: recover");
-        assert!(!due_save_requests_version_recovery(true, false, false, false), "known versions need no recovery");
+        assert!(
+            due_save_requests_version_recovery(false, false, false, false),
+            "one missing version slot, no reader: recover"
+        );
+        assert!(!due_save_requests_version_recovery(true, false, false, false), "both known versions need no recovery");
         assert!(!due_save_requests_version_recovery(false, true, false, false), "a running read is the reader");
         assert!(!due_save_requests_version_recovery(false, false, true, false), "a restore read is the reader");
         assert!(
             !due_save_requests_version_recovery(false, false, false, true),
             "an armed retry suppresses a second read"
         );
+    }
+
+    #[test]
+    fn a_source_refetch_without_a_current_track_stops_playback() {
+        assert!(source_refetch_stops_without_current(false), "no current track stops audio and tick");
+        assert!(!source_refetch_stops_without_current(true), "a recovered current track loads instead of stopping");
+        assert_eq!(source_refetch_load(false), SourceRefetchLoad::AcceptedSource);
+        assert_eq!(source_refetch_load(true), SourceRefetchLoad::RecoveredQueue);
     }
 
     #[test]

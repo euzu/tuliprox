@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+- **Exact Web play claim tokens, staged database creation, and player recovery stops.** Admission now
+  returns the claim token it took and the submitting request moves that exact token into its guard, so a
+  request that builds its guard only after a successor reclaimed the same track and playback id can no
+  longer release the successor's live claim. A first flush builds the complete state in a staging file and
+  publishes it without replacing an existing database, so a database restored meanwhile keeps its exact
+  records and the flush reconciles against it instead of writing creation records into it; a failed
+  creation removes only its staging file. In the player, a due position save now recovers when either
+  version slot is missing, a pending seek revalidates the track as well as the entry before sending, and
+  a source recovery that leaves an empty queue stops playback and notifies subscribers instead of letting
+  the lost track keep sounding.
+
 - **Exact Web play claims, exclusive state creation, and player rollback recovery.** A retiring Web
   request now settles only the claim token it acquired, so it can no longer free a successor claim that
   reuses the same account key, track and playback id after the account was removed and re-added; two

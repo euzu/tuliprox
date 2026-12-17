@@ -253,25 +253,33 @@ impl RestoreGuard {
     pub fn is_in_flight(&self) -> bool { self.in_flight.is_some() }
 }
 
-/// One debounced position save: the entry that is current and
+/// One debounced position save: the track that is current and
 /// the position inside it, in milliseconds. The entry travels
 /// as its mount-local key and resolves to a server entry id at
-/// send time.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// send time; the track id travels with it so a recovery that
+/// reuses the entry for another track never sends the old
+/// track's position under the replacement's versions.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PositionSave {
     pub local_key: u64,
+    pub track_id: String,
     pub position_ms: i64,
 }
 
 /// Whether a queued position save still belongs to the current
-/// entry. A save scheduled for an entry that is no longer
-/// current must never send: the position write names its entry
-/// as current on the server, so a stale save would undo a newer
-/// selection behind the client that made it. Existence of the
-/// entry alone is not enough.
+/// entry and track. A save scheduled for an entry that is no
+/// longer current, or under a track a recovery replaced it
+/// with, must never send: the position write names its entry
+/// as current on the server, so a stale save would undo a
+/// newer selection behind the client that made it. Existence
+/// of the entry alone is not enough.
 #[must_use]
-pub fn position_save_is_current(save_local_key: u64, current_local_key: Option<u64>) -> bool {
-    current_local_key == Some(save_local_key)
+pub fn position_save_is_current(
+    save: &PositionSave,
+    current_local_key: Option<u64>,
+    current_track_id: Option<&str>,
+) -> bool {
+    current_local_key == Some(save.local_key) && current_track_id == Some(save.track_id.as_str())
 }
 
 /// The latest position save waiting for its debounced server
@@ -306,7 +314,7 @@ impl PositionSyncDebouncer {
     #[must_use]
     pub fn peek_due(&self, now_ms: i64) -> Option<PositionSave> {
         if self.pending.is_some() && now_ms >= self.due_at_ms {
-            self.pending
+            self.pending.clone()
         } else {
             None
         }
@@ -723,6 +731,12 @@ impl MusicQueue {
             .copied()
             .or_else(|| self.entries.iter().find(|entry| entry.local_key == local_key).map(|entry| entry.entry_id))
             .filter(|entry_id| *entry_id > 0)
+    }
+
+    /// The track id of one mount-local key, as loaded now.
+    #[must_use]
+    pub fn track_id_for_local_key(&self, local_key: u64) -> Option<&str> {
+        self.entries.iter().find(|entry| entry.local_key == local_key).map(|entry| entry.track.id.as_str())
     }
 
     /// The server entry id of the current entry, once known.
@@ -1780,15 +1794,15 @@ mod tests {
     #[test]
     fn position_debouncer_coalesces_burst_saves_into_the_latest_one() {
         let mut debouncer = PositionSyncDebouncer::new();
-        let first = PositionSave { local_key: 3, position_ms: 0 };
-        let second = PositionSave { local_key: 3, position_ms: 5000 };
-        debouncer.schedule(first, 1000);
+        let first = PositionSave { local_key: 3, track_id: "song-3".to_string(), position_ms: 0 };
+        let second = PositionSave { local_key: 3, track_id: "song-3".to_string(), position_ms: 5000 };
+        debouncer.schedule(first.clone(), 1000);
         assert_eq!(debouncer.pending(), Some(&first));
         assert_eq!(debouncer.take_due(2999), None);
-        debouncer.schedule(second, 2000);
+        debouncer.schedule(second.clone(), 2000);
         assert_eq!(debouncer.due_at_ms(), 4000);
         assert_eq!(debouncer.take_due(3000), None);
-        assert_eq!(debouncer.take_due(4000), Some(second));
+        assert_eq!(debouncer.take_due(4000), Some(second.clone()));
         assert_eq!(debouncer.take_due(9000), None);
         assert_eq!(debouncer.pending(), None);
     }
@@ -2104,8 +2118,8 @@ mod tests {
     #[test]
     fn a_clock_step_back_keeps_due_work_pending() {
         let mut debouncer = PositionSyncDebouncer::new();
-        let save = PositionSave { local_key: 1, position_ms: 0 };
-        debouncer.schedule(save, 10_000);
+        let save = PositionSave { local_key: 1, track_id: "song-1".to_string(), position_ms: 0 };
+        debouncer.schedule(save.clone(), 10_000);
         assert_eq!(debouncer.take_due(5_000), None, "an early reading takes nothing");
         assert_eq!(debouncer.pending(), Some(&save), "the save stays pending for a rearm");
         assert_eq!(debouncer.due_at_ms(), 12_000);
@@ -2179,9 +2193,15 @@ mod tests {
 
     #[test]
     fn a_position_save_sends_only_for_the_still_current_entry() {
-        assert!(position_save_is_current(7, Some(7)), "the scheduled entry is still current");
-        assert!(!position_save_is_current(7, Some(9)), "a newer selection makes the save stale");
-        assert!(!position_save_is_current(7, None), "no current entry sends nothing");
+        let save = PositionSave { local_key: 7, track_id: "song-7".to_string(), position_ms: 42_000 };
+        assert!(position_save_is_current(&save, Some(7), Some("song-7")), "the scheduled entry and track are current");
+        assert!(
+            !position_save_is_current(&save, Some(7), Some("song-9")),
+            "a replacement track under the same entry makes the save stale"
+        );
+        assert!(!position_save_is_current(&save, Some(9), Some("song-7")), "a newer selection makes the save stale");
+        assert!(!position_save_is_current(&save, None, None), "no current entry sends nothing");
+        assert!(!position_save_is_current(&save, Some(7), None), "no current track sends nothing");
     }
 
     #[test]
@@ -2408,10 +2428,10 @@ mod tests {
     #[test]
     fn position_save_peek_keeps_the_save_until_taken_or_cleared() {
         let mut debouncer = PositionSyncDebouncer::new();
-        let save = PositionSave { local_key: 7, position_ms: 42_000 };
-        debouncer.schedule(save, 1000);
+        let save = PositionSave { local_key: 7, track_id: "song-7".to_string(), position_ms: 42_000 };
+        debouncer.schedule(save.clone(), 1000);
         assert_eq!(debouncer.peek_due(2999), None);
-        assert_eq!(debouncer.peek_due(3000), Some(save), "peek reports the due save");
+        assert_eq!(debouncer.peek_due(3000), Some(save.clone()), "peek reports the due save");
         assert_eq!(debouncer.pending(), Some(&save), "peek keeps the save pending");
         debouncer.clear_pending();
         assert_eq!(debouncer.pending(), None, "clear drops the save for a removed entry");
@@ -2437,13 +2457,16 @@ mod tests {
     #[test]
     fn position_save_remaps_its_temp_key_to_the_acknowledged_row_key() {
         let mut debouncer = PositionSyncDebouncer::new();
-        debouncer.schedule(PositionSave { local_key: 7, position_ms: 42_000 }, 1000);
+        debouncer.schedule(PositionSave { local_key: 7, track_id: "song-7".to_string(), position_ms: 42_000 }, 1000);
         debouncer.remap_local_key(7, 9);
-        assert_eq!(debouncer.pending(), Some(&PositionSave { local_key: 9, position_ms: 42_000 }));
+        assert_eq!(
+            debouncer.pending(),
+            Some(&PositionSave { local_key: 9, track_id: "song-7".to_string(), position_ms: 42_000 })
+        );
         debouncer.remap_local_key(7, 3);
         assert_eq!(
             debouncer.pending(),
-            Some(&PositionSave { local_key: 9, position_ms: 42_000 }),
+            Some(&PositionSave { local_key: 9, track_id: "song-7".to_string(), position_ms: 42_000 }),
             "a remap for another key leaves the save alone"
         );
         debouncer.clear_pending();
@@ -2458,7 +2481,8 @@ mod tests {
         let created = edits[0].created_local_keys().to_vec();
         let temp_current = queue.entries()[0].local_key;
         let mut debouncer = PositionSyncDebouncer::new();
-        debouncer.schedule(PositionSave { local_key: temp_current, position_ms: 5000 }, 0);
+        let temp_track = queue.track_id_for_local_key(temp_current).expect("temp row track").to_string();
+        debouncer.schedule(PositionSave { local_key: temp_current, track_id: temp_track, position_ms: 5000 }, 0);
         let remaps = queue.apply_created_ids(&created, &[10, 11]);
         assert_eq!(remaps.len(), 2, "both created rows remap: {remaps:?}");
         assert_eq!(remaps[0].0, temp_current);

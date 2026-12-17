@@ -2798,19 +2798,6 @@ impl SubsonicUserState {
         }
     }
 
-    /// The claim token of the in-flight claim on one named
-    /// attempt, or zero when no claim is held. The caller that
-    /// admission claimed captures it right away and presents it
-    /// to release or confirm, so only that exact claim settles.
-    pub fn web_playback_claim_token(&self, key: &str, track_id: &str, playback_id: Option<&str>) -> u64 {
-        let Some(id) = playback_id.map(str::trim).filter(|id| !id.is_empty()) else { return 0 };
-        let attempts = lock(&self.web_playbacks);
-        attempts
-            .get(key)
-            .and_then(|owned| owned.iter().find(|attempt| attempt.playback_id == id && attempt.track_id == track_id))
-            .map_or(0, |attempt| if attempt.recording { attempt.claim_token } else { 0 })
-    }
-
     /// Releases the claim `admit_web_play_report` took on one
     /// named attempt without recording it, so a retry can count.
     /// Only the exact claim token settles: a stale guard whose
@@ -2887,6 +2874,23 @@ impl SubsonicUserState {
         playback_id: Option<&str>,
         now_ms: i64,
     ) -> WebPlayAdmission {
+        self.admit_web_play_report_with_claim(key, track_id, submission, playback_id, now_ms).0
+    }
+
+    /// Admission with its claim token. The token is the exact
+    /// claim this call took (zero for unnamed reports and every
+    /// non-admitted answer), returned under the same lock step
+    /// that took the claim so no later lookup can capture a
+    /// successor claim. The caller moves it straight into its
+    /// guard; a budget denial releases the exact token here.
+    pub fn admit_web_play_report_with_claim(
+        &self,
+        key: &str,
+        track_id: &str,
+        submission: bool,
+        playback_id: Option<&str>,
+        now_ms: i64,
+    ) -> (WebPlayAdmission, u64) {
         if submission {
             let named = playback_id.map(str::trim).filter(|id| !id.is_empty());
             if let Some(id) = named {
@@ -2918,14 +2922,14 @@ impl SubsonicUserState {
                     }
                 };
                 match claim {
-                    Claim::Recorded => return WebPlayAdmission::AlreadyRecorded,
-                    Claim::Recording | Claim::Missing => return WebPlayAdmission::Dropped,
+                    Claim::Recorded => return (WebPlayAdmission::AlreadyRecorded, 0),
+                    Claim::Recording | Claim::Missing => return (WebPlayAdmission::Dropped, 0),
                     Claim::Claimed(claim_token) => {
                         if self.spend_web_report_budget(key) {
-                            return WebPlayAdmission::Admitted;
+                            return (WebPlayAdmission::Admitted, claim_token);
                         }
                         self.release_web_playback_recording(key, track_id, Some(id), claim_token);
-                        return WebPlayAdmission::Dropped;
+                        return (WebPlayAdmission::Dropped, 0);
                     }
                 }
             }
@@ -2941,13 +2945,13 @@ impl SubsonicUserState {
                 })
             };
             if !evidenced {
-                return WebPlayAdmission::Dropped;
+                return (WebPlayAdmission::Dropped, 0);
             }
         }
         if self.spend_web_report_budget(key) {
-            WebPlayAdmission::Admitted
+            (WebPlayAdmission::Admitted, 0)
         } else {
-            WebPlayAdmission::Dropped
+            (WebPlayAdmission::Dropped, 0)
         }
     }
 
@@ -4133,31 +4137,103 @@ fn ensure_users_dir(parent: &Path) -> io::Result<()> {
     }
 }
 
-/// Creates the state database as an empty tree, claiming the
-/// path exclusively first. An existing database answers
-/// `AlreadyExists`, so a creation plan never lands on a database
-/// that appeared after the plan was built. The update handle
-/// needs an existing file; later writes only touch the pages of
-/// their records.
-fn ensure_user_db_file(path: &Path) -> io::Result<()> {
+/// Sequence for staging file names. One name per creation keeps
+/// concurrent creations for different users apart; the process
+/// id keeps a restarted process off a crashed predecessor's
+/// staging file.
+static DB_STAGING_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+fn db_staging_path(path: &Path) -> PathBuf {
+    let sequence = DB_STAGING_SEQUENCE.fetch_add(1, Ordering::SeqCst);
+    let stem = path.file_name().map_or_else(|| "state.db".to_string(), |name| name.to_string_lossy().into_owned());
+    let staging_name = format!("{stem}.staging-{}-{sequence}", std::process::id());
+    match path.parent() {
+        Some(parent) => parent.join(staging_name),
+        None => PathBuf::from(staging_name),
+    }
+}
+
+/// Removes only the staging artifacts of one creation. The
+/// destination is never an artifact of this set, so a failure
+/// here cannot unlink a database another writer published.
+fn remove_db_staging(path: &Path, staging: &Path) -> io::Result<()> {
+    match tuliprox_repository::BPlusTreeStagingArtifacts::new(path, staging) {
+        Ok(artifacts) => artifacts.remove_owned_staging_artifacts(),
+        Err(_) => std::fs::remove_file(staging),
+    }
+}
+
+/// Publishes the staged file at the destination without ever
+/// replacing an existing one: a hard link claims the name
+/// exclusively, so a database that appeared meanwhile answers
+/// `AlreadyExists` and stays exact. Filesystems without hard
+/// links fall back to an exclusive copy under `create_new`,
+/// which claims the name the same way.
+fn publish_db_staging(staging: &Path, path: &Path) -> io::Result<()> {
+    match std::fs::hard_link(staging, path) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => Err(err),
+        Err(_) => {
+            let mut options = std::fs::OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600);
+            }
+            let mut dest = options.open(path)?;
+            let copied = (|| -> io::Result<()> {
+                let mut source = std::fs::File::open(staging)?;
+                std::io::copy(&mut source, &mut dest)?;
+                dest.sync_all()
+            })();
+            drop(dest);
+            match copied {
+                Ok(()) => Ok(()),
+                Err(err) => {
+                    // The destination is the file the exclusive
+                    // open above just created, so removing it
+                    // removes only this operation's own file.
+                    let _ = std::fs::remove_file(path);
+                    Err(err)
+                }
+            }
+        }
+    }
+}
+
+/// Creates the state database from the complete record set. The
+/// tree is built and stored in a staging file owned by this
+/// operation, then published without replacing an existing
+/// destination. An existing database answers `AlreadyExists`,
+/// so a creation plan never lands in a database that appeared
+/// after the plan was built, and no incremental write follows
+/// the publication. On failure only the staging artifacts are
+/// removed; the destination stays untouched.
+fn create_user_db_from_records(path: &Path, upserts: &[(StateKey, StateRecord)]) -> io::Result<()> {
     if let Some(parent) = path.parent() {
         ensure_users_dir(parent)?;
     }
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
+    let staging = db_staging_path(path);
+    let staged = (|| -> io::Result<()> {
+        let mut tree = BPlusTree::<StateKey, StateRecord>::new();
+        for (key, value) in upserts {
+            tree.insert(key.clone(), value.clone());
+        }
+        tree.store(&staging)?;
+        publish_db_staging(&staging, path)
+    })();
+    match staged {
+        Ok(()) => {
+            remove_db_staging(path, &staging)?;
+            chmod_owner_only(path);
+            Ok(())
+        }
+        Err(err) => {
+            let _ = remove_db_staging(path, &staging);
+            Err(err)
+        }
     }
-    let claimed = options.open(path)?;
-    drop(claimed);
-    if let Err(err) = BPlusTree::<StateKey, StateRecord>::new().store(path) {
-        let _ = std::fs::remove_file(path);
-        return Err(err);
-    }
-    chmod_owner_only(path);
-    Ok(())
 }
 
 /// Writes one complete state as a database file. Test builds
@@ -4175,11 +4251,14 @@ pub(crate) fn write_state_db_for_test(path: &Path, data: &UserStateData) {
 }
 
 /// Writes one record diff as a single batch commit. With
-/// `create_if_missing` a missing database starts empty first and
-/// an existing one fails with `AlreadyExists`; without it the
-/// open requires the existing database and a vanished file fails
-/// with `NotFound`. Either way the caller reconciles against
-/// disk instead of landing a batch in the wrong tree.
+/// `create_if_missing` the complete record set is published
+/// from a staging file and an existing database fails with
+/// `AlreadyExists` untouched; deletes name records of the
+/// empty baseline a creation diffs against, so none exist.
+/// Without it the open requires the existing database and a
+/// vanished file fails with `NotFound`. Either way the caller
+/// reconciles against disk instead of landing a batch in the
+/// wrong tree.
 fn write_user_diff(
     path: &Path,
     upserts: &[(StateKey, StateRecord)],
@@ -4187,7 +4266,7 @@ fn write_user_diff(
     create_if_missing: bool,
 ) -> io::Result<()> {
     if create_if_missing {
-        ensure_user_db_file(path)?;
+        return create_user_db_from_records(path, upserts);
     }
     if upserts.is_empty() && deletes.is_empty() {
         return Ok(());
@@ -6885,12 +6964,8 @@ mod tests {
         assert_eq!(store.register_web_playback(key, "song-1", Some("web-1"), Some(100), 10_000), "web-1");
         let minted = store.register_web_playback(key, "song-2", None, Some(100), 11_000);
         assert_ne!(minted, "web-1", "a minted id skips the live client id");
-        assert_eq!(
-            store.admit_web_play_report(key, "song-1", true, Some("web-1"), 12_000),
-            WebPlayAdmission::Admitted,
-            "the first attempt still counts"
-        );
-        let web_claim = store.web_playback_claim_token(key, "song-1", Some("web-1"));
+        let (admission, web_claim) = store.admit_web_play_report_with_claim(key, "song-1", true, Some("web-1"), 12_000);
+        assert_eq!(admission, WebPlayAdmission::Admitted, "the first attempt still counts");
         assert_ne!(web_claim, 0, "admission holds a claim token");
         store.confirm_web_playback_recorded(key, "song-1", Some("web-1"), web_claim);
         assert_eq!(
@@ -6916,7 +6991,9 @@ mod tests {
         let store = test_store(dir.path());
         let key = "music:alice";
         store.register_web_playback(key, "song-1", Some("tab-a"), Some(100), 10_000);
-        assert_eq!(store.admit_web_play_report(key, "song-1", true, Some("tab-a"), 20_000), WebPlayAdmission::Admitted);
+        let (admission, claim_alpha) =
+            store.admit_web_play_report_with_claim(key, "song-1", true, Some("tab-a"), 20_000);
+        assert_eq!(admission, WebPlayAdmission::Admitted);
         // A duplicate while the first submission is in flight drops
         // and spends no budget; its retry after landing answers
         // already recorded.
@@ -6925,7 +7002,6 @@ mod tests {
             WebPlayAdmission::Dropped,
             "a concurrent duplicate drops"
         );
-        let claim_alpha = store.web_playback_claim_token(key, "song-1", Some("tab-a"));
         assert_ne!(claim_alpha, 0, "admission holds a claim token");
         store.confirm_web_playback_recorded(key, "song-1", Some("tab-a"), claim_alpha);
         for index in 0..super::MAX_WEB_REPORTS_PER_MINUTE {
@@ -6943,16 +7019,14 @@ mod tests {
         );
         // A failed submission releases its claim and counts on retry.
         store.register_web_playback(key, "song-2", Some("tab-b"), Some(100), 23_000);
-        assert_eq!(store.admit_web_play_report(key, "song-2", true, Some("tab-b"), 24_000), WebPlayAdmission::Admitted);
-        let claim_beta = store.web_playback_claim_token(key, "song-2", Some("tab-b"));
+        let (admission, claim_beta) =
+            store.admit_web_play_report_with_claim(key, "song-2", true, Some("tab-b"), 24_000);
+        assert_eq!(admission, WebPlayAdmission::Admitted);
         assert_ne!(claim_beta, 0, "admission holds a claim token");
         store.release_web_playback_recording(key, "song-2", Some("tab-b"), claim_beta);
-        assert_eq!(
-            store.admit_web_play_report(key, "song-2", true, Some("tab-b"), 25_000),
-            WebPlayAdmission::Admitted,
-            "a released claim counts on retry"
-        );
-        let claim_retry = store.web_playback_claim_token(key, "song-2", Some("tab-b"));
+        let (admission, claim_retry) =
+            store.admit_web_play_report_with_claim(key, "song-2", true, Some("tab-b"), 25_000);
+        assert_eq!(admission, WebPlayAdmission::Admitted, "a released claim counts on retry");
         assert_ne!(claim_retry, 0, "the retry holds a fresh claim token");
         assert_ne!(claim_retry, claim_beta, "each claim takes a new token");
         store.confirm_web_playback_recorded(key, "song-2", Some("tab-b"), claim_retry);
@@ -6983,8 +7057,8 @@ mod tests {
         let store = test_store(dir.path());
         let key = "music:alice";
         store.register_web_playback(key, "song-1", Some("tok-1"), Some(100), 10_000);
-        assert_eq!(store.admit_web_play_report(key, "song-1", true, Some("tok-1"), 11_000), WebPlayAdmission::Admitted);
-        let claim = store.web_playback_claim_token(key, "song-1", Some("tok-1"));
+        let (admission, claim) = store.admit_web_play_report_with_claim(key, "song-1", true, Some("tok-1"), 11_000);
+        assert_eq!(admission, WebPlayAdmission::Admitted);
         assert_ne!(claim, 0, "admission holds a claim token");
         store.release_web_playback_recording(key, "song-1", Some("tok-1"), claim + 1);
         assert_eq!(
@@ -7004,6 +7078,22 @@ mod tests {
             WebPlayAdmission::Admitted,
             "the exact token releases for the retry"
         );
+    }
+
+    #[test]
+    fn unnamed_admission_stays_tokenless() {
+        let dir = TempDir::new().expect("temp dir");
+        let store = test_store(dir.path());
+        let key = "music:alice";
+        let (admission, token) = store.admit_web_play_report_with_claim(key, "song-1", false, None, 10_000);
+        assert_eq!(admission, WebPlayAdmission::Admitted);
+        assert_eq!(token, 0, "an unnamed now-playing report carries no claim token");
+        let (admission, token) = store.admit_web_play_report_with_claim(key, "song-1", true, None, 11_000);
+        assert_eq!(admission, WebPlayAdmission::Dropped, "an unnamed submission without evidence drops");
+        assert_eq!(token, 0, "a dropped unnamed report carries no claim token");
+        let (admission, token) = store.admit_web_play_report_with_claim(key, "song-1", true, Some("unknown"), 12_000);
+        assert_eq!(admission, WebPlayAdmission::Dropped);
+        assert_eq!(token, 0, "a dropped named report carries no claim token");
     }
 
     #[test]
@@ -7097,6 +7187,110 @@ mod tests {
         let reopened = test_store(dir.path());
         let loaded = reopened.snapshot("music:alice").await.expect("reopened snapshot");
         assert_eq!(loaded.starred.get("song-1"), Some(&100), "the complete state lands after the loss");
+    }
+
+    fn dir_names(dir: &std::path::Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .expect("users dir reads")
+            .map(|entry| entry.expect("dir entry").file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    fn complete_records(data: &UserStateData) -> Vec<(super::StateKey, super::StateRecord)> {
+        super::state_records(data).into_iter().collect()
+    }
+
+    #[test]
+    fn creation_publish_writes_the_complete_state_and_leaves_no_staging() {
+        let dir = TempDir::new().expect("temp dir");
+        let path = user_file(dir.path(), "music:alice");
+        let mut data = UserStateData { username: "alice".to_string(), ..Default::default() };
+        data.set_starred("song-1".to_string(), 100);
+        let records = complete_records(&data);
+        super::write_user_diff(&path, &records, &[], true).expect("creation write publishes");
+        let loaded = read_state_db(&path);
+        assert_eq!(loaded.starred.len(), 1);
+        assert_eq!(loaded.starred.get("song-1"), Some(&100));
+        let names = dir_names(path.parent().expect("users dir"));
+        assert!(names.iter().all(|name| !name.contains("staging")), "no staging file survives publication: {names:?}");
+        // A second creation write never replaces the published file.
+        let mut other = UserStateData { username: "alice".to_string(), ..Default::default() };
+        other.set_starred("song-2".to_string(), 200);
+        let err = super::write_user_diff(&path, &complete_records(&other), &[], true)
+            .expect_err("creation over an existing database fails");
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+        let loaded = read_state_db(&path);
+        assert_eq!(loaded.starred.len(), 1, "the published state stays exact");
+        assert_eq!(loaded.starred.get("song-1"), Some(&100));
+        assert!(!loaded.starred.contains_key("song-2"), "no creation record lands in the published tree");
+    }
+
+    #[test]
+    fn creation_publish_never_writes_into_a_restored_database() {
+        let dir = TempDir::new().expect("temp dir");
+        let path = user_file(dir.path(), "music:alice");
+        let mut restored = UserStateData { username: "alice".to_string(), ..Default::default() };
+        restored.set_starred("removed-star".to_string(), 100);
+        write_state_db(&path, &restored);
+        let names_before = dir_names(path.parent().expect("users dir"));
+        let mut current = UserStateData { username: "alice".to_string(), ..Default::default() };
+        current.set_starred("song-9".to_string(), 900);
+        let err = super::write_user_diff(&path, &complete_records(&current), &[], true)
+            .expect_err("creation over a restored database fails");
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+        let loaded = read_state_db(&path);
+        assert_eq!(loaded.starred.len(), 1, "the restored tree keeps its exact records");
+        assert_eq!(loaded.starred.get("removed-star"), Some(&100));
+        assert!(!loaded.starred.contains_key("song-9"), "the creation batch never lands in the restored tree");
+        assert_eq!(dir_names(path.parent().expect("users dir")), names_before, "no staging file remains");
+    }
+
+    #[test]
+    fn creation_publish_does_not_open_the_destination_for_an_incremental_write() {
+        let dir = TempDir::new().expect("temp dir");
+        let path = user_file(dir.path(), "music:alice");
+        std::fs::create_dir_all(path.parent().expect("users dir")).expect("users dir");
+        // A directory at the destination WAL path breaks any write
+        // that opens the destination incrementally; publishing the
+        // staged tree never opens it.
+        std::fs::create_dir(tuliprox_repository::wal_path(&path)).expect("wal directory");
+        let mut data = UserStateData { username: "alice".to_string(), ..Default::default() };
+        data.set_starred("song-1".to_string(), 100);
+        super::write_user_diff(&path, &complete_records(&data), &[], true).expect("creation publishes staged state");
+        std::fs::remove_dir(tuliprox_repository::wal_path(&path)).expect("blocking wal directory removed");
+        let mut query = tuliprox_repository::BPlusTreeQuery::<super::StateKey, super::StateRecord>::try_new(&path)
+            .expect("published database opens");
+        let loaded = super::records_to_data(query.iter()).expect("published records decode");
+        assert_eq!(loaded.starred.len(), 1);
+        assert_eq!(loaded.starred.get("song-1"), Some(&100));
+        let names = dir_names(path.parent().expect("users dir"));
+        assert!(names.iter().all(|name| !name.contains("staging")), "no staging file survives publication: {names:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn failed_creation_removes_only_its_staging_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = TempDir::new().expect("temp dir");
+        let path = user_file(dir.path(), "music:alice");
+        let mut restored = UserStateData { username: "alice".to_string(), ..Default::default() };
+        restored.set_starred("song-1".to_string(), 100);
+        write_state_db(&path, &restored);
+        let users_dir = path.parent().expect("users dir").to_path_buf();
+        let names_before = dir_names(&users_dir);
+        std::fs::set_permissions(&users_dir, std::fs::Permissions::from_mode(0o500)).expect("dir read-only");
+        let mut current = UserStateData { username: "alice".to_string(), ..Default::default() };
+        current.set_starred("song-2".to_string(), 200);
+        let result = super::write_user_diff(&path, &complete_records(&current), &[], true);
+        std::fs::set_permissions(&users_dir, std::fs::Permissions::from_mode(0o700)).expect("dir writable again");
+        assert!(result.is_err(), "staging in a read-only directory fails");
+        let loaded = read_state_db(&path);
+        assert_eq!(loaded.starred.len(), 1, "the restored database survives the failed creation exact");
+        assert_eq!(loaded.starred.get("song-1"), Some(&100));
+        assert!(!loaded.starred.contains_key("song-2"));
+        assert_eq!(dir_names(&users_dir), names_before, "only staging could have been removed, nothing else");
     }
 
     #[tokio::test]

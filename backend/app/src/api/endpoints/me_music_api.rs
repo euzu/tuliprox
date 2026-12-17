@@ -3165,8 +3165,7 @@ struct PlaybackClaimGuard {
 }
 
 impl PlaybackClaimGuard {
-    fn new(store: Arc<SubsonicUserState>, key: &str, track_id: &str, playback_id: String) -> Self {
-        let claim_token = store.web_playback_claim_token(key, track_id, Some(&playback_id));
+    fn new(store: Arc<SubsonicUserState>, key: &str, track_id: &str, playback_id: String, claim_token: u64) -> Self {
         Self { store, key: key.to_string(), track_id: track_id.to_string(), playback_id, claim_token, armed: true }
     }
 
@@ -3292,8 +3291,15 @@ async fn report_play(
         }
     }
     let mut admission = WebPlayAdmission::Dropped;
+    let mut admission_claim_token = 0_u64;
     if visible {
-        admission = state.subsonic_users.admit_web_play_report(&access.key, id, submission, named_id.as_deref(), now);
+        (admission, admission_claim_token) = state.subsonic_users.admit_web_play_report_with_claim(
+            &access.key,
+            id,
+            submission,
+            named_id.as_deref(),
+            now,
+        );
         match admission {
             WebPlayAdmission::AlreadyRecorded => {
                 return Json(MusicScrobbleResponseDto { recorded: true }).into_response();
@@ -3338,7 +3344,13 @@ async fn report_play(
     // the play lands; a landed play confirms it below.
     let mut claim_guard = if submission && admission == WebPlayAdmission::Admitted {
         named_id.as_ref().map(|playback_id| {
-            PlaybackClaimGuard::new(Arc::clone(&state.subsonic_users), &access.key, id, playback_id.clone())
+            PlaybackClaimGuard::new(
+                Arc::clone(&state.subsonic_users),
+                &access.key,
+                id,
+                playback_id.clone(),
+                admission_claim_token,
+            )
         })
     } else {
         None
@@ -5055,11 +5067,10 @@ mod tests {
         let (_, body) =
             get(&env.state, &env.alice, &format!("/api/v1/me/music/artists/{}?offset=1&limit=1", ids.beta_artist))
                 .await;
-        assert_ne!(
-            body["top_tracks_revision"].as_u64(),
-            Some(revision),
-            "a change below the leader answers a new token on the next page"
-        );
+        let new_revision =
+            body["top_tracks_revision"].as_u64().expect("the next page carries its ranking token as a required value");
+        assert_ne!(new_revision, 0, "the next page answers a nonzero token");
+        assert_ne!(new_revision, revision, "a change below the leader answers a new token on the next page");
         assert_eq!(
             titles(body["top_tracks"].as_array().expect("top tracks")),
             vec!["Zulu Song"],
@@ -5074,7 +5085,11 @@ mod tests {
             vec!["Alpha Song"],
             "the leader keeps its seeded plays and stays first"
         );
-        assert_ne!(body["top_tracks_revision"].as_u64(), Some(revision), "the first page carries the same new token");
+        assert_eq!(
+            body["top_tracks_revision"].as_u64().expect("the first page carries its ranking token as a required value"),
+            new_revision,
+            "the first page returns the exact new token the next page answered"
+        );
     }
 
     #[tokio::test]
@@ -9582,25 +9597,24 @@ mod tests {
         let storage_dir = dir.path().to_path_buf();
         let store = Arc::new(crate::api::model::SubsonicUserState::new(move || storage_dir.clone()));
         store.register_web_playback("music:alice", "song-1", Some("guard-1"), Some(100), 10_000);
-        assert_eq!(
-            store.admit_web_play_report("music:alice", "song-1", true, Some("guard-1"), 11_000),
-            WebPlayAdmission::Admitted,
-            "the first submission claims the attempt"
-        );
+        let (admission, claim_token) =
+            store.admit_web_play_report_with_claim("music:alice", "song-1", true, Some("guard-1"), 11_000);
+        assert_eq!(admission, WebPlayAdmission::Admitted, "the first submission claims the attempt");
+        assert_ne!(claim_token, 0, "admission returns its claim token");
         assert_eq!(
             store.admit_web_play_report("music:alice", "song-1", true, Some("guard-1"), 11_500),
             WebPlayAdmission::Dropped,
             "a concurrent duplicate drops while the claim is held"
         );
         // Dropping the guard without a confirm frees the claim.
-        let guard = PlaybackClaimGuard::new(Arc::clone(&store), "music:alice", "song-1", "guard-1".to_string());
+        let guard =
+            PlaybackClaimGuard::new(Arc::clone(&store), "music:alice", "song-1", "guard-1".to_string(), claim_token);
         drop(guard);
-        assert_eq!(
-            store.admit_web_play_report("music:alice", "song-1", true, Some("guard-1"), 12_000),
-            WebPlayAdmission::Admitted,
-            "the retry claims again after the drop"
-        );
-        let guard = PlaybackClaimGuard::new(Arc::clone(&store), "music:alice", "song-1", "guard-1".to_string());
+        let (admission, claim_token) =
+            store.admit_web_play_report_with_claim("music:alice", "song-1", true, Some("guard-1"), 12_000);
+        assert_eq!(admission, WebPlayAdmission::Admitted, "the retry claims again after the drop");
+        let guard =
+            PlaybackClaimGuard::new(Arc::clone(&store), "music:alice", "song-1", "guard-1".to_string(), claim_token);
         guard.confirm();
         assert_eq!(
             store.admit_web_play_report("music:alice", "song-1", true, Some("guard-1"), 13_000),
@@ -9616,34 +9630,71 @@ mod tests {
         let store = Arc::new(crate::api::model::SubsonicUserState::new(move || storage_dir.clone()));
         store.seed_accounts_for_test(&[("alice", Some("alice")), ("bob", Some("bob"))]);
         store.register_web_playback("music:alice", "song-1", Some("guard-1"), Some(100), 10_000);
-        assert_eq!(
-            store.admit_web_play_report("music:alice", "song-1", true, Some("guard-1"), 11_000),
-            WebPlayAdmission::Admitted,
-            "the first submission claims the attempt"
-        );
-        let retiring = PlaybackClaimGuard::new(Arc::clone(&store), "music:alice", "song-1", "guard-1".to_string());
+        let (admission, retiring_token) =
+            store.admit_web_play_report_with_claim("music:alice", "song-1", true, Some("guard-1"), 11_000);
+        assert_eq!(admission, WebPlayAdmission::Admitted, "the first submission claims the attempt");
+        let retiring =
+            PlaybackClaimGuard::new(Arc::clone(&store), "music:alice", "song-1", "guard-1".to_string(), retiring_token);
         // The key leaves and returns; the successor claims the same
         // track and playback id under the recreated account.
         store.seed_accounts_for_test(&[("bob", Some("bob"))]);
         store.seed_accounts_for_test(&[("alice", Some("alice")), ("bob", Some("bob"))]);
         store.register_web_playback("music:alice", "song-1", Some("guard-1"), Some(100), 12_000);
-        assert_eq!(
-            store.admit_web_play_report("music:alice", "song-1", true, Some("guard-1"), 12_500),
-            WebPlayAdmission::Admitted,
-            "the successor claims its own attempt"
-        );
+        let (admission, successor_token) =
+            store.admit_web_play_report_with_claim("music:alice", "song-1", true, Some("guard-1"), 12_500);
+        assert_eq!(admission, WebPlayAdmission::Admitted, "the successor claims its own attempt");
+        assert_ne!(successor_token, retiring_token, "each admission takes a fresh token");
         drop(retiring);
         assert_eq!(
             store.admit_web_play_report("music:alice", "song-1", true, Some("guard-1"), 13_000),
             WebPlayAdmission::Dropped,
             "the retiring guard leaves the successor claim held"
         );
-        let successor = PlaybackClaimGuard::new(Arc::clone(&store), "music:alice", "song-1", "guard-1".to_string());
+        let successor = PlaybackClaimGuard::new(
+            Arc::clone(&store),
+            "music:alice",
+            "song-1",
+            "guard-1".to_string(),
+            successor_token,
+        );
         successor.confirm();
         assert_eq!(
             store.admit_web_play_report("music:alice", "song-1", true, Some("guard-1"), 13_500),
             WebPlayAdmission::AlreadyRecorded,
             "the successor confirm records its claim exactly once"
+        );
+    }
+
+    #[test]
+    fn delayed_guard_after_successor_claim_releases_nothing() {
+        let dir = TempDir::new().expect("temp dir");
+        let storage_dir = dir.path().to_path_buf();
+        let store = Arc::new(crate::api::model::SubsonicUserState::new(move || storage_dir.clone()));
+        store.seed_accounts_for_test(&[("alice", Some("alice")), ("bob", Some("bob"))]);
+        store.register_web_playback("music:alice", "song-1", Some("guard-1"), Some(100), 10_000);
+        let (admission, first_token) =
+            store.admit_web_play_report_with_claim("music:alice", "song-1", true, Some("guard-1"), 11_000);
+        assert_eq!(admission, WebPlayAdmission::Admitted, "the first submission claims the attempt");
+        assert_ne!(first_token, 0, "the first admission returns its token");
+        // The key leaves and returns before the first request builds
+        // its guard; the successor claims the same track and id.
+        store.seed_accounts_for_test(&[("bob", Some("bob"))]);
+        store.seed_accounts_for_test(&[("alice", Some("alice")), ("bob", Some("bob"))]);
+        store.register_web_playback("music:alice", "song-1", Some("guard-1"), Some(100), 12_000);
+        let (admission, successor_token) =
+            store.admit_web_play_report_with_claim("music:alice", "song-1", true, Some("guard-1"), 12_500);
+        assert_eq!(admission, WebPlayAdmission::Admitted, "the successor claims its own attempt");
+        assert_ne!(successor_token, 0);
+        assert_ne!(successor_token, first_token, "the successor holds a different token");
+        // The first request builds its guard only now, from the
+        // token its own admission returned.
+        let delayed =
+            PlaybackClaimGuard::new(Arc::clone(&store), "music:alice", "song-1", "guard-1".to_string(), first_token);
+        drop(delayed);
+        assert_eq!(
+            store.admit_web_play_report("music:alice", "song-1", true, Some("guard-1"), 13_000),
+            WebPlayAdmission::Dropped,
+            "the delayed guard leaves the successor claim held"
         );
     }
 
