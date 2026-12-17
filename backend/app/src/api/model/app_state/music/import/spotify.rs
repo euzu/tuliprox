@@ -340,7 +340,7 @@ mod tests {
 
     #[test]
     fn playlist_fixture_parses_exactly() {
-        let html = include_str!("../../../../../tests/fixtures/spotify/playlist.html");
+        let html = include_str!("../../../../../../tests/fixtures/spotify/playlist.html");
         let collection = parse_embed_page(html).unwrap();
         assert_eq!(collection.name, "Morning Focus");
         assert_eq!(collection.kind, SpotifyKind::Playlist);
@@ -359,7 +359,7 @@ mod tests {
 
     #[test]
     fn album_fixture_parses_exactly() {
-        let html = include_str!("../../../../../tests/fixtures/spotify/album.html");
+        let html = include_str!("../../../../../../tests/fixtures/spotify/album.html");
         let collection = parse_embed_page(html).unwrap();
         assert_eq!(collection.name, "Blue in Green");
         assert_eq!(collection.kind, SpotifyKind::Album);
@@ -375,7 +375,7 @@ mod tests {
 
     #[test]
     fn broken_page_is_schema_changed() {
-        let html = include_str!("../../../../../tests/fixtures/spotify/broken.html");
+        let html = include_str!("../../../../../../tests/fixtures/spotify/broken.html");
         assert_eq!(parse_embed_page(html), Err(EmbedError::SchemaChanged));
         assert_eq!(parse_embed_page(""), Err(EmbedError::SchemaChanged));
         assert_eq!(

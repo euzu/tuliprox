@@ -324,7 +324,7 @@ mod tests {
         normalize_artist, normalize_title, CatalogTrack, MatchIndex, ARTIST_FUZZY_MIN, DURATION_BONUS_MAX_SECS,
         DURATION_PENALTY_AFTER_SECS, FALLBACK_MAX_DIFF_SECS, MATCH_THRESHOLD, TITLE_FUZZY_MIN,
     };
-    use crate::api::model::app_state::music_import::spotify::SpotifyTrack;
+    use crate::api::model::app_state::music::import::spotify::SpotifyTrack;
 
     fn catalog(id: &str, title: &str, artist: &str, album_artist: &str, duration_secs: Option<u32>) -> CatalogTrack {
         CatalogTrack {

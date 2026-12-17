@@ -21,10 +21,7 @@ mod cancel_tokens;
 mod change_detection;
 mod hls_state;
 mod http_clients;
-pub mod music_import;
-mod music_index;
-mod music_target_catalogs;
-mod music_view;
+pub mod music;
 mod network_access;
 mod override_state;
 mod player_rpc_windows;
@@ -35,8 +32,6 @@ mod plugin_state;
 mod recording_state;
 mod reload;
 mod resource_cache;
-mod scrobble;
-mod subsonic_state;
 mod system_jobs;
 #[cfg(test)]
 mod test_support;
@@ -58,9 +53,9 @@ pub use self::test_support::{
     sample_job_changed_event, sample_job_changed_event_job, test_storage_dir,
 };
 pub use self::{
-    auth_state::*, cancel_tokens::*, hls_state::*, http_clients::*, music_target_catalogs::*, music_view::*,
-    override_state::*, player_rpc_windows::*, playlist_update_control::*, plugin_state::*, recording_state::*,
-    reload::*, resource_cache::*, scrobble::*, subsonic_state::*, system_jobs::*, transcode_gate::*, view::*,
+    auth_state::*, cancel_tokens::*, hls_state::*, http_clients::*, music::*, override_state::*, player_rpc_windows::*,
+    playlist_update_control::*, plugin_state::*, recording_state::*, reload::*, resource_cache::*, system_jobs::*,
+    transcode_gate::*, view::*,
 };
 
 /// Root server state. It always lives behind one `Arc<AppState>` and is never

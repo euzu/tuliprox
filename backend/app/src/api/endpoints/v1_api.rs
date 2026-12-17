@@ -8,13 +8,13 @@ use crate::{
             library_api::library_api_register,
             me_player_api::me_player_api_register,
             media_server_api::{media_server_api_register_protected, media_server_api_register_with_permissions},
-            rbac_api::{rbac_api_register, rbac_api_register_unprotected},
-            recording_api::{recording_api_register, recording_availability_register, recording_enabled_layer},
-            recording_media_api::recording_media_api_register,
-            subsonic_scrobbling_api::{
+            music::scrobbling::{
                 subsonic_lastfm_callback_register, subsonic_scrobbling_api_register,
                 subsonic_scrobbling_api_register_with_permissions,
             },
+            rbac_api::{rbac_api_register, rbac_api_register_unprotected},
+            recording_api::{recording_api_register, recording_availability_register, recording_enabled_layer},
+            recording_media_api::recording_media_api_register,
             target_bouquet_api::{
                 target_bouquet_api_register_unprotected, target_bouquet_api_register_with_permissions,
             },
@@ -200,7 +200,7 @@ pub fn v1_api_register(
     let public_router = public_router.merge(subsonic_lastfm_callback_register(axum::Router::new()));
     // The Web UI music media routes carry their bound token in the
     // query and never sit behind the JWT layers.
-    let public_router = public_router.merge(super::me_music_api::music_media_api_register(axum::Router::new()));
+    let public_router = public_router.merge(super::music::me::music_media_api_register(axum::Router::new()));
 
     let system_read = axum::routing::Router::new()
         .route("/status", axum::routing::get(status))

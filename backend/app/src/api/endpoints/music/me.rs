@@ -13,7 +13,7 @@
 //! recheck the user and the target visibility, then serve through
 //! the Subsonic media paths.
 
-use super::subsonic_api::{
+use super::subsonic::{
     auth::SubsonicUser,
     browsing::{user_album_list_page, UserAlbumList},
     lyrics::sidecar_lrc,
@@ -34,7 +34,7 @@ use crate::{
         endpoints::extract_accept_header::ExtractAcceptHeader,
         model::{
             ensure_comment_len, ensure_name_len, ensure_playlist_entries, ensure_playlist_room, ensure_queue_entries,
-            music_import::{
+            music::import::{
                 embed_url, parse_embed_page, parse_spotify_link, EmbedFetchError, HttpEmbedFetcher, ParseError,
                 SpotifyEmbedFetcher, SpotifyTrack,
             },

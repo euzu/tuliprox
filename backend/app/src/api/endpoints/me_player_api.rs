@@ -105,7 +105,7 @@ async fn get_me_capabilities(
     let vesper_sync_path = sync.then(|| vesper_sync_base_path.to_string());
 
     let plugin_rpc = plugin_rpc_capabilities(&app_state, &api_user);
-    let music = super::me_music_api::music_available(&app_state, &api_user).await;
+    let music = super::music::me::music_available(&app_state, &api_user).await;
 
     let dto = shared::model::PlayerCapabilitiesDto {
         source_switch: features.source_switch,
@@ -871,7 +871,7 @@ pub fn me_player_api_register(web_ui_path: &str) -> axum::Router<Arc<AppState>> 
             .route("/streams/{uid}/split", axum::routing::post(post_me_stream_split))
             .route("/channels/{vid}/failover-members", axum::routing::get(get_me_channel_failover_members))
             .route("/events", axum::routing::get(super::me_events_api::get_me_events))
-            .nest("/music", super::me_music_api::me_music_api_router())
+            .nest("/music", super::music::me::me_music_api_router())
             .route("/plugins/{id}/rpc/{method}", super::me_plugins_rpc_api::player_plugin_rpc_route())
             .merge(super::me_progress_api::me_progress_api_router())
             .nest("/sync", sync_router)

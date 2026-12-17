@@ -24,7 +24,7 @@ pub struct AuthState {
     /// Import windows of the Spotify import route, per music state key.
     ///
     /// Held here for the same reason as the call windows above.
-    pub spotify_import_limiter: super::music_import::SpotifyImportLimiter,
+    pub spotify_import_limiter: super::music::import::SpotifyImportLimiter,
 }
 
 impl AuthState {
@@ -33,7 +33,7 @@ impl AuthState {
             login_throttle: crate::auth::LoginThrottle::new(),
             token_revocations,
             player_rpc_windows: crate::api::model::PlayerRpcWindows::new(),
-            spotify_import_limiter: super::music_import::SpotifyImportLimiter::new(),
+            spotify_import_limiter: super::music::import::SpotifyImportLimiter::new(),
         }
     }
 

@@ -1,5 +1,7 @@
-use super::AppState;
-use crate::library::{resolve_metadata_storage_path, MetadataStorage, MusicIndex, MusicScanDir};
+use crate::{
+    api::model::app_state::AppState,
+    library::{resolve_metadata_storage_path, MetadataStorage, MusicIndex, MusicScanDir},
+};
 use log::{debug, error, info};
 use shared::model::{EventKind, EventKindMask, EventMessage, PlaylistUpdateProgressDetail, PlaylistUpdateRunId};
 use std::sync::Arc;

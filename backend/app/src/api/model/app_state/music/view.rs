@@ -8,7 +8,8 @@
 //! built once per (index snapshot, target set) pair and cached per
 //! target in [`MusicViewCache`]; a changed input replaces the entry.
 
-use super::{music_import::MatchIndex, AppState, TargetMusicSet};
+use super::{import::MatchIndex, TargetMusicSet};
+use crate::api::model::app_state::AppState;
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     sync::{Arc, Mutex, OnceLock},
@@ -489,7 +490,7 @@ impl MusicView {
     pub fn match_index(&self) -> Arc<MatchIndex> {
         self.match_index
             .get_or_init(|| {
-                let catalog: Vec<super::music_import::CatalogTrack> = self
+                let catalog: Vec<super::import::CatalogTrack> = self
                     .visible_tracks
                     .iter()
                     .filter_map(|position| {
@@ -499,7 +500,7 @@ impl MusicView {
                                 .and_then(|artist_id| self.index.artists().get(*artist_id))
                                 .map_or_else(String::new, |artist| artist.name.to_string())
                         };
-                        Some(super::music_import::CatalogTrack {
+                        Some(super::import::CatalogTrack {
                             id: track.id.to_string(),
                             title: track.title.to_string(),
                             artist: artist_name(&track.artist_ids),
