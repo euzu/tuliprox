@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- **Full directory chain sync on creation, pending syncs kept at store level, and hard-link publication
+  cleanup.** Every first flush now syncs the containing directories of `subsonic`, `users` and the database,
+  whether the directories already existed or the flush created them; on Windows the sync is a no-op and the
+  write-through move carries the durability instead. A failed sync stays pending in one store-level set keyed
+  by path, merged across publications and kept across account reloads, and the next acknowledging flush
+  retries it before counting the state as written. On the hard-link publication fallback, a failed removal of
+  the staging name now only logs instead of failing the publication. Restoring a music database now documents
+  the write-ahead log as part of the set: restore the database with its `.wal`, or move stale logs aside,
+  while tuliprox is stopped.
 - **No partial database at the final name, fresh-install directory syncs, and retried publication syncs.**
   A first flush now moves its complete staging file onto the final name in one no-replace operation
   (write-through on Windows) instead of copying into that name, syncs the containing directory of the

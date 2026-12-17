@@ -397,12 +397,18 @@ each: `<storage_dir>/subsonic/users/<hash>.db`, where `<hash>` is the hex BLAKE3
 in memory while the server runs; a flush writes only the records that changed, debounced about 2 seconds behind the
 last change and flushed on shutdown. A first creation builds the complete state in a staging file beside the
 database and moves that complete file onto the final name without replacing an existing file, then syncs the
-containing directory of the database and of each directory the creation made before the flush counts as
-written. A failed directory sync stays pending: the next flush retries the sync before acknowledging the
-state, even when no record changed. Live in-memory state wins: if a database appears at the path while the flush runs, the flush
+containing directory of `subsonic`, of `users` and of the database before the flush counts as written. The
+whole chain syncs on every creation, whether the directories already existed or this creation made them. On
+Windows there is no directory sync: the sync is a no-op there, and the durability of the publication comes
+from the write-through move instead. A failed directory sync stays pending: the next flush retries the sync
+before acknowledging the state, even when no record changed. Live in-memory state wins: if a database appears at the path while the flush runs, the flush
 reconciles that file to the live state, so records present only in the appearing file are removed and the live
 records are written. Stop tuliprox before restoring or replacing files under `subsonic/users/`; a file restored
-while it runs does not govern the state. Creation also refuses to publish beside a destination write-ahead log,
+while it runs does not govern the state. Restore a database together with its write-ahead log (`.wal`, and
+`.wal.tmp` when present) as one set. If you restore only the database file, first remove any `.wal` or
+`.wal.tmp` beside the target or move them aside and keep them aside: a stale write-ahead log beside a
+different database is refused on load, and the account stays unavailable until the stale log is removed.
+Creation also refuses to publish beside a destination write-ahead log,
 which stays in place. A failed staging write removes only its staging artifacts, and publication never copies
 into the final name, so no partial database can appear there. Older JSON state files (`<hash>.json`) are ignored and not migrated. Because the
 file also holds the scrobbling credentials, treat `storage_dir` as confidential. The users directory and

@@ -476,8 +476,23 @@ fn move_file_platform_inner(source: &Path, destination: &Path, replace_existing:
 
 #[cfg(unix)]
 fn hard_link_move(source: &Path, destination: &Path) -> std::io::Result<()> {
+    hard_link_move_with(source, destination, &|staging: &Path| fs::remove_file(staging))
+}
+
+#[cfg(unix)]
+fn hard_link_move_with(
+    source: &Path,
+    destination: &Path,
+    remove_staging: &dyn Fn(&Path) -> std::io::Result<()>,
+) -> std::io::Result<()> {
     fs::hard_link(source, destination)?;
-    fs::remove_file(source)
+    // The final name exists now, so removing the staging name
+    // is separate cleanup: a failure logs instead of failing a
+    // publication that already succeeded.
+    if let Err(error) = remove_staging(source) {
+        warn!("could not remove staging file {} after publishing {}: {error}", source.display(), destination.display());
+    }
+    Ok(())
 }
 
 #[cfg(target_os = "linux")]
@@ -769,6 +784,8 @@ pub fn get_file_extension(path: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    use super::hard_link_move_with;
     use super::{
         collect_config_yaml_files, move_file_platform, normalize_string_path, resolve_failover_path,
         resolve_mapping_file_path, resolve_override_dir, resolve_template_file_path,
@@ -983,6 +1000,39 @@ mod tests {
         move_file_platform(&source, &destination, true).unwrap();
         assert_eq!(std::fs::read(&destination).unwrap(), b"new bytes");
         assert!(!source.exists(), "the staging name is gone");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hard_link_move_publishes_before_staging_cleanup() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let source = temp_dir.path().join("staged.db");
+        let destination = temp_dir.path().join("state.db");
+        std::fs::write(&source, b"staged complete bytes").unwrap();
+        hard_link_move_with(&source, &destination, &|_| {
+            Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "injected unlink failure"))
+        })
+        .unwrap();
+        assert_eq!(std::fs::read(&destination).unwrap(), b"staged complete bytes");
+        assert_eq!(
+            std::fs::read(&source).unwrap(),
+            b"staged complete bytes",
+            "the failed cleanup leaves the staging name"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hard_link_move_refuses_an_occupied_destination_unchanged() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let source = temp_dir.path().join("staged.db");
+        let destination = temp_dir.path().join("state.db");
+        std::fs::write(&source, b"staged").unwrap();
+        std::fs::write(&destination, b"keep exact").unwrap();
+        let error = hard_link_move_with(&source, &destination, &|_| Ok(())).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read(&destination).unwrap(), b"keep exact");
+        assert_eq!(std::fs::read(&source).unwrap(), b"staged", "neither name changes");
     }
 
     #[test]
