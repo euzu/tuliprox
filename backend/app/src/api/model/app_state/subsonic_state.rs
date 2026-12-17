@@ -1452,6 +1452,11 @@ struct UserEntry {
     /// diffs against what is really stored instead of trusting the
     /// record keys this entry tracked.
     baseline_unknown: AtomicBool,
+    /// Sync targets whose containing directory sync a publication
+    /// left unacknowledged. Empty when every published name is
+    /// durable. A later flush retries the sync before it may
+    /// acknowledge the version as persisted.
+    dir_sync_pending: Mutex<Vec<PathBuf>>,
     /// Bumped when the version wraps past `u64::MAX`. A flush snapshot
     /// from before the wrap must never mark the new version persisted.
     rollover_generation: AtomicU64,
@@ -1482,6 +1487,7 @@ impl UserEntry {
             loaded_from_disk: AtomicBool::new(false),
             persisted: Mutex::new((0, 0)),
             baseline_unknown: AtomicBool::new(false),
+            dir_sync_pending: Mutex::new(Vec::new()),
             rollover_generation: AtomicU64::new(0),
             flush_generation: AtomicU64::new(0),
             retired: AtomicBool::new(false),
@@ -1514,6 +1520,22 @@ impl UserEntry {
     fn mark_baseline_unknown(&self) { self.baseline_unknown.store(true, Ordering::SeqCst); }
 
     fn clear_baseline_unknown(&self) { self.baseline_unknown.store(false, Ordering::SeqCst); }
+
+    fn dir_sync_is_pending(&self) -> bool { !lock(&self.dir_sync_pending).is_empty() }
+
+    fn mark_dir_sync_pending(&self, targets: &[PathBuf]) { *lock(&self.dir_sync_pending) = targets.to_vec(); }
+
+    fn dir_sync_pending_targets(&self) -> Vec<PathBuf> { lock(&self.dir_sync_pending).clone() }
+
+    /// Clears the pending list only when it still holds the exact
+    /// snapshot a retry just synced, so a failure recorded during
+    /// the retry stays pending.
+    fn clear_dir_sync_pending_if(&self, synced: &[PathBuf]) {
+        let mut pending = lock(&self.dir_sync_pending);
+        if pending.as_slice() == synced {
+            pending.clear();
+        }
+    }
 
     /// Puts record keys a failed or skipped write took back into
     /// the pending sets. A key a newer commit already tracked in
@@ -2541,7 +2563,7 @@ impl SubsonicUserState {
                 let data = lock(&entry.data);
                 (entry.rollover_generation.load(Ordering::SeqCst), data.version)
             };
-            if entry.persisted_marker() == (generation, version) {
+            if entry.persisted_marker() == (generation, version) && !entry.dir_sync_is_pending() {
                 return Ok(());
             }
         }
@@ -3348,6 +3370,7 @@ async fn persist_snapshot(
     // and creates no file.
     let (persisted_generation, persisted_version) = entry.persisted_marker();
     if !reconcile && snapshot.generation == persisted_generation && snapshot.version <= persisted_version {
+        retry_dir_sync_pending(entry, &path).await?;
         key_guard.restore_now();
         return Ok(PersistOutcome::AlreadyPersisted);
     }
@@ -3362,7 +3385,10 @@ async fn persist_snapshot(
     let (upserts, deletes, allow_create) = if reconcile {
         match reconciled_diff(entry, username, &path, snapshot.generation, &mut key_guard).await? {
             BaselineDiff::Stale => return Ok(PersistOutcome::Stale),
-            BaselineDiff::AlreadyPersisted => return Ok(PersistOutcome::AlreadyPersisted),
+            BaselineDiff::AlreadyPersisted => {
+                retry_dir_sync_pending(entry, &path).await?;
+                return Ok(PersistOutcome::AlreadyPersisted);
+            }
             BaselineDiff::Diff { upserts, deletes, generation, version, complete } => {
                 write_generation = generation;
                 write_version = version;
@@ -3391,7 +3417,11 @@ async fn persist_snapshot(
         gate: Some(write_guard),
         key_guard,
     };
-    dispatch_write_plan(entry, key, username, &path, snapshot.generation, plan).await
+    let outcome = dispatch_write_plan(entry, key, username, &path, snapshot.generation, plan).await?;
+    if matches!(outcome, PersistOutcome::Written { .. } | PersistOutcome::AlreadyPersisted) {
+        retry_dir_sync_pending(entry, &path).await?;
+    }
+    Ok(outcome)
 }
 
 /// One planned batch write: the records to land, whether the
@@ -3575,6 +3605,7 @@ async fn dispatch_snapshot_write(
         .filter(|hold| hold.key == key && hold.point == TestGatePoint::DuringAtomicWrite);
     #[cfg(test)]
     let fail_dir_sync = entry.test_fail_dir_sync.load(Ordering::SeqCst);
+    let pending_entry = Arc::clone(entry);
     let write_path = path.to_path_buf();
     let dispatched = tokio::task::spawn_blocking(move || {
         let _gate = gate;
@@ -3593,16 +3624,66 @@ async fn dispatch_snapshot_write(
             }
             tuliprox_repository::sync_parent_directory(path)
         };
+        let on_sync_failure = |targets: &[PathBuf]| pending_entry.mark_dir_sync_pending(targets);
         #[cfg(test)]
-        let result = write_user_diff_inner(&write_path, &upserts, &deletes, create_if_missing, &sync_dir, &|| Ok(()));
+        let result = write_user_diff_inner(
+            &write_path,
+            &upserts,
+            &deletes,
+            create_if_missing,
+            &sync_dir,
+            &|| Ok(()),
+            &on_sync_failure,
+        );
         #[cfg(not(test))]
-        let result = write_user_diff(&write_path, &upserts, &deletes, create_if_missing);
+        let result = write_user_diff(&write_path, &upserts, &deletes, create_if_missing, &on_sync_failure);
         result
     })
     .await;
     match dispatched {
         Ok(result) => result,
         Err(err) => Err(io::Error::other(format!("blocking write failed: {err}"))),
+    }
+}
+
+/// Retries the directory syncs a failed publication left
+/// pending, on the blocking pool. The pending list stays in
+/// place until a full retry succeeds, so a failed or cancelled
+/// retry never acknowledges the flush it gated. Callers hold
+/// the entry write gate across the retry.
+async fn retry_dir_sync_pending(entry: &Arc<UserEntry>, path: &Path) -> Result<(), UserStateError> {
+    let targets = entry.dir_sync_pending_targets();
+    if targets.is_empty() {
+        return Ok(());
+    }
+    #[cfg(test)]
+    let fail_dir_sync = entry.test_fail_dir_sync.load(Ordering::SeqCst);
+    let synced = targets.clone();
+    let dispatched = tokio::task::spawn_blocking(move || {
+        #[cfg(test)]
+        let sync_dir = |target: &Path| -> io::Result<()> {
+            if fail_dir_sync {
+                return Err(io::Error::other("injected directory sync failure"));
+            }
+            tuliprox_repository::sync_parent_directory(target)
+        };
+        #[cfg(not(test))]
+        let sync_dir = |target: &Path| tuliprox_repository::sync_parent_directory(target);
+        sync_directory_targets(&targets, &sync_dir)
+    })
+    .await;
+    match dispatched {
+        Ok(Ok(())) => {
+            entry.clear_dir_sync_pending_if(&synced);
+            Ok(())
+        }
+        Ok(Err((_, error))) => {
+            Err(UserStateError::Io(format!("could not sync user state directory {}: {error}", path.display())))
+        }
+        Err(error) => Err(UserStateError::Io(format!(
+            "could not sync user state directory {}: blocking directory sync failed: {error}",
+            path.display()
+        ))),
     }
 }
 
@@ -4171,17 +4252,60 @@ fn remove_db_staging(path: &Path, staging: &Path) -> io::Result<()> {
     }
 }
 
+/// Syncs the containing directory of every target in order.
+/// A failure answers the targets from the failed one onward -
+/// including the failed target - plus the error, so the caller
+/// keeps exactly the unsynced rest pending.
+fn sync_directory_targets(
+    targets: &[PathBuf],
+    sync_dir: &dyn Fn(&Path) -> io::Result<()>,
+) -> Result<(), (Vec<PathBuf>, io::Error)> {
+    for (index, target) in targets.iter().enumerate() {
+        if let Err(error) = sync_dir(target) {
+            return Err((targets[index..].to_vec(), error));
+        }
+    }
+    Ok(())
+}
+
+/// The parent directories one creation is about to create,
+/// shallow first: the `subsonic` directory, then `users` inside
+/// it. A directory that already exists needs no entry sync.
+fn created_parent_dirs(path: &Path) -> io::Result<Vec<PathBuf>> {
+    let mut created = Vec::new();
+    if let Some(users_dir) = path.parent().filter(|parent| !parent.as_os_str().is_empty()) {
+        if let Some(subsonic_dir) = users_dir.parent().filter(|parent| !parent.as_os_str().is_empty()) {
+            if !subsonic_dir.try_exists()? {
+                created.push(subsonic_dir.to_path_buf());
+            }
+        }
+        if !users_dir.try_exists()? {
+            created.push(users_dir.to_path_buf());
+        }
+    }
+    Ok(created)
+}
+
 /// Publishes the staged file at the destination without ever
-/// replacing an existing one: a hard link claims the name
-/// exclusively, so a database that appeared meanwhile answers
-/// `AlreadyExists` and stays exact. Filesystems without hard
-/// links fall back to an exclusive copy under `create_new`,
-/// which claims the name the same way. The parent directory is
-/// synced after the final name exists and before success, so an
-/// OS crash cannot lose the entry the caller already counts as
-/// persisted; a sync failure surfaces as an error and the caller
-/// treats the baseline as unknown.
-fn publish_db_staging(staging: &Path, path: &Path, sync_dir: &dyn Fn(&Path) -> io::Result<()>) -> io::Result<()> {
+/// replacing an existing one: one no-replace move claims the
+/// final name, so a database that appeared meanwhile answers
+/// `AlreadyExists` and stays exact, and no copy ever writes
+/// partial contents at the final name. A platform without a
+/// safe move fails here and creates no destination. After the
+/// final name exists, the containing directory of the database
+/// and of each directory this creation made is synced before
+/// success, so an OS crash cannot lose an entry the caller
+/// already counts as persisted. A sync failure reports the
+/// unsynced targets through `on_sync_failure` and surfaces as
+/// an error; the published file stays in place.
+#[allow(clippy::too_many_arguments)]
+fn publish_db_staging(
+    staging: &Path,
+    path: &Path,
+    sync_dir: &dyn Fn(&Path) -> io::Result<()>,
+    created_dirs: &[PathBuf],
+    on_sync_failure: &dyn Fn(&[PathBuf]),
+) -> io::Result<()> {
     tuliprox_repository::with_exclusive_sidecar_lock(path, || {
         // A WAL at the destination belongs to a database this
         // creation plan never saw; publishing beside it leaves a
@@ -4191,34 +4315,13 @@ fn publish_db_staging(staging: &Path, path: &Path, sync_dir: &dyn Fn(&Path) -> i
                 return Err(io::Error::other(format!("destination write-ahead log exists: {}", wal.display())));
             }
         }
-        match std::fs::hard_link(staging, path) {
-            Ok(()) => {}
-            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => return Err(err),
-            Err(_) => {
-                let mut options = std::fs::OpenOptions::new();
-                options.write(true).create_new(true);
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::OpenOptionsExt;
-                    options.mode(0o600);
-                }
-                let mut dest = options.open(path)?;
-                let copied = (|| -> io::Result<()> {
-                    let mut source = std::fs::File::open(staging)?;
-                    std::io::copy(&mut source, &mut dest)?;
-                    dest.sync_all()
-                })();
-                drop(dest);
-                if let Err(err) = copied {
-                    // The destination is the file the exclusive
-                    // open above just created, so removing it
-                    // removes only this operation's own file.
-                    let _ = std::fs::remove_file(path);
-                    return Err(err);
-                }
-            }
-        }
-        sync_dir(path)
+        tuliprox_core::utils::move_file_platform(staging, path, false)?;
+        let mut targets = created_dirs.to_vec();
+        targets.push(path.to_path_buf());
+        sync_directory_targets(&targets, sync_dir).map_err(|(remaining, error)| {
+            on_sync_failure(&remaining);
+            error
+        })
     })
 }
 
@@ -4230,15 +4333,18 @@ fn publish_db_staging(staging: &Path, path: &Path, sync_dir: &dyn Fn(&Path) -> i
 /// after the plan was built, and no incremental write follows
 /// the publication. A destination WAL refuses publication and
 /// stays in place. On failure only the staging artifacts are
-/// removed; a directory sync failure after the link keeps the
-/// published file and surfaces through the caller's
+/// removed; a directory sync failure after the move keeps the
+/// published file, records the unsynced targets through
+/// `on_sync_failure`, and surfaces through the caller's
 /// unknown-baseline path instead.
 fn create_user_db_from_records(
     path: &Path,
     upserts: &[(StateKey, StateRecord)],
     sync_dir: &dyn Fn(&Path) -> io::Result<()>,
     after_staging: &dyn Fn() -> io::Result<()>,
+    on_sync_failure: &dyn Fn(&[PathBuf]),
 ) -> io::Result<()> {
+    let created_dirs = created_parent_dirs(path)?;
     if let Some(parent) = path.parent() {
         ensure_users_dir(parent)?;
     }
@@ -4250,7 +4356,7 @@ fn create_user_db_from_records(
         }
         tree.store(&staging)?;
         after_staging()?;
-        publish_db_staging(&staging, path, sync_dir)
+        publish_db_staging(&staging, path, sync_dir, &created_dirs, on_sync_failure)
     })();
     match staged {
         Ok(()) => {
@@ -4293,6 +4399,7 @@ fn write_user_diff(
     upserts: &[(StateKey, StateRecord)],
     deletes: &[StateKey],
     create_if_missing: bool,
+    on_sync_failure: &dyn Fn(&[PathBuf]),
 ) -> io::Result<()> {
     write_user_diff_inner(
         path,
@@ -4301,6 +4408,7 @@ fn write_user_diff(
         create_if_missing,
         &tuliprox_repository::sync_parent_directory,
         &|| Ok(()),
+        on_sync_failure,
     )
 }
 
@@ -4317,9 +4425,10 @@ fn write_user_diff_inner(
     create_if_missing: bool,
     sync_dir: &dyn Fn(&Path) -> io::Result<()>,
     after_staging: &dyn Fn() -> io::Result<()>,
+    on_sync_failure: &dyn Fn(&[PathBuf]),
 ) -> io::Result<()> {
     if create_if_missing {
-        return create_user_db_from_records(path, upserts, sync_dir, after_staging);
+        return create_user_db_from_records(path, upserts, sync_dir, after_staging, on_sync_failure);
     }
     if upserts.is_empty() && deletes.is_empty() {
         return Ok(());
@@ -7268,7 +7377,7 @@ mod tests {
         let mut data = UserStateData { username: "alice".to_string(), ..Default::default() };
         data.set_starred("song-1".to_string(), 100);
         let records = complete_records(&data);
-        super::write_user_diff(&path, &records, &[], true).expect("creation write publishes");
+        super::write_user_diff(&path, &records, &[], true, &|_| {}).expect("creation write publishes");
         let loaded = read_state_db(&path);
         assert_eq!(loaded.starred.len(), 1);
         assert_eq!(loaded.starred.get("song-1"), Some(&100));
@@ -7277,7 +7386,7 @@ mod tests {
         // A second creation write never replaces the published file.
         let mut other = UserStateData { username: "alice".to_string(), ..Default::default() };
         other.set_starred("song-2".to_string(), 200);
-        let err = super::write_user_diff(&path, &complete_records(&other), &[], true)
+        let err = super::write_user_diff(&path, &complete_records(&other), &[], true, &|_| {})
             .expect_err("creation over an existing database fails");
         assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
         let loaded = read_state_db(&path);
@@ -7296,7 +7405,7 @@ mod tests {
         let names_before = dir_names(path.parent().expect("users dir"));
         let mut current = UserStateData { username: "alice".to_string(), ..Default::default() };
         current.set_starred("song-9".to_string(), 900);
-        let err = super::write_user_diff(&path, &complete_records(&current), &[], true)
+        let err = super::write_user_diff(&path, &complete_records(&current), &[], true, &|_| {})
             .expect_err("creation over a restored database fails");
         assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
         let loaded = read_state_db(&path);
@@ -7318,7 +7427,7 @@ mod tests {
         std::fs::create_dir(&wal).expect("wal directory");
         let mut data = UserStateData { username: "alice".to_string(), ..Default::default() };
         data.set_starred("song-1".to_string(), 100);
-        let err = super::write_user_diff(&path, &complete_records(&data), &[], true)
+        let err = super::write_user_diff(&path, &complete_records(&data), &[], true, &|_| {})
             .expect_err("creation beside a destination wal fails");
         assert_eq!(err.kind(), std::io::ErrorKind::Other);
         assert_eq!(err.to_string(), format!("destination write-ahead log exists: {}", wal.display()));
@@ -7342,7 +7451,7 @@ mod tests {
             std::fs::write(&wal, b"wal-bytes").expect("wal written");
             let mut data = UserStateData { username: "alice".to_string(), ..Default::default() };
             data.set_starred("song-1".to_string(), 100);
-            let err = super::write_user_diff(&path, &complete_records(&data), &[], true)
+            let err = super::write_user_diff(&path, &complete_records(&data), &[], true, &|_| {})
                 .expect_err("creation beside a destination wal fails");
             assert_eq!(err.kind(), std::io::ErrorKind::Other);
             assert_eq!(err.to_string(), format!("destination write-ahead log exists: {}", wal.display()));
@@ -7367,7 +7476,7 @@ mod tests {
                 Ok(())
             }
         };
-        super::publish_db_staging(&staging, &dest, &sync).expect("publication publishes");
+        super::publish_db_staging(&staging, &dest, &sync, &[], &|_| {}).expect("publication publishes");
         assert_eq!(*synced.lock().expect("sync log"), vec![dest.clone()], "the directory sync runs once");
         assert_eq!(std::fs::read(&dest).expect("dest read"), b"staged");
     }
@@ -7378,13 +7487,62 @@ mod tests {
         let staging = dir.path().join("state.db.staging-1-0");
         std::fs::write(&staging, b"staged").expect("staging written");
         let dest = dir.path().join("state.db");
-        let err = super::publish_db_staging(&staging, &dest, &|_| {
-            Err(std::io::Error::other("injected directory sync failure"))
-        })
+        let err = super::publish_db_staging(
+            &staging,
+            &dest,
+            &|_| Err(std::io::Error::other("injected directory sync failure")),
+            &[],
+            &|_| {},
+        )
         .expect_err("the sync failure surfaces");
         assert_eq!(err.kind(), std::io::ErrorKind::Other);
         assert_eq!(err.to_string(), "injected directory sync failure");
         assert_eq!(std::fs::read(&dest).expect("dest read"), b"staged", "the linked database stays published");
+    }
+
+    #[test]
+    fn fresh_install_creation_syncs_each_created_directory() {
+        let dir = TempDir::new().expect("temp dir");
+        let path = user_file(dir.path(), "music:alice");
+        let subsonic_dir = dir.path().join("subsonic");
+        let users_dir = subsonic_dir.join("users");
+        assert!(!subsonic_dir.exists(), "subsonic starts missing");
+        assert!(!users_dir.exists(), "users starts missing");
+        let synced = Arc::new(std::sync::Mutex::new(Vec::<PathBuf>::new()));
+        let sync = {
+            let synced = Arc::clone(&synced);
+            move |path: &std::path::Path| -> std::io::Result<()> {
+                synced.lock().expect("sync log").push(path.to_path_buf());
+                Ok(())
+            }
+        };
+        let mut data = UserStateData { username: "alice".to_string(), ..Default::default() };
+        data.set_starred("song-1".to_string(), 100);
+        super::write_user_diff_inner(&path, &complete_records(&data), &[], true, &sync, &|| Ok(()), &|_| {})
+            .expect("fresh creation publishes");
+        assert_eq!(
+            *synced.lock().expect("sync log"),
+            vec![subsonic_dir, users_dir, path.clone()],
+            "each created directory and the database entry are synced"
+        );
+        assert_eq!(read_state_db(&path).starred.get("song-1"), Some(&100));
+    }
+
+    #[test]
+    fn publication_across_directories_fails_without_creating_the_final_file() {
+        let dir = TempDir::new().expect("temp dir");
+        let staging_dir = dir.path().join("staging");
+        let dest_dir = dir.path().join("dest");
+        std::fs::create_dir_all(&staging_dir).expect("staging dir");
+        std::fs::create_dir_all(&dest_dir).expect("dest dir");
+        let staging = staging_dir.join("state.db.staging-1-0");
+        std::fs::write(&staging, b"staged").expect("staging written");
+        let dest = dest_dir.join("state.db");
+        let err = super::publish_db_staging(&staging, &dest, &|_| Ok(()), &[], &|_| {})
+            .expect_err("a cross-directory publication cannot move atomically");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput, "the move refusal surfaces directly: {err}");
+        assert!(!dest.exists(), "no final file is created");
+        assert_eq!(std::fs::read(&staging).expect("staging read"), b"staged", "the staging file stays exact");
     }
 
     #[test]
@@ -7403,6 +7561,7 @@ mod tests {
             true,
             &|path| tuliprox_repository::sync_parent_directory(path),
             &|| Err(std::io::Error::other("injected staging failure")),
+            &|_| {},
         )
         .expect_err("the injected staging error reaches the caller");
         assert_eq!(err.kind(), std::io::ErrorKind::Other);
@@ -7428,11 +7587,52 @@ mod tests {
         let failed = store.flush_user("music:alice").await;
         assert!(matches!(failed, Err(UserStateError::Io(_))), "the sync failure surfaces: {failed:?}");
         assert!(entry.baseline_is_unknown(), "the sync failure leaves the baseline unknown");
+        assert!(entry.dir_sync_is_pending(), "the sync failure leaves directory durability pending");
         let path = user_file(dir.path(), "music:alice");
+        assert_eq!(
+            entry.dir_sync_pending_targets(),
+            vec![dir.path().join("subsonic"), dir.path().join("subsonic").join("users"), path.clone()],
+            "every created directory and the database entry stay pending"
+        );
         assert!(path.exists(), "the database was published before the sync failed");
         assert_eq!(read_state_db(&path).starred.get("song-1"), Some(&100));
+        entry.test_fail_dir_sync.store(false, std::sync::atomic::Ordering::SeqCst);
         store.flush_user("music:alice").await.expect("next flush reconciles");
         assert!(!entry.baseline_is_unknown(), "the reconciled flush clears the unknown baseline");
+        assert!(!entry.dir_sync_is_pending(), "the reconciled flush syncs and clears the pending targets");
+        assert_eq!(read_state_db(&path).starred.get("song-1"), Some(&100));
+    }
+
+    #[tokio::test]
+    async fn failed_directory_sync_retries_on_the_next_unchanged_flush() {
+        let dir = TempDir::new().expect("temp dir");
+        let store = test_store(dir.path());
+        store
+            .update("music:alice", |data| {
+                data.set_starred("song-1".to_string(), 100);
+                Ok(())
+            })
+            .await
+            .expect("commit");
+        let entry = store.entry_for("music:alice");
+        entry.test_fail_dir_sync.store(true, std::sync::atomic::Ordering::SeqCst);
+        let failed = store.flush_user("music:alice").await;
+        assert!(matches!(failed, Err(UserStateError::Io(_))), "the sync failure surfaces: {failed:?}");
+        assert_eq!(entry.persisted_marker(), (0, 0), "the failed flush marks nothing persisted");
+        assert!(entry.dir_sync_is_pending(), "the failed flush keeps directory durability pending");
+        let path = user_file(dir.path(), "music:alice");
+        assert!(path.exists(), "the database was published before the sync failed");
+        let still_failing = store.flush_user("music:alice").await;
+        assert!(
+            matches!(still_failing, Err(UserStateError::Io(_))),
+            "the unchanged flush retries the sync instead of acknowledging: {still_failing:?}"
+        );
+        assert!(entry.dir_sync_is_pending(), "the failed retry keeps directory durability pending");
+        entry.test_fail_dir_sync.store(false, std::sync::atomic::Ordering::SeqCst);
+        store.flush_user("music:alice").await.expect("the next flush retries the sync and succeeds");
+        assert!(!entry.dir_sync_is_pending(), "the successful retry clears the pending sync");
+        assert_eq!(entry.persisted_marker(), (0, 1), "the retried flush marks the version persisted");
+        assert!(!entry.baseline_is_unknown(), "the retried flush clears the unknown baseline");
         assert_eq!(read_state_db(&path).starred.get("song-1"), Some(&100));
     }
 

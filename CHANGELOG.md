@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- **No partial database at the final name, fresh-install directory syncs, and retried publication syncs.**
+  A first flush now moves its complete staging file onto the final name in one no-replace operation
+  (write-through on Windows) instead of copying into that name, syncs the containing directory of the
+  database and of each directory the flush created, and keeps a failed directory sync pending: the next
+  flush retries it before acknowledging the state, even when no record changed.
 - **Durable first flush, live state wins over a restored database, and media session clear on an empty
   queue.** Publication now syncs the parent directory after the final database name exists and refuses to
   publish beside a destination write-ahead log; playback refresh spends only the report budget and takes

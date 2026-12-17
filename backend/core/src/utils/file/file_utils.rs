@@ -443,6 +443,135 @@ pub fn require_same_parent_directory(staging: &Path, published: &Path) -> std::i
     }
 }
 
+/// Moves a complete staging file onto its final name in one operation.
+///
+/// Both paths must share one parent directory, so the move never
+/// degrades into a copy and a crash cannot leave partial contents
+/// at the final name. With `replace_existing` false an occupied
+/// destination answers `AlreadyExists` and stays exact; with true
+/// an occupied destination is replaced. On Windows the move runs
+/// write-through either way, which is the durability step for the
+/// final name. A platform with no safe move answers `Unsupported`
+/// and creates no destination.
+pub fn move_file_platform(source: &Path, destination: &Path, replace_existing: bool) -> std::io::Result<()> {
+    require_same_parent_directory(source, destination)?;
+    move_file_platform_inner(source, destination, replace_existing)
+}
+
+#[cfg(target_os = "linux")]
+fn move_file_platform_inner(source: &Path, destination: &Path, replace_existing: bool) -> std::io::Result<()> {
+    if replace_existing {
+        return fs::rename(source, destination);
+    }
+    move_file_no_replace_linux(source, destination)
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn move_file_platform_inner(source: &Path, destination: &Path, replace_existing: bool) -> std::io::Result<()> {
+    if replace_existing {
+        return fs::rename(source, destination);
+    }
+    hard_link_move(source, destination)
+}
+
+#[cfg(unix)]
+fn hard_link_move(source: &Path, destination: &Path) -> std::io::Result<()> {
+    fs::hard_link(source, destination)?;
+    fs::remove_file(source)
+}
+
+#[cfg(target_os = "linux")]
+fn move_file_no_replace_linux(source: &Path, destination: &Path) -> std::io::Result<()> {
+    use std::{ffi::CString, os::unix::ffi::OsStrExt};
+
+    let to_c_string = |path: &Path| {
+        CString::new(path.as_os_str().as_bytes()).map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("path contains a NUL byte: {}", path.display()),
+            )
+        })
+    };
+    let source_encoded = to_c_string(source)?;
+    let destination_encoded = to_c_string(destination)?;
+    // SAFETY: both buffers are live, immutable and NUL-terminated
+    // for the duration of the call, and AT_FDCWD resolves relative
+    // paths against the current directory.
+    let result = unsafe {
+        libc::renameat2(
+            libc::AT_FDCWD,
+            source_encoded.as_ptr(),
+            libc::AT_FDCWD,
+            destination_encoded.as_ptr(),
+            libc::RENAME_NOREPLACE,
+        )
+    };
+    if result == 0 {
+        return Ok(());
+    }
+    let error = std::io::Error::last_os_error();
+    // A kernel or filesystem without renameat2 support answers
+    // ENOSYS or EINVAL; an occupied destination answers EEXIST and
+    // never reaches this fallback.
+    if matches!(error.raw_os_error(), Some(libc::ENOSYS | libc::EINVAL)) {
+        return hard_link_move(source, destination);
+    }
+    Err(error)
+}
+
+#[cfg(windows)]
+fn move_file_platform_inner(source: &Path, destination: &Path, replace_existing: bool) -> std::io::Result<()> {
+    use windows_sys::Win32::Storage::FileSystem::{MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH};
+
+    let source_encoded = encode_windows_path(source)?;
+    let destination_encoded = encode_windows_path(destination)?;
+    let flags = MOVEFILE_WRITE_THROUGH | if replace_existing { MOVEFILE_REPLACE_EXISTING } else { 0 };
+    // SAFETY: both buffers are live, immutable and NUL-terminated
+    // for the duration of the call. The caller checked that both
+    // paths share one parent, which prevents a cross-volume move
+    // from degrading into a copy.
+    let result = unsafe { MoveFileExW(source_encoded.as_ptr(), destination_encoded.as_ptr(), flags) };
+    if result == 0 {
+        let error = std::io::Error::last_os_error();
+        return Err(std::io::Error::new(
+            error.kind(),
+            format!(
+                "failed to move {} to {} with Windows write-through semantics: {error}",
+                source.display(),
+                destination.display()
+            ),
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn encode_windows_path(path: &Path) -> std::io::Result<Vec<u16>> {
+    use std::os::windows::ffi::OsStrExt;
+
+    let mut encoded = path.as_os_str().encode_wide().collect::<Vec<_>>();
+    if encoded.contains(&0) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("Windows path contains an embedded NUL: {}", path.display()),
+        ));
+    }
+    encoded.push(0);
+    Ok(encoded)
+}
+
+#[cfg(all(not(unix), not(windows)))]
+fn move_file_platform_inner(source: &Path, destination: &Path, _replace_existing: bool) -> std::io::Result<()> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        format!(
+            "durable file moves are unsupported on this platform: {} -> {}",
+            source.display(),
+            destination.display()
+        ),
+    ))
+}
+
 /// Removes `path`, treating "already gone" as success.
 pub fn remove_file_if_exists(path: &Path) -> std::io::Result<()> {
     match fs::remove_file(path) {
@@ -641,8 +770,9 @@ pub fn get_file_extension(path: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::{
-        collect_config_yaml_files, normalize_string_path, resolve_failover_path, resolve_mapping_file_path,
-        resolve_override_dir, resolve_template_file_path, resolve_template_persist_file_path, FailoverSource,
+        collect_config_yaml_files, move_file_platform, normalize_string_path, resolve_failover_path,
+        resolve_mapping_file_path, resolve_override_dir, resolve_template_file_path,
+        resolve_template_persist_file_path, FailoverSource,
     };
     use std::path::PathBuf;
 
@@ -817,5 +947,55 @@ mod tests {
             resolve_failover_path(&config_path, Some("  ")),
             FailoverSource::File(temp_dir.path().join("failover.yml"))
         );
+    }
+
+    #[test]
+    fn move_file_no_replace_publishes_the_complete_file() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let source = temp_dir.path().join("staged.db");
+        let destination = temp_dir.path().join("state.db");
+        std::fs::write(&source, b"staged complete bytes").unwrap();
+        move_file_platform(&source, &destination, false).unwrap();
+        assert_eq!(std::fs::read(&destination).unwrap(), b"staged complete bytes");
+        assert!(!source.exists(), "the staging name is gone");
+    }
+
+    #[test]
+    fn move_file_no_replace_refuses_an_existing_destination_unchanged() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let source = temp_dir.path().join("staged.db");
+        let destination = temp_dir.path().join("state.db");
+        std::fs::write(&source, b"staged").unwrap();
+        std::fs::write(&destination, b"keep exact").unwrap();
+        let error = move_file_platform(&source, &destination, false).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read(&destination).unwrap(), b"keep exact");
+        assert_eq!(std::fs::read(&source).unwrap(), b"staged", "the staging file stays for its owner");
+    }
+
+    #[test]
+    fn move_file_replace_overwrites_the_destination() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let source = temp_dir.path().join("staged.db");
+        let destination = temp_dir.path().join("state.db");
+        std::fs::write(&source, b"new bytes").unwrap();
+        std::fs::write(&destination, b"old").unwrap();
+        move_file_platform(&source, &destination, true).unwrap();
+        assert_eq!(std::fs::read(&destination).unwrap(), b"new bytes");
+        assert!(!source.exists(), "the staging name is gone");
+    }
+
+    #[test]
+    fn move_file_rejects_a_cross_directory_pair_without_creating_anything() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let other = temp_dir.path().join("other");
+        std::fs::create_dir(&other).unwrap();
+        let source = temp_dir.path().join("staged.db");
+        let destination = other.join("state.db");
+        std::fs::write(&source, b"staged").unwrap();
+        let error = move_file_platform(&source, &destination, false).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+        assert!(!destination.exists(), "no destination is created");
+        assert_eq!(std::fs::read(&source).unwrap(), b"staged");
     }
 }
