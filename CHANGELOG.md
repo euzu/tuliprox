@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+- **Exact Web play claims, exclusive state creation, and player rollback recovery.** A retiring Web
+  request now settles only the claim token it acquired, so it can no longer free a successor claim that
+  reuses the same account key, track and playback id after the account was removed and re-added; two
+  submissions of one play can no longer both count. State flushes keep the disk baseline unknown when a
+  retry reload fails (the next flush reconciles in full instead of writing only the pending edit onto an
+  older database), and a creation batch claims its database exclusively at dispatch: when a database
+  already exists by then, the flush re-diffs against it instead of resurrecting a removed record. In the
+  player, a position write acknowledgment from before a version reset no longer overwrites the recovered
+  versions, a due position save with missing versions and no running reader now requests version recovery
+  instead of rearming forever, and a source play whose acknowledged write the server lost (for example a
+  restart before the flush) reconciles the saved queue as recovery at its saved position instead of
+  autoplaying the older track from zero as the lost source. Rollback recovery also compares track ids,
+  so a recovered queue showing another track at the same entry reloads it.
+
 - **Web scrobble receipts stay inside their account incarnation, Spotify destination source checked before
   fetching, state flush baselines, bounded queue rollback, and artist ranking snapshots.** The Web receipt
   lookup now reads through the same epoch fence as every other account-state read, so a request captured

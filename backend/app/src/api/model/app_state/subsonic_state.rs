@@ -1320,6 +1320,11 @@ pub struct WebPlaybackAttempt {
     pub expires_at_ms: i64,
     pub recorded: bool,
     pub recording: bool,
+    /// Token of the in-flight claim, zero while unclaimed. Only
+    /// the exact claim that took it may release or confirm it, so
+    /// a retiring request never frees a successor claim that
+    /// reuses the same key, track and playback id.
+    pub claim_token: u64,
 }
 
 /// Admission outcome of one Web UI play report.
@@ -1706,6 +1711,9 @@ pub struct SubsonicUserState {
     web_reports: Mutex<HashMap<String, VecDeque<std::time::Instant>>>,
     /// Live Web UI playback attempts per key, oldest first.
     web_playbacks: Mutex<HashMap<String, Vec<WebPlaybackAttempt>>>,
+    /// Next Web playback claim token. Zero stays unused, so an
+    /// unclaimed attempt never matches a release or confirm.
+    web_claims: AtomicU64,
     scrobble_hook: Mutex<Option<Arc<dyn ScrobbleHook>>>,
     lastfm_pending: Mutex<HashMap<String, PendingLastFmAuth>>,
     shutdown: Option<CancellationToken>,
@@ -1752,6 +1760,7 @@ impl SubsonicUserState {
             now_playing_reports: AtomicU64::new(0),
             web_reports: Mutex::new(HashMap::new()),
             web_playbacks: Mutex::new(HashMap::new()),
+            web_claims: AtomicU64::new(0),
             scrobble_hook: Mutex::new(None),
             lastfm_pending: Mutex::new(HashMap::new()),
             shutdown,
@@ -2738,10 +2747,10 @@ impl SubsonicUserState {
         // the evidence window nor frees a consumed attempt. The
         // expired prune above already dropped a consumed attempt
         // whose window closed, so its refresh starts fresh.
-        let (started_ms, recorded, recording) =
+        let (started_ms, recorded, recording, claim_token) =
             match owned.iter().find(|attempt| attempt.playback_id == playback_id && attempt.track_id == track_id) {
-                Some(existing) => (existing.started_ms, existing.recorded, existing.recording),
-                None => (now_ms, false, false),
+                Some(existing) => (existing.started_ms, existing.recorded, existing.recording, existing.claim_token),
+                None => (now_ms, false, false, 0),
             };
         owned.retain(|attempt| attempt.playback_id != playback_id);
         owned.push(WebPlaybackAttempt {
@@ -2751,6 +2760,7 @@ impl SubsonicUserState {
             expires_at_ms,
             recorded,
             recording,
+            claim_token,
         });
         while owned.len() > MAX_WEB_PLAYBACKS_PER_USER {
             owned.remove(0);
@@ -2778,30 +2788,80 @@ impl SubsonicUserState {
         true
     }
 
+    /// The next Web playback claim token. Zero stays unused.
+    fn next_web_claim(&self) -> u64 {
+        loop {
+            let token = self.web_claims.fetch_add(1, Ordering::SeqCst).wrapping_add(1);
+            if token != 0 {
+                return token;
+            }
+        }
+    }
+
+    /// The claim token of the in-flight claim on one named
+    /// attempt, or zero when no claim is held. The caller that
+    /// admission claimed captures it right away and presents it
+    /// to release or confirm, so only that exact claim settles.
+    pub fn web_playback_claim_token(&self, key: &str, track_id: &str, playback_id: Option<&str>) -> u64 {
+        let Some(id) = playback_id.map(str::trim).filter(|id| !id.is_empty()) else { return 0 };
+        let attempts = lock(&self.web_playbacks);
+        attempts
+            .get(key)
+            .and_then(|owned| owned.iter().find(|attempt| attempt.playback_id == id && attempt.track_id == track_id))
+            .map_or(0, |attempt| if attempt.recording { attempt.claim_token } else { 0 })
+    }
+
     /// Releases the claim `admit_web_play_report` took on one
     /// named attempt without recording it, so a retry can count.
-    /// An unset id owns no attempt and releases nothing.
-    pub fn release_web_playback_recording(&self, key: &str, track_id: &str, playback_id: Option<&str>) {
+    /// Only the exact claim token settles: a stale guard whose
+    /// key, track and playback id a successor reclaimed releases
+    /// nothing.
+    pub fn release_web_playback_recording(
+        &self,
+        key: &str,
+        track_id: &str,
+        playback_id: Option<&str>,
+        claim_token: u64,
+    ) {
+        if claim_token == 0 {
+            return;
+        }
         let Some(id) = playback_id.map(str::trim).filter(|id| !id.is_empty()) else { return };
         let mut attempts = lock(&self.web_playbacks);
         if let Some(attempt) = attempts.get_mut(key).and_then(|owned| {
-            owned.iter_mut().find(|attempt| attempt.playback_id == id && attempt.track_id == track_id)
+            owned.iter_mut().find(|attempt| {
+                attempt.playback_id == id && attempt.track_id == track_id && attempt.claim_token == claim_token
+            })
         }) {
             attempt.recording = false;
+            attempt.claim_token = 0;
         }
     }
 
     /// Marks one claimed named attempt recorded after its play
-    /// landed. The attempt stays in the bounded map until it
-    /// expires (or the cap evicts it), so every later submission
-    /// naming it answers already recorded.
-    pub fn confirm_web_playback_recorded(&self, key: &str, track_id: &str, playback_id: Option<&str>) {
+    /// landed. Only the exact claim token settles it. The
+    /// attempt stays in the bounded map until it expires (or
+    /// the cap evicts it), so every later submission naming it
+    /// answers already recorded.
+    pub fn confirm_web_playback_recorded(
+        &self,
+        key: &str,
+        track_id: &str,
+        playback_id: Option<&str>,
+        claim_token: u64,
+    ) {
+        if claim_token == 0 {
+            return;
+        }
         let Some(id) = playback_id.map(str::trim).filter(|id| !id.is_empty()) else { return };
         let mut attempts = lock(&self.web_playbacks);
         if let Some(attempt) = attempts.get_mut(key).and_then(|owned| {
-            owned.iter_mut().find(|attempt| attempt.playback_id == id && attempt.track_id == track_id)
+            owned.iter_mut().find(|attempt| {
+                attempt.playback_id == id && attempt.track_id == track_id && attempt.claim_token == claim_token
+            })
         }) {
             attempt.recording = false;
+            attempt.claim_token = 0;
             attempt.recorded = true;
         }
     }
@@ -2833,7 +2893,7 @@ impl SubsonicUserState {
                 enum Claim {
                     Recorded,
                     Recording,
-                    Claimed,
+                    Claimed(u64),
                     Missing,
                 }
                 let claim = {
@@ -2849,8 +2909,10 @@ impl SubsonicUserState {
                         Some(attempt) if attempt.recorded => Claim::Recorded,
                         Some(attempt) if attempt.recording => Claim::Recording,
                         Some(attempt) => {
+                            let claim_token = self.next_web_claim();
                             attempt.recording = true;
-                            Claim::Claimed
+                            attempt.claim_token = claim_token;
+                            Claim::Claimed(claim_token)
                         }
                         None => Claim::Missing,
                     }
@@ -2858,11 +2920,11 @@ impl SubsonicUserState {
                 match claim {
                     Claim::Recorded => return WebPlayAdmission::AlreadyRecorded,
                     Claim::Recording | Claim::Missing => return WebPlayAdmission::Dropped,
-                    Claim::Claimed => {
+                    Claim::Claimed(claim_token) => {
                         if self.spend_web_report_budget(key) {
                             return WebPlayAdmission::Admitted;
                         }
-                        self.release_web_playback_recording(key, track_id, Some(id));
+                        self.release_web_playback_recording(key, track_id, Some(id), claim_token);
                         return WebPlayAdmission::Dropped;
                     }
                 }
@@ -3388,9 +3450,13 @@ async fn dispatch_write_plan(
                 }
                 break;
             }
-            Err(err) if err.kind() == io::ErrorKind::NotFound && !plan.allow_create => {
-                // The database vanished after the check above.
-                // The retry plan reacquires the gate, rechecks
+            Err(err)
+                if (err.kind() == io::ErrorKind::NotFound && !plan.allow_create)
+                    || (err.kind() == io::ErrorKind::AlreadyExists && plan.allow_create) =>
+            {
+                // The database vanished after the check above, or
+                // a creation plan found one already present at
+                // dispatch. The retry plan reacquires the gate, rechecks
                 // retirement, and reconciles under the held gate,
                 // so a finished delete never sees its file
                 // recreated. A database that keeps vanishing
@@ -3543,11 +3609,11 @@ async fn reconciled_diff(
     let stored = match tokio::task::spawn_blocking(move || load_user_db(&load_path)).await {
         Ok(Ok(stored)) => stored,
         Ok(Err(err)) => {
-            key_guard.restore_now();
+            key_guard.restore_and_mark_unknown();
             return Err(UserStateError::Io(format!("could not reload user state {}: {err}", path.display())));
         }
         Err(err) => {
-            key_guard.restore_now();
+            key_guard.restore_and_mark_unknown();
             return Err(UserStateError::Io(format!("could not reload user state {}: {err}", path.display())));
         }
     };
@@ -4067,17 +4133,29 @@ fn ensure_users_dir(parent: &Path) -> io::Result<()> {
     }
 }
 
-/// Creates the state database as an empty tree when it is missing.
-/// The update handle needs an existing file; later writes only
-/// touch the pages of their records.
+/// Creates the state database as an empty tree, claiming the
+/// path exclusively first. An existing database answers
+/// `AlreadyExists`, so a creation plan never lands on a database
+/// that appeared after the plan was built. The update handle
+/// needs an existing file; later writes only touch the pages of
+/// their records.
 fn ensure_user_db_file(path: &Path) -> io::Result<()> {
     if let Some(parent) = path.parent() {
         ensure_users_dir(parent)?;
     }
-    if path.exists() {
-        return Ok(());
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
     }
-    BPlusTree::<StateKey, StateRecord>::new().store(path)?;
+    let claimed = options.open(path)?;
+    drop(claimed);
+    if let Err(err) = BPlusTree::<StateKey, StateRecord>::new().store(path) {
+        let _ = std::fs::remove_file(path);
+        return Err(err);
+    }
     chmod_owner_only(path);
     Ok(())
 }
@@ -4097,11 +4175,11 @@ pub(crate) fn write_state_db_for_test(path: &Path, data: &UserStateData) {
 }
 
 /// Writes one record diff as a single batch commit. With
-/// `create_if_missing` a missing database starts empty first;
-/// without it the open requires the existing database and a
-/// vanished file fails with `NotFound`, so the caller can
-/// reconcile instead of landing an incremental batch in a
-/// fresh empty tree.
+/// `create_if_missing` a missing database starts empty first and
+/// an existing one fails with `AlreadyExists`; without it the
+/// open requires the existing database and a vanished file fails
+/// with `NotFound`. Either way the caller reconciles against
+/// disk instead of landing a batch in the wrong tree.
 fn write_user_diff(
     path: &Path,
     upserts: &[(StateKey, StateRecord)],
@@ -4248,18 +4326,22 @@ mod tests {
                 .expect("commit");
         }
         assert!(!user_file(dir.path(), "music:alice").exists(), "flush waits for the delay");
-        // Sleep on the paused clock until the flush has written. The
-        // clock auto-advances only while the runtime is idle, and the
-        // blocking file write inhibits that, so a slow disk under load
-        // cannot outrun the loop.
+        // Wait for the blocking write on real time (bounded at
+        // ten seconds) while stepping the paused clock past the
+        // delay: the flush timer may register after a single
+        // advance, and paused-clock sleeps alone spin past a slow
+        // blocking write and wore out the old iteration budget.
         let entry = store.entry_for("music:alice");
         let mut flushed = false;
-        for _ in 0..400 {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while std::time::Instant::now() < deadline {
             if entry.persisted_marker() == (0, 3) {
                 flushed = true;
                 break;
             }
-            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            tokio::time::advance(std::time::Duration::from_millis(100)).await;
+            tokio::task::yield_now().await;
+            std::thread::sleep(std::time::Duration::from_millis(5));
         }
         assert!(flushed, "flush runs after the delay");
         let on_disk = read_state_db(&user_file(dir.path(), "music:alice"));
@@ -5461,6 +5543,7 @@ mod tests {
             now_playing_reports: std::sync::atomic::AtomicU64::new(0),
             web_reports: std::sync::Mutex::new(std::collections::HashMap::new()),
             web_playbacks: std::sync::Mutex::new(std::collections::HashMap::new()),
+            web_claims: std::sync::atomic::AtomicU64::new(0),
             scrobble_hook: std::sync::Mutex::new(None),
             lastfm_pending: std::sync::Mutex::new(std::collections::HashMap::new()),
             shutdown: Some(token.clone()),
@@ -5486,21 +5569,28 @@ mod tests {
             .expect("commit");
         assert!(!user_file(dir.path(), "music:alice").exists(), "flush waits behind the delay");
         token.cancel();
-        // The write runs on the blocking pool, so the file can
-        // exist before its first commit lands; wait for the state
-        // itself instead of the file. The clock advances at most
-        // one second in total, half the debounce delay, so only
-        // the cancellation branch can satisfy this wait.
+        // The write runs on the blocking pool, so wait for it on
+        // real time (bounded at ten seconds) instead of counting
+        // paused-clock iterations a slow runner outruns. Virtual
+        // time advances at most one second in total, half the
+        // debounce delay, so only the cancellation branch can
+        // satisfy this wait.
         let mut on_disk = None;
-        for _ in 0..1000 {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let mut advanced_ms = 0_u64;
+        while std::time::Instant::now() < deadline {
             if let Ok(Some(data)) = super::load_user_db(&user_file(dir.path(), "music:alice")) {
                 if data.version == 1 && data.starred.get("song-1") == Some(&100) {
                     on_disk = Some(data);
                     break;
                 }
             }
-            tokio::time::advance(std::time::Duration::from_millis(1)).await;
+            if advanced_ms < 1000 {
+                tokio::time::advance(std::time::Duration::from_millis(1)).await;
+                advanced_ms += 1;
+            }
             tokio::task::yield_now().await;
+            std::thread::sleep(std::time::Duration::from_millis(5));
         }
         let on_disk = on_disk.expect("token cancel wakes the debounced flush before the delay");
         assert_eq!(on_disk.version, 1);
@@ -6800,7 +6890,9 @@ mod tests {
             WebPlayAdmission::Admitted,
             "the first attempt still counts"
         );
-        store.confirm_web_playback_recorded(key, "song-1", Some("web-1"));
+        let web_claim = store.web_playback_claim_token(key, "song-1", Some("web-1"));
+        assert_ne!(web_claim, 0, "admission holds a claim token");
+        store.confirm_web_playback_recorded(key, "song-1", Some("web-1"), web_claim);
         assert_eq!(
             store.admit_web_play_report(key, "song-2", true, Some(&minted), 12_000),
             WebPlayAdmission::Admitted,
@@ -6833,7 +6925,9 @@ mod tests {
             WebPlayAdmission::Dropped,
             "a concurrent duplicate drops"
         );
-        store.confirm_web_playback_recorded(key, "song-1", Some("tab-a"));
+        let claim_alpha = store.web_playback_claim_token(key, "song-1", Some("tab-a"));
+        assert_ne!(claim_alpha, 0, "admission holds a claim token");
+        store.confirm_web_playback_recorded(key, "song-1", Some("tab-a"), claim_alpha);
         for index in 0..super::MAX_WEB_REPORTS_PER_MINUTE {
             let now_ms = 21_000 + i64::try_from(index).expect("loop index fits");
             assert_eq!(
@@ -6850,13 +6944,18 @@ mod tests {
         // A failed submission releases its claim and counts on retry.
         store.register_web_playback(key, "song-2", Some("tab-b"), Some(100), 23_000);
         assert_eq!(store.admit_web_play_report(key, "song-2", true, Some("tab-b"), 24_000), WebPlayAdmission::Admitted);
-        store.release_web_playback_recording(key, "song-2", Some("tab-b"));
+        let claim_beta = store.web_playback_claim_token(key, "song-2", Some("tab-b"));
+        assert_ne!(claim_beta, 0, "admission holds a claim token");
+        store.release_web_playback_recording(key, "song-2", Some("tab-b"), claim_beta);
         assert_eq!(
             store.admit_web_play_report(key, "song-2", true, Some("tab-b"), 25_000),
             WebPlayAdmission::Admitted,
             "a released claim counts on retry"
         );
-        store.confirm_web_playback_recorded(key, "song-2", Some("tab-b"));
+        let claim_retry = store.web_playback_claim_token(key, "song-2", Some("tab-b"));
+        assert_ne!(claim_retry, 0, "the retry holds a fresh claim token");
+        assert_ne!(claim_retry, claim_beta, "each claim takes a new token");
+        store.confirm_web_playback_recorded(key, "song-2", Some("tab-b"), claim_retry);
         // A refresh of the same track keeps the consumption.
         store.register_web_playback(key, "song-2", Some("tab-b"), Some(100), 26_000);
         assert_eq!(
@@ -6875,6 +6974,35 @@ mod tests {
             store.admit_web_play_report(key, "song-3", true, Some("tab-a"), 172_000),
             WebPlayAdmission::Dropped,
             "a fresh attempt binds to its new track"
+        );
+    }
+
+    #[test]
+    fn only_the_exact_claim_token_releases_or_confirms_a_claim() {
+        let dir = TempDir::new().expect("temp dir");
+        let store = test_store(dir.path());
+        let key = "music:alice";
+        store.register_web_playback(key, "song-1", Some("tok-1"), Some(100), 10_000);
+        assert_eq!(store.admit_web_play_report(key, "song-1", true, Some("tok-1"), 11_000), WebPlayAdmission::Admitted);
+        let claim = store.web_playback_claim_token(key, "song-1", Some("tok-1"));
+        assert_ne!(claim, 0, "admission holds a claim token");
+        store.release_web_playback_recording(key, "song-1", Some("tok-1"), claim + 1);
+        assert_eq!(
+            store.admit_web_play_report(key, "song-1", true, Some("tok-1"), 11_500),
+            WebPlayAdmission::Dropped,
+            "a wrong-token release keeps the claim held"
+        );
+        store.confirm_web_playback_recorded(key, "song-1", Some("tok-1"), claim + 1);
+        assert_eq!(
+            store.admit_web_play_report(key, "song-1", true, Some("tok-1"), 11_750),
+            WebPlayAdmission::Dropped,
+            "a wrong-token confirm records nothing"
+        );
+        store.release_web_playback_recording(key, "song-1", Some("tok-1"), claim);
+        assert_eq!(
+            store.admit_web_play_report(key, "song-1", true, Some("tok-1"), 12_000),
+            WebPlayAdmission::Admitted,
+            "the exact token releases for the retry"
         );
     }
 
@@ -7127,6 +7255,107 @@ mod tests {
         flush.await.expect("flush task").expect("flush after loss");
         delete.await.expect("delete task");
         assert!(!path.exists(), "the retry never recreates a deleted account state");
+    }
+
+    #[tokio::test]
+    async fn failed_retry_reload_marks_baseline_unknown_and_next_flush_reconciles() {
+        let dir = TempDir::new().expect("temp dir");
+        let store = Arc::new(test_store(dir.path()));
+        store
+            .update("music:alice", |data| {
+                data.set_starred("song-1".to_string(), 100);
+                Ok(())
+            })
+            .await
+            .expect("first commit");
+        store.flush_user("music:alice").await.expect("first flush");
+        store
+            .update("music:alice", |data| {
+                data.set_starred("song-2".to_string(), 200);
+                Ok(())
+            })
+            .await
+            .expect("second commit");
+        let path = user_file(dir.path(), "music:alice");
+        let hold = store.arm_test_hold("music:alice", super::TestGatePoint::BeforeAtomicWrite);
+        let _release_keepalive = hold.released.subscribe();
+        let release_guard = HoldReleaseGuard(Arc::clone(&hold));
+        let flush_store = Arc::clone(&store);
+        let flush = tokio::spawn(async move { flush_store.flush_user("music:alice").await });
+        for _ in 0..5000 {
+            if hold.entered_count() >= 1 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+        assert_eq!(hold.entered_count(), 1, "the flush parks before its write");
+        let retry_hold = store.arm_test_hold("music:alice", super::TestGatePoint::BeforeRetryReconcile);
+        std::fs::remove_file(&path).expect("database removed while the flush parks");
+        let _ = std::fs::remove_file(tuliprox_repository::wal_path(&path));
+        let _ = std::fs::remove_file(tuliprox_repository::wal_temporary_path(&path));
+        drop(release_guard);
+        for _ in 0..5000 {
+            if retry_hold.entered_count() >= 1 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+        assert_eq!(retry_hold.entered_count(), 1, "the retry parks before reconciling");
+        std::fs::write(&path, b"not json").expect("corrupt database");
+        retry_hold.release();
+        let failed = flush.await.expect("flush task");
+        assert!(matches!(failed, Err(UserStateError::Io(_))), "reload failure surfaces: {failed:?}");
+        let entry = store.entry_for("music:alice");
+        assert!(entry.baseline_is_unknown(), "failed reload leaves the baseline unknown");
+        // An older database that never held song-1: only a full
+        // reconcile on the next flush can restore it.
+        let mut older = UserStateData { username: "alice".to_string(), version: 1, ..UserStateData::default() };
+        older.starred.insert("song-9".to_string(), 900);
+        write_state_db(&path, &older);
+        store.flush_user("music:alice").await.expect("next flush reconciles");
+        let on_disk = read_state_db(&path);
+        assert_eq!(on_disk.starred.get("song-1"), Some(&100), "the reconciled flush restores song-1");
+        assert_eq!(on_disk.starred.get("song-2"), Some(&200), "the pending edit lands");
+        assert!(!on_disk.starred.contains_key("song-9"), "the stale record leaves with the reconcile");
+        assert_eq!(on_disk.version, 2);
+    }
+
+    #[tokio::test]
+    async fn creation_plan_reconciles_when_a_database_appears_before_dispatch() {
+        let dir = TempDir::new().expect("temp dir");
+        let store = Arc::new(test_store(dir.path()));
+        store
+            .update("music:alice", |data| {
+                data.set_starred("song-1".to_string(), 100);
+                Ok(())
+            })
+            .await
+            .expect("commit");
+        let path = user_file(dir.path(), "music:alice");
+        let hold = store.arm_test_hold("music:alice", super::TestGatePoint::BeforeAtomicWrite);
+        let _release_keepalive = hold.released.subscribe();
+        let release_guard = HoldReleaseGuard(Arc::clone(&hold));
+        let flush_store = Arc::clone(&store);
+        let flush = tokio::spawn(async move { flush_store.flush_user("music:alice").await });
+        for _ in 0..5000 {
+            if hold.entered_count() >= 1 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+        assert_eq!(hold.entered_count(), 1, "the flush parks before its write");
+        // A database appears before dispatch holding a record the
+        // live state removed: the creation plan must not land on it.
+        let mut appeared = UserStateData { username: "alice".to_string(), version: 1, ..UserStateData::default() };
+        appeared.starred.insert("song-1".to_string(), 100);
+        appeared.starred.insert("song-2".to_string(), 200);
+        write_state_db(&path, &appeared);
+        drop(release_guard);
+        flush.await.expect("flush task").expect("flush reconciles against the appeared database");
+        let on_disk = read_state_db(&path);
+        assert_eq!(on_disk.starred.get("song-1"), Some(&100));
+        assert!(!on_disk.starred.contains_key("song-2"), "the removed record stays removed");
+        assert_eq!(on_disk.version, 1);
     }
 
     #[test]

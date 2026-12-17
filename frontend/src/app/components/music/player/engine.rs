@@ -468,6 +468,25 @@ fn source_refetch_autoplay(intent_current: bool, stopped_while_reading: bool) ->
     intent_current && !stopped_while_reading
 }
 
+/// What a source play refetch does with the track its page
+/// leaves current: play the accepted source track from zero,
+/// or recover the saved queue when the page is a structural
+/// rollback (its revision stayed older than the acknowledged
+/// source write, so the server never stored that write).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SourceRefetchLoad {
+    AcceptedSource,
+    RecoveredQueue,
+}
+
+fn source_refetch_load(rollback: bool) -> SourceRefetchLoad {
+    if rollback {
+        SourceRefetchLoad::RecoveredQueue
+    } else {
+        SourceRefetchLoad::AcceptedSource
+    }
+}
+
 /// Whether a metadata arrival publishes an update although
 /// nothing is playing: the effective duration changed, or a
 /// pending seek landed on the element.
@@ -514,19 +533,22 @@ fn should_emit_position(playing: bool, preview: bool, last_second: Option<i64>, 
 /// Whether a reconciled queue selection differs from the one
 /// held right before the page applied: entry ids decide when
 /// both sides know theirs, track ids otherwise, so selecting
-/// the same track at another entry still reloads it.
+/// the same track at another entry still reloads it. A track
+/// change reloads even at the same entry id: after a rollback
+/// the recovered page can hold another track at the entry the
+/// browser still plays from, and only the track id tells.
 fn selection_changed(
     before_entry: Option<u64>,
     after_entry: Option<u64>,
     before_track: Option<&str>,
     after_track: Option<&str>,
 ) -> bool {
+    if matches!((before_track, after_track), (Some(before), Some(after)) if before != after) {
+        return true;
+    }
     match (before_entry, after_entry) {
         (Some(before), Some(after)) => before != after,
-        _ => match (before_track, after_track) {
-            (Some(before), Some(after)) => before != after,
-            _ => (before_entry, before_track) != (after_entry, after_track),
-        },
+        _ => (before_entry, before_track) != (after_entry, after_track),
     }
 }
 
@@ -602,6 +624,13 @@ fn structural_defer(
 fn version_fill_allowed(captured_generation: u64, current_generation: u64) -> bool {
     captured_generation == current_generation
 }
+
+/// Whether a position write acknowledgment still belongs to
+/// the version generation it was sent under: a version reset
+/// (conflict recovery or a rollback reconcile) advances the
+/// generation, so an answer from before it never overwrites
+/// the recovered versions. The writer releases either way.
+fn position_ack_applies(sent_generation: u64, current_generation: u64) -> bool { sent_generation == current_generation }
 
 /// What a rejected page merge does next. A merged page chains the
 /// edge prefetch because the window advanced; a page of a newer
@@ -760,6 +789,19 @@ fn queue_writer_read_needed(
     retry_armed: bool,
 ) -> bool {
     !position_version_known && !read_in_flight && !restore_in_flight && !retry_armed
+}
+
+/// Whether a due position save whose versions are missing
+/// requests version recovery: same readerless state the queue
+/// writer starts a read for, so a failed recovery read cannot
+/// strand the pending save behind rearmed timers forever.
+fn due_save_requests_version_recovery(
+    position_version_known: bool,
+    read_in_flight: bool,
+    restore_in_flight: bool,
+    retry_armed: bool,
+) -> bool {
+    queue_writer_read_needed(position_version_known, read_in_flight, restore_in_flight, retry_armed)
 }
 
 /// Runs one scrobble request under its deadline, body read
@@ -1424,18 +1466,37 @@ impl MusicPlayerEngine {
                 return;
             }
         }
-        let (entry_id, revision, position_version, known) = {
+        let (entry_id, revision, position_version, known, sent_generation) = {
             let state = self.state.borrow();
             (
                 state.queue.entry_id_for_local_key(save.local_key),
                 state.queue.server_revision(),
                 state.queue.server_position_version(),
                 state.queue.has_local_key(save.local_key),
+                state.queue.version_generation(),
             )
         };
         let (Some(entry_id), Some(revision), Some(position_version)) = (entry_id, revision, position_version) else {
             if known {
                 self.arm_position_timer(QUEUE_SYNC_DEBOUNCE_MS.max(0));
+                // A due save with missing versions requests
+                // recovery when no reader runs: a failed recovery
+                // read must not strand it behind rearmed timers.
+                // The save stays pending and revalidates its
+                // entry above before it sends with the recovered
+                // versions.
+                let (version_known, read_in_flight, restore_in_flight, retry_armed) = {
+                    let state = self.state.borrow();
+                    (
+                        state.queue.server_position_version().is_some(),
+                        state.window_fetch_in_flight || state.writer_read_in_flight,
+                        state.restore_guard.in_flight(),
+                        state.restore_guard.retry_armed() || state.writer_read_retry.is_some(),
+                    )
+                };
+                if due_save_requests_version_recovery(version_known, read_in_flight, restore_in_flight, retry_armed) {
+                    self.maybe_start_writer_read();
+                }
             } else {
                 self.state.borrow_mut().position_debouncer.clear_pending();
             }
@@ -1454,7 +1515,14 @@ impl MusicPlayerEngine {
             futures::pin_mut!(deadline);
             match futures::future::select(put, deadline).await {
                 Either::Left((Ok(Some(answer)), _)) => {
-                    engine.state.borrow_mut().queue.set_position_version(answer.position_version);
+                    // A version reset while this write flew (scroll
+                    // recovery, a rollback reconcile) retired the
+                    // generation it sent under: its answer never
+                    // overwrites the recovered versions, but the
+                    // writer always releases.
+                    if position_ack_applies(sent_generation, engine.state.borrow().queue.version_generation()) {
+                        engine.state.borrow_mut().queue.set_position_version(answer.position_version);
+                    }
                     engine.finish_position_send();
                 }
                 Either::Left((Ok(None), _)) => {
@@ -1463,8 +1531,12 @@ impl MusicPlayerEngine {
                 }
                 Either::Left((Err(crate::error::Error::Conflict(_)), _)) => {
                     warn!("music queue position superseded by a newer queue");
-                    engine.state.borrow_mut().queue_write_in_flight = None;
-                    engine.handle_queue_superseded();
+                    if position_ack_applies(sent_generation, engine.state.borrow().queue.version_generation()) {
+                        engine.state.borrow_mut().queue_write_in_flight = None;
+                        engine.handle_queue_superseded();
+                    } else {
+                        engine.finish_position_send();
+                    }
                 }
                 Either::Left((Err(err), _)) => {
                     warn!("music queue position save failed: {err}");
@@ -2006,11 +2078,14 @@ impl MusicPlayerEngine {
     /// while its play intent is still the latest selection.
     /// The intent check runs before the page merges, so a
     /// stale source answer never replaces the queue, and the
-    /// page replaces the window authoritatively.
+    /// page replaces the window authoritatively. A page that
+    /// stays older than the acknowledged source revision is a
+    /// structural rollback: the intent retires and the saved
+    /// queue reconciles as recovery instead.
     fn refetch_after_source_play(&self, intent: u64) {
-        let (captured_epoch, captured_stop) = {
+        let (was_playing, captured_epoch, captured_stop) = {
             let state = self.state.borrow();
-            (state.queue.local_edit_epoch(), state.stop_generation)
+            (state.playing, state.queue.local_edit_epoch(), state.stop_generation)
         };
         if self.state.borrow().window_fetch_in_flight {
             return;
@@ -2039,7 +2114,8 @@ impl MusicPlayerEngine {
                 engine.maybe_refetch_after_ops();
                 return;
             }
-            let (current, deferred) = {
+            let saved_position_secs = if page.position_ms > 0 { page.position_ms as f64 / 1000.0 } else { 0.0 };
+            let (current, deferred, refetch_load, selection_recovered) = {
                 let mut state = engine.state.borrow_mut();
                 state.window_fetch_in_flight = false;
                 let current_epoch = state.queue.local_edit_epoch();
@@ -2063,16 +2139,38 @@ impl MusicPlayerEngine {
                     // sender drains, and replace nothing here. The
                     // re-read rechecks the intent before applying.
                     state.deferred_source_play = Some(intent);
-                    (None, true)
+                    (None, true, SourceRefetchLoad::AcceptedSource, false)
                 } else {
-                    if action == QueueReadAction::Reconcile {
+                    let rollback = action == QueueReadAction::Reconcile;
+                    if rollback {
+                        // The acknowledged source write never
+                        // reached the stored queue (for example a
+                        // restart before its flush): retire its
+                        // autoplay intent so no retry of this read
+                        // starts the older saved track as the lost
+                        // source, and reconcile as recovery below.
                         state.queue.clear_server_versions();
                         state.structural_rollback_retries = 0;
+                        state.play_intents.invalidate();
                     }
+                    let before_entry = state.queue.current_entry_id();
+                    let before_track = Self::current_track_locked(&state).map(|track| track.id);
                     state.queue.replace_window(&page);
                     state.queue.set_shuffle(false);
                     Self::touch_queue_locked(&mut state);
-                    (Self::current_track_locked(&state).map(|track| track.id), false)
+                    let changed = rollback
+                        && selection_changed(
+                            before_entry,
+                            state.queue.current_entry_id(),
+                            before_track.as_deref(),
+                            Self::current_track_locked(&state).as_ref().map(|track| track.id.as_str()),
+                        );
+                    (
+                        Self::current_track_locked(&state).map(|track| track.id),
+                        false,
+                        source_refetch_load(rollback),
+                        changed,
+                    )
                 }
             };
             if deferred {
@@ -2086,20 +2184,43 @@ impl MusicPlayerEngine {
                 engine.maybe_refetch_after_ops();
                 return;
             }
-            let stopped = engine.state.borrow().stop_generation != captured_stop;
-            let intent_current = engine.is_current_play_intent(intent);
-            let autoplay = source_refetch_autoplay(intent_current, stopped);
-            if current.is_some() && source_refetch_should_load(intent_current, stopped) {
-                {
-                    let mut state = engine.state.borrow_mut();
-                    state.position_secs = 0.0;
-                    Self::reset_track_flags_locked(&mut state);
-                    state.position_secs = 0.0;
-                    state.last_position_save_secs = 0.0;
+            match refetch_load {
+                SourceRefetchLoad::AcceptedSource => {
+                    let stopped = engine.state.borrow().stop_generation != captured_stop;
+                    let intent_current = engine.is_current_play_intent(intent);
+                    let autoplay = source_refetch_autoplay(intent_current, stopped);
+                    if current.is_some() && source_refetch_should_load(intent_current, stopped) {
+                        {
+                            let mut state = engine.state.borrow_mut();
+                            state.position_secs = 0.0;
+                            Self::reset_track_flags_locked(&mut state);
+                            state.position_secs = 0.0;
+                            state.last_position_save_secs = 0.0;
+                        }
+                        engine.notify(PlayerEvent::Track);
+                        engine.load_current_track(autoplay, None);
+                        engine.maybe_prefetch_edge();
+                    }
                 }
-                engine.notify(PlayerEvent::Track);
-                engine.load_current_track(autoplay, None);
-                engine.maybe_prefetch_edge();
+                SourceRefetchLoad::RecoveredQueue => {
+                    // The saved queue is the truth again: reload
+                    // its current track at the saved position only
+                    // when the selection actually changed, with
+                    // the reconciled (latest) play state.
+                    if selection_recovered && current.is_some() {
+                        {
+                            let mut state = engine.state.borrow_mut();
+                            state.position_secs = saved_position_secs;
+                            Self::reset_track_flags_locked(&mut state);
+                            state.position_secs = saved_position_secs;
+                            state.last_position_save_secs = saved_position_secs;
+                        }
+                        engine.notify(PlayerEvent::Track);
+                        let autoplay = reconciled_autoplay(was_playing, engine.state.borrow().playing);
+                        engine.load_current_track(autoplay, (saved_position_secs > 0.0).then_some(saved_position_secs));
+                    }
+                    engine.maybe_prefetch_edge();
+                }
             }
             engine.maybe_refetch_after_ops();
         });
@@ -4122,6 +4243,12 @@ mod tests {
         assert!(!source_refetch_should_load(false, true));
         assert!(source_refetch_autoplay(true, false), "no pause means autoplay");
         assert!(!source_refetch_autoplay(true, true), "a pause passes autoplay=false to the load");
+        assert_eq!(source_refetch_load(false), SourceRefetchLoad::AcceptedSource, "a confirming page plays the source");
+        assert_eq!(
+            source_refetch_load(true),
+            SourceRefetchLoad::RecoveredQueue,
+            "a structural rollback recovers the saved queue instead"
+        );
     }
 
     #[test]
@@ -4233,6 +4360,18 @@ mod tests {
     }
 
     #[test]
+    fn a_due_save_without_versions_recovers_only_when_no_reader_runs() {
+        assert!(due_save_requests_version_recovery(false, false, false, false), "missing versions, no reader: recover");
+        assert!(!due_save_requests_version_recovery(true, false, false, false), "known versions need no recovery");
+        assert!(!due_save_requests_version_recovery(false, true, false, false), "a running read is the reader");
+        assert!(!due_save_requests_version_recovery(false, false, true, false), "a restore read is the reader");
+        assert!(
+            !due_save_requests_version_recovery(false, false, false, true),
+            "an armed retry suppresses a second read"
+        );
+    }
+
+    #[test]
     fn scrobble_requests_carry_an_exact_deadline() {
         assert_eq!(SCROBBLE_REQUEST_TIMEOUT_MS, 10_000);
         assert_eq!(SCROBBLE_RETRY_DELAY_MS, 1_000);
@@ -4296,6 +4435,13 @@ mod tests {
             "a fill captured before conflict recovery cleared the versions is dropped"
         );
         assert!(!version_fill_allowed(5, 4), "a fill from another generation never lands either");
+    }
+
+    #[test]
+    fn a_position_acknowledgment_from_before_a_version_reset_never_applies() {
+        assert!(position_ack_applies(4, 4), "same generation applies");
+        assert!(!position_ack_applies(4, 5), "sent before a reset, the answer is stale");
+        assert!(!position_ack_applies(5, 4), "a newer capture never matches an older holder");
     }
 
     #[test]
@@ -4646,6 +4792,10 @@ mod tests {
     #[test]
     fn a_reconciled_selection_changes_only_when_the_entry_moves() {
         assert!(!selection_changed(Some(5), Some(5), Some("t5"), Some("t5")), "the same entry stays");
+        assert!(
+            selection_changed(Some(5), Some(5), Some("t5"), Some("t6")),
+            "the same entry with another track reloads"
+        );
         assert!(selection_changed(Some(5), Some(6), Some("t5"), Some("t6")), "another entry reloads");
         assert!(
             selection_changed(Some(5), Some(6), Some("t"), Some("t")),
