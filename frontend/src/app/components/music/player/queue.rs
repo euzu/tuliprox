@@ -161,6 +161,10 @@ impl RestoreGuard {
     #[must_use]
     pub fn sequence_revision(&self) -> Option<u64> { self.sequence_revision }
 
+    /// Whether a restore read is running right now.
+    #[must_use]
+    pub fn in_flight(&self) -> bool { self.in_flight.is_some() }
+
     /// Settles the guard after a successful answer.
     pub fn succeed(&mut self, generation: u64) -> bool {
         if self.in_flight == Some(generation) {
@@ -1045,7 +1049,11 @@ impl MusicQueue {
     /// server total. Keys follow server entry ids only.
     pub fn replace_window(&mut self, page: &MusicQueuePageDto) {
         self.server_revision = Some(page.revision);
-        self.adopt_position_version(page.position_version);
+        // Ordinary replacement reads reconcile monotonically: a
+        // page captured before a position write acknowledged must
+        // not discard that acknowledgement. Only a conflict
+        // recovery (versions cleared first) adopts a lower one.
+        self.reconcile_position_version(page.position_version);
         self.total = page.total;
         let by_id = self.key_by_entry_id();
         let previous_current = self.current_local_key;
@@ -1282,19 +1290,22 @@ pub fn edit_can_batch(edit: &PendingEdit) -> bool {
 
 /// Whether one edit can change the server current entry or its
 /// saved position, so the server checks it against the held
-/// position version. Plays always can; a removal can when it
-/// takes the current entry or clears past it; tail edits
-/// anchored on the current entry cannot.
+/// position version. Plays always can. Removals and tail edits
+/// count conservatively: they are classified after the local
+/// edit already moved the local selection, so asking whether
+/// they name the local current entry would miss the server
+/// current entry they actually take or clear past.
 #[must_use]
 pub fn edit_may_write_current(edit: &PendingEdit, queue: &MusicQueue) -> bool {
-    let current = queue.current_local_key();
     match edit {
-        PendingEdit::Play { .. } | PendingEdit::PlaySource { .. } | PendingEdit::Move { .. } => true,
+        PendingEdit::Play { .. }
+        | PendingEdit::PlaySource { .. }
+        | PendingEdit::Move { .. }
+        | PendingEdit::Remove { .. }
+        | PendingEdit::RemoveAfter { .. }
+        | PendingEdit::ShuffleAfter { .. } => true,
         PendingEdit::Append { .. } | PendingEdit::InsertAfter { .. } => false,
         PendingEdit::AppendSource { .. } => queue.total() == 0,
-        PendingEdit::Remove { local_keys } => current.is_some_and(|key| local_keys.contains(&key)),
-        PendingEdit::RemoveAfter { after_local_key } => *after_local_key != current,
-        PendingEdit::ShuffleAfter { after_local_key, .. } => *after_local_key != current,
     }
 }
 
@@ -2364,8 +2375,15 @@ mod tests {
         queue.replace_window(&recovered);
         assert_eq!(
             queue.server_position_version(),
+            Some(5),
+            "an ordinary replacing page never lowers the acknowledged version, so the next save keeps it"
+        );
+        queue.clear_server_versions();
+        queue.replace_window(&recovered);
+        assert_eq!(
+            queue.server_position_version(),
             Some(3),
-            "an authoritative page replaces the stale in-memory version instead of keeping the maximum"
+            "after a conflict cleared the versions, the recovery page adopts the server version"
         );
         let mut newer = page_of(2, &[(3, "c"), (4, "d")], 4, 1, Some(1));
         newer.position_version = 7;
@@ -2377,6 +2395,35 @@ mod tests {
         assert_eq!(queue.server_position_version(), Some(7), "an extending page never lowers it either");
         queue.set_position_version(6);
         assert_eq!(queue.server_position_version(), Some(7), "a stale setter call never lowers it");
+    }
+
+    #[test]
+    fn a_removal_of_the_current_entry_through_remove_at_writes_the_current_entry() {
+        let mut queue = queue_with(&["a", "b"], 0);
+        assert!(queue.remove_at(0).is_some(), "removing the current track succeeds");
+        assert_eq!(queue.current_track().map(|track| track.id.as_str()), Some("b"));
+        let edits = queue.drain_pending_edits();
+        let removal = edits.last().expect("the removal queued an edit");
+        assert!(
+            matches!(removal, PendingEdit::Remove { local_keys } if local_keys.len() == 1),
+            "remove_at queues a single-entry removal"
+        );
+        assert!(
+            edit_may_write_current(removal, &queue),
+            "the removal named the server current entry even though the local selection already moved to b"
+        );
+    }
+
+    #[test]
+    fn clear_upcoming_writes_the_current_entry() {
+        let mut queue = queue_with(&["a", "b", "c"], 0);
+        assert_eq!(queue.clear_upcoming(), 2);
+        let edits = queue.drain_pending_edits();
+        let clear = edits.last().expect("clearing upcoming queued an edit");
+        assert!(
+            edit_may_write_current(clear, &queue),
+            "clearing past the current entry counts as current-writing so it waits behind a position save"
+        );
     }
 
     #[test]
@@ -2476,9 +2523,11 @@ mod tests {
         .into_iter()
         .collect();
         let batch = take_edit_batch(&mut edits, &queue, 16);
-        assert_eq!(batch.len(), 2, "independent edits batch together");
+        assert_eq!(batch.len(), 1, "a removal counts as current-writing and sends alone");
         assert!(matches!(batch[0], PendingEdit::Remove { .. }));
-        assert!(matches!(batch[1], PendingEdit::Append { .. }));
+        let append_batch = take_edit_batch(&mut edits, &queue, 16);
+        assert_eq!(append_batch.len(), 1, "the append behind the removal sends in its own batch");
+        assert!(matches!(append_batch[0], PendingEdit::Append { .. }));
         let blocked = take_edit_batch(&mut edits, &queue, 16);
         assert!(blocked.is_empty(), "an edit naming the fresh entry waits for its acknowledgement");
         assert_eq!(edits.len(), 1, "the blocked edit stays queued");

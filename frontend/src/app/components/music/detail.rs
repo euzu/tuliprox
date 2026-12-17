@@ -3,10 +3,10 @@ use super::{
     library::InfiniteScrollTrigger,
     menus::{play_source, reconcile_star_overrides_at, use_star_overrides, MusicStarButton, TextInputDialog},
     model::{
-        append_page, format_duration_secs, group_tracks_by_disc, mosaic_cover_urls, playlist_header_applies,
-        playlist_header_keeps_rows, playlist_page_action, playlist_paging_blocked, playlist_retry_action,
-        spans_multiple_discs, top_tracks_page_needs_restart, PlaylistPageAction, PlaylistRetry, SearchGuard,
-        COVER_SIZE_CARD, COVER_SIZE_LARGE, COVER_SIZE_SMALL, LIBRARY_PAGE_LIMIT,
+        append_page, format_duration_secs, group_tracks_by_disc, mosaic_cover_urls, paging_blocked_by_failed_restart,
+        playlist_header_applies, playlist_header_keeps_rows, playlist_page_action, playlist_paging_blocked,
+        playlist_retry_action, spans_multiple_discs, top_tracks_page_needs_restart, PlaylistPageAction, PlaylistRetry,
+        SearchGuard, COVER_SIZE_CARD, COVER_SIZE_LARGE, COVER_SIZE_SMALL, LIBRARY_PAGE_LIMIT,
     },
     music_tab::MusicPageProps,
     spotify_import::SpotifyImportDialog,
@@ -387,6 +387,9 @@ pub fn ArtistPage(props: &ArtistPageProps) -> Html {
     let engine = super::player::provider::use_music_player();
     let detail = use_state(|| None::<(String, Rc<ArtistDetail>)>);
     let failed = use_state(|| None::<String>);
+    // The offset-zero top-track restart failed: the loaded page
+    // stays mounted with its old tracks and only the retry loads.
+    let top_restart_failed = use_state(|| false);
     let loading_more = use_state(|| false);
     let retry = use_state(|| 0u32);
     let generation = use_mut_ref(SearchGuard::new);
@@ -404,6 +407,7 @@ pub fn ArtistPage(props: &ArtistPageProps) -> Html {
         let loading_more = loading_more.clone();
         let generation = generation.clone();
         let star_live = star_live.clone();
+        let top_restart_failed = top_restart_failed.clone();
         let on_star_overrides = on_star_overrides.clone();
         let artist_id = props.artist_id.clone();
         Rc::new(move |top_offset: usize, albums_offset: usize| {
@@ -413,8 +417,10 @@ pub fn ArtistPage(props: &ArtistPageProps) -> Html {
             let music = music.clone();
             let detail = detail.clone();
             let failed = failed.clone();
+            let top_restart_failed = top_restart_failed.clone();
             let loading_more = loading_more.clone();
             let generation = generation.clone();
+            let star_live = star_live.clone();
             let on_star_overrides = on_star_overrides.clone();
             let artist_id = artist_id.clone();
             spawn_local(async move {
@@ -441,6 +447,7 @@ pub fn ArtistPage(props: &ArtistPageProps) -> Html {
                                 top_tracks: Rc::new(dto.top_tracks),
                                 top_tracks_total: dto.top_tracks_total,
                             };
+                            top_restart_failed.set(false);
                             detail.set(Some((artist_id, Rc::new(loaded))));
                         } else {
                             let held_now = (*detail).clone().filter(|(id, _)| id == &artist_id);
@@ -461,23 +468,43 @@ pub fn ArtistPage(props: &ArtistPageProps) -> Html {
                                 );
                             // Release the held references first so
                             // the appends reuse the buffers; no
-                            // await separates the sets.
+                            // await separates the sets, so the page
+                            // never renders unloaded. A restart
+                            // keeps the loaded page mounted with
+                            // its old tracks while offset zero
+                            // loads, instead of showing a skeleton.
                             detail.set(None);
                             drop(current);
                             let albums = append_page(held_albums, dto.albums, albums_offset);
                             let (top_tracks, top_tracks_total) = if top_restart {
+                                top_restart_failed.set(false);
+                                let mounted = ArtistDetail {
+                                    artist: dto.artist.clone(),
+                                    albums: albums.clone(),
+                                    albums_total: dto.albums_total,
+                                    top_tracks: held_tracks.clone(),
+                                    top_tracks_total: held_top_total,
+                                };
+                                detail.set(Some((artist_id.clone(), Rc::new(mounted))));
                                 loading_more.set(true);
+                                let restart_revision = star_live.write_revision();
                                 let first = music.get_artist(&artist_id, 0, LIBRARY_PAGE_LIMIT, 0, 1).await;
                                 if !generation.borrow().is_current(gen) {
                                     return;
                                 }
                                 loading_more.set(false);
-                                match first {
-                                    Ok(Some(first)) => {
-                                        let first = owned(first);
-                                        (Rc::new(first.top_tracks), first.top_tracks_total)
-                                    }
-                                    _ => (held_tracks, held_top_total),
+                                if let Ok(Some(first)) = first {
+                                    let first = owned(first);
+                                    let fresh: Vec<(String, bool)> = first
+                                        .top_tracks
+                                        .iter()
+                                        .map(|track| (track.id.clone(), track.starred))
+                                        .collect();
+                                    reconcile_star_overrides_at(&on_star_overrides, fresh, restart_revision);
+                                    (Rc::new(first.top_tracks), first.top_tracks_total)
+                                } else {
+                                    top_restart_failed.set(true);
+                                    (held_tracks, held_top_total)
                                 }
                             } else {
                                 (append_page(held_tracks, dto.top_tracks, top_offset), dto.top_tracks_total)
@@ -502,14 +529,69 @@ pub fn ArtistPage(props: &ArtistPageProps) -> Html {
         })
     };
 
+    // Retries a failed top-track restart from offset zero
+    // without discarding the loaded album page.
+    let restart_top_tracks: Rc<dyn Fn()> = {
+        let music = Rc::clone(&services.music);
+        let detail = detail.clone();
+        let top_restart_failed = top_restart_failed.clone();
+        let loading_more = loading_more.clone();
+        let generation = generation.clone();
+        let star_live = star_live.clone();
+        let on_star_overrides = on_star_overrides.clone();
+        let artist_id = props.artist_id.clone();
+        Rc::new(move || {
+            let gen = generation.borrow_mut().begin();
+            let restart_revision = star_live.write_revision();
+            loading_more.set(true);
+            top_restart_failed.set(false);
+            let music = music.clone();
+            let detail = detail.clone();
+            let top_restart_failed = top_restart_failed.clone();
+            let loading_more = loading_more.clone();
+            let generation = generation.clone();
+            let on_star_overrides = on_star_overrides.clone();
+            let artist_id = artist_id.clone();
+            spawn_local(async move {
+                let first = music.get_artist(&artist_id, 0, LIBRARY_PAGE_LIMIT, 0, 1).await;
+                if !generation.borrow().is_current(gen) {
+                    return;
+                }
+                loading_more.set(false);
+                match first {
+                    Ok(Some(first)) => {
+                        let first = owned(first);
+                        let fresh: Vec<(String, bool)> =
+                            first.top_tracks.iter().map(|track| (track.id.clone(), track.starred)).collect();
+                        reconcile_star_overrides_at(&on_star_overrides, fresh, restart_revision);
+                        let held_now = (*detail).clone().filter(|(id, _)| id == &artist_id);
+                        if let Some((_, current)) = held_now {
+                            let loaded = ArtistDetail {
+                                artist: current.artist.clone(),
+                                albums: current.albums.clone(),
+                                albums_total: current.albums_total,
+                                top_tracks: Rc::new(first.top_tracks),
+                                top_tracks_total: first.top_tracks_total,
+                            };
+                            detail.set(Some((artist_id, Rc::new(loaded))));
+                        }
+                    }
+                    _ => top_restart_failed.set(true),
+                }
+            });
+        })
+    };
+
     {
         let detail = detail.clone();
         let failed = failed.clone();
+        let top_restart_failed = top_restart_failed.clone();
         let load_page = load_page.clone();
         let artist_id = props.artist_id.clone();
         use_effect_with((artist_id.clone(), *retry), move |(_, _)| {
             detail.set(None);
             failed.set(None);
+            top_restart_failed.set(false);
             load_page(0, 0);
             || ()
         });
@@ -544,9 +626,10 @@ pub fn ArtistPage(props: &ArtistPageProps) -> Html {
         let load_page = load_page.clone();
         let detail_handle = detail_handle.clone();
         let loading_more = loading_more.clone();
+        let top_restart_failed = top_restart_failed.clone();
         let artist_id = props.artist_id.clone();
         Rc::new(move || {
-            if *loading_more {
+            if *loading_more || paging_blocked_by_failed_restart(*top_restart_failed) {
                 return;
             }
             let loaded_now = (*detail_handle).clone().filter(|(id, _)| id == &artist_id);
@@ -564,6 +647,10 @@ pub fn ArtistPage(props: &ArtistPageProps) -> Html {
     let load_more = {
         let load_next = load_next.clone();
         Callback::from(move |_: String| load_next())
+    };
+    let on_top_retry = {
+        let restart_top_tracks = restart_top_tracks.clone();
+        Callback::from(move |_: String| restart_top_tracks())
     };
     let play = {
         let engine = engine.clone();
@@ -602,6 +689,17 @@ pub fn ArtistPage(props: &ArtistPageProps) -> Html {
                     overrides={star_overrides.clone()}
                     on_overrides={on_star_overrides.clone()}
                 />
+            }
+            if *top_restart_failed {
+                <div class="tp__music-tab__load-more">
+                    <TextButton
+                        name="artist-top-retry"
+                        class="secondary"
+                        title={translate.t("LABEL.RETRY")}
+                        disabled={*loading_more}
+                        onclick={on_top_retry}
+                    />
+                </div>
             }
             if !detail.albums.is_empty() {
                 <h2 class="tp__music-tab__shelf-title">{ translate.t("LABEL.MUSIC_BROWSE_ALBUMS") }</h2>

@@ -39,7 +39,7 @@ use crate::{
                 SpotifyEmbedFetcher, SpotifyTrack,
             },
             seeded_shuffle, AppState, MusicView, PlaylistData, QueueData, UserStateData, UserStateError,
-            MAX_PLAYLIST_ENTRIES, MAX_PLAY_QUEUE_ENTRIES,
+            WebPlayAdmission, MAX_PLAYLIST_ENTRIES, MAX_PLAY_QUEUE_ENTRIES,
         },
     },
     auth::{
@@ -1348,6 +1348,90 @@ async fn playlist_page_dto(
     Ok(fresh.map(|(header, summary)| playlist_dto_from_header(view, &header, owner, &summary, ctx)))
 }
 
+/// Ids of the wanted playlists that still exist in one owner
+/// record (and stay public for another owner). One pass over
+/// the record; the wanted set bounds the answer to this
+/// request's listing.
+fn eligible_playlist_ids(data: &UserStateData, wanted: &HashSet<String>, own: bool) -> HashSet<String> {
+    data.playlists
+        .iter()
+        .filter(|playlist| (own || playlist.public) && wanted.contains(&playlist.id))
+        .map(|playlist| playlist.id.clone())
+        .collect()
+}
+
+/// Total and page sliced from the eligible headers only, so the
+/// count and the page indices describe the same list: a header
+/// dropping out at recheck time shrinks both instead of
+/// answering a short page under the old total.
+fn playlist_page_from_eligible(
+    headers: Vec<PlaylistListingEntry>,
+    eligible: &[bool],
+    offset: usize,
+    limit: usize,
+) -> (usize, Vec<PlaylistListingEntry>) {
+    let eligible_headers: Vec<PlaylistListingEntry> =
+        headers.into_iter().zip(eligible.iter()).filter(|(_, keep)| **keep).map(|(header, _)| header).collect();
+    let total = eligible_headers.len();
+    let page = eligible_headers.into_iter().skip(offset).take(limit).collect();
+    (total, page)
+}
+
+/// Page-time eligibility of every listed header, aligned with
+/// the listing order. Each owner is rechecked in one read (the
+/// caller's own record through the epoch-fenced projection, a
+/// loaded owner under its lock, an unloaded owner against its
+/// disk snapshot), so a playlist deleted or turned private
+/// since the listing drops out before total and slice.
+#[allow(clippy::result_large_err)]
+async fn playlist_eligibility_flags(
+    state: &Arc<AppState>,
+    access: &MusicAccess,
+    username: &str,
+    headers: &[PlaylistListingEntry],
+) -> Result<Vec<bool>, Response> {
+    use std::collections::hash_map::Entry;
+    let mut flags = vec![false; headers.len()];
+    let mut owners: Vec<String> = Vec::new();
+    let mut groups: HashMap<String, Vec<usize>> = HashMap::new();
+    for (index, (owner, _, _)) in headers.iter().enumerate() {
+        match groups.entry(owner.clone()) {
+            Entry::Vacant(entry) => {
+                owners.push(owner.clone());
+                entry.insert(vec![index]);
+            }
+            Entry::Occupied(mut entry) => entry.get_mut().push(index),
+        }
+    }
+    for owner in owners {
+        let Some(indices) = groups.remove(&owner) else { continue };
+        let wanted: HashSet<String> = indices.iter().map(|&index| headers[index].1.id.clone()).collect();
+        let eligible_ids: HashSet<String> = if owner == username {
+            read_projection(state, access, |data| eligible_playlist_ids(data, &wanted, true)).await?
+        } else if let Some(key) = state.subsonic_users.key_for_username(&owner) {
+            if state.subsonic_users.is_loaded(&key) {
+                state
+                    .subsonic_users
+                    .read(&key, |data| eligible_playlist_ids(data, &wanted, false))
+                    .await
+                    .unwrap_or_default()
+            } else if let Some(snapshot) =
+                indices.first().and_then(|&index| headers.get(index)).and_then(|(_, _, disk)| disk.as_ref())
+            {
+                eligible_playlist_ids(snapshot, &wanted, false)
+            } else {
+                HashSet::new()
+            }
+        } else {
+            HashSet::new()
+        };
+        for index in indices {
+            flags[index] = eligible_ids.contains(&headers[index].1.id);
+        }
+    }
+    Ok(flags)
+}
+
 async fn get_playlists(
     State(state): State<Arc<AppState>>,
     api_user: ApiUserContext,
@@ -1374,9 +1458,13 @@ async fn get_playlists(
         Ok(headers) => headers,
         Err(response) => return response,
     };
-    let total = headers.len();
+    let flags = match playlist_eligibility_flags(&state, &access, &username, &headers).await {
+        Ok(flags) => flags,
+        Err(response) => return response,
+    };
+    let (total, page) = playlist_page_from_eligible(headers, &flags, offset, limit);
     let mut items: Vec<MusicPlaylistDto> = Vec::new();
-    for (owner, header, disk) in headers.into_iter().skip(offset).take(limit) {
+    for (owner, header, disk) in page {
         let dto = match playlist_page_dto(&state, &access, &username, &ctx, &owner, &header, disk.as_ref()).await {
             Ok(dto) => dto,
             Err(response) => return response,
@@ -2251,32 +2339,59 @@ async fn spotify_match_ids(view: Arc<MusicView>, tracks: Arc<[SpotifyTrack]>) ->
     }
 }
 
-/// The revision the playlist a save would land in carries right
-/// now: the named destination when one is sent, otherwise the
-/// playlist that carries the submitted source. None when no such
-/// playlist exists, so a first save stays a plain create.
-fn spotify_destination_revision_snapshot(
+/// The destination state a Spotify save binds to, observed
+/// before the fetch and compared again under the commit lock:
+/// one playlist id at one revision, a named id that was absent,
+/// or no playlist for the source. A sent destination revision
+/// wins over the stored one; a sent revision without a
+/// destination id binds to the playlist carrying the source.
+#[derive(Clone)]
+enum SpotifyDestination {
+    Bound { playlist_id: String, revision: u64, named: bool },
+    NamedAbsent { playlist_id: String },
+    Create,
+}
+
+fn spotify_destination_snapshot(
     data: &UserStateData,
     destination_id: Option<&str>,
+    destination_revision: Option<u64>,
     source_url: &str,
-) -> Option<u64> {
+) -> SpotifyDestination {
     if let Some(destination_id) = destination_id {
-        return data.playlists.iter().find(|playlist| playlist.id == destination_id).map(|playlist| playlist.revision);
+        return match destination_revision {
+            Some(revision) => {
+                SpotifyDestination::Bound { playlist_id: destination_id.to_string(), revision, named: true }
+            }
+            None => match data.playlists.iter().find(|playlist| playlist.id == destination_id) {
+                Some(playlist) => SpotifyDestination::Bound {
+                    playlist_id: destination_id.to_string(),
+                    revision: playlist.revision,
+                    named: true,
+                },
+                None => SpotifyDestination::NamedAbsent { playlist_id: destination_id.to_string() },
+            },
+        };
     }
-    data.playlists
-        .iter()
-        .find(|playlist| playlist.source_url.as_deref() == Some(source_url))
-        .map(|playlist| playlist.revision)
+    match data.playlists.iter().find(|playlist| playlist.source_url.as_deref() == Some(source_url)) {
+        Some(playlist) => SpotifyDestination::Bound {
+            playlist_id: playlist.id.clone(),
+            revision: destination_revision.unwrap_or(playlist.revision),
+            named: false,
+        },
+        None => SpotifyDestination::Create,
+    }
 }
 
 /// Saves one import as a normal playlist under the access incarnation.
-/// A playlist that already carries the same `source_url` keeps its id,
-/// name and public flag and only takes the new entries. A named
-/// destination binds the save to that playlist: it must exist in the
-/// caller's own playlists and carry the submitted source, otherwise
-/// the commit answers 409 and stores nothing. A sent destination
-/// revision binds the replace to that read: a playlist edited since
-/// answers 409 `playlist_superseded` instead of losing the edit.
+/// The save lands only in the destination state observed before
+/// the fetch: it creates a playlist only while no playlist
+/// carries the source, and replaces entries only in the bound
+/// playlist id while that playlist still carries the bound
+/// revision. Any other state at commit answers 409 and stores
+/// nothing. A named destination carrying another source keeps
+/// the mismatch answer; a bound playlist deleted or edited
+/// meanwhile answers `playlist_superseded`.
 #[allow(clippy::result_large_err)]
 async fn save_spotify_playlist(
     state: &Arc<AppState>,
@@ -2284,78 +2399,72 @@ async fn save_spotify_playlist(
     name: &str,
     source_url: &str,
     entries: Vec<String>,
-    destination_playlist_id: Option<&str>,
-    destination_revision: Option<u64>,
+    destination: SpotifyDestination,
 ) -> Result<String, Response> {
     let now = now_ms();
     let name = name.to_string();
     let source_url = source_url.to_string();
-    let destination = destination_playlist_id.map(str::to_string);
     let mismatch = std::sync::atomic::AtomicBool::new(false);
     let mismatch_ref = &mismatch;
     let result = state
         .subsonic_users
-        .update_if_epoch(&access.key, access.epoch, move |data| {
-            if let Some(destination_id) = &destination {
-                let Some(existing) = data.playlists.iter_mut().find(|playlist| playlist.id == *destination_id) else {
-                    mismatch_ref.store(true, std::sync::atomic::Ordering::SeqCst);
-                    return Err(UserStateError::Superseded);
+        .update_if_epoch(&access.key, access.epoch, move |data| match &destination {
+            SpotifyDestination::Create => {
+                if data.playlists.iter().any(|playlist| playlist.source_url.as_deref() == Some(source_url.as_str())) {
+                    return Err(UserStateError::PlaylistSuperseded);
+                }
+                // Only the create branch uses the submitted name, so
+                // only it checks the name length.
+                ensure_name_len(&name)?;
+                ensure_playlist_room(data.playlists.len())?;
+                ensure_playlist_entries(entries.len())?;
+                let order = data.next_playlist_order;
+                data.next_playlist_order = data.next_playlist_order.saturating_add(1);
+                let playlist = PlaylistData {
+                    id: format!("pl-{}", uuid::Uuid::new_v4()),
+                    name,
+                    comment: None,
+                    public: false,
+                    created_ms: now,
+                    changed_ms: now,
+                    entries,
+                    source_url: Some(source_url),
+                    order,
+                    revision: 1,
+                };
+                let playlist_id = playlist.id.clone();
+                data.upsert_playlist(playlist);
+                Ok(playlist_id)
+            }
+            SpotifyDestination::NamedAbsent { playlist_id } => {
+                if data.playlists.iter().any(|playlist| playlist.id == *playlist_id) {
+                    return Err(UserStateError::PlaylistSuperseded);
+                }
+                mismatch_ref.store(true, std::sync::atomic::Ordering::SeqCst);
+                Err(UserStateError::Superseded)
+            }
+            SpotifyDestination::Bound { playlist_id, revision, named } => {
+                let Some(existing) = data.playlists.iter_mut().find(|playlist| playlist.id == *playlist_id) else {
+                    return Err(UserStateError::PlaylistSuperseded);
                 };
                 if existing.source_url.as_deref() != Some(source_url.as_str()) {
-                    mismatch_ref.store(true, std::sync::atomic::Ordering::SeqCst);
-                    return Err(UserStateError::Superseded);
-                }
-                if let Some(expected) = destination_revision {
-                    if expected != existing.revision {
-                        return Err(UserStateError::PlaylistSuperseded);
+                    if *named {
+                        mismatch_ref.store(true, std::sync::atomic::Ordering::SeqCst);
+                        return Err(UserStateError::Superseded);
                     }
+                    return Err(UserStateError::PlaylistSuperseded);
+                }
+                if existing.revision != *revision {
+                    return Err(UserStateError::PlaylistSuperseded);
                 }
                 ensure_playlist_entries(entries.len())?;
-                let playlist_id = existing.id.clone();
+                let saved_id = existing.id.clone();
                 existing.entries = entries;
                 existing.changed_ms = now;
                 existing.bump_revision();
-                data.touch_playlist(&playlist_id);
-                return Ok(playlist_id);
+                data.touch_playlist(&saved_id);
+                Ok(saved_id)
             }
-            if let Some(existing) =
-                data.playlists.iter_mut().find(|playlist| playlist.source_url.as_deref() == Some(source_url.as_str()))
-            {
-                if let Some(expected) = destination_revision {
-                    if expected != existing.revision {
-                        return Err(UserStateError::PlaylistSuperseded);
-                    }
-                }
-                ensure_playlist_entries(entries.len())?;
-                let playlist_id = existing.id.clone();
-                existing.entries = entries;
-                existing.changed_ms = now;
-                existing.bump_revision();
-                data.touch_playlist(&playlist_id);
-                return Ok(playlist_id);
-            }
-            // Only the create branch uses the submitted name, so
-            // only it checks the name length.
-            ensure_name_len(&name)?;
-            ensure_playlist_room(data.playlists.len())?;
-            ensure_playlist_entries(entries.len())?;
-            let order = data.next_playlist_order;
-            data.next_playlist_order = data.next_playlist_order.saturating_add(1);
-            let playlist = PlaylistData {
-                id: format!("pl-{}", uuid::Uuid::new_v4()),
-                name,
-                comment: None,
-                public: false,
-                created_ms: now,
-                changed_ms: now,
-                entries,
-                source_url: Some(source_url),
-                order,
-                revision: 1,
-            };
-            let playlist_id = playlist.id.clone();
-            data.upsert_playlist(playlist);
-            Ok(playlist_id)
         })
         .await;
     if mismatch.load(std::sync::atomic::Ordering::SeqCst) {
@@ -2395,25 +2504,30 @@ async fn post_spotify_import(
     if let Err(retry_after_secs) = state.auth.spotify_import_limiter.check(&access.key, Instant::now()) {
         return too_many_requests(retry_after_secs);
     }
-    // A save that sends no destination revision snapshots the
-    // revision of the playlist it would land in before the fetch
-    // and matching run. A playlist edited meanwhile has moved
-    // past the snapshot, so the commit answers 409 instead of
-    // losing the edit. A sent revision wins and skips the read.
-    let expected_revision = match body.destination_revision {
-        Some(revision) => Some(revision),
-        None if !body.preview => {
-            let source_url = format!("https://open.spotify.com/{}/{}", reference.kind.as_str(), reference.id);
-            match read_projection(&state, &access, |data| {
-                spotify_destination_revision_snapshot(data, body.destination_playlist_id.as_deref(), &source_url)
-            })
-            .await
-            {
-                Ok(revision) => revision,
-                Err(response) => return response,
-            }
+    // A save binds to the destination state observed before the
+    // fetch and matching run: the named playlist at the sent or
+    // stored revision, the source playlist at the sent or stored
+    // revision, or no playlist for the source. The commit
+    // compares that state again, so an edit, deletion,
+    // replacement, or concurrent import landing meanwhile
+    // answers 409 instead of being overwritten. A named id sent
+    // with a revision needs no read to name its bound state.
+    let destination = if body.preview {
+        None
+    } else if let (Some(playlist_id), Some(revision)) = (&body.destination_playlist_id, body.destination_revision) {
+        Some(SpotifyDestination::Bound { playlist_id: playlist_id.clone(), revision, named: true })
+    } else {
+        let source_url = format!("https://open.spotify.com/{}/{}", reference.kind.as_str(), reference.id);
+        let destination_id = body.destination_playlist_id.as_deref();
+        let destination_revision = body.destination_revision;
+        match read_projection(&state, &access, |data| {
+            spotify_destination_snapshot(data, destination_id, destination_revision, &source_url)
+        })
+        .await
+        {
+            Ok(snapshot) => Some(snapshot),
+            Err(response) => return response,
         }
-        None => None,
     };
     let fetcher: Arc<dyn SpotifyEmbedFetcher> = match fetcher {
         Some(Extension(fetcher)) => fetcher,
@@ -2458,8 +2572,7 @@ async fn post_spotify_import(
             &name,
             &source_url,
             entries,
-            body.destination_playlist_id.as_deref(),
-            expected_revision,
+            destination.unwrap_or(SpotifyDestination::Create),
         )
         .await
         {
@@ -3011,21 +3124,32 @@ async fn report_play(
     // playback attempt when one is named, and every admitted
     // report spends from the per-minute budget. A dropped
     // submission answers recorded false and enqueues nothing,
-    // so its caller can refresh the evidence and retry without
-    // repeating a recorded play; a dropped now-playing note
-    // answers empty and registers no attempt. An invisible
-    // track skips admission so the handler below keeps its
-    // not-found answer.
+    // so its caller can refresh the evidence and retry. A retry
+    // naming an attempt whose play already landed answers
+    // recorded true and enqueues nothing, so a lost response
+    // cannot count or forward the play twice; a dropped
+    // now-playing note answers empty and registers no attempt.
+    // An invisible track skips admission so the handler below
+    // keeps its not-found answer.
     let visible = access.view.track_visible(id);
     let now = now_ms();
-    if visible
-        && !state.subsonic_users.admit_web_play_report(&access.key, id, submission, body.playback_id.as_deref(), now)
-    {
-        return if submission {
-            Json(MusicScrobbleResponseDto { recorded: false }).into_response()
-        } else {
-            Json(serde_json::json!({})).into_response()
-        };
+    let mut admission = WebPlayAdmission::Dropped;
+    if visible {
+        admission =
+            state.subsonic_users.admit_web_play_report(&access.key, id, submission, body.playback_id.as_deref(), now);
+        match admission {
+            WebPlayAdmission::AlreadyRecorded => {
+                return Json(MusicScrobbleResponseDto { recorded: true }).into_response();
+            }
+            WebPlayAdmission::Dropped => {
+                return if submission {
+                    Json(MusicScrobbleResponseDto { recorded: false }).into_response()
+                } else {
+                    Json(serde_json::json!({})).into_response()
+                };
+            }
+            WebPlayAdmission::Admitted => {}
+        }
     }
     // An admitted now-playing note registers or refreshes its
     // playback attempt, so a resume after a long pause evidences
@@ -3043,16 +3167,27 @@ async fn report_play(
         pairs.push(("time", time.as_str()));
     }
     let params = subsonic_params(&pairs);
-    let request = jwt_subsonic_request(state, &access, &api_user, params);
+    let request = jwt_subsonic_request(Arc::clone(&state), &access, &api_user, params);
     match ss_scrobble(request).await {
         Ok(_) => {
             if submission {
+                // Consume the claimed attempt only after its play
+                // landed, so a failed submission stays retryable
+                // and a landed one answers recorded on every retry.
+                if admission == WebPlayAdmission::Admitted {
+                    state.subsonic_users.confirm_web_playback_recorded(&access.key, id, body.playback_id.as_deref());
+                }
                 Json(MusicScrobbleResponseDto { recorded: true }).into_response()
             } else {
                 Json(MusicNowPlayingResponseDto { playback_id: attempt_id }).into_response()
             }
         }
-        Err(err) => subsonic_error_response(err),
+        Err(err) => {
+            if submission && admission == WebPlayAdmission::Admitted {
+                state.subsonic_users.release_web_playback_recording(&access.key, id, body.playback_id.as_deref());
+            }
+            subsonic_error_response(err)
+        }
     }
 }
 
@@ -4365,8 +4500,10 @@ mod tests {
 
     #[test]
     fn playlist_page_entry_drops_private_and_deleted_and_answers_the_current_record() {
+        let mut song = test_track("Song", "Artist", "Album");
+        song.duration_secs = Some(42);
         let index = Arc::new(MusicIndex::build(
-            &[entry("/lib/Artist/Album/01 - Song.mp3", test_track("Song", "Artist", "Album"))],
+            &[entry("/lib/Artist/Album/01 - Song.mp3", song)],
             &[MusicScanDir {
                 path: "/lib".to_string(),
                 name: String::new(),
@@ -4375,7 +4512,13 @@ mod tests {
             }],
             "The",
         ));
-        let view = MusicView::build(Arc::clone(&index), Arc::new(TargetMusicSet::new(["tr-1".to_string()])));
+        // The build generates the track id from the path, so read
+        // it from the index: the summary below must walk the one
+        // visible entry instead of answering zero for a wrong id.
+        let track_id = index.tracks()[0].id.to_string();
+        assert!(track_id.starts_with("tr-") && track_id.len() > 3, "generated track id: {track_id}");
+        let view = MusicView::build(Arc::clone(&index), Arc::new(TargetMusicSet::new([track_id.clone()])));
+        let hidden_view = MusicView::build(Arc::clone(&index), Arc::new(TargetMusicSet::new(Vec::<String>::new())));
         let header = crate::api::model::PlaylistHeaderInfo {
             id: "pl-1".to_string(),
             name: "One".to_string(),
@@ -4395,7 +4538,7 @@ mod tests {
             public,
             created_ms: 1,
             changed_ms: 2,
-            entries: vec!["tr-1".to_string()],
+            entries: vec![track_id.clone()],
             source_url: None,
             order: 0,
             revision,
@@ -4403,25 +4546,104 @@ mod tests {
         let empty = |view: &MusicView, own: bool| playlist_page_entry(view, &UserStateData::default(), &header, own);
         assert_eq!(empty(&view, false), None, "a deleted playlist drops out for another owner");
         assert_eq!(empty(&view, true), None, "a deleted playlist drops out for its owner");
-        let entry_of = |data: &UserStateData, own: bool| {
-            playlist_page_entry(&view, data, &header, own)
+        let entry_of = |view: &MusicView, data: &UserStateData, own: bool| {
+            playlist_page_entry(view, data, &header, own)
                 .map(|(current, summary)| (current.id, current.revision, summary))
         };
         assert_eq!(
-            entry_of(&data_with(playlist(false, 3)), false),
+            entry_of(&view, &data_with(playlist(false, 3)), false),
             None,
             "a private playlist drops out for another owner"
         );
         assert_eq!(
-            entry_of(&data_with(playlist(false, 3)), true),
-            Some(("pl-1".to_string(), 3, (0, 0, None))),
-            "the owner keeps its private playlist with the current header"
+            entry_of(&view, &data_with(playlist(false, 3)), true),
+            Some(("pl-1".to_string(), 3, (1, 42, None))),
+            "the owner keeps its private playlist, summarizing the visible entry"
         );
         assert_eq!(
-            entry_of(&data_with(playlist(true, 4)), false),
-            Some(("pl-1".to_string(), 4, (0, 0, None))),
+            entry_of(&hidden_view, &data_with(playlist(false, 3)), true),
+            Some(("pl-1".to_string(), 3, (0, 0, None))),
+            "an invisible entry contributes no count or duration"
+        );
+        assert_eq!(
+            entry_of(&view, &data_with(playlist(true, 4)), false),
+            Some(("pl-1".to_string(), 4, (1, 42, None))),
             "a moved public playlist answers its current revision"
         );
+    }
+
+    #[test]
+    fn playlist_page_derives_total_and_slice_from_eligible_headers() {
+        let playlist = |id: &str, public: bool| PlaylistData {
+            id: id.to_string(),
+            name: id.to_string(),
+            comment: None,
+            public,
+            created_ms: 1,
+            changed_ms: 1,
+            entries: Vec::new(),
+            source_url: None,
+            order: 0,
+            revision: 1,
+        };
+        let data = UserStateData {
+            playlists: vec![playlist("pl-1", true), playlist("pl-2", false), playlist("pl-3", true)],
+            ..UserStateData::default()
+        };
+        let wanted: HashSet<String> =
+            ["pl-1", "pl-2", "pl-3", "pl-4"].iter().map(std::string::ToString::to_string).collect();
+        assert_eq!(
+            eligible_playlist_ids(&data, &wanted, false),
+            HashSet::from(["pl-1".to_string(), "pl-3".to_string()]),
+            "another owner loses the private and the deleted playlist"
+        );
+        assert_eq!(
+            eligible_playlist_ids(&data, &wanted, true),
+            HashSet::from(["pl-1".to_string(), "pl-2".to_string(), "pl-3".to_string()]),
+            "the owner keeps its private playlist"
+        );
+        let header = |id: &str| {
+            (
+                "alice".to_string(),
+                crate::api::model::PlaylistHeaderInfo {
+                    id: id.to_string(),
+                    name: id.to_string(),
+                    comment: None,
+                    public: true,
+                    created_ms: 1,
+                    changed_ms: 1,
+                    source_url: None,
+                    revision: 1,
+                },
+                None,
+            )
+        };
+        let ids_of =
+            |page: Vec<PlaylistListingEntry>| page.into_iter().map(|(_, listed, _)| listed.id).collect::<Vec<_>>();
+        let eligible = [true, false, true, false];
+        let (total, page) = playlist_page_from_eligible(
+            vec![header("pl-1"), header("pl-2"), header("pl-3"), header("pl-4")],
+            &eligible,
+            0,
+            1,
+        );
+        assert_eq!(total, 2);
+        assert_eq!(ids_of(page), vec!["pl-1".to_string()]);
+        let (total, page) = playlist_page_from_eligible(
+            vec![header("pl-1"), header("pl-2"), header("pl-3"), header("pl-4")],
+            &eligible,
+            1,
+            1,
+        );
+        assert_eq!(total, 2);
+        assert_eq!(ids_of(page), vec!["pl-3".to_string()], "the second page holds the next eligible playlist");
+        let (total, page) = playlist_page_from_eligible(
+            vec![header("pl-1"), header("pl-2"), header("pl-3"), header("pl-4")],
+            &eligible,
+            2,
+            1,
+        );
+        assert_eq!((total, ids_of(page)), (2, Vec::<String>::new()));
     }
 
     #[test]
@@ -6283,6 +6505,79 @@ mod tests {
         }
     }
 
+    /// One playlist mutation committed while an import fetch runs.
+    enum FetchMutation {
+        CreateForSource { playlist_id: String, entries: Vec<String> },
+        ReplaceWithSuccessor { old_id: String, new_id: String, entries: Vec<String> },
+        Delete { playlist_id: String },
+    }
+
+    /// Fetcher double applying one armed mutation during the fetch,
+    /// so tests can change the destination between the snapshot
+    /// before fetching and the save after it.
+    struct MutatingEmbedFetcher {
+        state: Arc<AppState>,
+        page: std::sync::Mutex<String>,
+        mutation: std::sync::Mutex<Option<FetchMutation>>,
+    }
+
+    impl MutatingEmbedFetcher {
+        fn new(state: Arc<AppState>, page: String) -> Self {
+            Self { state, page: std::sync::Mutex::new(page), mutation: std::sync::Mutex::new(None) }
+        }
+
+        fn arm(&self, mutation: FetchMutation) { *self.mutation.lock().expect("mutation lock") = Some(mutation); }
+
+        fn source_playlist(id: &str, entries: Vec<String>) -> PlaylistData {
+            PlaylistData {
+                id: id.to_string(),
+                name: "Concurrent".to_string(),
+                comment: None,
+                public: false,
+                created_ms: 1,
+                changed_ms: 1,
+                entries,
+                source_url: Some(IMPORT_PLAYLIST_SOURCE.to_string()),
+                order: 99,
+                revision: 1,
+            }
+        }
+    }
+
+    impl SpotifyEmbedFetcher for MutatingEmbedFetcher {
+        fn fetch_embed(
+            &self,
+            _url: &str,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<String, EmbedFetchError>> + Send + '_>> {
+            let state = Arc::clone(&self.state);
+            let page = self.page.lock().expect("page lock").clone();
+            let mutation = self.mutation.lock().expect("mutation lock").take();
+            Box::pin(async move {
+                if let Some(mutation) = mutation {
+                    let _ = state
+                        .subsonic_users
+                        .update("music:alice-id", move |data| {
+                            match mutation {
+                                FetchMutation::CreateForSource { playlist_id, entries } => {
+                                    data.upsert_playlist(Self::source_playlist(&playlist_id, entries));
+                                }
+                                FetchMutation::ReplaceWithSuccessor { old_id, new_id, entries } => {
+                                    data.playlists.retain(|playlist| playlist.id != old_id);
+                                    data.upsert_playlist(Self::source_playlist(&new_id, entries));
+                                }
+                                FetchMutation::Delete { playlist_id } => {
+                                    data.playlists.retain(|playlist| playlist.id != playlist_id);
+                                }
+                            }
+                            Ok(())
+                        })
+                        .await;
+                }
+                Ok(page)
+            })
+        }
+    }
+
     fn import_router_with_fetcher(state: &Arc<AppState>, fetcher: Arc<dyn SpotifyEmbedFetcher>) -> axum::Router {
         crate::api::endpoints::me_player_api::me_player_api_register("")
             .layer(axum::extract::Extension(fetcher))
@@ -6906,6 +7201,164 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn spotify_source_save_answers_superseded_when_a_playlist_appears_during_fetch() {
+        let env = setup_env().await;
+        let ids = &env.ids;
+        let baseline = alice_playlists(&env).await.len();
+        let fetcher = Arc::new(MutatingEmbedFetcher::new(
+            Arc::clone(&env.state),
+            spotify_page("Second Page", "playlist", &[("Middle Song", "Solo", 90_000)]),
+        ));
+        fetcher.arm(FetchMutation::CreateForSource {
+            playlist_id: "pl-concurrent".to_string(),
+            entries: vec![ids.zulu.clone()],
+        });
+        let fetcher: Arc<dyn SpotifyEmbedFetcher> = fetcher;
+        let (status, _, body) = import_call_with_fetcher(
+            &env.state,
+            fetcher,
+            &env.alice,
+            serde_json::json!({ "link": IMPORT_PLAYLIST_LINK, "preview": false }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(body, serde_json::json!({ "error": "playlist_superseded" }));
+        let stored = alice_playlists(&env).await;
+        assert_eq!(stored.len(), baseline + 1, "only the concurrent playlist was added");
+        let concurrent = stored.iter().find(|playlist| playlist.id == "pl-concurrent").expect("concurrent stored");
+        assert_eq!(concurrent.entries, vec![ids.zulu.clone()], "the concurrent playlist stays intact");
+        assert_eq!(concurrent.revision, 1);
+    }
+
+    #[tokio::test]
+    async fn spotify_source_save_answers_superseded_when_the_destination_is_replaced_during_fetch() {
+        let env = setup_env().await;
+        let ids = &env.ids;
+        let baseline = alice_playlists(&env).await.len();
+        let fake = Arc::new(FakeEmbedFetcher::new(Ok(spotify_page(
+            "First Page",
+            "playlist",
+            &[("Abbey One", "Alpha Artist", 100_000)],
+        ))));
+        let (status, _, body) = import_call(
+            &env.state,
+            &fake,
+            &env.alice,
+            serde_json::json!({ "link": IMPORT_PLAYLIST_LINK, "preview": false }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let playlist_id = body["playlist_id"].as_str().expect("saved playlist id").to_string();
+
+        let fetcher = Arc::new(MutatingEmbedFetcher::new(
+            Arc::clone(&env.state),
+            spotify_page("Second Page", "playlist", &[("Middle Song", "Solo", 90_000)]),
+        ));
+        fetcher.arm(FetchMutation::ReplaceWithSuccessor {
+            old_id: playlist_id.clone(),
+            new_id: "pl-successor".to_string(),
+            entries: vec![ids.zulu.clone()],
+        });
+        env.state.auth.spotify_import_limiter.clear_for_test("music:alice-id");
+        let fetcher: Arc<dyn SpotifyEmbedFetcher> = fetcher;
+        let (status, _, body) = import_call_with_fetcher(
+            &env.state,
+            fetcher,
+            &env.alice,
+            serde_json::json!({ "link": IMPORT_PLAYLIST_LINK, "preview": false }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(body, serde_json::json!({ "error": "playlist_superseded" }));
+        let stored = alice_playlists(&env).await;
+        assert_eq!(stored.len(), baseline + 1, "the seeded playlists plus the successor");
+        let successor = stored.iter().find(|playlist| playlist.id == "pl-successor").expect("successor stored");
+        assert_eq!(successor.entries, vec![ids.zulu.clone()], "the successor entries stay intact");
+        assert_eq!(successor.revision, 1);
+        assert!(stored.iter().all(|playlist| playlist.id != playlist_id), "the replaced destination stays deleted");
+    }
+
+    #[tokio::test]
+    async fn spotify_source_save_answers_superseded_when_the_destination_is_deleted_during_fetch() {
+        let env = setup_env().await;
+        let baseline = alice_playlists(&env).await.len();
+        let fake = Arc::new(FakeEmbedFetcher::new(Ok(spotify_page(
+            "First Page",
+            "playlist",
+            &[("Abbey One", "Alpha Artist", 100_000)],
+        ))));
+        let (status, _, body) = import_call(
+            &env.state,
+            &fake,
+            &env.alice,
+            serde_json::json!({ "link": IMPORT_PLAYLIST_LINK, "preview": false }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let playlist_id = body["playlist_id"].as_str().expect("saved playlist id").to_string();
+
+        let fetcher = Arc::new(MutatingEmbedFetcher::new(
+            Arc::clone(&env.state),
+            spotify_page("Second Page", "playlist", &[("Middle Song", "Solo", 90_000)]),
+        ));
+        fetcher.arm(FetchMutation::Delete { playlist_id });
+        env.state.auth.spotify_import_limiter.clear_for_test("music:alice-id");
+        let fetcher: Arc<dyn SpotifyEmbedFetcher> = fetcher;
+        let (status, _, body) = import_call_with_fetcher(
+            &env.state,
+            fetcher,
+            &env.alice,
+            serde_json::json!({ "link": IMPORT_PLAYLIST_LINK, "preview": false }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(body, serde_json::json!({ "error": "playlist_superseded" }));
+        assert_eq!(alice_playlists(&env).await.len(), baseline, "the deleted destination is not recreated");
+    }
+
+    #[tokio::test]
+    async fn spotify_named_save_answers_superseded_when_the_destination_is_deleted_during_fetch() {
+        let env = setup_env().await;
+        let baseline = alice_playlists(&env).await.len();
+        let fake = Arc::new(FakeEmbedFetcher::new(Ok(spotify_page(
+            "First Page",
+            "playlist",
+            &[("Abbey One", "Alpha Artist", 100_000)],
+        ))));
+        let (status, _, body) = import_call(
+            &env.state,
+            &fake,
+            &env.alice,
+            serde_json::json!({ "link": IMPORT_PLAYLIST_LINK, "preview": false }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let playlist_id = body["playlist_id"].as_str().expect("saved playlist id").to_string();
+
+        let fetcher = Arc::new(MutatingEmbedFetcher::new(
+            Arc::clone(&env.state),
+            spotify_page("Second Page", "playlist", &[("Middle Song", "Solo", 90_000)]),
+        ));
+        fetcher.arm(FetchMutation::Delete { playlist_id: playlist_id.clone() });
+        env.state.auth.spotify_import_limiter.clear_for_test("music:alice-id");
+        let fetcher: Arc<dyn SpotifyEmbedFetcher> = fetcher;
+        let (status, _, body) = import_call_with_fetcher(
+            &env.state,
+            fetcher,
+            &env.alice,
+            serde_json::json!({
+                "link": IMPORT_PLAYLIST_LINK,
+                "preview": false,
+                "destination_playlist_id": playlist_id,
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(body, serde_json::json!({ "error": "playlist_superseded" }));
+        assert_eq!(alice_playlists(&env).await.len(), baseline, "the deleted destination is not recreated");
+    }
+
+    #[tokio::test]
     async fn spotify_import_album_creates_a_playlist() {
         let env = setup_env().await;
         let fake = Arc::new(FakeEmbedFetcher::new(Ok(spotify_page(
@@ -7041,9 +7494,15 @@ mod tests {
         let entries = vec![ids.zulu.clone()];
 
         // An unknown destination answers 409, never the unused name.
-        let result =
-            save_spotify_playlist(&env.state, &access, &long_name, source_url, entries.clone(), Some("pl-nope"), None)
-                .await;
+        let result = save_spotify_playlist(
+            &env.state,
+            &access,
+            &long_name,
+            source_url,
+            entries.clone(),
+            SpotifyDestination::NamedAbsent { playlist_id: "pl-nope".to_string() },
+        )
+        .await;
         let response = result.expect_err("unknown destination is rejected");
         assert_eq!(response.status(), StatusCode::CONFLICT);
         let bytes = to_bytes(response.into_body(), 100_000).await.expect("error body reads");
@@ -7051,10 +7510,16 @@ mod tests {
         assert_eq!(body, serde_json::json!({ "error": "import_destination_mismatch" }));
 
         // A matching destination saves without a name check.
-        let saved_id =
-            save_spotify_playlist(&env.state, &access, &long_name, source_url, entries.clone(), Some("pl-dest"), None)
-                .await
-                .expect("bound save keeps the destination");
+        let saved_id = save_spotify_playlist(
+            &env.state,
+            &access,
+            &long_name,
+            source_url,
+            entries.clone(),
+            SpotifyDestination::Bound { playlist_id: "pl-dest".to_string(), revision: 0, named: true },
+        )
+        .await
+        .expect("bound save keeps the destination");
         assert_eq!(saved_id, "pl-dest", "the bound save keeps the destination");
         let snapshot = env.state.subsonic_users.snapshot("music:alice-id").await.expect("snapshot");
         let saved = snapshot.playlists.iter().find(|playlist| playlist.id == saved_id).expect("saved playlist");
@@ -7068,8 +7533,7 @@ mod tests {
             &long_name,
             "https://open.spotify.com/playlist/new1",
             entries.clone(),
-            None,
-            None,
+            SpotifyDestination::Create,
         )
         .await;
         let response = result.expect_err("creation checks its name");
@@ -8472,6 +8936,89 @@ mod tests {
             recent_before + 1,
             "a submission naming another tab attempt counts nothing"
         );
+    }
+
+    /// Records every forwarded scrobble event, so tests can count
+    /// the provider reports one Web submission enqueues.
+    struct RecordingScrobbleHook {
+        events: Arc<std::sync::Mutex<Vec<crate::api::model::ScrobbleEvent>>>,
+    }
+
+    impl crate::api::model::ScrobbleHook for RecordingScrobbleHook {
+        fn on_scrobble(&self, event: &crate::api::model::ScrobbleEvent) {
+            self.events.lock().expect("hook lock").push(event.clone());
+        }
+    }
+
+    #[tokio::test]
+    async fn web_scrobble_retry_with_the_same_playback_id_records_once() {
+        let env = setup_env().await;
+        let ids = &env.ids;
+        let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+        env.state
+            .subsonic_users
+            .set_scrobble_hook(Some(Arc::new(RecordingScrobbleHook { events: Arc::clone(&events) })));
+        let before = env.state.subsonic_users.snapshot("music:alice-id").await.expect("snapshot");
+        let recent_before = before.recent_plays.len();
+        let alpha_before = before.plays.get(&ids.alpha).map_or(0, |stat| stat.count);
+
+        let (status, body) = call_jwt(
+            &env.state,
+            &env.alice,
+            "POST",
+            &format!("/api/v1/me/music/now-playing/{}", ids.alpha),
+            Some(serde_json::json!({ "playback_id": "retry-1" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["playback_id"], "retry-1");
+
+        let (status, body) = call_jwt(
+            &env.state,
+            &env.alice,
+            "POST",
+            &format!("/api/v1/me/music/scrobble/{}", ids.alpha),
+            Some(serde_json::json!({ "time_ms": 9000, "playback_id": "retry-1" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, serde_json::json!({ "recorded": true }), "the first submission records");
+
+        // A retry after a lost response names the same attempt: it
+        // answers recorded true again without counting or
+        // forwarding a second play.
+        let (status, body) = call_jwt(
+            &env.state,
+            &env.alice,
+            "POST",
+            &format!("/api/v1/me/music/scrobble/{}", ids.alpha),
+            Some(serde_json::json!({ "time_ms": 9100, "playback_id": "retry-1" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, serde_json::json!({ "recorded": true }), "the retry answers recorded true");
+
+        let (status, body) = call_jwt(
+            &env.state,
+            &env.alice,
+            "POST",
+            &format!("/api/v1/me/music/scrobble/{}", ids.zulu),
+            Some(serde_json::json!({ "time_ms": 9200, "playback_id": "retry-1" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, serde_json::json!({ "recorded": false }), "the consumed attempt binds to its track");
+
+        let after = env.state.subsonic_users.snapshot("music:alice-id").await.expect("snapshot");
+        assert_eq!(after.recent_plays.len(), recent_before + 1, "two submissions count one play");
+        assert_eq!(after.plays.get(&ids.alpha).map_or(0, |stat| stat.count), alpha_before + 1);
+        // The now-playing note also forwards once (submission
+        // false); the submission forwards must number exactly one.
+        let recorded = events.lock().expect("hook lock").clone();
+        let submissions: Vec<_> = recorded.iter().filter(|event| event.submission).collect();
+        assert_eq!(submissions.len(), 1, "the retry enqueues no second provider report: {recorded:?}");
+        assert_eq!(submissions[0].track_id, ids.alpha);
+        assert_eq!(submissions[0].played_at_ms, 9000);
     }
 
     #[tokio::test]

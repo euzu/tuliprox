@@ -2,10 +2,10 @@ use super::{
     cards::{AlbumCard, ArtistCard, CoverImage, GenreCard, ShelfHeading, SkeletonCards, SkeletonRows},
     menus::{reconcile_star_overrides_at, use_star_overrides, TextInputDialog},
     model::{
-        album_sort_label_key, append_page, format_duration_secs, page_change_action, page_count, page_offset,
-        page_restarts_exhausted, paged_window, playlist_list_page_action, queue_from_offset, song_sort_state,
-        LoadedPageKey, PageChangeAction, PageWindow, PlaylistListPageAction, SearchGuard, ALBUM_SORTS,
-        LIBRARY_PAGE_LIMIT,
+        album_sort_label_key, append_page, failed_restart_retry_offset, format_duration_secs, page_change_action,
+        page_count, page_offset, page_restarts_exhausted, paged_window, paging_blocked_by_failed_restart,
+        playlist_list_page_action, queue_from_offset, song_sort_state, LoadedPageKey, PageChangeAction, PageWindow,
+        PlaylistListPageAction, SearchGuard, ALBUM_SORTS, LIBRARY_PAGE_LIMIT,
     },
     music_tab::MusicPageProps,
     spotify_import::SpotifyImportDialog,
@@ -851,6 +851,9 @@ pub fn PlaylistsPage(props: &PlaylistsPageProps) -> Html {
     let window = use_state(PageWindow::new);
     let loading = use_state(|| false);
     let failed = use_state(|| false);
+    // An offset-zero restart recovery failed: automatic paging
+    // waits until the retry refreshes the list from zero.
+    let restart_failed = use_state(|| false);
     let creating = use_state(|| false);
     let importing = use_state(|| false);
     let retry = use_state(|| 0u32);
@@ -865,6 +868,7 @@ pub fn PlaylistsPage(props: &PlaylistsPageProps) -> Html {
         let window = window.clone();
         let loading = loading.clone();
         let failed = failed.clone();
+        let restart_failed = restart_failed.clone();
         let generation = generation.clone();
         Rc::new(move |offset: usize| {
             let gen = generation.borrow_mut().begin();
@@ -874,6 +878,7 @@ pub fn PlaylistsPage(props: &PlaylistsPageProps) -> Html {
             let window = window.clone();
             let loading = loading.clone();
             let failed = failed.clone();
+            let restart_failed = restart_failed.clone();
             let generation = generation.clone();
             spawn_local(async move {
                 // A total that moved between pages shifted the
@@ -894,6 +899,7 @@ pub fn PlaylistsPage(props: &PlaylistsPageProps) -> Html {
                         if action == PlaylistListPageAction::Restart {
                             if page_restarts_exhausted(restarts_used) {
                                 failed.set(true);
+                                restart_failed.set(true);
                                 break;
                             }
                             restarts_used += 1;
@@ -913,10 +919,18 @@ pub fn PlaylistsPage(props: &PlaylistsPageProps) -> Html {
                         let next_window = paged_window(&window, count, page.total, fetch_offset);
                         window.set(next_window);
                         failed.set(false);
+                        restart_failed.set(false);
                         break;
                     }
                     if fetch_offset == 0 {
                         failed.set(true);
+                        if restarts_used > 0 {
+                            // The offset-zero recovery itself
+                            // failed: Retry must refresh from
+                            // zero instead of appending past the
+                            // stale prefix at the loaded offset.
+                            restart_failed.set(true);
+                        }
                     }
                     break;
                 }
@@ -931,12 +945,14 @@ pub fn PlaylistsPage(props: &PlaylistsPageProps) -> Html {
         let window = window.clone();
         let loading = loading.clone();
         let failed = failed.clone();
+        let restart_failed = restart_failed.clone();
         let generation = generation.clone();
         use_effect_with(*retry, move |_| {
             generation.borrow_mut().invalidate();
             playlists.set(Rc::new(Vec::new()));
             window.set(PageWindow::new());
             failed.set(false);
+            restart_failed.set(false);
             loading.set(false);
             load_page(0);
             || ()
@@ -947,8 +963,9 @@ pub fn PlaylistsPage(props: &PlaylistsPageProps) -> Html {
         let load_page = load_page.clone();
         let window = window.clone();
         let loading = loading.clone();
+        let restart_failed = restart_failed.clone();
         Rc::new(move || {
-            if window.can_load(*loading) {
+            if !paging_blocked_by_failed_restart(*restart_failed) && window.can_load(*loading) {
                 load_page(window.next_offset());
             }
         })
@@ -964,21 +981,32 @@ pub fn PlaylistsPage(props: &PlaylistsPageProps) -> Html {
         Callback::from(move |_: String| load_next())
     };
 
+    // Retry after a failed restart refreshes from offset zero
+    // instead of appending to the stale prefix; any other failed
+    // page retries at the loaded length.
     let on_retry = {
-        let load_next = load_next.clone();
+        let load_page = load_page.clone();
+        let window = window.clone();
         let failed = failed.clone();
+        let restart_failed = restart_failed.clone();
         Callback::from(move |()| {
+            let offset = failed_restart_retry_offset(*restart_failed, window.next_offset());
+            restart_failed.set(false);
             failed.set(false);
-            load_next();
+            load_page(offset);
         })
     };
 
     let on_retry_clicked = {
-        let load_next = load_next.clone();
+        let load_page = load_page.clone();
+        let window = window.clone();
         let failed = failed.clone();
+        let restart_failed = restart_failed.clone();
         Callback::from(move |_: String| {
+            let offset = failed_restart_retry_offset(*restart_failed, window.next_offset());
+            restart_failed.set(false);
             failed.set(false);
-            load_next();
+            load_page(offset);
         })
     };
 

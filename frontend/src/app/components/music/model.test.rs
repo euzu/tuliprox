@@ -879,6 +879,15 @@ fn a_list_page_restarts_when_the_total_changes_between_pages() {
 }
 
 #[test]
+fn a_failed_list_restart_retries_from_zero_and_blocks_paging_until_it_succeeds() {
+    assert_eq!(failed_restart_retry_offset(true, 100), 0, "a failed offset-zero recovery retries from zero");
+    assert_eq!(failed_restart_retry_offset(false, 100), 100, "an ordinary failed page retries at the loaded length");
+    assert_eq!(failed_restart_retry_offset(false, 0), 0);
+    assert!(paging_blocked_by_failed_restart(true), "automatic paging waits behind the failed restart");
+    assert!(!paging_blocked_by_failed_restart(false), "ordinary paging is not blocked");
+}
+
+#[test]
 fn a_top_tracks_page_restarts_when_the_ranking_shifted() {
     let held = vec![track("t-1"), track("t-2")];
     let shifted = vec![track("t-2"), track("t-3")];

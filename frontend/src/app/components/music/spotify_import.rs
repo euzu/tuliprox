@@ -188,6 +188,19 @@ pub fn import_save_link(preview_link: Option<&str>, current_link: &str) -> Optio
     preview_link.filter(|link| *link == current_link.trim()).map(str::to_string)
 }
 
+/// The revision a save sends for its destination: the one the
+/// preview bound when it fetched, so a playlist edit landing
+/// while the dialog was open answers 409 `playlist_superseded`
+/// instead of being overwritten by the refreshed revision. The
+/// outer option is the binding itself; without a preview the
+/// live revision applies.
+pub fn import_save_destination_revision(bound: Option<Option<u64>>, live: Option<u64>) -> Option<u64> {
+    match bound {
+        Some(revision) => revision,
+        None => live,
+    }
+}
+
 /// The meter values of a preview result: the found count against
 /// the total, with the total lifted to one so an empty source
 /// still renders a zero meter.
@@ -228,6 +241,9 @@ pub fn SpotifyImportDialog(props: &SpotifyImportDialogProps) -> Html {
     let busy = use_state(|| false);
     let preview = use_state(|| None::<Rc<MusicSpotifyImportResponseDto>>);
     let preview_link = use_state(|| None::<String>);
+    // The destination revision the preview bound when it
+    // fetched; the outer option is the binding itself.
+    let preview_revision = use_state(|| None::<Option<u64>>);
     let error = use_state(|| None::<MusicImportError>);
     let countdown = use_state(|| 0u64);
     let hide_name = props.hide_name;
@@ -265,6 +281,7 @@ pub fn SpotifyImportDialog(props: &SpotifyImportDialogProps) -> Html {
         let busy = busy.clone();
         let preview = preview.clone();
         let preview_link = preview_link.clone();
+        let preview_revision = preview_revision.clone();
         let error = error.clone();
         let countdown = countdown.clone();
         let on_saved = props.on_saved.clone();
@@ -299,6 +316,7 @@ pub fn SpotifyImportDialog(props: &SpotifyImportDialogProps) -> Html {
             if !save {
                 preview.set(None);
                 preview_link.set(None);
+                preview_revision.set(None);
             }
             let service = service.clone();
             let toastr = toastr.clone();
@@ -306,13 +324,23 @@ pub fn SpotifyImportDialog(props: &SpotifyImportDialogProps) -> Html {
             let busy = busy.clone();
             let preview = preview.clone();
             let preview_link = preview_link.clone();
+            let preview_revision = preview_revision.clone();
             let error = error.clone();
             let countdown = countdown.clone();
             let on_saved = on_saved.clone();
             let close = close.clone();
             let destination_playlist_id = destination_playlist_id.clone();
             let previewed_link = link_text.clone();
-            let request_revision = destination_revision;
+            // A save sends the revision its preview bound, never
+            // the live prop: paging may have refreshed the
+            // playlist while the dialog stayed open, and the
+            // refreshed revision must not overwrite the edit it
+            // followed. A preview binds the live revision now.
+            let request_revision = if save {
+                import_save_destination_revision(*preview_revision, destination_revision)
+            } else {
+                destination_revision
+            };
             spawn_local(async move {
                 let body = MusicSpotifyImportRequestDto {
                     link: link_text,
@@ -347,6 +375,7 @@ pub fn SpotifyImportDialog(props: &SpotifyImportDialogProps) -> Html {
                             }
                         } else {
                             preview_link.set(Some(previewed_link));
+                            preview_revision.set(Some(request_revision));
                             preview.set(Some(Rc::new(result)));
                         }
                     }
@@ -355,6 +384,7 @@ pub fn SpotifyImportDialog(props: &SpotifyImportDialogProps) -> Html {
                         if !save {
                             preview.set(None);
                             preview_link.set(None);
+                            preview_revision.set(None);
                         }
                         if let MusicImportError::Api { code, retry_after_secs } = &err {
                             if code == "rate_limited" {
@@ -393,12 +423,14 @@ pub fn SpotifyImportDialog(props: &SpotifyImportDialogProps) -> Html {
         let error = error.clone();
         let preview = preview.clone();
         let preview_link = preview_link.clone();
+        let preview_revision = preview_revision.clone();
         Callback::from(move |value: String| {
             // Editing the link unbinds the preview: its results
             // belong to the old source, so they clear at once.
             if import_preview_stale((*preview_link).as_deref(), &value) {
                 preview.set(None);
                 preview_link.set(None);
+                preview_revision.set(None);
             }
             link.set(value);
             error.set(None);
@@ -747,6 +779,27 @@ mod tests {
         );
         assert_eq!(import_save_link(Some(link_a.as_str()), &link_a), Some(link_a.clone()));
         assert_eq!(import_save_link(None, &link_a), None);
+    }
+
+    #[test]
+    fn a_save_sends_the_revision_its_preview_was_bound_to() {
+        // The preview captured revision 7; paging refreshed the
+        // playlist to revision 9 while the dialog stayed open.
+        // Save must send 7 so the server rejects it instead of
+        // overwriting the manual edit that produced revision 9.
+        assert_eq!(import_save_destination_revision(Some(Some(7)), Some(9)), Some(7));
+        assert_eq!(import_save_destination_revision(Some(Some(7)), Some(7)), Some(7));
+        assert_eq!(
+            import_save_destination_revision(Some(None), Some(9)),
+            None,
+            "a preview bound to no revision sends none"
+        );
+        assert_eq!(
+            import_save_destination_revision(None, Some(9)),
+            Some(9),
+            "without a preview binding the live revision applies"
+        );
+        assert_eq!(import_save_destination_revision(None, None), None);
     }
 
     #[test]

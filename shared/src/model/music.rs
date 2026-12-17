@@ -502,11 +502,13 @@ pub struct MusicNowPlayingResponseDto {
 /// the caller's own playlists and carries the submitted source.
 /// `destination_revision` is that playlist's revision read before
 /// fetching: when sent, the save replaces its entries only while
-/// the stored revision still matches, otherwise it answers 409
-/// `playlist_superseded` and stores nothing. When omitted on a
-/// save, the server snapshots that revision itself before
-/// fetching, so an edit landing meanwhile still answers the same
-/// 409 instead of being overwritten.
+/// the same playlist still carries that revision, otherwise it
+/// answers 409 `playlist_superseded` and stores nothing. When
+/// omitted on a save, the server snapshots the destination
+/// state (the playlist id at its revision, or no playlist for
+/// the source) itself before fetching and binds the commit to
+/// it, so an edit, deletion, replacement, or concurrent import
+/// landing meanwhile still answers the same 409.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct MusicSpotifyImportRequestDto {
     #[serde(default)]

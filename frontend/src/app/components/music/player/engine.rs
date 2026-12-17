@@ -21,7 +21,7 @@ use shared::model::{
 };
 use std::{
     cell::RefCell,
-    collections::VecDeque,
+    collections::{HashMap, VecDeque},
     rc::{Rc, Weak},
 };
 use wasm_bindgen::{closure::Closure, JsCast, JsValue};
@@ -567,7 +567,9 @@ fn merge_outcome_action(merged: bool, page_revision: u64, known_revision: Option
 /// Whether unacknowledged local ops exist right now: the sender
 /// in flight, its pending queue, or edits the queue still holds.
 fn read_ops_pending(state: &EngineState) -> bool {
-    state.ops_in_flight || !state.ops_pending.is_empty() || state.queue.has_pending_edits()
+    state.queue_write_in_flight == Some(QueueWriteKind::Ops)
+        || !state.ops_pending.is_empty()
+        || state.queue.has_pending_edits()
 }
 
 /// Whether an acknowledged source play refetch loads its
@@ -627,10 +629,213 @@ async fn fetch_queue_page(
 /// confirmed, kept retryable after the player advanced past
 /// its track: later ticks drive it until it records or its
 /// bounded submission budget runs out.
-struct PendingScrobbleRetry {
+/// Deadline of one scrobble request, body read included: a
+/// stalled registration or submission settles as unknown and
+/// releases the driver instead of blocking later attempts.
+pub const SCROBBLE_REQUEST_TIMEOUT_MS: u32 = 10_000;
+/// Delay before a kept scrobble retry drives again.
+pub const SCROBBLE_RETRY_DELAY_MS: i64 = 1_000;
+/// Most playback attempts the client retains at once. The map
+/// evicts the oldest terminal attempt first when full.
+pub const MAX_SCROBBLE_ATTEMPTS: usize = 16;
+
+/// Whether the single queue writer may send now: only one write
+/// runs at a time in either direction, and a current-writing
+/// batch additionally needs the acknowledged position version.
+fn queue_write_may_send(writer_busy: bool, writes_current: bool, position_version_known: bool) -> bool {
+    !writer_busy && (!writes_current || position_version_known)
+}
+
+/// Whether the queue writer starts a version read itself: the
+/// version is unknown and no other reader (window read, restore
+/// read, or an armed retry) is already on its way.
+fn queue_writer_read_needed(
+    position_version_known: bool,
+    read_in_flight: bool,
+    restore_in_flight: bool,
+    retry_armed: bool,
+) -> bool {
+    !position_version_known && !read_in_flight && !restore_in_flight && !retry_armed
+}
+
+/// Runs one scrobble request under its deadline, body read
+/// included. A timeout answers like a failed request: the
+/// outcome is unknown, so the attempt stays retryable within
+/// its budget and the server deduplicates the playback id.
+async fn scrobble_call<T>(
+    future: impl std::future::Future<Output = Result<Option<T>, crate::error::Error>>,
+) -> Result<Option<T>, crate::error::Error> {
+    let call = future.fuse();
+    let deadline = TimeoutFuture::new(SCROBBLE_REQUEST_TIMEOUT_MS).fuse();
+    futures::pin_mut!(call);
+    futures::pin_mut!(deadline);
+    match futures::future::select(call, deadline).await {
+        Either::Left((result, _)) => result,
+        Either::Right(((), _)) => Err(crate::error::Error::RequestError),
+    }
+}
+
+/// The map key of one playback attempt. An attempt without a
+/// playback id shares the empty key of its single play start.
+fn scrobble_attempt_key(playback_id: Option<&str>) -> String { playback_id.unwrap_or_default().to_string() }
+
+/// One playback attempt the player heard long enough to report.
+#[derive(Debug, PartialEq, Eq)]
+struct DueScrobble {
+    key: String,
     track_id: String,
     playback_id: Option<String>,
     submissions_made: u8,
+}
+
+/// One qualifying play by playback id, with the budget it spent.
+/// A recorded attempt and a spent attempt stay terminal in the
+/// bounded map, so later ticks for the same playback can never
+/// start a fresh budget or a second sender.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct ScrobbleAttempt {
+    track_id: String,
+    playback_id: Option<String>,
+    submissions_made: u8,
+    qualifying: bool,
+    terminal: bool,
+    in_flight: bool,
+    retry_at_ms: Option<i64>,
+}
+
+/// The scrobble attempts of recent play starts, oldest first.
+/// Ticks and track ends only mark an attempt qualifying; the
+/// single driver sends, one attempt at a time.
+#[derive(Debug, Default)]
+struct ScrobbleAttempts {
+    by_key: HashMap<String, ScrobbleAttempt>,
+    order: VecDeque<String>,
+}
+
+impl ScrobbleAttempts {
+    fn new() -> Self { Self::default() }
+
+    #[cfg(test)]
+    fn len(&self) -> usize { self.by_key.len() }
+
+    /// Marks one playback qualifying. Returns false when the
+    /// attempt is already qualifying or terminal, so no caller
+    /// starts a second drive for it.
+    fn mark_qualifying(&mut self, track_id: &str, playback_id: Option<&str>) -> bool {
+        let key = scrobble_attempt_key(playback_id);
+        if let Some(attempt) = self.by_key.get_mut(&key) {
+            if attempt.terminal || attempt.qualifying {
+                return false;
+            }
+            attempt.qualifying = true;
+            return true;
+        }
+        self.evict_overflow();
+        self.order.push_back(key.clone());
+        self.by_key.insert(
+            key,
+            ScrobbleAttempt {
+                track_id: track_id.to_string(),
+                playback_id: playback_id.map(str::to_string),
+                submissions_made: 0,
+                qualifying: true,
+                terminal: false,
+                in_flight: false,
+                retry_at_ms: None,
+            },
+        );
+        true
+    }
+
+    /// Drops the oldest attempt while the map is full: terminal
+    /// attempts first, then the oldest not currently sending.
+    fn evict_overflow(&mut self) {
+        while self.by_key.len() >= MAX_SCROBBLE_ATTEMPTS {
+            let victim = self
+                .order
+                .iter()
+                .find(|key| self.by_key.get(*key).is_some_and(|attempt| attempt.terminal && !attempt.in_flight))
+                .or_else(|| {
+                    self.order.iter().find(|key| self.by_key.get(*key).is_some_and(|attempt| !attempt.in_flight))
+                })
+                .cloned();
+            let Some(victim) = victim else {
+                break;
+            };
+            self.by_key.remove(&victim);
+            self.order.retain(|key| key != &victim);
+        }
+    }
+
+    /// Takes the oldest due attempt for the single driver and
+    /// marks it in flight, so no second drive can take it.
+    fn take_due(&mut self, now_ms: i64) -> Option<DueScrobble> {
+        let key = self.order.iter().find(|key| {
+            self.by_key.get(*key).is_some_and(|attempt| {
+                attempt.qualifying
+                    && !attempt.terminal
+                    && !attempt.in_flight
+                    && scrobble_keeps_retry(attempt.submissions_made)
+                    && attempt.retry_at_ms.is_none_or(|retry_at| now_ms >= retry_at)
+            })
+        })?;
+        let attempt = self.by_key.get_mut(key)?;
+        attempt.in_flight = true;
+        Some(DueScrobble {
+            key: key.clone(),
+            track_id: attempt.track_id.clone(),
+            playback_id: attempt.playback_id.clone(),
+            submissions_made: attempt.submissions_made,
+        })
+    }
+
+    /// Settles one drive of one attempt with the budget it now
+    /// carries. A recorded or spent attempt turns terminal; a
+    /// kept retry waits out its delay before it is due again.
+    fn settle(&mut self, key: &str, submissions_made: u8, recorded: bool, now_ms: i64) {
+        let Some(attempt) = self.by_key.get_mut(key) else {
+            return;
+        };
+        attempt.submissions_made = submissions_made;
+        attempt.in_flight = false;
+        if recorded || !scrobble_keeps_retry(submissions_made) {
+            attempt.terminal = true;
+            attempt.qualifying = false;
+            attempt.retry_at_ms = None;
+        } else {
+            attempt.retry_at_ms = Some(now_ms.saturating_add(SCROBBLE_RETRY_DELAY_MS));
+        }
+    }
+
+    /// Whether the attempt of one playback already counted or
+    /// spent its budget, so ticks leave it alone.
+    #[cfg(test)]
+    fn is_terminal(&self, playback_id: Option<&str>) -> bool {
+        self.by_key.get(&scrobble_attempt_key(playback_id)).is_some_and(|attempt| attempt.terminal)
+    }
+
+    /// The earliest instant a kept retry becomes due again.
+    fn earliest_retry_at(&self) -> Option<i64> {
+        self.order
+            .iter()
+            .filter_map(|key| self.by_key.get(key))
+            .filter(|attempt| {
+                attempt.qualifying
+                    && !attempt.terminal
+                    && !attempt.in_flight
+                    && scrobble_keeps_retry(attempt.submissions_made)
+            })
+            .filter_map(|attempt| attempt.retry_at_ms)
+            .min()
+    }
+}
+
+/// Which write the single queue writer currently runs: a
+/// position save or an ops batch, never both at once.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum QueueWriteKind {
+    Position,
+    Ops,
 }
 
 struct EngineState {
@@ -650,10 +855,9 @@ struct EngineState {
     pending_play: bool,
     preload: Option<PreloadedNext>,
     loading_next: bool,
-    scrobbled_track_id: Option<String>,
-    scrobble_pending: Option<(String, Option<String>)>,
-    scrobble_retry: Option<PendingScrobbleRetry>,
-    scrobble_retry_in_flight: bool,
+    scrobble_attempts: ScrobbleAttempts,
+    scrobble_in_flight: bool,
+    scrobble_timer: Option<Timeout>,
     playback_confirmed_id: Option<String>,
     playback_confirmed_at_ms: Option<i64>,
     stop_generation: u64,
@@ -661,7 +865,7 @@ struct EngineState {
     playback_seq: u64,
     evidence_stale: bool,
     position_debouncer: PositionSyncDebouncer,
-    position_in_flight: bool,
+    queue_write_in_flight: Option<QueueWriteKind>,
     seek_coalescer: SeekCoalescer,
     seek_base: Option<f64>,
     seek_timeout: Option<Timeout>,
@@ -680,7 +884,8 @@ struct EngineState {
     queue_revision: u64,
     play_intents: SearchGuard,
     ops_pending: VecDeque<PendingEdit>,
-    ops_in_flight: bool,
+    writer_read_in_flight: bool,
+    writer_read_retry: Option<Timeout>,
     window_fetch_in_flight: bool,
     queue_read_deferred: bool,
     deferred_scroll: Option<QueueBrowse>,
@@ -727,10 +932,9 @@ impl MusicPlayerEngine {
             pending_play: false,
             preload: None,
             loading_next: false,
-            scrobbled_track_id: None,
-            scrobble_pending: None,
-            scrobble_retry: None,
-            scrobble_retry_in_flight: false,
+            scrobble_attempts: ScrobbleAttempts::new(),
+            scrobble_in_flight: false,
+            scrobble_timer: None,
             playback_confirmed_id: None,
             playback_confirmed_at_ms: None,
             stop_generation: 0,
@@ -738,7 +942,7 @@ impl MusicPlayerEngine {
             playback_seq: 0,
             evidence_stale: false,
             position_debouncer: PositionSyncDebouncer::new(),
-            position_in_flight: false,
+            queue_write_in_flight: None,
             seek_coalescer: SeekCoalescer::new(),
             seek_base: None,
             seek_timeout: None,
@@ -757,7 +961,8 @@ impl MusicPlayerEngine {
             queue_revision: 0,
             play_intents: SearchGuard::new(),
             ops_pending: VecDeque::new(),
-            ops_in_flight: false,
+            writer_read_in_flight: false,
+            writer_read_retry: None,
             window_fetch_in_flight: false,
             queue_read_deferred: false,
             deferred_scroll: None,
@@ -997,15 +1202,18 @@ impl MusicPlayerEngine {
     }
 
     fn flush_position_sync(&self) {
-        // Exactly one position PUT runs at a time: a save that comes
-        // due while one is in flight stays in the debouncer as the
-        // pending latest and goes out when the flight ends, so this
-        // client's own writes never race each other. A save whose
-        // entry id is not known yet also stays pending: a seek and
-        // pause before the creating edit acknowledges must not lose
-        // the position. It flushes on that acknowledgment and drops
-        // only when its entry is gone.
-        if self.state.borrow().position_in_flight {
+        // One queue writer runs at a time in both directions: a
+        // save that comes due while an ops batch is in flight (or
+        // another save is) stays in the debouncer as the pending
+        // latest, coalesced to the newest position, and goes out
+        // when the flight ends with the version it acknowledged.
+        // A save whose entry id is not known yet also stays
+        // pending: a seek and pause before the creating edit
+        // acknowledges must not lose the position. It flushes on
+        // that acknowledgment and drops only when its entry is
+        // gone, so the sent save is always revalidated against
+        // the current entry first.
+        if self.state.borrow().queue_write_in_flight.is_some() {
             return;
         }
         let snapshot = self.state.borrow().position_debouncer.peek_due(elapsed_ms());
@@ -1041,7 +1249,7 @@ impl MusicPlayerEngine {
             return;
         };
         let _ = self.state.borrow_mut().position_debouncer.take_due(elapsed_ms());
-        self.state.borrow_mut().position_in_flight = true;
+        self.state.borrow_mut().queue_write_in_flight = Some(QueueWriteKind::Position);
         let service = self.service.clone();
         let engine = self.clone();
         spawn_local(async move {
@@ -1062,7 +1270,7 @@ impl MusicPlayerEngine {
                 }
                 Either::Left((Err(crate::error::Error::Conflict(_)), _)) => {
                     warn!("music queue position superseded by a newer queue");
-                    engine.state.borrow_mut().position_in_flight = false;
+                    engine.state.borrow_mut().queue_write_in_flight = None;
                     engine.handle_queue_superseded();
                 }
                 Either::Left((Err(err), _)) => {
@@ -1082,7 +1290,7 @@ impl MusicPlayerEngine {
     /// waited behind the write resume now, with the version
     /// this write acknowledged.
     fn finish_position_send(&self) {
-        self.state.borrow_mut().position_in_flight = false;
+        self.state.borrow_mut().queue_write_in_flight = None;
         self.flush_position_sync();
         self.kick_ops();
     }
@@ -1098,27 +1306,24 @@ impl MusicPlayerEngine {
         self.send_next_op();
     }
 
-    /// Sends the oldest queued edits. Independent edits ride
-    /// one batch in the order they were made; a batchable edit
-    /// naming a fresh entry still waits for the edit that
-    /// created it to land. A move carries the known server
-    /// revision; every batch carries the known position
-    /// version, which the server checks on batches that write
-    /// the current entry.
+    /// Sends the oldest queued edits through the single queue
+    /// writer. Independent edits ride one batch in the order
+    /// they were made; a batchable edit naming a fresh entry
+    /// still waits for the edit that created it to land. A move
+    /// carries the known server revision; every batch carries
+    /// the known position version, which the server checks on
+    /// batches that write the current entry.
     fn send_next_op(&self) {
         const MAX_OPS_BATCH: usize = 16;
         let batch: Vec<PendingEdit> = loop {
             let taken = {
                 let mut state = self.state.borrow_mut();
-                if state.ops_in_flight || state.ops_pending.is_empty() {
+                if state.queue_write_in_flight.is_some() || state.ops_pending.is_empty() {
                     return;
                 }
                 let mut pending = std::mem::take(&mut state.ops_pending);
                 let taken = take_edit_batch(&mut pending, &state.queue, MAX_OPS_BATCH);
                 state.ops_pending = pending;
-                if !taken.is_empty() {
-                    state.ops_in_flight = true;
-                }
                 taken
             };
             if !taken.is_empty() {
@@ -1130,26 +1335,30 @@ impl MusicPlayerEngine {
             warn!("music queue edit dropped: its entry has no server id yet");
             self.state.borrow_mut().ops_pending.pop_front();
         };
-        // An edit that writes the current entry serializes with
-        // this client's own position write and with a known
-        // version: behind an in-flight save it would carry the
-        // previous acknowledgement and the server would reject
-        // it once the save lands, and without a known version
-        // (before the first read, or after a conflict cleared
-        // it) it has nothing valid to carry. The batch goes
-        // back to the head; the position finish and the next
-        // page apply kick the sender again.
+        // A current-writing batch serializes with this client's
+        // own position write through the one writer and needs a
+        // known version: without a version (before the first
+        // read, or after a conflict cleared it) it has nothing
+        // valid to carry, so the batch goes back to the head and
+        // the writer starts the read that supplies the version
+        // when no reader is running. The position finish and the
+        // next page apply kick the sender again.
         {
-            let waiting = {
+            let (writes_current, version_known) = {
                 let state = self.state.borrow();
-                let writes_current = batch.iter().any(|edit| edit_may_write_current(edit, &state.queue));
-                writes_current && (state.position_in_flight || state.queue.server_position_version().is_none())
+                (
+                    batch.iter().any(|edit| edit_may_write_current(edit, &state.queue)),
+                    state.queue.server_position_version().is_some(),
+                )
             };
-            if waiting {
+            if !queue_write_may_send(false, writes_current, version_known) {
                 let mut state = self.state.borrow_mut();
-                state.ops_in_flight = false;
                 for edit in batch.into_iter().rev() {
                     state.ops_pending.push_front(edit);
+                }
+                drop(state);
+                if writes_current && !version_known {
+                    self.maybe_start_writer_read();
                 }
                 return;
             }
@@ -1167,7 +1376,6 @@ impl MusicPlayerEngine {
         }
         if unresolved || ops.len() != batch.len() {
             warn!("music queue edit dropped: its entry has no server id yet");
-            self.state.borrow_mut().ops_in_flight = false;
             self.send_next_op();
             return;
         }
@@ -1192,6 +1400,7 @@ impl MusicPlayerEngine {
         };
         let position_version = self.state.borrow().queue.server_position_version();
         let body = MusicQueueOpsRequestDto { revision, position_version, ops };
+        self.state.borrow_mut().queue_write_in_flight = Some(QueueWriteKind::Ops);
         let service = self.service.clone();
         let engine = self.clone();
         spawn_local(async move {
@@ -1203,7 +1412,7 @@ impl MusicPlayerEngine {
                 Either::Left((Ok(Some(answer)), _)) => {
                     let publish_rows = {
                         let mut state = engine.state.borrow_mut();
-                        state.ops_in_flight = false;
+                        state.queue_write_in_flight = None;
                         let remaps = state.queue.apply_created_ids(&created_keys, &answer.created_entry_ids);
                         for (old_key, new_key) in &remaps {
                             state.position_debouncer.remap_local_key(*old_key, *new_key);
@@ -1238,19 +1447,21 @@ impl MusicPlayerEngine {
                 }
                 Either::Left((Ok(None), _)) => {
                     warn!("music queue edit answered without a body");
-                    engine.state.borrow_mut().ops_in_flight = false;
+                    engine.state.borrow_mut().queue_write_in_flight = None;
+                    engine.flush_position_sync();
                     engine.send_next_op();
                     engine.maybe_refetch_after_ops();
                 }
                 Either::Left((Err(crate::error::Error::Conflict(_)), _)) => {
                     warn!("music queue edit superseded by a newer queue");
-                    engine.state.borrow_mut().ops_in_flight = false;
+                    engine.state.borrow_mut().queue_write_in_flight = None;
                     engine.handle_queue_superseded();
                 }
                 Either::Left((Err(err), _)) => {
                     warn!("music queue edit failed: {err}");
-                    engine.state.borrow_mut().ops_in_flight = false;
+                    engine.state.borrow_mut().queue_write_in_flight = None;
                     if created_keys.is_empty() {
+                        engine.flush_position_sync();
                         engine.send_next_op();
                         engine.maybe_refetch_after_ops();
                     } else {
@@ -1261,11 +1472,12 @@ impl MusicPlayerEngine {
                 }
                 Either::Right(((), _)) => {
                     warn!("music queue edit timed out after {QUEUE_PUT_TIMEOUT_MS} ms");
-                    engine.state.borrow_mut().ops_in_flight = false;
+                    engine.state.borrow_mut().queue_write_in_flight = None;
                     if created_keys.is_empty() {
                         // A timed-out source play never autoplays
                         // the old queue: only an acknowledged
                         // source play starts its refetch autoplay.
+                        engine.flush_position_sync();
                         engine.send_next_op();
                         engine.maybe_refetch_after_ops();
                     } else {
@@ -1286,7 +1498,7 @@ impl MusicPlayerEngine {
         let action = {
             let state = self.state.borrow();
             refresh_after_ops(
-                state.ops_in_flight,
+                state.queue_write_in_flight == Some(QueueWriteKind::Ops),
                 state.ops_pending.is_empty(),
                 state.queue.has_pending_edits(),
                 state.window_fetch_in_flight,
@@ -1342,6 +1554,42 @@ impl MusicPlayerEngine {
         }
     }
 
+    /// Starts the queue read that supplies the position version
+    /// when a current-writing edit waits with no reader running:
+    /// a cancelled restore or a failed first read must not strand
+    /// the queued edit behind an unknown version forever. The
+    /// read ending also resumes the sender.
+    fn maybe_start_writer_read(&self) {
+        let needed = {
+            let state = self.state.borrow();
+            queue_writer_read_needed(
+                state.queue.server_position_version().is_some(),
+                state.window_fetch_in_flight || state.writer_read_in_flight,
+                state.restore_guard.in_flight(),
+                state.restore_retry.is_some() || state.writer_read_retry.is_some(),
+            )
+        };
+        if needed {
+            self.state.borrow_mut().writer_read_in_flight = true;
+            self.refetch_around_current();
+        }
+    }
+
+    /// Arms the delayed retry of a failed writer read, so a
+    /// failing queue endpoint is retried on a bound instead of
+    /// hammered by every sender kick.
+    fn arm_writer_read_retry(&self) {
+        let weak: Weak<RefCell<EngineState>> = Rc::downgrade(&self.state);
+        let service = self.service.clone();
+        let timeout = Timeout::new(RESTORE_RETRY_MS, move || {
+            if let Some(engine) = Self::upgrade(&weak, &service) {
+                engine.state.borrow_mut().writer_read_retry = None;
+                engine.kick_ops();
+            }
+        });
+        self.state.borrow_mut().writer_read_retry = Some(timeout);
+    }
+
     /// Drops every queued edit and position save after the
     /// server superseded this client, then refetches the window
     /// around the current entry.
@@ -1350,7 +1598,9 @@ impl MusicPlayerEngine {
             let mut state = self.state.borrow_mut();
             state.ops_pending.clear();
             state.position_debouncer = PositionSyncDebouncer::new();
-            state.position_in_flight = false;
+            state.queue_write_in_flight = None;
+            state.writer_read_in_flight = false;
+            state.writer_read_retry = None;
             state.source_play_refresh = None;
             state.queue_refresh_after_ops = false;
             state.queue_read_deferred = false;
@@ -1393,10 +1643,17 @@ impl MusicPlayerEngine {
                 Ok(page) => page,
                 Err(err) => {
                     warn!("music queue refetch failed: {err}");
-                    let mut state = engine.state.borrow_mut();
-                    state.window_fetch_in_flight = false;
-                    state.pending_advance = settle_pending_advance(state.pending_advance, false);
-                    drop(state);
+                    let was_writer_read = {
+                        let mut state = engine.state.borrow_mut();
+                        state.window_fetch_in_flight = false;
+                        state.pending_advance = settle_pending_advance(state.pending_advance, false);
+                        let was_writer_read = state.writer_read_in_flight;
+                        state.writer_read_in_flight = false;
+                        was_writer_read
+                    };
+                    if was_writer_read {
+                        engine.arm_writer_read_retry();
+                    }
                     engine.kick_ops();
                     engine.maybe_refetch_after_ops();
                     return;
@@ -1406,6 +1663,7 @@ impl MusicPlayerEngine {
             let (changed, deferred) = {
                 let mut state = engine.state.borrow_mut();
                 state.window_fetch_in_flight = false;
+                state.writer_read_in_flight = false;
                 let action = queue_read_action(
                     captured_epoch,
                     state.queue.local_edit_epoch(),
@@ -1808,8 +2066,9 @@ impl MusicPlayerEngine {
         state.pending_seek = None;
         state.pending_play = false;
         state.preload = None;
-        state.scrobbled_track_id = None;
-        state.scrobble_pending = None;
+        // Scrobble attempts outlive the track change on purpose:
+        // a kept retry of the previous playback still drives
+        // from its own timer after this reset mints a new id.
         state.playback_confirmed_id = None;
         state.playback_confirmed_at_ms = None;
         state.playback_seq = state.playback_seq.wrapping_add(1);
@@ -1953,7 +2212,7 @@ impl MusicPlayerEngine {
             let sent_id = playback_id.clone();
             let body = MusicScrobbleRequestDto { time_ms: Some(now_ms()), playback_id };
             let dispatched_at_ms = elapsed_ms();
-            if let Ok(answer) = service.post_now_playing(&track_id, &body).await {
+            if let Ok(answer) = scrobble_call(service.post_now_playing(&track_id, &body)).await {
                 if playback_registration_confirmed(answer.as_ref(), sent_id.as_deref()) {
                     let mut state = state_handle.borrow_mut();
                     if state.playback_id == sent_id {
@@ -1965,17 +2224,73 @@ impl MusicPlayerEngine {
         });
     }
 
+    /// Drives the oldest due scrobble attempt while no drive is
+    /// already running. Ticks and track ends only mark attempts
+    /// qualifying; this one driver (plus its retry timer) sends.
+    fn drive_scrobble_attempts(&self) {
+        let due = {
+            let mut state = self.state.borrow_mut();
+            if state.scrobble_in_flight {
+                None
+            } else {
+                match state.scrobble_attempts.take_due(elapsed_ms()) {
+                    Some(due) => {
+                        state.scrobble_in_flight = true;
+                        Some(due)
+                    }
+                    None => None,
+                }
+            }
+        };
+        if let Some(due) = due {
+            self.drive_scrobble_attempt(due);
+        } else {
+            self.arm_scrobble_timer();
+        }
+    }
+
+    /// Arms the retry timer for the earliest kept retry, so
+    /// retained attempts drive after playback stops as well.
+    /// Dropping the engine state drops the timer, which cancels
+    /// the retry drive on dispose.
+    fn arm_scrobble_timer(&self) {
+        let delay_ms = {
+            let state = self.state.borrow();
+            if state.scrobble_timer.is_some() || state.scrobble_in_flight {
+                return;
+            }
+            let Some(retry_at) = state.scrobble_attempts.earliest_retry_at() else {
+                return;
+            };
+            retry_at.saturating_sub(elapsed_ms()).max(0)
+        };
+        let weak: Weak<RefCell<EngineState>> = Rc::downgrade(&self.state);
+        let service = self.service.clone();
+        let timeout = Timeout::new(u32::try_from(delay_ms).unwrap_or(0), move || {
+            if let Some(engine) = Self::upgrade(&weak, &service) {
+                engine.state.borrow_mut().scrobble_timer = None;
+                engine.drive_scrobble_attempts();
+            }
+        });
+        self.state.borrow_mut().scrobble_timer = Some(timeout);
+    }
+
     /// Submits one qualifying play under its own playback
     /// attempt. The submission counts only with a confirmed
     /// registration, and only a recorded answer marks the play:
     /// a confirmed drop refreshes the evidence and retries
-    /// within the bounded budget, and any attempt that still
-    /// has budget stays in the independent retry slot, so a
-    /// track that ended meanwhile keeps its retry.
-    fn report_scrobble(&self, track_id: &str, playback_id: Option<String>, prior_submissions: u8) {
+    /// within the same bounded budget, and any attempt that
+    /// still has budget keeps its place in the attempt map, so
+    /// a track that ended meanwhile keeps its retry without a
+    /// delayed failure of another playback replacing it.
+    fn drive_scrobble_attempt(&self, due: DueScrobble) {
         let service = self.service.clone();
         let state_handle = self.state.clone();
-        let track_id = track_id.to_string();
+        let engine = self.clone();
+        let track_id = due.track_id;
+        let playback_id = due.playback_id;
+        let attempt_key = due.key;
+        let prior_submissions = due.submissions_made;
         let needs_registration = {
             let state = self.state.borrow();
             scrobble_needs_registration(
@@ -1990,44 +2305,20 @@ impl MusicPlayerEngine {
             let work_handle = state_handle.clone();
             async move {
                 let mut submissions_made = prior_submissions;
-                // Settles one drive: clears the pending mark of
-                // this attempt and either keeps it in the retry
-                // slot with its spent budget or drops it for good.
+                // Settles this drive into the attempt's own map
+                // entry: recorded or spent turns it terminal,
+                // a kept retry stays qualifying with its budget.
                 let settle = |state: &mut EngineState, submissions_made: u8, recorded: bool| {
-                    if state.scrobble_pending == Some((track_id.clone(), playback_id.clone())) {
-                        state.scrobble_pending = None;
-                    }
-                    if recorded {
-                        if state
-                            .scrobble_retry
-                            .as_ref()
-                            .is_some_and(|retry| retry.track_id == track_id && retry.playback_id == playback_id)
-                        {
-                            state.scrobble_retry = None;
-                        }
-                        if state.playback_id == playback_id {
-                            state.scrobbled_track_id = Some(track_id.clone());
-                            state.evidence_stale = false;
-                        }
-                    } else if scrobble_keeps_retry(submissions_made) {
-                        state.scrobble_retry = Some(PendingScrobbleRetry {
-                            track_id: track_id.clone(),
-                            playback_id: playback_id.clone(),
-                            submissions_made,
-                        });
-                    } else if state
-                        .scrobble_retry
-                        .as_ref()
-                        .is_some_and(|retry| retry.track_id == track_id && retry.playback_id == playback_id)
-                    {
-                        state.scrobble_retry = None;
+                    state.scrobble_attempts.settle(&attempt_key, submissions_made, recorded, elapsed_ms());
+                    if recorded && state.playback_id == playback_id {
+                        state.evidence_stale = false;
                     }
                 };
                 if needs_registration {
                     let refresh =
                         MusicScrobbleRequestDto { time_ms: Some(now_ms()), playback_id: playback_id.clone() };
                     let dispatched_at_ms = elapsed_ms();
-                    let answer = service.post_now_playing(&track_id, &refresh).await;
+                    let answer = scrobble_call(service.post_now_playing(&track_id, &refresh)).await;
                     let confirmed = matches!(&answer, Ok(answer) if playback_registration_confirmed(answer.as_ref(), playback_id.as_deref()));
                     if !confirmed {
                         submissions_made = submissions_made.saturating_add(1);
@@ -2046,7 +2337,7 @@ impl MusicPlayerEngine {
                 loop {
                     let body =
                         MusicScrobbleRequestDto { time_ms: Some(now_ms()), playback_id: playback_id.clone() };
-                    let answer = service.post_scrobble(&track_id, &body).await;
+                    let answer = scrobble_call(service.post_scrobble(&track_id, &body)).await;
                     let recorded = matches!(&answer, Ok(answer) if scrobble_was_recorded(answer.as_ref()));
                     submissions_made = submissions_made.saturating_add(1);
                     if recorded {
@@ -2066,7 +2357,7 @@ impl MusicPlayerEngine {
                     let refresh =
                         MusicScrobbleRequestDto { time_ms: Some(now_ms()), playback_id: playback_id.clone() };
                     let dispatched_at_ms = elapsed_ms();
-                    let refresh_answer = service.post_now_playing(&track_id, &refresh).await;
+                    let refresh_answer = scrobble_call(service.post_now_playing(&track_id, &refresh)).await;
                     let confirmed = matches!(&refresh_answer, Ok(answer) if playback_registration_confirmed(answer.as_ref(), playback_id.as_deref()));
                     if !confirmed {
                         settle(&mut work_handle.borrow_mut(), submissions_made, false);
@@ -2084,33 +2375,12 @@ impl MusicPlayerEngine {
                 }
             }
             .await;
-            state_handle.borrow_mut().scrobble_retry_in_flight = false;
+            // Every exit path lands here, deadline timeouts
+            // included: release the one driver and continue with
+            // the next due attempt or the retry timer.
+            engine.state.borrow_mut().scrobble_in_flight = false;
+            engine.drive_scrobble_attempts();
         });
-    }
-
-    /// Drives the retained scrobble retry once per tick while
-    /// no drive is already running.
-    fn drive_scrobble_retry(&self) {
-        let due = {
-            let mut state = self.state.borrow_mut();
-            if state.scrobble_retry_in_flight {
-                None
-            } else if let Some(retry) = state.scrobble_retry.as_ref() {
-                if scrobble_keeps_retry(retry.submissions_made) {
-                    let due = (retry.track_id.clone(), retry.playback_id.clone(), retry.submissions_made);
-                    state.scrobble_retry_in_flight = true;
-                    Some(due)
-                } else {
-                    state.scrobble_retry = None;
-                    None
-                }
-            } else {
-                None
-            }
-        };
-        if let Some((track_id, playback_id, submissions_made)) = due {
-            self.report_scrobble(&track_id, playback_id, submissions_made);
-        }
     }
 
     /// Replaces the queue with a list and plays the chosen track.
@@ -2751,7 +3021,7 @@ impl MusicPlayerEngine {
                 return;
             }
         }
-        let (scrobble_id, emit_position) = {
+        let (newly_qualifying, emit_position) = {
             let mut state = self.state.borrow_mut();
             if Self::source_is_current(&state) {
                 if let Some(audio) = state.current_audio.clone() {
@@ -2777,29 +3047,20 @@ impl MusicPlayerEngine {
                 state.position_emit_second = Some(position_emit_second(state.position_secs));
             }
             let current = state.queue.current_track().map(|track| (track.id.clone(), track.duration_secs));
-            let scrobble_id = current.and_then(|(track_id, duration_secs)| {
-                let counted = state.scrobbled_track_id.as_deref() == Some(track_id.as_str());
-                let pending_here = state.scrobble_pending.as_ref().is_some_and(|(pending_track, pending_playback)| {
-                    pending_track == &track_id && pending_playback == &state.playback_id
-                });
-                let already = counted || pending_here;
-                if state.playing
+            // The tick only marks the current playback qualifying
+            // in its attempt entry; the one driver sends.
+            let playback_id = state.playback_id.clone();
+            let newly_qualifying = current.is_some_and(|(track_id, duration_secs)| {
+                state.playing
                     && !state.position_preview
-                    && !already
                     && should_scrobble(state.heard.heard_secs(), duration_secs)
-                {
-                    state.scrobble_pending = Some((track_id.clone(), state.playback_id.clone()));
-                    Some((track_id, state.playback_id.clone()))
-                } else {
-                    None
-                }
+                    && state.scrobble_attempts.mark_qualifying(&track_id, playback_id.as_deref())
             });
-            (scrobble_id, emit_position)
+            (newly_qualifying, emit_position)
         };
-        if let Some((track_id, playback_id)) = scrobble_id {
-            self.report_scrobble(&track_id, playback_id, 0);
+        if newly_qualifying {
+            self.drive_scrobble_attempts();
         }
-        self.drive_scrobble_retry();
         let periodic_due = {
             let state = self.state.borrow();
             state.playing
@@ -2933,18 +3194,14 @@ impl MusicPlayerEngine {
         // The scrobble check uses the heard time, fed with the
         // final position first, so seeking to the end still does
         // not count as listening to the track.
-        let scrobble_id = {
+        let newly_qualifying = {
             let mut state = self.state.borrow_mut();
             let final_position = effective_position(fired.current_time(), state.transcode_offset_secs);
             let playing = state.playing;
             state.heard.observe(final_position, playing, false);
             let track = Self::current_track_locked(&state);
-            track.and_then(|track| {
-                let counted = state.scrobbled_track_id.as_deref() == Some(track.id.as_str());
-                let pending_here = state.scrobble_pending.as_ref().is_some_and(|(pending_track, pending_playback)| {
-                    pending_track == &track.id && pending_playback == &state.playback_id
-                });
-                let already = counted || pending_here;
+            let playback_id = state.playback_id.clone();
+            track.is_some_and(|track| {
                 let duration = track.duration_secs.or_else(|| {
                     if state.duration_secs > 0.0 {
                         Some(state.duration_secs as u64)
@@ -2952,16 +3209,12 @@ impl MusicPlayerEngine {
                         None
                     }
                 });
-                if !already && should_scrobble(state.heard.heard_secs(), duration) {
-                    state.scrobble_pending = Some((track.id.clone(), state.playback_id.clone()));
-                    Some((track.id, state.playback_id.clone()))
-                } else {
-                    None
-                }
+                should_scrobble(state.heard.heard_secs(), duration)
+                    && state.scrobble_attempts.mark_qualifying(&track.id, playback_id.as_deref())
             })
         };
-        if let Some((track_id, playback_id)) = scrobble_id {
-            self.report_scrobble(&track_id, playback_id, 0);
+        if newly_qualifying {
+            self.drive_scrobble_attempts();
         }
         let advanced = {
             let mut state = self.state.borrow_mut();
@@ -3506,6 +3759,103 @@ mod tests {
         assert!(scrobble_keeps_retry(MAX_SCROBBLE_SUBMISSIONS - 1));
         assert!(!scrobble_keeps_retry(MAX_SCROBBLE_SUBMISSIONS), "the budget spent drops the retry");
         assert_eq!(MAX_SCROBBLE_SUBMISSIONS, 3);
+    }
+
+    #[test]
+    fn one_attempt_keeps_one_budget_across_tick_and_retry_drives() {
+        let mut attempts = ScrobbleAttempts::new();
+        assert!(attempts.mark_qualifying("track-a", Some("pb-a")), "the first qualifying mark arms the attempt");
+        assert!(
+            !attempts.mark_qualifying("track-a", Some("pb-a")),
+            "a second tick for the same playback does not arm a second sender"
+        );
+        let due = attempts.take_due(0).expect("the armed attempt is due");
+        assert_eq!(due.track_id, "track-a");
+        assert_eq!(due.playback_id.as_deref(), Some("pb-a"));
+        assert_eq!(due.submissions_made, 0);
+        assert_eq!(attempts.take_due(0), None, "an in-flight attempt is not driven twice");
+        attempts.settle(&due.key, 1, false, 100);
+        assert_eq!(attempts.take_due(100), None, "a kept retry waits out its delay");
+        let due = attempts.take_due(100 + SCROBBLE_RETRY_DELAY_MS).expect("the kept retry is due after its delay");
+        assert_eq!(due.submissions_made, 1, "the retry carries the spent budget, not a fresh one");
+        attempts.settle(&due.key, MAX_SCROBBLE_SUBMISSIONS, false, 200);
+        assert!(attempts.is_terminal(Some("pb-a")), "the spent attempt stays terminal");
+        assert!(
+            !attempts.mark_qualifying("track-a", Some("pb-a")),
+            "later ticks cannot start a fresh budget for the spent playback"
+        );
+        assert_eq!(attempts.take_due(200 + SCROBBLE_RETRY_DELAY_MS), None);
+    }
+
+    #[test]
+    fn a_recorded_attempt_stays_terminal_and_other_playbacks_keep_their_retry() {
+        let mut attempts = ScrobbleAttempts::new();
+        assert!(attempts.mark_qualifying("track-a", Some("pb-a")));
+        assert!(attempts.mark_qualifying("track-b", Some("pb-b")));
+        let first = attempts.take_due(0).expect("the oldest attempt drives first");
+        assert_eq!(first.track_id, "track-a");
+        attempts.settle(&first.key, 1, true, 10);
+        assert!(attempts.is_terminal(Some("pb-a")), "a recorded attempt is terminal");
+        assert!(
+            !attempts.mark_qualifying("track-a", Some("pb-a")),
+            "resubmitting a recorded playback never arms again on this client"
+        );
+        let second = attempts.take_due(10).expect("the other playback keeps its own retry");
+        assert_eq!(second.track_id, "track-b");
+        assert_eq!(second.playback_id.as_deref(), Some("pb-b"));
+        assert_eq!(second.submissions_made, 0, "the other playback budget is untouched");
+    }
+
+    #[test]
+    fn scrobble_attempts_evict_oldest_terminal_first_at_the_bound() {
+        let mut attempts = ScrobbleAttempts::new();
+        for index in 0..MAX_SCROBBLE_ATTEMPTS {
+            let id = format!("pb-{index}");
+            assert!(attempts.mark_qualifying("track-x", Some(&id)));
+            let due = attempts.take_due(0).expect("each fresh attempt is due");
+            assert_eq!(due.key, id);
+            attempts.settle(&due.key, 1, true, 0);
+        }
+        assert_eq!(attempts.len(), MAX_SCROBBLE_ATTEMPTS);
+        assert!(attempts.mark_qualifying("track-new", Some("pb-new")));
+        assert_eq!(attempts.len(), MAX_SCROBBLE_ATTEMPTS, "the bound holds");
+        assert!(
+            attempts.mark_qualifying("track-x", Some("pb-0")),
+            "the oldest terminal attempt was evicted, so its id can arm again"
+        );
+        assert!(
+            !attempts.mark_qualifying("track-x", Some(&format!("pb-{}", MAX_SCROBBLE_ATTEMPTS - 1))),
+            "the newest terminal attempt is still retained"
+        );
+    }
+
+    #[test]
+    fn the_single_queue_writer_gates_both_directions() {
+        assert!(queue_write_may_send(false, true, true), "an idle writer with a known version sends");
+        assert!(queue_write_may_send(false, false, true));
+        assert!(queue_write_may_send(false, false, false), "a content-only batch sends without a known version");
+        assert!(!queue_write_may_send(false, true, false), "a current-writing batch waits for a known version");
+        assert!(!queue_write_may_send(true, false, true), "a position save waits behind an in-flight batch");
+        assert!(
+            !queue_write_may_send(true, true, true),
+            "a current-writing batch waits behind an in-flight position save"
+        );
+    }
+
+    #[test]
+    fn the_writer_starts_a_version_read_only_when_no_reader_runs() {
+        assert!(queue_writer_read_needed(false, false, false, false), "no version and no reader starts one");
+        assert!(!queue_writer_read_needed(true, false, false, false), "a known version needs no read");
+        assert!(!queue_writer_read_needed(false, true, false, false), "a running window read is the reader");
+        assert!(!queue_writer_read_needed(false, false, true, false), "a running restore read is the reader");
+        assert!(!queue_writer_read_needed(false, false, false, true), "an armed retry read suppresses a second read");
+    }
+
+    #[test]
+    fn scrobble_requests_carry_an_exact_deadline() {
+        assert_eq!(SCROBBLE_REQUEST_TIMEOUT_MS, 10_000);
+        assert_eq!(SCROBBLE_RETRY_DELAY_MS, 1_000);
+        assert_eq!(MAX_SCROBBLE_ATTEMPTS, 16);
     }
 
     #[test]

@@ -499,6 +499,23 @@ pub fn playlist_paging_blocked(page_failed: bool, prefix_target: Option<usize>) 
     page_failed && prefix_target.is_some()
 }
 
+/// The offset a failed list page retries from: a failed
+/// offset-zero restart recovery retries from zero, because the
+/// held prefix belongs to the shifted list; any other failed
+/// page retries at the loaded length.
+pub fn failed_restart_retry_offset(restart_failed: bool, loaded: usize) -> usize {
+    if restart_failed {
+        0
+    } else {
+        loaded
+    }
+}
+
+/// Whether automatic paging waits behind a failed restart: the
+/// next page would append to a stale prefix the restart
+/// replaces, so only the offset-zero retry may load.
+pub fn paging_blocked_by_failed_restart(restart_failed: bool) -> bool { restart_failed }
+
 /// The revision one playlist carries in a playlist list, for
 /// binding an add-to-playlist retry to the refreshed list.
 pub fn playlist_revision_in(list: &[shared::model::MusicPlaylistDto], playlist_id: &str) -> Option<u64> {

@@ -1207,13 +1207,33 @@ pub struct NowPlayingEntry {
 /// One live Web UI playback attempt. In memory only, never
 /// persisted. A now-playing report registers or refreshes the
 /// attempt of its playback id; a submission counts only while its
-/// named attempt is live for the same track.
+/// named attempt is live for the same track. Admission claims the
+/// attempt (`recording`) until the play is stored, then marks it
+/// `recorded`: it stays in the bounded map until it expires, and
+/// a retry naming it answers recorded without counting or
+/// forwarding the play again.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WebPlaybackAttempt {
     pub playback_id: String,
     pub track_id: String,
     pub started_ms: i64,
     pub expires_at_ms: i64,
+    pub recorded: bool,
+    pub recording: bool,
+}
+
+/// Admission outcome of one Web UI play report.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WebPlayAdmission {
+    /// The report may count. A named submission claims its
+    /// attempt until the caller confirms or releases it.
+    Admitted,
+    /// The named attempt already recorded its play. The caller
+    /// answers recorded true and counts and forwards nothing.
+    AlreadyRecorded,
+    /// No live evidence, a claim already in flight, or the
+    /// per-minute budget is spent. Nothing is counted.
+    Dropped,
 }
 
 /// A limit or IO failure while working on the user state.
@@ -2515,10 +2535,15 @@ impl SubsonicUserState {
                 }
             },
         };
-        let started_ms =
+        // A refresh of the same track keeps its start and its
+        // recorded or claiming state, so a resume neither loses
+        // the evidence window nor frees a consumed attempt. The
+        // expired prune above already dropped a consumed attempt
+        // whose window closed, so its refresh starts fresh.
+        let (started_ms, recorded, recording) =
             match owned.iter().find(|attempt| attempt.playback_id == playback_id && attempt.track_id == track_id) {
-                Some(existing) => existing.started_ms,
-                None => now_ms,
+                Some(existing) => (existing.started_ms, existing.recorded, existing.recording),
+                None => (now_ms, false, false),
             };
         owned.retain(|attempt| attempt.playback_id != playback_id);
         owned.push(WebPlaybackAttempt {
@@ -2526,6 +2551,8 @@ impl SubsonicUserState {
             track_id: track_id.to_string(),
             started_ms,
             expires_at_ms,
+            recorded,
+            recording,
         });
         while owned.len() > MAX_WEB_PLAYBACKS_PER_USER {
             owned.remove(0);
@@ -2533,50 +2560,9 @@ impl SubsonicUserState {
         playback_id
     }
 
-    /// Whether one named Web UI attempt is live for its track.
-    fn web_playback_live(&self, key: &str, track_id: &str, playback_id: &str, now_ms: i64) -> bool {
-        let attempts = lock(&self.web_playbacks);
-        attempts.get(key).is_some_and(|owned| {
-            owned.iter().any(|attempt| {
-                attempt.playback_id == playback_id
-                    && attempt.track_id == track_id
-                    && attempt.started_ms <= now_ms
-                    && now_ms < attempt.expires_at_ms
-            })
-        })
-    }
-
-    /// Admission bound for play reports that arrive through the Web
-    /// UI: a submission counts only with live evidence of the same
-    /// user and track, and every admitted report spends from the
-    /// per-minute budget. A named attempt binds the evidence to
-    /// that play start; a report without one falls back to a live
-    /// now playing entry. A dropped report spends nothing.
-    pub fn admit_web_play_report(
-        &self,
-        key: &str,
-        track_id: &str,
-        submission: bool,
-        playback_id: Option<&str>,
-        now_ms: i64,
-    ) -> bool {
-        if submission {
-            let named = playback_id.map(str::trim).filter(|id| !id.is_empty());
-            let evidenced = if let Some(id) = named {
-                self.web_playback_live(key, track_id, id, now_ms)
-            } else {
-                let entries = lock(&self.now_playing);
-                entries.iter().any(|entry| {
-                    entry.key == key
-                        && entry.track_id == track_id
-                        && entry.started_ms <= now_ms
-                        && now_ms < entry.expires_at_ms
-                })
-            };
-            if !evidenced {
-                return false;
-            }
-        }
+    /// Spends one report from the per-minute budget of a key.
+    /// Answers false without spending when the budget is spent.
+    fn spend_web_report_budget(&self, key: &str, now_ms: i64) -> bool {
         let mut reports = lock(&self.web_reports);
         let times = reports.entry(key.to_string()).or_default();
         let cutoff = now_ms.saturating_sub(WEB_REPORT_WINDOW_MS);
@@ -2588,6 +2574,117 @@ impl SubsonicUserState {
         }
         times.push_back(now_ms);
         true
+    }
+
+    /// Releases the claim `admit_web_play_report` took on one
+    /// named attempt without recording it, so a retry can count.
+    /// An unset id owns no attempt and releases nothing.
+    pub fn release_web_playback_recording(&self, key: &str, track_id: &str, playback_id: Option<&str>) {
+        let Some(id) = playback_id.map(str::trim).filter(|id| !id.is_empty()) else { return };
+        let mut attempts = lock(&self.web_playbacks);
+        if let Some(attempt) = attempts.get_mut(key).and_then(|owned| {
+            owned.iter_mut().find(|attempt| attempt.playback_id == id && attempt.track_id == track_id)
+        }) {
+            attempt.recording = false;
+        }
+    }
+
+    /// Marks one claimed named attempt recorded after its play
+    /// landed. The attempt stays in the bounded map until it
+    /// expires (or the cap evicts it), so every later submission
+    /// naming it answers already recorded.
+    pub fn confirm_web_playback_recorded(&self, key: &str, track_id: &str, playback_id: Option<&str>) {
+        let Some(id) = playback_id.map(str::trim).filter(|id| !id.is_empty()) else { return };
+        let mut attempts = lock(&self.web_playbacks);
+        if let Some(attempt) = attempts.get_mut(key).and_then(|owned| {
+            owned.iter_mut().find(|attempt| attempt.playback_id == id && attempt.track_id == track_id)
+        }) {
+            attempt.recording = false;
+            attempt.recorded = true;
+        }
+    }
+
+    /// Admission bound for play reports that arrive through the Web
+    /// UI: a submission counts only with live evidence of the same
+    /// user and track, and every admitted report spends from the
+    /// per-minute budget. A named attempt binds the evidence to
+    /// that play start and is consumed by its first counted play:
+    /// admission claims it under the lock, a concurrent duplicate
+    /// drops, and the caller confirms it once the play is stored
+    /// (or releases the claim on failure). A retry after that
+    /// answers already recorded, spends no budget, and counts and
+    /// forwards nothing. A report without a named attempt falls
+    /// back to a live now playing entry; it has no id to consume,
+    /// so it counts on its evidence alone. A dropped report
+    /// spends nothing.
+    pub fn admit_web_play_report(
+        &self,
+        key: &str,
+        track_id: &str,
+        submission: bool,
+        playback_id: Option<&str>,
+        now_ms: i64,
+    ) -> WebPlayAdmission {
+        if submission {
+            let named = playback_id.map(str::trim).filter(|id| !id.is_empty());
+            if let Some(id) = named {
+                enum Claim {
+                    Recorded,
+                    Recording,
+                    Claimed,
+                    Missing,
+                }
+                let claim = {
+                    let mut attempts = lock(&self.web_playbacks);
+                    match attempts.get_mut(key).and_then(|owned| {
+                        owned.iter_mut().find(|attempt| {
+                            attempt.playback_id == id
+                                && attempt.track_id == track_id
+                                && attempt.started_ms <= now_ms
+                                && now_ms < attempt.expires_at_ms
+                        })
+                    }) {
+                        Some(attempt) if attempt.recorded => Claim::Recorded,
+                        Some(attempt) if attempt.recording => Claim::Recording,
+                        Some(attempt) => {
+                            attempt.recording = true;
+                            Claim::Claimed
+                        }
+                        None => Claim::Missing,
+                    }
+                };
+                match claim {
+                    Claim::Recorded => return WebPlayAdmission::AlreadyRecorded,
+                    Claim::Recording | Claim::Missing => return WebPlayAdmission::Dropped,
+                    Claim::Claimed => {
+                        if self.spend_web_report_budget(key, now_ms) {
+                            return WebPlayAdmission::Admitted;
+                        }
+                        self.release_web_playback_recording(key, track_id, Some(id));
+                        return WebPlayAdmission::Dropped;
+                    }
+                }
+            }
+            // A named attempt always returns above; what remains
+            // is the unnamed report and its now playing evidence.
+            let evidenced = {
+                let entries = lock(&self.now_playing);
+                entries.iter().any(|entry| {
+                    entry.key == key
+                        && entry.track_id == track_id
+                        && entry.started_ms <= now_ms
+                        && now_ms < entry.expires_at_ms
+                })
+            };
+            if !evidenced {
+                return WebPlayAdmission::Dropped;
+            }
+        }
+        if self.spend_web_report_budget(key, now_ms) {
+            WebPlayAdmission::Admitted
+        } else {
+            WebPlayAdmission::Dropped
+        }
     }
 
     /// How many user state files this store read from disk.
@@ -3560,7 +3657,7 @@ mod tests {
         diff_records, ensure_bookmark_room, ensure_comment_len, ensure_name_len, ensure_playlist_entries,
         ensure_playlist_room, ensure_queue_entries, persist_snapshot, FlushSnapshot, NowPlayingEntry, PersistOutcome,
         QueueData, QueueEntryData, ScrobbleEvent, ScrobbleHook, SubsonicUserState, UserStateData, UserStateError,
-        KIND_META, KIND_QUEUE_ENTRY, QUEUE_ORDER_STEP,
+        WebPlayAdmission, KIND_META, KIND_QUEUE_ENTRY, QUEUE_ORDER_STEP,
     };
     use std::{path::PathBuf, sync::Arc};
     use tempfile::TempDir;
@@ -6160,21 +6257,30 @@ mod tests {
         let key = "music:alice";
         assert_eq!(store.register_web_playback(key, "song-1", Some("tab-a"), Some(100), 10_000), "tab-a");
         assert_eq!(store.register_web_playback(key, "song-2", Some("tab-b"), Some(100), 11_000), "tab-b");
-        assert!(store.admit_web_play_report(key, "song-1", true, Some("tab-a"), 20_000), "tab A counts after tab B");
-        assert!(
-            !store.admit_web_play_report(key, "song-1", true, Some("tab-b"), 20_000),
+        assert_eq!(
+            store.admit_web_play_report(key, "song-1", true, Some("tab-a"), 20_000),
+            WebPlayAdmission::Admitted,
+            "tab A counts after tab B"
+        );
+        assert_eq!(
+            store.admit_web_play_report(key, "song-1", true, Some("tab-b"), 20_000),
+            WebPlayAdmission::Dropped,
             "tab B cannot count tab A track"
         );
-        assert!(!store.admit_web_play_report(key, "song-1", true, Some("unknown"), 20_000));
+        assert_eq!(
+            store.admit_web_play_report(key, "song-1", true, Some("unknown"), 20_000),
+            WebPlayAdmission::Dropped
+        );
         let minted = store.register_web_playback(key, "song-3", None, Some(100), 21_000);
         assert!(minted.starts_with("web-"), "an unset id gets minted: {minted}");
-        assert!(store.admit_web_play_report(key, "song-3", true, Some(&minted), 22_000));
+        assert_eq!(store.admit_web_play_report(key, "song-3", true, Some(&minted), 22_000), WebPlayAdmission::Admitted);
         let overlong = "x".repeat(super::MAX_PLAYBACK_ID_CHARS + 1);
         let reminted = store.register_web_playback(key, "song-4", Some(&overlong), Some(100), 23_000);
         assert_ne!(reminted, overlong, "an overlong id gets minted instead");
         store.register_web_playback(key, "song-1", Some("tab-a"), Some(100), 200_000);
-        assert!(
+        assert_eq!(
             store.admit_web_play_report(key, "song-1", true, Some("tab-a"), 200_000),
+            WebPlayAdmission::Admitted,
             "resume refresh re-evidences"
         );
         for index in 0..super::MAX_WEB_PLAYBACKS_PER_USER + 2 {
@@ -6186,8 +6292,9 @@ mod tests {
                 300_000,
             );
         }
-        assert!(
-            !store.admit_web_play_report(key, "song-1", true, Some("tab-a"), 301_000),
+        assert_eq!(
+            store.admit_web_play_report(key, "song-1", true, Some("tab-a"), 301_000),
+            WebPlayAdmission::Dropped,
             "the oldest attempt is evicted past the cap"
         );
     }
@@ -6200,17 +6307,87 @@ mod tests {
         assert_eq!(store.register_web_playback(key, "song-1", Some("web-1"), Some(100), 10_000), "web-1");
         let minted = store.register_web_playback(key, "song-2", None, Some(100), 11_000);
         assert_ne!(minted, "web-1", "a minted id skips the live client id");
-        assert!(
+        assert_eq!(
             store.admit_web_play_report(key, "song-1", true, Some("web-1"), 12_000),
+            WebPlayAdmission::Admitted,
             "the first attempt still counts"
         );
-        assert!(store.admit_web_play_report(key, "song-2", true, Some(&minted), 12_000), "the minted attempt counts");
+        store.confirm_web_playback_recorded(key, "song-1", Some("web-1"));
+        assert_eq!(
+            store.admit_web_play_report(key, "song-2", true, Some(&minted), 12_000),
+            WebPlayAdmission::Admitted,
+            "the minted attempt counts"
+        );
         assert_eq!(
             store.register_web_playback(key, "song-1", Some("web-1"), Some(100), 13_000),
             "web-1",
             "an explicit refresh reuses its id"
         );
-        assert!(store.admit_web_play_report(key, "song-1", true, Some("web-1"), 14_000));
+        assert_eq!(
+            store.admit_web_play_report(key, "song-1", true, Some("web-1"), 14_000),
+            WebPlayAdmission::AlreadyRecorded,
+            "a refresh keeps the consumed attempt consumed"
+        );
+    }
+
+    #[test]
+    fn recorded_playback_attempts_consume_until_they_expire() {
+        let dir = TempDir::new().expect("temp dir");
+        let store = test_store(dir.path());
+        let key = "music:alice";
+        store.register_web_playback(key, "song-1", Some("tab-a"), Some(100), 10_000);
+        assert_eq!(store.admit_web_play_report(key, "song-1", true, Some("tab-a"), 20_000), WebPlayAdmission::Admitted);
+        // A duplicate while the first submission is in flight drops
+        // and spends no budget; its retry after landing answers
+        // already recorded.
+        assert_eq!(
+            store.admit_web_play_report(key, "song-1", true, Some("tab-a"), 20_500),
+            WebPlayAdmission::Dropped,
+            "a concurrent duplicate drops"
+        );
+        store.confirm_web_playback_recorded(key, "song-1", Some("tab-a"));
+        for index in 0..super::MAX_WEB_REPORTS_PER_MINUTE {
+            let now_ms = 21_000 + i64::try_from(index).expect("loop index fits");
+            assert_eq!(
+                store.admit_web_play_report(key, "song-1", true, Some("tab-a"), now_ms),
+                WebPlayAdmission::AlreadyRecorded,
+                "retries answer already recorded past the budget"
+            );
+        }
+        assert_eq!(
+            store.admit_web_play_report(key, "song-2", true, Some("tab-a"), 22_000),
+            WebPlayAdmission::Dropped,
+            "the consumed attempt stays bound to its track"
+        );
+        // A failed submission releases its claim and counts on retry.
+        store.register_web_playback(key, "song-2", Some("tab-b"), Some(100), 23_000);
+        assert_eq!(store.admit_web_play_report(key, "song-2", true, Some("tab-b"), 24_000), WebPlayAdmission::Admitted);
+        store.release_web_playback_recording(key, "song-2", Some("tab-b"));
+        assert_eq!(
+            store.admit_web_play_report(key, "song-2", true, Some("tab-b"), 25_000),
+            WebPlayAdmission::Admitted,
+            "a released claim counts on retry"
+        );
+        store.confirm_web_playback_recorded(key, "song-2", Some("tab-b"));
+        // A refresh of the same track keeps the consumption.
+        store.register_web_playback(key, "song-2", Some("tab-b"), Some(100), 26_000);
+        assert_eq!(
+            store.admit_web_play_report(key, "song-2", true, Some("tab-b"), 27_000),
+            WebPlayAdmission::AlreadyRecorded,
+            "a resume refresh does not free a consumed attempt"
+        );
+        // tab-a expires at 170_000 (10_000 + 100s + 60s slack).
+        assert_eq!(
+            store.admit_web_play_report(key, "song-1", true, Some("tab-a"), 170_000),
+            WebPlayAdmission::Dropped,
+            "after expiry the attempt must register again"
+        );
+        store.register_web_playback(key, "song-1", Some("tab-a"), Some(100), 171_000);
+        assert_eq!(
+            store.admit_web_play_report(key, "song-3", true, Some("tab-a"), 172_000),
+            WebPlayAdmission::Dropped,
+            "a fresh attempt binds to its new track"
+        );
     }
 
     #[tokio::test]

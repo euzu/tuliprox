@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+- **Web scrobble retries cannot count twice, Spotify saves bind to the destination they first saw, and
+  playlist pages count only the playlists they can still serve.** A Web playback attempt is consumed by its
+  first recorded play and stays in the bounded per-user map until it expires: resubmitting its playback id
+  answers `{ "recorded": true }` without counting the play again or forwarding a second provider report, so
+  a retry after a lost response is safe. A Spotify save binds to the destination state observed before
+  fetching (one playlist id at one revision, or no playlist for the source) and the commit compares it under
+  the lock - it creates only while the source is still absent and replaces only while the same playlist
+  still carries the bound revision, otherwise it answers `409 playlist_superseded` and stores nothing.
+  Playlist listings recheck eligibility per owner before slicing, so `total` and the returned page describe
+  the same list instead of a short page under a stale total. The Web UI player sends every scrobble attempt
+  and queue write through one sender per playback and one queue writer, retries a failed playlist restart
+  from offset zero, and a Spotify re-import save sends the revision its preview was bound to.
+
 - **The Web UI player batches queue edits, pages album, artist and playlist lists, and keeps its lists bounded.**
   Album tracks, artist top tracks and albums, and the playlists list now load in pages on scroll instead of
   one capped read, and every infinite list appends into the buffer it already holds instead of recloning all
