@@ -8,7 +8,7 @@ use crate::{
     utils,
     utils::get_default_path_for_home,
 };
-use log::{error, info};
+use log::{error, info, warn};
 use path_clean::PathClean;
 use shared::{
     defaults::{
@@ -47,15 +47,47 @@ fn create_directories(cfg: &Config, temp_path: &Path) {
     // Iterate over the paths, filter out `None` values, and process the `Some(path)` values.
     for path in &paths {
         if !path.exists() {
+            // Every missing ancestor joins the sync list, so the
+            // parent of each directory this creation makes syncs
+            // before startup relies on the tree below it.
+            let mut created = Vec::new();
+            let mut current = Some(path.as_path());
+            while let Some(candidate) = current {
+                if candidate.as_os_str().is_empty() || candidate.exists() {
+                    break;
+                }
+                created.push(candidate.to_path_buf());
+                current = candidate.parent();
+            }
+            created.reverse();
             // Create the directory tree if it doesn't exist
             let path_value = path.to_str().unwrap_or("?");
             if let Err(e) = std::fs::create_dir_all(path) {
                 error!("Failed to create directory {path_value}: {e}");
             } else {
                 info!("Created directory: {path_value}");
+                // Best effort: startup happens before any flush
+                // acknowledges a publication below these trees.
+                for created_dir in &created {
+                    sync_parent_directory_best_effort(created_dir);
+                }
             }
         }
     }
+}
+
+/// Syncs the parent directory of `path`, best effort: a failure
+/// only logs. A no-op without unix directory sync.
+fn sync_parent_directory_best_effort(path: &Path) {
+    #[cfg(unix)]
+    {
+        let parent = path.parent().filter(|parent| !parent.as_os_str().is_empty()).unwrap_or(Path::new("."));
+        if let Err(err) = std::fs::File::open(parent).and_then(|directory| directory.sync_all()) {
+            warn!("Failed to sync parent directory of {}: {err}", path.display());
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = path;
 }
 
 #[derive(Clone, Copy)]
@@ -507,6 +539,29 @@ mod tests {
             let prepared = config.video.and_then(|video| video.recording).expect("recording").directory;
             assert_eq!(resolve_recording_directory(raw, "/home/tp"), prepared, "raw directory {raw:?}");
         }
+    }
+
+    #[test]
+    fn create_directories_creates_the_nested_trees_inside_the_temp_dir() {
+        let dir = tempdir().expect("temp dir");
+        let storage = dir.path().join("nested").join("storage");
+        let backup = dir.path().join("backup");
+        let user_config = dir.path().join("user-config");
+        let temp_path = storage.join("temp");
+        let config = Config {
+            storage_dir: storage.to_string_lossy().into_owned(),
+            backup_dir: Some(backup.to_string_lossy().into_owned()),
+            user_config_dir: Some(user_config.to_string_lossy().into_owned()),
+            video: None,
+            reverse_proxy: None,
+            metadata_update: None,
+            ..Default::default()
+        };
+        super::create_directories(&config, &temp_path);
+        assert!(storage.is_dir(), "the nested storage directory is created");
+        assert!(backup.is_dir(), "the backup directory is created");
+        assert!(user_config.is_dir(), "the user config directory is created");
+        assert!(temp_path.is_dir(), "the temp directory is created");
     }
 
     #[test]

@@ -906,8 +906,9 @@ pub async fn scrobble(req: SubsonicRequest) -> SubsonicResult<Value> {
             let _ = req.state.subsonic_users.scrobble_connections_loaded(&key, auth_epoch).await;
             // A newer report of this client may have replaced the
             // row while the connections loaded; only the current
-            // row forwards, so the providers keep the report
-            // order the local list shows. A report the store
+            // row enqueues here, so the providers keep the report
+            // order the local list shows. The worker does not
+            // check the row again before sending. A report the store
             // dropped at insert carries no sequence and keeps its
             // captured epoch on the event, so the hook drops it
             // by epoch instead.

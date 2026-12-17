@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+- **Music state sync targets stay pending from directory creation, the shutdown flush waits for admitted
+  writers, and a gone users directory clears only the database sync target.** A first creation records the
+  sync target of every directory it creates under one store lock before staging, so a failed staging write
+  or a concurrent second account cannot acknowledge a hierarchy nobody synced; config startup syncs the
+  parent of every directory it creates, best effort. The shutdown flush waits for admitted writers before
+  its final pending sync scan, and a flush retries pending directory syncs under the write gate even when
+  the database cannot be loaded. Deleting an account whose users directory is already gone clears only the
+  database sync target. The music documentation now requires a consistent backup (source stopped, or an
+  atomic snapshot of database and logs together) and states that the now-playing current-row check runs
+  when a note is queued, not when the provider worker sends it, so a note superseded or expired while
+  queued can still be sent, as with a Subsonic REST report.
+
 - **Music state creation syncs the storage directory chain, the shutdown flush retries pending syncs of
   restored accounts, and account deletion keeps an unconfirmed pending sync.** A first flush now also
   syncs the parent of the storage directory and of every missing ancestor directory it creates. The
@@ -221,12 +233,13 @@
   submission instead of losing the count to an expired note.
 
 - **Music state flushes write only the records a commit touched, a write-ahead log without its database fails
-  instead of loading empty, and a superseded now-playing report never reaches the providers.** Commits now track
+  instead of loading empty, and a now-playing report superseded before enqueue is dropped.** Commits now track
   the record keys they change, so a queue position save writes one meta record instead of comparing whole user
   states on every flush. A missing main database with a pending write-ahead log answers as an error and stays
   unloaded until the log clears, instead of starting empty beside committed work. A now-playing report that a
   newer report from the same client replaced while it waited for the scrobble connection load is dropped instead
-  of forwarding out of order.
+  of forwarding out of order. Once queued, a now-playing note is not checked again before the provider sends
+  it, so a note superseded or expired while queued can still be sent, as with a Subsonic REST report.
 
 - **The queue panel browses past the playback window without losing its place.** The player keeps a playback
   window around the current track and a separate browse range for the queue panel: scrolling the panel loads

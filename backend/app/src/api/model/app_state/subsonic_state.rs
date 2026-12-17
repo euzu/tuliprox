@@ -1445,9 +1445,59 @@ pub fn ensure_comment_len(comment: &str) -> Result<(), UserStateError> {
 #[derive(Default)]
 struct PendingDirSyncs {
     targets: Mutex<BTreeSet<PathBuf>>,
+    /// Serializes discovery, recording and creation of the shared
+    /// storage hierarchy, so no second writer can rely on a new
+    /// directory before its sync target is pending. Held only for
+    /// that step, never across staging or publication.
+    hierarchy: Mutex<()>,
+    /// Writers `persist_snapshot` admitted and has not finished.
+    /// The shutdown flush waits for this count to reach zero
+    /// before its final pending-target scan.
+    writers: AtomicU64,
+    writers_drained: tokio::sync::Notify,
+}
+
+/// One admitted writer. Dropping the last clone decrements the
+/// store writer count and wakes a waiting shutdown flush. The
+/// blocking write holds a clone, so an aborted flush future does
+/// not release the count while its write still runs.
+struct AdmittedWriter {
+    pending: Arc<PendingDirSyncs>,
+}
+
+impl Drop for AdmittedWriter {
+    fn drop(&mut self) {
+        if self.pending.writers.fetch_sub(1, Ordering::SeqCst) == 1 {
+            self.pending.writers_drained.notify_waiters();
+        }
+    }
 }
 
 impl PendingDirSyncs {
+    /// Records targets as pending before any writer relies on
+    /// the directories behind them.
+    fn record(&self, targets: &[PathBuf]) { lock(&self.targets).extend(targets.iter().cloned()); }
+
+    /// Admits one writer until the returned token drops.
+    fn admit_writer(self: &Arc<Self>) -> Arc<AdmittedWriter> {
+        self.writers.fetch_add(1, Ordering::SeqCst);
+        Arc::new(AdmittedWriter { pending: Arc::clone(self) })
+    }
+
+    /// Waits until no admitted writer runs. The caller bounds
+    /// the wait with the shutdown deadline.
+    async fn wait_for_no_writers(&self) {
+        loop {
+            let notified = self.writers_drained.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.writers.load(Ordering::SeqCst) == 0 {
+                return;
+            }
+            notified.await;
+        }
+    }
+
     /// Every pending target, ancestor first.
     fn targets(&self) -> Vec<PathBuf> {
         let mut targets: Vec<PathBuf> = lock(&self.targets).iter().cloned().collect();
@@ -1986,6 +2036,34 @@ impl SubsonicUserState {
         Some((key.clone(), username.clone()))
     }
 
+    /// Lists one users directory for the delete below. A missing
+    /// directory confirms absence; any other listing error
+    /// confirms nothing, so the caller keeps the database sync
+    /// target pending. Returns the entries, whether the
+    /// directory is absent, and whether listing it failed.
+    async fn list_state_dir(dir: &Path) -> (Vec<PathBuf>, bool, bool) {
+        let mut entries = match tokio::fs::read_dir(dir).await {
+            Ok(entries) => entries,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return (Vec::new(), true, false),
+            Err(err) => {
+                log::warn!("could not list user state dir {}: {err}", dir.display());
+                return (Vec::new(), false, true);
+            }
+        };
+        let mut paths = Vec::new();
+        loop {
+            match entries.next_entry().await {
+                Ok(Some(entry)) => paths.push(entry.path()),
+                Ok(None) => break,
+                Err(err) => {
+                    log::warn!("could not list user state dir {}: {err}", dir.display());
+                    break;
+                }
+            }
+        }
+        (paths, false, false)
+    }
+
     /// Deletes the state file of one key plus its sidecars. This is
     /// the only file deletion in the store, and the account delete
     /// endpoint is its only caller. The entry stays reachable while
@@ -2016,18 +2094,7 @@ impl SubsonicUserState {
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_default();
         let dir = self.storage_dir.join("subsonic").join("users");
-        let Ok(mut entries) = tokio::fs::read_dir(&dir).await else { return };
-        let mut paths: Vec<PathBuf> = Vec::new();
-        loop {
-            match entries.next_entry().await {
-                Ok(Some(entry)) => paths.push(entry.path()),
-                Ok(None) => break,
-                Err(err) => {
-                    log::warn!("could not list user state dir {}: {err}", dir.display());
-                    break;
-                }
-            }
-        }
+        let (paths, dir_absent, dir_unlisted) = Self::list_state_dir(&dir).await;
         let mut deleted_any = false;
         let main_path = dir.join(&main_name);
         let mut main_gone = false;
@@ -2088,10 +2155,12 @@ impl SubsonicUserState {
         // later flush of a recreated account must retry the sync
         // instead of trusting the restored marker.
         let confirmed_gone = main_gone
-            || matches!(
-                tokio::fs::metadata(&main_path).await,
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound
-            );
+            || dir_absent
+            || (!dir_unlisted
+                && matches!(
+                    tokio::fs::metadata(&main_path).await,
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound
+                ));
         if confirmed_gone {
             self.pending_dir_syncs.forget(&main_path);
         }
@@ -2596,6 +2665,8 @@ impl SubsonicUserState {
 
     /// Writes the current state of one user to its file at once,
     /// skipping the write when the persisted version is not older.
+    /// Pending directory syncs retry first, without loading the
+    /// database, so an unreadable file cannot block them.
     /// A snapshot that goes stale from a rollover while waiting for
     /// the write lock is recaptured and retried, up to three
     /// attempts, unless a newer snapshot is already persisted.
@@ -2605,6 +2676,19 @@ impl SubsonicUserState {
         for _ in 0..3 {
             if !self.is_configured(key) {
                 return Err(UserStateError::Retired);
+            }
+            // Pending directory syncs retry under the write gate
+            // before the load, so a cold or unreadable database
+            // cannot block them. A failed retry does not stop the
+            // flush below: every acknowledging path there retries
+            // the pending targets and surfaces the failure before
+            // counting the state as written.
+            let path = self.user_path(key);
+            if !self.pending_dir_syncs.targets_for(&path).is_empty() {
+                let _gate = entry.write_lock.lock().await;
+                if let Err(err) = retry_dir_sync_pending(&self.pending_dir_syncs, &entry, &path).await {
+                    log::warn!("pending directory sync retry for {key} failed before the load: {err}");
+                }
             }
             self.ensure_loaded(&entry, key).await?;
             if entry.retired.load(Ordering::SeqCst) {
@@ -2640,8 +2724,12 @@ impl SubsonicUserState {
     /// acknowledging a publication nobody confirmed. Retired and
     /// blocked keys stay excluded. A key that fails to load or
     /// flush logs a warning and stays dirty, so one bad file
-    /// cannot block the others on shutdown.
+    /// cannot block the others on shutdown. The flush first waits
+    /// for writers it admitted, within the caller's shutdown
+    /// deadline, so a writer that records a sync target while
+    /// running still joins the final scan.
     pub async fn flush_all(&self) {
+        self.pending_dir_syncs.wait_for_no_writers().await;
         let pending = self.pending_dir_syncs.targets();
         let configured: Vec<String> = {
             let accounts = lock(&self.accounts);
@@ -2740,10 +2828,11 @@ impl SubsonicUserState {
 
     /// Whether the row with this report sequence is still the
     /// current row of its user and client. A report that waited
-    /// on a load checks this before it forwards, so a newer
-    /// report of the same client wins even when it enqueued
+    /// on a load checks this before it enqueues its forward, so a
+    /// newer report of the same client wins even when it enqueued
     /// first. The check runs under the same lock that accepts
-    /// newer reports.
+    /// newer reports. Once queued, the provider worker does not
+    /// check the row again before sending.
     pub fn now_playing_is_current(&self, key: &str, client: &str, report_seq: u64) -> bool {
         if report_seq == 0 {
             return false;
@@ -3424,6 +3513,7 @@ async fn persist_snapshot(
     username: &str,
     mut snapshot: FlushSnapshot,
 ) -> Result<PersistOutcome, UserStateError> {
+    let writer = pending.admit_writer();
     let mut key_guard = DirtyKeyGuard::new(
         Arc::clone(entry),
         std::mem::take(&mut snapshot.dirty_keys),
@@ -3507,7 +3597,7 @@ async fn persist_snapshot(
         gate: Some(write_guard),
         key_guard,
     };
-    let outcome = dispatch_write_plan(pending, entry, key, username, &path, snapshot.generation, plan).await?;
+    let outcome = dispatch_write_plan(pending, &writer, entry, key, username, &path, snapshot.generation, plan).await?;
     if matches!(outcome, PersistOutcome::Written { .. } | PersistOutcome::AlreadyPersisted) {
         retry_dir_sync_pending(pending, entry, &path).await?;
     }
@@ -3533,8 +3623,10 @@ struct WritePlan {
 /// after its baseline check. A reacquired gate rechecks
 /// retirement before any further work, so a retry never writes
 /// for an entry the delete already retired.
+#[allow(clippy::too_many_arguments)]
 async fn dispatch_write_plan(
     pending: &Arc<PendingDirSyncs>,
+    writer: &Arc<AdmittedWriter>,
     entry: &Arc<UserEntry>,
     key: &str,
     username: &str,
@@ -3556,9 +3648,18 @@ async fn dispatch_write_plan(
             }
             gate
         };
-        let dispatched =
-            dispatch_snapshot_write(pending, entry, key, path, gate, plan.upserts, plan.deletes, plan.allow_create)
-                .await;
+        let dispatched = dispatch_snapshot_write(
+            pending,
+            Arc::clone(writer),
+            entry,
+            key,
+            path,
+            gate,
+            plan.upserts,
+            plan.deletes,
+            plan.allow_create,
+        )
+        .await;
         match dispatched {
             Ok(()) => {
                 #[cfg(test)]
@@ -3685,6 +3786,7 @@ async fn vanished_retry_plan(
 #[allow(clippy::too_many_arguments)]
 async fn dispatch_snapshot_write(
     pending: &Arc<PendingDirSyncs>,
+    writer: Arc<AdmittedWriter>,
     entry: &Arc<UserEntry>,
     key: &str,
     path: &Path,
@@ -3702,6 +3804,7 @@ async fn dispatch_snapshot_write(
     let pending_write = Arc::clone(pending);
     let write_path = path.to_path_buf();
     let dispatched = tokio::task::spawn_blocking(move || {
+        let _writer = writer;
         let _gate = gate;
         #[cfg(test)]
         if let Some(hold) = &write_hold {
@@ -4307,7 +4410,9 @@ fn chmod_owner_only(_path: &Path) {}
 /// directory and any missing ancestors above it, so the caller
 /// can sync the parent of each one before counting a publication
 /// below them as durable.
-fn ensure_users_dir(parent: &Path) -> io::Result<Vec<PathBuf>> {
+/// The missing ancestors of `parent`, ancestor first: `parent`
+/// up to, not including, the first existing ancestor.
+fn missing_ancestors(parent: &Path) -> io::Result<Vec<PathBuf>> {
     let mut created = Vec::new();
     let mut current = Some(parent);
     while let Some(path) = current {
@@ -4324,6 +4429,11 @@ fn ensure_users_dir(parent: &Path) -> io::Result<Vec<PathBuf>> {
         }
     }
     created.reverse();
+    Ok(created)
+}
+
+fn ensure_users_dir(parent: &Path) -> io::Result<Vec<PathBuf>> {
+    let created = missing_ancestors(parent)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
@@ -4428,7 +4538,9 @@ fn publish_db_staging(
 /// after the plan was built, and no incremental write follows
 /// the publication. A destination WAL refuses publication and
 /// stays in place. On failure only the staging artifacts are
-/// removed; a directory sync failure after the move keeps the
+/// removed, and the sync targets of every directory this
+/// creation made stay pending for the next flush; a directory
+/// sync failure after the move keeps the
 /// published file, merges the unsynced targets into the
 /// pending set, and surfaces through the caller's
 /// unknown-baseline path instead.
@@ -4441,11 +4553,25 @@ fn create_user_db_from_records(
 ) -> io::Result<()> {
     let mut sync_targets = creation_sync_targets(path);
     if let Some(parent) = path.parent() {
-        // Each directory this creation makes joins the chain as a
-        // target, so its parent syncs too: the storage directory
-        // and any missing ancestors above it included. Publication
-        // appends the database file itself last.
-        sync_targets.extend(ensure_users_dir(parent)?);
+        // Discovery, recording and creation of the shared
+        // hierarchy run as one step under the store hierarchy
+        // lock, so a concurrent second account cannot rely on a
+        // new directory before its target is pending. Each
+        // directory this creation makes records its parent sync
+        // target at once, before staging: a failed staging write
+        // keeps the targets pending for the next flush instead of
+        // losing the entry of the storage directory and its
+        // missing ancestors. Publication still syncs the whole
+        // chain and appends the database file itself last; a
+        // target leaves the pending set only after its sync.
+        let created = {
+            let _hierarchy = lock(&pending.hierarchy);
+            let created = missing_ancestors(parent)?;
+            pending.record(&created);
+            ensure_users_dir(parent)?;
+            created
+        };
+        sync_targets.extend(created);
     }
     sort_ancestor_first(&mut sync_targets);
     sync_targets.dedup();
@@ -7924,6 +8050,113 @@ mod tests {
         assert_eq!(read_state_db(&path).starred.get("song-1"), Some(&100));
     }
 
+    #[test]
+    fn failed_staging_keeps_the_created_hierarchy_targets_pending() {
+        let dir = TempDir::new().expect("temp dir");
+        let storage = dir.path().join("storage");
+        let path = user_file(&storage, "music:alice");
+        let subsonic_dir = storage.join("subsonic");
+        let users_dir = subsonic_dir.join("users");
+        let pending = Arc::new(super::PendingDirSyncs::default());
+        let mut data = UserStateData { username: "alice".to_string(), ..Default::default() };
+        data.set_starred("song-1".to_string(), 100);
+        let records = complete_records(&data);
+        let pending_ref = Arc::clone(&pending);
+        let err = super::write_user_diff_inner(
+            &path,
+            &records,
+            &[],
+            true,
+            &|path| tuliprox_repository::sync_parent_directory(path),
+            &|| Err(std::io::Error::other("injected staging failure")),
+            &pending_ref,
+        )
+        .expect_err("the staging failure reaches the caller");
+        assert_eq!(err.to_string(), "injected staging failure");
+        assert!(!path.exists(), "nothing is published");
+        assert_eq!(
+            pending.targets(),
+            vec![storage.clone(), subsonic_dir.clone(), users_dir.clone()],
+            "every created directory stays pending when staging fails"
+        );
+        let synced = Arc::new(std::sync::Mutex::new(Vec::<PathBuf>::new()));
+        let sync = {
+            let synced = Arc::clone(&synced);
+            move |target: &std::path::Path| -> std::io::Result<()> {
+                synced.lock().expect("sync log").push(target.to_path_buf());
+                Ok(())
+            }
+        };
+        super::write_user_diff_inner(&path, &records, &[], true, &sync, &|| Ok(()), &pending_ref)
+            .expect("the retry publishes");
+        assert_eq!(pending.targets(), vec![storage.clone()], "only the storage root target remains");
+        pending.sync_targets(&pending.targets(), &sync).expect("the retry syncs the storage root");
+        assert!(pending.targets().is_empty(), "the retry clears the pending set");
+        assert_eq!(
+            *synced.lock().expect("sync log"),
+            vec![subsonic_dir, users_dir, path.clone(), storage],
+            "the next flush syncs the kept storage root target"
+        );
+    }
+
+    #[test]
+    fn second_account_during_first_staging_still_syncs_the_shared_ancestors() {
+        let dir = TempDir::new().expect("temp dir");
+        let storage = dir.path().join("storage");
+        let alice_path = user_file(&storage, "music:alice");
+        let bob_path = user_file(&storage, "music:bob");
+        let subsonic_dir = storage.join("subsonic");
+        let users_dir = subsonic_dir.join("users");
+        let pending = Arc::new(super::PendingDirSyncs::default());
+        let synced = Arc::new(std::sync::Mutex::new(Vec::<PathBuf>::new()));
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let mut alice = UserStateData { username: "alice".to_string(), ..Default::default() };
+        alice.set_starred("song-1".to_string(), 100);
+        let alice_records = complete_records(&alice);
+        let alice_pending = Arc::clone(&pending);
+        let alice_thread = std::thread::spawn(move || {
+            let after_staging = move || -> std::io::Result<()> {
+                let _ = entered_tx.send(());
+                let _ = release_rx.recv();
+                Err(std::io::Error::other("injected staging failure"))
+            };
+            super::write_user_diff_inner(
+                &alice_path,
+                &alice_records,
+                &[],
+                true,
+                &|_| Ok(()),
+                &after_staging,
+                &alice_pending,
+            )
+        });
+        entered_rx.recv_timeout(std::time::Duration::from_secs(5)).expect("the first creation reaches staging");
+        let mut bob = UserStateData { username: "bob".to_string(), ..Default::default() };
+        bob.set_starred("song-2".to_string(), 200);
+        let sync_bob = {
+            let synced = Arc::clone(&synced);
+            move |target: &std::path::Path| -> std::io::Result<()> {
+                synced.lock().expect("sync log").push(target.to_path_buf());
+                Ok(())
+            }
+        };
+        super::write_user_diff_inner(&bob_path, &complete_records(&bob), &[], true, &sync_bob, &|| Ok(()), &pending)
+            .expect("the second creation publishes");
+        let retry_targets = pending.targets_for(&bob_path);
+        pending.sync_targets(&retry_targets, &sync_bob).expect("the second flush retries its pending targets");
+        assert_eq!(
+            *synced.lock().expect("sync log"),
+            vec![subsonic_dir, users_dir, bob_path.clone(), storage.clone()],
+            "the second account syncs the storage root the first creation made"
+        );
+        assert!(pending.targets().is_empty(), "no target stays pending");
+        let _ = release_tx.send(());
+        let err = alice_thread.join().expect("first creation thread").expect_err("the first staging fails");
+        assert_eq!(err.to_string(), "injected staging failure");
+        assert!(pending.targets().is_empty(), "the failed first staging resurrects no synced target");
+    }
+
     #[tokio::test]
     async fn failed_recreation_keeps_earlier_pending_sync_targets() {
         let dir = TempDir::new().expect("temp dir");
@@ -8057,6 +8290,54 @@ mod tests {
         assert_eq!(read_state_db(&path).starred.get("song-1"), Some(&100));
     }
 
+    #[tokio::test]
+    async fn flush_all_waits_for_an_admitted_writer_that_records_a_sync_target() {
+        let dir = TempDir::new().expect("temp dir");
+        let store = Arc::new(test_store(dir.path()));
+        store
+            .update("music:alice", |data| {
+                data.set_starred("song-1".to_string(), 100);
+                Ok(())
+            })
+            .await
+            .expect("commit");
+        let path = user_file(dir.path(), "music:alice");
+        assert!(!path.exists(), "no database exists before the admitted writer");
+        let entry = store.entry_for("music:alice");
+        entry.test_fail_dir_sync.store(true, std::sync::atomic::Ordering::SeqCst);
+        let hold = store.arm_test_hold("music:alice", super::TestGatePoint::DuringAtomicWrite);
+        let writer_store = Arc::clone(&store);
+        let writer = tokio::spawn(async move { writer_store.flush_user("music:alice").await });
+        for _ in 0..5000 {
+            if hold.entered_count() >= 1 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+        assert_eq!(hold.entered_count(), 1, "the admitted writer parks inside the batch commit");
+        // The writer outlives a removal and a restoration of its
+        // account, so the restored key has no loaded entry and no
+        // pending target until the writer publishes and its sync
+        // fails.
+        store.seed_accounts_for_test(&[("bob", Some("bob"))]);
+        store.seed_accounts_for_test(&[("alice", Some("alice")), ("bob", Some("bob"))]);
+        let flush_store = Arc::clone(&store);
+        let mut shutdown = tokio::spawn(async move { flush_store.flush_all().await });
+        let waited = tokio::time::timeout(std::time::Duration::from_millis(150), &mut shutdown).await;
+        // Release before asserting: a broken wait must not hang the
+        // parked writer with the test process.
+        hold.release();
+        assert!(waited.is_err(), "the shutdown flush waits for the admitted writer before its final scan");
+        let written = writer.await.expect("writer task");
+        assert!(matches!(written, Err(UserStateError::Io(_))), "the sync failure surfaces: {written:?}");
+        shutdown.await.expect("shutdown flush task");
+        assert!(
+            store.pending_dir_syncs.targets_for(&path).is_empty(),
+            "the shutdown flush retries the target the waited-for writer recorded"
+        );
+        assert_eq!(read_state_db(&path).starred.get("song-1"), Some(&100));
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn delete_keeps_pending_sync_until_the_database_is_confirmed_gone() {
@@ -8111,6 +8392,81 @@ mod tests {
             vec![subsonic_dir, users_dir],
             "a NotFound result clears the database target"
         );
+    }
+
+    #[tokio::test]
+    async fn delete_with_a_gone_users_dir_clears_only_the_database_target() {
+        let dir = TempDir::new().expect("temp dir");
+        let store = test_store(dir.path());
+        store
+            .update("music:alice", |data| {
+                data.set_starred("song-1".to_string(), 100);
+                Ok(())
+            })
+            .await
+            .expect("commit");
+        let entry = store.entry_for("music:alice");
+        entry.test_fail_dir_sync.store(true, std::sync::atomic::Ordering::SeqCst);
+        let failed = store.flush_user("music:alice").await;
+        assert!(matches!(failed, Err(UserStateError::Io(_))), "the sync failure surfaces: {failed:?}");
+        let path = user_file(dir.path(), "music:alice");
+        let subsonic_dir = dir.path().join("subsonic");
+        let users_dir = subsonic_dir.join("users");
+        assert_eq!(
+            store.pending_dir_syncs.targets_for(&path),
+            vec![subsonic_dir.clone(), users_dir.clone(), path.clone()],
+            "the failed flush keeps the whole chain pending"
+        );
+        std::fs::remove_dir_all(&users_dir).expect("users dir removed");
+        store.delete_state_for_key("music:alice").await;
+        assert_eq!(
+            store.pending_dir_syncs.targets_for(&path),
+            vec![subsonic_dir, users_dir],
+            "a gone users dir confirms the absence and clears only the database target"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn flush_retries_directory_sync_when_the_cold_database_is_unreadable() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = TempDir::new().expect("temp dir");
+        let store = test_store(dir.path());
+        store
+            .update("music:alice", |data| {
+                data.set_starred("song-1".to_string(), 100);
+                Ok(())
+            })
+            .await
+            .expect("commit");
+        let entry = store.entry_for("music:alice");
+        entry.test_fail_dir_sync.store(true, std::sync::atomic::Ordering::SeqCst);
+        let failed = store.flush_user("music:alice").await;
+        assert!(matches!(failed, Err(UserStateError::Io(_))), "the sync failure surfaces: {failed:?}");
+        let path = user_file(dir.path(), "music:alice");
+        let subsonic_dir = dir.path().join("subsonic");
+        let users_dir = subsonic_dir.join("users");
+        let expected = vec![subsonic_dir, users_dir, path.clone()];
+        assert_eq!(store.pending_dir_syncs.targets_for(&path), expected, "the failed flush keeps the chain pending");
+        // The database file refuses reads while its parent
+        // directories still open and sync.
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).expect("chmod database");
+        if std::fs::File::open(&path).is_ok() {
+            // Permission bits do not block this process (root): the
+            // case cannot be exercised, so restore and stop.
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).expect("restore mode");
+            return;
+        }
+        store.seed_accounts_for_test(&[]);
+        store.seed_accounts_for_test(&[("alice", Some("alice"))]);
+        let failed = store.flush_user("music:alice").await;
+        assert!(matches!(failed, Err(UserStateError::Io(_))), "the unreadable database fails the load: {failed:?}");
+        assert!(
+            store.pending_dir_syncs.targets_for(&path).is_empty(),
+            "the directory syncs retry without loading the cold database"
+        );
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).expect("restore mode");
+        assert_eq!(read_state_db(&path).starred.get("song-1"), Some(&100), "the database stays exact");
     }
 
     #[test]

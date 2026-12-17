@@ -399,17 +399,24 @@ last change and flushed on shutdown. A first creation builds the complete state 
 database and moves that complete file onto the final name without replacing an existing file, then syncs the
 containing directory of `subsonic`, of `users` and of the database and the parent of every directory the
 creation made above them (the storage directory and any missing ancestors above it) before the flush counts
-as written. The whole chain syncs on every creation, whether the directories already existed or this creation made them. On
-Windows there is no directory sync: the sync is a no-op there, and the durability of the publication comes
+as written. The whole chain syncs on every creation, whether the directories already existed or this creation made
+them. A creation records the sync target of every directory it creates before staging, so a failed staging write
+keeps those targets pending and the next flush retries them. On Windows there is no directory sync: the sync is a
+no-op there, and the durability of the publication comes
 from the write-through move instead. A failed directory sync stays pending: the next flush retries the sync
 before acknowledging the state, even when no record changed. Live in-memory state wins: if a database appears at the path while the flush runs, the flush
 reconciles that file to the live state, so records present only in the appearing file are removed and the live
-records are written. Stop tuliprox before restoring or replacing files under `subsonic/users/`; a file restored
-while it runs does not govern the state. Restore a database together with its write-ahead log (`.wal`, and
-`.wal.tmp` when present) as one set. Restore only the database file only when the source had no pending
-`.wal` or `.wal.tmp` at backup time: a database copied during a transaction or after a crash that was not
-recovered can hold partially written pages, and only its pending log holds the before-images that undo
-them, so a database-only restore from such a source can keep a partial transaction. If the source had a
+records are written. A backup must be consistent: stop the source tuliprox before copying files under
+`subsonic/users/`, or take an atomic filesystem snapshot of the database and its logs together. A copy made
+while the source runs can combine pages from different database states while a transaction runs during the
+copy, and the finished transaction may already have removed its log, so the copy alone cannot undo the
+partial state. Stopping the source only before the restore does not protect a backup taken that way. Stop
+tuliprox before restoring or replacing files under `subsonic/users/`; a file restored while it runs does
+not govern the state. Restore a database together with its write-ahead log (`.wal`, and `.wal.tmp` when
+present) as one set. Restore only the database file when the source had no pending `.wal` or `.wal.tmp` at
+backup time: a database copied during a transaction or after a crash that was not recovered can hold
+partially written pages, and only its pending log holds the before-images that undo them, so a
+database-only restore from such a source can keep a partial transaction. If the source had a
 pending `.wal` or `.wal.tmp` at backup time, restore that log with the database instead. Whether you
 restore the log or not, first remove any `.wal` or `.wal.tmp` beside the target or move them aside and
 keep them aside: a stale write-ahead log beside a different database is refused on load, and the account
@@ -425,9 +432,12 @@ a play queue of at most 5000 entries, and at most 1000 bookmarks. Ratings run fr
 playlist with `public: true` is visible to other music users in `getPlaylists` and `getPlaylist`. Play counts grow
 only on a scrobble submission (`submission=true`, the default); `submission=false` only sets the now-playing entry.
 
-The now-playing list behind `getNowPlaying` is in memory only and is empty after a restart. A now-playing report
-forwards to the scrobbling providers only while its row is still the current row of its user and client, so a newer
-report from the same client keeps the provider order even when the older report waited on the connection load.
+The now-playing list behind `getNowPlaying` is in memory only and is empty after a restart. The current-row
+check runs when a report is handed to the scrobbling providers: it forwards only while its row is still the
+current row of its user and client, so a newer report from the same client keeps the provider order even
+when the older report waited on the connection load. Once a note is queued for a provider, the queue does
+not check the row again: a newer report can replace the row, or the row can expire, while the note waits,
+and the older note can still be sent, as with a Subsonic REST report.
 
 A state file that does not decode is moved aside to `<file>.corrupt-<unix-seconds>` with a warning in the log, and the
 user starts with empty state; the next flush then writes a fresh file instead of overwriting the corrupt one. Other
