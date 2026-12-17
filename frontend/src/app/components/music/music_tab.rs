@@ -268,7 +268,7 @@ pub fn MusicTab() -> Html {
             let root_id = with_nav(&nav_state, &nav_tick, move |state| {
                 if state.stack.back() {
                     let entries = state.stack.entries().to_vec();
-                    Some(state.history.reset(&entries))
+                    Some(state.history.rebase(&entries))
                 } else {
                     None
                 }

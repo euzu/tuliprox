@@ -201,6 +201,9 @@ pub struct HistoryBookkeeper {
     root_id: u64,
     root: Vec<RouteEntry>,
     nodes: HashMap<u64, HistoryNode>,
+    /// Earlier roots a stack only Back rebased away from, kept
+    /// only while a Forward node still chains to them.
+    bases: HashMap<u64, Vec<RouteEntry>>,
 }
 
 impl HistoryBookkeeper {
@@ -214,7 +217,9 @@ impl HistoryBookkeeper {
     /// node holds exactly one entry, so the count grows linearly
     /// with the number of pushed detail pages.
     #[cfg(test)]
-    pub fn stored_route_count(&self) -> usize { self.root.len() + self.nodes.len() }
+    pub fn stored_route_count(&self) -> usize {
+        self.root.len() + self.nodes.len() + self.bases.values().map(Vec::len).sum::<usize>()
+    }
 
     /// Rebuilds the stack of one entry from its parent chain.
     /// The current root id answers the root stack; an unknown or
@@ -225,13 +230,19 @@ impl HistoryBookkeeper {
         }
         let mut entries: Vec<RouteEntry> = Vec::new();
         let mut current = id;
-        while current != self.root_id {
+        let base = loop {
+            if current == self.root_id {
+                break &self.root;
+            }
+            if let Some(base) = self.bases.get(&current) {
+                break base;
+            }
             let node = self.nodes.get(&current)?;
             entries.push(node.entry.clone());
             current = node.parent;
-        }
+        };
         entries.reverse();
-        let mut stack = self.root.clone();
+        let mut stack = base.clone();
         stack.extend(entries);
         Some(stack)
     }
@@ -260,6 +271,8 @@ impl HistoryBookkeeper {
             }
         }
         self.nodes.retain(|id, _| ancestors.contains(id));
+        let nodes = &self.nodes;
+        self.bases.retain(|base_id, _| nodes.values().any(|node| node.parent == *base_id));
         let id = self.allocate_id();
         self.nodes.insert(id, HistoryNode { parent, entry: last.clone() });
         self.pushed.push(id);
@@ -312,14 +325,32 @@ impl HistoryBookkeeper {
     }
 
     /// Forgets every pushed entry and node after a stack only
-    /// navigation (section change, breadcrumb jump, in-app Back
-    /// without a pushed entry, playlist deletion) and keeps the
-    /// given stack as the new root. Returns the fresh root id the
-    /// caller stamps on the current browser entry.
+    /// navigation (section change, breadcrumb jump, playlist
+    /// deletion) and keeps the given stack as the new root.
+    /// Returns the fresh root id the caller stamps on the current
+    /// browser entry.
     pub fn reset(&mut self, stack: &[RouteEntry]) -> u64 {
         self.pushed.clear();
         self.nodes.clear();
+        self.bases.clear();
         self.root = if stack.is_empty() { Vec::new() } else { stack.to_vec() };
+        self.root_id = self.allocate_id();
+        self.root_id
+    }
+
+    /// Moves the root to the shortened stack of an in-app Back
+    /// that had no pushed entry, and returns the fresh root id to
+    /// stamp on the current browser entry. Forward nodes left by
+    /// an earlier browser Back keep their original prefix: the
+    /// old root stays as their base until a new detail push drops
+    /// that branch.
+    pub fn rebase(&mut self, stack: &[RouteEntry]) -> u64 {
+        self.pushed.clear();
+        let old_id = self.root_id;
+        let old_root = std::mem::replace(&mut self.root, stack.to_vec());
+        if !old_root.is_empty() && self.nodes.values().any(|node| node.parent == old_id) {
+            self.bases.insert(old_id, old_root);
+        }
         self.root_id = self.allocate_id();
         self.root_id
     }

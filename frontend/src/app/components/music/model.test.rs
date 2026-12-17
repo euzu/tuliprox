@@ -485,7 +485,7 @@ fn history_stack_only_back_rebases_the_root_on_the_live_prefix() {
 
     let jump_root = bookkeeper.reset(&album_stack);
     assert_eq!(bookkeeper.internal_back(), BackAction::RouteStack);
-    let back_root = bookkeeper.reset(std::slice::from_ref(&albums));
+    let back_root = bookkeeper.rebase(std::slice::from_ref(&albums));
     assert_ne!(jump_root, back_root);
     let reopened = bookkeeper.on_detail_opened(1, 2, &album_stack);
     assert_eq!(reopened, Some(back_root + 1));
@@ -499,6 +499,44 @@ fn history_stack_only_back_rebases_the_root_on_the_live_prefix() {
         Some(album_stack.clone()),
         "forward restores the reopened album once"
     );
+}
+
+#[test]
+fn history_stack_only_back_keeps_forward_details_with_their_prefix() {
+    // Breadcrumb jump to [Albums, X], open Y, browser Back to the
+    // root entry, in-app Back to [Albums]: browser Forward still
+    // restores [Albums, X, Y], until a new detail push drops it.
+    let mut bookkeeper = HistoryBookkeeper::new();
+    let albums = RouteEntry::section(MusicSection::Albums);
+    let artist = RouteEntry::detail(MusicRoute::Artist("ar-x".to_string()), "X".to_string());
+    let album = RouteEntry::detail(MusicRoute::Album("al-y".to_string()), "Y".to_string());
+    let other = RouteEntry::detail(MusicRoute::Album("al-z".to_string()), "Z".to_string());
+    let jump_stack = vec![albums.clone(), artist.clone()];
+    let forward_stack = vec![albums.clone(), artist, album];
+
+    let jump_root = bookkeeper.reset(&jump_stack);
+    let forward_id = bookkeeper.on_detail_opened(2, 3, &forward_stack).expect("detail push");
+    assert_eq!(bookkeeper.on_popstate(Some(jump_root), &forward_stack), Some(jump_stack.clone()));
+    assert_eq!(bookkeeper.internal_back(), BackAction::RouteStack);
+
+    let back_root = bookkeeper.rebase(std::slice::from_ref(&albums));
+    assert_ne!(back_root, jump_root);
+    assert_eq!(
+        bookkeeper.on_popstate(Some(forward_id), std::slice::from_ref(&albums)),
+        Some(forward_stack.clone()),
+        "forward keeps the original prefix of the detail"
+    );
+    assert_eq!(
+        bookkeeper.on_popstate(Some(back_root), &forward_stack),
+        Some(vec![albums.clone()]),
+        "back from the forward detail lands on the rebased root"
+    );
+
+    let other_stack = vec![albums.clone(), other];
+    let other_id = bookkeeper.on_detail_opened(1, 2, &other_stack).expect("new push");
+    assert_eq!(bookkeeper.on_popstate(Some(forward_id), &other_stack), None, "a new push drops the old branch");
+    assert_eq!(bookkeeper.stored_route_count(), 2, "the old base goes with its branch");
+    assert_eq!(bookkeeper.on_popstate(Some(other_id), &[albums]), Some(other_stack));
 }
 
 #[test]
