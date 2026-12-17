@@ -1,6 +1,6 @@
 use super::{
     accent::{apply_accent, load_accent_color, page_is_dark},
-    lyrics::{is_programmatic_scroll, lyric_seek_secs, should_autoscroll, synced_line_index},
+    lyrics::{clamped_scroll_target, lyric_seek_secs, should_autoscroll, synced_line_index, ProgrammaticScroll},
     provider::{use_music_player, use_player_events},
     queue_list::QueueList,
     transport::{SeekBar, TransportButtons, VolumeControl},
@@ -72,9 +72,9 @@ pub fn NowPlaying(props: &NowPlayingProps) -> Html {
     // Generation of the current lyrics fetch: a late answer of
     // an older track must not overwrite the newer track state.
     let lyrics_generation = use_mut_ref(|| 0u64);
-    // Scroll top the auto-scroll set itself, so the scroll event
-    // it triggers does not count as a manual scroll.
-    let programmatic_scroll_top = use_mut_ref(|| None::<i32>);
+    // The auto-scroll currently in flight, so the scroll
+    // events it triggers do not count as manual scrolls.
+    let programmatic_scroll = use_mut_ref(|| None::<ProgrammaticScroll>);
 
     let track_id = track.as_ref().map_or_else(String::new, |track| track.id.clone());
     {
@@ -166,7 +166,7 @@ pub fn NowPlaying(props: &NowPlayingProps) -> Html {
     {
         let lyrics_ref = lyrics_ref.clone();
         let last_scroll_ms = last_scroll_ms.clone();
-        let programmatic_scroll_top = programmatic_scroll_top.clone();
+        let programmatic_scroll = programmatic_scroll.clone();
         use_effect_with((active_line, *tab, track_id.clone()), move |(active, tab, _)| {
             if *tab != NowPlayingTab::Lyrics {
                 return Box::new(|| ()) as Box<dyn FnOnce()>;
@@ -180,8 +180,13 @@ pub fn NowPlaying(props: &NowPlayingProps) -> Html {
                     if let Some(node) = nodes.item(active as u32) {
                         if let Ok(line) = node.dyn_into::<HtmlElement>() {
                             let target = line.offset_top() - container.client_height() / 2 + line.client_height() / 2;
-                            let target = target.max(0);
-                            *programmatic_scroll_top.borrow_mut() = Some(target);
+                            let max_offset = container.scroll_height() - container.client_height();
+                            let target = clamped_scroll_target(target, max_offset);
+                            *programmatic_scroll.borrow_mut() = Some(ProgrammaticScroll::new(
+                                target,
+                                container.scroll_top(),
+                                js_sys::Date::now() as i64,
+                            ));
                             container.set_scroll_top(target);
                         }
                     }
@@ -206,24 +211,26 @@ pub fn NowPlaying(props: &NowPlayingProps) -> Html {
 
     let on_lyrics_scroll = {
         let last_scroll_ms = last_scroll_ms.clone();
-        let programmatic_scroll_top = programmatic_scroll_top.clone();
+        let programmatic_scroll = programmatic_scroll.clone();
         Callback::from(move |event: ScrollEvent| {
-            // The auto-scroll's own scroll event lands on the
-            // recorded target: consume it without starting the
-            // manual-scroll suppression window.
+            // Scroll events of the auto-scroll itself - its
+            // smooth intermediate offsets and its clamped
+            // landing offset - count as programmatic while it
+            // is in flight and start no suppression window. A
+            // scroll outside that flight is a manual scroll.
+            let now_ms = js_sys::Date::now() as i64;
             let scrolled_top =
                 event.target().and_then(|target| target.dyn_into::<HtmlElement>().ok()).map(|el| el.scroll_top());
             if let Some(top) = scrolled_top {
-                let mut pending = programmatic_scroll_top.borrow_mut();
-                if pending.is_some() {
-                    if is_programmatic_scroll(*pending, top) {
-                        *pending = None;
+                let mut pending = programmatic_scroll.borrow_mut();
+                if let Some(tracker) = pending.as_mut() {
+                    if tracker.on_scroll(top, now_ms) {
                         return;
                     }
                     *pending = None;
                 }
             }
-            *last_scroll_ms.borrow_mut() = Some(js_sys::Date::now() as i64);
+            *last_scroll_ms.borrow_mut() = Some(now_ms);
         })
     };
 

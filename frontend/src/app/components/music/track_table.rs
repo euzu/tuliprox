@@ -265,9 +265,10 @@ fn use_track_table_context(props: &TrackTableProps) -> TrackTableContext {
             || ()
         });
     }
-    let rows = use_memo((props.tracks.clone(), props.first_number), |(tracks, first_number)| {
-        track_rows(&tracks.borrow(), *first_number)
-    });
+    let rows = use_memo(
+        (props.tracks.clone(), props.first_number, props.rows_version),
+        |(tracks, first_number, _rows_version)| track_rows(&tracks.borrow(), *first_number),
+    );
     TrackTableContext {
         wiring: TrackTableWiring {
             columns: columns.clone(),
@@ -296,6 +297,12 @@ fn use_track_table_context(props: &TrackTableProps) -> TrackTableContext {
 #[derive(Properties, PartialEq)]
 pub struct TrackTableProps {
     pub tracks: Rc<RefCell<Vec<MusicTrackDto>>>,
+    /// Version of the shared row list. Owners bump it when
+    /// they mutate the list in place (append a page, remove a
+    /// row), so the props and the row cache notice the change
+    /// even though the cell pointer stays the same.
+    #[prop_or_default]
+    pub rows_version: u64,
     /// Shown number of the first row (one-based).
     #[prop_or(1)]
     pub first_number: usize,
@@ -338,6 +345,9 @@ pub fn TrackTable(props: &TrackTableProps) -> Html {
 #[derive(Properties, PartialEq)]
 pub struct TrackPagedTableProps {
     pub tracks: Rc<RefCell<Vec<MusicTrackDto>>>,
+    /// See `TrackTableProps::rows_version`.
+    #[prop_or_default]
+    pub rows_version: u64,
     #[prop_or(1)]
     pub first_number: usize,
     pub total_items: u64,
@@ -371,6 +381,7 @@ pub struct TrackPagedTableProps {
 pub fn TrackPagedTable(props: &TrackPagedTableProps) -> Html {
     let table_props = TrackTableProps {
         tracks: props.tracks.clone(),
+        rows_version: props.rows_version,
         first_number: props.first_number,
         on_add_to_playlist: props.on_add_to_playlist.clone(),
         on_open_album: props.on_open_album.clone(),

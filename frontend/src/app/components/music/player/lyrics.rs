@@ -33,11 +33,57 @@ pub fn should_autoscroll(last_user_scroll_ms: Option<i64>, now_ms: i64) -> bool 
     }
 }
 
-/// Whether a scroll landing on the programmatic target belongs
-/// to the auto-scroll itself, not to the user. Programmatic
+/// How long one programmatic lyric scroll stays in flight at
+/// most, counted from the set call. Smooth scrolling emits
+/// intermediate offsets inside the window; the bound ends the
+/// window even when no landing offset was ever observed.
+pub const LYRIC_PROGRAMMATIC_SCROLL_MS: i64 = 1000;
+
+/// The scroll offset a programmatic scroll can actually land
+/// on: the requested target clamped to the maximum offset the
+/// container allows, floored at zero.
+pub fn clamped_scroll_target(target: i32, max_offset: i32) -> i32 { target.min(max_offset).max(0) }
+
+/// One programmatic lyric scroll in flight. Scroll events
+/// belong to it while it moves toward its target and at most
+/// until the bound passes; once it landed on the target, the
+/// next different offset is a user scroll again. Programmatic
 /// scrolls must not start the manual-scroll suppression window.
-pub fn is_programmatic_scroll(programmatic_top: Option<i32>, scroll_top: i32) -> bool {
-    programmatic_top == Some(scroll_top)
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProgrammaticScroll {
+    target: i32,
+    started_ms: i64,
+    last_top: i32,
+    landed: bool,
+}
+
+impl ProgrammaticScroll {
+    /// Starts tracking at `now_ms` from the offset shown before
+    /// the set call. A container already at the target counts
+    /// as landed, so no later scroll rides on it.
+    pub fn new(target: i32, shown_top: i32, now_ms: i64) -> Self {
+        Self { target, started_ms: now_ms, last_top: shown_top, landed: shown_top == target }
+    }
+
+    /// The offset this scroll moves to.
+    #[cfg(test)]
+    pub const fn target(&self) -> i32 { self.target }
+
+    /// Reports whether a scroll event at `scroll_top` belongs
+    /// to this programmatic scroll.
+    pub fn on_scroll(&mut self, scroll_top: i32, now_ms: i64) -> bool {
+        if now_ms.saturating_sub(self.started_ms) > LYRIC_PROGRAMMATIC_SCROLL_MS {
+            return false;
+        }
+        if self.landed && scroll_top != self.last_top {
+            return false;
+        }
+        self.last_top = scroll_top;
+        if scroll_top == self.target {
+            self.landed = true;
+        }
+        true
+    }
 }
 
 /// The seek target in seconds for a clicked synced line, floored
@@ -92,10 +138,36 @@ mod tests {
     }
 
     #[test]
-    fn only_a_scroll_landing_on_the_programmatic_target_counts_as_programmatic() {
-        assert!(is_programmatic_scroll(Some(120), 120), "the self-triggered scroll lands on the set target");
-        assert!(!is_programmatic_scroll(Some(120), 121), "a different position is a user scroll");
-        assert!(!is_programmatic_scroll(None, 120), "no pending programmatic scroll means a user scroll");
+    fn a_programmatic_scroll_stays_programmatic_while_it_moves() {
+        let mut tracker = ProgrammaticScroll::new(500, 0, 1000);
+        assert!(tracker.on_scroll(120, 1016), "a smooth intermediate offset still belongs to the auto-scroll");
+        assert!(tracker.on_scroll(320, 1032), "the next intermediate offset belongs to the auto-scroll");
+        assert!(tracker.on_scroll(500, 1048), "the landing offset belongs to the auto-scroll");
+        assert_eq!(tracker.target(), 500);
+    }
+
+    #[test]
+    fn a_clamped_programmatic_target_counts_as_programmatic() {
+        assert_eq!(clamped_scroll_target(900, 640), 640, "a target past the end clamps to the maximum offset");
+        assert_eq!(clamped_scroll_target(300, 640), 300, "a reachable target stays");
+        assert_eq!(clamped_scroll_target(-20, 640), 0, "a negative target floors at zero");
+        let mut tracker = ProgrammaticScroll::new(clamped_scroll_target(900, 640), 0, 1000);
+        assert!(tracker.on_scroll(640, 1016), "the clamped landing offset belongs to the auto-scroll");
+    }
+
+    #[test]
+    fn a_scroll_after_the_programmatic_scroll_stopped_is_a_user_scroll() {
+        let mut tracker = ProgrammaticScroll::new(500, 0, 1000);
+        assert!(tracker.on_scroll(500, 1016));
+        assert!(!tracker.on_scroll(560, 1400), "a new scroll after a quiet gap starts the suppression window again");
+    }
+
+    #[test]
+    fn a_programmatic_scroll_expires_at_its_bound() {
+        let mut tracker = ProgrammaticScroll::new(500, 0, 1000);
+        assert!(tracker.on_scroll(120, 1100), "inside the bound the moving scroll is programmatic");
+        assert!(tracker.on_scroll(200, 1999), "still inside the bound");
+        assert!(!tracker.on_scroll(260, 2001), "past the one second bound a scroll is a user scroll");
     }
 
     #[test]

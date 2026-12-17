@@ -69,7 +69,10 @@ invisible entries on output without deleting them: the starred lists, `getPlayli
 visible tracks only), `getPlaylist`, the play queues (the current entry and its index follow the shown entries) and
 `getBookmarks`. A public playlist of another user is filtered by the viewer's target, and `getNowPlaying` shows only
 entries whose track is visible to the viewer; the stars, ratings and play counts on those entries are always the
-viewer's own, never the playing user's. Hidden entries stay stored and reappear unchanged when the target
+viewer's own, never the playing user's. Web player playback appears in `getNowPlaying` like the playback of every
+other Subsonic client: a signed-in music user whose target carries the track sees the Web listener's username, the
+track, and the approximate start time. The Web player section below describes the sharing in full.
+Hidden entries stay stored and reappear unchanged when the target
 carries the tracks again, for example after a filter change and the next target run.
 
 One protocol limit applies to `updatePlaylist`: its `songIndexToRemove` values count the entries as currently
@@ -316,7 +319,7 @@ Playlists, user data and playback state:
 | `getStarred`, `getStarred2`                        | Starred artists, albums and songs.                        |
 | `setRating`                                        | Rate 0 to 5; 0 clears the rating.                         |
 | `scrobble`                                         | Record a play (submission) or a now-playing note.         |
-| `getNowPlaying`                                    | What users are playing right now (in memory).             |
+| `getNowPlaying`                                    | What users are playing right now, incl. Web playback.     |
 | `getPlayQueue`, `savePlayQueue`                    | The saved play queue.                                     |
 | `getPlayQueueByIndex`, `savePlayQueueByIndex`      | Play queue by index (extension).                          |
 | `getBookmarks`, `createBookmark`, `deleteBookmark` | Bookmarks on tracks.                                      |
@@ -435,7 +438,12 @@ playlist with `public: true` is visible to other music users in `getPlaylists` a
 only on a scrobble submission (`submission=true`, the default); `submission=false` only sets the now-playing entry.
 One `scrobble` call carries at most 500 track ids; a larger batch answers a generic error and counts nothing.
 
-The now-playing list behind `getNowPlaying` is in memory only and is empty after a restart. The current-row
+The now-playing list behind `getNowPlaying` is in memory only and is empty after a restart. It is shared between the
+users of one catalog, as with every Subsonic client: Web player playback publishes into the same list, so another
+signed-in music user whose target carries the track can see the Web listener's username, the track, and the
+approximate start time, even when neither scrobbling provider is enabled. The Web player reports under the fixed
+client name `tuliprox-web`, so its row is separate from the row of a REST client that reports without a client name
+and never replaces it. The current-row
 check runs when a report is handed to the scrobbling providers: it forwards only while its row is still the
 current row of its user and client, so a newer report from the same client keeps the provider order even
 when the older report waited on the connection load. Once a note is queued for a provider, the queue does
@@ -648,8 +656,12 @@ the viewport plus a small overscan. When the loaded window slides, the row at th
 in place instead of the list jumping forward. Clear Upcoming is enabled
 whenever tracks follow the current one on the server, and a drag to the first loaded row does nothing while
 unloaded entries sit before it. **Info** lists format, bitrate, duration, year, genre
-and play count. The browser back button leaves detail pages: opening one pushes a history entry and backing out
-pops it.
+and play count. The browser back button leaves detail pages: opening one pushes a history entry stamped with its
+stack, and Back and Forward restore the entry they land on. Web playback is shared like any Subsonic client: while a
+track plays in the Web player, signed-in music users whose target carries the track can see the listener's username,
+the track, and the approximate start time in `getNowPlaying`, even when no scrobbling provider is enabled. The Web
+player reports under the fixed client name `tuliprox-web`, so its row never replaces the row of a REST client that
+reports without a client name.
 
 | Key | Action |
 | :--- | :--- |

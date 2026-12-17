@@ -4,10 +4,11 @@ use super::{
     menus::{play_source, reconcile_star_overrides_at, use_star_overrides, MusicStarButton, TextInputDialog},
     model::{
         append_page_shared, artist_next_page, artist_page_reconciles_top_tracks, format_duration_secs,
-        group_tracks_by_disc, mosaic_cover_urls, playlist_edit_still_current, playlist_header_applies,
-        playlist_header_keeps_rows, playlist_page_action, playlist_paging_blocked, playlist_retry_action,
-        spans_multiple_discs, top_tracks_page_needs_restart, PlaylistPageAction, PlaylistRetry, SearchGuard,
-        COVER_SIZE_CARD, COVER_SIZE_LARGE, COVER_SIZE_SMALL, LIBRARY_PAGE_LIMIT,
+        group_tracks_by_disc, mosaic_cover_urls, next_rows_version, playlist_edit_still_current,
+        playlist_edit_still_current_in_view, playlist_header_applies, playlist_header_keeps_rows, playlist_page_action,
+        playlist_page_reconciles_stars, playlist_paging_blocked, playlist_retry_action, spans_multiple_discs,
+        top_tracks_page_needs_restart, PlaylistPageAction, PlaylistRetry, SearchGuard, COVER_SIZE_CARD,
+        COVER_SIZE_LARGE, COVER_SIZE_SMALL, LIBRARY_PAGE_LIMIT,
     },
     music_tab::MusicPageProps,
     spotify_import::SpotifyImportDialog,
@@ -136,6 +137,7 @@ pub fn AlbumPage(props: &AlbumPageProps) -> Html {
     let detail = use_state(|| None::<(String, Rc<AlbumDetail>)>);
     let failed = use_state(|| None::<String>);
     let loading_more = use_state(|| false);
+    let rows_version = use_state(|| 0u64);
     let retry = use_state(|| 0u32);
     let generation = use_mut_ref(SearchGuard::new);
     // One star owner for the hero button and the track tables.
@@ -151,6 +153,7 @@ pub fn AlbumPage(props: &AlbumPageProps) -> Html {
         let loading_more = loading_more.clone();
         let generation = generation.clone();
         let star_live = star_live.clone();
+        let rows_version = rows_version.clone();
         let on_star_overrides = on_star_overrides.clone();
         let album_id = props.album_id.clone();
         Rc::new(move |offset: usize| {
@@ -162,6 +165,7 @@ pub fn AlbumPage(props: &AlbumPageProps) -> Html {
             let failed = failed.clone();
             let loading_more = loading_more.clone();
             let generation = generation.clone();
+            let rows_version = rows_version.clone();
             let on_star_overrides = on_star_overrides.clone();
             let album_id = album_id.clone();
             spawn_local(async move {
@@ -173,11 +177,11 @@ pub fn AlbumPage(props: &AlbumPageProps) -> Html {
                 match result {
                     Ok(Some(dto)) => {
                         let dto = owned(dto);
-                        let fresh: Vec<(String, bool)> = std::iter::once((dto.album.id.clone(), dto.album.starred))
-                            .chain(dto.tracks.iter().map(|track| (track.id.clone(), track.starred)))
-                            .collect();
-                        reconcile_star_overrides_at(&on_star_overrides, fresh, fetch_revision);
                         if offset == 0 {
+                            let fresh: Vec<(String, bool)> = std::iter::once((dto.album.id.clone(), dto.album.starred))
+                                .chain(dto.tracks.iter().map(|track| (track.id.clone(), track.starred)))
+                                .collect();
+                            reconcile_star_overrides_at(&on_star_overrides, fresh, fetch_revision);
                             let loaded = AlbumDetail {
                                 album: dto.album,
                                 tracks: Rc::new(RefCell::new(dto.tracks)),
@@ -187,9 +191,13 @@ pub fn AlbumPage(props: &AlbumPageProps) -> Html {
                         } else {
                             let held_now = (*detail).clone().filter(|(id, _)| id == &album_id);
                             let Some((_, current)) = held_now else { return };
+                            let fresh: Vec<(String, bool)> =
+                                dto.tracks.iter().map(|track| (track.id.clone(), track.starred)).collect();
                             let held_tracks = current.tracks.clone();
                             drop(current);
                             append_page_shared(&held_tracks, dto.tracks, offset);
+                            reconcile_star_overrides_at(&on_star_overrides, fresh, fetch_revision);
+                            rows_version.set(next_rows_version(*rows_version));
                             let loaded =
                                 AlbumDetail { album: dto.album, tracks: held_tracks, tracks_total: dto.tracks_total };
                             detail.set(Some((album_id, Rc::new(loaded))));
@@ -313,6 +321,7 @@ pub fn AlbumPage(props: &AlbumPageProps) -> Html {
                             <h3 class="tp__music-tab__disc-title">{ disc_label }</h3>
                             <TrackTable
                                 tracks={Rc::new(RefCell::new(group.tracks))}
+                                rows_version={*rows_version}
                                 on_add_to_playlist={nav.on_add_to_playlist.clone()}
                                 on_open_album={Some(nav.on_open_album.clone())}
                                 on_open_artist={Some(nav.on_open_artist.clone())}
@@ -328,6 +337,7 @@ pub fn AlbumPage(props: &AlbumPageProps) -> Html {
         html! {
             <TrackTable
                 tracks={tracks.clone()}
+                rows_version={*rows_version}
                 on_add_to_playlist={nav.on_add_to_playlist.clone()}
                 on_open_album={Some(nav.on_open_album.clone())}
                 on_open_artist={Some(nav.on_open_artist.clone())}
@@ -389,6 +399,7 @@ pub fn ArtistPage(props: &ArtistPageProps) -> Html {
     // stays mounted with its old tracks and only the retry loads.
     let top_restart_failed = use_state(|| false);
     let loading_more = use_state(|| false);
+    let rows_version = use_state(|| 0u64);
     let retry = use_state(|| 0u32);
     let generation = use_mut_ref(SearchGuard::new);
     // One star owner for the hero button, the track table and
@@ -408,6 +419,7 @@ pub fn ArtistPage(props: &ArtistPageProps) -> Html {
         let loading_more = loading_more.clone();
         let generation = generation.clone();
         let star_live = star_live.clone();
+        let rows_version = rows_version.clone();
         let top_restart_failed = top_restart_failed.clone();
         let on_star_overrides = on_star_overrides.clone();
         let artist_id = props.artist_id.clone();
@@ -422,6 +434,7 @@ pub fn ArtistPage(props: &ArtistPageProps) -> Html {
             let loading_more = loading_more.clone();
             let generation = generation.clone();
             let star_live = star_live.clone();
+            let rows_version = rows_version.clone();
             let on_star_overrides = on_star_overrides.clone();
             let artist_id = artist_id.clone();
             spawn_local(async move {
@@ -518,6 +531,7 @@ pub fn ArtistPage(props: &ArtistPageProps) -> Html {
                                 }
                             } else if advance_top {
                                 append_page_shared(&held_tracks, dto.top_tracks, top_offset);
+                                rows_version.set(next_rows_version(*rows_version));
                                 (held_tracks, dto.top_tracks_total, dto.top_tracks_revision)
                             } else {
                                 (held_tracks, held_top_total, held_top_revision)
@@ -704,6 +718,7 @@ pub fn ArtistPage(props: &ArtistPageProps) -> Html {
                 <h2 class="tp__music-tab__shelf-title">{ translate.t("LABEL.MUSIC_BROWSE_TOP_TRACKS") }</h2>
                 <TrackTable
                     tracks={top_tracks.clone()}
+                    rows_version={*rows_version}
                     on_add_to_playlist={nav.on_add_to_playlist.clone()}
                     on_open_album={Some(nav.on_open_album.clone())}
                     on_open_artist={Some(nav.on_open_artist.clone())}
@@ -937,6 +952,7 @@ pub fn PlaylistPage(props: &PlaylistPageProps) -> Html {
     let reimporting = use_state(|| false);
     let busy = use_state(|| false);
     let loading_more = use_state(|| false);
+    let rows_version = use_state(|| 0u64);
     let generation = use_mut_ref(SearchGuard::new);
     let username = services.auth.get_username();
     // Live mirror of the detail state for async completions: a
@@ -960,6 +976,7 @@ pub fn PlaylistPage(props: &PlaylistPageProps) -> Html {
         let loading_more = loading_more.clone();
         let generation = generation.clone();
         let star_live = star_live.clone();
+        let rows_version = rows_version.clone();
         let on_star_overrides = on_star_overrides.clone();
         let playlist_id = props.playlist_id.clone();
         Rc::new(move |offset: usize| {
@@ -974,6 +991,8 @@ pub fn PlaylistPage(props: &PlaylistPageProps) -> Html {
             let prefix_target = prefix_target.clone();
             let loading_more = loading_more.clone();
             let generation = generation.clone();
+            let star_live = star_live.clone();
+            let rows_version = rows_version.clone();
             let on_star_overrides = on_star_overrides.clone();
             let playlist_id = playlist_id.clone();
             spawn_local(async move {
@@ -985,10 +1004,10 @@ pub fn PlaylistPage(props: &PlaylistPageProps) -> Html {
                 match result {
                     Ok(Some(dto)) => {
                         page_failed.set(false);
-                        let fresh: Vec<(String, bool)> =
-                            dto.items.iter().map(|track| (track.id.clone(), track.starred)).collect();
-                        reconcile_star_overrides_at(&on_star_overrides, fresh, fetch_revision);
                         if offset == 0 {
+                            let fresh: Vec<(String, bool)> =
+                                dto.items.iter().map(|track| (track.id.clone(), track.starred)).collect();
+                            reconcile_star_overrides_at(&on_star_overrides, fresh, fetch_revision);
                             prefix_target.set(None);
                             detail.set(Some((playlist_id, playlist_detail_of(dto))));
                         } else {
@@ -996,18 +1015,30 @@ pub fn PlaylistPage(props: &PlaylistPageProps) -> Html {
                             let held_revisions = loaded_now
                                 .as_ref()
                                 .map(|(_, current)| (current.playlist.revision, current.playlist.view_revision));
-                            match playlist_page_action(
+                            let action = playlist_page_action(
                                 held_revisions,
                                 dto.playlist.revision,
                                 dto.playlist.view_revision,
                                 offset,
-                            ) {
+                            );
+                            // Only a page the loader installs
+                            // reconciles its stars. A restarting
+                            // page is discarded, so it must not
+                            // clear a confirmed star override of
+                            // a held row before the restart lands.
+                            if playlist_page_reconciles_stars(action) {
+                                let fresh: Vec<(String, bool)> =
+                                    dto.items.iter().map(|track| (track.id.clone(), track.starred)).collect();
+                                reconcile_star_overrides_at(&on_star_overrides, fresh, fetch_revision);
+                            }
+                            match action {
                                 PlaylistPageAction::Append => {
                                     let dto = owned(dto);
                                     let Some((_, current)) = loaded_now else { return };
                                     let held_items = current.items.clone();
                                     drop(current);
                                     append_page_shared(&held_items, dto.items, offset);
+                                    rows_version.set(next_rows_version(*rows_version));
                                     let loaded =
                                         PlaylistDetail { playlist: dto.playlist, total: dto.total, items: held_items };
                                     detail.set(Some((playlist_id, Rc::new(loaded))));
@@ -1018,13 +1049,22 @@ pub fn PlaylistPage(props: &PlaylistPageProps) -> Html {
                                     // and restart from offset zero before
                                     // any positional edit can bind to them.
                                     loading_more.set(true);
+                                    let restart_revision = star_live.write_revision();
                                     let restarted = music.get_playlist(&playlist_id, 0, LIBRARY_PAGE_LIMIT).await;
                                     if !generation.borrow().is_current(gen) {
                                         return;
                                     }
                                     loading_more.set(false);
                                     match restarted {
-                                        Ok(Some(first)) => detail.set(Some((playlist_id, playlist_detail_of(first)))),
+                                        Ok(Some(first)) => {
+                                            let fresh: Vec<(String, bool)> = first
+                                                .items
+                                                .iter()
+                                                .map(|track| (track.id.clone(), track.starred))
+                                                .collect();
+                                            reconcile_star_overrides_at(&on_star_overrides, fresh, restart_revision);
+                                            detail.set(Some((playlist_id, playlist_detail_of(first))));
+                                        }
                                         _ => page_failed.set(true),
                                     }
                                 }
@@ -1209,6 +1249,7 @@ pub fn PlaylistPage(props: &PlaylistPageProps) -> Html {
     let apply_header: Rc<dyn Fn(MusicPlaylistDto, Option<usize>)> = {
         let detail = detail.clone();
         let detail_live = detail_live.clone();
+        let rows_version = rows_version.clone();
         let playlist_id = playlist.id.clone();
         Rc::new(move |header: MusicPlaylistDto, remove_position: Option<usize>| {
             if let Some((id, current)) = detail_live.borrow().clone().filter(|(id, _)| id == &playlist_id) {
@@ -1222,6 +1263,7 @@ pub fn PlaylistPage(props: &PlaylistPageProps) -> Html {
                 if let Some(position) = remove_position {
                     if position < held_items.borrow().len() {
                         held_items.borrow_mut().remove(position);
+                        rows_version.set(next_rows_version(*rows_version));
                     }
                 }
                 let items = held_items;
@@ -1493,13 +1535,13 @@ pub fn PlaylistPage(props: &PlaylistPageProps) -> Html {
                         // revisions, so the next page loads at the
                         // shortened length with no prefix reload.
                         // A moved live revision reloads instead.
-                        let live_revision = detail_live
+                        let live = detail_live
                             .borrow()
                             .clone()
                             .filter(|(id, _)| id == &playlist_id)
-                            .map(|(_, held)| held.playlist.revision);
+                            .map(|(_, held)| (held.playlist.revision, held.playlist.view_revision));
                         toastr.success(translate.t("LABEL.MUSIC_BROWSE_REMOVED_FROM_PLAYLIST"));
-                        if playlist_edit_still_current(live_revision, revision) {
+                        if playlist_edit_still_current_in_view(live, revision, view_revision) {
                             apply_header(header, Some(position));
                         } else {
                             reload_prefix(loaded_count);
@@ -1657,6 +1699,7 @@ pub fn PlaylistPage(props: &PlaylistPageProps) -> Html {
             } else {
                 <TrackTable
                     tracks={tracks}
+                    rows_version={*rows_version}
                     on_add_to_playlist={nav.on_add_to_playlist.clone()}
                     on_open_album={Some(nav.on_open_album.clone())}
                     on_open_artist={Some(nav.on_open_artist.clone())}

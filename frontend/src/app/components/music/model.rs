@@ -141,6 +141,14 @@ impl RouteStack {
             self.entries.truncate(index.saturating_add(1));
         }
     }
+
+    /// Replaces the stack with a snapshot a browser history entry
+    /// carried. An empty snapshot keeps the current stack.
+    pub fn restore(&mut self, entries: Vec<RouteEntry>) {
+        if !entries.is_empty() {
+            self.entries = entries;
+        }
+    }
 }
 
 impl Default for RouteStack {
@@ -157,13 +165,20 @@ pub enum BackAction {
 }
 
 /// Bookkeeping of the browser history entries a detail page
-/// pushed. Opening a detail page pushes one entry; arriving back
-/// through the browser consumes one and pops the route. Stack
-/// only navigations (section change, breadcrumb jump) reset the
-/// count, because their entries can no longer be told apart.
+/// pushed. Opening a detail page pushes one entry stamped with
+/// the next id and stores the stack snapshot under that id, so
+/// a browser arrival restores its destination entry for Back
+/// and Forward alike. The section root snapshot rides under id
+/// zero, which is the destination of a back arrival that
+/// carries no music state. Stack only navigations (section
+/// change, breadcrumb jump) forget every snapshot, because
+/// their entries can no longer be told apart; the id counter
+/// keeps rising, so a stale entry never matches a new snapshot.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct HistoryBookkeeper {
-    pushed: usize,
+    pushed: Vec<u64>,
+    next_id: u64,
+    snapshots: HashMap<u64, Vec<RouteEntry>>,
 }
 
 impl HistoryBookkeeper {
@@ -171,44 +186,62 @@ impl HistoryBookkeeper {
 
     /// Entries pushed for detail pages currently on the stack.
     #[cfg(test)]
-    pub const fn pushed(&self) -> usize { self.pushed }
+    pub fn pushed(&self) -> usize { self.pushed.len() }
 
-    /// Records one detail opening. Returns true when a history
-    /// entry must be pushed: the stack grew past its section.
-    pub fn on_detail_opened(&mut self, depth_before: usize, depth_after: usize) -> bool {
-        if depth_after > depth_before {
-            self.pushed += 1;
-            true
-        } else {
-            false
+    /// Records one detail opening. Returns the id to stamp on
+    /// the history entry when the stack grew past its section.
+    pub fn on_detail_opened(&mut self, depth_before: usize, depth_after: usize, stack: &[RouteEntry]) -> Option<u64> {
+        if depth_after <= depth_before || stack.is_empty() {
+            return None;
         }
+        self.snapshots.entry(0).or_insert_with(|| vec![stack[0].clone()]);
+        self.next_id = self.next_id.wrapping_add(1).max(1);
+        let id = self.next_id;
+        self.snapshots.insert(id, stack.to_vec());
+        self.pushed.push(id);
+        Some(id)
     }
 
-    /// Records one browser back arrival. Returns true when the
-    /// route stack should pop one entry; at zero pushed entries
-    /// the arrival belongs to an earlier navigation and the
-    /// stack stays.
-    pub fn on_popstate(&mut self) -> bool {
-        if self.pushed > 0 {
-            self.pushed -= 1;
-            true
+    /// Records one browser arrival and returns the stack to
+    /// restore for its destination entry. An unknown or
+    /// forgotten destination restores nothing and the stack
+    /// stays, as does an arrival with nothing pushed.
+    pub fn on_popstate(&mut self, destination: Option<u64>, _current: &[RouteEntry]) -> Option<Vec<RouteEntry>> {
+        if let Some(id) = destination {
+            let snapshot = self.snapshots.get(&id)?.clone();
+            match self.pushed.iter().position(|pushed| *pushed == id) {
+                Some(position) => self.pushed.truncate(position + 1),
+                None => self.pushed.push(id),
+            }
+            Some(snapshot)
+        } else if self.pushed.is_empty() {
+            None
         } else {
-            false
+            self.pushed.clear();
+            self.snapshots.get(&0).cloned()
         }
     }
 
     /// The back action for the in-app back button. With a pushed
-    /// entry the browser walk does the pop through `on_popstate`.
-    pub const fn internal_back(&self) -> BackAction {
-        if self.pushed > 0 {
-            BackAction::BrowserHistory
-        } else {
+    /// entry the browser walk restores the destination through
+    /// `on_popstate`.
+    pub fn internal_back(&self) -> BackAction {
+        if self.pushed.is_empty() {
             BackAction::RouteStack
+        } else {
+            BackAction::BrowserHistory
         }
     }
 
-    /// Forgets every pushed entry after a stack only navigation.
-    pub fn reset(&mut self) { self.pushed = 0; }
+    /// Forgets every pushed entry and snapshot after a stack
+    /// only navigation, keeping the given stack as the root.
+    pub fn reset(&mut self, stack: &[RouteEntry]) {
+        self.pushed.clear();
+        self.snapshots.clear();
+        if !stack.is_empty() {
+            self.snapshots.insert(0, stack.to_vec());
+        }
+    }
 }
 
 /// Maximum queue length a songs double-click builds across pages.
@@ -383,6 +416,28 @@ pub fn playlist_edit_still_current(live_revision: Option<u64>, submit_revision: 
     live_revision == Some(submit_revision)
 }
 
+/// Whether a removal answer may still remove its row locally:
+/// only while the live detail holds the revision and catalog
+/// view the edit submitted against. A retry that loaded rows
+/// under a new view at the same revision must not inherit the
+/// removal position.
+pub fn playlist_edit_still_current_in_view(live: Option<(u64, i64)>, submit_revision: u64, submit_view: i64) -> bool {
+    live == Some((submit_revision, submit_view))
+}
+
+/// The next version of a shared track row list whose rows
+/// mutate in place. The table keys its row cache and its props
+/// on the version, so an in-place append or removal rerenders
+/// instead of serving the cached rows.
+pub fn next_rows_version(current: u64) -> u64 { current.wrapping_add(1) }
+
+/// Whether a finished playlist deletion may change navigation:
+/// only while that playlist is still the current route. A user
+/// who already left keeps the route they picked.
+pub fn playlist_deletion_navigates(current: &MusicRoute, deleted_id: &str) -> bool {
+    matches!(current, MusicRoute::Playlist(id) if id == deleted_id)
+}
+
 /// Whether a header-only ops answer may keep the loaded rows:
 /// only when its catalog view is the view the rows were read
 /// against. A rename or visibility change can return a newer
@@ -471,6 +526,15 @@ pub enum PlaylistPageAction {
     Replace,
     Append,
     Restart,
+}
+
+/// Whether one fetched playlist page joins star
+/// reconciliation: only when the loader installs its rows. A
+/// page that triggers a restart is discarded, so it clears no
+/// confirmed star override; the restart answer reconciles its
+/// own rows when it lands.
+pub fn playlist_page_reconciles_stars(action: PlaylistPageAction) -> bool {
+    matches!(action, PlaylistPageAction::Replace | PlaylistPageAction::Append)
 }
 
 pub fn playlist_page_action(

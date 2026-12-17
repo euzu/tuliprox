@@ -3,9 +3,10 @@ use super::{
     menus::{reconcile_star_overrides_at, use_star_overrides, TextInputDialog},
     model::{
         album_sort_label_key, append_page_shared, failed_page_keeps_restart_pending, failed_restart_retry_offset,
-        format_duration_secs, page_change_action, page_count, page_offset, page_restarts_exhausted, paged_window,
-        paging_blocked_by_failed_restart, playlist_list_page_action, queue_from_offset, song_sort_state, LoadedPageKey,
-        PageChangeAction, PageWindow, PlaylistListPageAction, SearchGuard, ALBUM_SORTS, LIBRARY_PAGE_LIMIT,
+        format_duration_secs, next_rows_version, page_change_action, page_count, page_offset, page_restarts_exhausted,
+        paged_window, paging_blocked_by_failed_restart, playlist_list_page_action, queue_from_offset, song_sort_state,
+        LoadedPageKey, PageChangeAction, PageWindow, PlaylistListPageAction, SearchGuard, ALBUM_SORTS,
+        LIBRARY_PAGE_LIMIT,
     },
     music_tab::MusicPageProps,
     spotify_import::SpotifyImportDialog,
@@ -537,7 +538,7 @@ pub fn SongsPage(props: &SongsPageProps) -> Html {
                             reconcile_star_overrides_at(&on_star_overrides, fresh, fetch_revision);
                             total.set(fetched.total as u64);
                             *items.borrow_mut() = fetched.items;
-                            items_tick.set(0);
+                            items_tick.set(next_rows_version(*items_tick));
                             loaded_key.set(Some(key));
                             failed.set(false);
                         }
@@ -689,6 +690,7 @@ pub fn SongsPage(props: &SongsPageProps) -> Html {
                 }
                 <TrackPagedTable
                     tracks={items.clone()}
+                    rows_version={*items_tick}
                     first_number={display_key.first_number()}
                     total_items={*total}
                     page={display_key.page}

@@ -349,31 +349,54 @@ fn home_emptiness_distinguishes_no_music_from_no_history() {
 }
 
 #[test]
-fn history_bookkeeper_pushes_on_open_and_pops_on_popstate() {
+fn history_bookkeeper_restores_the_destination_on_back_and_forward() {
     let mut bookkeeper = HistoryBookkeeper::new();
+    let section = RouteEntry::section(MusicSection::Albums);
+    let album = RouteEntry::detail(MusicRoute::Album("al-1".to_string()), "Album".to_string());
+    let artist = RouteEntry::detail(MusicRoute::Artist("ar-1".to_string()), "Artist".to_string());
+    let album_stack = vec![section.clone(), album.clone()];
+    let artist_stack = vec![section.clone(), album.clone(), artist];
+    let root_stack = vec![section.clone()];
+
     assert_eq!(bookkeeper.pushed(), 0);
     assert_eq!(bookkeeper.internal_back(), BackAction::RouteStack);
-    assert!(!bookkeeper.on_popstate(), "no entry waits, the stack stays");
+    assert_eq!(bookkeeper.on_popstate(None, &root_stack), None, "no entry waits, the stack stays");
+    assert_eq!(bookkeeper.on_popstate(Some(9), &root_stack), None, "an unknown entry restores nothing");
 
-    assert!(bookkeeper.on_detail_opened(1, 2), "the first detail page pushes");
+    assert_eq!(bookkeeper.on_detail_opened(1, 2, &album_stack), Some(1), "the first detail page pushes");
     assert_eq!(bookkeeper.pushed(), 1);
-    assert!(!bookkeeper.on_detail_opened(2, 2), "reopening the current route pushes nothing");
+    assert_eq!(bookkeeper.on_detail_opened(2, 2, &album_stack), None, "reopening the current route pushes nothing");
     assert_eq!(bookkeeper.pushed(), 1);
-    assert!(bookkeeper.on_detail_opened(2, 3), "a stacked detail page pushes again");
+    assert_eq!(bookkeeper.on_detail_opened(2, 3, &artist_stack), Some(2), "a stacked detail page pushes again");
     assert_eq!(bookkeeper.pushed(), 2);
     assert_eq!(bookkeeper.internal_back(), BackAction::BrowserHistory);
 
-    assert!(bookkeeper.on_popstate(), "browser back pops one detail page");
+    assert_eq!(
+        bookkeeper.on_popstate(Some(1), &artist_stack),
+        Some(album_stack.clone()),
+        "browser back restores the album entry"
+    );
     assert_eq!(bookkeeper.pushed(), 1);
-    assert!(bookkeeper.on_popstate(), "a second browser back pops the next one");
+    assert_eq!(
+        bookkeeper.on_popstate(Some(2), &album_stack),
+        Some(artist_stack.clone()),
+        "browser forward restores the artist entry again"
+    );
+    assert_eq!(bookkeeper.pushed(), 2);
+    assert_eq!(
+        bookkeeper.on_popstate(None, &artist_stack),
+        Some(root_stack.clone()),
+        "back past the first detail restores the section root"
+    );
     assert_eq!(bookkeeper.pushed(), 0);
-    assert!(!bookkeeper.on_popstate(), "further arrivals belong to earlier navigations");
     assert_eq!(bookkeeper.internal_back(), BackAction::RouteStack);
+    assert_eq!(bookkeeper.on_popstate(None, &root_stack), None, "further arrivals restore nothing");
 
-    assert!(bookkeeper.on_detail_opened(1, 2));
-    bookkeeper.reset();
+    assert_eq!(bookkeeper.on_detail_opened(1, 2, &album_stack), Some(3));
+    bookkeeper.reset(&root_stack);
     assert_eq!(bookkeeper.pushed(), 0, "a section change forgets the pushed entries");
-    assert!(!bookkeeper.on_popstate());
+    assert_eq!(bookkeeper.on_popstate(Some(3), &root_stack), None, "a forgotten entry restores nothing");
+    assert_eq!(bookkeeper.on_popstate(None, &root_stack), None);
 }
 
 #[test]
@@ -956,6 +979,50 @@ fn a_top_tracks_page_restarts_when_the_ranking_token_changed_at_the_same_total()
     assert!(
         !top_tracks_page_needs_restart(0, 0, &held, 4, &replacement, 4),
         "two unknown tokens keep the steady-total append"
+    );
+}
+
+#[test]
+fn only_installed_playlist_pages_reconcile_star_overrides() {
+    assert!(playlist_page_reconciles_stars(PlaylistPageAction::Replace), "offset zero installs its rows");
+    assert!(playlist_page_reconciles_stars(PlaylistPageAction::Append), "an appended page installs its rows");
+    assert!(
+        !playlist_page_reconciles_stars(PlaylistPageAction::Restart),
+        "a restarting page discards its rows until the restart lands"
+    );
+}
+
+#[test]
+fn a_removal_applies_only_for_the_submitted_revision_and_view() {
+    assert!(playlist_edit_still_current_in_view(Some((7, 3)), 7, 3), "same revision and view applies");
+    assert!(
+        !playlist_edit_still_current_in_view(Some((7, 4)), 7, 3),
+        "same revision under another catalog view reloads instead"
+    );
+    assert!(!playlist_edit_still_current_in_view(Some((8, 3)), 7, 3), "a moved revision reloads instead");
+    assert!(!playlist_edit_still_current_in_view(None, 7, 3), "a gone detail reloads instead");
+}
+
+#[test]
+fn rows_versions_step_by_one_and_wrap() {
+    assert_eq!(next_rows_version(0), 1);
+    assert_eq!(next_rows_version(41), 42);
+    assert_eq!(next_rows_version(u64::MAX), 0);
+}
+
+#[test]
+fn a_finished_playlist_deletion_navigates_only_from_that_playlist() {
+    assert!(
+        playlist_deletion_navigates(&MusicRoute::Playlist("pl-1".to_string()), "pl-1"),
+        "the deleted playlist is still current"
+    );
+    assert!(
+        !playlist_deletion_navigates(&MusicRoute::Playlist("pl-2".to_string()), "pl-1"),
+        "another playlist is current now"
+    );
+    assert!(
+        !playlist_deletion_navigates(&MusicRoute::Section(MusicSection::Albums), "pl-1"),
+        "the user already left to a section"
     );
 }
 

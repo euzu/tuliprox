@@ -1110,6 +1110,7 @@ struct EngineState {
     seek_base: Option<f64>,
     seek_timeout: Option<Timeout>,
     position_preview: bool,
+    position_preview_before: Option<f64>,
     position_timeout: Option<Timeout>,
     tick_interval: Option<Interval>,
     listeners: Vec<(usize, Callback<PlayerEvent>)>,
@@ -1199,6 +1200,7 @@ impl MusicPlayerEngine {
             seek_base: None,
             seek_timeout: None,
             position_preview: false,
+            position_preview_before: None,
             position_timeout: None,
             tick_interval: None,
             listeners: Vec::new(),
@@ -1298,6 +1300,8 @@ impl MusicPlayerEngine {
     fn dispose_locked(state: &mut EngineState) {
         state.disposed = true;
         state.generation = state.generation.wrapping_add(1);
+        state.play_intents.invalidate();
+        state.stop_generation = state.stop_generation.wrapping_add(1);
         state.source_generation = 0;
         state.playing = false;
         state.pending_play = false;
@@ -1314,9 +1318,15 @@ impl MusicPlayerEngine {
 
     /// Clears a showing seek preview and reports whether one was
     /// showing, so the caller publishes the restored position.
+    /// The committed position saved when the preview started
+    /// returns, so a pause or play during a drag never publishes
+    /// or saves the previewed value.
     fn clear_position_preview_locked(state: &mut EngineState) -> bool {
         let was_showing = state.position_preview;
         state.position_preview = false;
+        if let Some(committed) = state.position_preview_before.take() {
+            state.position_secs = committed;
+        }
         was_showing
     }
 
@@ -1648,7 +1658,11 @@ impl MusicPlayerEngine {
             let deadline = TimeoutFuture::new(QUEUE_PUT_TIMEOUT_MS).fuse();
             futures::pin_mut!(put);
             futures::pin_mut!(deadline);
-            match futures::future::select(put, deadline).await {
+            let outcome = futures::future::select(put, deadline).await;
+            if engine.is_disposed() {
+                return;
+            }
+            match outcome {
                 Either::Left((Ok(Some(answer)), _)) => {
                     // A version reset while this write flew (scroll
                     // recovery, a rollback reconcile) retired the
@@ -1811,7 +1825,11 @@ impl MusicPlayerEngine {
             let deadline = TimeoutFuture::new(QUEUE_PUT_TIMEOUT_MS).fuse();
             futures::pin_mut!(post);
             futures::pin_mut!(deadline);
-            match futures::future::select(post, deadline).await {
+            let outcome = futures::future::select(post, deadline).await;
+            if engine.is_disposed() {
+                return;
+            }
+            match outcome {
                 Either::Left((Ok(Some(answer)), _)) => {
                     let publish_rows = {
                         let mut state = engine.state.borrow_mut();
@@ -2051,6 +2069,9 @@ impl MusicPlayerEngine {
         let engine = self.clone();
         spawn_local(async move {
             let fetched = fetch_queue_page(&service, 0, true).await;
+            if engine.is_disposed() {
+                return;
+            }
             let page = match fetched {
                 Ok(page) => page,
                 Err(err) => {
@@ -2239,6 +2260,9 @@ impl MusicPlayerEngine {
         let engine = self.clone();
         spawn_local(async move {
             let fetched = fetch_queue_page(&service, 0, true).await;
+            if engine.is_disposed() {
+                return;
+            }
             let page = match fetched {
                 Ok(page) => page,
                 Err(err) => {
@@ -2446,6 +2470,9 @@ impl MusicPlayerEngine {
         let engine = self.clone();
         spawn_local(async move {
             let fetched = fetch_queue_page(&service, offset, false).await;
+            if engine.is_disposed() {
+                return;
+            }
             match fetched {
                 Ok(page) => {
                     let page_revision = page.revision;
@@ -2656,6 +2683,7 @@ impl MusicPlayerEngine {
         state.seek_base = None;
         state.seek_timeout = None;
         state.position_preview = false;
+        state.position_preview_before = None;
         state.position_emit_second = None;
         state.last_position_save_secs = 0.0;
         state.heard.reset();
@@ -2676,6 +2704,9 @@ impl MusicPlayerEngine {
     fn load_current_track(&self, autoplay: bool, seek_to: Option<f64>) {
         let (track, generation) = {
             let mut state = self.state.borrow_mut();
+            if state.disposed {
+                return;
+            }
             // A first track loaded paused into an empty queue gets
             // its playback id here, so qualification and every
             // submission retry name the same attempt.
@@ -2792,7 +2823,9 @@ impl MusicPlayerEngine {
             let body = MusicScrobbleRequestDto { time_ms: Some(now_ms()), playback_id };
             let dispatched_at_ms = elapsed_ms();
             if let Ok(answer) = scrobble_call(service.post_now_playing(&track_id, &body)).await {
-                if playback_registration_confirmed(answer.as_ref(), sent_id.as_deref()) {
+                if playback_registration_confirmed(answer.as_ref(), sent_id.as_deref())
+                    && !state_handle.borrow().disposed
+                {
                     let mut state = state_handle.borrow_mut();
                     if state.playback_id == sent_id {
                         state.evidence_stale = false;
@@ -3223,7 +3256,11 @@ impl MusicPlayerEngine {
 
     pub fn play(&self) {
         let (track, needs_load, position) = {
-            let state = self.state.borrow();
+            let mut state = self.state.borrow_mut();
+            // Play ends any seek drag preview with it: the
+            // committed position, not the previewed one, loads
+            // or resumes.
+            let _ = Self::clear_position_preview_locked(&mut state);
             (Self::current_track_locked(&state), state.current_stream_url.is_none(), state.position_secs)
         };
         let Some(track) = track else { return };
@@ -3303,6 +3340,10 @@ impl MusicPlayerEngine {
     }
 
     pub fn previous(&self) {
+        {
+            let mut state = self.state.borrow_mut();
+            let _ = Self::clear_position_preview_locked(&mut state);
+        }
         if self.state.borrow().position_secs > RESTART_THRESHOLD_SECS {
             self.seek_to(0.0);
             return;
@@ -3349,6 +3390,9 @@ impl MusicPlayerEngine {
         }
         {
             let mut state = self.state.borrow_mut();
+            if !state.position_preview {
+                state.position_preview_before = Some(state.position_secs);
+            }
             let duration = seek_duration_locked(&state);
             state.position_secs = clamp_seek_target(secs, duration);
             state.position_preview = true;
@@ -3375,6 +3419,7 @@ impl MusicPlayerEngine {
             state.seek_base = None;
             state.seek_timeout = None;
             state.position_preview = false;
+            state.position_preview_before = None;
             let target = clamp_seek_target(secs, seek_duration_locked(&state));
             state.heard.sync(target);
             // Ready state 1 (HAVE_METADATA) or more means the
@@ -3422,6 +3467,9 @@ impl MusicPlayerEngine {
             if opening {
                 state.seek_base = Some(state.position_secs);
             }
+            if !state.position_preview {
+                state.position_preview_before = Some(state.position_secs);
+            }
             state.seek_coalescer.push(delta_secs, elapsed_ms());
             let base = state.seek_base.unwrap_or(state.position_secs);
             let pending = state.seek_coalescer.pending_delta();
@@ -3467,7 +3515,7 @@ impl MusicPlayerEngine {
             (state.seek_base.take(), delta)
         };
         if delta == 0.0 {
-            self.state.borrow_mut().position_preview = false;
+            let _ = Self::clear_position_preview_locked(&mut self.state.borrow_mut());
             return;
         }
         let Some(base) = base else { return };
@@ -3542,6 +3590,9 @@ impl MusicPlayerEngine {
                 warn!("music star toggle failed: {err}");
                 return;
             }
+            if engine.is_disposed() {
+                return;
+            }
             {
                 let mut state = engine.state.borrow_mut();
                 if state.queue.set_starred(&track.id, !track.starred) {
@@ -3585,10 +3636,15 @@ impl MusicPlayerEngine {
                 Ok(page) => page,
                 Err(err) => {
                     warn!("music queue restore failed: {err}");
-                    engine.fail_restore_attempt(attempt, sequence_revision);
+                    if !engine.is_disposed() {
+                        engine.fail_restore_attempt(attempt, sequence_revision);
+                    }
                     return;
                 }
             };
+            if engine.is_disposed() {
+                return;
+            }
             if page.entries.is_empty() {
                 {
                     let mut state = engine.state.borrow_mut();
@@ -3819,7 +3875,7 @@ impl MusicPlayerEngine {
             {
                 let mut state = engine.state.borrow_mut();
                 state.loading_next = false;
-                if state.generation != generation {
+                if state.generation != generation || state.disposed {
                     return;
                 }
                 let still_next = state
@@ -4135,7 +4191,7 @@ impl MusicPlayerEngine {
     /// The audio timeupdate events drive ticks while playing;
     /// the interval only backs them up, so it runs nowhere else.
     fn start_tick_interval(&self) {
-        if self.state.borrow().tick_interval.is_some() {
+        if self.state.borrow().disposed || self.state.borrow().tick_interval.is_some() {
             return;
         }
         let weak: Weak<RefCell<EngineState>> = Rc::downgrade(&self.state);
@@ -4157,6 +4213,9 @@ impl MusicPlayerEngine {
     /// keys follow the player. Browsers without a media session
     /// simply skip this.
     fn update_media_session(&self) {
+        if self.is_disposed() {
+            return;
+        }
         let Some(session) = media_session() else { return };
         let snapshot = self.snapshot();
         match snapshot.current_track.clone() {
@@ -4378,6 +4437,7 @@ mod tests {
             seek_base: None,
             seek_timeout: None,
             position_preview: false,
+            position_preview_before: None,
             position_timeout: None,
             tick_interval: None,
             listeners: Vec::new(),
@@ -4432,6 +4492,19 @@ mod tests {
     }
 
     #[test]
+    fn clearing_a_position_preview_restores_the_committed_position() {
+        let mut state = test_state();
+        state.position_secs = 80.0;
+        state.position_preview = true;
+        state.position_preview_before = Some(20.0);
+        assert!(MusicPlayerEngine::clear_position_preview_locked(&mut state), "a showing preview clears");
+        assert_eq!(state.position_secs, 20.0, "the committed position returns, not the previewed one");
+        assert_eq!(state.position_preview_before, None, "the stored committed position drops");
+        assert!(!MusicPlayerEngine::clear_position_preview_locked(&mut state), "a second clear is a no-op");
+        assert_eq!(state.position_secs, 20.0, "a second clear keeps the committed position");
+    }
+
+    #[test]
     fn finishing_at_the_queue_end_resets_the_track_playback_state() {
         let mut state = test_state();
         state.playing = true;
@@ -4462,6 +4535,8 @@ mod tests {
         state.generation = 5;
         state.source_generation = 5;
         state.listeners.push((1, Callback::from(|_| {})));
+        let intent = state.play_intents.begin();
+        let stop_generation = state.stop_generation;
         MusicPlayerEngine::dispose_locked(&mut state);
         assert!(state.disposed, "async completions see the disposed flag");
         assert_eq!(state.generation, 6, "captured generations no longer match");
@@ -4469,6 +4544,12 @@ mod tests {
         assert!(!state.playing);
         assert!(!state.pending_play);
         assert!(state.listeners.is_empty(), "subscribers drop with the engine");
+        assert!(!state.play_intents.is_current(intent), "a captured play intent no longer matches after disposal");
+        assert_eq!(
+            state.stop_generation,
+            stop_generation.wrapping_add(1),
+            "a captured stop generation no longer matches after disposal"
+        );
     }
 
     #[test]

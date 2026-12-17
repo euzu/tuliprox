@@ -3,7 +3,9 @@ use super::{
     home::HomePage,
     library::{AlbumsPage, ArtistsPage, GenresPage, PlaylistsPage, SongsPage},
     menus::{AddToPlaylistDialog, AddToPlaylistTarget},
-    model::{BackAction, HistoryBookkeeper, MusicRoute, MusicSection, RouteEntry, RouteStack},
+    model::{
+        playlist_deletion_navigates, BackAction, HistoryBookkeeper, MusicRoute, MusicSection, RouteEntry, RouteStack,
+    },
     player::provider::{use_music_player_context, MusicNavCallbacks},
     search::SearchPage,
 };
@@ -13,33 +15,56 @@ use crate::{
 };
 use shared::model::{MusicPlaylistDto, MusicTrackDto};
 use std::rc::Rc;
-use wasm_bindgen::{closure::Closure, JsCast};
+use wasm_bindgen::{closure::Closure, JsCast, JsValue};
 use web_sys::window;
 use yew::prelude::*;
 
-/// Pushes one history entry for a detail page. The URL stays
-/// untouched (no hash change); the entry only marks that the
-/// browser back button should leave the detail page again.
-fn push_music_history_entry() {
+/// The history state key that carries the music stack id of
+/// one entry, so a popstate arrival restores its destination
+/// entry on Back and Forward alike.
+const HISTORY_STATE_KEY: &str = "tuliproxMusicHistoryId";
+
+/// Pushes one history entry for a detail page, stamped with
+/// the id of the stack at push time. The URL stays untouched
+/// (no hash change).
+fn push_music_history_entry(history_id: u64) {
     if let Some(win) = window() {
         if let Ok(history) = win.history() {
             let state = js_sys::Object::new();
+            let _ = js_sys::Reflect::set(&state, &JsValue::from(HISTORY_STATE_KEY), &JsValue::from(history_id as f64));
             let _ = history.push_state_with_url(&state.into(), "", None);
         }
     }
 }
 
-/// Opens one detail entry on both stacks and reports whether a
-/// history entry must be pushed for it.
+/// Reads the music stack id a popstate arrival carries, or
+/// none when the destination entry is no music entry.
+fn history_destination(event: &web_sys::Event) -> Option<u64> {
+    let object: &JsValue = event.as_ref();
+    let state = js_sys::Reflect::get(object, &JsValue::from("state")).ok()?;
+    if state.is_null() || state.is_undefined() {
+        return None;
+    }
+    let value = js_sys::Reflect::get(&state, &JsValue::from(HISTORY_STATE_KEY)).ok()?;
+    let number = value.as_f64()?;
+    if number.is_finite() && number >= 0.0 {
+        Some(number as u64)
+    } else {
+        None
+    }
+}
+
+/// Opens one detail entry on both stacks and reports the id
+/// to stamp on the history entry when one must be pushed.
 fn apply_open(
     stack: &RouteStack,
     bookkeeper: &HistoryBookkeeper,
     entry: RouteEntry,
-) -> (RouteStack, HistoryBookkeeper, bool) {
+) -> (RouteStack, HistoryBookkeeper, Option<u64>) {
     let mut next_stack = stack.clone();
     next_stack.open(entry);
     let mut next_bookkeeper = bookkeeper.clone();
-    let pushed = next_bookkeeper.on_detail_opened(stack.depth(), next_stack.depth());
+    let pushed = next_bookkeeper.on_detail_opened(stack.depth(), next_stack.depth(), next_stack.entries());
     (next_stack, next_bookkeeper, pushed)
 }
 
@@ -106,7 +131,8 @@ pub fn MusicTab() -> Html {
         Callback::from(move |section: MusicSection| {
             with_nav(&nav_state, &nav_tick, move |state| {
                 state.stack.go_section(section);
-                state.history.reset();
+                let entries = state.stack.entries().to_vec();
+                state.history.reset(&entries);
             });
         })
     };
@@ -122,8 +148,8 @@ pub fn MusicTab() -> Html {
                 state.history = next_history;
                 pushed
             });
-            if pushed {
-                push_music_history_entry();
+            if let Some(history_id) = pushed {
+                push_music_history_entry(history_id);
             }
         })
     };
@@ -141,8 +167,8 @@ pub fn MusicTab() -> Html {
                 state.history = next_history;
                 pushed
             });
-            if pushed {
-                push_music_history_entry();
+            if let Some(history_id) = pushed {
+                push_music_history_entry(history_id);
             }
         })
     };
@@ -158,8 +184,8 @@ pub fn MusicTab() -> Html {
                 state.history = next_history;
                 pushed
             });
-            if pushed {
-                push_music_history_entry();
+            if let Some(history_id) = pushed {
+                push_music_history_entry(history_id);
             }
         })
     };
@@ -180,10 +206,12 @@ pub fn MusicTab() -> Html {
         use_effect_with((), move |()| {
             let nav_state = nav_state.clone();
             let nav_tick = nav_tick.clone();
-            let closure = Closure::<dyn FnMut(web_sys::Event)>::wrap(Box::new(move |_event: web_sys::Event| {
+            let closure = Closure::<dyn FnMut(web_sys::Event)>::wrap(Box::new(move |event: web_sys::Event| {
+                let destination = history_destination(&event);
                 with_nav(&nav_state, &nav_tick, move |state| {
-                    if state.history.on_popstate() {
-                        state.stack.back();
+                    let current = state.stack.entries().to_vec();
+                    if let Some(entries) = state.history.on_popstate(destination, &current) {
+                        state.stack.restore(entries);
                     }
                 });
             }));
@@ -252,7 +280,8 @@ pub fn MusicTab() -> Html {
         Callback::from(move |(_name, index): (String, usize)| {
             with_nav(&nav_state, &nav_tick, move |state| {
                 state.stack.jump_to(index);
-                state.history.reset();
+                let entries = state.stack.entries().to_vec();
+                state.history.reset(&entries);
             });
         })
     };
@@ -307,12 +336,20 @@ pub fn MusicTab() -> Html {
             let on_deleted = {
                 let nav_state = nav_state.clone();
                 let nav_tick = nav_tick.clone();
+                let deleted_id = playlist_id.clone();
                 Callback::from(move |()| {
+                    let deleted_id = deleted_id.clone();
                     with_nav(&nav_state, &nav_tick, move |state| {
-                        if !state.stack.back() {
-                            state.stack.go_section(MusicSection::Playlists);
+                        // The delete may finish after the user
+                        // picked another route: only a still
+                        // current deleted playlist leaves.
+                        if playlist_deletion_navigates(state.stack.current(), &deleted_id) {
+                            if !state.stack.back() {
+                                state.stack.go_section(MusicSection::Playlists);
+                            }
+                            let entries = state.stack.entries().to_vec();
+                            state.history.reset(&entries);
                         }
-                        state.history.reset();
                     });
                 })
             };

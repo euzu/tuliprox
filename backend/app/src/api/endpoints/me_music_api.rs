@@ -83,6 +83,10 @@ use tuliprox_library::library::music_index::{
 };
 
 const DEFAULT_LIMIT: usize = 50;
+/// Fixed Subsonic client name of the Web player. Its now
+/// playing row rides under this name, separate from a REST
+/// client that reports without a client name.
+const WEB_PLAYER_CLIENT_NAME: &str = "tuliprox-web";
 /// Most edits one ops batch may carry, for both queue and
 /// playlist batches. A larger batch answers the limit error
 /// before anything expands or applies.
@@ -3342,7 +3346,8 @@ async fn report_play(
     }
     let submission_value = if submission { "true" } else { "false" };
     let time = body.time_ms.map(|time_ms| time_ms.to_string());
-    let mut pairs: Vec<(&str, &str)> = vec![("id", id), ("submission", submission_value)];
+    let mut pairs: Vec<(&str, &str)> =
+        vec![("id", id), ("submission", submission_value), ("c", WEB_PLAYER_CLIENT_NAME)];
     if let Some(time) = &time {
         pairs.push(("time", time.as_str()));
     }
@@ -9354,6 +9359,49 @@ mod tests {
             after.recent_plays.len(),
             recent_before + 1,
             "a submission naming another tab attempt counts nothing"
+        );
+    }
+
+    #[tokio::test]
+    async fn web_now_playing_keeps_an_unnamed_rest_row_of_the_same_user() {
+        let env = setup_env().await;
+        let ids = &env.ids;
+        let key = "music:alice-id";
+        let epoch = env.state.subsonic_users.epoch(key);
+        let now = now_ms();
+        let rest_seq = env.state.subsonic_users.set_now_playing(crate::api::model::NowPlayingEntry {
+            key: key.to_string(),
+            username: "alice".to_string(),
+            track_id: ids.alpha.clone(),
+            client: String::new(),
+            player_id: 0,
+            started_ms: now,
+            expires_at_ms: now + 600_000,
+            epoch,
+            report_seq: 0,
+        });
+        assert_ne!(rest_seq, 0, "the unnamed REST row is accepted");
+        let (status, body) = call_jwt(
+            &env.state,
+            &env.alice,
+            "POST",
+            &format!("/api/v1/me/music/now-playing/{}", ids.zulu),
+            Some(serde_json::json!({})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let entries: Vec<(String, String)> = env
+            .state
+            .subsonic_users
+            .now_playing_entries()
+            .into_iter()
+            .filter(|entry| entry.key == key)
+            .map(|entry| (entry.client, entry.track_id))
+            .collect();
+        assert_eq!(
+            entries,
+            vec![(String::new(), ids.alpha.clone()), ("tuliprox-web".to_string(), ids.zulu.clone()),],
+            "a Web start keeps its own row and does not replace the unnamed REST row"
         );
     }
 

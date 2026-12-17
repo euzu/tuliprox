@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- **Music Web player now-playing sharing, browser Forward, and playlist edit fixes.** The Web player now reports
+  under its own fixed client name (`tuliprox-web`), separate from a REST client that reports without a client name,
+  so neither replaces the other's now-playing row. The music documentation now states that Web playback appears in
+  `getNowPlaying` for the other users of the same catalog, like every Subsonic client. Browser Forward restores the
+  detail page it lands on, a playlist deletion that finishes after the user picked another route keeps that route,
+  playlist page stars reconcile only for rows the loader installs, a removal no longer applies to rows of another
+  catalog view, updated track lists always rerender, a disposed player ignores late async completions, a seek
+  preview never publishes or saves its previewed position, and lyric auto-scroll no longer treats its own smooth or
+  clamped scroll as a manual one.
+
 - **Music web player fixes: drag reorder, sign-out teardown, and resilient queue and playlist editing.** Dragging a
   queue row now reorders it again, the browser and in-app back buttons leave detail pages reliably, and signing
   out or switching users stops playback and clears the media session instead of leaving the old track sounding.
