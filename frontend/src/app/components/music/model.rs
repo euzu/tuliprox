@@ -433,17 +433,25 @@ pub fn playlist_list_page_action(
 }
 
 /// Whether a later top-tracks page belongs to a different
-/// ranking than the held pages: the credited total moved, or a
-/// track already held appears again because the recomputed
-/// ranking shifted it across the page boundary. The caller then
-/// restarts the top list from offset zero; album paging stays
-/// independent and keeps appending.
+/// ranking than the held pages. With both ranking tokens known
+/// the server token decides: it moves with every play, visibility
+/// or credit change behind the ranking, even when the credited
+/// total stays the same and no held track reappears on the page.
+/// An unknown token (zero, from an older answer) falls back to
+/// the credited total and to a held track appearing again. The
+/// caller then restarts the top list from offset zero; album
+/// paging stays independent and keeps appending.
 pub fn top_tracks_page_needs_restart(
+    held_revision: u64,
+    page_revision: u64,
     held: &[MusicTrackDto],
     held_total: usize,
     page: &[MusicTrackDto],
     page_total: usize,
 ) -> bool {
+    if held_revision != 0 && page_revision != 0 {
+        return held_revision != page_revision;
+    }
     held_total != page_total || page.iter().any(|track| held.iter().any(|held| held.id == track.id))
 }
 

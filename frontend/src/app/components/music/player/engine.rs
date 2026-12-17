@@ -540,6 +540,12 @@ fn selection_changed(
 enum QueueReadAction {
     Apply,
     Defer,
+    /// A repeated page from an older structural revision: the
+    /// held acknowledgement names a queue revision the server
+    /// never stored (for example across a restart), so the
+    /// caller forgets the held versions and reconciles around
+    /// the current entry instead of replaying the same read.
+    Reconcile,
 }
 
 fn queue_read_action(
@@ -548,14 +554,53 @@ fn queue_read_action(
     ops_pending: bool,
     page_revision: u64,
     known_revision: Option<u64>,
+    structural_retries: u8,
 ) -> QueueReadAction {
     if captured_epoch != current_epoch || ops_pending {
         return QueueReadAction::Defer;
     }
     if known_revision.is_some_and(|known| page_revision < known) {
-        return QueueReadAction::Defer;
+        return if structural_rollback_recovers(structural_retries) {
+            QueueReadAction::Reconcile
+        } else {
+            QueueReadAction::Defer
+        };
     }
     QueueReadAction::Apply
+}
+
+/// Fresh defers an older structural revision earns before the
+/// read reconciles around the current entry: one deferred
+/// re-read may be a delayed answer, a second one is a rollback.
+const MAX_STRUCTURAL_ROLLBACK_RETRIES: u8 = 1;
+
+/// Whether repeated structural rollbacks have spent their
+/// deferral: the next older-revision page reconciles instead.
+fn structural_rollback_recovers(retries_used: u8) -> bool { retries_used >= MAX_STRUCTURAL_ROLLBACK_RETRIES }
+
+/// Whether a deferred read defers only because its page carries
+/// an older structural revision: no local edit raced the read,
+/// no ops are pending, and the page predates the held revision.
+/// Only this defer counts against the structural retry budget;
+/// edit-raced defers keep deferring for free.
+fn structural_defer(
+    captured_epoch: u64,
+    current_epoch: u64,
+    ops_pending: bool,
+    page_revision: u64,
+    known_revision: Option<u64>,
+) -> bool {
+    captured_epoch == current_epoch && !ops_pending && known_revision.is_some_and(|known| page_revision < known)
+}
+
+/// Whether a missing-version fill captured at one read generation
+/// may land in the current queue: only while no conflict
+/// recovery has cleared the versions since the capture. A local
+/// edit alone never advances the generation, so an initial
+/// restore can still supply a missing version when an edit
+/// cancels its row restoration.
+fn version_fill_allowed(captured_generation: u64, current_generation: u64) -> bool {
+    captured_generation == current_generation
 }
 
 /// What a rejected page merge does next. A merged page chains the
@@ -1015,6 +1060,7 @@ struct EngineState {
     position_emit_second: Option<i64>,
     pending_advance: Option<(PendingAdvance, u8)>,
     older_page_retries: u8,
+    structural_rollback_retries: u8,
     last_position_save_secs: f64,
     heard: HeardTracker,
     transcode_offset_secs: f64,
@@ -1102,6 +1148,7 @@ impl MusicPlayerEngine {
             position_emit_second: None,
             pending_advance: None,
             older_page_retries: 0,
+            structural_rollback_retries: 0,
             last_position_save_secs: 0.0,
             heard: HeardTracker::new(),
             transcode_offset_secs: 0.0,
@@ -1773,9 +1820,15 @@ impl MusicPlayerEngine {
     /// or failing also resumes the ops sender: a failed entry
     /// creation waits on this read before later edits send.
     fn refetch_around_current(&self) {
-        let (was_playing, captured_revision, captured_epoch, captured_entry) = {
+        let (was_playing, captured_revision, captured_epoch, captured_entry, captured_version_generation) = {
             let state = self.state.borrow();
-            (state.playing, state.queue_revision, state.queue.local_edit_epoch(), state.queue.current_entry_id())
+            (
+                state.playing,
+                state.queue_revision,
+                state.queue.local_edit_epoch(),
+                state.queue.current_entry_id(),
+                state.queue.version_generation(),
+            )
         };
         if self.state.borrow().window_fetch_in_flight {
             return;
@@ -1793,6 +1846,7 @@ impl MusicPlayerEngine {
                         let mut state = engine.state.borrow_mut();
                         state.window_fetch_in_flight = false;
                         state.older_page_retries = 0;
+                        state.structural_rollback_retries = 0;
                         state.pending_advance = settle_pending_advance(state.pending_advance, false);
                         let was_writer_read = state.writer_read_in_flight;
                         state.writer_read_in_flight = false;
@@ -1811,22 +1865,42 @@ impl MusicPlayerEngine {
                 let mut state = engine.state.borrow_mut();
                 state.window_fetch_in_flight = false;
                 state.writer_read_in_flight = false;
+                let current_epoch = state.queue.local_edit_epoch();
+                let ops_pending = read_ops_pending(&state);
+                let known_revision = state.queue.server_revision();
                 let action = queue_read_action(
                     captured_epoch,
-                    state.queue.local_edit_epoch(),
-                    read_ops_pending(&state),
+                    current_epoch,
+                    ops_pending,
                     page.revision,
-                    state.queue.server_revision(),
+                    known_revision,
+                    state.structural_rollback_retries,
                 );
                 if action == QueueReadAction::Defer {
+                    if structural_defer(captured_epoch, current_epoch, ops_pending, page.revision, known_revision) {
+                        state.structural_rollback_retries = state.structural_rollback_retries.saturating_add(1);
+                    }
                     state.queue_read_deferred = true;
                     // A recovery read that defers behind a local
                     // edit still hands over the server version:
                     // held current-writing edits wait on it, and
-                    // the deferred re-read adopts the window.
-                    state.queue.fill_missing_position_version(page.position_version);
+                    // the deferred re-read adopts the window. The
+                    // fill lands only while no conflict recovery
+                    // cleared the versions since this read started.
+                    if version_fill_allowed(captured_version_generation, state.queue.version_generation()) {
+                        state.queue.fill_missing_position_version(page.position_version);
+                    }
                     (false, true)
                 } else {
+                    if action == QueueReadAction::Reconcile {
+                        // The fresh read is still older than the
+                        // held structural revision: the held
+                        // acknowledgement names a revision the
+                        // server never stored (for example across
+                        // a restart), so this page is the truth.
+                        warn!("music queue page stayed older than the held revision; reconciling to it");
+                        state.queue.clear_server_versions();
+                    }
                     // A local selection made while this read ran
                     // (a click carries no edit epoch) survives
                     // the page by entry id when the page still
@@ -1868,6 +1942,7 @@ impl MusicPlayerEngine {
                             page_older = false;
                         }
                         state.older_page_retries = 0;
+                        state.structural_rollback_retries = 0;
                         let applied = if state.queue_revision == captured_revision {
                             state.queue.replace_window(&page);
                             true
@@ -1967,14 +2042,21 @@ impl MusicPlayerEngine {
             let (current, deferred) = {
                 let mut state = engine.state.borrow_mut();
                 state.window_fetch_in_flight = false;
+                let current_epoch = state.queue.local_edit_epoch();
+                let ops_pending = read_ops_pending(&state);
+                let known_revision = state.queue.server_revision();
                 let action = queue_read_action(
                     captured_epoch,
-                    state.queue.local_edit_epoch(),
-                    read_ops_pending(&state),
+                    current_epoch,
+                    ops_pending,
                     page.revision,
-                    state.queue.server_revision(),
+                    known_revision,
+                    state.structural_rollback_retries,
                 );
                 if action == QueueReadAction::Defer {
+                    if structural_defer(captured_epoch, current_epoch, ops_pending, page.revision, known_revision) {
+                        state.structural_rollback_retries = state.structural_rollback_retries.saturating_add(1);
+                    }
                     // A later local edit (for example Add to Queue
                     // after Play Album) owns the window now: keep
                     // the source intent for the re-read after the
@@ -1983,6 +2065,10 @@ impl MusicPlayerEngine {
                     state.deferred_source_play = Some(intent);
                     (None, true)
                 } else {
+                    if action == QueueReadAction::Reconcile {
+                        state.queue.clear_server_versions();
+                        state.structural_rollback_retries = 0;
+                    }
                     state.queue.replace_window(&page);
                     state.queue.set_shuffle(false);
                     Self::touch_queue_locked(&mut state);
@@ -2075,14 +2161,27 @@ impl MusicPlayerEngine {
                     let (merged, outcome, deferred) = {
                         let mut state = engine.state.borrow_mut();
                         state.window_fetch_in_flight = false;
+                        let current_epoch = state.queue.local_edit_epoch();
+                        let ops_pending = read_ops_pending(&state);
+                        let known_revision = state.queue.server_revision();
                         let action = queue_read_action(
                             captured_epoch,
-                            state.queue.local_edit_epoch(),
-                            read_ops_pending(&state),
+                            current_epoch,
+                            ops_pending,
                             page.revision,
-                            state.queue.server_revision(),
+                            known_revision,
+                            state.structural_rollback_retries,
                         );
                         if action == QueueReadAction::Defer {
+                            if structural_defer(
+                                captured_epoch,
+                                current_epoch,
+                                ops_pending,
+                                page.revision,
+                                known_revision,
+                            ) {
+                                state.structural_rollback_retries = state.structural_rollback_retries.saturating_add(1);
+                            }
                             // A panel scroll resumes as a scroll
                             // in its direction; any other read
                             // resumes around the current entry.
@@ -2091,14 +2190,24 @@ impl MusicPlayerEngine {
                                 QueueBrowse::Plain => state.queue_read_deferred = true,
                             }
                             (false, MergeOutcome::Dropped, true)
+                        } else if action == QueueReadAction::Reconcile {
+                            // Repeated older-revision scroll pages
+                            // stop replaying the scroll: forget the
+                            // held versions and reconcile around
+                            // the current entry with one read.
+                            state.queue.clear_server_versions();
+                            state.structural_rollback_retries = 0;
+                            state.deferred_scroll = None;
+                            state.queue_read_deferred = false;
+                            (false, MergeOutcome::Reconcile, false)
                         } else {
-                            let known_revision = state.queue.server_revision();
                             let merged = match browse {
                                 QueueBrowse::Down => state.queue.merge_extend_down(&page),
                                 QueueBrowse::Up => state.queue.merge_extend_up(&page),
                                 QueueBrowse::Plain => state.queue.merge_extend(&page),
                             };
                             if merged {
+                                state.structural_rollback_retries = 0;
                                 Self::touch_queue_locked(&mut state);
                             }
                             (merged, merge_outcome_action(merged, page_revision, known_revision), false)
@@ -3133,13 +3242,14 @@ impl MusicPlayerEngine {
     /// sequence started from: a local edit in between cancels
     /// the restore instead of being overwritten by a later retry.
     pub fn restore(&self) {
-        let (attempt, sequence_revision) = {
+        let (attempt, sequence_revision, captured_version_generation) = {
             let mut state = self.state.borrow_mut();
             let queue_revision = state.queue_revision;
+            let captured_version_generation = state.queue.version_generation();
             match state.restore_guard.begin(queue_revision) {
                 Some(attempt) => {
                     let sequence_revision = state.restore_guard.sequence_revision().unwrap_or(queue_revision);
-                    (attempt, sequence_revision)
+                    (attempt, sequence_revision, captured_version_generation)
                 }
                 None => return,
             }
@@ -3164,9 +3274,13 @@ impl MusicPlayerEngine {
                     // read ran waits on them and sends now. They
                     // only fill missing slots, so a late answer
                     // never replaces versions a read or write
-                    // already established while this one ran.
-                    state.queue.fill_missing_server_revision(page.revision);
-                    state.queue.fill_missing_position_version(page.position_version);
+                    // already established while this one ran, and
+                    // never refills a slot conflict recovery
+                    // cleared since this read started.
+                    if version_fill_allowed(captured_version_generation, state.queue.version_generation()) {
+                        state.queue.fill_missing_server_revision(page.revision);
+                        state.queue.fill_missing_position_version(page.position_version);
+                    }
                 }
                 engine.kick_ops();
                 return;
@@ -3176,8 +3290,10 @@ impl MusicPlayerEngine {
                 {
                     let mut state = engine.state.borrow_mut();
                     let _ = state.restore_guard.succeed(attempt);
-                    state.queue.fill_missing_server_revision(page.revision);
-                    state.queue.fill_missing_position_version(page.position_version);
+                    if version_fill_allowed(captured_version_generation, state.queue.version_generation()) {
+                        state.queue.fill_missing_server_revision(page.revision);
+                        state.queue.fill_missing_position_version(page.position_version);
+                    }
                 }
                 engine.kick_ops();
                 return;
@@ -3192,8 +3308,13 @@ impl MusicPlayerEngine {
                     // Its held edits still take the page version
                     // while none is held, so a play intent made
                     // during the read sends; an established
-                    // version stays untouched.
-                    state.queue.fill_missing_position_version(page.position_version);
+                    // version stays untouched. A conflict recovery
+                    // since this read started advanced the version
+                    // generation and blocks the fill, while the
+                    // edit alone does not.
+                    if version_fill_allowed(captured_version_generation, state.queue.version_generation()) {
+                        state.queue.fill_missing_position_version(page.position_version);
+                    }
                     drop(state);
                     engine.kick_ops();
                     return;
@@ -4132,25 +4253,71 @@ mod tests {
     }
 
     #[test]
-    fn queue_reads_defer_across_a_local_edit_or_a_stale_revision() {
-        assert_eq!(queue_read_action(3, 3, false, 5, Some(5)), QueueReadAction::Apply);
+    fn repeated_structural_rollbacks_reconcile_around_current_instead_of_replaying_the_scroll() {
         assert_eq!(
-            queue_read_action(3, 4, false, 5, Some(5)),
+            queue_read_action(3, 3, false, 4, Some(5), 0),
+            QueueReadAction::Defer,
+            "a first older-revision page defers like a delayed answer"
+        );
+        assert_eq!(
+            queue_read_action(3, 3, false, 4, Some(5), 1),
+            QueueReadAction::Reconcile,
+            "a repeated older-revision page reconciles around the current entry"
+        );
+        assert_eq!(
+            queue_read_action(3, 3, false, 4, Some(5), 2),
+            QueueReadAction::Reconcile,
+            "the structural path stays bounded past the retry budget"
+        );
+        assert_eq!(
+            queue_read_action(3, 4, false, 4, Some(5), 9),
+            QueueReadAction::Defer,
+            "a local edit during the read still defers and never reconciles over it"
+        );
+        assert_eq!(
+            queue_read_action(3, 3, true, 4, Some(5), 9),
+            QueueReadAction::Defer,
+            "pending ops still defer an older-revision page"
+        );
+        assert_eq!(queue_read_action(3, 3, false, 5, Some(5), 9), QueueReadAction::Apply);
+        assert_eq!(MAX_STRUCTURAL_ROLLBACK_RETRIES, 1);
+        assert!(structural_defer(3, 3, false, 4, Some(5)), "only the older revision counts as structural");
+        assert!(!structural_defer(3, 4, false, 4, Some(5)), "an edit-raced defer is not structural");
+        assert!(!structural_defer(3, 3, true, 4, Some(5)), "an ops-raced defer is not structural");
+        assert!(!structural_defer(3, 3, false, 5, Some(5)), "a current-revision page is not structural");
+        assert!(!structural_defer(3, 3, false, 4, None), "an unknown revision is not structural");
+    }
+
+    #[test]
+    fn a_version_fill_predates_conflict_recovery_never_lands() {
+        assert!(version_fill_allowed(4, 4), "a fill from the current generation supplies a missing version");
+        assert!(
+            !version_fill_allowed(4, 5),
+            "a fill captured before conflict recovery cleared the versions is dropped"
+        );
+        assert!(!version_fill_allowed(5, 4), "a fill from another generation never lands either");
+    }
+
+    #[test]
+    fn queue_reads_defer_across_a_local_edit_or_a_stale_revision() {
+        assert_eq!(queue_read_action(3, 3, false, 5, Some(5), 0), QueueReadAction::Apply);
+        assert_eq!(
+            queue_read_action(3, 4, false, 5, Some(5), 0),
             QueueReadAction::Defer,
             "an edit during the read defers it"
         );
-        assert_eq!(queue_read_action(3, 3, true, 5, Some(5)), QueueReadAction::Defer, "pending ops defer the read");
+        assert_eq!(queue_read_action(3, 3, true, 5, Some(5), 0), QueueReadAction::Defer, "pending ops defer the read");
         assert_eq!(
-            queue_read_action(3, 3, false, 4, Some(5)),
+            queue_read_action(3, 3, false, 4, Some(5), 0),
             QueueReadAction::Defer,
             "a page captured before an acknowledged revision defers"
         );
         assert_eq!(
-            queue_read_action(3, 3, false, 6, Some(5)),
+            queue_read_action(3, 3, false, 6, Some(5), 0),
             QueueReadAction::Apply,
             "a newer page from another client applies"
         );
-        assert_eq!(queue_read_action(0, 0, false, 1, None), QueueReadAction::Apply);
+        assert_eq!(queue_read_action(0, 0, false, 1, None, 0), QueueReadAction::Apply);
     }
 
     #[test]

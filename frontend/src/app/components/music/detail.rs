@@ -84,6 +84,7 @@ struct ArtistDetail {
     albums_total: usize,
     top_tracks: Rc<Vec<MusicTrackDto>>,
     top_tracks_total: usize,
+    top_tracks_revision: u64,
 }
 
 /// One loaded genre detail: header and albums, plus the songs
@@ -443,6 +444,8 @@ pub fn ArtistPage(props: &ArtistPageProps) -> Html {
                             && top_offset > 0
                             && held_now.as_ref().is_some_and(|(_, current)| {
                                 top_tracks_page_needs_restart(
+                                    current.top_tracks_revision,
+                                    dto.top_tracks_revision,
                                     &current.top_tracks,
                                     current.top_tracks_total,
                                     &dto.top_tracks,
@@ -462,6 +465,7 @@ pub fn ArtistPage(props: &ArtistPageProps) -> Html {
                                 albums_total: dto.albums_total,
                                 top_tracks: Rc::new(dto.top_tracks),
                                 top_tracks_total: dto.top_tracks_total,
+                                top_tracks_revision: dto.top_tracks_revision,
                             };
                             top_restart_failed.set(false);
                             detail.set(Some((artist_id, Rc::new(loaded))));
@@ -470,6 +474,7 @@ pub fn ArtistPage(props: &ArtistPageProps) -> Html {
                             let held_tracks = current.top_tracks.clone();
                             let held_albums = current.albums.clone();
                             let held_top_total = current.top_tracks_total;
+                            let held_top_revision = current.top_tracks_revision;
                             // A page from a moved ranking restarts
                             // the top list from zero; the album
                             // page of the same answer appends as
@@ -484,7 +489,7 @@ pub fn ArtistPage(props: &ArtistPageProps) -> Html {
                             detail.set(None);
                             drop(current);
                             let albums = append_page(held_albums, dto.albums, albums_offset);
-                            let (top_tracks, top_tracks_total) = if top_restart {
+                            let (top_tracks, top_tracks_total, top_tracks_revision) = if top_restart {
                                 top_restart_failed.set(false);
                                 let mounted = ArtistDetail {
                                     artist: dto.artist.clone(),
@@ -492,6 +497,7 @@ pub fn ArtistPage(props: &ArtistPageProps) -> Html {
                                     albums_total: dto.albums_total,
                                     top_tracks: held_tracks.clone(),
                                     top_tracks_total: held_top_total,
+                                    top_tracks_revision: held_top_revision,
                                 };
                                 detail.set(Some((artist_id.clone(), Rc::new(mounted))));
                                 loading_more.set(true);
@@ -509,15 +515,19 @@ pub fn ArtistPage(props: &ArtistPageProps) -> Html {
                                         .map(|track| (track.id.clone(), track.starred))
                                         .collect();
                                     reconcile_star_overrides_at(&on_star_overrides, fresh, restart_revision);
-                                    (Rc::new(first.top_tracks), first.top_tracks_total)
+                                    (Rc::new(first.top_tracks), first.top_tracks_total, first.top_tracks_revision)
                                 } else {
                                     top_restart_failed.set(true);
-                                    (held_tracks, held_top_total)
+                                    (held_tracks, held_top_total, held_top_revision)
                                 }
                             } else if advance_top {
-                                (append_page(held_tracks, dto.top_tracks, top_offset), dto.top_tracks_total)
+                                (
+                                    append_page(held_tracks, dto.top_tracks, top_offset),
+                                    dto.top_tracks_total,
+                                    dto.top_tracks_revision,
+                                )
                             } else {
-                                (held_tracks, held_top_total)
+                                (held_tracks, held_top_total, held_top_revision)
                             };
                             let loaded = ArtistDetail {
                                 artist: dto.artist,
@@ -525,6 +535,7 @@ pub fn ArtistPage(props: &ArtistPageProps) -> Html {
                                 albums_total: dto.albums_total,
                                 top_tracks,
                                 top_tracks_total,
+                                top_tracks_revision,
                             };
                             detail.set(Some((artist_id, Rc::new(loaded))));
                         }
@@ -582,6 +593,7 @@ pub fn ArtistPage(props: &ArtistPageProps) -> Html {
                                 albums_total: current.albums_total,
                                 top_tracks: Rc::new(first.top_tracks),
                                 top_tracks_total: first.top_tracks_total,
+                                top_tracks_revision: first.top_tracks_revision,
                             };
                             detail.set(Some((artist_id, Rc::new(loaded))));
                         }

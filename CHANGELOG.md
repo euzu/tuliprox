@@ -2,6 +2,23 @@
 
 ## Unreleased
 
+- **Web scrobble receipts stay inside their account incarnation, Spotify destination source checked before
+  fetching, state flush baselines, bounded queue rollback, and artist ranking snapshots.** The Web receipt
+  lookup now reads through the same epoch fence as every other account-state read, so a request captured
+  before an account was removed and re-added under the same music id no longer answers `recorded: true`
+  for the recreated account. A Spotify save naming an existing playlist with another or no source answers
+  `import_destination_mismatch` before any fetch instead of a fetch failure masking it as `502`. State
+  flushes carry the baseline with the write plan: only a complete-state batch may create a database, a
+  diff against an existing database requires it (also after the retry read), and the write gate stays held
+  through reconciliation and retry with a retirement recheck, so a deleted account is never recreated.
+  In the player, repeated queue pages from an older structural revision reconcile around the current
+  entry after one deferral instead of replaying scroll reads, and a queue-version generation captured at
+  read start gates every missing-version fill, so conflict recovery can no longer be undone by a late
+  restore. Artist pages carry a `top_tracks_revision` token over the whole ranking; top-track paging
+  restarts when it changes, even at a steady total, while albums page independently. The receipt
+  guarantee now states that the track must stay visible, provider forwarding is best-effort across a
+  restart, and pause recovery depends on a successful refresh and submission.
+
 - **Web player queue reconciliation, now playing on resume, and Spotify re-import reload.** A queue page older
   than the acknowledged position version now gets one fresh read, then the client recovers to the server page
   instead of re-reading the same page forever after a restart. Pressing Play or Resume publishes now playing for

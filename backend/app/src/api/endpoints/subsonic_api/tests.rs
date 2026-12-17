@@ -2606,7 +2606,12 @@ async fn rest_scrobble_playback_id_never_answers_the_web_receipt() {
     assert!(
         !state
             .subsonic_users
-            .has_recorded_web_playback("music:alice-id", &alpha, "pb-rest")
+            .has_recorded_web_playback(
+                "music:alice-id",
+                state.subsonic_users.epoch("music:alice-id"),
+                &alpha,
+                "pb-rest",
+            )
             .await
             .expect("web receipt lookup"),
         "the REST recorded play does not satisfy the Web receipt"

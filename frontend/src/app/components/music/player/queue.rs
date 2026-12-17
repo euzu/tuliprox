@@ -578,6 +578,9 @@ pub struct MusicQueue {
     current_local_key: Option<u64>,
     server_revision: Option<u64>,
     server_position_version: Option<u64>,
+    /// Bumped by every conflict-recovery clear, so a version fill
+    /// captured before the clear can tell it is stale.
+    version_generation: u64,
     shuffle: bool,
     pending_edits: Vec<PendingEdit>,
     resolved_ids: HashMap<u64, u64>,
@@ -671,13 +674,23 @@ impl MusicQueue {
 
     pub fn set_position_version(&mut self, version: u64) { self.reconcile_position_version(version); }
 
+    /// The generation of the held server versions: a read
+    /// captures it at its start and a missing-version fill may
+    /// land only while the generation still matches.
+    #[must_use]
+    pub fn version_generation(&self) -> u64 { self.version_generation }
+
     /// Forgets the acknowledged revision and position version
     /// after a conflict: the next authoritative page applies
     /// even when the recovered server state is older than the
     /// in-memory one, and writes that need a version wait for it.
+    /// The clear advances the version generation, so a fill
+    /// captured before it (for example by a late restore) can
+    /// never refill a slot the recovery deliberately emptied.
     pub fn clear_server_versions(&mut self) {
         self.server_revision = None;
         self.server_position_version = None;
+        self.version_generation = self.version_generation.wrapping_add(1);
     }
 
     /// Keeps the highest acknowledged position version: a page
@@ -1449,6 +1462,22 @@ mod tests {
     }
 
     fn ids(queue: &MusicQueue) -> Vec<String> { queue.entries().iter().map(|entry| entry.track.id.clone()).collect() }
+
+    #[test]
+    fn clearing_server_versions_advances_the_version_generation() {
+        let mut queue = MusicQueue::new();
+        let at_start = queue.version_generation();
+        assert_eq!(at_start, 0);
+        queue.fill_missing_server_revision(4);
+        queue.fill_missing_position_version(3);
+        assert_eq!(queue.server_revision(), Some(4), "an initial fill supplies the missing revision");
+        queue.clear_server_versions();
+        assert_eq!(queue.version_generation(), at_start + 1, "conflict recovery invalidates older captures");
+        assert_eq!(queue.server_revision(), None);
+        assert_eq!(queue.server_position_version(), None);
+        queue.clear_server_versions();
+        assert_eq!(queue.version_generation(), at_start + 2, "every clear advances the generation");
+    }
 
     fn queue_with(list: &[&str], current: usize) -> MusicQueue {
         let mut queue = MusicQueue::new();

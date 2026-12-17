@@ -902,20 +902,24 @@ async fn get_artists(
 
 /// Top tracks of one artist from the user's plays: credited
 /// tracks with a play count, most played first, plus the credited
-/// total before paging. Candidates come from the play records, so
-/// a guest credit on another artist's album counts too and the
+/// total before paging and a revision token over the whole
+/// ranked list. Candidates come from the play records, so a
+/// guest credit on another artist's album counts too and the
 /// cost follows the history, not the catalog. Only the first
 /// `limit` ranks sort: a partial selection keeps the rest
-/// unsorted past the page.
+/// unsorted past the page, while the token still covers every
+/// credited entry.
 fn top_track_ids(
     view: &MusicView,
     data: &UserStateData,
     artist_id: &str,
     limit: usize,
-) -> (Vec<std::sync::Arc<str>>, usize) {
-    let Some(artist_position) = view.artist_position(artist_id) else { return (Vec::new(), 0) };
+) -> (Vec<std::sync::Arc<str>>, usize, u64) {
+    let Some(artist_position) = view.artist_position(artist_id) else {
+        return (Vec::new(), 0, top_tracks_revision(&[]));
+    };
     if view.artist_by_id(artist_id).is_none() {
-        return (Vec::new(), 0);
+        return (Vec::new(), 0, top_tracks_revision(&[]));
     }
     let mut scored: Vec<(std::sync::Arc<str>, u64, i64, String)> = Vec::new();
     for (track_id, stat) in &data.plays {
@@ -929,18 +933,51 @@ fn top_track_ids(
         scored.push((std::sync::Arc::clone(&track.id), stat.count, stat.last_ms, track.title.to_lowercase()));
     }
     let total = scored.len();
+    let revision = top_tracks_revision(&scored);
     let by_rank = |a: &(std::sync::Arc<str>, u64, i64, String), b: &(std::sync::Arc<str>, u64, i64, String)| {
         b.1.cmp(&a.1).then_with(|| b.2.cmp(&a.2)).then_with(|| a.3.cmp(&b.3)).then_with(|| a.0.cmp(&b.0))
     };
     if scored.len() > limit {
         if limit == 0 {
-            return (Vec::new(), total);
+            return (Vec::new(), total, revision);
         }
         scored.select_nth_unstable_by(limit - 1, by_rank);
         scored.truncate(limit);
     }
     scored.sort_by(by_rank);
-    (scored.into_iter().map(|(id, _, _, _)| id).collect(), total)
+    (scored.into_iter().map(|(id, _, _, _)| id).collect(), total, revision)
+}
+
+/// The ranking token of one scored top-track list: a commutative
+/// FNV-1a fold over every credited entry (track id, play count,
+/// last play time and title). It changes when a play moves the
+/// ranking, when catalog visibility or credits change the
+/// credited set, or when a title changes a tie-break, and it
+/// stays equal for equal lists regardless of page or map order.
+/// Zero stays reserved for an unknown token.
+fn top_tracks_revision(scored: &[(std::sync::Arc<str>, u64, i64, String)]) -> u64 {
+    fn mix(mut hash: u64, bytes: &[u8]) -> u64 {
+        for byte in bytes {
+            hash ^= u64::from(*byte);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        hash
+    }
+    let mut token = mix(0xcbf2_9ce4_8422_2325, &(scored.len() as u64).to_le_bytes());
+    for (id, count, last_ms, title) in scored {
+        let mut entry = 0xcbf2_9ce4_8422_2325_u64;
+        entry = mix(entry, id.as_bytes());
+        entry = mix(entry, &[0]);
+        entry = mix(entry, title.as_bytes());
+        entry = mix(entry, &count.to_le_bytes());
+        entry = mix(entry, &last_ms.to_le_bytes());
+        token = token.wrapping_add(entry.rotate_left(29));
+    }
+    if token == 0 {
+        1
+    } else {
+        token
+    }
 }
 
 async fn get_artist(
@@ -967,7 +1004,8 @@ async fn get_artist(
     let ctx = CoverCtx::new(&state, &access, &uri);
     let detail = match read_projection(&state, &access, |data| {
         view.artist_by_id(&id).map(|artist| {
-            let (ranked, top_tracks_total) = top_track_ids(view, data, &id, offset.saturating_add(limit));
+            let (ranked, top_tracks_total, top_tracks_revision) =
+                top_track_ids(view, data, &id, offset.saturating_add(limit));
             MusicArtistDetailDto {
                 artist: artist_dto(data, artist, &ctx),
                 albums: artist
@@ -987,6 +1025,7 @@ async fn get_artist(
                     .collect(),
                 albums_total: artist.album_ids.len(),
                 top_tracks_total,
+                top_tracks_revision,
             }
         })
     })
@@ -995,8 +1034,14 @@ async fn get_artist(
         Ok(detail) => detail,
         Err(response) => return response,
     };
-    let Some(MusicArtistDetailDto { artist: artist_value, albums, top_tracks, albums_total, top_tracks_total }) =
-        detail
+    let Some(MusicArtistDetailDto {
+        artist: artist_value,
+        albums,
+        top_tracks,
+        albums_total,
+        top_tracks_total,
+        top_tracks_revision,
+    }) = detail
     else {
         return not_found();
     };
@@ -1006,6 +1051,7 @@ async fn get_artist(
             object_header_field("artist", &artist_value),
             object_header_field("albums_total", &albums_total),
             object_header_field("top_tracks_total", &top_tracks_total),
+            object_header_field("top_tracks_revision", &top_tracks_revision),
             object_header_field("albums_offset", &albums_offset),
             object_header_field("albums_limit", &albums_limit),
         ],
@@ -2346,13 +2392,15 @@ async fn spotify_match_ids(view: Arc<MusicView>, tracks: Arc<[SpotifyTrack]>) ->
 /// The destination state a Spotify save binds to, observed
 /// before the fetch and compared again under the commit lock:
 /// one playlist id at one revision, a named id that was absent,
-/// or no playlist for the source. A sent destination revision
-/// wins over the stored one; a sent revision without a
-/// destination id binds to the playlist carrying the source.
+/// a named id carrying another or no source, or no playlist for
+/// the source. A sent destination revision wins over the stored
+/// one; a sent revision without a destination id binds to the
+/// playlist carrying the source.
 #[derive(Clone)]
 enum SpotifyDestination {
     Bound { playlist_id: String, revision: u64, named: bool },
     NamedAbsent { playlist_id: String },
+    NamedMismatch,
     Create,
 }
 
@@ -2365,14 +2413,18 @@ fn spotify_destination_snapshot(
     if let Some(destination_id) = destination_id {
         // The named destination is looked up before the fetch with
         // or without a sent revision: an id that never existed
-        // mismatches either way, while a sent revision stays the
-        // commit precondition for a playlist that exists.
+        // mismatches either way, and an existing playlist that
+        // carries another or no source mismatches here too, so a
+        // fetch failure can never mask it with a 502. A sent
+        // revision stays the commit precondition for a playlist
+        // that exists with this source.
         return match data.playlists.iter().find(|playlist| playlist.id == destination_id) {
-            Some(playlist) => SpotifyDestination::Bound {
+            Some(playlist) if playlist.source_url.as_deref() == Some(source_url) => SpotifyDestination::Bound {
                 playlist_id: destination_id.to_string(),
                 revision: destination_revision.unwrap_or(playlist.revision),
                 named: true,
             },
+            Some(_) => SpotifyDestination::NamedMismatch,
             None => SpotifyDestination::NamedAbsent { playlist_id: destination_id.to_string() },
         };
     }
@@ -2443,6 +2495,10 @@ async fn save_spotify_playlist(
                 if data.playlists.iter().any(|playlist| playlist.id == *playlist_id) {
                     return Err(UserStateError::PlaylistSuperseded);
                 }
+                mismatch_ref.store(true, std::sync::atomic::Ordering::SeqCst);
+                Err(UserStateError::Superseded)
+            }
+            SpotifyDestination::NamedMismatch => {
                 mismatch_ref.store(true, std::sync::atomic::Ordering::SeqCst);
                 Err(UserStateError::Superseded)
             }
@@ -2528,10 +2584,11 @@ async fn post_spotify_import(
         })
         .await
         {
-            // An already absent named destination mismatches at
-            // once, before any fetch can mask it with a 502; the
-            // commit keeps its check for a mid-fetch deletion.
-            Ok(SpotifyDestination::NamedAbsent { .. }) => {
+            // An already absent named destination, and one
+            // carrying another or no source, mismatch at once,
+            // before any fetch can mask them with a 502; the
+            // commit keeps its checks for a mid-fetch change.
+            Ok(SpotifyDestination::NamedAbsent { .. } | SpotifyDestination::NamedMismatch) => {
                 return error_response(StatusCode::CONFLICT, "import_destination_mismatch");
             }
             Ok(snapshot) => Some(snapshot),
@@ -3219,7 +3276,7 @@ async fn report_play(
     let named_id = web_playback_id(body.playback_id.as_deref());
     if submission && visible {
         if let Some(playback_id) = &named_id {
-            match state.subsonic_users.has_recorded_web_playback(&access.key, id, playback_id).await {
+            match state.subsonic_users.has_recorded_web_playback(&access.key, access.epoch, id, playback_id).await {
                 Ok(true) => return Json(MusicScrobbleResponseDto { recorded: true }).into_response(),
                 Ok(false) => {}
                 Err(err) => return store_error_response(err),
@@ -4813,13 +4870,24 @@ mod tests {
         let mut data = UserStateData::default();
         data.set_play(guest_track_id.clone(), PlayStat { count: 7, last_ms: 3000 });
         data.set_play(band_track_id.clone(), PlayStat { count: 5, last_ms: 2000 });
-        assert_eq!(top_track_ids(&view, &data, &guest_id, usize::MAX), (vec![Arc::from(guest_track_id.as_str())], 1));
+        let (guest_ids, guest_total, guest_revision) = top_track_ids(&view, &data, &guest_id, usize::MAX);
+        assert_eq!(guest_ids, vec![Arc::from(guest_track_id.as_str())]);
+        assert_eq!(guest_total, 1);
+        assert_ne!(guest_revision, 0, "a known ranking answers a nonzero token");
+        let (band_ids, band_total, band_revision) = top_track_ids(&view, &data, &band_id, usize::MAX);
         assert_eq!(
-            top_track_ids(&view, &data, &band_id, usize::MAX),
-            (vec![Arc::from(guest_track_id.as_str()), Arc::from(band_track_id.as_str())], 2),
+            band_ids,
+            vec![Arc::from(guest_track_id.as_str()), Arc::from(band_track_id.as_str())],
             "the album artist is credited on both tracks and ranks by plays"
         );
-        assert_eq!(top_track_ids(&view, &data, &guest_id, 0), (Vec::<Arc<str>>::new(), 1));
+        assert_eq!(band_total, 2);
+        let (limited_ids, limited_total, limited_revision) = top_track_ids(&view, &data, &guest_id, 0);
+        assert_eq!(limited_ids.len(), 0, "a zero limit returns no rows");
+        assert_eq!(limited_total, 1);
+        assert_eq!(limited_revision, guest_revision, "the token covers the whole ranking, not the returned page");
+        data.set_play(band_track_id.clone(), PlayStat { count: 9, last_ms: 4000 });
+        let (_, _, changed_revision) = top_track_ids(&view, &data, &band_id, 1);
+        assert_ne!(changed_revision, band_revision, "a play change moves the ranking token");
     }
 
     #[tokio::test]
@@ -4862,6 +4930,52 @@ mod tests {
         assert_eq!(body["albums"], serde_json::json!([]));
         assert_eq!(body["top_tracks_total"], 2);
         assert_eq!(titles(body["top_tracks"].as_array().expect("top tracks")), vec!["Alpha Song", "Zulu Song"]);
+    }
+
+    #[tokio::test]
+    async fn artist_top_tracks_revision_tracks_the_ranking_across_pages() {
+        let env = setup_env().await;
+        let ids = &env.ids;
+        let (_, body) =
+            get(&env.state, &env.alice, &format!("/api/v1/me/music/artists/{}?offset=0&limit=1", ids.beta_artist))
+                .await;
+        let revision = body["top_tracks_revision"].as_u64().expect("ranking token in the artist answer");
+        assert_ne!(revision, 0, "the artist answer carries a known ranking token");
+        let (_, body) =
+            get(&env.state, &env.alice, &format!("/api/v1/me/music/artists/{}?offset=1&limit=1", ids.beta_artist))
+                .await;
+        assert_eq!(
+            body["top_tracks_revision"].as_u64(),
+            Some(revision),
+            "the next top-track page binds to the same ranking snapshot"
+        );
+        let (_, body) = get(
+            &env.state,
+            &env.alice,
+            &format!("/api/v1/me/music/artists/{}?albums_offset=1&albums_limit=1", ids.beta_artist),
+        )
+        .await;
+        assert_eq!(
+            body["top_tracks_revision"].as_u64(),
+            Some(revision),
+            "album paging alone keeps the ranking snapshot"
+        );
+        env.state
+            .subsonic_users
+            .update("music:alice-id", |data| {
+                data.set_play(ids.alpha.clone(), PlayStat { count: 99, last_ms: 9_999_999 });
+                Ok(())
+            })
+            .await
+            .expect("play commit");
+        let (_, body) =
+            get(&env.state, &env.alice, &format!("/api/v1/me/music/artists/{}?offset=1&limit=1", ids.beta_artist))
+                .await;
+        assert_ne!(
+            body["top_tracks_revision"].as_u64(),
+            Some(revision),
+            "a changed ranking answers a new token on the next page"
+        );
     }
 
     #[tokio::test]
@@ -9444,6 +9558,45 @@ mod tests {
             "an already absent named destination mismatches before any fetch"
         );
         assert!(fake.seen_urls().is_empty(), "the embed is never fetched: {:?}", fake.seen_urls());
+    }
+
+    #[tokio::test]
+    async fn spotify_named_destination_with_wrong_source_mismatches_without_fetching() {
+        let env = setup_env().await;
+        let ids = &env.ids;
+        let (status, body) = call_jwt(
+            &env.state,
+            &env.alice,
+            "POST",
+            "/api/v1/me/music/playlists",
+            Some(serde_json::json!({ "name": "Plain", "track_ids": [ids.alpha] })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        let playlist_id = body["id"].as_str().expect("playlist id").to_string();
+        let fake = Arc::new(FakeEmbedFetcher::new(Err(EmbedFetchError::Upstream)));
+        let (status, _, body) = import_call(
+            &env.state,
+            &fake,
+            &env.alice,
+            serde_json::json!({
+                "link": IMPORT_PLAYLIST_LINK,
+                "preview": false,
+                "destination_playlist_id": playlist_id.clone(),
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(
+            body,
+            serde_json::json!({ "error": "import_destination_mismatch" }),
+            "a named destination without the Spotify source mismatches before fetching"
+        );
+        assert!(fake.seen_urls().is_empty(), "the embed is never fetched: {:?}", fake.seen_urls());
+        let snapshot = alice_playlists(&env).await;
+        let destination =
+            snapshot.iter().find(|playlist| playlist.id == playlist_id).expect("the named playlist is still there");
+        assert_eq!(destination.entries, [ids.alpha.as_str()], "the destination keeps its rows");
     }
 
     #[tokio::test]

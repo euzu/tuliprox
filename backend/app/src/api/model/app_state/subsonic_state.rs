@@ -1650,6 +1650,9 @@ pub enum TestGatePoint {
     /// Inside the dispatched blocking write of one flush, with
     /// the owned write gate held by the blocking closure.
     DuringAtomicWrite,
+    /// In the flush write, when a vanished database sends the
+    /// retry into its baseline reconcile.
+    BeforeRetryReconcile,
 }
 
 /// A test hold on one key at one gate point. The call that reaches
@@ -2154,7 +2157,10 @@ impl SubsonicUserState {
         let (released, _) = tokio::sync::watch::channel(false);
         let hold = Arc::new(TestLoadHold { key: key.to_string(), point, entered: AtomicU64::new(0), released });
         *lock(&self.test_load_hold) = Some(Arc::clone(&hold));
-        if matches!(point, TestGatePoint::BeforeAtomicWrite | TestGatePoint::DuringAtomicWrite) {
+        if matches!(
+            point,
+            TestGatePoint::BeforeAtomicWrite | TestGatePoint::DuringAtomicWrite | TestGatePoint::BeforeRetryReconcile
+        ) {
             if let Some(entry) = lock(&self.users).get(key).cloned() {
                 *lock(&entry.test_flush_hold) = Some(Arc::clone(&hold));
             }
@@ -2672,18 +2678,22 @@ impl SubsonicUserState {
     /// again. Plays a REST caller recorded under the same id
     /// never answer here. The history is the bounded recent
     /// plays, newest first; Io failures of the cold load surface
-    /// to the caller.
+    /// to the caller. The read carries the same epoch fence as
+    /// every other account-state read: a request that captured
+    /// an older incarnation never answers recorded for the
+    /// recreated account under the same key.
     pub async fn has_recorded_web_playback(
         &self,
         key: &str,
+        epoch: u64,
         track_id: &str,
         playback_id: &str,
     ) -> Result<bool, UserStateError> {
         let Some(id) = web_playback_id(Some(playback_id)) else { return Ok(false) };
-        match self.read(key, |data| data.recorded_playback_in(track_id, &id)).await {
-            Ok(recorded) => Ok(recorded),
+        match self.read_if_epoch(key, epoch, |data| data.recorded_playback_in(track_id, &id)).await {
+            Ok(Some(recorded)) => Ok(recorded),
             Err(UserStateError::Io(message)) => Err(UserStateError::Io(message)),
-            Err(_) => Ok(false),
+            _ => Ok(false),
         }
     }
 
@@ -3157,8 +3167,18 @@ enum PersistOutcome {
 /// The outcome of the baseline reconcile of one flush: the diff
 /// to write at the live generation and version, a snapshot a
 /// rollover made stale, or a live state already exactly stored.
+/// A diff carries `complete` when it ran against a missing
+/// database and so holds the whole state; a diff against an
+/// existing database holds only the changed records and must
+/// never create a fresh one.
 enum BaselineDiff {
-    Diff { upserts: Vec<(StateKey, StateRecord)>, deletes: Vec<StateKey>, generation: u64, version: u64 },
+    Diff {
+        upserts: Vec<(StateKey, StateRecord)>,
+        deletes: Vec<StateKey>,
+        generation: u64,
+        version: u64,
+        complete: bool,
+    },
     Stale,
     AlreadyPersisted,
 }
@@ -3273,22 +3293,24 @@ async fn persist_snapshot(
     // An incremental batch opens the database in existing
     // required mode, so a file lost after the check above fails
     // the open instead of silently becoming an empty tree that
-    // only the changed records land in. Creation stays allowed
-    // for a reconciled full write and for a genuinely new state.
-    let mut allow_create =
-        reconcile || (entry.persisted_marker() == (0, 0) && !entry.loaded_from_disk.load(Ordering::SeqCst));
-    let (mut upserts, mut deletes) = if reconcile {
+    // only the changed records land in. The baseline travels
+    // with the write plan: only a batch that holds the complete
+    // state may create the database. That is a diff against a
+    // missing database, or the tracked batch of a genuinely new
+    // state that never loaded one.
+    let (upserts, deletes, allow_create) = if reconcile {
         match reconciled_diff(entry, username, &path, snapshot.generation, &mut key_guard).await? {
             BaselineDiff::Stale => return Ok(PersistOutcome::Stale),
             BaselineDiff::AlreadyPersisted => return Ok(PersistOutcome::AlreadyPersisted),
-            BaselineDiff::Diff { upserts, deletes, generation, version } => {
+            BaselineDiff::Diff { upserts, deletes, generation, version, complete } => {
                 write_generation = generation;
                 write_version = version;
-                (upserts, deletes)
+                (upserts, deletes, complete)
             }
         }
     } else {
-        (std::mem::take(&mut snapshot.upserts), std::mem::take(&mut snapshot.deletes))
+        let allow_create = entry.persisted_marker() == (0, 0) && !entry.loaded_from_disk.load(Ordering::SeqCst);
+        (std::mem::take(&mut snapshot.upserts), std::mem::take(&mut snapshot.deletes), allow_create)
     };
     #[cfg(test)]
     {
@@ -3299,20 +3321,66 @@ async fn persist_snapshot(
             let _ = released.wait_for(|value| *value).await;
         }
     }
-    let mut upsert_count = upserts.len();
-    let mut delete_count = deletes.len();
-    let mut write_guard = Some(write_guard);
+    let plan = WritePlan {
+        upserts,
+        deletes,
+        allow_create,
+        generation: write_generation,
+        version: write_version,
+        gate: Some(write_guard),
+        key_guard,
+    };
+    dispatch_write_plan(entry, key, username, &path, snapshot.generation, plan).await
+}
+
+/// One planned batch write: the records to land, whether the
+/// batch holds the complete state and may therefore create the
+/// database, the generation and version it persists, the held
+/// write gate, and the guard over the taken record keys.
+struct WritePlan {
+    upserts: Vec<(StateKey, StateRecord)>,
+    deletes: Vec<StateKey>,
+    allow_create: bool,
+    generation: u64,
+    version: u64,
+    gate: Option<tokio::sync::OwnedMutexGuard<()>>,
+    key_guard: DirtyKeyGuard,
+}
+
+/// Dispatches one write plan under the per-key write gate,
+/// reconciling against disk whenever the database vanishes
+/// after its baseline check. A reacquired gate rechecks
+/// retirement before any further work, so a retry never writes
+/// for an entry the delete already retired.
+async fn dispatch_write_plan(
+    entry: &Arc<UserEntry>,
+    key: &str,
+    username: &str,
+    path: &std::path::Path,
+    snapshot_generation: u64,
+    mut plan: WritePlan,
+) -> Result<PersistOutcome, UserStateError> {
+    let mut upsert_count = plan.upserts.len();
+    let mut delete_count = plan.deletes.len();
+    let mut vanished_retries = 0_u32;
     loop {
-        let gate = match write_guard.take() {
-            Some(gate) => gate,
-            None => entry.write_lock.clone().lock_owned().await,
+        let gate = if let Some(gate) = plan.gate.take() {
+            gate
+        } else {
+            let gate = entry.write_lock.clone().lock_owned().await;
+            if entry.retired.load(Ordering::SeqCst) {
+                plan.key_guard.restore_now();
+                return Ok(PersistOutcome::Retired);
+            }
+            gate
         };
-        let dispatched = dispatch_snapshot_write(entry, key, &path, gate, upserts, deletes, allow_create).await;
+        let dispatched =
+            dispatch_snapshot_write(entry, key, path, gate, plan.upserts, plan.deletes, plan.allow_create).await;
         match dispatched {
             Ok(()) => {
                 #[cfg(test)]
                 if entry.test_fail_after_write.swap(false, Ordering::SeqCst) {
-                    key_guard.restore_and_mark_unknown();
+                    plan.key_guard.restore_and_mark_unknown();
                     return Err(UserStateError::Io(format!(
                         "could not write user state {}: injected commit error",
                         path.display()
@@ -3320,34 +3388,103 @@ async fn persist_snapshot(
                 }
                 break;
             }
-            Err(err) if err.kind() == io::ErrorKind::NotFound && !allow_create => {
+            Err(err) if err.kind() == io::ErrorKind::NotFound && !plan.allow_create => {
                 // The database vanished after the check above.
-                // Reconcile against what is really on disk (a
-                // missing file diffs against the empty state)
-                // and let the retry create the complete write.
-                match reconciled_diff(entry, username, &path, snapshot.generation, &mut key_guard).await? {
+                // The retry plan reacquires the gate, rechecks
+                // retirement, and reconciles under the held gate,
+                // so a finished delete never sees its file
+                // recreated. A database that keeps vanishing
+                // exhausts the retries and answers a retryable
+                // error from the helper.
+                let Some((gate, refreshed)) = vanished_retry_plan(
+                    entry,
+                    key,
+                    username,
+                    path,
+                    snapshot_generation,
+                    &mut vanished_retries,
+                    &mut plan.key_guard,
+                )
+                .await?
+                else {
+                    return Ok(PersistOutcome::Retired);
+                };
+                match refreshed {
                     BaselineDiff::Stale => return Ok(PersistOutcome::Stale),
                     BaselineDiff::AlreadyPersisted => return Ok(PersistOutcome::AlreadyPersisted),
-                    BaselineDiff::Diff { upserts: full_upserts, deletes: full_deletes, generation, version } => {
-                        upserts = full_upserts;
-                        deletes = full_deletes;
-                        write_generation = generation;
-                        write_version = version;
-                        upsert_count = upserts.len();
-                        delete_count = deletes.len();
+                    BaselineDiff::Diff {
+                        upserts: full_upserts,
+                        deletes: full_deletes,
+                        generation,
+                        version,
+                        complete,
+                    } => {
+                        plan.gate = Some(gate);
+                        plan.upserts = full_upserts;
+                        plan.deletes = full_deletes;
+                        plan.generation = generation;
+                        plan.version = version;
+                        upsert_count = plan.upserts.len();
+                        delete_count = plan.deletes.len();
+                        plan.allow_create = complete;
                     }
                 }
-                allow_create = true;
             }
             Err(err) => {
-                key_guard.restore_and_mark_unknown();
+                plan.key_guard.restore_and_mark_unknown();
                 return Err(UserStateError::Io(format!("could not write user state {}: {err}", path.display())));
             }
         }
     }
-    key_guard.disarm();
-    entry.mark_persisted(write_generation, write_version);
+    plan.key_guard.disarm();
+    entry.mark_persisted(plan.generation, plan.version);
     Ok(PersistOutcome::Written { upserts: upsert_count, deletes: delete_count })
+}
+
+/// Builds the retry plan after a database vanished mid-write:
+/// reacquires the write gate, rechecks retirement (a retired
+/// entry answers `None` and the caller stops), then reconciles
+/// against what is really on disk (a missing file diffs against
+/// the empty state) under the held gate, so a delete that
+/// finished meanwhile can never see its file recreated by this
+/// retry. Only a diff against a missing database may create
+/// one. A database that keeps vanishing exhausts three retries
+/// and answers a retryable error with the keys restored.
+#[cfg_attr(not(test), allow(unused_variables))]
+#[allow(clippy::too_many_arguments)]
+async fn vanished_retry_plan(
+    entry: &Arc<UserEntry>,
+    key: &str,
+    username: &str,
+    path: &std::path::Path,
+    snapshot_generation: u64,
+    vanished_retries: &mut u32,
+    key_guard: &mut DirtyKeyGuard,
+) -> Result<Option<(tokio::sync::OwnedMutexGuard<()>, BaselineDiff)>, UserStateError> {
+    *vanished_retries += 1;
+    if *vanished_retries > 3 {
+        key_guard.restore_and_mark_unknown();
+        return Err(UserStateError::Io(format!(
+            "could not write user state {}: database kept vanishing",
+            path.display()
+        )));
+    }
+    let gate = entry.write_lock.clone().lock_owned().await;
+    if entry.retired.load(Ordering::SeqCst) {
+        key_guard.restore_now();
+        return Ok(None);
+    }
+    #[cfg(test)]
+    {
+        let hold = lock(&entry.test_flush_hold).clone();
+        if let Some(hold) = hold.filter(|hold| hold.key == key && hold.point == TestGatePoint::BeforeRetryReconcile) {
+            hold.entered.fetch_add(1, Ordering::SeqCst);
+            let mut released = hold.released.subscribe();
+            let _ = released.wait_for(|value| *value).await;
+        }
+    }
+    let refreshed = reconciled_diff(entry, username, path, snapshot_generation, key_guard).await?;
+    Ok(Some((gate, refreshed)))
 }
 
 /// Runs one batch commit on the blocking pool instead of the
@@ -3414,6 +3551,10 @@ async fn reconciled_diff(
             return Err(UserStateError::Io(format!("could not reload user state {}: {err}", path.display())));
         }
     };
+    // A missing database diffs against the empty state and so
+    // holds the complete state; an existing one yields only the
+    // changed records, which must never create a fresh database.
+    let complete = stored.is_none();
     let (generation, version, diff, taken) = {
         let mut data = lock(&entry.data);
         let generation = entry.rollover_generation.load(Ordering::SeqCst);
@@ -3440,7 +3581,7 @@ async fn reconciled_diff(
         entry.mark_persisted(generation, version);
         return Ok(BaselineDiff::AlreadyPersisted);
     }
-    Ok(BaselineDiff::Diff { upserts: diff.0, deletes: diff.1, generation, version })
+    Ok(BaselineDiff::Diff { upserts: diff.0, deletes: diff.1, generation, version, complete })
 }
 
 /// The record key of one queue entry order. The zero-padded
@@ -6873,6 +7014,121 @@ mod tests {
         assert_eq!(loaded.starred.get("song-2"), Some(&200), "the later star lands");
     }
 
+    #[tokio::test]
+    async fn reconciled_diff_against_existing_database_never_creates_after_loss() {
+        let dir = TempDir::new().expect("temp dir");
+        let store = Arc::new(test_store(dir.path()));
+        store
+            .update("music:alice", |data| {
+                data.set_starred("song-1".to_string(), 100);
+                Ok(())
+            })
+            .await
+            .expect("first commit");
+        store.flush_user("music:alice").await.expect("first flush");
+        // Land one batch on disk behind an ambiguous commit error, so
+        // the next flush reconciles against the existing database
+        // instead of trusting its tracked record keys.
+        let entry = store.entry_for("music:alice");
+        entry.test_fail_after_write.store(true, std::sync::atomic::Ordering::SeqCst);
+        store
+            .update("music:alice", |data| {
+                data.set_starred("song-1".to_string(), 200);
+                Ok(())
+            })
+            .await
+            .expect("second commit");
+        let failed = store.flush_user("music:alice").await;
+        assert!(matches!(failed, Err(UserStateError::Io(_))), "the injected error surfaces: {failed:?}");
+        store
+            .update("music:alice", |data| {
+                data.set_starred("song-2".to_string(), 300);
+                Ok(())
+            })
+            .await
+            .expect("third commit");
+        let hold = store.arm_test_hold("music:alice", super::TestGatePoint::BeforeAtomicWrite);
+        let _release_keepalive = hold.released.subscribe();
+        let release_guard = HoldReleaseGuard(Arc::clone(&hold));
+        let flush_store = Arc::clone(&store);
+        let flush = tokio::spawn(async move { flush_store.flush_user("music:alice").await });
+        for _ in 0..5000 {
+            if hold.entered_count() >= 1 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+        assert_eq!(hold.entered_count(), 1, "the flush parks after reconciling against the existing database");
+        let path = user_file(dir.path(), "music:alice");
+        std::fs::remove_file(&path).expect("database removed while the flush parks");
+        let _ = std::fs::remove_file(tuliprox_repository::wal_path(&path));
+        let _ = std::fs::remove_file(tuliprox_repository::wal_temporary_path(&path));
+        drop(release_guard);
+        flush.await.expect("flush task").expect("flush after loss");
+        let reopened = test_store(dir.path());
+        let loaded = reopened.snapshot("music:alice").await.expect("reopened snapshot");
+        assert_eq!(loaded.starred.get("song-1"), Some(&200), "the reconciled star survives the loss");
+        assert_eq!(loaded.starred.get("song-2"), Some(&300), "the later star lands after the loss");
+        assert_eq!(loaded.version, 3);
+    }
+
+    #[tokio::test]
+    async fn missing_database_retry_keeps_the_write_gate_through_reconciliation() {
+        let dir = TempDir::new().expect("temp dir");
+        let store = Arc::new(test_store(dir.path()));
+        store
+            .update("music:alice", |data| {
+                data.set_starred("song-1".to_string(), 100);
+                Ok(())
+            })
+            .await
+            .expect("first commit");
+        store.flush_user("music:alice").await.expect("first flush");
+        store
+            .update("music:alice", |data| {
+                data.set_starred("song-2".to_string(), 200);
+                Ok(())
+            })
+            .await
+            .expect("second commit");
+        let path = user_file(dir.path(), "music:alice");
+        let hold = store.arm_test_hold("music:alice", super::TestGatePoint::BeforeAtomicWrite);
+        let _release_keepalive = hold.released.subscribe();
+        let release_guard = HoldReleaseGuard(Arc::clone(&hold));
+        let flush_store = Arc::clone(&store);
+        let flush = tokio::spawn(async move { flush_store.flush_user("music:alice").await });
+        for _ in 0..5000 {
+            if hold.entered_count() >= 1 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+        assert_eq!(hold.entered_count(), 1, "the flush parks before its write");
+        let retry_hold = store.arm_test_hold("music:alice", super::TestGatePoint::BeforeRetryReconcile);
+        std::fs::remove_file(&path).expect("database removed while the flush parks");
+        let _ = std::fs::remove_file(tuliprox_repository::wal_path(&path));
+        let _ = std::fs::remove_file(tuliprox_repository::wal_temporary_path(&path));
+        drop(release_guard);
+        for _ in 0..5000 {
+            if retry_hold.entered_count() >= 1 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+        assert_eq!(retry_hold.entered_count(), 1, "the retry parks before reconciling");
+        store.seed_accounts_for_test(&[("bob", Some("bob"))]);
+        let delete_store = Arc::clone(&store);
+        let delete = tokio::spawn(async move { delete_store.delete_state_for_key("music:alice").await });
+        for _ in 0..20 {
+            tokio::task::yield_now().await;
+        }
+        assert!(!delete.is_finished(), "the delete waits while the retry reconciles");
+        retry_hold.release();
+        flush.await.expect("flush task").expect("flush after loss");
+        delete.await.expect("delete task");
+        assert!(!path.exists(), "the retry never recreates a deleted account state");
+    }
+
     #[test]
     fn minted_playback_ids_do_not_repeat_after_restart() {
         let dir = TempDir::new().expect("temp dir");
@@ -6977,20 +7233,76 @@ mod tests {
         store.flush_user("music:alice").await.expect("flush");
         let reopened = test_store(dir.path());
         assert!(
-            reopened.has_recorded_web_playback("music:alice", "song-1", "pb-1").await.expect("dedup lookup"),
+            reopened
+                .has_recorded_web_playback("music:alice", reopened.epoch("music:alice"), "song-1", "pb-1")
+                .await
+                .expect("dedup lookup"),
             "the recorded id answers recorded after a restart"
         );
         assert!(
-            !reopened.has_recorded_web_playback("music:alice", "song-2", "pb-1").await.expect("dedup lookup"),
+            !reopened
+                .has_recorded_web_playback("music:alice", reopened.epoch("music:alice"), "song-2", "pb-1")
+                .await
+                .expect("dedup lookup"),
             "the id stays bound to its track"
         );
         assert!(
-            !reopened.has_recorded_web_playback("music:alice", "song-1", "pb-other").await.expect("dedup lookup"),
+            !reopened
+                .has_recorded_web_playback("music:alice", reopened.epoch("music:alice"), "song-1", "pb-other")
+                .await
+                .expect("dedup lookup"),
             "an unknown id is not recorded"
         );
         let loaded = reopened.snapshot("music:alice").await.expect("snapshot");
         assert_eq!(loaded.recent_playback_ids, vec!["pb-1".to_string(), String::new()]);
         assert_eq!(loaded.recent_playback_from_web, vec![true, false], "the stored source survives the restart");
+    }
+
+    #[tokio::test]
+    async fn recorded_playback_receipt_answers_only_for_the_captured_incarnation() {
+        let dir = TempDir::new().expect("temp dir");
+        let store = test_store(dir.path());
+        store
+            .update("music:alice", |data| {
+                data.record_recent_play_with_playback("song-1", 5_000, "pb-1");
+                Ok(())
+            })
+            .await
+            .expect("record commit");
+        store.flush_user("music:alice").await.expect("flush");
+        let captured_epoch = store.epoch("music:alice");
+        assert!(
+            store
+                .has_recorded_web_playback("music:alice", captured_epoch, "song-1", "pb-1")
+                .await
+                .expect("dedup lookup at the captured epoch"),
+            "the captured incarnation answers the receipt"
+        );
+        store.seed_accounts_for_test(&[("bob", Some("bob"))]);
+        assert!(
+            !store
+                .has_recorded_web_playback("music:alice", captured_epoch, "song-1", "pb-1")
+                .await
+                .expect("dedup lookup while removed"),
+            "a removed account answers no receipt"
+        );
+        store.seed_accounts_for_test(&[("alice", Some("alice")), ("bob", Some("bob"))]);
+        let recreated_epoch = store.epoch("music:alice");
+        assert_ne!(recreated_epoch, captured_epoch, "recreation assigns a fresh incarnation");
+        assert!(
+            !store
+                .has_recorded_web_playback("music:alice", captured_epoch, "song-1", "pb-1")
+                .await
+                .expect("dedup lookup at the stale epoch"),
+            "a stale incarnation never answers the receipt for the recreated key"
+        );
+        assert!(
+            store
+                .has_recorded_web_playback("music:alice", recreated_epoch, "song-1", "pb-1")
+                .await
+                .expect("dedup lookup at the recreated epoch"),
+            "the recreated incarnation answers from the same stored history"
+        );
     }
 
     #[tokio::test]

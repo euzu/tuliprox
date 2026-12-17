@@ -139,7 +139,11 @@ pub struct MusicAlbumDetailDto {
 /// its top tracks by play count. `albums_total` and
 /// `top_tracks_total` count every visible entry before paging; the
 /// top-tracks page follows `offset` and `limit`, the albums page
-/// `albums_offset` and `albums_limit`.
+/// `albums_offset` and `albums_limit`. `top_tracks_revision` is a
+/// token over the whole ranked top-track list (its visible credited
+/// tracks with play counts and titles): paging clients restart the
+/// top list from offset zero when it changes between pages, even
+/// when the total stays the same.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MusicArtistDetailDto {
     pub artist: MusicArtistDto,
@@ -149,6 +153,8 @@ pub struct MusicArtistDetailDto {
     pub albums_total: usize,
     #[serde(default)]
     pub top_tracks_total: usize,
+    #[serde(default)]
+    pub top_tracks_revision: u64,
 }
 
 /// One genre with one page of its albums and songs.

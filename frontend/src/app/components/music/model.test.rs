@@ -934,15 +934,37 @@ fn only_installed_artist_top_tracks_reconcile_star_overrides() {
 }
 
 #[test]
+fn a_top_tracks_page_restarts_when_the_ranking_token_changed_at_the_same_total() {
+    let held = vec![track("t-1"), track("t-2")];
+    let replacement = vec![track("t-3"), track("t-4")];
+    assert!(
+        top_tracks_page_needs_restart(11, 12, &held, 4, &replacement, 4),
+        "a changed ranking token restarts even when the total stays and no held track reappears"
+    );
+    assert!(
+        !top_tracks_page_needs_restart(11, 11, &held, 4, &replacement, 4),
+        "the same ranking token keeps appending the next page"
+    );
+    assert!(
+        top_tracks_page_needs_restart(0, 12, &held, 4, &[track("t-2")], 4),
+        "an unknown held token falls back to the duplicate check"
+    );
+    assert!(
+        !top_tracks_page_needs_restart(0, 0, &held, 4, &replacement, 4),
+        "two unknown tokens keep the steady-total append"
+    );
+}
+
+#[test]
 fn a_top_tracks_page_restarts_when_the_ranking_shifted() {
     let held = vec![track("t-1"), track("t-2")];
     let shifted = vec![track("t-2"), track("t-3")];
     let fresh = vec![track("t-3"), track("t-4")];
     assert!(
-        top_tracks_page_needs_restart(&held, 4, &shifted, 4),
+        top_tracks_page_needs_restart(0, 0, &held, 4, &shifted, 4),
         "a track already held reappearing means the ranking moved"
     );
-    assert!(top_tracks_page_needs_restart(&held, 4, &fresh, 5), "a changed total restarts the ranking");
-    assert!(!top_tracks_page_needs_restart(&held, 4, &fresh, 4), "new tracks at a steady total append");
-    assert!(!top_tracks_page_needs_restart(&held, 4, &[], 4), "an empty page at a steady total appends nothing");
+    assert!(top_tracks_page_needs_restart(0, 0, &held, 4, &fresh, 5), "a changed total restarts the ranking");
+    assert!(!top_tracks_page_needs_restart(0, 0, &held, 4, &fresh, 4), "new tracks at a steady total append");
+    assert!(!top_tracks_page_needs_restart(0, 0, &held, 4, &[], 4), "an empty page at a steady total appends nothing");
 }
