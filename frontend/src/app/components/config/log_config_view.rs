@@ -460,6 +460,7 @@ mod browser_tests {
             templates: None,
             api_proxy: None,
             subsonic_enabled: false,
+            music_enabled: false,
             library_directories: Vec::new(),
         }
     }

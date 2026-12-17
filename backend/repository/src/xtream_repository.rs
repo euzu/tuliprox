@@ -111,8 +111,6 @@ use self::input_refresh::{
     count_xtream_tree_entries, evaluate_staged_xtream_cluster_quality,
     persist_input_xtream_playlist_clusters_to_disk_with_operations, XtreamClusterStageOperations,
 };
-#[cfg(windows)]
-use self::paths::encode_windows_path;
 #[cfg(all(test, unix))]
 use self::paths::refresh_staging_path;
 #[cfg(all(test, not(windows)))]

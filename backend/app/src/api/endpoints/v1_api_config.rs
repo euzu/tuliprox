@@ -318,10 +318,15 @@ fn filter_app_config_by_permissions(
     app_config: &mut shared::model::AppConfigDto,
     permissions: Option<PermissionSet>,
     live_subsonic_enabled: bool,
+    live_music_enabled: bool,
 ) {
-    // The flag mirrors the running service, not the saved file. The
-    // saved block stays for the config editor.
+    // The flags mirror the running service, not the saved file. The
+    // saved block stays for the config editor. Music usable means
+    // the Web UI or the REST switch serves music; the per-user
+    // scrobbling control follows it so turning REST off cannot
+    // hide the disconnect for a Web connection that still forwards.
     app_config.subsonic_enabled = live_subsonic_enabled;
+    app_config.music_enabled = live_music_enabled || live_subsonic_enabled;
     // Unconditional: `config.yml` goes out in full to anyone with
     // `ConfigRead`, which included the Telegram bot token, the Pushover
     // credentials and any `Authorization` header on the REST channel.
@@ -1326,6 +1331,38 @@ fn matches_playlist_scope(displayed: &SourcesConfigDto, loaded: &PlaylistUpdateS
     SourcesConfig::try_from(&displayed).is_ok_and(|sources| sources.playlist_update_scope() == *loaded)
 }
 
+/// The live music flags of the running config: the Subsonic REST
+/// switch, and whether the published music index holds any track
+/// (music usable through the Web UI).
+fn live_music_flags(app_state: &AppState) -> (bool, bool) {
+    let subsonic = app_state.app_config.config.load().subsonic.as_ref().is_some_and(|config| config.enabled);
+    (subsonic, app_state.music_index.load().track_count() > 0)
+}
+
+/// Filters one prepared config for the caller and answers it
+/// with the revision headers the response carries.
+fn finish_config_response(
+    app_state: &AppState,
+    mut app_config: shared::model::AppConfigDto,
+    permissions: Option<PermissionSet>,
+    main_revision: &str,
+    sources_revision: &str,
+    api_proxy_revision: &str,
+) -> axum::response::Response {
+    let loaded_scope = app_state.app_config.sources.load().playlist_update_scope();
+    let scope_matches = matches_playlist_scope(&app_config.sources, &loaded_scope);
+    let (live_subsonic_enabled, live_music_enabled) = live_music_flags(app_state);
+    filter_app_config_by_permissions(&mut app_config, permissions, live_subsonic_enabled, live_music_enabled);
+    let has_visible_targets = app_config.sources.sources.iter().any(|source| !source.targets.is_empty());
+    let mut response = axum::response::Json(app_config).into_response();
+    if scope_matches && has_visible_targets {
+        response = response_with_revision_header(response, HEADER_PLAYLIST_SCOPE_REVISION, &loaded_scope.revision());
+    }
+    let response = response_with_revision_header(response, HEADER_CONFIG_MAIN_REVISION, main_revision);
+    let response = response_with_revision_header(response, HEADER_CONFIG_SOURCES_REVISION, sources_revision);
+    response_with_revision_header(response, HEADER_CONFIG_API_PROXY_REVISION, api_proxy_revision)
+}
+
 async fn get_config_common(app_state: &Arc<AppState>, permissions: Option<PermissionSet>) -> axum::response::Response {
     let (config_file_path, sources_file_path, api_proxy_file_path) = {
         let paths = app_state.app_config.paths.load();
@@ -1404,24 +1441,14 @@ async fn get_config_common(app_state: &Arc<AppState>, permissions: Option<Permis
                 error!("Failed to prepare users: {err}");
                 internal_server_error!()
             } else {
-                let loaded_scope = app_state.app_config.sources.load().playlist_update_scope();
-                let scope_matches = matches_playlist_scope(&app_config.sources, &loaded_scope);
-                let live_subsonic_enabled =
-                    app_state.app_config.config.load().subsonic.as_ref().is_some_and(|subsonic| subsonic.enabled);
-                filter_app_config_by_permissions(&mut app_config, permissions, live_subsonic_enabled);
-                let has_visible_targets = app_config.sources.sources.iter().any(|source| !source.targets.is_empty());
-                let mut response = axum::response::Json(app_config).into_response();
-                if scope_matches && has_visible_targets {
-                    response = response_with_revision_header(
-                        response,
-                        HEADER_PLAYLIST_SCOPE_REVISION,
-                        &loaded_scope.revision(),
-                    );
-                }
-                let response = response_with_revision_header(response, HEADER_CONFIG_MAIN_REVISION, &main_revision);
-                let response =
-                    response_with_revision_header(response, HEADER_CONFIG_SOURCES_REVISION, &sources_revision);
-                response_with_revision_header(response, HEADER_CONFIG_API_PROXY_REVISION, &api_proxy_revision)
+                finish_config_response(
+                    app_state,
+                    app_config,
+                    permissions,
+                    &main_revision,
+                    &sources_revision,
+                    &api_proxy_revision,
+                )
             }
         }
         Err(err) => {
@@ -3105,14 +3132,14 @@ mod tests {
         };
 
         let mut literal = with_secrets(Some("key-123".to_string()), Some("secret-456".to_string()));
-        filter_app_config_by_permissions(&mut literal, None, true);
+        filter_app_config_by_permissions(&mut literal, None, true, false);
         let lastfm = &literal.config.subsonic.as_ref().expect("subsonic block").scrobbling.lastfm;
         assert_eq!(lastfm.api_key.as_deref(), Some(REDACTED_SECRET));
         assert_eq!(lastfm.api_secret.as_deref(), Some(REDACTED_SECRET));
 
         let mut referenced =
             with_secrets(Some("${env:NC1_LFM_KEY}".to_string()), Some("${env:NC1_LFM_SECRET}".to_string()));
-        filter_app_config_by_permissions(&mut referenced, None, true);
+        filter_app_config_by_permissions(&mut referenced, None, true, false);
         let lastfm = &referenced.config.subsonic.as_ref().expect("subsonic block").scrobbling.lastfm;
         assert_eq!(lastfm.api_key.as_deref(), Some("${env:NC1_LFM_KEY}"));
         assert_eq!(lastfm.api_secret.as_deref(), Some("${env:NC1_LFM_SECRET}"));
@@ -3730,7 +3757,7 @@ mod tests {
             ..AppConfigDto::default()
         };
 
-        filter_app_config_by_permissions(&mut app_config, Some(Permission::SourceRead.into()), false);
+        filter_app_config_by_permissions(&mut app_config, Some(Permission::SourceRead.into()), false, false);
 
         assert!(app_config.config.library.is_none(), "the config stays masked without ConfigRead");
         assert!(app_config.config.storage_dir.is_none());
@@ -3752,7 +3779,7 @@ mod tests {
             },
             ..AppConfigDto::default()
         };
-        filter_app_config_by_permissions(&mut unauthorized, Some(Permission::UserRead.into()), false);
+        filter_app_config_by_permissions(&mut unauthorized, Some(Permission::UserRead.into()), false, false);
         assert!(unauthorized.library_directories.is_empty(), "names need SourceRead");
     }
 
@@ -3780,7 +3807,7 @@ mod tests {
             ..AppConfigDto::default()
         };
 
-        filter_app_config_by_permissions(&mut app_config, None, false);
+        filter_app_config_by_permissions(&mut app_config, None, false, false);
 
         assert_eq!(
             app_config.library_directories,
@@ -3908,10 +3935,11 @@ mod tests {
             templates: Some(TemplateDefinitionDto::default()),
             api_proxy: Some(make_test_api_proxy()),
             subsonic_enabled: false,
+            music_enabled: false,
             library_directories: Vec::new(),
         };
 
-        filter_app_config_by_permissions(&mut app_config, Some(permissions), false);
+        filter_app_config_by_permissions(&mut app_config, Some(permissions), false, false);
 
         assert_eq!(app_config.config.storage_dir.as_deref(), Some("storage"));
         assert_eq!(app_config.sources, SourcesConfigDto::default());
@@ -4012,10 +4040,11 @@ mod tests {
             templates: Some(TemplateDefinitionDto::default()),
             api_proxy: Some(make_test_api_proxy()),
             subsonic_enabled: false,
+            music_enabled: false,
             library_directories: Vec::new(),
         };
 
-        filter_app_config_by_permissions(&mut app_config, Some(permissions), false);
+        filter_app_config_by_permissions(&mut app_config, Some(permissions), false, false);
 
         assert_eq!(app_config.config.storage_dir, None);
         assert_eq!(app_config.sources.inputs.len(), 0);
@@ -4063,12 +4092,13 @@ mod tests {
             ..AppConfigDto::default()
         };
 
-        filter_app_config_by_permissions(&mut app_config, Some(permissions), true);
+        filter_app_config_by_permissions(&mut app_config, Some(permissions), true, false);
 
         assert_eq!(app_config.config.storage_dir, None, "config stays masked without ConfigRead");
         assert!(app_config.config.subsonic.is_none(), "the subsonic block stays masked without ConfigRead");
         let body = serde_json::to_value(&app_config).expect("app config should serialize");
         assert_eq!(body["subsonic_enabled"], serde_json::json!(true));
+        assert_eq!(body["music_enabled"], serde_json::json!(true), "the music flag stays visible without ConfigRead");
     }
 
     #[test]
@@ -4085,12 +4115,14 @@ mod tests {
         };
 
         let mut running_off = saved_on(true);
-        filter_app_config_by_permissions(&mut running_off, Some(Permission::UserRead.into()), false);
+        filter_app_config_by_permissions(&mut running_off, Some(Permission::UserRead.into()), false, true);
         assert!(!running_off.subsonic_enabled, "the saved block must not set the live flag");
+        assert!(running_off.music_enabled, "a usable music catalog sets the music flag without REST");
 
         let mut running_on = saved_on(false);
-        filter_app_config_by_permissions(&mut running_on, Some(Permission::UserRead.into()), true);
+        filter_app_config_by_permissions(&mut running_on, Some(Permission::UserRead.into()), true, false);
         assert!(running_on.subsonic_enabled, "the live flag must not wait for the saved block");
+        assert!(running_on.music_enabled, "the REST switch alone also marks music usable");
     }
 
     #[test]
@@ -4505,7 +4537,7 @@ mod tests {
         app_state
             .subsonic_users
             .update("music:bob-id", |data| {
-                data.starred.insert("song-1".to_string(), 100);
+                data.set_starred("song-1".to_string(), 100);
                 Ok(())
             })
             .await?;

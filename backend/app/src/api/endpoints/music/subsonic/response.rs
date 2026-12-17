@@ -39,6 +39,7 @@ pub enum SubsonicErrorCode {
     InvalidApiKey = 44,
     NotAuthorized = 50,
     NotFound = 70,
+    Conflict = 409,
 }
 
 impl SubsonicErrorCode {
@@ -54,6 +55,7 @@ impl SubsonicErrorCode {
             Self::InvalidApiKey => "Invalid API key",
             Self::NotAuthorized => "User is not authorized for the given operation",
             Self::NotFound => "The requested data was not found",
+            Self::Conflict => "The write was superseded by a newer save",
         }
     }
 }
@@ -63,11 +65,21 @@ pub struct SubsonicError {
     pub code: i32,
     pub message: String,
     pub help_url: Option<String>,
+    /// Internal classification for in-process adapters: the wire
+    /// stays the generic error, but the Web adapter answers 500
+    /// instead of a validation failure.
+    pub internal: bool,
 }
 
 impl SubsonicError {
     pub fn new(code: SubsonicErrorCode, message: impl Into<String>) -> Self {
-        Self { code: code.code(), message: message.into(), help_url: None }
+        Self { code: code.code(), message: message.into(), help_url: None, internal: false }
+    }
+
+    /// A generic wire error classified as an internal failure for
+    /// in-process adapters. Code and message match `generic`.
+    pub fn internal_error() -> Self {
+        Self { internal: true, ..Self::new(SubsonicErrorCode::Generic, "Internal server error") }
     }
 
     pub fn from_code(code: SubsonicErrorCode) -> Self { Self::new(code, code.message()) }
@@ -89,6 +101,8 @@ impl SubsonicError {
     pub fn not_authorized() -> Self { Self::from_code(SubsonicErrorCode::NotAuthorized) }
 
     pub fn not_found() -> Self { Self::from_code(SubsonicErrorCode::NotFound) }
+
+    pub fn conflict() -> Self { Self::from_code(SubsonicErrorCode::Conflict) }
 
     fn to_value(&self) -> Value {
         let mut error = Map::new();
@@ -399,4 +413,23 @@ fn valid_callback(callback: &str) -> bool {
     let mut segments = callback.split('.');
     let Some(first) = segments.next() else { return false };
     !JS_RESERVED_WORDS.contains(&first) && valid_callback_segment(first) && segments.all(valid_callback_segment)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::SubsonicError;
+
+    #[test]
+    fn internal_error_keeps_the_generic_wire_shape() {
+        let internal = SubsonicError::internal_error();
+        assert!(internal.internal, "the internal classification is set");
+        assert_eq!(internal.code, 0, "the wire code stays generic");
+        assert_eq!(internal.message, "Internal server error", "the wire message stays generic");
+        assert_eq!(
+            internal.to_value(),
+            SubsonicError::generic("Internal server error").to_value(),
+            "the serialized wire error is unchanged"
+        );
+        assert!(!SubsonicError::generic("Internal server error").internal, "a plain generic error stays unclassified");
+    }
 }

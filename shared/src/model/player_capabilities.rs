@@ -52,6 +52,11 @@ pub struct PlayerCapabilitiesDto {
     /// off, no plugin is loaded or the plugins host is disabled.
     #[serde(default)]
     pub plugin_rpc: Vec<PluginRpcCapabilityDto>,
+    /// Whether the user may browse music in the Web UI: the `music`
+    /// player feature is on, the account carries a music id and the
+    /// user's target has a visible music catalog.
+    #[serde(default)]
+    pub music: bool,
 }
 
 #[cfg(test)]
@@ -89,6 +94,7 @@ mod tests {
                 plugin: "matchday".to_string(),
                 method: "get-player-events".to_string(),
             }],
+            music: true,
         };
         let json = serde_json::to_string(&dto).expect("serialize should succeed");
         assert!(json.contains("\"stream_split\":true"));
@@ -101,6 +107,7 @@ mod tests {
         assert!(json.contains("\"vesper_sync\":true"));
         assert!(json.contains("\"vesper_sync_path\":\"/api/v1/me/vesper-sync\""));
         assert!(json.contains("\"private_recordings\":false"));
+        assert!(json.contains("\"music\":true"));
         let deserialized: PlayerCapabilitiesDto = serde_json::from_str(&json).expect("deserialize should succeed");
         assert_eq!(dto, deserialized);
 
@@ -142,6 +149,7 @@ mod tests {
         assert!(!dto.vesper_sync);
         assert_eq!(dto.vesper_sync_path, None);
         assert!(dto.private_recordings, "missing private_recordings defaults to true");
+        assert!(!dto.music, "missing music defaults to false");
     }
 
     #[test]

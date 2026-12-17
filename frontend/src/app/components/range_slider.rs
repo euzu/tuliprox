@@ -66,7 +66,10 @@ struct SliderRenderSpec<'a> {
     value: String,
     fill_css: String,
     disabled: bool,
+    aria_label: Option<String>,
+    aria_valuetext: Option<String>,
     oninput: Callback<InputEvent>,
+    onchange: Callback<Event>,
     on_value_blur: &'a Callback<FocusEvent>,
 }
 
@@ -87,7 +90,10 @@ fn render_range_slider_inputs(spec: SliderRenderSpec<'_>) -> Html {
                 style={spec.fill_css}
                 disabled={disabled}
                 aria-readonly={disabled.to_string()}
+                aria-label={spec.aria_label.clone()}
+                aria-valuetext={spec.aria_valuetext.clone()}
                 oninput={spec.oninput.clone()}
+                onchange={spec.onchange.clone()}
             />
             <input
                 class="tp__range-slider__value"
@@ -100,6 +106,7 @@ fn render_range_slider_inputs(spec: SliderRenderSpec<'_>) -> Html {
                 aria-label={value_label}
                 aria-readonly={disabled.to_string()}
                 oninput={spec.oninput}
+                onchange={spec.onchange}
                 onblur={spec.on_value_blur.clone()}
             />
         </div>
@@ -116,6 +123,10 @@ pub struct RangeSliderProps {
     pub max: u8,
     #[prop_or(false)]
     pub disabled: bool,
+    #[prop_or_default]
+    pub aria_label: Option<String>,
+    #[prop_or_default]
+    pub aria_valuetext: Option<String>,
     pub on_change: Callback<u8>,
 }
 
@@ -155,7 +166,10 @@ pub fn RangeSlider(props: &RangeSliderProps) -> Html {
         value,
         fill_css: slider_style,
         disabled,
+        aria_label: props.aria_label.clone(),
+        aria_valuetext: props.aria_valuetext.clone(),
         oninput,
+        onchange: Callback::from(|_: Event| {}),
         on_value_blur: &on_value_blur,
     })
 }
@@ -174,7 +188,17 @@ pub struct NumericRangeSliderProps {
     pub integer: bool,
     #[prop_or(false)]
     pub disabled: bool,
+    #[prop_or_default]
+    pub aria_label: Option<String>,
+    #[prop_or_default]
+    pub aria_valuetext: Option<String>,
     pub on_change: Callback<f64>,
+    /// Preview callback for `input` events. With a preview wired,
+    /// `input` emits only there and `on_change` fires on the
+    /// `change` event (for a dragged range, on release). Without
+    /// one, `input` emits `on_change` live as before.
+    #[prop_or_default]
+    pub on_input: Option<Callback<f64>>,
 }
 
 /// Bounded floating-point or integer range input with an editable numeric box and visual fill level.
@@ -186,15 +210,35 @@ pub fn NumericRangeSlider(props: &NumericRangeSliderProps) -> Html {
     let disabled = props.disabled;
     let integer = props.integer;
     let on_change = props.on_change.clone();
-    let oninput = Callback::from(move |event: InputEvent| {
-        if disabled {
-            return;
-        }
-        let input: HtmlInputElement = event.target_unchecked_into();
-        if let Some(parsed) = parse_numeric_slider_value(&input.value(), range.min, range.max, integer) {
-            on_change.emit(parsed);
-        }
-    });
+    let preview = props.on_input.clone();
+    let oninput = {
+        let preview = preview.clone();
+        let on_change = on_change.clone();
+        Callback::from(move |event: InputEvent| {
+            if disabled {
+                return;
+            }
+            let input: HtmlInputElement = event.target_unchecked_into();
+            if let Some(parsed) = parse_numeric_slider_value(&input.value(), range.min, range.max, integer) {
+                match &preview {
+                    Some(preview) => preview.emit(parsed),
+                    None => on_change.emit(parsed),
+                }
+            }
+        })
+    };
+    let onchange = {
+        let on_change = on_change.clone();
+        Callback::from(move |event: Event| {
+            if disabled || preview.is_none() {
+                return;
+            }
+            let input: HtmlInputElement = event.target_unchecked_into();
+            if let Some(parsed) = parse_numeric_slider_value(&input.value(), range.min, range.max, integer) {
+                on_change.emit(parsed);
+            }
+        })
+    };
     let on_value_blur = {
         let value = value.clone();
         Callback::from(move |event: FocusEvent| {
@@ -217,7 +261,10 @@ pub fn NumericRangeSlider(props: &NumericRangeSliderProps) -> Html {
         value,
         fill_css: slider_style,
         disabled,
+        aria_label: props.aria_label.clone(),
+        aria_valuetext: props.aria_valuetext.clone(),
         oninput,
+        onchange,
         on_value_blur: &on_value_blur,
     })
 }

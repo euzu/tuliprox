@@ -15,6 +15,11 @@ pub struct AppConfigDto {
     /// is masked for lack of `ConfigRead`.
     #[serde(default)]
     pub subsonic_enabled: bool,
+    /// Live copy of whether music is usable at all, through the
+    /// Web UI or the Subsonic REST switch. The per-user scrobbling
+    /// control follows this flag, not the REST switch alone.
+    #[serde(default)]
+    pub music_enabled: bool,
     /// Scan directory names and content types for the source editor.
     /// Filled for `SourceRead` holders even when the config itself
     /// stays masked for lack of `ConfigRead`; paths never ride along.
@@ -30,6 +35,8 @@ impl AppConfigDto {
     pub fn is_recording_enabled(&self) -> bool { self.config.is_recording_enabled() }
 
     pub fn is_subsonic_enabled(&self) -> bool { self.subsonic_enabled }
+
+    pub fn is_music_enabled(&self) -> bool { self.music_enabled }
 }
 
 #[cfg(test)]

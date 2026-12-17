@@ -155,12 +155,28 @@ async fn put_listenbrainz(
     let saved = state
         .subsonic_users
         .update_if_epoch(&key, epoch, |data| {
-            data.listenbrainz_token.clone_from(&token);
+            if data.set_listenbrainz_token(token.clone()) {
+                data.bump_listenbrainz_connection();
+            }
             Ok((data.listenbrainz_token.is_some(), data.lastfm.as_ref().map(|session| session.username.clone())))
         })
         .await;
     match saved {
         Ok((listenbrainz_configured, lastfm_username)) => {
+            // The token change answers only after it is on disk:
+            // after a stop before a debounced flush, the stored
+            // credential must not come back as the active one.
+            // The flush binds to the epoch that committed: an
+            // account removed and re-added meanwhile must not
+            // certify the successor entry, so it answers 409.
+            if let Err(err) = state.subsonic_users.flush_user_if_epoch(&key, epoch).await {
+                if matches!(err, crate::api::model::UserStateError::Stale | crate::api::model::UserStateError::Retired)
+                {
+                    return error_response(StatusCode::CONFLICT, "The user state changed while saving; try again");
+                }
+                log::warn!("Flushing the ListenBrainz token of {username} failed: {err}");
+                return error_response(StatusCode::INTERNAL_SERVER_ERROR, "Could not save the user state");
+            }
             Json(status_json(&state, listenbrainz_configured, lastfm_username.as_deref())).into_response()
         }
         Err(err) => {
@@ -363,7 +379,8 @@ async fn lastfm_callback_with_base(state: &AppState, token: &str, base: &str) ->
             if data.lastfm_auth_attempt != pending.attempt {
                 return Err(crate::api::model::UserStateError::Stale);
             }
-            data.lastfm = Some(LastFmSessionData { session_key: session_key.clone(), username: stored_username });
+            data.set_lastfm(Some(LastFmSessionData { session_key: session_key.clone(), username: stored_username }));
+            data.bump_lastfm_connection();
             Ok(())
         })
         .await;
@@ -467,13 +484,29 @@ async fn delete_lastfm(
     let cleared = state
         .subsonic_users
         .update_if_epoch(&key, epoch, |data| {
-            data.lastfm = None;
+            data.set_lastfm(None);
+            data.bump_lastfm_connection();
             data.lastfm_auth_attempt = attempt;
             Ok((data.listenbrainz_token.is_some(), data.lastfm.as_ref().map(|session| session.username.clone())))
         })
         .await;
     match cleared {
         Ok((listenbrainz_configured, lastfm_username)) => {
+            // The disconnect answers only after it is on disk: a
+            // stop before a debounced flush must not resurrect
+            // the stored session for fresh browser reports that
+            // forward with the Web UI even with REST off.
+            // The flush binds to the epoch that committed: an
+            // account removed and re-added meanwhile must not
+            // certify the successor entry, so it answers 409.
+            if let Err(err) = state.subsonic_users.flush_user_if_epoch(&key, epoch).await {
+                if matches!(err, crate::api::model::UserStateError::Stale | crate::api::model::UserStateError::Retired)
+                {
+                    return error_response(StatusCode::CONFLICT, "The user state changed while saving; try again");
+                }
+                log::warn!("Flushing the Last.fm disconnect of {username} failed: {err}");
+                return error_response(StatusCode::INTERNAL_SERVER_ERROR, "Could not save the user state");
+            }
             Json(status_json(&state, listenbrainz_configured, lastfm_username.as_deref())).into_response()
         }
         Err(err) => {
@@ -640,9 +673,11 @@ mod tests {
         state
             .subsonic_users
             .update("music:alice-id", |data| {
-                data.listenbrainz_token = Some("lb-secret-token".to_string());
-                data.lastfm =
-                    Some(LastFmSessionData { session_key: "lf-secret-key".to_string(), username: "lfuser".into() });
+                data.set_listenbrainz_token(Some("lb-secret-token".to_string()));
+                data.set_lastfm(Some(LastFmSessionData {
+                    session_key: "lf-secret-key".to_string(),
+                    username: "lfuser".into(),
+                }));
                 Ok(())
             })
             .await
@@ -671,6 +706,104 @@ mod tests {
         assert_eq!(body["lastfm"]["connected"], false);
         let stored = state.subsonic_users.snapshot("music:alice-id").await.expect("snapshot");
         assert!(stored.lastfm.is_none());
+    }
+
+    #[tokio::test]
+    async fn delete_lastfm_persists_the_disconnect_before_answering() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let state = test_state(dir.path(), "https://api.listenbrainz.org", false);
+        set_credentials(&state).await;
+        state.subsonic_users.flush_user("music:alice-id").await.expect("credentials on disk");
+        let (status, body) =
+            call(open_router(&state), "DELETE", "/subsonic/users/alice/scrobbling/lastfm", None, None).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["lastfm"]["connected"], false);
+        let reopened = test_state(dir.path(), "https://api.listenbrainz.org", false);
+        let stored = reopened.subsonic_users.snapshot("music:alice-id").await.expect("snapshot");
+        assert!(stored.lastfm.is_none(), "the disconnect is on disk before the answer");
+        assert_eq!(stored.listenbrainz_token.as_deref(), Some("lb-secret-token"), "the other credential stays");
+    }
+
+    #[tokio::test]
+    async fn disconnect_and_token_clear_answer_an_error_when_the_flush_fails() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let state = test_state(dir.path(), "https://api.listenbrainz.org", false);
+        set_credentials(&state).await;
+        state.subsonic_users.set_test_fail_dir_sync("music:alice-id", true);
+        let first = state.subsonic_users.flush_user("music:alice-id").await;
+        assert!(first.is_err(), "the injected chain sync failure surfaces: {first:?}");
+        let (status, _) =
+            call(open_router(&state), "DELETE", "/subsonic/users/alice/scrobbling/lastfm", None, None).await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "a failed flush must not answer disconnected");
+        let stored = state.subsonic_users.snapshot("music:alice-id").await.expect("snapshot");
+        assert!(stored.lastfm.is_none(), "the in-memory state stays disconnected in this process");
+        let (status, _) = call(
+            open_router(&state),
+            "PUT",
+            "/subsonic/users/alice/scrobbling/listenbrainz",
+            None,
+            Some(json!({ "token": null })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "a failed flush must not answer cleared");
+        let stored = state.subsonic_users.snapshot("music:alice-id").await.expect("snapshot");
+        assert_eq!(stored.listenbrainz_token, None, "the in-memory token stays cleared in this process");
+    }
+
+    #[tokio::test]
+    async fn disconnect_and_token_clear_answer_conflict_when_the_account_is_replaced_before_the_flush() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let state = test_state(dir.path(), "https://api.listenbrainz.org", false);
+        set_credentials(&state).await;
+        state.subsonic_users.flush_user("music:alice-id").await.expect("credentials on disk");
+
+        let replace_account = |state: &Arc<AppState>| {
+            state.subsonic_users.seed_accounts_for_test(&[]);
+            state.subsonic_users.seed_accounts_for_test(&[("alice", Some("alice-id"))]);
+        };
+
+        // Last.fm disconnect: the account leaves and returns under
+        // the same music id between the commit and the flush.
+        let hold = state.subsonic_users.arm_test_hold("music:alice-id", crate::api::model::TestGatePoint::BeforeFlush);
+        let router = open_router(&state);
+        let request =
+            tokio::spawn(
+                async move { call(router, "DELETE", "/subsonic/users/alice/scrobbling/lastfm", None, None).await },
+            );
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while hold.entered_count() == 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("the disconnect reaches the flush");
+        replace_account(&state);
+        hold.release();
+        let (status, body) = request.await.expect("disconnect request");
+        assert_eq!(status, StatusCode::CONFLICT, "a replaced entry must not certify the disconnect: {body}");
+        let stored = state.subsonic_users.snapshot("music:alice-id").await.expect("snapshot");
+        assert!(stored.lastfm.is_some(), "the on-disk Last.fm session survives the conflict");
+
+        // ListenBrainz clear under the same replacement.
+        let hold = state.subsonic_users.arm_test_hold("music:alice-id", crate::api::model::TestGatePoint::BeforeFlush);
+        let router = open_router(&state);
+        let request = tokio::spawn(async move {
+            call(router, "PUT", "/subsonic/users/alice/scrobbling/listenbrainz", None, Some(json!({ "token": null })))
+                .await
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while hold.entered_count() == 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("the token clear reaches the flush");
+        replace_account(&state);
+        hold.release();
+        let (status, body) = request.await.expect("token clear request");
+        assert_eq!(status, StatusCode::CONFLICT, "a replaced entry must not certify the clear: {body}");
+        let stored = state.subsonic_users.snapshot("music:alice-id").await.expect("snapshot");
+        assert_eq!(stored.listenbrainz_token.as_deref(), Some("lb-secret-token"), "the on-disk token survives");
     }
 
     #[tokio::test]

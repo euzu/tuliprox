@@ -510,6 +510,29 @@ mod tests {
     }
 
     #[test]
+    fn create_directories_creates_the_nested_trees_inside_the_temp_dir() {
+        let dir = tempdir().expect("temp dir");
+        let storage = dir.path().join("nested").join("storage");
+        let backup = dir.path().join("backup");
+        let user_config = dir.path().join("user-config");
+        let temp_path = storage.join("temp");
+        let config = Config {
+            storage_dir: storage.to_string_lossy().into_owned(),
+            backup_dir: Some(backup.to_string_lossy().into_owned()),
+            user_config_dir: Some(user_config.to_string_lossy().into_owned()),
+            video: None,
+            reverse_proxy: None,
+            metadata_update: None,
+            ..Default::default()
+        };
+        super::create_directories(&config, &temp_path);
+        assert!(storage.is_dir(), "the nested storage directory is created");
+        assert!(backup.is_dir(), "the backup directory is created");
+        assert!(user_config.is_dir(), "the user config directory is created");
+        assert!(temp_path.is_dir(), "the temp directory is created");
+    }
+
+    #[test]
     fn storage_directory_resolves_with_the_startup_rules() {
         let default_dir = format!("/home/tp/{}", super::DEFAULT_STORAGE_DIR);
         assert_eq!(resolve_storage_directory("", "/home/tp"), default_dir, "blank means the default directory");

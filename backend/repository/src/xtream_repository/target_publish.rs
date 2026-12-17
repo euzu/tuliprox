@@ -2,14 +2,14 @@
 use super::sync_published_file_parent;
 #[cfg(unix)]
 use super::sync_published_file_parent;
+#[cfg(windows)]
+use super::sync_published_file_parent;
 #[cfg(test)]
 use super::TargetEmptyReplacementFailure;
 use super::{
     cluster_flag, ensure_xtream_storage_path, get_collection_path, get_map_item_as_str, target_category_lock_path,
     xtream_cluster_category_collection, xtream_get_file_path, CategoryEntry, CategoryKey,
 };
-#[cfg(windows)]
-use super::{encode_windows_path, sync_published_file_parent};
 #[cfg(not(unix))]
 use crate::storage::existing_file_identity;
 use crate::{
@@ -273,30 +273,7 @@ pub(super) fn move_target_file_platform(source: &Path, destination: &Path, mode:
 
 #[cfg(windows)]
 pub(super) fn move_target_file_platform(source: &Path, destination: &Path, mode: TargetFileMoveMode) -> io::Result<()> {
-    use windows_sys::Win32::Storage::FileSystem::{MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH};
-
-    require_same_parent_directory(source, destination)?;
-    let source_encoded = encode_windows_path(source)?;
-    let destination_encoded = encode_windows_path(destination)?;
-    let flags = MOVEFILE_WRITE_THROUGH
-        | if mode == TargetFileMoveMode::ReplaceDestination { MOVEFILE_REPLACE_EXISTING } else { 0 };
-
-    // SAFETY: both buffers are live, immutable, and NUL-terminated for the
-    // duration of the call. The same-directory check prevents a cross-volume
-    // move from degrading into a copy.
-    let result = unsafe { MoveFileExW(source_encoded.as_ptr(), destination_encoded.as_ptr(), flags) };
-    if result == 0 {
-        let error = io::Error::last_os_error();
-        return Err(io::Error::new(
-            error.kind(),
-            format!(
-                "failed to move target transaction file {} to {} with Windows write-through semantics: {error}",
-                source.display(),
-                destination.display()
-            ),
-        ));
-    }
-    Ok(())
+    tuliprox_core::utils::move_file_platform(source, destination, mode == TargetFileMoveMode::ReplaceDestination)
 }
 
 #[cfg(all(not(unix), not(windows)))]

@@ -15,7 +15,7 @@
 //! Every load also stamps its set with a strictly increasing time,
 //! which the music view exposes as part of its change stamp.
 
-use super::AppState;
+use crate::api::model::app_state::AppState;
 use log::warn;
 use shared::model::{EventKind, EventKindMask, EventMessage};
 use std::{

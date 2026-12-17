@@ -2,6 +2,503 @@
 
 ## Unreleased
 
+- **Music Web player now-playing sharing, browser Forward, and playlist edit fixes.** The Web player now reports
+  under its own fixed client name (`tuliprox-web`), separate from REST clients by report origin, even a REST
+  client that uses the same name, so neither replaces the other's now-playing row. The music documentation now states that Web playback appears in
+  `getNowPlaying` for the other users of the same catalog, like every Subsonic client. Browser Forward restores the
+  detail page it lands on, a playlist deletion that finishes after the user picked another route keeps that route,
+  playlist page stars reconcile only for rows the loader installs, a removal no longer applies to rows of another
+  catalog view, updated track lists always rerender, a disposed player ignores late async completions, a seek
+  preview never publishes or saves its previewed position, and lyric auto-scroll no longer treats its own smooth or
+  clamped scroll as a manual one. Lyric following now centers the active line in the lyrics box, pausing during a
+  seek drag saves the real playhead, Previous on the first track publishes the restored position, and a section or
+  breadcrumb reset binds its root to the current browser entry so one Back returns there.
+
+- **Music web player fixes: drag reorder, sign-out teardown, and resilient queue and playlist editing.** Dragging a
+  queue row now reorders it again, the browser and in-app back buttons leave detail pages reliably, and signing
+  out or switching users stops playback and clears the media session instead of leaving the old track sounding.
+  The Spotify import rate-limit countdown ticks down again, ending the queue resets the stream and playback
+  state for a fresh play, a seek preview clears when a drag ends on its start value, and removing the last
+  playing track stops the tick and clears the media session. Lyrics follow late answers and auto-scroll without
+  treating its own scroll as a manual one, playlist rename, visibility and remove edits wait for their own
+  operation and reload when a newer page landed meanwhile, playlist stars share the page star state, the queue
+  list stops jumping when older pages load, and long lists append new pages without recloning the loaded rows.
+- **Bounded scrobble batches and full artist sources.** One Subsonic `scrobble` call now carries at most 500
+  track ids and a larger batch answers a generic error without counting any play; accepted batches append
+  their plays and sort the history once. An artist source in play, shuffle, queue append and playlist append
+  now queues the artist top tracks first and then the remaining visible tracks of the artist albums in album
+  order, so an unplayed artist queues its tracks instead of answering 404.
+- **Bounded creation sync chain, generation-tagged pending syncs, and epoch-bound credential flushes.** A
+  music database creation now syncs only the containing directories of the configured storage directory,
+  `subsonic`, `users` and the database itself; ancestors above the storage directory are the operator's
+  provisioned path and never sync, and a denied sync of the storage directory's entry in its parent warns
+  once and continues instead of failing every flush. Each pending chain sync carries an obligation
+  generation, so a retry clears only the flag generation it started with and never a newer publication's.
+  A Last.fm disconnect and a ListenBrainz token change now bind their flush to the account epoch that
+  committed the change: when the account was removed and re-added under the same music id before the
+  flush, the answer is HTTP 409 instead of certifying the successor entry. The music documentation now
+  distinguishes a failed token replacement, which keeps the new token active in memory, from a failed
+  clear or disconnect, which leaves forwarding off in this process.
+
+- **One full-chain directory sync rule for music databases, a flush-before-answer disconnect, and a
+  shutdown flush that ignores retired writers.** A database creation now syncs the containing directory of
+  every path component from the filesystem root down to `users` and the database itself, whether the
+  directories already existed or the creation made them; a failed sync stays pending per database and every
+  acknowledging flush retries the whole chain until it succeeds. A Last.fm disconnect and a ListenBrainz
+  token change now answer only after the change is flushed to disk, and answer an error when the flush
+  fails, so a disconnected credential cannot come back after a restart. The shutdown flush starts the
+  configured accounts directly and waits only for their writers, so a blocked writer of a retired account
+  no longer delays it. A flush retries a pending chain sync under the write gate even when the database
+  cannot be loaded, and deleting an account whose users directory is already gone clears the pending flag.
+  The music documentation now requires a consistent backup (source stopped, or an
+  atomic snapshot of database and logs together) and states that the now-playing current-row check runs
+  when a note is queued, not when the provider worker sends it, so a note superseded or expired while
+  queued can still be sent, as with a Subsonic REST report.
+
+- **Music state creation syncs the storage directory chain, the shutdown flush retries pending syncs of
+  restored accounts, and account deletion keeps an unconfirmed pending sync.** The
+  shutdown flush retries pending directory syncs for a configured account that was restored under the
+  same music id even when no music request loaded it again, while retired accounts stay excluded.
+  Deleting an account clears the pending chain flag only after the database is confirmed
+  gone. The music documentation now states that a database-only restore is safe only when the source
+  had no pending write-ahead log at backup time.
+- **Full directory chain sync on creation, pending syncs kept at store level, and hard-link publication
+  cleanup.** Every first flush now syncs the containing directories of `subsonic`, `users` and the database,
+  whether the directories already existed or the flush created them; on Windows the sync is a no-op and the
+  write-through move carries the durability instead. A failed sync stays pending per database at store
+  level, kept across account reloads, and the next acknowledging flush
+  retries it before counting the state as written. On the hard-link publication fallback, a failed removal of
+  the staging name now only logs instead of failing the publication. Restoring a music database now documents
+  the write-ahead log as part of the set: restore the database with its `.wal`, or move stale logs aside,
+  while tuliprox is stopped.
+- **No partial database at the final name, fresh-install directory syncs, and retried publication syncs.**
+  A first flush now moves its complete staging file onto the final name in one no-replace operation
+  (write-through on Windows) instead of copying into that name, syncs the containing directories of the
+  database chain, and keeps a failed directory sync pending: the next
+  flush retries it before acknowledging the state, even when no record changed.
+- **Durable first flush, live state wins over a restored database, and media session clear on an empty
+  queue.** Publication now syncs the parent directory after the final database name exists and refuses to
+  publish beside a destination write-ahead log; playback refresh spends only the report budget and takes
+  no admission claim. In the player, a refetch that leaves no current track now clears the browser media
+  session (`none`, no metadata) instead of leaving the vanished track shown as playing.
+- **Exact Web play claim tokens, staged database creation, and player recovery stops.** Admission now
+  returns the claim token it took and the submitting request moves that exact token into its guard, so a
+  request that builds its guard only after a successor reclaimed the same track and playback id can no
+  longer release the successor's live claim. A first flush builds the complete state in a staging file and
+  publishes it without replacing an existing database. Live in-memory state wins: a database that appears
+  at the path while the flush runs is reconciled to the live state, so records present only in that file
+  are removed; stop tuliprox before restoring files under `subsonic/users/`. A failed staging write
+  removes only its staging artifacts. In the player, a due position save now recovers when either
+  version slot is missing, a pending seek revalidates the track as well as the entry before sending, and
+  a source recovery that leaves an empty queue stops playback and notifies subscribers instead of letting
+  the lost track keep sounding.
+
+- **Exact Web play claims, exclusive state creation, and player rollback recovery.** A retiring Web
+  request now settles only the claim token it acquired, so it can no longer free a successor claim that
+  reuses the same account key, track and playback id after the account was removed and re-added; two
+  submissions of one play can no longer both count. State flushes keep the disk baseline unknown when a
+  retry reload fails (the next flush reconciles in full instead of writing only the pending edit onto an
+  older database), and a creation batch claims its database exclusively at dispatch: when a database
+  already exists by then, the flush re-diffs against it instead of resurrecting a removed record. In the
+  player, a position write acknowledgment from before a version reset no longer overwrites the recovered
+  versions, a due position save with missing versions and no running reader now requests version recovery
+  instead of rearming forever, and a source play whose acknowledged write the server lost (for example a
+  restart before the flush) reconciles the saved queue as recovery at its saved position instead of
+  autoplaying the older track from zero as the lost source. Rollback recovery also compares track ids,
+  so a recovered queue showing another track at the same entry reloads it.
+
+- **Web scrobble receipts stay inside their account incarnation, Spotify destination source checked before
+  fetching, state flush baselines, bounded queue rollback, and artist ranking snapshots.** The Web receipt
+  lookup now reads through the same epoch fence as every other account-state read, so a request captured
+  before an account was removed and re-added under the same music id no longer answers `recorded: true`
+  for the recreated account. A Spotify save naming an existing playlist with another or no source answers
+  `import_destination_mismatch` before any fetch instead of a fetch failure masking it as `502`. State
+  flushes carry the baseline with the write plan: only a complete-state batch may create a database, a
+  diff against an existing database requires it (also after the retry read), and the write gate stays held
+  through reconciliation and retry with a retirement recheck, so a deleted account is never recreated.
+  In the player, repeated queue pages from an older structural revision reconcile around the current
+  entry after one deferral instead of replaying scroll reads, and a queue-version generation captured at
+  read start gates every missing-version fill, so conflict recovery can no longer be undone by a late
+  restore. Artist pages carry a `top_tracks_revision` token over the whole ranking; top-track paging
+  restarts when it changes, even at a steady total, while albums page independently. The receipt
+  guarantee now states that the track must stay visible, provider forwarding is best-effort across a
+  restart, and pause recovery depends on a successful refresh and submission.
+
+- **Web player queue reconciliation, now playing on resume, and Spotify re-import reload.** A queue page older
+  than the acknowledged position version now gets one fresh read, then the client recovers to the server page
+  instead of re-reading the same page forever after a restart. Pressing Play or Resume publishes now playing for
+  the current track again, so a resume after the now-playing row expired shows the track; scrobble retries still
+  refresh silently. A late queue-restore answer only fills a missing server version or revision and never
+  replaces one a read or write already established. On the artist page, a discarded top-track page no longer
+  reconciles star states. In the Spotify import dialog, a failed destination Reload now says so and keeps Reload
+  available, and Preview stays blocked until Reload succeeds, after which a fresh preview is required before
+  saving.
+
+- **Web scrobble receipts only match Web-recorded plays, minted playback ids never repeat after a restart,
+  and a vanished state database is rewritten in full.** Each recorded play now stores whether the Web adapter
+  recorded it, so an id a Subsonic REST caller supplies can no longer satisfy the Web receipt for the same
+  account and track; REST reports still count and forward as before. Server-minted playback ids are fresh
+  random ids, so the first unnamed report after a restart cannot repeat the id of a play recorded before it,
+  and an overlong submitted id counts as unnamed at admission, so it can submit on the live now-playing
+  evidence. A Spotify save whose named destination is already absent answers `import_destination_mismatch`
+  before fetching, instead of a fetch failure masking it. State flushes check for a lost database before
+  skipping an up-to-date write and open incremental batches against the existing database only, reconciling
+  against disk when the file vanished mid-flush, so an explicit flush recreates a removed database in full
+  while a new account without state still creates none. Two documented limits of the retry receipt: the
+  history keeps the 1500 plays with the newest playback times, so an older-timestamped submission can leave
+  the window at once, and an acknowledgement can land before its scheduled flush, so a stop in between loses
+  the history record and a retry after the restart can count the play again.
+
+- **Scrobble retries dedup on the recorded play, evidence refresh never publishes now playing, and a
+  missing state database rewrites in full.** The Web playback id lands with the recorded play, so a
+  resubmission naming it answers `{ "recorded": true }` without counting again - also after the live
+  evidence expired, was evicted, or the server restarted, for as long as the play sits in the bounded
+  history; `{ "recorded": false }` now reads as "this submission stored nothing", since a concurrent
+  submission may still record the play. `POST /api/v1/me/music/playback/refresh` renews one attempt's
+  evidence for retained retries without publishing now playing, a live playback id stays bound to its
+  track, and a dropped submission handler releases its claim so the retry can count. Flushes hold the
+  per-user write gate until the dispatched blocking write returns and rewrite the complete state when a
+  previously persisted database is missing instead of losing every unnamed record. The per-user
+  scrobbling control shows whenever music is usable (Web or REST), account-state Io failures answer
+  `500 internal_error` on the Web routes, and a Spotify import with an unknown destination id answers
+  `import_destination_mismatch` with or without a sent revision.
+
+- **Web scrobble retries cannot count twice, Spotify saves bind to the destination they first saw, and
+  playlist pages count only the playlists they can still serve.** A Web playback attempt is consumed by its
+  first recorded play and stays in the bounded per-user map until it expires: resubmitting its playback id
+  answers `{ "recorded": true }` without counting the play again or forwarding a second provider report, so
+  a retry after a lost response is safe. A Spotify save binds to the destination state observed before
+  fetching (one playlist id at one revision, or no playlist for the source) and the commit compares it under
+  the lock - it creates only while the source is still absent and replaces only while the same playlist
+  still carries the bound revision, otherwise it answers `409 playlist_superseded` and stores nothing.
+  Playlist listings recheck eligibility per owner before slicing, so `total` and the returned page describe
+  the same list instead of a short page under a stale total. The Web UI player sends every scrobble attempt
+  and queue write through one sender per playback and one queue writer, retries a failed playlist restart
+  from offset zero, and a Spotify re-import save sends the revision its preview was bound to.
+
+- **The Web UI player batches queue edits, pages album, artist and playlist lists, and keeps its lists bounded.**
+  Album tracks, artist top tracks and albums, and the playlists list now load in pages on scroll instead of
+  one capped read, and every infinite list appends into the buffer it already holds instead of recloning all
+  loaded rows per page. Independent queue edits ride one ops batch, the position tick runs only while playing
+  or starting playback, and the next-track preload compares ids instead of cloning track rows. Long listens
+  refresh their playback evidence before the server window closes, so a track without a catalog duration still
+  scrobbles; a paused track whose duration arrives publishes it at once, so the seek control wakes up. The
+  queue panel keeps the viewport row in place when its loaded window slides, starting playback from an empty
+  queue no longer trips the development hook check, and a playlist rename or visibility change whose answer
+  carries a newer catalog view reloads the loaded tracks before any removal can bind to shifted rows.
+
+- **Scrobble answers say whether the play landed, queue conflicts carry the position version, Spotify
+  re-imports respect intervening playlist edits, and playlist listings summarize only the page.** The Web
+  scrobble route answers `{ "recorded": true }` for a stored play and `{ "recorded": false }` for a
+  submission that stored nothing, so the player retries it without repeating a recorded play. Queue conflict
+  answers carry the stored `position_version`, so a tab that outlived a restart adopts the server version
+  instead of failing every later write. A Spotify re-import can send the destination playlist revision read
+  before fetching and answers `409 playlist_superseded` when the playlist changed meanwhile; when the
+  request sends no revision, the server snapshots it before fetching, so an edit landing while the import
+  runs answers the same 409 instead of being overwritten, and the re-import dialog sends the revision its
+  page holds and shows a reload hint on that answer. Playlist
+  listings collect headers first and compute each visible count, duration and cover only for the requested
+  page. Two Subsonic fixes ride along: a replaced play queue deletes the records of the entries it dropped,
+  so they do not reappear after a restart, and album lists with `size=0` answer no albums.
+
+- **The Web player adopts the server position version after a conflict, retries dropped scrobbles, and
+  keeps its batches and lists honest under concurrent edits.** A conflicting write forgets the in-memory
+  revision and version, so the recovery page adopts the server values even when a restart lost an
+  acknowledged save; edits that write the current entry wait behind this client's own position save and
+  for a known version, independent appends never share a batch that the position check can reject, and a
+  source append always sends alone. A dropped scrobble refreshes its playback evidence and retries within
+  a bounded budget, kept alive after the track ends, and evidence age counts from dispatch. Pausing during
+  a source play still loads the accepted track, paused. Artist top tracks restart when the ranking moved
+  (albums keep paging), a delayed playlist rename never replaces a newer header, and the playlist lists
+  restart from zero when their total moves between pages instead of marking a shifted list complete.
+
+- **Music list reads reuse cached catalog orders and carry playlist counts with their headers, album and
+  artist details page their sections, guest credits reach an artist's top tracks, and playlist listings
+  recheck the owner at page time.** Album name, artist, year and newest orders, genre name and count orders,
+  and the frequent and recent album lists are built once per catalog view (the user lists now score from the
+  play, star and rating records instead of scanning every album), and album pages pass their offset and limit
+  into the catalog instead of sorting the whole list per page. Playlist listings compute each playlist's
+  visible count, duration and cover in the same read as its header, recheck a loaded owner's public flag,
+  revision and existence when the page item is built (a playlist that turned private or was deleted drops
+  out instead of answering from a stale header or a disk copy), and answer `?own=true` with only the
+  caller's playlists for pickers such as the add-to-playlist dialog. `GET /me/music/albums/{id}` pages its
+  tracks with `offset`/`limit` plus `tracks_total`, and `GET /me/music/artists/{id}` pages its albums with
+  `albums_offset`/`albums_limit` (default 500) plus `albums_total` and `top_tracks_total`; cover tokens
+  mint once per cover per request. An artist's top tracks and artist queue or playlist sources now count
+  every visible track that credits the artist, including guest credits on another artist's album. Queue
+  pages and playlist details walk their entries once, collecting only the answered page. Spotify import
+  matching no longer rejects fuzzy title pairs that share no trigram. The music API docs spell out that an
+  exhausted now-playing report budget answers `{}` with no registered attempt, that empty or over-128
+  character playback ids are replaced by a server-minted id (scrobble with the returned id), and that
+  positional playlist edits must send both read revisions because `view_revision` is checked only when sent.
+
+- **Queue batches that move the current track bind to the position version, Web scrobbles wait for their
+  playback registration, and music state writes move less data.** `POST /me/music/queue/ops` now requires the
+  current `position_version` on every batch that writes the current entry or position (`set_current`, `play`,
+  `play_source`, `clear`, and edits removing the current entry) and grows it on acceptance, so a delayed batch
+  can no longer overwrite a newer saved position; a missing or stale version answers
+  `409 { "error": "position_superseded" }` and stores nothing. The player tracks whether the server confirmed
+  its playback attempt, registers again before the first qualifying scrobble when it has not, and only counts
+  the track scrobbled after the submission lands, so a delayed or failed now-playing report no longer loses
+  the play. Server-minted playback ids skip ids a client already holds, a cancelled flush keeps its pending
+  record keys for the next write, queue edits record only the order keys they touched, disk listings share
+  one parsed state per dormant user instead of cloning it per request, and playlist create and edits no
+  longer clone whole playlists or states to answer.
+
+- **The Web UI player renders position once per second, the queue panel slides its browse window, and playlist
+  pages restart on a catalog change.** Position events now fire only while playing when the displayed second
+  changes (driven by the audio `timeupdate` with the tick as backup), so a paused player bar and now playing
+  view no longer re-render four times a second. Created queue ids map through one index pass instead of a scan
+  per id, appended queue pages join the window without recloning loaded rows, the panel browse range slides
+  over three pages instead of widening without bound, and the queue list renders only the rows under the
+  viewport plus overscan. Infinite scroll loads a page only while its marker actually intersects the viewport.
+  On the playlist page, paging binds both the playlist revision and the catalog `view_revision` and restarts
+  from offset zero when either moves, a successful track removal applies the ops header locally instead of
+  reloading every loaded page, a failed prefix reload blocks ordinary paging until its retry lands (and shows
+  its retry even on an empty playlist), and the add-to-playlist dialog keeps Add disabled after a conflict
+  whose list refresh failed until a refresh retry delivers a current revision. A queue read that reconciles
+  around the current entry now keeps a track clicked while it ran when that entry is still loaded, and a panel
+  scroll deferred behind a queue write resumes in its own direction at a fresh offset.
+
+- **Music requests read only the page they answer, playlist creation answers the header only, and Web plays bind
+  to one playback attempt.** Browse, playlist and queue reads project their pages out of the stored state
+  instead of cloning it per request, song title and artist orders and the recent-album order cache once per
+  catalog view, and Spotify matching runs off the request executor against a cached catalog index. Creating a
+  playlist now answers 201 with its header only; its tracks load through the detail page like an ops answer.
+  Playlist headers carry the catalog `view_revision`, and a positional edit (`remove_at`, `move`) that sends a
+  stale one answers `409 { "error": "playlist_superseded" }`, because a catalog change shifts visible
+  positions without changing the playlist revision. Every Web play start now carries a playback id from its
+  now-playing report to its scrobble submission, so two tabs of one account keep separate evidence (at most
+  eight live attempts per user), and resuming after a pause refreshes the same attempt before the qualifying
+  submission instead of losing the count to an expired note.
+
+- **Music state flushes write only the records a commit touched, a write-ahead log without its database fails
+  instead of loading empty, and a now-playing report superseded before enqueue is dropped.** Commits now track
+  the record keys they change, so a queue position save writes one meta record instead of comparing whole user
+  states on every flush. A missing main database with a pending write-ahead log answers as an error and stays
+  unloaded until the log clears, instead of starting empty beside committed work. A now-playing report that a
+  newer report from the same client replaced while it waited for the scrobble connection load is dropped instead
+  of forwarding out of order. Once queued, a now-playing note is not checked again before the provider sends
+  it, so a note superseded or expired while queued can still be sent, as with a Subsonic REST report.
+
+- **The queue panel browses past the playback window without losing its place.** The player keeps a playback
+  window around the current track and a separate browse range for the queue panel: scrolling the panel loads
+  further pages and keeps those rows loaded even while playback stays near the current track. Queue rows now
+  key by their server entry id, so another client inserting a track cannot lend one row another row's place,
+  and a replaced queue drops every stale row. Add to Queue past the loaded tail, a reload after Play Album,
+  and a position save made before its entry is known all reach the server instead of applying to a loaded
+  page that stops early. Clear Upcoming enables whenever tracks follow the current one on the server, loaded
+  or not, and a drag to the first loaded row does nothing while unloaded entries sit before it.
+
+- **Queue batches are bounded, Web play reports need playback evidence, and stale player reads never
+  overwrite fresh edits.** A queue or playlist ops batch carries at most 64 edits, and one queue batch
+  retains at most twice the queue limit in expanded source ids (identical sources share one expansion);
+  past either bound the batch answers `400 { "error": "limit" }` and stores nothing, while a remove or
+  clear earlier in the batch still frees room for a later append. A Web UI scrobble submission counts
+  only after a now-playing report of the same user for that track inside its duration plus slack, and
+  every user admits at most 60 Web play reports per minute; a dropped report answers ok and forwards
+  nothing to the providers. A music state database whose write-ahead log cannot be replayed now fails
+  its request untouched instead of being quarantined, and the playlist page and the player queue window
+  restart or defer reads that arrive across an edit instead of mixing two revisions.
+
+- **Playlist edits bind to the read revision, queue positions carry their own version, and the music state
+  files stay owner-only.** Every playlist now carries an edit `revision`; a `POST /playlists/{id}/ops` batch
+  that sends a stale one answers `409 { "error": "playlist_superseded" }` and applies nothing, so a stale tab
+  reloads instead of removing the wrong track. The playlist detail answer moved to the list envelope
+  (header fields plus `total` and streamed `items`, in JSON or CBOR), `POST /playlists` accepts an optional
+  `source` expanded in the same request, an over-cap `append_source` answers `400 { "error": "limit" }`
+  instead of truncating, and `play_source` validates `start_index` against the capped list. Queue position
+  writes send and bump a `position_version` (returned by queue pages and ops answers) and answer
+  `409 { "error": "position_superseded" }` for a delayed older save; source appends truncate against the
+  working queue while their batch applies. A music state file that fails to open for I/O reasons (for
+  example permissions) now fails the request and is retried untouched instead of being quarantined as
+  corrupt, an ambiguous flush error re-reads the database before the next diff, the first now-playing report
+  after a restart loads the scrobble connections before admission, short submissions never enter the Last.fm
+  queue, and the users directory, databases and WAL files are owner-only from creation.
+
+- **All B+Tree databases are created owner-only.** Database, temporary and WAL files written by the storage
+  layer (playlists, EPG, music state and the rest) are created with mode `0600` on Unix. Directory access
+  alone does not let another user read a `0600` file: tools that read the storage directory as another user
+  must run as the file owner, or the operator must grant file access (for example through ACLs).
+
+- **Playlist edits and whole-list queue plays travel as operations and sources, not track lists.** Playlist
+  changes now go through `POST /api/v1/me/music/playlists/{id}/ops` as one atomic batch (`rename`, `set_public`,
+  `set_comment`, `append`, `append_source`, `remove_at`, `move`): positions count the visible entries, hidden
+  entries stay stored, a rejected batch changes nothing, and the answer carries the playlist header only. The
+  full-list playlist PUT and the tracks append route are gone; Subsonic `updatePlaylist` keeps its protocol
+  replace semantics. Queue `play_source` and `append_source` name a playlist, album, artist or genre and the
+  server expands the visible tracks capped at the 5000-entry queue limit, optionally shuffled by seed, so
+  play, shuffle and add-to-queue of whole lists send no track list and the player refetches only the page
+  around the new current entry. Add-to-playlist from an album or artist sends a source the same way.
+
+- **Playlist detail pages by default, issued media URLs follow the Player API switch, and queued scrobbles
+  stay bound to their connection.** `GET /api/v1/me/music/playlists/{id}` without a `limit` now answers the
+  default page of 50 tracks, and the Web UI playlist page loads further pages on scroll (play, shuffle and track
+  removal fetch the whole list first). Redeeming a stream or cover URL rechecks the effective Player API access,
+  so disabling it stops already issued URLs with 403. A queued ListenBrainz or Last.fm job captures the connection
+  generation at enqueue and drops instead of sending when the token or session was replaced, disconnected or
+  cleared in between; plays for a disabled or unconnected service no longer fill the provider queues. A rejected
+  playlist edit now keeps the old name and public flag, and a bound Spotify re-save no longer fails on the
+  submitted name it never uses (an unknown destination answers 409).
+
+- **Music list answers stream as JSON or CBOR, and queue tail edits reach the whole queue.** The Web UI music list
+  routes (home, albums, album, artists, artist, songs, genres, genre, playlists, playlist detail, search and the
+  queue page) now stream their answers through the shared serialization helpers and answer CBOR on
+  `Accept: application/cbor`, which the Web UI requests for these routes; both shapes decode to the same DTOs.
+  `GET /api/v1/me/music/playlists/{id}` gained `offset`/`limit` paging for its tracks (without a `limit` it
+  answers the default page). The queue ops gained `remove_after` and `shuffle_after`, which act on every entry
+  after the named one server side, hidden entries included, so clear-upcoming and shuffle no longer stop at the
+  loaded player window. The player prefetches the next queue page when the current entry nears the window edge and
+  fetches around the current entry when a move runs past the window, instead of stalling at its edge.
+
+- **Web UI queue edits are operations on stable entries, with paged streamed reads.** The saved play queue now
+  carries a per-user entry id and an order key per entry plus a revision that grows on every content change, and
+  a flush writes only the entries an edit touched. `GET /api/v1/me/music/queue` answers one visible page
+  (default limit 100, maximum 500, `around=current` for the page holding the current entry) streamed as JSON or
+  CBOR, `PUT /api/v1/me/music/queue/position` saves the position only while its revision matches, and
+  `POST /api/v1/me/music/queue/ops` applies append, insert, remove, move, clear, play and set-current edits
+  atomically and answers the new revision with the created entry ids. The old full-list queue save and its
+  per-mount stamp are gone. The Subsonic play queue routes keep their full replace and full list semantics; a
+  replace assigns fresh entry ids and bumps the revision. The web player keeps a window of entries around the
+  current track, loads more pages on scroll, and refetches that window when a write is superseded.
+
+- **Music user state now lives in a B+Tree file per user.** Stars, ratings, play counts, playlists, the play queue,
+  bookmarks, recent plays and the scrobbling connections are stored as individual records in
+  `<storage_dir>/subsonic/users/<hash>.db` instead of one JSON file per user, and a flush writes only the records
+  that changed. The music API is unreleased, so older JSON state files are ignored and not migrated.
+
+- **Queue saves keep hidden entries, re-imports update the opened playlist, and star overlays follow the
+  fetch they raced.** A Web UI queue save now keeps stored entries the user's target cannot see (behind their
+  nearest surviving visible neighbour, like a playlist update) instead of dropping them whenever the visible
+  list is saved again, and the stored current entry keeps its slot; Subsonic `savePlayQueue` keeps its explicit
+  replace semantics. A re-import from a playlist page binds the save to that playlist (`destination_playlist_id`,
+  409 `import_destination_mismatch` when it is missing, foreign, or carries another source), shows the link
+  read-only, and reports "updated" only when the answer names that playlist; editing the import link after a
+  preview clears the preview and Save sends the previewed link. Star reconciliation now runs at each accepted
+  response with only that page's items, keeps overlays of writes that raced the fetch, and accepts server values
+  for older writes.
+
+- **Star toggles, seeks, queue restore, and queue saves stay in order under overlap and timeouts.** One star
+  write per item runs at a time and a failed toggle returns to the last confirmed state, so rapid clicking can
+  no longer resurrect an unconfirmed star. A seek made before the stream metadata arrives now waits for it
+  (the newest target wins) instead of being dropped, and a direct seek leaves no stale target behind. The
+  saved-queue restore runs under the same deadline as queue saves and compares every retry against the queue
+  revision it started from, so a stalled restore retries on schedule and never overwrites an edit made while
+  it loaded. Queue saves carry a per-mount stamp with an increasing sequence; the server remembers the last
+  accepted sequence of up to eight mounts and rejects a stale save from the same mount with
+  `409 queue_superseded`, also when another mount saved in between, so a save that timed out in the browser
+  cannot overwrite a newer one. Unstamped saves keep the previous behavior and leave the remembered sequences
+  untouched. Star surfaces on one page (star column, row menu, cards, detail heroes) now share one star state,
+  so a write started in one place blocks the others and a confirmed star shows as Unstar everywhere; fresh
+  page data replaces a confirmed value another client has since changed.
+
+- **Music star toggles, the songs page, and the player recover from failed or out-of-order updates.** A failed
+  star toggle restores the state from before that toggle, a slow older star answer no longer overwrites a newer
+  toggle of the same track, the songs sort indicator now follows the loaded sort across page loads, and Next on
+  the songs page retries a page whose load failed. In the player, a stream that fails again after its one
+  automatic remint stops at the last position so Play mints a fresh URL, seeks during a pending stream load
+  apply to the new stream, every queue-limit rejection shows its own notice, a failed queue restore retries
+  instead of leaving an empty queue, browser shortcuts stay untouched while no track is loaded or a modifier
+  chord is pressed, and a stalled queue save no longer blocks later saves. Transcoded seeks now send the same
+  fractional offset the player shows.
+
+- **The music player and browse pages discard stale answers instead of applying them.** A slow album or artist
+  request no longer replaces a queue the user has since started, a sort or page change no longer shows the previous
+  page under the new numbers (and Songs retry reloads the selected page), and detail pages ignore answers for a
+  route that is no longer selected. In the player, switching tracks stops the old audio at once, a pause pressed
+  during stream recovery stays paused, a rejected browser play request shows Play again, a failed stream request
+  can be retried with Play, queue writes run one at a time in edit order, removing the current track resets its
+  position, and the saved queue never restores over edits made while it loaded. Star toggles stay in their confirmed
+  state, Space activates the focused button instead of toggling playback, queue edits stop at the 5000-entry server
+  limit with a notice, scrobbles count heard time rather than track position, and transcoded seeks keep showing the
+  position inside the track.
+
+- **Spotify import and the music media API keep their data and keys straight.** An imported track now counts as
+  found only when a listed artist matches the catalog artist (or the source lists no artist), mixed-script titles
+  stay distinct, an embed page without a track list answers `schema_changed` instead of clearing a playlist, and
+  the truncation warning counts the raw embed rows. Stream and cover URLs keep a configured `web_ui.path` prefix,
+  media tokens stop working when the account moves to a new music key, stream answers keep the Subsonic cache
+  policy, recent plays order by play time, and removing a visible playlist track keeps the entries the user
+  cannot currently see.
+
+- **The music UI uses the shared components for its sections and buttons.** The found and missing lists in the
+  Spotify import dialog now sit in collapsible panels that start expanded, and the player bar cover and the
+  now playing tabs render through the shared image button component. Titles, content and look stay the same.
+
+- **A public Spotify playlist or album can be imported into the music library.** `POST /api/v1/me/music/import/spotify`
+  reads the track list of the pasted link from its public embed page (no Spotify account needed, one fetch per import),
+  matches every track against the user's own target catalog, and answers the found tracks with their source position
+  plus the missing ones. A preview saves nothing; a save writes a normal playlist (albums too) that stores the canonical
+  `source_url`, and importing the same link again replaces its entries while keeping id, name and public flag. Imports
+  are limited to one per 10 seconds and 20 per hour per user (429 with `retry_after_secs`); bad links answer 400 and
+  fetch or schema failures answer 502. Embed pages list at most 100 tracks, reported through `truncated`. The Web UI
+  Playlists page imports through a dialog with a preview (found and missing tracks, the missing list copyable to the
+  clipboard) and a save step; a playlist page with a stored source link offers Re-import, which pre-fills the dialog
+  and updates the same playlist.
+
+- **The Web UI music player has a now playing view with lyrics and a reorderable queue.** The cover or the expand
+  button in the player bar opens a drawer with the large cover, artist and album links, shared transport and seek
+  controls, and tabs for the track summary, lyrics, up next and technical info. Synced lyrics highlight and
+  auto-scroll with the playback position (pausing auto-scroll for four seconds after a manual scroll) and seek on
+  click; the queue reorders by dragging or Alt+Arrow keys, rows can be removed, and upcoming tracks can be cleared.
+  The dominant cover color accents the drawer and the album and artist heroes. The random album sort now keeps one
+  seeded shuffle across pages, a songs double-click queues the following songs across pages, and the browser back
+  button leaves music detail pages.
+
+- **The Web UI music tab is the full browse UI.** The placeholder rows give way to a sub-navigation (left column
+  on wide screens, scrollable chip row on narrow ones) over Home, Search, Albums, Artists, Songs, Genres and
+  Playlists, with album, artist, genre and playlist detail pages inside the tab behind a back button and
+  breadcrumbs. Home shows quick picks and forgotten favourites as horizontally paged song grids, listen again
+  and recently added as large album cards, and genres as chips, with empty states for no music yet and no
+  history yet. Albums and artists load in infinite pages of 100 behind lazy-covered cards (albums with a
+  name, artist, year, recent, frequent and random sort), songs use the shared paged track table with server
+  sorts and double-click play, and search debounces 250 ms behind a stale-response guard with Enter playing the
+  first hit. Every row and card carries the track action menu (play, play next, queue, add to playlist or a new
+  playlist, optimistic star with rollback toast, go to album and artist); album pages group tracks by disc and
+  artist pages lead with top tracks; playlist pages show the cover mosaic and, for the owner, rename, public
+  toggle, confirmed delete and track removal. The shared table component gains a double-click row callback.
+
+- **The Web UI music tab has a player shell.** API users with `capabilities.music` get a Playlist and Music tab
+  switch above which the player engine runs, so playback continues across tabs. The sticky player bar shows
+  cover, title, transport controls, seek and volume sliders, a star toggle and the queue panel; the Music tab
+  lists the home shelves as plain rows that play, queue next and add to the queue until the browse pages land.
+  Playback preloads the next track, falls back to mp3 transcoding with `time_offset` seeking when the browser
+  cannot play a format, re-mints an expired stream URL once, restores the saved queue paused, syncs queue
+  changes debounced, reports now-playing and scrobbles after half of a track, and answers keyboard shortcuts
+  and Media Session actions.
+
+- **Queue restore downloads no catalog, and dragging the seek slider seeks on release.**
+  `GET /api/v1/me/music/queue` now answers the visible tracks in queue order with the current index remapped
+  onto them (a current on a since-removed track falls back to the next visible track at position zero), so
+  the player restores the saved queue from that single answer instead of paging the whole song list. Dragging
+  the seek slider only moves the displayed position and seeks when released, which keeps transcoded playback
+  from reloading the stream on every drag step; repeated Left and Right presses within 400 ms add up into one
+  seek.
+
+- **The Web UI music API can play media and change user data.** New bound-token routes bring playback and covers to
+  the browser: `GET /api/v1/me/music/tracks/{id}/stream-url` mints a stream URL for the track duration plus
+  1800 seconds (clamped to 3600 to 14400 seconds), and the JWT-free `/api/v1/music/stream/{id}` and
+  `/api/v1/music/cover/{id}` routes verify the token against the user music key, recheck the account and target
+  visibility, then serve ranges, ffmpeg transcoding and scaled covers like the Subsonic endpoints. Cover tokens
+  use 15-minute buckets and stay valid when the UI replaces the `size` parameter; track, album, artist and
+  playlist DTOs now carry a `cover_url` at size 300. Media URLs also carry `s`, a public handle of the token
+  subject (the first 32 hex chars of the blake3 hash of the music key), so the media routes resolve the account
+  in one lookup and verify the token once instead of trying every account; a missing, malformed or unknown
+  handle answers 401, and a recreated account's new handle retires its old URLs. Write routes cover stars,
+  ratings, playlist create, rename,
+  append and delete (owner only), the play queue shared with Subsonic clients, and now-playing and scrobble
+  reports through the same per-user state path as `/rest`.
+
+- **The Web UI can browse music over a JSON API.** New read-only routes under `/api/v1/me/music/*` (home, albums,
+  artists, songs, genres, playlists, search, lyrics) serve the user's target catalog with the same visibility
+  rules as the Subsonic API, behind the API user JWT. `capabilities.music` reports availability; a user without a
+  music id or without a target catalog gets `false` and 404 on the music routes. The home route aggregates quick
+  picks, listen again, forgotten favourites, recently added albums and top genres from the recorded play history.
+  The Web UI pages follow in later steps.
+
+- **Music play history is kept for the upcoming Web UI home.** Counted plays now also record a bounded
+  recent-plays history next to the play count; there is no user-visible endpoint for it yet.
+
 - **Music user state is keyed by a stable per-account `music_id`, assigned at startup.** Accounts created through
   the API or the Web UI always get a generated id (a request id is ignored), updates keep the stored id or assign
   one when the account has none yet, and at startup every account without one gets a generated id filled into the

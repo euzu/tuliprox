@@ -49,6 +49,7 @@ clap = { workspace = true, features = ["derive"] }
 reqwest = { workspace = true, features = ["default", "json", "stream", "rustls", "socks", "form", "query"] }
 url.workspace = true
 chrono.workspace = true
+deunicode.workspace = true
 iana-time-zone = "0.1.65"
 cron.workspace = true
 axum = { workspace = true, features = ["macros", "default", "ws", "multipart"] }
@@ -93,7 +94,9 @@ chrono-tz.workspace = true
 mime_guess = "2.0.5"
 crc32fast.workspace = true
 http-body-util.workspace = true
+strsim.workspace = true
 strum.workspace = true
+unicode-normalization.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true

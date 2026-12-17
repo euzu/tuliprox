@@ -100,12 +100,20 @@ pub struct UserTableProps {
 }
 
 fn scrobbling_action_visible(
-    subsonic_enabled: bool,
+    music_enabled: bool,
     can_read_users: bool,
     can_write_users: bool,
     local_mode: bool,
 ) -> bool {
-    subsonic_enabled && can_read_users && can_write_users && !local_mode
+    music_enabled && can_read_users && can_write_users && !local_mode
+}
+
+/// Whether music is usable from the live config flags: through
+/// the Web UI or the Subsonic REST switch. Web scrobbling
+/// forwards without the REST switch, so its per-user control
+/// stays reachable while REST is off.
+fn music_scrobbling_usable(config: Option<&shared::model::AppConfigDto>) -> bool {
+    config.is_some_and(|config| config.is_music_enabled() || config.is_subsonic_enabled())
 }
 
 #[component]
@@ -119,9 +127,9 @@ pub fn UserTable(props: &UserTableProps) -> Html {
     let userlist_context = use_context::<UserlistContext>().expect("Userlist context not found");
     let can_read_users = service_ctx.auth.has_permission(Permission::UserRead);
     let can_write_users = service_ctx.auth.has_permission(Permission::UserWrite);
-    let subsonic_enabled = config_ctx.config.as_ref().is_some_and(|config| config.is_subsonic_enabled());
+    let music_enabled = music_scrobbling_usable(config_ctx.config.as_deref());
     let show_scrobbling =
-        scrobbling_action_visible(subsonic_enabled, can_read_users, can_write_users, userlist_context.local_mode);
+        scrobbling_action_visible(music_enabled, can_read_users, can_write_users, userlist_context.local_mode);
     let popup_anchor_ref = use_state(|| None::<web_sys::Element>);
     let popup_is_open = use_state(|| false);
     let selected_dto = use_state(|| None::<Rc<TargetUser>>);

@@ -75,7 +75,12 @@ fn actual_table_markup_projects_callbacks_ids_keys_and_empty_colspan() {
         None,
         Callback::noop(),
         String::new(),
-        &RowInteraction { on_click: Some(&on_click), selected_key: Some(&selected), row_reorder: None },
+        &RowInteraction {
+            on_click: Some(&on_click),
+            on_dblclick: None,
+            selected_key: Some(&selected),
+            row_reorder: None,
+        },
     );
     assert!(rendered_tags(&interactive).iter().any(|tag| tag.tag() == "tr"
         && tag.attributes.iter().any(|(key, value)| {
@@ -201,7 +206,7 @@ fn table_markup_applies_row_reorder_attributes_handlers_and_moving_class() {
         None,
         Callback::noop(),
         String::new(),
-        &RowInteraction { on_click: None, selected_key: None, row_reorder: Some(&reorder) },
+        &RowInteraction { on_click: None, on_dblclick: None, selected_key: None, row_reorder: Some(&reorder) },
     );
     let active_tags = rendered_tags(&active);
     let active_tbody = active_tags.iter().find(|tag| tag.tag() == "tbody").expect("tbody");
@@ -226,7 +231,7 @@ fn table_markup_applies_row_reorder_attributes_handlers_and_moving_class() {
         None,
         Callback::noop(),
         String::new(),
-        &RowInteraction { on_click: None, selected_key: None, row_reorder: Some(&reorder) },
+        &RowInteraction { on_click: None, on_dblclick: None, selected_key: None, row_reorder: Some(&reorder) },
     );
     assert!(!rendered_tags(&empty)
         .iter()

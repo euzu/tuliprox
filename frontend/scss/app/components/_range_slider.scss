@@ -32,6 +32,17 @@
     }
   }
 
+  // The fill follows the thumb in RTL layouts.
+  [dir="rtl"] &__range {
+    background: linear-gradient(
+      to left,
+      var(--text-button-primary-background-color) 0%,
+      var(--text-button-primary-background-color) var(--tp-range-slider-fill),
+      var(--card-border-color) var(--tp-range-slider-fill),
+      var(--card-border-color) 100%
+    );
+  }
+
   &__range::-webkit-slider-thumb {
     width: 1.15rem;
     height: 1.15rem;

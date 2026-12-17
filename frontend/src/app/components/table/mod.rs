@@ -47,24 +47,32 @@ pub struct TableProps<T: PartialEq + Clone + 'static> {
     /// Makes whole rows clickable (hover highlight, pointer) and reports the clicked item.
     #[prop_or_default]
     pub on_row_click: Option<Callback<Rc<T>>>,
+    /// Reports a double-clicked row, for example to play the item.
+    #[prop_or_default]
+    pub on_row_dblclick: Option<Callback<Rc<T>>>,
     /// Row key (as produced by `row_key`) of the row to highlight as selected.
     #[prop_or_default]
     pub selected_row_key: Option<AttrValue>,
     /// Enables pointer and keyboard row reordering on `<tbody>` when provided.
     #[prop_or_default]
     pub row_reorder: Option<TableRowReorder>,
+    /// Controlled sort state: the outer `Some` makes the caller own
+    /// the indicator, so it survives unmounts while a page loads.
+    #[prop_or_default]
+    pub controlled_sort: Option<Option<(usize, SortOrder)>>,
 }
 
 /// Row interaction options of a [`Table`]; empty for read-only tables.
 struct RowInteraction<'a, T> {
     on_click: Option<&'a Callback<Rc<T>>>,
+    on_dblclick: Option<&'a Callback<Rc<T>>>,
     selected_key: Option<&'a AttrValue>,
     row_reorder: Option<&'a TableRowReorder>,
 }
 
 #[cfg(test)]
 impl<T> RowInteraction<'_, T> {
-    const NONE: Self = Self { on_click: None, selected_key: None, row_reorder: None };
+    const NONE: Self = Self { on_click: None, on_dblclick: None, selected_key: None, row_reorder: None };
 }
 
 fn has_table_items<T: PartialEq + Clone + 'static>(items: &Option<Rc<Vec<Rc<T>>>>) -> bool {
@@ -78,8 +86,12 @@ pub fn Table<T: PartialEq + Clone + 'static>(props: &TableProps<T>) -> Html {
 
     let translate = use_translation();
 
-    // Local sort state: None = neutral; Some((col, order)) = sorted column and order
+    // Sort state: the caller's controlled value when given, else
+    // the local one. None = neutral; Some((col, order)) = sorted
+    // column and order.
     let sort_state = use_state::<Option<(usize, SortOrder)>, _>(|| None);
+    let effective_sort = props.controlled_sort.unwrap_or(*sort_state);
+    let controlled = props.controlled_sort.is_some();
 
     let on_header_click = {
         let sort_state = sort_state.clone();
@@ -89,13 +101,15 @@ pub fn Table<T: PartialEq + Clone + 'static>(props: &TableProps<T>) -> Html {
             if !columns.get(col_index).is_some_and(|column| column.sortable) {
                 return;
             }
-            let state = match *sort_state {
+            let state = match effective_sort {
                 Some((c, SortOrder::Asc)) if c == col_index => Some((col_index, SortOrder::Desc)),
                 Some((c, SortOrder::Desc)) if c == col_index => None,
                 _ => Some((col_index, SortOrder::Asc)),
             };
 
-            sort_state.set(state);
+            if !controlled {
+                sort_state.set(state);
+            }
             on_sort.emit(state);
         })
     };
@@ -111,8 +125,10 @@ pub fn Table<T: PartialEq + Clone + 'static>(props: &TableProps<T>) -> Html {
         let sort_state = sort_state.clone();
         let on_sort = on_sort.clone();
         use_effect_with(visible.clone(), move |visible| {
-            if sort_state.is_some_and(|(index, _)| !visible.contains(&index)) {
-                sort_state.set(None);
+            if effective_sort.is_some_and(|(index, _)| !visible.contains(&index)) {
+                if !controlled {
+                    sort_state.set(None);
+                }
                 on_sort.emit(None);
             }
             || ()
@@ -123,11 +139,12 @@ pub fn Table<T: PartialEq + Clone + 'static>(props: &TableProps<T>) -> Html {
         {table_markup(
             &props.definition,
             &visible,
-            *sort_state,
+            effective_sort,
             on_header_click,
             translate.t("LABEL.NO_CONTENT"),
             &RowInteraction {
                 on_click: props.on_row_click.as_ref(),
+                on_dblclick: props.on_row_dblclick.as_ref(),
                 selected_key: props.selected_row_key.as_ref(),
                 row_reorder: props.row_reorder.as_ref(),
             },
@@ -157,13 +174,18 @@ fn table_markup<T: PartialEq + Clone + 'static>(
                       let item = Rc::clone(item);
                       Callback::from(move |_: MouseEvent| on_click.emit(Rc::clone(&item)))
                   });
+                  let ondblclick = rows.on_dblclick.map(|on_dblclick| {
+                      let on_dblclick = on_dblclick.clone();
+                      let item = Rc::clone(item);
+                      Callback::from(move |_: MouseEvent| on_dblclick.emit(Rc::clone(&item)))
+                  });
                   let class = classes!(
-                      onclick.is_some().then_some("tp__table__row--clickable"),
+                      (onclick.is_some() || ondblclick.is_some()).then_some("tp__table__row--clickable"),
                       selected.then_some("tp__table__row--selected"),
                       moving.then_some("tp__table__row--moving"),
                   );
                   let row = html! {
-                      <tr key={key.as_str()} {class} {onclick}>
+                      <tr key={key.as_str()} {class} {onclick} {ondblclick}>
                           {
                               for visible.iter().copied().map(|col_index| {
                                   html!{

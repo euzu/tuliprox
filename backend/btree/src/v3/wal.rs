@@ -28,6 +28,30 @@ const WAL_VERSION: u32 = 1;
 
 fn invalid_data(message: impl Into<String>) -> io::Error { io::Error::new(io::ErrorKind::InvalidData, message.into()) }
 
+/// Marker carried by every error the public pending-WAL recovery
+/// step returns. Callers can tell a recovery failure (the main
+/// database may still be intact) from a main-file decode failure
+/// by kind alone would be ambiguous: both answer `InvalidData`.
+#[derive(Debug)]
+pub struct WalRecoveryError {
+    cause: io::Error,
+}
+
+impl fmt::Display for WalRecoveryError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "WAL recovery failed: {}", self.cause)
+    }
+}
+
+impl Error for WalRecoveryError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> { Some(&self.cause) }
+}
+
+/// Whether one error came from the pending-WAL recovery step.
+pub fn is_wal_recovery_error(error: &io::Error) -> bool {
+    error.get_ref().is_some_and(|inner| inner.downcast_ref::<WalRecoveryError>().is_some())
+}
+
 fn invalid_input(message: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, message.into())
 }
@@ -547,14 +571,14 @@ fn new_transaction_id() -> io::Result<u64> {
 }
 
 #[cfg(unix)]
-pub(crate) fn sync_parent_directory(path: &Path) -> io::Result<()> {
+pub fn sync_parent_directory(path: &Path) -> io::Result<()> {
     let parent = path.parent().filter(|parent| !parent.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
     File::open(parent)?.sync_all()
 }
 
 #[cfg(not(unix))]
 #[allow(clippy::unnecessary_wraps)]
-pub(crate) fn sync_parent_directory(_path: &Path) -> io::Result<()> { Ok(()) }
+pub fn sync_parent_directory(_path: &Path) -> io::Result<()> { Ok(()) }
 
 pub(crate) fn invalidate_sorted_index(database: &Path) -> io::Result<()> {
     let index = crate::common::get_file_path_for_db_index(database);
@@ -844,7 +868,7 @@ fn commit_ordered_page_refs_with_hook_under_existing_lock(
         original_database_len: original_length,
         original_generation: original_header.generation,
     };
-    let mut temporary = OpenOptions::new().write(true).create_new(true).open(&temporary_path)?;
+    let mut temporary = owner_only_create_options().write(true).create_new(true).open(&temporary_path)?;
     temporary.write_all(&wal_header.encode()?)?;
     temporary.sync_all()?;
     hook(CommitBoundary::WalTempSynced)?;
@@ -951,8 +975,25 @@ pub(crate) fn recovery_required(database: &Path, cause: io::Error) -> io::Error 
     io::Error::other(RecoveryRequired { database: database.to_path_buf(), pending, cause: Some(cause) })
 }
 
+/// Create options for files that hold database pages or WAL
+/// before-images: owner-only from creation on unix, so no window
+/// between creating the file and writing secrets into it.
+pub(crate) fn owner_only_create_options() -> OpenOptions {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut options = OpenOptions::new();
+        options.mode(0o600);
+        options
+    }
+    #[cfg(not(unix))]
+    {
+        OpenOptions::new()
+    }
+}
+
 fn open_sidecar(database: &Path) -> io::Result<File> {
-    OpenOptions::new().read(true).write(true).create(true).truncate(false).open(sidecar_lock_path(database))
+    owner_only_create_options().read(true).write(true).create(true).truncate(false).open(sidecar_lock_path(database))
 }
 
 pub(crate) struct SharedSidecarGuard {
@@ -1002,6 +1043,13 @@ impl ExclusiveSidecarGuard {
 pub(crate) fn with_exclusive_sidecar<T>(database: &Path, operation: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
     let _guard = ExclusiveSidecarGuard::acquire(database)?;
     operation()
+}
+
+/// Runs one operation under the exclusive sidecar lock of a
+/// database, so a caller that publishes or inspects the companion
+/// files serializes against engine writers of that database.
+pub fn with_exclusive_sidecar_lock<T>(database: &Path, operation: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
+    with_exclusive_sidecar(database, operation)
 }
 
 fn validate_recovery_before_images(
@@ -1162,6 +1210,15 @@ where
 
 pub(crate) fn recover_pending(database: &Path) -> io::Result<()> {
     with_exclusive_sidecar(database, || recover_pending_under_existing_lock(database))
+}
+
+/// Replays or rolls back a pending write-ahead log of one
+/// database, as its own step before the database opens. Every
+/// failure carries the `WalRecoveryError` marker, so a caller can
+/// keep the main database untouched instead of treating the
+/// failure as main-file corruption.
+pub fn recover_pending_wal(database: &Path) -> io::Result<()> {
+    recover_pending(database).map_err(|err| io::Error::new(err.kind(), WalRecoveryError { cause: err }))
 }
 
 pub(crate) fn recover_pending_under_existing_lock(database_path: &Path) -> io::Result<()> {
@@ -1831,6 +1888,10 @@ mod tests {
 
         let error = recover_pending(&path).err().ok_or_else(|| io::Error::other("corrupt WAL record was accepted"))?;
         assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        let marked =
+            recover_pending_wal(&path).err().ok_or_else(|| io::Error::other("marked recovery was accepted"))?;
+        assert!(is_wal_recovery_error(&marked), "the public recovery step marks its failures: {marked}");
+        assert!(!is_wal_recovery_error(&error), "the inner recovery carries no public marker: {error}");
         let context = error
             .get_ref()
             .and_then(|source| source.downcast_ref::<WalReadError>())
@@ -2007,6 +2068,31 @@ mod tests {
         assert_eq!(fs::read(&path)?, database_before);
         assert!(!wal_path(&path).try_exists()?);
         assert!(!wal_temporary_path(&path).try_exists()?);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn wal_files_are_owner_only_from_creation() -> io::Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let (_directory, path, original, _) = create_database("owner-only-wal.db")?;
+        assert_eq!(fs::metadata(&path)?.permissions().mode() & 0o777, 0o600, "the stored database file is owner-only");
+        let prepared = [(0, prepared_header_page(&original)?)];
+        let observed_path = path.clone();
+        let mut modes: Vec<(&str, u32)> = Vec::new();
+        commit_prepared_pages_with_hook(&path, &prepared, |boundary| {
+            let (label, file) = match boundary {
+                CommitBoundary::WalTempSynced => ("wal.tmp", wal_temporary_path(&observed_path)),
+                CommitBoundary::WalActivated => ("wal", wal_path(&observed_path)),
+                _ => return Ok(()),
+            };
+            match fs::metadata(&file) {
+                Ok(metadata) => modes.push((label, metadata.permissions().mode() & 0o777)),
+                Err(err) => return Err(err),
+            }
+            Ok(())
+        })?;
+        assert_eq!(modes, vec![("wal.tmp", 0o600), ("wal", 0o600)], "WAL files are owner-only from creation");
         Ok(())
     }
 }

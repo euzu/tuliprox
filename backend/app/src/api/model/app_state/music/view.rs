@@ -8,10 +8,11 @@
 //! built once per (index snapshot, target set) pair and cached per
 //! target in [`MusicViewCache`]; a changed input replaces the entry.
 
-use super::{AppState, TargetMusicSet};
+use super::{import::MatchIndex, TargetMusicSet};
+use crate::api::model::app_state::AppState;
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, OnceLock},
 };
 use tuliprox_library::library::music_index::{
     AlbumListQuery, FolderLetterGroup, FolderTopLevel, LetterGroup, MusicAlbum, MusicArtist, MusicDir, MusicFolder,
@@ -46,6 +47,15 @@ pub struct MusicView {
     track_search: Vec<Arc<str>>,
     album_names: Vec<Arc<str>>,
     revision_ms: i64,
+    songs_by_title: OnceLock<Vec<usize>>,
+    songs_by_artist: OnceLock<Vec<usize>>,
+    albums_by_recent: OnceLock<Vec<usize>>,
+    albums_by_name: OnceLock<Vec<usize>>,
+    albums_by_artist: OnceLock<Vec<usize>>,
+    albums_by_year: OnceLock<Vec<usize>>,
+    genres_by_name: OnceLock<Vec<usize>>,
+    genres_by_count: OnceLock<Vec<usize>>,
+    match_index: OnceLock<Arc<MatchIndex>>,
 }
 
 impl MusicView {
@@ -136,6 +146,15 @@ impl MusicView {
             track_search,
             album_names,
             revision_ms,
+            songs_by_title: OnceLock::new(),
+            songs_by_artist: OnceLock::new(),
+            albums_by_recent: OnceLock::new(),
+            albums_by_name: OnceLock::new(),
+            albums_by_artist: OnceLock::new(),
+            albums_by_year: OnceLock::new(),
+            genres_by_name: OnceLock::new(),
+            genres_by_count: OnceLock::new(),
+            match_index: OnceLock::new(),
         })
     }
 
@@ -290,9 +309,29 @@ impl MusicView {
 
     /// One page of an album list over the visible albums. The
     /// index reads the view albums, so year, genre, folder and
-    /// created values come from the visible tracks only.
+    /// created values come from the visible tracks only. The
+    /// unfiltered name, artist, newest and ascending-year orders
+    /// come from the per-view caches, so a page never re-sorts
+    /// the catalog; filtered lists keep the index path.
     #[must_use]
     pub fn album_list(&self, query: AlbumListQuery<'_>) -> Vec<usize> {
+        use tuliprox_library::library::music_index::AlbumListType;
+        if query.music_folder_id.is_none()
+            && query.genre.is_none()
+            && query.from_year.is_none()
+            && query.to_year.is_none()
+        {
+            let ordered = match query.list_type {
+                AlbumListType::AlphabeticalByName => Some(self.albums_by_name()),
+                AlbumListType::AlphabeticalByArtist => Some(self.albums_by_artist()),
+                AlbumListType::Newest => Some(self.albums_by_recent()),
+                AlbumListType::ByYear => Some(self.albums_by_year()),
+                AlbumListType::Random | AlbumListType::ByGenre => None,
+            };
+            if let Some(ordered) = ordered {
+                return ordered.iter().skip(query.offset).take(query.size).copied().collect();
+            }
+        }
         self.index.album_list_view(query, &self.albums)
     }
 
@@ -301,6 +340,189 @@ impl MusicView {
     /// side moves it and the same pair keeps its stamp.
     #[must_use]
     pub fn last_modified_ms(&self) -> i64 { self.revision_ms }
+
+    /// Index position of one artist id in the shared index.
+    #[must_use]
+    pub fn artist_position(&self, id: &str) -> Option<usize> { self.artist_by_id.get(id).copied() }
+
+    /// Index position of one album id in the shared index.
+    #[must_use]
+    pub fn album_position(&self, id: &str) -> Option<usize> { self.album_by_id.get(id).copied() }
+
+    /// Visible tracks by title, then id, built once per view so a
+    /// songs page never re-sorts the catalog.
+    #[must_use]
+    pub fn tracks_by_title(&self) -> &[usize] {
+        self.songs_by_title.get_or_init(|| {
+            let mut ordered = self.visible_tracks.clone();
+            ordered.sort_by_cached_key(|position| {
+                let track = &self.index.tracks()[*position];
+                (track.title.to_lowercase(), track.id.clone())
+            });
+            ordered
+        })
+    }
+
+    /// Visible tracks by credited artist, then title and id,
+    /// built once per view.
+    #[must_use]
+    pub fn tracks_by_artist(&self) -> &[usize] {
+        self.songs_by_artist.get_or_init(|| {
+            let mut ordered = self.visible_tracks.clone();
+            ordered.sort_by_cached_key(|position| {
+                let track = &self.index.tracks()[*position];
+                let artist = track
+                    .artist_ids
+                    .first()
+                    .and_then(|artist_position| self.index.artists().get(*artist_position))
+                    .map_or_else(String::new, |artist| artist.name.to_lowercase());
+                (artist, track.title.to_lowercase(), track.id.clone())
+            });
+            ordered
+        })
+    }
+
+    /// Visible albums by add time, newest first, then name and
+    /// id, built once per view.
+    #[must_use]
+    pub fn albums_by_recent(&self) -> &[usize] {
+        self.albums_by_recent.get_or_init(|| {
+            let mut ordered = self.visible_albums.clone();
+            ordered.sort_by_cached_key(|position| {
+                let album = &self.albums[*position];
+                match album {
+                    Some(album) => (std::cmp::Reverse(album.created), album.name.to_lowercase(), album.id.clone()),
+                    None => (std::cmp::Reverse(i64::MIN), String::new(), Arc::from("")),
+                }
+            });
+            ordered.retain(|position| self.albums[*position].is_some());
+            ordered
+        })
+    }
+
+    /// Visible albums by name order, built once per view. The key
+    /// mirrors the index album list: sort name, name, then id.
+    #[must_use]
+    pub fn albums_by_name(&self) -> &[usize] {
+        self.albums_by_name.get_or_init(|| {
+            let mut ordered = self.visible_albums.clone();
+            ordered.sort_by_cached_key(|position| {
+                let album = &self.albums[*position];
+                match album {
+                    Some(album) => (album.sort_name.to_lowercase(), album.name.to_lowercase(), album.id.clone()),
+                    None => (String::new(), String::new(), Arc::from("")),
+                }
+            });
+            ordered.retain(|position| self.albums[*position].is_some());
+            ordered
+        })
+    }
+
+    /// Visible albums by album artist order, built once per view.
+    #[must_use]
+    pub fn albums_by_artist(&self) -> &[usize] {
+        self.albums_by_artist.get_or_init(|| {
+            let mut ordered = self.visible_albums.clone();
+            ordered.sort_by_cached_key(|position| {
+                let album = &self.albums[*position];
+                match album {
+                    Some(album) => {
+                        let artist = self.index.artists()[album.album_artist_id].sort_name.to_lowercase();
+                        (artist, album.sort_name.to_lowercase(), album.id.clone())
+                    }
+                    None => (String::new(), String::new(), Arc::from("")),
+                }
+            });
+            ordered.retain(|position| self.albums[*position].is_some());
+            ordered
+        })
+    }
+
+    /// Visible albums by year, ascending, built once per view.
+    #[must_use]
+    pub fn albums_by_year(&self) -> &[usize] {
+        self.albums_by_year.get_or_init(|| {
+            let mut ordered = self.visible_albums.clone();
+            ordered.sort_by_cached_key(|position| {
+                let album = &self.albums[*position];
+                match album {
+                    Some(album) => (album.year.unwrap_or(0), album.name.to_lowercase(), album.id.clone()),
+                    None => (0, String::new(), Arc::from("")),
+                }
+            });
+            ordered.retain(|position| self.albums[*position].is_some());
+            ordered
+        })
+    }
+
+    /// Genre positions by name, built once per view.
+    #[must_use]
+    pub fn genres_by_name(&self) -> &[usize] {
+        self.genres_by_name.get_or_init(|| {
+            let mut ordered: Vec<usize> = (0..self.genres.len()).collect();
+            ordered.sort_by_cached_key(|position| {
+                let genre = &self.genres[*position];
+                (genre.name.to_lowercase(), genre.name.clone())
+            });
+            ordered
+        })
+    }
+
+    /// Genre positions by song count, built once per view for the
+    /// home shelves: most songs first, then name.
+    #[must_use]
+    pub fn genres_by_count(&self) -> &[usize] {
+        self.genres_by_count.get_or_init(|| {
+            let mut ordered: Vec<usize> = (0..self.genres.len()).collect();
+            ordered.sort_by_cached_key(|position| {
+                let genre = &self.genres[*position];
+                (std::cmp::Reverse(genre.song_count), genre.name.to_lowercase(), genre.name.clone())
+            });
+            ordered
+        })
+    }
+
+    /// The Spotify match index of this view, built once and
+    /// shared by every import against the same catalog revision.
+    /// Callers that must not block build it through the cached
+    /// handle first, then read it here.
+    #[must_use]
+    pub fn match_index(&self) -> Arc<MatchIndex> {
+        self.match_index
+            .get_or_init(|| {
+                let catalog: Vec<super::import::CatalogTrack> = self
+                    .visible_tracks
+                    .iter()
+                    .filter_map(|position| {
+                        let track = self.index.tracks().get(*position)?;
+                        let artist_names = |ids: &[usize]| -> Vec<String> {
+                            ids.iter()
+                                .filter_map(|artist_id| self.index.artists().get(*artist_id))
+                                .map(|artist| artist.name.to_string())
+                                .collect()
+                        };
+                        let album_artist = track
+                            .album_artist_ids
+                            .first()
+                            .and_then(|artist_id| self.index.artists().get(*artist_id))
+                            .map_or_else(String::new, |artist| artist.name.to_string());
+                        Some(super::import::CatalogTrack {
+                            id: track.id.to_string(),
+                            title: track.title.to_string(),
+                            artists: artist_names(&track.artist_ids),
+                            album_artist,
+                            duration_secs: track.duration_secs,
+                        })
+                    })
+                    .collect();
+                Arc::new(MatchIndex::build(&catalog))
+            })
+            .clone()
+    }
+
+    /// The match index when an earlier request already built it.
+    #[must_use]
+    pub fn cached_match_index(&self) -> Option<Arc<MatchIndex>> { self.match_index.get().cloned() }
 
     /// Random visible tracks. Size caps at 500 in the index.
     #[must_use]
@@ -970,6 +1192,41 @@ mod tests {
 
     fn view_visible_dirs(view: &MusicView, index: &MusicIndex) -> Vec<String> {
         index.dirs().iter().filter(|dir| view.dir_visible(dir.id.as_ref())).map(|dir| dir.path.to_string()).collect()
+    }
+
+    #[test]
+    fn cached_album_and_genre_orders_page_like_the_full_lists() {
+        let index = fixture_index();
+        let view = view_for(&index, &["One", "Two", "Three", "Four"]);
+        let page = |list_type: AlbumListType, offset: usize, size: usize| {
+            view.album_list(AlbumListQuery {
+                list_type,
+                offset,
+                size,
+                music_folder_id: None,
+                from_year: None,
+                to_year: None,
+                genre: None,
+                seed: 1,
+            })
+        };
+        for list_type in [
+            AlbumListType::AlphabeticalByName,
+            AlbumListType::AlphabeticalByArtist,
+            AlbumListType::Newest,
+            AlbumListType::ByYear,
+        ] {
+            let full = page(list_type, 0, usize::MAX);
+            assert_eq!(page(list_type, 1, 1), full[1..2].to_vec(), "{list_type:?} second page");
+            assert_eq!(page(list_type, full.len(), 10), Vec::<usize>::new(), "{list_type:?} past the end");
+            assert_eq!(page(list_type, 0, 2), full[..2].to_vec(), "{list_type:?} first page");
+        }
+        let by_name = view.genres_by_name();
+        let names: Vec<String> = by_name.iter().map(|position| view.genres()[*position].name.to_string()).collect();
+        assert_eq!(names, vec!["Jazz".to_string(), "Pop".to_string(), "Rock".to_string()]);
+        let by_count = view.genres_by_count();
+        assert_eq!(by_count.len(), 3);
+        assert_eq!(view.genres()[by_count[0]].name.as_ref(), "Rock");
     }
 
     #[test]

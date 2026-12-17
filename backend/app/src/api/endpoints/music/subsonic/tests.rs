@@ -1050,6 +1050,50 @@ fn album_ids_of(body: &str, key: &str) -> Vec<String> {
 }
 
 #[tokio::test]
+async fn album_list_recent_with_size_zero_answers_no_albums() {
+    let dir = tempfile::TempDir::new().expect("temp dir");
+    let (state, fixture) = state_with_fixture_in(Some(dir.path()));
+    let auth = auth_query("alice", "musicpass");
+    let alpha = fixture.track_id("Alpha Song");
+    let cafe = fixture.track_id("Café Song");
+    let hits = fixture.album_id("Hits");
+    let nuit = fixture.album_id("Nuit");
+    for (id, time) in [(&alpha, 2000), (&cafe, 1000)] {
+        let (_, body) =
+            call(&state, Method::GET, &format!("/rest/scrobble?f=json&id={id}&time={time}&{auth}"), None).await;
+        assert_eq!(status_field(&body), "ok", "{body}");
+    }
+    let (_, body) = call(&state, Method::GET, &format!("/rest/getAlbumList?f=json&type=recent&{auth}"), None).await;
+    assert_eq!(album_ids_of(&body, "albumList"), vec![hits.clone(), nuit.clone()], "recent ranks both albums: {body}");
+    for offset in [0, 1] {
+        let (_, body) = call(
+            &state,
+            Method::GET,
+            &format!("/rest/getAlbumList?f=json&type=recent&offset={offset}&size=0&{auth}"),
+            None,
+        )
+        .await;
+        assert_eq!(status_field(&body), "ok", "{body}");
+        assert!(
+            payload_of(&body)["albumList"].get("album").is_none(),
+            "size=0 answers no albums at offset {offset}: {body}"
+        );
+        let (_, body) = call(
+            &state,
+            Method::GET,
+            &format!("/rest/getAlbumList2?f=json&type=recent&offset={offset}&size=0&{auth}"),
+            None,
+        )
+        .await;
+        assert_eq!(status_field(&body), "ok", "{body}");
+        assert!(
+            payload_of(&body)["albumList2"].get("album").is_none(),
+            "size=0 answers no albums at offset {offset}: {body}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn album_lists_page_and_filter_exactly() {
     let (state, fixture) = state_with_fixture();
     let auth = auth_query("alice", "musicpass");
@@ -2541,6 +2585,247 @@ async fn scrobble_now_playing_counts_and_hook() {
 }
 
 #[tokio::test]
+async fn scrobble_batch_over_the_limit_is_rejected_before_counting() {
+    let dir = tempfile::TempDir::new().expect("temp dir");
+    let (state, fixture) = state_with_fixture_in(Some(dir.path()));
+    let auth = auth_query("alice", "musicpass");
+    let alpha = fixture.track_id("Alpha Song");
+    let batch = |count: usize| (0..count).map(|_| format!("id={alpha}")).collect::<Vec<_>>().join("&");
+
+    let (_, body) = call(&state, Method::GET, &format!("/rest/scrobble?f=json&{}&{auth}", batch(500)), None).await;
+    assert_eq!(status_field(&body), "ok", "{body}");
+    let data = state.subsonic_users.snapshot("music:alice-id").await.expect("snapshot");
+    assert_eq!(data.recent_plays.len(), 500);
+    assert_eq!(data.plays.get(&alpha).map(|stat| stat.count), Some(500));
+
+    let (_, body) = call(&state, Method::GET, &format!("/rest/scrobble?f=json&{}&{auth}", batch(501)), None).await;
+    assert_eq!(error_code(&body), 0, "{body}");
+    assert_eq!(payload_of(&body)["error"]["message"], "scrobble batch limit of 500 entries exceeded", "{body}");
+    let data = state.subsonic_users.snapshot("music:alice-id").await.expect("snapshot");
+    assert_eq!(data.recent_plays.len(), 500, "the rejected batch stored nothing");
+    assert_eq!(data.plays.get(&alpha).map(|stat| stat.count), Some(500));
+}
+
+#[tokio::test]
+async fn rest_scrobble_playback_id_never_answers_the_web_receipt() {
+    let dir = tempfile::TempDir::new().expect("temp dir");
+    let (state, fixture) = state_with_fixture_in(Some(dir.path()));
+    let auth = auth_query("alice", "musicpass");
+    let alpha = fixture.track_id("Alpha Song");
+    // A live Web attempt of the same track exists, as a Web
+    // now-playing report would have registered it.
+    let registered =
+        state.subsonic_users.register_web_playback("music:alice-id", &alpha, Some("pb-rest"), Some(100), 1_000_000);
+    assert_eq!(registered, "pb-rest");
+    let (_, body) = call(
+        &state,
+        Method::GET,
+        &format!("/rest/scrobble?f=json&id={alpha}&time=1000&playback_id=pb-rest&{auth}"),
+        None,
+    )
+    .await;
+    assert_eq!(status_field(&body), "ok", "{body}");
+    assert!(
+        !state
+            .subsonic_users
+            .has_recorded_web_playback(
+                "music:alice-id",
+                state.subsonic_users.epoch("music:alice-id"),
+                &alpha,
+                "pb-rest",
+            )
+            .await
+            .expect("web receipt lookup"),
+        "the REST recorded play does not satisfy the Web receipt"
+    );
+    let snapshot = state.subsonic_users.snapshot("music:alice-id").await.expect("snapshot");
+    assert_eq!(snapshot.plays.get(&alpha).map_or(0, |stat| stat.count), 1, "the REST report still counts its play");
+    assert_eq!(snapshot.recent_playback_ids, vec!["pb-rest".to_string()]);
+    assert_eq!(snapshot.recent_playback_from_web, vec![false], "the stored source marks the REST play");
+}
+
+#[tokio::test]
+async fn now_playing_rows_land_before_the_connection_load_in_report_order() {
+    let dir = tempfile::TempDir::new().expect("temp dir");
+    let (state, fixture) = state_with_fixture_in(Some(dir.path()));
+    let auth = auth_query("alice", "musicpass");
+    let alpha = fixture.track_id("Alpha Song");
+    let beta = fixture.track_id("Beta Song");
+    let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+    state.subsonic_users.set_scrobble_hook(Some(Arc::new(RecordedScrobbles { events: Arc::clone(&events) })));
+    let hold = state.subsonic_users.arm_test_hold("music:alice-id", crate::api::model::TestGatePoint::Load);
+
+    let first_state = Arc::clone(&state);
+    let first_alpha = alpha.clone();
+    let first_auth = auth.clone();
+    let first = tokio::spawn(async move {
+        call(
+            &first_state,
+            Method::GET,
+            &format!("/rest/scrobble?f=json&id={first_alpha}&submission=false&c=PhoneA&{first_auth}"),
+            None,
+        )
+        .await
+    });
+    for _ in 0..1000 {
+        if hold.entered_count() >= 1 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+    }
+    assert_eq!(hold.entered_count(), 1, "the first report reached the connection load");
+    let second_state = Arc::clone(&state);
+    let second_beta = beta.clone();
+    let second_auth = auth.clone();
+    let second = tokio::spawn(async move {
+        call(
+            &second_state,
+            Method::GET,
+            &format!("/rest/scrobble?f=json&id={second_beta}&submission=false&c=PhoneB&{second_auth}"),
+            None,
+        )
+        .await
+    });
+    for _ in 0..1000 {
+        if hold.entered_count() >= 2 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+    }
+    assert_eq!(hold.entered_count(), 2, "the second report reached the connection load");
+
+    // Both reports parked on the load, yet their rows already
+    // landed in arrival order.
+    let rows: Vec<String> =
+        state.subsonic_users.now_playing_entries().iter().map(|entry| entry.track_id.clone()).collect();
+    assert_eq!(rows, vec![alpha.clone(), beta.clone()], "rows landed before the load await, in order");
+
+    hold.release();
+    let (first_status, first_body) = tokio::time::timeout(std::time::Duration::from_secs(10), first)
+        .await
+        .expect("first report finishes")
+        .expect("first task");
+    assert_eq!(first_status, StatusCode::OK, "{first_body}");
+    let (second_status, second_body) = tokio::time::timeout(std::time::Duration::from_secs(10), second)
+        .await
+        .expect("second report finishes")
+        .expect("second task");
+    assert_eq!(second_status, StatusCode::OK, "{second_body}");
+
+    let recorded = events.lock().expect("hook lock").clone();
+    assert_eq!(recorded.len(), 2, "both reports fire after the load");
+    assert!(recorded.iter().all(|event| !event.submission));
+    let mut fired: Vec<String> = recorded.iter().map(|event| event.track_id.clone()).collect();
+    fired.sort();
+    let mut expected = vec![alpha, beta];
+    expected.sort();
+    assert_eq!(fired, expected);
+}
+
+#[tokio::test]
+async fn now_playing_same_client_report_superseded_during_cold_load_never_forwards() {
+    let dir = tempfile::TempDir::new().expect("temp dir");
+    let (state, fixture) = state_with_fixture_in(Some(dir.path()));
+    let auth = auth_query("alice", "musicpass");
+    let alpha = fixture.track_id("Alpha Song");
+    let beta = fixture.track_id("Beta Song");
+    let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+    state.subsonic_users.set_scrobble_hook(Some(Arc::new(RecordedScrobbles { events: Arc::clone(&events) })));
+    let hold = state.subsonic_users.arm_test_hold("music:alice-id", crate::api::model::TestGatePoint::Load);
+
+    let first_state = Arc::clone(&state);
+    let first_alpha = alpha.clone();
+    let first_auth = auth.clone();
+    let first = tokio::spawn(async move {
+        call(
+            &first_state,
+            Method::GET,
+            &format!("/rest/scrobble?f=json&id={first_alpha}&submission=false&c=PhoneApp&{first_auth}"),
+            None,
+        )
+        .await
+    });
+    for _ in 0..1000 {
+        if hold.entered_count() >= 1 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+    }
+    assert_eq!(hold.entered_count(), 1, "the first report reached the connection load");
+    let second_state = Arc::clone(&state);
+    let second_beta = beta.clone();
+    let second_auth = auth.clone();
+    let second = tokio::spawn(async move {
+        call(
+            &second_state,
+            Method::GET,
+            &format!("/rest/scrobble?f=json&id={second_beta}&submission=false&c=PhoneApp&{second_auth}"),
+            None,
+        )
+        .await
+    });
+    for _ in 0..1000 {
+        if hold.entered_count() >= 2 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+    }
+    assert_eq!(hold.entered_count(), 2, "the second report reached the connection load");
+    let rows: Vec<String> =
+        state.subsonic_users.now_playing_entries().iter().map(|entry| entry.track_id.clone()).collect();
+    assert_eq!(rows, vec![beta.clone()], "the second report replaced the row for this client");
+
+    hold.release();
+    let (first_status, first_body) = tokio::time::timeout(std::time::Duration::from_secs(10), first)
+        .await
+        .expect("first report finishes")
+        .expect("first task");
+    assert_eq!(first_status, StatusCode::OK, "{first_body}");
+    let (second_status, second_body) = tokio::time::timeout(std::time::Duration::from_secs(10), second)
+        .await
+        .expect("second report finishes")
+        .expect("second task");
+    assert_eq!(second_status, StatusCode::OK, "{second_body}");
+
+    let recorded = events.lock().expect("hook lock").clone();
+    assert_eq!(recorded.len(), 1, "only the current report forwards: {recorded:?}");
+    assert!(!recorded[0].submission);
+    assert_eq!(recorded[0].track_id, beta, "the provider keeps the newer report, not the parked one");
+}
+
+#[tokio::test]
+async fn scrobble_submission_appends_recent_plays_and_now_playing_does_not() {
+    let dir = tempfile::TempDir::new().expect("temp dir");
+    let (state, fixture) = state_with_fixture_in(Some(dir.path()));
+    let auth = auth_query("alice", "musicpass");
+    let alpha = fixture.track_id("Alpha Song");
+    let beta = fixture.track_id("Beta Song");
+
+    let (_, body) = call(
+        &state,
+        Method::GET,
+        &format!("/rest/scrobble?f=json&id={alpha}&submission=false&c=PhoneApp&{auth}"),
+        None,
+    )
+    .await;
+    assert_eq!(status_field(&body), "ok");
+    let data = state.subsonic_users.snapshot("music:alice-id").await.expect("snapshot");
+    assert!(data.recent_plays.is_empty(), "now playing must not append: {:?}", data.recent_plays);
+
+    let (_, body) =
+        call(&state, Method::GET, &format!("/rest/scrobble?f=json&id={alpha}&time=1000&{auth}"), None).await;
+    assert_eq!(status_field(&body), "ok");
+    let data = state.subsonic_users.snapshot("music:alice-id").await.expect("snapshot");
+    assert_eq!(data.recent_plays, vec![(alpha.clone(), 1000)]);
+    assert_eq!(data.plays.get(&alpha).map(|stat| stat.count), Some(1));
+
+    let (_, body) = call(&state, Method::GET, &format!("/rest/scrobble?f=json&id={beta}&time=2000&{auth}"), None).await;
+    assert_eq!(status_field(&body), "ok");
+    let data = state.subsonic_users.snapshot("music:alice-id").await.expect("snapshot");
+    assert_eq!(data.recent_plays, vec![(alpha, 1000), (beta, 2000)]);
+}
+
+#[tokio::test]
 async fn scrobble_keeps_the_epoch_captured_at_authentication() {
     let dir = tempfile::TempDir::new().expect("temp dir");
     let (state, fixture) = state_with_fixture_in(Some(dir.path()));
@@ -2568,6 +2853,7 @@ async fn scrobble_keeps_the_epoch_captured_at_authentication() {
             view,
             state: Arc::clone(&state),
             params,
+            web_adapter: false,
             user: Some(auth_user.clone()),
             headers: HeaderMap::new(),
             fingerprint: crate::auth::Fingerprint::from_headers_and_addr(&HeaderMap::new(), addr),
@@ -2623,6 +2909,7 @@ async fn user_state_writes_keep_the_epoch_captured_at_authentication() {
             view,
             state: Arc::clone(&state),
             params: super::params::SubsonicParams::from_query_and_body(Some(&full), None),
+            web_adapter: false,
             user: Some(auth_user.clone()),
             headers: HeaderMap::new(),
             fingerprint: crate::auth::Fingerprint::from_headers_and_addr(&HeaderMap::new(), addr),
@@ -2827,6 +3114,7 @@ async fn stale_epoch_reads_do_not_leak_recreated_user_state() {
             view,
             state: Arc::clone(&state),
             params: super::params::SubsonicParams::from_query_and_body(Some(&full), None),
+            web_adapter: false,
             user: Some(auth_user.clone()),
             headers: HeaderMap::new(),
             fingerprint: crate::auth::Fingerprint::from_headers_and_addr(&HeaderMap::new(), addr),
@@ -2873,8 +3161,7 @@ async fn get_playlists_fails_when_the_account_is_deleted_mid_call() {
     let auth_user =
         super::auth::authenticate(&state, &params, "127.0.0.1", &config, super::auth::AuthKind::Authenticated)
             .expect("alice authenticates");
-    // A test hold parks every `aaa` load at the gate. One poll of
-    // the load parks on every scheduler, as in the disk-pass test.
+    // A test hold parks the other-owner read at the gate.
     state.subsonic_users.seed_accounts_for_test(&[
         ("aaa", Some("aaa-id")),
         ("alice", Some("alice-id")),
@@ -2886,15 +3173,12 @@ async fn get_playlists_fails_when_the_account_is_deleted_mid_call() {
         ("grace", Some("grace-id")),
         ("mallory", Some("mallory-id")),
     ]);
-    let hold = state.subsonic_users.arm_test_hold("music:aaa-id", crate::api::model::TestGatePoint::Load);
+    // Bob loads now, so the handler parks on his read, after
+    // the own playlists copy and before the epoch recheck.
+    state.subsonic_users.snapshot("music:bob-id").await.expect("bob load");
+    let hold = state.subsonic_users.arm_test_hold("music:bob-id", crate::api::model::TestGatePoint::BeforeDataLock);
     let waker = std::task::Waker::noop();
     let mut cx = Context::from_waker(waker);
-    {
-        let mut pending = std::pin::pin!(state.subsonic_users.snapshot("music:aaa-id"));
-        let polled = pending.as_mut().poll(&mut cx);
-        assert!(matches!(polled, Poll::Pending), "aaa load parks at the gate, got {polled:?}");
-        assert_eq!(hold.entered_count(), 1, "the pre-create poll reached the gate");
-    }
     let index = state.music_index.load();
     let view = crate::api::model::MusicView::build(
         Arc::clone(&index),
@@ -2906,33 +3190,37 @@ async fn get_playlists_fails_when_the_account_is_deleted_mid_call() {
         view,
         state: Arc::clone(&state),
         params: super::params::SubsonicParams::from_query_and_body(Some(&query), None),
+        web_adapter: false,
         user: Some(auth_user),
         headers: HeaderMap::new(),
         fingerprint: crate::auth::Fingerprint::from_headers_and_addr(&HeaderMap::new(), addr),
         method: Method::GET,
     };
     let mut pending = std::pin::pin!(super::user::get_playlists(request));
-    // Drive the handler until its `aaa` load parks at the gate: by
-    // then it copied the own playlists already. Parked polls can
-    // also complete fast paths, so only the gate count proves the
-    // park point.
-    for _ in 0..1000 {
-        if hold.entered_count() >= 2 {
-            break;
-        }
-        let _ = pending.as_mut().poll(&mut cx);
-        tokio::time::sleep(std::time::Duration::from_millis(2)).await;
-    }
-    assert_eq!(hold.entered_count(), 2, "the handler reached the gate after the own-state read");
-    recreate_alice(&state);
-    hold.release();
+    // Drive the handler until the other-owner read parks at
+    // the gate: by then it copied the own playlists already.
     let mut completed = None;
     for _ in 0..1000 {
+        if hold.entered_count() >= 1 {
+            break;
+        }
         if let Poll::Ready(result) = pending.as_mut().poll(&mut cx) {
             completed = Some(result);
             break;
         }
         tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+    }
+    assert_eq!(hold.entered_count(), 1, "the handler reached the gate after the own-state read");
+    recreate_alice(&state);
+    hold.release();
+    if completed.is_none() {
+        for _ in 0..1000 {
+            if let Poll::Ready(result) = pending.as_mut().poll(&mut cx) {
+                completed = Some(result);
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        }
     }
     let err = completed.expect("handler completes").expect_err("a mid-call deletion must not answer ok");
     assert_eq!(err.code, 50, "a mid-call deletion answers not authorized");
@@ -2943,7 +3231,7 @@ async fn get_playlists_propagates_own_state_io_error() {
     let dir = tempfile::TempDir::new().expect("temp dir");
     let (state, _fixture) = state_with_fixture_in(Some(dir.path()));
     let stem = hex::encode(blake3::hash(b"music:alice-id").as_bytes());
-    let path = dir.path().join("subsonic").join("users").join(format!("{stem}.json"));
+    let path = dir.path().join("subsonic").join("users").join(format!("{stem}.db"));
     std::fs::create_dir_all(&path).expect("state path is a directory");
     let auth = auth_query("alice", "musicpass");
     let (_, body) = call(&state, Method::GET, &format!("/rest/getPlaylists?f=json&{auth}"), None).await;
@@ -2969,7 +3257,9 @@ async fn get_playlists_disk_pass_skips_owner_loaded_mid_call() {
         seed_store
             .update(key, |data| {
                 data.username = owner.to_string();
-                data.playlists.push(crate::api::model::PlaylistData {
+                let order = data.next_playlist_order;
+                data.next_playlist_order = data.next_playlist_order.saturating_add(1);
+                data.upsert_playlist(crate::api::model::PlaylistData {
                     id: id.to_string(),
                     name: name.to_string(),
                     comment: None,
@@ -2977,6 +3267,9 @@ async fn get_playlists_disk_pass_skips_owner_loaded_mid_call() {
                     created_ms: 1,
                     changed_ms: 1,
                     entries: vec![alpha.clone()],
+                    source_url: None,
+                    order,
+                    revision: 0,
                 });
                 Ok(())
             })
@@ -2993,9 +3286,10 @@ async fn get_playlists_disk_pass_skips_owner_loaded_mid_call() {
         );
         assert!(!state.subsonic_users.is_loaded(key), "{owner} is not loaded in the fixture store");
     }
-    // A test hold parks every `aaa` load at the gate inside the
-    // first load, before any file read starts. One poll of the load
-    // therefore always parks, on every scheduler and platform.
+    // A test hold parks the handler on the read of a loaded
+    // other owner after the loaded-owner pass has taken its
+    // list, so bob (still unloaded then) stays out of that pass
+    // and only the disk-pass loaded recheck can drop his copy.
     state.subsonic_users.seed_accounts_for_test(&[
         ("aaa", Some("aaa-id")),
         ("alice", Some("alice-id")),
@@ -3007,18 +3301,13 @@ async fn get_playlists_disk_pass_skips_owner_loaded_mid_call() {
         ("grace", Some("grace-id")),
         ("mallory", Some("mallory-id")),
     ]);
-    let hold = state.subsonic_users.arm_test_hold("music:aaa-id", crate::api::model::TestGatePoint::Load);
-    // Pre-create an unloaded entry so the handler parks on its load
-    // after it captured the username list. Bob and carol have no
-    // entry yet, so the captured list cannot cover them later.
+    // Dave loads now, so the handler parks on his read: account
+    // names sort, so bob and carol were already checked (both
+    // unloaded) when the gate counts the handler in.
+    state.subsonic_users.snapshot("music:dave-id").await.expect("dave load");
+    let hold = state.subsonic_users.arm_test_hold("music:dave-id", crate::api::model::TestGatePoint::BeforeDataLock);
     let waker = std::task::Waker::noop();
     let mut cx = std::task::Context::from_waker(waker);
-    {
-        let mut pending = std::pin::pin!(state.subsonic_users.snapshot("music:aaa-id"));
-        let polled = pending.as_mut().poll(&mut cx);
-        assert!(matches!(polled, std::task::Poll::Pending), "aaa load parks at the gate, got {polled:?}");
-        assert_eq!(hold.entered_count(), 1, "the pre-create poll reached the gate");
-    }
     let config = state.app_config.config.load().subsonic.clone().expect("subsonic config");
     let query = format!("u=alice&t={}&s={SALT}&v=1.16.1&c=tester", token("musicpass", SALT));
     let params = super::params::SubsonicParams::from_query_and_body(Some(&query), None);
@@ -3036,27 +3325,28 @@ async fn get_playlists_disk_pass_skips_owner_loaded_mid_call() {
         view,
         state: Arc::clone(&state),
         params: super::params::SubsonicParams::from_query_and_body(Some(&query), None),
+        web_adapter: false,
         user: Some(auth_user),
         headers: HeaderMap::new(),
         fingerprint: crate::auth::Fingerprint::from_headers_and_addr(&HeaderMap::new(), addr),
         method: Method::GET,
     };
     let mut pending = std::pin::pin!(super::user::get_playlists(request));
-    // Drive the handler until its `aaa` load parks at the gate. The
-    // gate sits behind the username capture, so reaching it proves
-    // the capture already happened, on every scheduler.
+    // Drive the handler until its other-owner read parks at the
+    // gate. Reaching it proves the loaded-owner pass already
+    // checked bob and carol as unloaded, on every scheduler.
     for _ in 0..1000 {
-        if hold.entered_count() >= 2 {
+        if hold.entered_count() >= 1 {
             break;
         }
         let _ = pending.as_mut().poll(&mut cx);
         tokio::time::sleep(std::time::Duration::from_millis(2)).await;
     }
-    assert_eq!(hold.entered_count(), 2, "the handler reached the gate after capturing the usernames");
+    assert_eq!(hold.entered_count(), 1, "the handler parked on the other-owner read past the loaded checks");
     // Bob loads and marks the playlist private while the handler
-    // is parked. His entry misses the captured username list, so
-    // only the use-time filter can drop his stale disk copy. The
-    // disk copy stays public while the flush is debounced.
+    // is parked past the loaded-owner pass. Only the disk-pass
+    // loaded recheck can drop his stale disk copy. The disk copy
+    // stays public while the flush is debounced.
     state
         .subsonic_users
         .update("music:bob-id", |data| {
@@ -3199,8 +3489,19 @@ async fn play_queue_by_index_without_a_visible_current_omits_index_and_position(
     assert!(by_index.get("position").is_none(), "hidden current has no position: {by_index}");
     assert_eq!(ids_at(&by_index["entry"]), vec![alpha.clone()]);
     let data = state.subsonic_users.snapshot("music:alice-id").await.expect("snapshot");
-    assert_eq!(data.play_queue.entries, vec![alpha.clone(), beta.clone()]);
-    assert_eq!(data.play_queue.current.as_deref(), Some(beta.as_str()));
+    assert_eq!(
+        data.play_queue.entries.iter().map(|entry| entry.track_id.clone()).collect::<Vec<_>>(),
+        vec![alpha.clone(), beta.clone()]
+    );
+    assert_eq!(
+        data.play_queue.current_entry_id.and_then(|id| data
+            .play_queue
+            .entries
+            .iter()
+            .find(|entry| entry.entry_id == id)
+            .map(|entry| entry.track_id.as_str())),
+        Some(beta.as_str())
+    );
     write_visible_tracks(&state, &fixture.index);
     let (_, body) = call(&state, Method::GET, &format!("/rest/getPlayQueueByIndex?f=json&{auth}"), None).await;
     let by_index = payload_of(&body)["playQueueByIndex"].clone();
@@ -3225,10 +3526,12 @@ fn now_playing_expiry_boundaries() {
         username: "alice".to_string(),
         track_id: "song".to_string(),
         client: "phone".to_string(),
+        from_web: false,
         player_id: 0,
         started_ms: 1_000_000,
         expires_at_ms: 1_240_000,
         epoch: 0,
+        report_seq: 0,
     };
     // 180 seconds of track plus 60 seconds grace.
     assert!(super::user::now_playing_live(&entry, Some(180), 1_000_000 + 239_999));
@@ -3263,6 +3566,11 @@ async fn play_queue_and_by_index_variants() {
     assert_eq!(queue["changedBy"], "tester");
     assert!(queue["changed"].as_str().is_some());
     assert_eq!(ids_at(&queue["entry"]), vec![alpha.clone(), beta.clone()]);
+    let saved = state.subsonic_users.snapshot("music:alice-id").await.expect("snapshot");
+    assert_eq!(saved.play_queue.revision, 1, "the first replace bumps the revision once");
+    assert_eq!(saved.play_queue.entries.iter().map(|entry| entry.entry_id).collect::<Vec<_>>(), vec![1, 2]);
+    assert_eq!(saved.play_queue.current_entry_id, Some(2));
+    assert_eq!(saved.play_queue.next_entry_id, 3);
     let (_, body) = call(&state, Method::GET, &format!("/rest/getPlayQueueByIndex?f=json&{auth}"), None).await;
     let by_index = payload_of(&body)["playQueueByIndex"].clone();
     assert_eq!(by_index["currentIndex"], 1);
@@ -3281,6 +3589,14 @@ async fn play_queue_and_by_index_variants() {
     let (_, body) = call(&state, Method::GET, &format!("/rest/getPlayQueueByIndex?f=json&{auth}"), None).await;
     assert_eq!(payload_of(&body)["playQueueByIndex"]["currentIndex"], 0);
     assert_eq!(payload_of(&body)["playQueueByIndex"]["position"], 5);
+    let saved = state.subsonic_users.snapshot("music:alice-id").await.expect("snapshot");
+    assert_eq!(saved.play_queue.revision, 2, "the second replace bumps the revision again");
+    assert_eq!(
+        saved.play_queue.entries.iter().map(|entry| entry.entry_id).collect::<Vec<_>>(),
+        vec![3, 4, 5],
+        "a replace assigns fresh entry ids even for known tracks"
+    );
+    assert_eq!(saved.play_queue.current_entry_id, Some(3));
 
     let (_, body) = call(&state, Method::GET, &format!("/rest/savePlayQueue?f=json&id={alpha}&c=x&{auth}"), None).await;
     assert_eq!(status_field(&body), "ok");
@@ -3468,8 +3784,7 @@ async fn deleted_owner_playlist_stays_out_of_the_stale_disk_listing_cache() {
     std::fs::create_dir_all(&users_dir).expect("users dir");
     let write_state = |username: &str, data: crate::api::model::UserStateData| {
         let stem = hex::encode(blake3::hash(username.as_bytes()).as_bytes());
-        std::fs::write(users_dir.join(format!("{stem}.json")), serde_json::to_vec(&data).expect("state json"))
-            .expect("state file");
+        crate::api::model::write_state_db_for_test(&users_dir.join(format!("{stem}.db")), &data);
     };
     for index in 0..31 {
         let name = format!("ghost{index}");
@@ -3486,6 +3801,9 @@ async fn deleted_owner_playlist_stays_out_of_the_stale_disk_listing_cache() {
                     created_ms: 1,
                     changed_ms: 2,
                     entries: Vec::new(),
+                    source_url: None,
+                    order: 0,
+                    revision: 0,
                 }],
                 ..Default::default()
             },
@@ -3550,11 +3868,13 @@ async fn listings_show_only_configured_accounts() {
                 created_ms: 1,
                 changed_ms: 2,
                 entries: Vec::new(),
+                source_url: None,
+                order: 0,
+                revision: 0,
             }],
             ..Default::default()
         };
-        std::fs::write(users_dir.join(format!("{stem}.json")), serde_json::to_vec(&data).expect("state json"))
-            .expect("state file");
+        crate::api::model::write_state_db_for_test(&users_dir.join(format!("{stem}.db")), &data);
     };
     write_public_playlist("music:alice-id", "alice", "pl-alice");
     write_public_playlist("music:ghost-id", "ghost", "pl-ghost");
@@ -3571,10 +3891,12 @@ async fn listings_show_only_configured_accounts() {
         username: "ghost".to_string(),
         track_id: alpha.clone(),
         client: "phone".to_string(),
+        from_web: false,
         player_id: 0,
         started_ms: 1_000_000,
         expires_at_ms: 4_000_000_000_000,
         epoch: state.subsonic_users.epoch("music:ghost-id"),
+        report_seq: 0,
     });
     assert_eq!(state.subsonic_users.now_playing_entries().len(), 1, "ghost entry lands while configured");
     state.subsonic_users.seed_accounts_for_test(&[("alice", Some("alice-id")), ("bob", Some("bob-id"))]);
@@ -3582,7 +3904,7 @@ async fn listings_show_only_configured_accounts() {
     let (_, body) = call(&state, Method::GET, &format!("/rest/getPlaylists?f=json&{bob}"), None).await;
     assert!(body.contains("pl-alice"), "configured owner playlist lists: {body}");
     assert!(!body.contains("pl-ghost"), "unconfigured owner playlist stays out: {body}");
-    let ghost_file = users_dir.join(format!("{}.json", hex::encode(blake3::hash(b"music:ghost-id").as_bytes())));
+    let ghost_file = users_dir.join(format!("{}.db", hex::encode(blake3::hash(b"music:ghost-id").as_bytes())));
     assert!(ghost_file.exists(), "the removed ghost file stays on disk");
     let retired: Vec<std::path::PathBuf> = std::fs::read_dir(&users_dir)
         .expect("users dir")
@@ -4267,7 +4589,7 @@ async fn empty_playlist_name_keeps_the_old_name_and_empty_comment_clears() {
 
 fn broken_user_state(storage_dir: &std::path::Path) {
     let stem = hex::encode(blake3::hash(b"music:alice-id").as_bytes());
-    let path = storage_dir.join("subsonic").join("users").join(format!("{stem}.json"));
+    let path = storage_dir.join("subsonic").join("users").join(format!("{stem}.db"));
     std::fs::create_dir_all(&path).expect("state path blocks as a directory");
 }
 
@@ -5004,8 +5326,19 @@ async fn guessed_ids_write_nothing_on_user_endpoints() {
     assert!(data.bookmarks.is_empty(), "bookmarks: {:?}", data.bookmarks);
     assert_eq!(data.playlists.len(), 1);
     assert_eq!(data.playlists[0].entries, vec![alpha.clone()]);
-    assert_eq!(data.play_queue.entries, vec![alpha.clone()]);
-    assert_eq!(data.play_queue.current.as_deref(), Some(alpha.as_str()));
+    assert_eq!(
+        data.play_queue.entries.iter().map(|entry| entry.track_id.clone()).collect::<Vec<_>>(),
+        vec![alpha.clone()]
+    );
+    assert_eq!(
+        data.play_queue.current_entry_id.and_then(|id| data
+            .play_queue
+            .entries
+            .iter()
+            .find(|entry| entry.entry_id == id)
+            .map(|entry| entry.track_id.as_str())),
+        Some(alpha.as_str())
+    );
 
     // After the target carries Beta again, no rejected write shows.
     write_visible_tracks(&state, &fixture.index);
@@ -5121,8 +5454,19 @@ async fn hidden_entries_stay_stored_and_return() {
     assert_eq!(data.ratings.get(beta.as_str()), Some(&4));
     assert_eq!(data.plays.get(beta.as_str()).map(|stat| stat.count), Some(1));
     assert!(data.bookmarks.contains_key(beta.as_str()));
-    assert_eq!(data.play_queue.entries, vec![alpha.clone(), beta.clone()]);
-    assert_eq!(data.play_queue.current.as_deref(), Some(beta.as_str()));
+    assert_eq!(
+        data.play_queue.entries.iter().map(|entry| entry.track_id.clone()).collect::<Vec<_>>(),
+        vec![alpha.clone(), beta.clone()]
+    );
+    assert_eq!(
+        data.play_queue.current_entry_id.and_then(|id| data
+            .play_queue
+            .entries
+            .iter()
+            .find(|entry| entry.entry_id == id)
+            .map(|entry| entry.track_id.as_str())),
+        Some(beta.as_str())
+    );
     assert_eq!(data.playlists[0].entries, vec![alpha.clone(), beta.clone(), cafe.clone()]);
 
     // Deleting a hidden bookmark answers ok and keeps it stored.
@@ -5391,6 +5735,36 @@ async fn starred_track_only_artist_matches_its_music_folder() {
         vec![artist_a.clone()],
         "the folder filter keeps the track-only artist: {body}"
     );
+}
+
+#[tokio::test]
+async fn credited_artist_indices_in_folder_covers_every_fixture_credit() {
+    let dir = tempfile::TempDir::new().expect("temp dir");
+    let (state, fixture) = state_with_fixture_in(Some(dir.path()));
+    let index = state.music_index.load();
+    let all_ids: Vec<String> = fixture.index.tracks().iter().map(|track| track.id.to_string()).collect();
+    let view = crate::api::model::MusicView::build(
+        Arc::clone(&index),
+        Arc::new(crate::api::model::TargetMusicSet::new(all_ids)),
+    );
+    let folder = fixture
+        .index
+        .tracks()
+        .iter()
+        .find(|track| track.title.as_ref() == "Alpha Song")
+        .expect("alpha track")
+        .music_folder_id
+        .expect("alpha folder");
+    let credited = super::user::credited_artist_indices_in_folder(&view, &index, folder);
+    let position = |name: &str| {
+        fixture.index.artists().iter().position(|artist| artist.name.as_ref() == name).expect("fixture artist")
+    };
+    let expected: std::collections::HashSet<usize> =
+        ["Artist A", "Artist B", "Various Artists", "Béatrice", "The Echoes", "Root Artist"]
+            .iter()
+            .map(|name| position(name))
+            .collect();
+    assert_eq!(credited, expected);
 }
 
 #[tokio::test]

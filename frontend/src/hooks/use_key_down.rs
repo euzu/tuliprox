@@ -14,6 +14,57 @@ pub fn is_text_input_focused(event: &KeyboardEvent) -> bool {
     matches!(tag.as_str(), "input" | "textarea" | "select") || element.is_content_editable()
 }
 
+/// Whether a target with this tag, role, and editable state owns
+/// its keyboard handling. Interactive targets (buttons, links,
+/// form controls, widget roles) activate on Space and Enter
+/// natively, so a global shortcut must leave those presses alone.
+pub fn target_blocks_shortcuts(tag: &str, role: Option<&str>, content_editable: bool) -> bool {
+    if content_editable {
+        return true;
+    }
+    let tag = tag.to_lowercase();
+    if matches!(tag.as_str(), "button" | "input" | "textarea" | "select" | "a" | "summary") {
+        return true;
+    }
+    matches!(
+        role,
+        Some(
+            "button"
+                | "link"
+                | "tab"
+                | "menuitem"
+                | "menuitemcheckbox"
+                | "menuitemradio"
+                | "option"
+                | "switch"
+                | "checkbox"
+                | "radio"
+                | "slider"
+                | "spinbutton"
+                | "combobox"
+                | "textbox"
+                | "searchbox"
+        )
+    )
+}
+
+/// Returns `true` when a window-level shortcut must not claim this
+/// key press: another handler already handled it, or the press
+/// started on an interactive target that handles keys itself.
+pub fn is_interactive_target(event: &KeyboardEvent) -> bool {
+    if event.default_prevented() {
+        return true;
+    }
+    let Some(element) = event.target().and_then(|t| t.dyn_into::<HtmlElement>().ok()) else {
+        return false;
+    };
+    target_blocks_shortcuts(
+        &element.tag_name(),
+        element.get_attribute("role").as_deref(),
+        element.is_content_editable(),
+    )
+}
+
 /// Registers a window-level `keydown` listener for the lifetime of the component
 /// and re-registers it whenever `deps` change. The listener is removed on
 /// cleanup, so callers never have to manage `add`/`remove_event_listener`
@@ -39,4 +90,42 @@ where
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn interactive_tags_and_roles_block_global_shortcuts() {
+        for tag in ["button", "BUTTON", "input", "textarea", "select", "a", "summary"] {
+            assert!(target_blocks_shortcuts(tag, None, false), "{tag} keeps its native key handling");
+        }
+        for role in [
+            "button",
+            "link",
+            "tab",
+            "menuitem",
+            "menuitemcheckbox",
+            "menuitemradio",
+            "option",
+            "switch",
+            "checkbox",
+            "radio",
+            "slider",
+            "spinbutton",
+            "combobox",
+            "textbox",
+            "searchbox",
+        ] {
+            assert!(target_blocks_shortcuts("div", Some(role), false), "role {role} keeps its native key handling");
+        }
+        assert!(target_blocks_shortcuts("div", None, true), "content-editable keeps its native key handling");
+
+        for tag in ["div", "span", "li", "section", "td"] {
+            assert!(!target_blocks_shortcuts(tag, None, false), "plain {tag} content keeps the shortcuts");
+        }
+        assert!(!target_blocks_shortcuts("div", Some("tabpanel"), false));
+        assert!(!target_blocks_shortcuts("div", Some("region"), false));
+    }
 }

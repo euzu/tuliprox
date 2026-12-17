@@ -21,6 +21,7 @@ pub(in crate::api) mod me_plugins_rpc_api;
 pub(in crate::api) mod me_progress_api;
 pub(in crate::api) mod me_sync_api;
 pub(in crate::api) mod media_server_api;
+pub(in crate::api) mod music;
 #[cfg(feature = "plugins")]
 pub(in crate::api) mod player_channel_refs;
 mod plugins_api;
@@ -40,8 +41,6 @@ pub(in crate::api) mod recording_api;
 pub(in crate::api) mod recording_media_api;
 pub(in crate::api) mod stream_failover_api;
 mod stream_history_api;
-pub(in crate::api) mod subsonic_api;
-pub(in crate::api) mod subsonic_scrobbling_api;
 pub(in crate::api) mod target_bouquet_api;
 mod user_api;
 pub(in crate::api) mod v1_api;

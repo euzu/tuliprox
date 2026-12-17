@@ -5,7 +5,7 @@ pub mod v4 {
     };
     use serde::{Deserialize, Serialize};
     use std::{
-        fs::{File, OpenOptions},
+        fs::File,
         io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write},
         marker::PhantomData,
         num::TryFromIntError,
@@ -119,7 +119,7 @@ pub mod v4 {
         K: Serialize,
     {
         pub fn new(path: &Path, database_id: [u8; 16], generation: u64) -> io::Result<Self> {
-            let file = OpenOptions::new().write(true).create_new(true).open(path)?;
+            let file = crate::v3::wal::owner_only_create_options().write(true).create_new(true).open(path)?;
             let mut output = BufWriter::new(file);
             output.write_all(&header(database_id, generation, 0))?;
             Ok(Self { output, database_id, generation, count: 0, body: Vec::new(), _marker: PhantomData })

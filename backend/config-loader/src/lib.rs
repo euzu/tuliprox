@@ -635,6 +635,7 @@ pub async fn read_app_config_dto(
         templates,
         api_proxy,
         subsonic_enabled,
+        music_enabled: false,
         library_directories: Vec::new(),
     })
 }

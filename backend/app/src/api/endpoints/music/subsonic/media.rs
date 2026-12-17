@@ -183,16 +183,34 @@ pub fn estimated_content_length(duration_secs: Option<u32>, bit_rate_kbps: u32, 
 
 pub async fn stream(req: SubsonicRequest) -> SubsonicResult<Response> { stream_file(req, false).await }
 
+/// Streams one track with the transcoding switch of the caller
+/// instead of the Subsonic config flag. The Web UI media route
+/// passes its own switch so playback also transcodes when the
+/// Subsonic API itself stays disabled; ffmpeg availability still
+/// applies inside the plan decision.
+pub async fn stream_with_transcoding_enabled(
+    req: SubsonicRequest,
+    transcoding_enabled: bool,
+) -> SubsonicResult<Response> {
+    stream_file_with(req, false, transcoding_enabled).await
+}
+
 pub async fn download(req: SubsonicRequest) -> SubsonicResult<Response> { stream_file(req, true).await }
 
 async fn stream_file(req: SubsonicRequest, download: bool) -> SubsonicResult<Response> {
+    let transcoding_enabled =
+        req.state.app_config.config.load().subsonic.as_ref().is_some_and(|config| config.transcoding);
+    stream_file_with(req, download, transcoding_enabled).await
+}
+
+async fn stream_file_with(req: SubsonicRequest, download: bool, transcoding_enabled: bool) -> SubsonicResult<Response> {
     let id = req.params.get("id").ok_or_else(|| SubsonicError::missing_parameter("id"))?;
     let track = req.require_visible_track(id)?.clone();
     if req.method == Method::HEAD {
         // The size comes from the opened handle, so no second
         // metadata call can race a swapped file.
         let checked_file = checked_track_file(&req.state, &track.path).await.ok_or_else(SubsonicError::not_found)?;
-        return Ok(head_track_response(&req, &track, &checked_file, download).await);
+        return Ok(head_track_response(&req, &track, &checked_file, download, transcoding_enabled).await);
     }
     let (serve_path, _checked_path, _) =
         checked_track_canonical(&req.state, &track.path).await.ok_or_else(SubsonicError::not_found)?;
@@ -200,8 +218,6 @@ async fn stream_file(req: SubsonicRequest, download: bool) -> SubsonicResult<Res
     if download {
         return Ok(serve_track_file(&req, &track, &user, true, &serve_path).await);
     }
-    let transcoding_enabled =
-        req.state.app_config.config.load().subsonic.as_ref().is_some_and(|config| config.transcoding);
     match stream_plan(&track, &stream_params(&req), transcoding_enabled) {
         StreamPlan::Raw => Ok(serve_track_file(&req, &track, &user, false, &serve_path).await),
         StreamPlan::Transcode(_) => {
@@ -245,12 +261,11 @@ async fn head_track_response(
     track: &MusicTrack,
     checked_file: &CheckedTrackFile,
     download: bool,
+    transcoding_enabled: bool,
 ) -> Response {
     if download {
         return head_raw_response(req, track, checked_file.metadata.len(), true);
     }
-    let transcoding_enabled =
-        req.state.app_config.config.load().subsonic.as_ref().is_some_and(|config| config.transcoding);
     let params = stream_params(req);
     let plan = stream_plan(track, &params, transcoding_enabled);
     if let StreamPlan::Transcode(_) = plan {
@@ -1164,7 +1179,7 @@ async fn scaled_cover(storage: &MetadataStorage, source: &Path, key: &str, size:
     }
     let permit = acquire_cover_scale_permit(cover_scale_semaphore()).await?;
     let tmp_path = cover_tmp_path(&dir, key, size);
-    let tmp_guard = CoverTmpGuard::new(tmp_path.clone());
+    let mut tmp_guard = CoverTmpGuard::new(tmp_path.clone());
     let input = source.to_string_lossy().into_owned();
     if FfmpegExecutor::new().scale_image_to_jpeg(&input, &tmp_path, size).await.is_err() {
         return None;
@@ -1172,6 +1187,7 @@ async fn scaled_cover(storage: &MetadataStorage, source: &Path, key: &str, size:
     if tokio::fs::rename(&tmp_path, &cache_path).await.is_err() {
         return None;
     }
+    tmp_guard.disarm();
     drop(tmp_guard);
     drop(permit);
     read_cover_capped(&cache_path).await
@@ -1187,18 +1203,24 @@ fn cover_tmp_path(dir: &Path, key: &str, size: u32) -> PathBuf {
 }
 
 /// Removes the render temp file on drop, covering failed and
-/// cancelled renders. After a successful rename the path is gone,
-/// so the drop cleanup finds nothing to do.
+/// cancelled renders. A successful rename disarms the guard, so
+/// its drop runs no file removal on the renamed cache path.
 struct CoverTmpGuard {
-    path: PathBuf,
+    path: Option<PathBuf>,
 }
 
 impl CoverTmpGuard {
-    fn new(path: PathBuf) -> Self { Self { path } }
+    fn new(path: PathBuf) -> Self { Self { path: Some(path) } }
+
+    fn disarm(&mut self) { self.path = None; }
 }
 
 impl Drop for CoverTmpGuard {
-    fn drop(&mut self) { let _ = std::fs::remove_file(&self.path); }
+    fn drop(&mut self) {
+        if let Some(path) = &self.path {
+            let _ = std::fs::remove_file(path);
+        }
+    }
 }
 
 /// Caps the cache directory by deleting the oldest files first.
@@ -2008,6 +2030,7 @@ mod tests {
         let req = super::super::SubsonicRequest {
             state,
             params: super::super::params::SubsonicParams::from_query_and_body(Some("id=tr-1"), None),
+            web_adapter: false,
             user: None,
             index: Arc::new(tuliprox_library::library::music_index::MusicIndex::empty()),
             view: crate::api::model::MusicView::build(
@@ -2035,6 +2058,17 @@ mod tests {
         let second = super::cover_tmp_path(dir, "key", 32);
         assert_ne!(first, second);
         assert!(first.starts_with(dir));
+    }
+
+    #[tokio::test]
+    async fn cover_tmp_guard_disarm_keeps_the_renamed_file() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let path = super::cover_tmp_path(dir.path(), "key", 32);
+        std::fs::write(&path, b"renamed").expect("temp cover writes");
+        let mut guard = super::CoverTmpGuard::new(path.clone());
+        guard.disarm();
+        drop(guard);
+        assert_eq!(std::fs::read(&path).expect("renamed cover reads"), b"renamed");
     }
 
     #[tokio::test]

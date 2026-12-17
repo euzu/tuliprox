@@ -13,7 +13,9 @@ pub use tree::{
     BPlusTree, BPlusTreeDiskIterator, BPlusTreeDiskIteratorOwned, BPlusTreeKeyIterator, BPlusTreeQuery,
     BPlusTreeRangeIterator, BPlusTreeSerialWriter, BPlusTreeUpdate, FlushPolicy,
 };
-pub(crate) use wal::sync_parent_directory;
+pub use wal::{
+    is_wal_recovery_error, recover_pending_wal, sync_parent_directory, with_exclusive_sidecar_lock, WalRecoveryError,
+};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum BPlusTreeMetadata {
