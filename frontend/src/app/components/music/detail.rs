@@ -3,9 +3,9 @@ use super::{
     library::InfiniteScrollTrigger,
     menus::{play_source, reconcile_star_overrides_at, use_star_overrides, MusicStarButton, TextInputDialog},
     model::{
-        format_duration_secs, group_tracks_by_disc, mosaic_cover_urls, paged_rows, playlist_page_action,
-        playlist_paging_blocked, playlist_retry_action, spans_multiple_discs, PlaylistPageAction, PlaylistRetry,
-        SearchGuard, COVER_SIZE_CARD, COVER_SIZE_LARGE, COVER_SIZE_SMALL, LIBRARY_PAGE_LIMIT,
+        append_page, format_duration_secs, group_tracks_by_disc, mosaic_cover_urls, playlist_header_keeps_rows,
+        playlist_page_action, playlist_paging_blocked, playlist_retry_action, spans_multiple_discs, PlaylistPageAction,
+        PlaylistRetry, SearchGuard, COVER_SIZE_CARD, COVER_SIZE_LARGE, COVER_SIZE_SMALL, LIBRARY_PAGE_LIMIT,
     },
     music_tab::MusicPageProps,
     spotify_import::SpotifyImportDialog,
@@ -19,8 +19,8 @@ use crate::{
     services::{cover_url_with_size, STAR_KIND_ALBUM, STAR_KIND_ARTIST},
 };
 use shared::model::{
-    MusicAlbumDetailDto, MusicArtistDetailDto, MusicGenreDetailDto, MusicPlaylistDetailDto, MusicPlaylistDto,
-    MusicPlaylistOp, MusicPlaylistOpsRequestDto, MusicTrackDto,
+    MusicAlbumDto, MusicArtistDto, MusicGenreDto, MusicPlaylistDetailDto, MusicPlaylistDto, MusicPlaylistOp,
+    MusicPlaylistOpsRequestDto, MusicTrackDto,
 };
 use std::rc::Rc;
 use web_sys::HtmlElement;
@@ -65,6 +65,57 @@ fn meta_line(parts: Vec<String>) -> String {
     parts.into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join(" - ")
 }
 
+/// One loaded album page set: the header plus every track page
+/// loaded so far behind one shared rows buffer, so rendering
+/// and appending never clone the loaded tracks again.
+struct AlbumDetail {
+    album: MusicAlbumDto,
+    tracks: Rc<Vec<MusicTrackDto>>,
+    tracks_total: usize,
+}
+
+/// One loaded artist page set: header, albums and top tracks,
+/// each behind its own shared rows buffer.
+struct ArtistDetail {
+    artist: MusicArtistDto,
+    albums: Rc<Vec<MusicAlbumDto>>,
+    albums_total: usize,
+    top_tracks: Rc<Vec<MusicTrackDto>>,
+    top_tracks_total: usize,
+}
+
+/// One loaded genre detail: header and albums, plus the songs
+/// page behind a shared rows buffer.
+struct GenreDetail {
+    genre: MusicGenreDto,
+    albums: Vec<MusicAlbumDto>,
+    songs: Rc<Vec<MusicTrackDto>>,
+    songs_total: usize,
+}
+
+/// One loaded playlist prefix: header, total, and every track
+/// page loaded so far behind one shared rows buffer.
+struct PlaylistDetail {
+    playlist: MusicPlaylistDto,
+    total: usize,
+    items: Rc<Vec<MusicTrackDto>>,
+}
+
+/// Moves a freshly fetched detail dto out of its shared
+/// wrapper when this caller solely owns it, as a fresh fetch
+/// answer is; the clone fallback only fires when shared.
+fn owned<T: Clone>(rc: Rc<T>) -> T {
+    match Rc::try_unwrap(rc) {
+        Ok(value) => value,
+        Err(rc) => (*rc).clone(),
+    }
+}
+
+fn playlist_detail_of(dto: Rc<MusicPlaylistDetailDto>) -> Rc<PlaylistDetail> {
+    let dto = owned(dto);
+    Rc::new(PlaylistDetail { playlist: dto.playlist, total: dto.total, items: Rc::new(dto.items) })
+}
+
 #[derive(Properties, PartialEq)]
 pub struct AlbumPageProps {
     pub album_id: String,
@@ -79,49 +130,91 @@ pub fn AlbumPage(props: &AlbumPageProps) -> Html {
     let services = use_service_context();
     let translate = use_translation();
     let engine = super::player::provider::use_music_player();
-    let detail = use_state(|| None::<(String, Rc<MusicAlbumDetailDto>)>);
+    let detail = use_state(|| None::<(String, Rc<AlbumDetail>)>);
     let failed = use_state(|| None::<String>);
+    let loading_more = use_state(|| false);
     let retry = use_state(|| 0u32);
     let generation = use_mut_ref(SearchGuard::new);
     // One star owner for the hero button and the track tables.
-    // Each accepted detail reconciles its own items at completion.
+    // Each accepted page reconciles only its own items.
     let (star_overrides, on_star_overrides, star_live) = use_star_overrides();
 
-    {
+    // Loads one track page. Offset zero replaces the loaded
+    // detail; later offsets append into the held rows buffer.
+    let load_page: Rc<dyn Fn(usize)> = {
+        let music = Rc::clone(&services.music);
         let detail = detail.clone();
         let failed = failed.clone();
+        let loading_more = loading_more.clone();
         let generation = generation.clone();
-        let music = Rc::clone(&services.music);
         let star_live = star_live.clone();
         let on_star_overrides = on_star_overrides.clone();
         let album_id = props.album_id.clone();
-        use_effect_with((album_id.clone(), *retry), move |(album_id, _)| {
-            detail.set(None);
-            failed.set(None);
+        Rc::new(move |offset: usize| {
             let gen = generation.borrow_mut().begin();
             let fetch_revision = star_live.write_revision();
+            loading_more.set(true);
             let music = music.clone();
             let detail = detail.clone();
             let failed = failed.clone();
+            let loading_more = loading_more.clone();
             let generation = generation.clone();
             let on_star_overrides = on_star_overrides.clone();
             let album_id = album_id.clone();
             spawn_local(async move {
-                let result = music.get_album(&album_id).await;
+                let result = music.get_album(&album_id, offset, LIBRARY_PAGE_LIMIT).await;
                 if !generation.borrow().is_current(gen) {
                     return;
                 }
+                loading_more.set(false);
                 match result {
                     Ok(Some(dto)) => {
+                        let dto = owned(dto);
                         let fresh: Vec<(String, bool)> = std::iter::once((dto.album.id.clone(), dto.album.starred))
                             .chain(dto.tracks.iter().map(|track| (track.id.clone(), track.starred)))
                             .collect();
                         reconcile_star_overrides_at(&on_star_overrides, fresh, fetch_revision);
-                        detail.set(Some((album_id, dto)));
+                        if offset == 0 {
+                            let loaded = AlbumDetail {
+                                album: dto.album,
+                                tracks: Rc::new(dto.tracks),
+                                tracks_total: dto.tracks_total,
+                            };
+                            detail.set(Some((album_id, Rc::new(loaded))));
+                        } else {
+                            let held_now = (*detail).clone().filter(|(id, _)| id == &album_id);
+                            let Some((_, current)) = held_now else { return };
+                            let held_tracks = current.tracks.clone();
+                            // Release the held references first so
+                            // the append reuses the buffer; no await
+                            // separates the sets, so no empty render
+                            // lands between them.
+                            detail.set(None);
+                            drop(current);
+                            let tracks = append_page(held_tracks, dto.tracks, offset);
+                            let loaded = AlbumDetail { album: dto.album, tracks, tracks_total: dto.tracks_total };
+                            detail.set(Some((album_id, Rc::new(loaded))));
+                        }
                     }
-                    _ => failed.set(Some(album_id)),
+                    _ => {
+                        if offset == 0 {
+                            failed.set(Some(album_id));
+                        }
+                    }
                 }
             });
+        })
+    };
+
+    {
+        let detail = detail.clone();
+        let failed = failed.clone();
+        let load_page = load_page.clone();
+        let album_id = props.album_id.clone();
+        use_effect_with((album_id.clone(), *retry), move |(_, _)| {
+            detail.set(None);
+            failed.set(None);
+            load_page(0);
             || ()
         });
     }
@@ -131,6 +224,7 @@ pub fn AlbumPage(props: &AlbumPageProps) -> Html {
         Callback::from(move |()| retry.set(*retry + 1))
     };
     let hero_ref = use_hero_accent((*detail).as_ref().and_then(|loaded| loaded.1.album.cover_url.clone()));
+    let detail_handle = detail.clone();
 
     let loaded = (*detail).clone().filter(|(id, _)| id == &props.album_id);
     let Some((_, detail)) = loaded else {
@@ -145,7 +239,33 @@ pub fn AlbumPage(props: &AlbumPageProps) -> Html {
     };
 
     let album = &detail.album;
-    let tracks = Rc::new(detail.tracks.clone());
+    let tracks = detail.tracks.clone();
+    let has_more = tracks.len() < detail.tracks_total;
+    let load_next: Rc<dyn Fn()> = {
+        let load_page = load_page.clone();
+        let detail_handle = detail_handle.clone();
+        let loading_more = loading_more.clone();
+        let album_id = props.album_id.clone();
+        Rc::new(move || {
+            if *loading_more {
+                return;
+            }
+            let loaded_now = (*detail_handle).clone().filter(|(id, _)| id == &album_id);
+            if let Some((_, current)) = loaded_now {
+                if current.tracks.len() < current.tracks_total {
+                    load_page(current.tracks.len());
+                }
+            }
+        })
+    };
+    let on_reached = {
+        let load_next = load_next.clone();
+        Callback::from(move |()| load_next())
+    };
+    let load_more = {
+        let load_next = load_next.clone();
+        Callback::from(move |_: String| load_next())
+    };
     let play = {
         let engine = engine.clone();
         let album_id = album.id.clone();
@@ -234,6 +354,18 @@ pub fn AlbumPage(props: &AlbumPageProps) -> Html {
                 </div>
             </div>
             { tables }
+            if has_more {
+                <InfiniteScrollTrigger {on_reached} />
+                <div class="tp__music-tab__load-more">
+                    <TextButton
+                        name="album-tracks-more"
+                        class="secondary"
+                        title={translate.t("LABEL.MUSIC_BROWSE_LOAD_MORE")}
+                        disabled={*loading_more}
+                        onclick={load_more}
+                    />
+                </div>
+            }
         </div>
     }
 }
@@ -252,50 +384,102 @@ pub fn ArtistPage(props: &ArtistPageProps) -> Html {
     let services = use_service_context();
     let translate = use_translation();
     let engine = super::player::provider::use_music_player();
-    let detail = use_state(|| None::<(String, Rc<MusicArtistDetailDto>)>);
+    let detail = use_state(|| None::<(String, Rc<ArtistDetail>)>);
     let failed = use_state(|| None::<String>);
+    let loading_more = use_state(|| false);
     let retry = use_state(|| 0u32);
     let generation = use_mut_ref(SearchGuard::new);
     // One star owner for the hero button, the track table and
-    // the album cards. Each accepted detail reconciles at completion.
+    // the album cards. Each accepted page reconciles its items.
     let (star_overrides, on_star_overrides, star_live) = use_star_overrides();
 
-    {
+    // Loads one page of top tracks and one of albums. Zero
+    // offsets replace the loaded lists; later offsets append
+    // into the held rows buffers.
+    let load_page: Rc<dyn Fn(usize, usize)> = {
+        let music = Rc::clone(&services.music);
         let detail = detail.clone();
         let failed = failed.clone();
+        let loading_more = loading_more.clone();
         let generation = generation.clone();
-        let music = Rc::clone(&services.music);
         let star_live = star_live.clone();
         let on_star_overrides = on_star_overrides.clone();
         let artist_id = props.artist_id.clone();
-        use_effect_with((artist_id.clone(), *retry), move |(artist_id, _)| {
-            detail.set(None);
-            failed.set(None);
+        Rc::new(move |top_offset: usize, albums_offset: usize| {
             let gen = generation.borrow_mut().begin();
             let fetch_revision = star_live.write_revision();
+            loading_more.set(true);
             let music = music.clone();
             let detail = detail.clone();
             let failed = failed.clone();
+            let loading_more = loading_more.clone();
             let generation = generation.clone();
             let on_star_overrides = on_star_overrides.clone();
             let artist_id = artist_id.clone();
             spawn_local(async move {
-                let result = music.get_artist(&artist_id, 0, 100).await;
+                let result = music
+                    .get_artist(&artist_id, top_offset, LIBRARY_PAGE_LIMIT, albums_offset, LIBRARY_PAGE_LIMIT)
+                    .await;
                 if !generation.borrow().is_current(gen) {
                     return;
                 }
+                loading_more.set(false);
                 match result {
                     Ok(Some(dto)) => {
+                        let dto = owned(dto);
                         let fresh: Vec<(String, bool)> = std::iter::once((dto.artist.id.clone(), dto.artist.starred))
                             .chain(dto.top_tracks.iter().map(|track| (track.id.clone(), track.starred)))
                             .chain(dto.albums.iter().map(|album| (album.id.clone(), album.starred)))
                             .collect();
                         reconcile_star_overrides_at(&on_star_overrides, fresh, fetch_revision);
-                        detail.set(Some((artist_id, dto)));
+                        if top_offset == 0 && albums_offset == 0 {
+                            let loaded = ArtistDetail {
+                                artist: dto.artist,
+                                albums: Rc::new(dto.albums),
+                                albums_total: dto.albums_total,
+                                top_tracks: Rc::new(dto.top_tracks),
+                                top_tracks_total: dto.top_tracks_total,
+                            };
+                            detail.set(Some((artist_id, Rc::new(loaded))));
+                        } else {
+                            let held_now = (*detail).clone().filter(|(id, _)| id == &artist_id);
+                            let Some((_, current)) = held_now else { return };
+                            let held_tracks = current.top_tracks.clone();
+                            let held_albums = current.albums.clone();
+                            // Release the held references first so
+                            // the appends reuse the buffers; no
+                            // await separates the sets.
+                            detail.set(None);
+                            drop(current);
+                            let loaded = ArtistDetail {
+                                artist: dto.artist,
+                                albums: append_page(held_albums, dto.albums, albums_offset),
+                                albums_total: dto.albums_total,
+                                top_tracks: append_page(held_tracks, dto.top_tracks, top_offset),
+                                top_tracks_total: dto.top_tracks_total,
+                            };
+                            detail.set(Some((artist_id, Rc::new(loaded))));
+                        }
                     }
-                    _ => failed.set(Some(artist_id)),
+                    _ => {
+                        if top_offset == 0 && albums_offset == 0 {
+                            failed.set(Some(artist_id));
+                        }
+                    }
                 }
             });
+        })
+    };
+
+    {
+        let detail = detail.clone();
+        let failed = failed.clone();
+        let load_page = load_page.clone();
+        let artist_id = props.artist_id.clone();
+        use_effect_with((artist_id.clone(), *retry), move |(_, _)| {
+            detail.set(None);
+            failed.set(None);
+            load_page(0, 0);
             || ()
         });
     }
@@ -306,6 +490,7 @@ pub fn ArtistPage(props: &ArtistPageProps) -> Html {
     };
 
     let hero_ref = use_hero_accent((*detail).as_ref().and_then(|loaded| loaded.1.artist.cover_url.clone()));
+    let detail_handle = detail.clone();
 
     let loaded = (*detail).clone().filter(|(id, _)| id == &props.artist_id);
     let Some((_, detail)) = loaded else {
@@ -320,7 +505,35 @@ pub fn ArtistPage(props: &ArtistPageProps) -> Html {
     };
 
     let artist = &detail.artist;
-    let top_tracks = Rc::new(detail.top_tracks.clone());
+    let top_tracks = detail.top_tracks.clone();
+    let has_more_tracks = top_tracks.len() < detail.top_tracks_total;
+    let has_more_albums = detail.albums.len() < detail.albums_total;
+    let has_more = has_more_tracks || has_more_albums;
+    let load_next: Rc<dyn Fn()> = {
+        let load_page = load_page.clone();
+        let detail_handle = detail_handle.clone();
+        let loading_more = loading_more.clone();
+        let artist_id = props.artist_id.clone();
+        Rc::new(move || {
+            if *loading_more {
+                return;
+            }
+            let loaded_now = (*detail_handle).clone().filter(|(id, _)| id == &artist_id);
+            if let Some((_, current)) = loaded_now {
+                if current.top_tracks.len() < current.top_tracks_total || current.albums.len() < current.albums_total {
+                    load_page(current.top_tracks.len(), current.albums.len());
+                }
+            }
+        })
+    };
+    let on_reached = {
+        let load_next = load_next.clone();
+        Callback::from(move |()| load_next())
+    };
+    let load_more = {
+        let load_next = load_next.clone();
+        Callback::from(move |_: String| load_next())
+    };
     let play = {
         let engine = engine.clone();
         let artist_id = artist.id.clone();
@@ -374,6 +587,18 @@ pub fn ArtistPage(props: &ArtistPageProps) -> Html {
                     }) }
                 </div>
             }
+            if has_more {
+                <InfiniteScrollTrigger {on_reached} />
+                <div class="tp__music-tab__load-more">
+                    <TextButton
+                        name="artist-more"
+                        class="secondary"
+                        title={translate.t("LABEL.MUSIC_BROWSE_LOAD_MORE")}
+                        disabled={*loading_more}
+                        onclick={load_more}
+                    />
+                </div>
+            }
         </div>
     }
 }
@@ -391,7 +616,7 @@ pub fn GenrePage(props: &GenrePageProps) -> Html {
     let services = use_service_context();
     let engine = super::player::provider::use_music_player();
     let translate = use_translation();
-    let detail = use_state(|| None::<(String, Rc<MusicGenreDetailDto>)>);
+    let detail = use_state(|| None::<(String, Rc<GenreDetail>)>);
     let failed = use_state(|| None::<String>);
     let retry = use_state(|| 0u32);
     let generation = use_mut_ref(SearchGuard::new);
@@ -425,6 +650,7 @@ pub fn GenrePage(props: &GenrePageProps) -> Html {
                 }
                 match result {
                     Ok(Some(dto)) => {
+                        let dto = owned(dto);
                         let fresh: Vec<(String, bool)> = dto
                             .songs
                             .iter()
@@ -432,7 +658,13 @@ pub fn GenrePage(props: &GenrePageProps) -> Html {
                             .chain(dto.albums.iter().map(|album| (album.id.clone(), album.starred)))
                             .collect();
                         reconcile_star_overrides_at(&on_star_overrides, fresh, fetch_revision);
-                        detail.set(Some((genre_name, dto)));
+                        let loaded = GenreDetail {
+                            genre: dto.genre,
+                            albums: dto.albums,
+                            songs: Rc::new(dto.songs),
+                            songs_total: dto.songs_total,
+                        };
+                        detail.set(Some((genre_name, Rc::new(loaded))));
                     }
                     _ => failed.set(Some(genre_name)),
                 }
@@ -463,7 +695,7 @@ pub fn GenrePage(props: &GenrePageProps) -> Html {
         .t("LABEL.MUSIC_BROWSE_GENRE_COUNTS")
         .replace("{songs}", &genre.song_count.to_string())
         .replace("{albums}", &genre.album_count.to_string());
-    let songs = Rc::new(detail.songs.clone());
+    let songs = detail.songs.clone();
     let truncated = detail.songs.len() < detail.songs_total;
     let play = {
         let engine = engine.clone();
@@ -546,7 +778,7 @@ pub fn PlaylistPage(props: &PlaylistPageProps) -> Html {
     let translate = use_translation();
     let engine = super::player::provider::use_music_player();
     let dialog = use_context::<crate::services::DialogService>();
-    let detail = use_state(|| None::<(String, Rc<MusicPlaylistDetailDto>)>);
+    let detail = use_state(|| None::<(String, Rc<PlaylistDetail>)>);
     let failed = use_state(|| None::<String>);
     let page_failed = use_state(|| false);
     let prefix_target = use_state(|| None::<usize>);
@@ -592,7 +824,7 @@ pub fn PlaylistPage(props: &PlaylistPageProps) -> Html {
                         page_failed.set(false);
                         if offset == 0 {
                             prefix_target.set(None);
-                            detail.set(Some((playlist_id, dto)));
+                            detail.set(Some((playlist_id, playlist_detail_of(dto))));
                         } else {
                             let loaded_now = (*detail).clone().filter(|(id, _)| id == &playlist_id);
                             let held_revisions = loaded_now
@@ -605,16 +837,21 @@ pub fn PlaylistPage(props: &PlaylistPageProps) -> Html {
                                 offset,
                             ) {
                                 PlaylistPageAction::Append => {
+                                    let dto = owned(dto);
                                     let Some((_, current)) = loaded_now else { return };
-                                    let items = paged_rows(&current.items, dto.items.clone(), offset);
-                                    detail.set(Some((
-                                        playlist_id,
-                                        Rc::new(MusicPlaylistDetailDto {
-                                            playlist: dto.playlist.clone(),
-                                            total: dto.total,
-                                            items,
-                                        }),
-                                    )));
+                                    let held_items = current.items.clone();
+                                    // Release the held references
+                                    // first so the append reuses
+                                    // the buffer; no await
+                                    // separates the sets.
+                                    detail.set(None);
+                                    drop(current);
+                                    let loaded = PlaylistDetail {
+                                        playlist: dto.playlist,
+                                        total: dto.total,
+                                        items: append_page(held_items, dto.items, offset),
+                                    };
+                                    detail.set(Some((playlist_id, Rc::new(loaded))));
                                 }
                                 PlaylistPageAction::Restart => {
                                     // The page carries newer revisions than
@@ -628,12 +865,12 @@ pub fn PlaylistPage(props: &PlaylistPageProps) -> Html {
                                     }
                                     loading_more.set(false);
                                     match restarted {
-                                        Ok(Some(first)) => detail.set(Some((playlist_id, first))),
+                                        Ok(Some(first)) => detail.set(Some((playlist_id, playlist_detail_of(first)))),
                                         _ => page_failed.set(true),
                                     }
                                 }
                                 PlaylistPageAction::Replace => {
-                                    detail.set(Some((playlist_id, dto)));
+                                    detail.set(Some((playlist_id, playlist_detail_of(dto))));
                                 }
                             }
                         }
@@ -722,7 +959,8 @@ pub fn PlaylistPage(props: &PlaylistPageProps) -> Html {
                 loading_more.set(false);
                 if let Some(playlist) = header {
                     prefix_target.set(None);
-                    detail.set(Some((playlist_id, Rc::new(MusicPlaylistDetailDto { playlist, total, items }))));
+                    let loaded = PlaylistDetail { playlist, total, items: Rc::new(items) };
+                    detail.set(Some((playlist_id, Rc::new(loaded))));
                 }
             });
         })
@@ -762,7 +1000,7 @@ pub fn PlaylistPage(props: &PlaylistPageProps) -> Html {
 
     let playlist = &loaded.playlist;
     let is_owner = playlist.owner == username;
-    let tracks = Rc::new(loaded.items.clone());
+    let tracks = loaded.items.clone();
     let has_more = tracks.len() < loaded.total;
     let load_next: Rc<dyn Fn()> = {
         let load_page = load_page.clone();
@@ -807,14 +1045,22 @@ pub fn PlaylistPage(props: &PlaylistPageProps) -> Html {
         let playlist_id = playlist.id.clone();
         Rc::new(move |header: MusicPlaylistDto, remove_position: Option<usize>| {
             if let Some((id, current)) = (*detail).clone().filter(|(id, _)| id == &playlist_id) {
-                let mut items = current.items.clone();
-                if let Some(position) = remove_position {
-                    if position < items.len() {
-                        items.remove(position);
+                let held_items = current.items.clone();
+                drop(current);
+                let items = match remove_position {
+                    Some(position) if position < held_items.len() => {
+                        // Release the state reference first so
+                        // the removal reuses the buffer.
+                        detail.set(None);
+                        let mut items = held_items;
+                        Rc::make_mut(&mut items).remove(position);
+                        items
                     }
-                }
+                    _ => held_items,
+                };
                 let total = usize::try_from(header.song_count).unwrap_or(items.len());
-                detail.set(Some((id, Rc::new(MusicPlaylistDetailDto { playlist: header, total, items }))));
+                let loaded = PlaylistDetail { playlist: header, total, items };
+                detail.set(Some((id, Rc::new(loaded))));
             }
         })
     };
@@ -860,7 +1106,15 @@ pub fn PlaylistPage(props: &PlaylistPageProps) -> Html {
                 match service.post_playlist_ops(&playlist_id, &body).await {
                     Ok(Some(header)) => {
                         toastr.success(translate.t("LABEL.MUSIC_BROWSE_PLAYLIST_RENAMED"));
-                        apply_header(header, None);
+                        // A newer view in the answer means the
+                        // catalog moved under the loaded rows:
+                        // reload them before any positional edit
+                        // can bind to this header.
+                        if playlist_header_keeps_rows(view_revision, header.view_revision) {
+                            apply_header(header, None);
+                        } else {
+                            reload_prefix(loaded_count);
+                        }
                     }
                     Err(crate::error::Error::Conflict(_)) => {
                         toastr.error(translate.t("LABEL.MUSIC_BROWSE_PLAYLIST_FAILED"));
@@ -911,7 +1165,11 @@ pub fn PlaylistPage(props: &PlaylistPageProps) -> Html {
                         } else {
                             "LABEL.MUSIC_BROWSE_PLAYLIST_PRIVATE"
                         }));
-                        apply_header(header, None);
+                        if playlist_header_keeps_rows(view_revision, header.view_revision) {
+                            apply_header(header, None);
+                        } else {
+                            reload_prefix(loaded_count);
+                        }
                     }
                     Err(crate::error::Error::Conflict(_)) => {
                         toastr.error(translate.t("LABEL.MUSIC_BROWSE_PLAYLIST_FAILED"));

@@ -190,31 +190,65 @@ fn now_playing_expiry(started_ms: i64, duration_secs: Option<u32>) -> i64 {
     started_ms.saturating_add(after_ms)
 }
 
-pub(crate) async fn all_user_states(state: &AppState) -> Vec<(String, UserStateData)> {
+/// The public playlist wires of every other configured owner.
+/// Loaded owners project under their lock without cloning
+/// their state; unloaded owners read the shared disk listing,
+/// whose handles clone cheaply. An owner loaded since the
+/// listing scan projects fresh instead of serving its stale
+/// disk copy, and an owner whose account left the config drops
+/// out at use time.
+async fn other_public_playlists(state: &AppState, view: &MusicView, name: &str) -> Vec<PlaylistWire> {
     let store = &state.subsonic_users;
     let mut result = Vec::new();
-    let mut seen = HashSet::new();
-    for name in store.usernames() {
-        // A user whose file cannot load stays out of this listing; the
-        // disk pass below can still surface the state from its file.
-        let Some(key) = store.key_for_username(&name) else { continue };
-        if let Ok(data) = store.snapshot(&key).await {
-            seen.insert(name.clone());
-            result.push((name, data));
-        }
-    }
-    for (name, data) in store.disk_snapshots_cached().await {
-        // The listing cache can hold an owner whose account left the
-        // config after the scan. Drop it here, at use time. An owner
-        // loaded since the scan keeps its in-memory state
-        // authoritative over the cached disk copy, like in
-        // playlist_owner below.
-        let Some(key) = store.key_for_username(&name) else { continue };
-        if store.is_loaded(&key) {
+    let mut handled: HashSet<String> = HashSet::new();
+    handled.insert(name.to_string());
+    for owner in store.usernames() {
+        if handled.contains(&owner) {
             continue;
         }
-        if seen.insert(name.clone()) {
-            result.push((name, data));
+        let Some(key) = store.key_for_username(&owner) else { continue };
+        if !store.is_loaded(&key) {
+            continue;
+        }
+        handled.insert(owner.clone());
+        if let Ok(wires) = store
+            .read(&key, |data| {
+                data.playlists
+                    .iter()
+                    .filter(|playlist| playlist.public)
+                    .map(|playlist| playlist_wire(view, playlist, &owner))
+                    .collect::<Vec<_>>()
+            })
+            .await
+        {
+            result.extend(wires);
+        }
+    }
+    for (owner, data) in store.disk_snapshots_cached().await {
+        if handled.contains(&owner) {
+            continue;
+        }
+        let Some(key) = store.key_for_username(&owner) else { continue };
+        handled.insert(owner.clone());
+        if store.is_loaded(&key) {
+            if let Ok(wires) = store
+                .read(&key, |data| {
+                    data.playlists
+                        .iter()
+                        .filter(|playlist| playlist.public)
+                        .map(|playlist| playlist_wire(view, playlist, &owner))
+                        .collect::<Vec<_>>()
+                })
+                .await
+            {
+                result.extend(wires);
+            }
+            continue;
+        }
+        for playlist in &data.playlists {
+            if playlist.public {
+                result.push(playlist_wire(view, playlist, &owner));
+            }
         }
     }
     result
@@ -227,16 +261,12 @@ pub(crate) async fn playlist_owner(state: &AppState, playlist_id: &str) -> Optio
     // The disk fallback only serves owners whose state is not loaded.
     // A loaded owner without the playlist is authoritative: its disk
     // copy can lag the in-memory state.
-    for (owner, data) in state.subsonic_users.disk_snapshots_cached().await {
-        let Some(key) = state.subsonic_users.key_for_username(&owner) else { continue };
-        if state.subsonic_users.is_loaded(&key) {
-            continue;
-        }
-        if let Some(playlist) = data.playlists.iter().find(|playlist| playlist.id == playlist_id) {
-            return Some((owner, playlist.clone()));
-        }
+    let (owner, playlist) = state.subsonic_users.disk_playlist(playlist_id).await?;
+    let key = state.subsonic_users.key_for_username(&owner)?;
+    if state.subsonic_users.is_loaded(&key) {
+        return None;
     }
-    None
+    Some((owner, playlist))
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -331,16 +361,7 @@ pub async fn get_playlists(req: SubsonicRequest) -> SubsonicResult<Value> {
     let own = own_snapshot(&req).await?;
     let mut playlists: Vec<PlaylistWire> =
         own.playlists.iter().map(|playlist| playlist_wire(&req.view, playlist, &name)).collect();
-    for (owner, data) in all_user_states(&req.state).await {
-        if owner == name {
-            continue;
-        }
-        for playlist in &data.playlists {
-            if playlist.public {
-                playlists.push(playlist_wire(&req.view, playlist, &owner));
-            }
-        }
-    }
+    playlists.extend(other_public_playlists(&req.state, &req.view, &name).await);
     // The listing await can outlive the account: when the
     // incarnation changed meanwhile, the copied own playlists
     // belong to a deleted account and the call answers not
@@ -516,16 +537,17 @@ pub async fn update_playlist(req: SubsonicRequest) -> SubsonicResult<Value> {
             let stored_removals: HashSet<usize> =
                 removals.iter().filter_map(|visible| visible_positions.get(*visible).copied()).collect();
             ensure_playlist_entries(playlist.entries.len() - stored_removals.len() + adds.len())?;
-            // One rebuild keeps hidden entries in place, where
-            // removing each position in turn would shift the tail
-            // per removal.
-            let kept: Vec<String> = playlist
-                .entries
-                .iter()
-                .enumerate()
-                .filter(|(position, _)| !stored_removals.contains(position))
-                .map(|(_, track_id)| track_id.clone())
-                .collect();
+            // One retain pass keeps hidden entries in place,
+            // where removing each position in turn would shift
+            // the tail per removal. The taken vec moves its
+            // strings instead of cloning them.
+            let mut kept = std::mem::take(&mut playlist.entries);
+            let mut position = 0_usize;
+            kept.retain(|_| {
+                let keep = !stored_removals.contains(&position);
+                position += 1;
+                keep
+            });
             playlist.entries = kept;
             if let Some(rename) = &rename {
                 playlist.name.clone_from(rename);

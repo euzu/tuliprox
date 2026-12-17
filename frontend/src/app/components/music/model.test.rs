@@ -654,12 +654,16 @@ fn one_shared_star_map_blocks_and_shows_both_surfaces() {
 
 #[test]
 fn first_page_replaces_rows_and_window_instead_of_appending() {
-    let existing = vec!["old-1".to_string(), "old-2".to_string()];
+    let existing = Rc::new(vec!["old-1".to_string(), "old-2".to_string()]);
     let page = vec!["new-1".to_string()];
-    assert_eq!(paged_rows(&existing, page.clone(), 0), page, "offset zero builds rows from the page alone");
     assert_eq!(
-        paged_rows(&existing, page.clone(), 2),
-        vec!["old-1".to_string(), "old-2".to_string(), "new-1".to_string()],
+        append_page(existing.clone(), page.clone(), 0).as_slice(),
+        page.as_slice(),
+        "offset zero builds rows from the page alone"
+    );
+    assert_eq!(
+        append_page(existing, page, 2).as_slice(),
+        ["old-1", "old-2", "new-1"],
         "later offsets append to the loaded rows"
     );
 
@@ -811,4 +815,25 @@ fn refreshed_playlist_list_gives_the_retry_the_new_revision() {
     let refreshed = vec![playlist("pl-1", 9), playlist("pl-2", 1)];
     assert_eq!(playlist_revision_in(&refreshed, "pl-1"), Some(9), "the retry binds to the refreshed revision");
     assert_eq!(playlist_revision_in(&refreshed, "pl-missing"), None);
+}
+
+#[test]
+fn append_page_replaces_at_zero_and_appends_in_place_after() {
+    let existing = Rc::new(vec!["old-1".to_string(), "old-2".to_string()]);
+    let replaced = append_page(existing.clone(), vec!["new-1".to_string()], 0);
+    assert_eq!((*replaced).as_slice(), ["new-1"], "offset zero builds rows from the page alone");
+    let appended = append_page(existing.clone(), vec!["new-1".to_string()], 2);
+    assert_eq!(appended.as_slice(), ["old-1", "old-2", "new-1"], "later offsets append the page to the loaded rows");
+    let held = Rc::new(vec!["a".to_string(), "b".to_string()]);
+    let allocation = Rc::as_ptr(&held);
+    let grown = append_page(held, vec!["c".to_string()], 2);
+    assert_eq!(Rc::as_ptr(&grown), allocation, "a sole owner appends into the same buffer without recloning rows");
+    assert_eq!(grown.as_slice(), ["a", "b", "c"]);
+}
+
+#[test]
+fn a_header_keeps_loaded_rows_only_when_the_view_revision_matches() {
+    assert!(playlist_header_keeps_rows(42, 42), "the same catalog view keeps the rows");
+    assert!(!playlist_header_keeps_rows(42, 43), "a newer catalog view shifts visible positions");
+    assert!(!playlist_header_keeps_rows(43, 42), "an older catalog view does not keep the rows either");
 }

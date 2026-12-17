@@ -1,5 +1,5 @@
 use shared::model::{MusicHomeDto, MusicPlaylistSourceDto, MusicQueueSourceDto, MusicTrackDto, SortOrder};
-use std::collections::HashMap;
+use std::{collections::HashMap, rc::Rc};
 
 /// Page size of the infinite-scroll library lists.
 pub const LIBRARY_PAGE_LIMIT: usize = 100;
@@ -362,14 +362,27 @@ impl PageWindow {
 /// The rows after one accepted page of an infinite list. Offset
 /// zero starts a new list, so its rows come from the page alone
 /// and never from whatever a previous render still held; later
-/// offsets append the page to the loaded rows.
-pub fn paged_rows<T: Clone>(existing: &[T], page: Vec<T>, offset: usize) -> Vec<T> {
+/// offsets append the page to the loaded rows. The caller hands
+/// over its held rows and releases its own reference first, so a
+/// sole owner extends the same buffer instead of recloning every
+/// loaded row per page.
+pub fn append_page<T: Clone>(existing: Rc<Vec<T>>, page: Vec<T>, offset: usize) -> Rc<Vec<T>> {
     if offset == 0 {
-        return page;
+        return Rc::new(page);
     }
-    let mut next = existing.to_vec();
-    next.extend(page);
+    let mut next = existing;
+    Rc::make_mut(&mut next).extend(page);
     next
+}
+
+/// Whether a header-only ops answer may keep the loaded rows:
+/// only when its catalog view is the view the rows were read
+/// against. A rename or visibility change can return a newer
+/// view because the server checks the view only for positional
+/// edits; keeping the rows then would bind them to a view they
+/// never came from.
+pub fn playlist_header_keeps_rows(held_view_revision: i64, header_view_revision: i64) -> bool {
+    held_view_revision == header_view_revision
 }
 
 /// How one fetched playlist page joins the rows already held.

@@ -53,6 +53,34 @@ pub fn visible_range(
     (start, end.max(start))
 }
 
+/// The stable key of one queue row: its server entry id, or
+/// its temporary local key until the creating edit lands.
+fn queued_row_key(row: &QueuedTrack) -> String {
+    if row.entry_id > 0 {
+        format!("e{}", row.entry_id)
+    } else {
+        format!("t{}", row.local_key)
+    }
+}
+
+/// The scroll top that keeps an anchored row at its pixel
+/// offset after the loaded window slides. `None` keeps the
+/// current scroll: the window start did not move, the pitch is
+/// unknown, or the anchor row left the new window.
+pub fn window_shift_scroll_top(
+    previous_offset: usize,
+    new_offset: usize,
+    row_pitch: f64,
+    anchor_index_in_new: Option<usize>,
+    anchor_pixel_offset: f64,
+) -> Option<f64> {
+    if previous_offset == new_offset || !row_pitch.is_finite() || row_pitch <= 0.0 {
+        return None;
+    }
+    let offset = if anchor_pixel_offset.is_finite() && anchor_pixel_offset > 0.0 { anchor_pixel_offset } else { 0.0 };
+    anchor_index_in_new.map(|index| index as f64 * row_pitch + offset)
+}
+
 #[derive(Properties)]
 pub struct QueueListProps {
     pub engine: Rc<MusicPlayerEngine>,
@@ -92,7 +120,53 @@ pub fn QueueList(props: &QueueListProps) -> Html {
     let viewport_height = use_state(|| DEFAULT_VIEWPORT_HEIGHT);
     let row_pitch = use_state(|| ROW_PITCH_ESTIMATE);
     let list_ref = use_node_ref();
+    let scroll_ref = use_node_ref();
+    // The row holding the viewport top in the current window,
+    // with its pixel offset: the anchor a sliding window keeps
+    // in place. Declared before the recording effect below so
+    // a slide adjusts from the previous window's anchor.
+    let anchor = use_mut_ref(|| (0usize, None::<String>, 0.0f64));
     let (visible_start, visible_end) = visible_range(*scroll_top, *viewport_height, *row_pitch, len, ROW_OVERSCAN);
+    {
+        let anchor = anchor.clone();
+        let rows_now = props.rows.clone();
+        let scroll_top_handle = scroll_top.clone();
+        let row_pitch_handle = row_pitch.clone();
+        let scroll_ref = scroll_ref.clone();
+        let new_offset = props.queue_offset;
+        use_effect_with(new_offset, move |current_offset| {
+            let (previous_offset, anchor_key, pixel_offset) = anchor.borrow().clone();
+            let found = anchor_key.and_then(|key| rows_now.iter().position(|row| queued_row_key(row) == key));
+            if let Some(new_top) =
+                window_shift_scroll_top(previous_offset, *current_offset, *row_pitch_handle, found, pixel_offset)
+            {
+                scroll_top_handle.set(new_top);
+                if let Some(element) = scroll_ref.cast::<HtmlElement>() {
+                    element.set_scroll_top(new_top as i32);
+                }
+            }
+            || ()
+        });
+    }
+    {
+        let anchor = anchor.clone();
+        let rows_now = props.rows.clone();
+        let scroll_top_handle = scroll_top.clone();
+        let row_pitch_handle = row_pitch.clone();
+        let recorded_offset = props.queue_offset;
+        use_effect_with((visible_start, len), move |_| {
+            let pitch = *row_pitch_handle;
+            let top = *scroll_top_handle;
+            let (key, pixel_offset) = if len == 0 || !pitch.is_finite() || pitch <= 0.0 {
+                (None, 0.0)
+            } else {
+                let first = ((top / pitch).floor() as usize).min(len - 1);
+                (rows_now.get(first).map(queued_row_key), (top - first as f64 * pitch).max(0.0))
+            };
+            *anchor.borrow_mut() = (recorded_offset, key, pixel_offset);
+            || ()
+        });
+    }
     {
         let list_ref = list_ref.clone();
         let row_pitch = row_pitch.clone();
@@ -154,7 +228,7 @@ pub fn QueueList(props: &QueueListProps) -> Html {
         (len - visible_end) as f64 * *row_pitch
     );
     html! {
-        <div class={classes!("tp__music-queue-list", props.class.clone())} onscroll={on_scroll}>
+        <div ref={scroll_ref.clone()} class={classes!("tp__music-queue-list", props.class.clone())} onscroll={on_scroll}>
             <div class="tp__music-queue-list__header">
                 <span class="tp__music-queue-list__title">{ title }</span>
                 if props.show_clear {
@@ -172,11 +246,7 @@ pub fn QueueList(props: &QueueListProps) -> Html {
                 { for visible_rows.iter().enumerate().map(|(offset, row)| {
                     let index = visible_start + offset;
                     let track = &row.track;
-                    let row_key = if row.entry_id > 0 {
-                        format!("e{}", row.entry_id)
-                    } else {
-                        format!("t{}", row.local_key)
-                    };
+                    let row_key = queued_row_key(row);
                     let engine = engine.clone();
                     let drag_index = drag_index.clone();
                     let drag_over = drag_over.clone();
@@ -291,5 +361,23 @@ mod tests {
         assert_eq!(visible_range(0.0, 400.0, 0.0, 7, 5), (0, 7), "an unknown pitch renders everything");
         assert_eq!(visible_range(-50.0, 400.0, 40.0, 100, 5), (0, 15), "a negative scroll reads as the top");
         assert_eq!(visible_range(f64::NAN, 400.0, 40.0, 100, 5), (0, 15));
+    }
+
+    #[test]
+    fn a_sliding_window_keeps_the_anchor_row_at_the_same_offset() {
+        assert_eq!(
+            window_shift_scroll_top(0, 0, 40.0, Some(5), 12.0),
+            None,
+            "an append that keeps the start never moves"
+        );
+        assert_eq!(
+            window_shift_scroll_top(0, 100, 40.0, Some(5), 12.0),
+            Some(212.0),
+            "the anchor row keeps its pixel offset in the new window"
+        );
+        assert_eq!(window_shift_scroll_top(100, 0, 40.0, Some(105), 0.0), Some(4200.0), "sliding up anchors too");
+        assert_eq!(window_shift_scroll_top(0, 100, 40.0, None, 12.0), None, "a dropped anchor leaves the scroll alone");
+        assert_eq!(window_shift_scroll_top(0, 100, 0.0, Some(5), 12.0), None, "an unknown pitch never moves");
+        assert_eq!(window_shift_scroll_top(0, 100, f64::NAN, Some(5), 12.0), None);
     }
 }

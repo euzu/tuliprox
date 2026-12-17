@@ -3054,8 +3054,7 @@ async fn get_playlists_fails_when_the_account_is_deleted_mid_call() {
     let auth_user =
         super::auth::authenticate(&state, &params, "127.0.0.1", &config, super::auth::AuthKind::Authenticated)
             .expect("alice authenticates");
-    // A test hold parks every `aaa` load at the gate. One poll of
-    // the load parks on every scheduler, as in the disk-pass test.
+    // A test hold parks the other-owner read at the gate.
     state.subsonic_users.seed_accounts_for_test(&[
         ("aaa", Some("aaa-id")),
         ("alice", Some("alice-id")),
@@ -3067,15 +3066,12 @@ async fn get_playlists_fails_when_the_account_is_deleted_mid_call() {
         ("grace", Some("grace-id")),
         ("mallory", Some("mallory-id")),
     ]);
-    let hold = state.subsonic_users.arm_test_hold("music:aaa-id", crate::api::model::TestGatePoint::Load);
+    // Bob loads now, so the handler parks on his read, after
+    // the own playlists copy and before the epoch recheck.
+    state.subsonic_users.snapshot("music:bob-id").await.expect("bob load");
+    let hold = state.subsonic_users.arm_test_hold("music:bob-id", crate::api::model::TestGatePoint::BeforeDataLock);
     let waker = std::task::Waker::noop();
     let mut cx = Context::from_waker(waker);
-    {
-        let mut pending = std::pin::pin!(state.subsonic_users.snapshot("music:aaa-id"));
-        let polled = pending.as_mut().poll(&mut cx);
-        assert!(matches!(polled, Poll::Pending), "aaa load parks at the gate, got {polled:?}");
-        assert_eq!(hold.entered_count(), 1, "the pre-create poll reached the gate");
-    }
     let index = state.music_index.load();
     let view = crate::api::model::MusicView::build(
         Arc::clone(&index),
@@ -3093,27 +3089,30 @@ async fn get_playlists_fails_when_the_account_is_deleted_mid_call() {
         method: Method::GET,
     };
     let mut pending = std::pin::pin!(super::user::get_playlists(request));
-    // Drive the handler until its `aaa` load parks at the gate: by
-    // then it copied the own playlists already. Parked polls can
-    // also complete fast paths, so only the gate count proves the
-    // park point.
-    for _ in 0..1000 {
-        if hold.entered_count() >= 2 {
-            break;
-        }
-        let _ = pending.as_mut().poll(&mut cx);
-        tokio::time::sleep(std::time::Duration::from_millis(2)).await;
-    }
-    assert_eq!(hold.entered_count(), 2, "the handler reached the gate after the own-state read");
-    recreate_alice(&state);
-    hold.release();
+    // Drive the handler until the other-owner read parks at
+    // the gate: by then it copied the own playlists already.
     let mut completed = None;
     for _ in 0..1000 {
+        if hold.entered_count() >= 1 {
+            break;
+        }
         if let Poll::Ready(result) = pending.as_mut().poll(&mut cx) {
             completed = Some(result);
             break;
         }
         tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+    }
+    assert_eq!(hold.entered_count(), 1, "the handler reached the gate after the own-state read");
+    recreate_alice(&state);
+    hold.release();
+    if completed.is_none() {
+        for _ in 0..1000 {
+            if let Poll::Ready(result) = pending.as_mut().poll(&mut cx) {
+                completed = Some(result);
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        }
     }
     let err = completed.expect("handler completes").expect_err("a mid-call deletion must not answer ok");
     assert_eq!(err.code, 50, "a mid-call deletion answers not authorized");
@@ -3193,18 +3192,11 @@ async fn get_playlists_disk_pass_skips_owner_loaded_mid_call() {
         ("grace", Some("grace-id")),
         ("mallory", Some("mallory-id")),
     ]);
-    let hold = state.subsonic_users.arm_test_hold("music:aaa-id", crate::api::model::TestGatePoint::Load);
-    // Pre-create an unloaded entry so the handler parks on its load
-    // after it captured the username list. Bob and carol have no
-    // entry yet, so the captured list cannot cover them later.
+    // The handler parks on its first load (the own state) at
+    // this gate, before it reads any other owner's playlists.
+    let hold = state.subsonic_users.arm_test_hold("music:alice-id", crate::api::model::TestGatePoint::Load);
     let waker = std::task::Waker::noop();
     let mut cx = std::task::Context::from_waker(waker);
-    {
-        let mut pending = std::pin::pin!(state.subsonic_users.snapshot("music:aaa-id"));
-        let polled = pending.as_mut().poll(&mut cx);
-        assert!(matches!(polled, std::task::Poll::Pending), "aaa load parks at the gate, got {polled:?}");
-        assert_eq!(hold.entered_count(), 1, "the pre-create poll reached the gate");
-    }
     let config = state.app_config.config.load().subsonic.clone().expect("subsonic config");
     let query = format!("u=alice&t={}&s={SALT}&v=1.16.1&c=tester", token("musicpass", SALT));
     let params = super::params::SubsonicParams::from_query_and_body(Some(&query), None);
@@ -3228,21 +3220,21 @@ async fn get_playlists_disk_pass_skips_owner_loaded_mid_call() {
         method: Method::GET,
     };
     let mut pending = std::pin::pin!(super::user::get_playlists(request));
-    // Drive the handler until its `aaa` load parks at the gate. The
-    // gate sits behind the username capture, so reaching it proves
-    // the capture already happened, on every scheduler.
+    // Drive the handler until its own load parks at the gate.
+    // Reaching it proves the handler started its state reads, on
+    // every scheduler.
     for _ in 0..1000 {
-        if hold.entered_count() >= 2 {
+        if hold.entered_count() >= 1 {
             break;
         }
         let _ = pending.as_mut().poll(&mut cx);
         tokio::time::sleep(std::time::Duration::from_millis(2)).await;
     }
-    assert_eq!(hold.entered_count(), 2, "the handler reached the gate after capturing the usernames");
+    assert_eq!(hold.entered_count(), 1, "the handler parked on its own load");
     // Bob loads and marks the playlist private while the handler
-    // is parked. His entry misses the captured username list, so
-    // only the use-time filter can drop his stale disk copy. The
-    // disk copy stays public while the flush is debounced.
+    // is parked. Only the use-time loaded check can drop his
+    // stale disk copy. The disk copy stays public while the
+    // flush is debounced.
     state
         .subsonic_users
         .update("music:bob-id", |data| {

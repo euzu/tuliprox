@@ -466,13 +466,13 @@ number answers 400, a larger limit clamps to 500) and answer `{ "items": [...], 
 | :--- | :--- | :--- |
 | `GET /api/v1/me/music/home` | Quick picks, listen again, forgotten favourites, recently added, top genres in one call | - |
 | `GET /api/v1/me/music/albums` | Albums of the target | `name` (default), `artist`, `year`, `recent`, `frequent`, `random` |
-| `GET /api/v1/me/music/albums/{id}` | Album with its visible tracks | - |
+| `GET /api/v1/me/music/albums/{id}` | Album with one `offset`/`limit` page of its visible tracks plus `tracks_total` | - |
 | `GET /api/v1/me/music/artists` | Top-level artists of the target | - |
-| `GET /api/v1/me/music/artists/{id}` | Artist with its albums and top tracks from the user's plays | - |
+| `GET /api/v1/me/music/artists/{id}` | Artist with one page of its albums (`albums_offset`/`albums_limit`, default limit 500) and one page of its top tracks from the user's plays (`offset`/`limit`), plus `albums_total` and `top_tracks_total`. Top tracks count every visible track that credits the artist, guest credits included, most played first | - |
 | `GET /api/v1/me/music/songs` | Tracks of the target | `title` (default), `artist`, `recent` |
 | `GET /api/v1/me/music/genres` | Genres with counts from visible tracks and albums | - |
 | `GET /api/v1/me/music/genres/{name}` | Genre with one page of its albums and songs | - |
-| `GET /api/v1/me/music/playlists` | Own playlists plus public playlists of other users | - |
+| `GET /api/v1/me/music/playlists` | Own playlists plus public playlists of other users; `own=true` lists only the caller's own playlists (names, counts and revisions for pickers) and answers 400 `invalid_own` for any other `own` value | - |
 | `GET /api/v1/me/music/playlists/{id}` | Playlist header fields plus `total` and one `items` page of its visible tracks, like the list envelope; `offset`/`limit` page the items (without a `limit` the default page of 50 tracks answers) | - |
 | `GET /api/v1/me/music/search?q=` | Songs, albums and artists per section, each section one page | - |
 | `GET /api/v1/me/music/lyrics/{track_id}` | Synced lines when a timed `.lrc` sidecar exists, else plain lines | - |
@@ -556,13 +556,15 @@ Playlists; album, artist, genre and playlist detail pages open inside the tab wi
   duration, plays, star). A double-click plays the clicked song and queues the songs that follow it in the
   current sort order, fetched across pages up to 500 songs; the title and artist sorts run on the server.
 * **Genres** lists genre cards with song and album counts. A genre page shows its albums and its songs.
-* **Playlists** lists your own playlists and the public playlists of other users, with new-playlist and
-  import-from-Spotify actions (see Spotify import above). A playlist page shows a cover mosaic of the first
+* **Playlists** lists your own playlists and the public playlists of other users, loading in pages as you
+  scroll, with new-playlist and import-from-Spotify actions (see Spotify import above). A playlist page shows a cover mosaic of the first
   four covers, the owner, track count and duration, Play and Shuffle, and the track table. The owner can rename
   the playlist, toggle its public flag, delete it (with a confirmation), remove tracks from the row menu, and
   re-import a playlist that carries a Spotify source link. Tracks load in pages; a page whose playlist revision
   or catalog `view_revision` differs from the loaded rows restarts paging from offset zero instead of appending,
-  and a successful track removal applies the ops header locally without reloading the loaded pages.
+  and a successful track removal applies the ops header locally without reloading the loaded pages. A rename
+  or visibility change whose answer carries a newer catalog `view_revision` reloads the loaded tracks instead,
+  so a later removal never binds to rows of a view they were not read against.
 
 Every track row and tile has the same action menu: Play, Play next, Add to queue, Add to playlist (your
 playlists or a new one), Star or Unstar, Go to album and Go to artist. Album and artist cards carry the matching
@@ -571,8 +573,9 @@ roll back with a toast when the server write fails. The star column, the row men
 heroes of one page share one star state: a write started in one place blocks the others until it settles, a
 confirmed star shows as Unstar everywhere, and fresh page data replaces a confirmed value another client has
 since changed. Album pages add Play, Shuffle and Star over the whole album
-with tracks grouped by disc on multi-disc albums; artist pages add Play and Shuffle over the top tracks (from
-your play counts, up to ten) above the albums grid. Search debounces input by 250 ms, drops stale answers, shows
+with tracks grouped by disc on multi-disc albums, and its tracks load in pages as you scroll; artist pages
+add Play and Shuffle over the top tracks (from your play counts) above the albums grid, and both lists load
+in pages as you scroll. Search debounces input by 250 ms, drops stale answers, shows
 Songs, Albums and Artists sections, and plays the first song hit on Enter. Covers are lazy loaded in fixed square
 boxes at sizes 128 (rows and tiles), 300 (cards) and 600 (detail heroes), so grids do not shift while loading.
 
@@ -593,7 +596,8 @@ row, or clear everything after the current track; focus a row and press Alt+Arro
 by keyboard. The player bar queue panel is the same list. Scrolling the list loads the next page of the queue
 and keeps browsed rows loaded beside the playback window around the current track; the browse range slides
 with the viewport (three pages) instead of widening without bound, and the list renders only the rows under
-the viewport plus a small overscan. Clear Upcoming is enabled
+the viewport plus a small overscan. When the loaded window slides, the row at the top of the viewport stays
+in place instead of the list jumping forward. Clear Upcoming is enabled
 whenever tracks follow the current one on the server, and a drag to the first loaded row does nothing while
 unloaded entries sit before it. **Info** lists format, bitrate, duration, year, genre
 and play count. The browser back button leaves detail pages: opening one pushes a history entry and backing out
@@ -662,8 +666,8 @@ fences) as the Subsonic handlers, so both APIs always show the same stars, ratin
 | `DELETE /api/v1/me/music/playlists/{id}` | Answers 204; owner only |
 | `GET /api/v1/me/music/queue` | One page `{ "revision", "total", "current_entry_id"?, "current_index"?, "position_ms", "position_version", "offset", "limit", "entries": [{ "entry_id", "track" }] }`; `offset` and `limit` (default 100, maximum 500) page the visible entries, `around=current` returns the page holding the current entry; CBOR on `Accept: application/cbor` |
 | `PUT /api/v1/me/music/queue/position` | `{ "revision", "entry_id", "position_ms", "position_version" }`; answers the same fields back with the bumped `position_version`. A stale revision or an unknown entry answers `409 { "error": "queue_superseded" }`, a stale position version answers `409 { "error": "position_superseded" }` |
-| `POST /api/v1/me/music/queue/ops` | `{ "revision"?, "ops": [...] }`; atomic edits, see below. Answers `{ "revision", "position_version", "created_entry_ids" }` |
-| `POST /api/v1/me/music/now-playing/{id}` | `{ "time_ms"?, "playback_id"? }`; notes now playing without counting a play and answers `{ "playback_id" }`: the submitted attempt of this play start, minted by the server when none was sent |
+| `POST /api/v1/me/music/queue/ops` | `{ "revision"?, "position_version"?, "ops": [...] }`; atomic edits, see below. Batches writing the current entry or position must send the current `position_version`. Answers `{ "revision", "position_version", "created_entry_ids" }` |
+| `POST /api/v1/me/music/now-playing/{id}` | `{ "time_ms"?, "playback_id"? }`; notes now playing without counting a play and answers `{ "playback_id" }`: the submitted attempt of this play start, minted by the server when none was sent. The server also mints an id when the submitted one is empty (after trimming) or longer than 128 characters, so always scrobble with the returned `playback_id`: scrobbling with the original overlong id finds no registered attempt and the report is dropped (`{}`). When the per-user report budget (60 reports per minute) is exhausted, this route answers 200 `{}` and registers no attempt, so the client holds no `playback_id` for that play start and must handle the empty answer before submitting a scrobble |
 | `POST /api/v1/me/music/scrobble/{id}` | `{ "time_ms"?, "playback_id"? }`; counts the play, records the history and forwards to external scrobblers. A submission counts only with live evidence of the same user for the track (inside its duration plus one minute of slack), bound to the named playback attempt when one is sent, so two tabs keep separate evidence; at most 60 Web play reports per user per minute are admitted. A dropped report answers `{}` and counts and forwards nothing |
 
 The queue is shared with the Subsonic play queue, so other clients resume the same queue. Every entry carries
@@ -674,7 +678,11 @@ Subsonic play-queue save (`savePlayQueue`/`savePlayQueueByIndex`), because that 
 and position too; queue pages and ops answers return its current value. A position write lands only while its `revision`
 and `position_version` still match and its entry still exists, so a delayed older seek inside one revision
 answers `409 { "error": "position_superseded" }` and stores nothing, while a stale revision or unknown entry
-answers `409 { "error": "queue_superseded" }`.
+answers `409 { "error": "queue_superseded" }`. The ops batch binds the same way whenever it writes the current
+entry or the position (`set_current`, `play`, `play_source`, `clear`, or an edit removing the current entry):
+it must send the current `position_version`, a missing or stale one answers `409 { "error": "position_superseded" }`
+with nothing stored, and an accepted batch grows the version it returns. Content-only batches need no
+`position_version` and leave it unchanged.
 
 Queue edits go through `POST /api/v1/me/music/queue/ops` as one atomic batch: either every edit applies or none
 does. The edits are `append` (`track_ids`), `insert_after` (`entry_id` or `null` for the front, `track_ids`),
@@ -718,7 +726,11 @@ edit (this route, Subsonic playlist writes and re-imports alike); a batch may se
 and a mismatch answers `409 { "error": "playlist_superseded" }` with nothing applied, so a stale tab reloads
 instead of removing the wrong track. Positional edits (`remove_at`, `move`) also bind the catalog
 `view_revision` every playlist header carries: a catalog change shifts visible positions without changing
-the playlist revision, so sending a stale `view_revision` answers the same 409 with nothing applied.
+the playlist revision, so sending a stale `view_revision` answers the same 409 with nothing applied. The
+server checks `view_revision` only when the client sends it, so clients must send both the read `revision`
+and the read `view_revision` on every positional batch: omitting `view_revision` leaves the positions
+unprotected, and a catalog change that hides an earlier track then lets `remove_at` position 0 remove the
+next visible track instead.
 Duplicate occurrences of one track stay independently editable by
 position while the revision matches. An `append_source` whose visible tracks would pass the 10000-entry
 limit answers `400 { "error": "limit" }` instead of truncating. A position outside the visible entries answers

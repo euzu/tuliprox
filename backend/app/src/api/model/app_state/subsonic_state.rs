@@ -135,7 +135,7 @@ pub struct QueueEntryData {
 /// and Subsonic saves) and anchors the position writes, which
 /// never bump it. Both counters sit at the end of the stored
 /// meta record.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Eq, Serialize, Deserialize)]
 pub struct QueueData {
     #[serde(default)]
     pub entries: Vec<QueueEntryData>,
@@ -158,6 +158,28 @@ pub struct QueueData {
     /// revision never overwrites a newer position.
     #[serde(default)]
     pub position_version: u64,
+    /// Order keys the mutating methods changed or created since
+    /// the last `replace_queue` consumed them. Memory only, and
+    /// equality ignores both tracking sets.
+    #[serde(skip)]
+    pub(crate) dirty_orders: std::collections::BTreeSet<u64>,
+    /// Order keys the mutating methods removed since the last
+    /// `replace_queue` consumed them. Memory only.
+    #[serde(skip)]
+    pub(crate) removed_orders: std::collections::BTreeSet<u64>,
+}
+
+impl PartialEq for QueueData {
+    fn eq(&self, other: &Self) -> bool {
+        self.entries == other.entries
+            && self.current_entry_id == other.current_entry_id
+            && self.position_ms == other.position_ms
+            && self.changed_ms == other.changed_ms
+            && self.changed_by == other.changed_by
+            && self.next_entry_id == other.next_entry_id
+            && self.revision == other.revision
+            && self.position_version == other.position_version
+    }
 }
 
 /// The orders for `count` entries inserted at `at`, spaced
@@ -241,12 +263,40 @@ impl QueueData {
         id
     }
 
+    /// Tracks one order key whose entry record appeared or
+    /// changed, for the next `replace_queue`.
+    fn record_dirty_order(&mut self, order: u64) {
+        self.removed_orders.remove(&order);
+        self.dirty_orders.insert(order);
+    }
+
+    /// Tracks one order key whose entry record vanished, for
+    /// the next `replace_queue`.
+    fn record_removed_order(&mut self, order: u64) {
+        self.dirty_orders.remove(&order);
+        self.removed_orders.insert(order);
+    }
+
+    /// Tracks an entry moving from one order key to another.
+    fn record_order_change(&mut self, old: u64, new: u64) {
+        if old != new {
+            self.record_removed_order(old);
+        }
+        self.record_dirty_order(new);
+    }
+
     /// Respacing every order key in queue order. Only an insert
     /// that finds no gap left calls this, so the batch writes
     /// every entry once and later inserts have room again.
     fn renumber(&mut self) {
+        let mut changes: Vec<(u64, u64)> = Vec::with_capacity(self.entries.len());
         for (index, entry) in self.entries.iter_mut().enumerate() {
-            entry.order = QUEUE_ORDER_STEP.saturating_mul(u64::try_from(index + 1).unwrap_or(u64::MAX));
+            let order = QUEUE_ORDER_STEP.saturating_mul(u64::try_from(index + 1).unwrap_or(u64::MAX));
+            changes.push((entry.order, order));
+            entry.order = order;
+        }
+        for (old, new) in changes {
+            self.record_order_change(old, new);
         }
     }
 
@@ -265,6 +315,7 @@ impl QueueData {
             Some(orders) => {
                 for (entry, order) in fresh.iter_mut().zip(orders) {
                     entry.order = order;
+                    self.record_dirty_order(order);
                 }
                 false
             }
@@ -304,7 +355,9 @@ impl QueueData {
         };
         if let Some(mut orders) = orders_for_insert(&self.entries, at, 1) {
             let mut entry = entry;
-            entry.order = orders.remove(0);
+            let new_order = orders.remove(0);
+            self.record_order_change(entry.order, new_order);
+            entry.order = new_order;
             self.entries.insert(at, entry);
         } else {
             self.entries.insert(at, entry);
@@ -342,6 +395,11 @@ impl QueueData {
                 }
             }
         }
+        let removed_orders: Vec<u64> =
+            self.entries.iter().filter(|entry| wanted.contains(&entry.entry_id)).map(|entry| entry.order).collect();
+        for order in removed_orders {
+            self.record_removed_order(order);
+        }
         self.entries.retain(|entry| !wanted.contains(&entry.entry_id));
         if removed_current {
             self.current_entry_id = fallback;
@@ -358,6 +416,10 @@ impl QueueData {
         let removed_current =
             self.current_entry_id.is_some_and(|current| self.entry_index(current).is_some_and(|index| index > at));
         let removed = self.entries.len() - at - 1;
+        let removed_orders: Vec<u64> = self.entries[at + 1..].iter().map(|entry| entry.order).collect();
+        for order in removed_orders {
+            self.record_removed_order(order);
+        }
         self.entries.truncate(at + 1);
         if removed_current {
             self.current_entry_id = Some(entry_id);
@@ -390,12 +452,14 @@ impl QueueData {
         let base = if start == 0 { 0 } else { self.entries[start - 1].order };
         let mut previous = base;
         let mut fits = true;
+        let mut changes: Vec<(u64, u64)> = Vec::new();
         for (index, entry) in self.entries.iter_mut().skip(start).enumerate() {
             let offset = QUEUE_ORDER_STEP
                 .checked_mul(u64::try_from(index + 1).unwrap_or(u64::MAX))
                 .and_then(|step| base.checked_add(step));
             match offset {
                 Some(order) if order > previous => {
+                    changes.push((entry.order, order));
                     entry.order = order;
                     previous = order;
                 }
@@ -405,6 +469,9 @@ impl QueueData {
                 }
             }
         }
+        for (old, new) in changes {
+            self.record_order_change(old, new);
+        }
         if !fits {
             self.renumber();
         }
@@ -412,6 +479,10 @@ impl QueueData {
 
     /// Drops every entry and the current slot.
     pub fn clear_entries(&mut self) {
+        let removed_orders: Vec<u64> = self.entries.iter().map(|entry| entry.order).collect();
+        for order in removed_orders {
+            self.record_removed_order(order);
+        }
         self.entries.clear();
         self.current_entry_id = None;
         self.position_ms = 0;
@@ -717,24 +788,77 @@ impl UserStateData {
     }
 
     /// Replaces the play queue and tracks every entry record
-    /// whose order key appeared, vanished or changed value.
+    /// whose order key appeared, vanished or changed value. A
+    /// queue built through the mutating methods carries the
+    /// order keys it touched, so only those keys resolve here;
+    /// a directly built queue falls back to a two-pointer diff
+    /// over the sorted entry slices by reference.
     pub fn replace_queue(&mut self, queue: QueueData) {
-        let old: BTreeMap<u64, (u64, String)> = self
-            .play_queue
-            .entries
-            .iter()
-            .map(|entry| (entry.order, (entry.entry_id, entry.track_id.clone())))
-            .collect();
-        let new: BTreeMap<u64, (u64, String)> =
-            queue.entries.iter().map(|entry| (entry.order, (entry.entry_id, entry.track_id.clone()))).collect();
-        let changed: Vec<u64> =
-            new.iter().filter(|(order, value)| old.get(*order) != Some(*value)).map(|(order, _)| *order).collect();
-        let vanished: Vec<u64> = old.keys().filter(|order| !new.contains_key(*order)).copied().collect();
-        for order in changed {
-            self.mark_dirty(queue_entry_key(order));
-        }
-        for order in vanished {
-            self.mark_removed(queue_entry_key(order));
+        let mut queue = queue;
+        let dirty_orders = std::mem::take(&mut queue.dirty_orders);
+        let removed_orders = std::mem::take(&mut queue.removed_orders);
+        if dirty_orders.is_empty() && removed_orders.is_empty() {
+            let mut changed: Vec<u64> = Vec::new();
+            let mut vanished: Vec<u64> = Vec::new();
+            {
+                let old = &self.play_queue.entries;
+                let mut new_index = 0;
+                let mut old_index = 0;
+                while old_index < old.len() || new_index < queue.entries.len() {
+                    enum Step {
+                        Both,
+                        OldOnly,
+                        NewOnly,
+                    }
+                    let step = match (old.get(old_index), queue.entries.get(new_index)) {
+                        (Some(old_entry), Some(new_entry)) => match old_entry.order.cmp(&new_entry.order) {
+                            std::cmp::Ordering::Equal => Step::Both,
+                            std::cmp::Ordering::Less => Step::OldOnly,
+                            std::cmp::Ordering::Greater => Step::NewOnly,
+                        },
+                        (Some(_), None) => Step::OldOnly,
+                        (None, Some(_)) => Step::NewOnly,
+                        (None, None) => break,
+                    };
+                    match step {
+                        Step::Both => {
+                            let old_entry = &old[old_index];
+                            let new_entry = &queue.entries[new_index];
+                            if old_entry.entry_id != new_entry.entry_id || old_entry.track_id != new_entry.track_id {
+                                changed.push(new_entry.order);
+                            }
+                            old_index += 1;
+                            new_index += 1;
+                        }
+                        Step::OldOnly => {
+                            vanished.push(old[old_index].order);
+                            old_index += 1;
+                        }
+                        Step::NewOnly => {
+                            changed.push(queue.entries[new_index].order);
+                            new_index += 1;
+                        }
+                    }
+                }
+            }
+            for order in changed {
+                self.mark_dirty(queue_entry_key(order));
+            }
+            for order in vanished {
+                self.mark_removed(queue_entry_key(order));
+            }
+        } else {
+            for order in removed_orders.iter().chain(dirty_orders.iter()) {
+                let present = {
+                    let at = queue.entries.partition_point(|entry| entry.order < *order);
+                    queue.entries.get(at).is_some_and(|entry| entry.order == *order)
+                };
+                if present {
+                    self.mark_dirty(queue_entry_key(*order));
+                } else {
+                    self.mark_removed(queue_entry_key(*order));
+                }
+            }
         }
         self.play_queue = queue;
     }
@@ -1251,7 +1375,6 @@ impl UserEntry {
         let version = data.version;
         let dirty = std::mem::take(&mut data.dirty_records);
         let removed = std::mem::take(&mut data.removed_records);
-        let queue_records = queue_records_index(&data, &dirty);
         let recent_records = recent_records_index(&data, &dirty);
         let mut upserts = Vec::new();
         let mut deletes = Vec::new();
@@ -1259,7 +1382,7 @@ impl UserEntry {
             deletes.push(key.clone());
         }
         for key in &dirty {
-            match record_value(&data, key, username, queue_records.as_ref(), recent_records.as_ref()) {
+            match record_value(&data, key, username, recent_records.as_ref()) {
                 Some(record) => upserts.push((key.clone(), record)),
                 None => deletes.push(key.clone()),
             }
@@ -1284,7 +1407,11 @@ struct FlushSnapshot {
 
 /// One parsed disk file kept for reuse while its mtime and length
 /// stay unchanged.
-type DiskListingCache = Mutex<Option<(tokio::time::Instant, Arc<Vec<(String, UserStateData)>>)>>;
+type DiskListingCache = Mutex<Option<(tokio::time::Instant, Arc<Vec<(String, Arc<UserStateData>)>>)>>;
+
+/// One injected disk listing in tests.
+#[cfg(test)]
+type TestDiskListing = Mutex<Option<Vec<(String, Arc<UserStateData>)>>>;
 
 /// Header fields of one playlist without its entries, for list
 /// paging that must not clone whole user states.
@@ -1318,7 +1445,7 @@ impl PlaylistHeaderInfo {
 struct CachedDiskSnapshot {
     modified: SystemTime,
     len: u64,
-    data: UserStateData,
+    data: Arc<UserStateData>,
 }
 
 /// One unloaded state database found by a disk listing pass,
@@ -1425,7 +1552,7 @@ pub struct SubsonicUserState {
     #[cfg(test)]
     test_load_hold: Mutex<Option<Arc<TestLoadHold>>>,
     #[cfg(test)]
-    test_disk_listing: Mutex<Option<Vec<(String, UserStateData)>>>,
+    test_disk_listing: TestDiskListing,
 }
 
 impl SubsonicUserState {
@@ -2211,7 +2338,7 @@ impl SubsonicUserState {
             }
             let username = self.username_for_key(key).ok_or(UserStateError::Retired)?;
             let snapshot = entry.capture(&username);
-            match persist_snapshot(&self.storage_dir, &entry, key, &username, &snapshot).await? {
+            match persist_snapshot(&self.storage_dir, &entry, key, &username, snapshot).await? {
                 PersistOutcome::Written { .. } | PersistOutcome::AlreadyPersisted => return Ok(()),
                 PersistOutcome::Retired => return Err(UserStateError::Retired),
                 PersistOutcome::Stale => {}
@@ -2265,7 +2392,7 @@ impl SubsonicUserState {
             }
             let _capture_guard = entry.capture_lock.lock().await;
             let snapshot = entry.capture(&username);
-            if let Err(err) = persist_snapshot(&storage_dir, &entry, &key, &username, &snapshot).await {
+            if let Err(err) = persist_snapshot(&storage_dir, &entry, &key, &username, snapshot).await {
                 log::warn!("Subsonic user state flush for {username} failed: {err}");
             }
         });
@@ -2343,17 +2470,27 @@ impl SubsonicUserState {
         duration_secs: Option<u32>,
         now_ms: i64,
     ) -> String {
-        let wanted =
-            playback_id.map(str::trim).filter(|id| !id.is_empty() && id.chars().count() <= MAX_PLAYBACK_ID_CHARS);
-        let playback_id = match wanted {
-            Some(id) => id.to_string(),
-            None => format!("web-{}", self.next_now_playing_report()),
-        };
+        let wanted = playback_id
+            .map(str::trim)
+            .filter(|id| !id.is_empty() && id.chars().count() <= MAX_PLAYBACK_ID_CHARS)
+            .map(str::to_string);
         let after_ms = i64::from(duration_secs.unwrap_or(0)).saturating_add(60).saturating_mul(1000);
         let expires_at_ms = now_ms.saturating_add(after_ms);
         let mut attempts = lock(&self.web_playbacks);
         let owned = attempts.entry(key.to_string()).or_default();
         owned.retain(|attempt| attempt.expires_at_ms > now_ms);
+        // A minted id must not collide with a live client id: the
+        // sequence does not know ids clients picked freely, so
+        // pick under the lock and skip every live attempt.
+        let playback_id = match wanted {
+            Some(id) => id,
+            None => loop {
+                let candidate = format!("web-{}", self.next_now_playing_report());
+                if !owned.iter().any(|attempt| attempt.playback_id == candidate) {
+                    break candidate;
+                }
+            },
+        };
         let started_ms =
             match owned.iter().find(|attempt| attempt.playback_id == playback_id && attempt.track_id == track_id) {
                 Some(existing) => existing.started_ms,
@@ -2441,7 +2578,7 @@ impl SubsonicUserState {
     /// Users already loaded in memory skip the disk pass, and other
     /// files reuse their cached parse while mtime and length stay
     /// unchanged.
-    pub async fn disk_snapshots(&self) -> Vec<(String, UserStateData)> {
+    pub async fn disk_snapshots(&self) -> Vec<(String, Arc<UserStateData>)> {
         let usernames_by_stem: HashMap<String, String> = {
             let accounts = lock(&self.accounts);
             if !accounts.loaded {
@@ -2502,9 +2639,17 @@ impl SubsonicUserState {
                     .filter(|cached| cached.modified == candidate.modified && cached.len == candidate.len)
                     .map(|cached| cached.data.clone())
             };
-            if let Some(mut data) = cached_hit {
+            if let Some(cached) = cached_hit {
                 seen_paths.insert(candidate.path.clone());
-                data.username.clone_from(&candidate.username);
+                // The cached parse stays shared; only a renamed
+                // account pays for one corrected copy here.
+                let data = if cached.username == candidate.username {
+                    cached
+                } else {
+                    let mut copy = (*cached).clone();
+                    copy.username.clone_from(&candidate.username);
+                    Arc::new(copy)
+                };
                 result.push((candidate.username, data));
                 continue;
             }
@@ -2525,7 +2670,7 @@ impl SubsonicUserState {
         &self,
         dir: &Path,
         to_load: Vec<DiskCandidate>,
-        result: &mut Vec<(String, UserStateData)>,
+        result: &mut Vec<(String, Arc<UserStateData>)>,
         seen_paths: &mut std::collections::HashSet<PathBuf>,
     ) {
         if to_load.is_empty() {
@@ -2544,15 +2689,16 @@ impl SubsonicUserState {
                         Ok(Some(mut data)) if !data.username.is_empty() => {
                             seen_paths.insert(candidate.path.clone());
                             data.username.clone_from(&candidate.username);
+                            let shared = Arc::new(data);
                             lock(&self.disk_cache).insert(
                                 candidate.path.clone(),
                                 CachedDiskSnapshot {
                                     modified: candidate.modified,
                                     len: candidate.len,
-                                    data: data.clone(),
+                                    data: Arc::clone(&shared),
                                 },
                             );
-                            result.push((candidate.username, data));
+                            result.push((candidate.username, shared));
                         }
                         Ok(_) => {
                             log::warn!("Subsonic user state {} has no username. Skipping.", candidate.path.display());
@@ -2576,14 +2722,14 @@ impl SubsonicUserState {
     /// state directory on every request. An accounts sync during a
     /// scan fences the scan result: it neither lands in the cache nor
     /// goes back to this caller; the call scans again.
-    pub async fn disk_snapshots_cached(&self) -> Vec<(String, UserStateData)> {
+    pub async fn disk_snapshots_cached(&self) -> Vec<(String, Arc<UserStateData>)> {
         self.disk_listing_shared().await.as_ref().clone()
     }
 
     /// The cached disk listing as a shared handle, so a caller can
     /// project headers or one playlist out of it without cloning
     /// every stored state.
-    async fn disk_listing_shared(&self) -> Arc<Vec<(String, UserStateData)>> {
+    async fn disk_listing_shared(&self) -> Arc<Vec<(String, Arc<UserStateData>)>> {
         loop {
             #[cfg(test)]
             if let Some(listing) = lock(&self.test_disk_listing).clone() {
@@ -2611,18 +2757,6 @@ impl SubsonicUserState {
         }
     }
 
-    /// Header fields of every playlist in the disk listing of
-    /// owners whose state is not loaded, oldest listing order.
-    pub async fn disk_playlist_headers(&self) -> Vec<(String, PlaylistHeaderInfo)> {
-        let listing = self.disk_listing_shared().await;
-        listing
-            .iter()
-            .flat_map(|(owner, data)| {
-                data.playlists.iter().map(|playlist| (owner.clone(), PlaylistHeaderInfo::from_playlist(playlist)))
-            })
-            .collect()
-    }
-
     /// One playlist of the disk listing by id. Only that playlist
     /// clones; the listing itself stays shared.
     pub async fn disk_playlist(&self, playlist_id: &str) -> Option<(String, PlaylistData)> {
@@ -2633,12 +2767,6 @@ impl SubsonicUserState {
                 .find(|playlist| playlist.id == playlist_id)
                 .map(|playlist| (owner.clone(), playlist.clone()))
         })
-    }
-
-    /// Header fields of the playlists of one loaded key, read
-    /// under its lock without cloning entries or the whole state.
-    pub async fn playlist_headers(&self, key: &str) -> Result<Vec<PlaylistHeaderInfo>, UserStateError> {
-        self.read(key, |data| data.playlists.iter().map(PlaylistHeaderInfo::from_playlist).collect()).await
     }
 
     /// The one playlist of one key with the given id, cloned under
@@ -2652,7 +2780,7 @@ impl SubsonicUserState {
     /// taken before an owner loaded. The listing never expires on
     /// the TTL clock, so no rescan can mask the use-time filter.
     #[cfg(test)]
-    pub(crate) fn inject_disk_listing_for_test(&self, listing: Vec<(String, UserStateData)>) {
+    pub(crate) fn inject_disk_listing_for_test(&self, listing: Vec<(String, Arc<UserStateData>)>) {
         *lock(&self.test_disk_listing) = Some(listing);
     }
 
@@ -2717,17 +2845,54 @@ enum PersistOutcome {
 /// the complete key.
 fn state_stem(key: &str) -> String { tuliprox_core::model::music_state_stem(key) }
 
-/// Puts the keys a failed write took, from the capture and from
-/// a recovery clone, back into the pending sets of the entry.
-fn restore_taken(
-    entry: &UserEntry,
-    snapshot: &FlushSnapshot,
-    recovery_taken: Option<&(BTreeSet<StateKey>, BTreeSet<StateKey>)>,
-) {
-    if let Some((dirty, removed)) = recovery_taken {
-        entry.restore_dirty(dirty, removed);
+/// Owns the record keys one write took out of the live state,
+/// from the capture and from a recovery clone. Dropping it
+/// while armed puts the keys back and marks the disk baseline
+/// uncertain, so a caller that stops waiting (a cancelled
+/// flush) can never lose the keys before the write result is
+/// known. Success and the explicit settled paths disarm it.
+struct DirtyKeyGuard {
+    entry: Arc<UserEntry>,
+    dirty: BTreeSet<StateKey>,
+    removed: BTreeSet<StateKey>,
+    armed: bool,
+}
+
+impl DirtyKeyGuard {
+    fn new(entry: Arc<UserEntry>, dirty: BTreeSet<StateKey>, removed: BTreeSet<StateKey>) -> Self {
+        Self { entry, dirty, removed, armed: true }
     }
-    entry.restore_dirty(&snapshot.dirty_keys, &snapshot.removed_keys);
+
+    fn absorb(&mut self, dirty: BTreeSet<StateKey>, removed: BTreeSet<StateKey>) {
+        self.dirty.extend(dirty);
+        self.removed.extend(removed);
+    }
+
+    fn restore_now(&mut self) {
+        if self.armed {
+            self.entry.restore_dirty(&self.dirty, &self.removed);
+            self.armed = false;
+        }
+    }
+
+    fn restore_and_mark_unknown(&mut self) {
+        if self.armed {
+            self.entry.restore_dirty(&self.dirty, &self.removed);
+            self.entry.mark_baseline_unknown();
+            self.armed = false;
+        }
+    }
+
+    fn disarm(&mut self) { self.armed = false; }
+}
+
+impl Drop for DirtyKeyGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            self.entry.restore_dirty(&self.dirty, &self.removed);
+            self.entry.mark_baseline_unknown();
+        }
+    }
 }
 
 /// Writes one captured batch unless a newer or equal version is
@@ -2742,19 +2907,24 @@ async fn persist_snapshot(
     entry: &Arc<UserEntry>,
     key: &str,
     username: &str,
-    snapshot: &FlushSnapshot,
+    mut snapshot: FlushSnapshot,
 ) -> Result<PersistOutcome, UserStateError> {
+    let mut key_guard = DirtyKeyGuard::new(
+        Arc::clone(entry),
+        std::mem::take(&mut snapshot.dirty_keys),
+        std::mem::take(&mut snapshot.removed_keys),
+    );
     let _guard = entry.write_lock.lock().await;
     if entry.retired.load(Ordering::SeqCst) {
         return Ok(PersistOutcome::Retired);
     }
     if snapshot.generation != entry.rollover_generation.load(Ordering::SeqCst) {
-        entry.restore_dirty(&snapshot.dirty_keys, &snapshot.removed_keys);
+        key_guard.restore_now();
         return Ok(PersistOutcome::Stale);
     }
     let (persisted_generation, persisted_version) = entry.persisted_marker();
     if snapshot.generation == persisted_generation && snapshot.version <= persisted_version {
-        entry.restore_dirty(&snapshot.dirty_keys, &snapshot.removed_keys);
+        key_guard.restore_now();
         return Ok(PersistOutcome::AlreadyPersisted);
     }
     let path = storage_dir.join("subsonic").join("users").join(format!("{}.db", state_stem(key)));
@@ -2767,17 +2937,16 @@ async fn persist_snapshot(
     // whole states.
     let mut write_generation = snapshot.generation;
     let mut write_version = snapshot.version;
-    let mut recovery_taken: Option<(BTreeSet<StateKey>, BTreeSet<StateKey>)> = None;
     let (upserts, deletes) = if entry.baseline_is_unknown() {
         let load_path = path.clone();
         let stored = match tokio::task::spawn_blocking(move || load_user_db(&load_path)).await {
             Ok(Ok(stored)) => stored,
             Ok(Err(err)) => {
-                entry.restore_dirty(&snapshot.dirty_keys, &snapshot.removed_keys);
+                key_guard.restore_now();
                 return Err(UserStateError::Io(format!("could not reload user state {}: {err}", path.display())));
             }
             Err(err) => {
-                entry.restore_dirty(&snapshot.dirty_keys, &snapshot.removed_keys);
+                key_guard.restore_now();
                 return Err(UserStateError::Io(format!("could not reload user state {}: {err}", path.display())));
             }
         };
@@ -2791,16 +2960,16 @@ async fn persist_snapshot(
             let diff = diff_records(&stored, &effective);
             (generation, effective.version, diff, taken)
         };
+        key_guard.absorb(taken.0, taken.1);
         if generation != snapshot.generation {
-            entry.restore_dirty(&taken.0, &taken.1);
-            entry.restore_dirty(&snapshot.dirty_keys, &snapshot.removed_keys);
+            key_guard.restore_now();
             return Ok(PersistOutcome::Stale);
         }
         write_generation = generation;
         write_version = version;
-        recovery_taken = Some(taken);
         entry.clear_baseline_unknown();
         if diff.0.is_empty() && diff.1.is_empty() {
+            key_guard.disarm();
             // Only an exact match counts as persisted: after a
             // version rollover the disk can still hold the old
             // generation at u64::MAX while this snapshot waits
@@ -2811,7 +2980,7 @@ async fn persist_snapshot(
         }
         diff
     } else {
-        (snapshot.upserts.clone(), snapshot.deletes.clone())
+        (std::mem::take(&mut snapshot.upserts), std::mem::take(&mut snapshot.deletes))
     };
     #[cfg(test)]
     {
@@ -2833,8 +3002,7 @@ async fn persist_snapshot(
         {
             #[cfg(test)]
             if entry.test_fail_after_write.swap(false, Ordering::SeqCst) {
-                restore_taken(entry, snapshot, recovery_taken.as_ref());
-                entry.mark_baseline_unknown();
+                key_guard.restore_and_mark_unknown();
                 return Err(UserStateError::Io(format!(
                     "could not write user state {}: injected commit error",
                     path.display()
@@ -2842,16 +3010,15 @@ async fn persist_snapshot(
             }
         }
         Ok(Err(err)) => {
-            restore_taken(entry, snapshot, recovery_taken.as_ref());
-            entry.mark_baseline_unknown();
+            key_guard.restore_and_mark_unknown();
             return Err(UserStateError::Io(format!("could not write user state {}: {err}", path.display())));
         }
         Err(err) => {
-            restore_taken(entry, snapshot, recovery_taken.as_ref());
-            entry.mark_baseline_unknown();
+            key_guard.restore_and_mark_unknown();
             return Err(UserStateError::Io(format!("could not write user state {}: {err}", path.display())));
         }
     }
+    key_guard.disarm();
     entry.mark_persisted(write_generation, write_version);
     Ok(PersistOutcome::Written { upserts: upsert_count, deletes: delete_count })
 }
@@ -2929,21 +3096,6 @@ fn recent_play_seq(data: &UserStateData, index: usize) -> u64 {
         .unwrap_or_else(|| data.next_play_seq.saturating_add(u64::try_from(index).unwrap_or(u64::MAX)))
 }
 
-/// Builds the queue entry records once when a capture holds any
-/// of them, so each tracked entry resolves without a scan.
-fn queue_records_index(data: &UserStateData, dirty: &BTreeSet<StateKey>) -> Option<BTreeMap<StateKey, StateRecord>> {
-    if !dirty.iter().any(|(kind, _)| *kind == KIND_QUEUE_ENTRY) {
-        return None;
-    }
-    Some(
-        data.play_queue
-            .entries
-            .iter()
-            .map(|entry| (queue_entry_key(entry.order), StateRecord::QueueEntry(stored_queue_entry(entry))))
-            .collect(),
-    )
-}
-
 /// Builds the recent play records once when a capture holds any
 /// of them, so each tracked play resolves without a scan.
 fn recent_records_index(data: &UserStateData, dirty: &BTreeSet<StateKey>) -> Option<BTreeMap<StateKey, StateRecord>> {
@@ -2969,7 +3121,6 @@ fn record_value(
     data: &UserStateData,
     key: &StateKey,
     username: &str,
-    queue_records: Option<&BTreeMap<StateKey, StateRecord>>,
     recent_records: Option<&BTreeMap<StateKey, StateRecord>>,
 ) -> Option<StateRecord> {
     match key.0 {
@@ -2982,13 +3133,18 @@ fn record_value(
             .iter()
             .find(|playlist| playlist.id == key.1)
             .map(|playlist| StateRecord::Playlist(stored_playlist(playlist))),
-        KIND_QUEUE_ENTRY => queue_records.and_then(|records| records.get(key).cloned()).or_else(|| {
-            data.play_queue
-                .entries
-                .iter()
-                .find(|entry| queue_entry_key(entry.order) == *key)
+        // Entries stay sorted by order, so one tracked key
+        // resolves by binary search instead of a scan or a
+        // whole-queue record map.
+        KIND_QUEUE_ENTRY => {
+            let order: u64 = key.1.parse().ok()?;
+            let entries = &data.play_queue.entries;
+            let at = entries.partition_point(|entry| entry.order < order);
+            entries
+                .get(at)
+                .filter(|entry| entry.order == order)
                 .map(|entry| StateRecord::QueueEntry(stored_queue_entry(entry)))
-        }),
+        }
         KIND_BOOKMARK => data.bookmarks.get(&key.1).map(|bookmark| {
             StateRecord::Bookmark(StoredBookmark {
                 position_ms: bookmark.position_ms,
@@ -3020,21 +3176,26 @@ fn record_value(
     }
 }
 
+// Whole-state assemblies on this test thread. Thread-local so
+// a parallel test seeding another store cannot move the count
+// a flush test reads.
 #[cfg(test)]
-static STATE_RECORDS_CALLS: AtomicU64 = AtomicU64::new(0);
+thread_local! {
+    static STATE_RECORDS_CALLS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
 
 #[cfg(test)]
-pub(crate) fn state_records_calls_for_test() -> u64 { STATE_RECORDS_CALLS.load(Ordering::SeqCst) }
+pub(crate) fn state_records_calls_for_test() -> u64 { STATE_RECORDS_CALLS.with(std::cell::Cell::get) }
 
 #[cfg(test)]
-pub(crate) fn reset_state_records_calls_for_test() { STATE_RECORDS_CALLS.store(0, Ordering::SeqCst); }
+pub(crate) fn reset_state_records_calls_for_test() { STATE_RECORDS_CALLS.with(|calls| calls.set(0)); }
 
 /// The records of one state, keyed for the database. Whole-state
 /// assembly stays for test seeding and the ambiguous-commit
 /// recovery diff; the flush path materializes tracked keys only.
 fn state_records(data: &UserStateData) -> BTreeMap<StateKey, StateRecord> {
     #[cfg(test)]
-    STATE_RECORDS_CALLS.fetch_add(1, Ordering::SeqCst);
+    STATE_RECORDS_CALLS.with(|calls| calls.set(calls.get().saturating_add(1)));
     let mut records: BTreeMap<StateKey, StateRecord> = BTreeMap::new();
     records.insert((KIND_META, String::new()), StateRecord::Meta(meta_record(data, &data.username)));
     for (id, starred_ms) in &data.starred {
@@ -3440,7 +3601,7 @@ mod tests {
             dirty_keys: std::collections::BTreeSet::default(),
             removed_keys: std::collections::BTreeSet::default(),
         };
-        persist_snapshot(&store.storage_dir, &entry, "music:alice", "alice", &stale)
+        persist_snapshot(&store.storage_dir, &entry, "music:alice", "alice", stale)
             .await
             .expect("stale write stays ok");
         let on_disk = read_state_db(&user_file(dir.path(), "music:alice"));
@@ -4593,7 +4754,7 @@ mod tests {
             })
             .await
             .expect("second commit");
-        persist_snapshot(&store.storage_dir, &entry, "music:alice", "alice", &stale).await.expect("stale persist");
+        persist_snapshot(&store.storage_dir, &entry, "music:alice", "alice", stale).await.expect("stale persist");
         assert_eq!(entry.persisted_marker(), (1, 0), "pre-rollover snapshot must not mark the new version persisted");
         store.flush_user("music:alice").await.expect("flush current state");
         let on_disk = read_state_db(&path);
@@ -4718,19 +4879,21 @@ mod tests {
         token.cancel();
         // The write runs on the blocking pool, so the file can
         // exist before its first commit lands; wait for the state
-        // itself instead of the file.
+        // itself instead of the file. The clock advances at most
+        // one second in total, half the debounce delay, so only
+        // the cancellation branch can satisfy this wait.
         let mut on_disk = None;
-        for _ in 0..2000 {
+        for _ in 0..1000 {
             if let Ok(Some(data)) = super::load_user_db(&user_file(dir.path(), "music:alice")) {
                 if data.version == 1 && data.starred.get("song-1") == Some(&100) {
                     on_disk = Some(data);
                     break;
                 }
             }
-            tokio::time::advance(std::time::Duration::from_millis(10)).await;
+            tokio::time::advance(std::time::Duration::from_millis(1)).await;
             tokio::task::yield_now().await;
         }
-        let on_disk = on_disk.expect("token cancel wakes the debounced flush");
+        let on_disk = on_disk.expect("token cancel wakes the debounced flush before the delay");
         assert_eq!(on_disk.version, 1);
         assert_eq!(on_disk.starred.get("song-1"), Some(&100));
     }
@@ -5393,7 +5556,7 @@ mod tests {
     async fn persist_current(store: &SubsonicUserState, key: &str, username: &str) -> PersistOutcome {
         let entry = store.entry_for(key);
         let snapshot = entry.capture(username);
-        persist_snapshot(&store.storage_dir, &entry, key, username, &snapshot).await.expect("persist")
+        persist_snapshot(&store.storage_dir, &entry, key, username, snapshot).await.expect("persist")
     }
 
     #[tokio::test]
@@ -5421,7 +5584,7 @@ mod tests {
         assert_eq!(count_kind(&snapshot.upserts, super::KIND_STAR), 1, "only the new star record is written");
         assert_eq!(count_kind(&snapshot.upserts, super::KIND_META), 1, "the meta record carries the new version");
         assert_eq!(snapshot.deletes.len(), 0, "nothing is deleted");
-        match persist_snapshot(&store.storage_dir, &entry, "music:alice", "alice", &snapshot).await.expect("persist") {
+        match persist_snapshot(&store.storage_dir, &entry, "music:alice", "alice", snapshot).await.expect("persist") {
             PersistOutcome::Written { upserts, deletes } => {
                 assert_eq!(upserts, 2, "the star and meta records are written");
                 assert_eq!(deletes, 0);
@@ -5543,7 +5706,7 @@ mod tests {
             1,
             "only the removed playlist record is deleted"
         );
-        match persist_snapshot(&store.storage_dir, &entry, "music:alice", "alice", &snapshot).await.expect("persist") {
+        match persist_snapshot(&store.storage_dir, &entry, "music:alice", "alice", snapshot).await.expect("persist") {
             PersistOutcome::Written { upserts, deletes } => {
                 assert_eq!(upserts, 1, "only the meta record is written");
                 assert_eq!(deletes, 1);
@@ -5587,7 +5750,7 @@ mod tests {
             1,
             "only the oldest play record is deleted"
         );
-        match persist_snapshot(&store.storage_dir, &entry, "music:alice", "alice", &snapshot).await.expect("persist") {
+        match persist_snapshot(&store.storage_dir, &entry, "music:alice", "alice", snapshot).await.expect("persist") {
             PersistOutcome::Written { upserts, deletes } => {
                 assert_eq!(upserts, 2, "the meta record and the new play record are written");
                 assert_eq!(deletes, 1);
@@ -5919,7 +6082,7 @@ mod tests {
         assert_eq!(snapshot.upserts.len(), 1, "only the meta record is written: {:?}", snapshot.upserts);
         assert_eq!(snapshot.upserts[0].0, (super::KIND_META, String::new()));
         assert_eq!(snapshot.deletes.len(), 0, "nothing is deleted");
-        match persist_snapshot(&store.storage_dir, &entry, "music:alice", "alice", &snapshot).await.expect("persist") {
+        match persist_snapshot(&store.storage_dir, &entry, "music:alice", "alice", snapshot).await.expect("persist") {
             PersistOutcome::Written { upserts, deletes } => {
                 assert_eq!(upserts, 1);
                 assert_eq!(deletes, 0);
@@ -6003,5 +6166,115 @@ mod tests {
             !store.admit_web_play_report(key, "song-1", true, Some("tab-a"), 301_000),
             "the oldest attempt is evicted past the cap"
         );
+    }
+
+    #[test]
+    fn minted_playback_id_never_replaces_a_live_attempt() {
+        let dir = TempDir::new().expect("temp dir");
+        let store = test_store(dir.path());
+        let key = "music:alice";
+        assert_eq!(store.register_web_playback(key, "song-1", Some("web-1"), Some(100), 10_000), "web-1");
+        let minted = store.register_web_playback(key, "song-2", None, Some(100), 11_000);
+        assert_ne!(minted, "web-1", "a minted id skips the live client id");
+        assert!(
+            store.admit_web_play_report(key, "song-1", true, Some("web-1"), 12_000),
+            "the first attempt still counts"
+        );
+        assert!(store.admit_web_play_report(key, "song-2", true, Some(&minted), 12_000), "the minted attempt counts");
+        assert_eq!(
+            store.register_web_playback(key, "song-1", Some("web-1"), Some(100), 13_000),
+            "web-1",
+            "an explicit refresh reuses its id"
+        );
+        assert!(store.admit_web_play_report(key, "song-1", true, Some("web-1"), 14_000));
+    }
+
+    #[tokio::test]
+    async fn cancelled_flush_restores_taken_record_keys() {
+        let dir = TempDir::new().expect("temp dir");
+        let store = Arc::new(test_store(dir.path()));
+        store
+            .update("music:alice", |data| {
+                data.set_starred("song-1".to_string(), 100);
+                Ok(())
+            })
+            .await
+            .expect("first commit");
+        store.flush_user("music:alice").await.expect("first flush");
+        store
+            .update("music:alice", |data| {
+                data.set_starred("song-2".to_string(), 200);
+                Ok(())
+            })
+            .await
+            .expect("second commit");
+        let entry = store.entry_for("music:alice");
+        let hold = store.arm_test_hold("music:alice", super::TestGatePoint::BeforeAtomicWrite);
+        // Keeps one receiver alive so the release below still
+        // stores its value after the aborted flush drops its own.
+        let _release_keepalive = hold.released.subscribe();
+        let flush_store = Arc::clone(&store);
+        let flush = tokio::spawn(async move { flush_store.flush_user("music:alice").await });
+        for _ in 0..5000 {
+            if hold.entered_count() >= 1 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+        assert_eq!(hold.entered_count(), 1, "the flush parks before the atomic write");
+        flush.abort();
+        let _ = flush.await;
+        let pending = store.snapshot("music:alice").await.expect("snapshot after abort");
+        assert!(
+            pending.dirty_records.contains(&(super::KIND_STAR, "song-2".to_string())),
+            "the taken star key is pending again: {:?}",
+            pending.dirty_records
+        );
+        assert!(entry.baseline_is_unknown(), "the cancelled write leaves the disk baseline uncertain");
+        hold.release();
+        store.flush_user("music:alice").await.expect("flush after abort");
+        let on_disk = read_state_db(&user_file(dir.path(), "music:alice"));
+        assert_eq!(on_disk.starred.get("song-1"), Some(&100));
+        assert_eq!(on_disk.starred.get("song-2"), Some(&200), "the later flush still saves the edit");
+    }
+
+    #[test]
+    fn queue_mutators_track_changed_orders_for_replace() {
+        let mut queue = QueueData::default();
+        queue.push_entry("song-1");
+        queue.push_entry("song-2");
+        let first_key = super::queue_entry_key(super::QUEUE_ORDER_STEP);
+        let second_key = super::queue_entry_key(2 * super::QUEUE_ORDER_STEP);
+        let mut data = UserStateData::default();
+        data.replace_queue(queue);
+        assert_eq!(data.dirty_records.len(), 2, "both inserted entries are pending: {:?}", data.dirty_records);
+        assert!(data.dirty_records.contains(&first_key));
+        assert!(data.dirty_records.contains(&second_key));
+        assert!(data.removed_records.is_empty(), "nothing vanished: {:?}", data.removed_records);
+
+        let mut next = data.play_queue.clone();
+        next.remove_entries(&[1]).expect("entry one present");
+        data.replace_queue(next);
+        assert_eq!(data.dirty_records.len(), 1, "only the surviving entry stays pending");
+        assert!(data.dirty_records.contains(&second_key));
+        assert_eq!(data.removed_records.len(), 1, "the removed entry is pending deletion");
+        assert!(data.removed_records.contains(&first_key));
+
+        // A directly built queue carries no tracking, so the
+        // replace falls back to the reference diff.
+        let direct = QueueData {
+            entries: vec![QueueEntryData {
+                order: 9 * super::QUEUE_ORDER_STEP,
+                entry_id: 7,
+                track_id: "song-9".to_string(),
+            }],
+            next_entry_id: 8,
+            ..QueueData::default()
+        };
+        data.replace_queue(direct);
+        assert!(data.dirty_records.contains(&super::queue_entry_key(9 * super::QUEUE_ORDER_STEP)));
+        assert!(data.removed_records.contains(&second_key), "the vanished entry is pending deletion");
+        assert_eq!(data.play_queue.entries.len(), 1);
+        assert_eq!(data.play_queue.entries[0].track_id, "song-9");
     }
 }

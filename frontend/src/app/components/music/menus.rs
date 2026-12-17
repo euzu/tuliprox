@@ -11,8 +11,32 @@ use crate::{
     services::{STAR_KIND_ALBUM, STAR_KIND_ARTIST, STAR_KIND_TRACK},
 };
 use shared::model::{
-    MusicAlbumDto, MusicArtistDto, MusicPlaylistOp, MusicPlaylistOpsRequestDto, MusicPlaylistSourceDto, MusicTrackDto,
+    MusicAlbumDto, MusicArtistDto, MusicPlaylistDto, MusicPlaylistOp, MusicPlaylistOpsRequestDto,
+    MusicPlaylistSourceDto, MusicTrackDto,
 };
+
+/// Every own playlist for a picker, page by page: the server
+/// page cap can hide own playlists behind the first page.
+/// Returns none when any page fails, so callers keep the list
+/// stale instead of binding an edit to a partial revision set.
+async fn fetch_own_playlists(service: &crate::services::MusicService, username: &str) -> Option<Vec<MusicPlaylistDto>> {
+    const PAGE: usize = 500;
+    let mut own = Vec::new();
+    let mut offset = 0usize;
+    loop {
+        let page = match service.get_own_playlists(offset, PAGE).await {
+            Ok(Some(page)) => page,
+            _ => return None,
+        };
+        let received = page.items.len();
+        let total = page.total;
+        own.extend(page.items.into_iter().filter(|playlist| playlist.owner == username));
+        offset += received;
+        if received == 0 || offset >= total {
+            return Some(own);
+        }
+    }
+}
 use std::{cell::Cell, rc::Rc};
 use yew::{platform::spawn_local, prelude::*};
 
@@ -695,14 +719,12 @@ pub fn AddToPlaylistDialog(props: &AddToPlaylistDialogProps) -> Html {
         let username = username.clone();
         use_effect_with((), move |()| {
             spawn_local(async move {
-                match service.get_playlists(0, 500).await {
-                    Ok(Some(page)) => {
-                        let own: Vec<shared::model::MusicPlaylistDto> =
-                            page.items.into_iter().filter(|playlist| playlist.owner == username).collect();
+                match fetch_own_playlists(&service, &username).await {
+                    Some(own) => {
                         playlists.set(Some(Rc::new(own)));
                         stale.set(false);
                     }
-                    _ => stale.set(true),
+                    None => stale.set(true),
                 }
             });
         });
@@ -761,14 +783,12 @@ pub fn AddToPlaylistDialog(props: &AddToPlaylistDialogProps) -> Html {
                         // A failed refresh leaves the list stale:
                         // Add stays disabled until a retry lands a
                         // current revision.
-                        match service.get_playlists(0, 500).await {
-                            Ok(Some(page)) => {
-                                let own: Vec<shared::model::MusicPlaylistDto> =
-                                    page.items.into_iter().filter(|playlist| playlist.owner == username).collect();
+                        match fetch_own_playlists(&service, &username).await {
+                            Some(own) => {
                                 playlists.set(Some(Rc::new(own)));
                                 stale.set(false);
                             }
-                            _ => stale.set(true),
+                            None => stale.set(true),
                         }
                         toastr.error(translate.t("LABEL.MUSIC_BROWSE_PLAYLIST_FAILED"));
                         busy.set(false);
@@ -803,9 +823,7 @@ pub fn AddToPlaylistDialog(props: &AddToPlaylistDialogProps) -> Html {
             let playlists = playlists.clone();
             let username = username.clone();
             spawn_local(async move {
-                if let Ok(Some(page)) = service.get_playlists(0, 500).await {
-                    let own: Vec<shared::model::MusicPlaylistDto> =
-                        page.items.into_iter().filter(|playlist| playlist.owner == username).collect();
+                if let Some(own) = fetch_own_playlists(&service, &username).await {
                     playlists.set(Some(Rc::new(own)));
                     stale.set(false);
                 } else {

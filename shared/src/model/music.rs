@@ -125,19 +125,30 @@ pub struct MusicPlaylistDetailDto {
     pub items: Vec<MusicTrackDto>,
 }
 
-/// One album with its visible tracks in album order.
+/// One album with one page of its visible tracks in album order.
+/// `tracks_total` counts every visible track before paging.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MusicAlbumDetailDto {
     pub album: MusicAlbumDto,
     pub tracks: Vec<MusicTrackDto>,
+    #[serde(default)]
+    pub tracks_total: usize,
 }
 
-/// One artist with its visible albums and top tracks by play count.
+/// One artist with one page of its visible albums and one page of
+/// its top tracks by play count. `albums_total` and
+/// `top_tracks_total` count every visible entry before paging; the
+/// top-tracks page follows `offset` and `limit`, the albums page
+/// `albums_offset` and `albums_limit`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MusicArtistDetailDto {
     pub artist: MusicArtistDto,
     pub albums: Vec<MusicAlbumDto>,
     pub top_tracks: Vec<MusicTrackDto>,
+    #[serde(default)]
+    pub albums_total: usize,
+    #[serde(default)]
+    pub top_tracks_total: usize,
 }
 
 /// One genre with one page of its albums and songs.
@@ -253,7 +264,9 @@ pub enum MusicPlaylistOp {
 /// must still match the stored playlist; a mismatch answers 409
 /// `playlist_superseded` and applies nothing. Positional edits
 /// (`remove_at`, `move`) also bind `view_revision` to the catalog
-/// view their positions were read against.
+/// view their positions were read against, but only when it is
+/// sent: a positional batch must send both read revisions, or a
+/// catalog change can shift its positions onto other tracks.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct MusicPlaylistOpsRequestDto {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -420,11 +433,18 @@ pub enum MusicQueueOp {
 
 /// Body of `POST /me/music/queue/ops`. A given `revision` must
 /// still match the stored queue; append, insert, remove, clear
-/// and play batches may omit it.
+/// and play batches may omit it. A batch that writes the
+/// current entry or the position (`set_current`, `play`,
+/// `play_source`, `clear`, and edits removing the current
+/// entry) must also send the current `position_version`; a
+/// missing or stale one answers 409 `position_superseded` and
+/// stores nothing.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct MusicQueueOpsRequestDto {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub revision: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub position_version: Option<u64>,
     #[serde(default)]
     pub ops: Vec<MusicQueueOp>,
 }
@@ -563,7 +583,10 @@ mod tests {
     #[test]
     fn write_dtos_default_the_optional_fields() {
         let ops: MusicQueueOpsRequestDto = serde_json::from_str("{}").expect("empty ops body");
-        assert_eq!(ops, MusicQueueOpsRequestDto { revision: None, ops: Vec::new() });
+        assert_eq!(ops, MusicQueueOpsRequestDto { revision: None, position_version: None, ops: Vec::new() });
+        let versioned: MusicQueueOpsRequestDto =
+            serde_json::from_str("{\"position_version\":4,\"ops\":[]}").expect("versioned ops body");
+        assert_eq!(versioned.position_version, Some(4));
         let batch: MusicQueueOpsRequestDto = serde_json::from_str(
             "{\"revision\":3,\"ops\":[{\"op\":\"append\",\"track_ids\":[\"a\"]},\
              {\"op\":\"insert_after\",\"entry_id\":null,\"track_ids\":[\"b\"]},{\"op\":\"clear\"},\

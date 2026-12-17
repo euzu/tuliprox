@@ -2,6 +2,50 @@
 
 ## Unreleased
 
+- **The Web UI player batches queue edits, pages album, artist and playlist lists, and keeps its lists bounded.**
+  Album tracks, artist top tracks and albums, and the playlists list now load in pages on scroll instead of
+  one capped read, and every infinite list appends into the buffer it already holds instead of recloning all
+  loaded rows per page. Independent queue edits ride one ops batch, the position tick runs only while playing
+  or starting playback, and the next-track preload compares ids instead of cloning track rows. Long listens
+  refresh their playback evidence before the server window closes, so a track without a catalog duration still
+  scrobbles; a paused track whose duration arrives publishes it at once, so the seek control wakes up. The
+  queue panel keeps the viewport row in place when its loaded window slides, starting playback from an empty
+  queue no longer trips the development hook check, and a playlist rename or visibility change whose answer
+  carries a newer catalog view reloads the loaded tracks before any removal can bind to shifted rows.
+
+- **Music list reads reuse cached catalog orders and carry playlist counts with their headers, album and
+  artist details page their sections, guest credits reach an artist's top tracks, and playlist listings
+  recheck the owner at page time.** Album name, artist, year and newest orders, genre name and count orders,
+  and the frequent and recent album lists are built once per catalog view (the user lists now score from the
+  play, star and rating records instead of scanning every album), and album pages pass their offset and limit
+  into the catalog instead of sorting the whole list per page. Playlist listings compute each playlist's
+  visible count, duration and cover in the same read as its header, recheck a loaded owner's public flag,
+  revision and existence when the page item is built (a playlist that turned private or was deleted drops
+  out instead of answering from a stale header or a disk copy), and answer `?own=true` with only the
+  caller's playlists for pickers such as the add-to-playlist dialog. `GET /me/music/albums/{id}` pages its
+  tracks with `offset`/`limit` plus `tracks_total`, and `GET /me/music/artists/{id}` pages its albums with
+  `albums_offset`/`albums_limit` (default 500) plus `albums_total` and `top_tracks_total`; cover tokens
+  mint once per cover per request. An artist's top tracks and artist queue or playlist sources now count
+  every visible track that credits the artist, including guest credits on another artist's album. Queue
+  pages and playlist details walk their entries once, collecting only the answered page. Spotify import
+  matching no longer rejects fuzzy title pairs that share no trigram. The music API docs spell out that an
+  exhausted now-playing report budget answers `{}` with no registered attempt, that empty or over-128
+  character playback ids are replaced by a server-minted id (scrobble with the returned id), and that
+  positional playlist edits must send both read revisions because `view_revision` is checked only when sent.
+
+- **Queue batches that move the current track bind to the position version, Web scrobbles wait for their
+  playback registration, and music state writes move less data.** `POST /me/music/queue/ops` now requires the
+  current `position_version` on every batch that writes the current entry or position (`set_current`, `play`,
+  `play_source`, `clear`, and edits removing the current entry) and grows it on acceptance, so a delayed batch
+  can no longer overwrite a newer saved position; a missing or stale version answers
+  `409 { "error": "position_superseded" }` and stores nothing. The player tracks whether the server confirmed
+  its playback attempt, registers again before the first qualifying scrobble when it has not, and only counts
+  the track scrobbled after the submission lands, so a delayed or failed now-playing report no longer loses
+  the play. Server-minted playback ids skip ids a client already holds, a cancelled flush keeps its pending
+  record keys for the next write, queue edits record only the order keys they touched, disk listings share
+  one parsed state per dormant user instead of cloning it per request, and playlist create and edits no
+  longer clone whole playlists or states to answer.
+
 - **The Web UI player renders position once per second, the queue panel slides its browse window, and playlist
   pages restart on a catalog change.** Position events now fire only while playing when the displayed second
   changes (driven by the audio `timeupdate` with the tick as backup), so a paused player bar and now playing

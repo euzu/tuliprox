@@ -1,5 +1,5 @@
 use shared::model::{MusicQueueOp, MusicQueuePageDto, MusicQueueSourceDto, MusicTrackDto};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 /// Seconds of playback after which a play counts as a scrobble.
 pub const SCROBBLE_MAX_SECS: u64 = 240;
@@ -1245,6 +1245,53 @@ pub fn resolve_edit(edit: &PendingEdit, queue: &MusicQueue) -> Option<MusicQueue
     }
 }
 
+/// Whether one queued edit may ride in a shared ops batch with
+/// the independent edits behind it. A move binds the batch
+/// revision, and a play or source play writes the current entry
+/// through its own intent flow, so those always send alone.
+#[must_use]
+pub fn edit_can_batch(edit: &PendingEdit) -> bool {
+    matches!(
+        edit,
+        PendingEdit::Append { .. }
+            | PendingEdit::InsertAfter { .. }
+            | PendingEdit::Remove { .. }
+            | PendingEdit::RemoveAfter { .. }
+            | PendingEdit::ShuffleAfter { .. }
+            | PendingEdit::AppendSource { .. }
+    )
+}
+
+/// Takes the next sendable batch from the head of the queued
+/// edits. A head that cannot batch sends alone. Batchable edits
+/// ride together while each one still resolves against the
+/// queue as it stands: an edit naming a fresh entry stops the
+/// batch, because its entry id only exists once the creating
+/// edit lands. An empty return with a
+/// non-empty queue means the head resolves to nothing yet.
+#[must_use]
+pub fn take_edit_batch(edits: &mut VecDeque<PendingEdit>, queue: &MusicQueue, max: usize) -> Vec<PendingEdit> {
+    let mut batch = Vec::new();
+    while batch.len() < max.max(1) {
+        let Some(head) = edits.front() else { break };
+        if !edit_can_batch(head) {
+            if batch.is_empty() {
+                if let Some(edit) = edits.pop_front() {
+                    batch.push(edit);
+                }
+            }
+            break;
+        }
+        if resolve_edit(head, queue).is_none() {
+            break;
+        }
+        if let Some(edit) = edits.pop_front() {
+            batch.push(edit);
+        }
+    }
+    batch
+}
+
 /// Fisher-Yates shuffle with a small linear generator. The player
 /// only needs a varied order, not a sortable one.
 fn shuffle_tracks<T>(tracks: &mut [T], seed: u64) {
@@ -2333,5 +2380,67 @@ mod tests {
             );
         }
         assert_eq!(queue.current_entry_id(), None, "the unacknowledged head keeps no server id");
+    }
+
+    #[test]
+    fn only_independent_edits_batch_and_unknown_entries_stop_the_batch() {
+        let source = MusicQueueSourceDto {
+            source: "album".to_string(),
+            id: "al-1".to_string(),
+            start_index: None,
+            shuffle_seed: None,
+        };
+        assert!(edit_can_batch(&PendingEdit::Append { local_keys: vec![9], track_ids: vec!["z".to_string()] }));
+        assert!(edit_can_batch(&PendingEdit::Remove { local_keys: vec![9] }));
+        assert!(edit_can_batch(&PendingEdit::AppendSource { source: source.clone() }));
+        assert!(
+            !edit_can_batch(&PendingEdit::Move { local_key: 9, after_local_key: None }),
+            "a move binds its revision"
+        );
+        assert!(
+            !edit_can_batch(&PendingEdit::Play {
+                local_keys: vec![9],
+                track_ids: vec!["z".to_string()],
+                start_index: 0
+            }),
+            "a play writes the current entry alone"
+        );
+        assert!(
+            !edit_can_batch(&PendingEdit::PlaySource { source: source.clone(), intent: 3 }),
+            "a source play keeps its intent flow"
+        );
+
+        let queue = MusicQueue::restore_window(&page_of(0, &[(1, "a"), (2, "b")], 2, 1, Some(1)));
+        let key_b = queue.entries()[1].local_key;
+        let mut edits: std::collections::VecDeque<PendingEdit> = [
+            PendingEdit::Remove { local_keys: vec![key_b] },
+            PendingEdit::Append { local_keys: vec![900], track_ids: vec!["z".to_string()] },
+            PendingEdit::InsertAfter {
+                after_local_key: Some(900),
+                local_keys: vec![901],
+                track_ids: vec!["y".to_string()],
+            },
+        ]
+        .into_iter()
+        .collect();
+        let batch = take_edit_batch(&mut edits, &queue, 16);
+        assert_eq!(batch.len(), 2, "independent edits batch together");
+        assert!(matches!(batch[0], PendingEdit::Remove { .. }));
+        assert!(matches!(batch[1], PendingEdit::Append { .. }));
+        let blocked = take_edit_batch(&mut edits, &queue, 16);
+        assert!(blocked.is_empty(), "an edit naming the fresh entry waits for its acknowledgement");
+        assert_eq!(edits.len(), 1, "the blocked edit stays queued");
+
+        let mut queue_moves: std::collections::VecDeque<PendingEdit> = [
+            PendingEdit::Move { local_key: key_b, after_local_key: None },
+            PendingEdit::Remove { local_keys: vec![key_b] },
+        ]
+        .into_iter()
+        .collect();
+        let single = take_edit_batch(&mut queue_moves, &queue, 16);
+        assert_eq!(single.len(), 1, "a move sends alone");
+        assert!(matches!(single[0], PendingEdit::Move { .. }));
+        let capped = take_edit_batch(&mut queue_moves, &queue, 1);
+        assert_eq!(capped.len(), 1, "the batch cap holds");
     }
 }

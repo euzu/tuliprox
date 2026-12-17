@@ -460,59 +460,103 @@ fn album_list_request(req: &SubsonicRequest) -> SubsonicResult<AlbumListRequest<
 /// Album indices for a per-user list kind: frequent by summed play
 /// count, recent by latest play, starred by star date and highest by
 /// rating, each descending with the visible album sort name as
-/// tie-break.
-pub(crate) fn user_album_list(
+/// tie-break. Scoring walks the play, star and rating records
+/// only, so the cost follows the user's history instead of the
+/// whole catalog; albums without a record never rank.
+fn user_album_list_scored(
     view: &crate::api::model::MusicView,
-    index: &tuliprox_library::library::MusicIndex,
     data: &UserStateData,
     kind: UserAlbumList,
     folder_id: Option<u32>,
-) -> Vec<usize> {
+) -> Vec<(usize, i64)> {
     let mut scored: Vec<(usize, i64)> = Vec::new();
-    for album_index in view.visible_album_indices().iter().copied() {
-        let Some(album) = view.album_by_index(album_index) else { continue };
-        if folder_id.is_some_and(|wanted| !album.in_music_folder(wanted)) {
-            continue;
+    let push_scored = |album_index: usize, score: i64, scored: &mut Vec<(usize, i64)>| {
+        if score <= 0 {
+            return;
         }
-        let score = match kind {
-            UserAlbumList::Frequent | UserAlbumList::Recent => {
-                let mut count: u64 = 0;
-                let mut last_ms: i64 = 0;
-                for track_id in &album.track_ids {
-                    if let Some(track) = index.tracks().get(*track_id) {
-                        if let Some(stat) = data.plays.get(track.id.as_ref()) {
-                            count = count.saturating_add(stat.count);
-                            last_ms = last_ms.max(stat.last_ms);
-                        }
-                    }
+        let Some(album) = view.album_by_index(album_index) else { return };
+        if folder_id.is_some_and(|wanted| !album.in_music_folder(wanted)) {
+            return;
+        }
+        scored.push((album_index, score));
+    };
+    match kind {
+        UserAlbumList::Frequent | UserAlbumList::Recent => {
+            let mut aggregated: std::collections::HashMap<usize, (u64, i64)> = std::collections::HashMap::new();
+            for (track_id, stat) in &data.plays {
+                if stat.count == 0 && stat.last_ms <= 0 {
+                    continue;
                 }
-                if kind == UserAlbumList::Frequent {
-                    i64::try_from(count).unwrap_or(i64::MAX)
-                } else {
-                    last_ms
+                let Some(track) = view.track_by_id(track_id.as_str()) else { continue };
+                let entry = aggregated.entry(track.album_id).or_insert((0, 0));
+                entry.0 = entry.0.saturating_add(stat.count);
+                entry.1 = entry.1.max(stat.last_ms);
+            }
+            for (album_index, (count, last_ms)) in aggregated {
+                let score =
+                    if kind == UserAlbumList::Frequent { i64::try_from(count).unwrap_or(i64::MAX) } else { last_ms };
+                push_scored(album_index, score, &mut scored);
+            }
+        }
+        UserAlbumList::Starred => {
+            for (album_id, starred_ms) in &data.starred {
+                if let Some(album) = view.album_by_id(album_id.as_str()) {
+                    let position = view.album_position(album.id.as_ref()).unwrap_or(usize::MAX);
+                    push_scored(position, *starred_ms, &mut scored);
                 }
             }
-            UserAlbumList::Starred => data.starred.get(album.id.as_ref()).copied().unwrap_or(0),
-            UserAlbumList::Highest => data.ratings.get(album.id.as_ref()).copied().unwrap_or(0),
-        };
-        if score > 0 {
-            scored.push((album_index, score));
+        }
+        UserAlbumList::Highest => {
+            for (album_id, rating) in &data.ratings {
+                if let Some(album) = view.album_by_id(album_id.as_str()) {
+                    let position = view.album_position(album.id.as_ref()).unwrap_or(usize::MAX);
+                    push_scored(position, *rating, &mut scored);
+                }
+            }
         }
     }
-    scored.sort_by(|a, b| {
-        b.1.cmp(&a.1).then_with(|| {
-            let sort_name = |idx: usize| view.album_by_index(idx).map_or("", |album| album.sort_name.as_ref());
-            sort_name(a.0).cmp(sort_name(b.0))
-        })
-    });
-    scored.into_iter().map(|(album_index, _)| album_index).collect()
+    scored
+}
+
+fn by_album_rank(view: &crate::api::model::MusicView, a: &(usize, i64), b: &(usize, i64)) -> std::cmp::Ordering {
+    b.1.cmp(&a.1).then_with(|| {
+        let sort_name = |idx: usize| view.album_by_index(idx).map_or("", |album| album.sort_name.as_ref());
+        sort_name(a.0).cmp(sort_name(b.0)).then_with(|| a.0.cmp(&b.0))
+    })
+}
+
+/// One page of a per-user album list plus its pre-page total.
+/// Only the page ranks fully: a partial selection keeps the rest
+/// out of the sort past the page.
+pub(crate) fn user_album_list_page(
+    view: &crate::api::model::MusicView,
+    _index: &tuliprox_library::library::MusicIndex,
+    data: &UserStateData,
+    kind: UserAlbumList,
+    folder_id: Option<u32>,
+    offset: usize,
+    size: usize,
+) -> (usize, Vec<usize>) {
+    let mut scored = user_album_list_scored(view, data, kind, folder_id);
+    let total = scored.len();
+    if offset >= total {
+        return (total, Vec::new());
+    }
+    let end = offset.saturating_add(size).min(total);
+    if end > offset && total > end {
+        scored.select_nth_unstable_by(end - 1, |a, b| by_album_rank(view, a, b));
+        scored.truncate(end);
+    }
+    scored.sort_by(|a, b| by_album_rank(view, a, b));
+    let page = scored.into_iter().skip(offset).map(|(album_index, _)| album_index).collect();
+    (total, page)
 }
 
 fn album_list_indices(req: &SubsonicRequest, data: &UserStateData) -> SubsonicResult<Vec<usize>> {
     Ok(match album_list_request(req)? {
         AlbumListRequest::Index(query) => req.view.album_list(query),
         AlbumListRequest::User(kind, folder_id, offset, size) => {
-            user_album_list(&req.view, &req.index, data, kind, folder_id).into_iter().skip(offset).take(size).collect()
+            user_album_list_page(&req.view, &req.index, data, kind, folder_id, offset, size).1
         }
     })
 }

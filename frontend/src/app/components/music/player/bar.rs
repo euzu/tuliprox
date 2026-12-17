@@ -71,6 +71,13 @@ pub fn MusicPlayerBar() -> Html {
         });
     }
 
+    // Memoized so the now playing props stay equal across bar
+    // re-renders and the view does not render twice per tick.
+    // The hook runs above the no-track return, so every render
+    // calls the same hooks in the same order.
+    let close_context = context.clone();
+    let close_now_playing = use_callback((), move |(), ()| close_context.set_now_playing_open(false));
+
     let Some(track) = snapshot.current_track.clone() else {
         return html! {};
     };
@@ -92,11 +99,6 @@ pub fn MusicPlayerBar() -> Html {
         let context = context.clone();
         Callback::from(move |_: (String, MouseEvent)| context.set_now_playing_open(true))
     };
-    // Memoized so the now playing props stay equal across bar
-    // re-renders and the view does not render twice per tick.
-    let close_context = context.clone();
-    let close_now_playing = use_callback((), move |(), ()| close_context.set_now_playing_open(false));
-
     let open_label = translate.t("LABEL.MUSIC_OPEN_NOW_PLAYING");
     let star_label = translate.t(if track.starred { "LABEL.MUSIC_UNSTAR" } else { "LABEL.MUSIC_STAR" });
     let artist = track.artist.clone().unwrap_or_default();
@@ -182,6 +184,21 @@ mod tests {
     use super::super::engine::PlayerEvent;
     use std::rc::Rc;
     use yew::Callback;
+
+    #[test]
+    fn the_close_callback_hook_runs_before_the_no_track_return() {
+        // Yew hooks must run in the same order on every render:
+        // the memoized close callback sits above the early
+        // return, so starting playback from an empty queue (or
+        // clearing one) never changes the hook count.
+        let source = include_str!("bar.rs");
+        let hook = source.find("use_callback((),");
+        let early = source.find("let Some(track) = snapshot.current_track.clone()");
+        assert!(
+            matches!((hook, early), (Some(hook_at), Some(return_at)) if hook_at < return_at),
+            "use_callback must precede the no-track early return"
+        );
+    }
 
     #[test]
     fn player_events_keep_distinct_names_for_subscribers() {

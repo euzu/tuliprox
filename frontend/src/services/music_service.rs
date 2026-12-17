@@ -8,11 +8,12 @@ use log::error;
 use shared::{
     model::{
         MusicAlbumDetailDto, MusicAlbumDto, MusicArtistDetailDto, MusicArtistDto, MusicErrorDto, MusicGenreDetailDto,
-        MusicGenreDto, MusicHomeDto, MusicLyricsDto, MusicPageDto, MusicPlaylistCreateRequestDto,
-        MusicPlaylistDetailDto, MusicPlaylistDto, MusicPlaylistOpsRequestDto, MusicQueueOpsRequestDto,
-        MusicQueueOpsResponseDto, MusicQueuePageDto, MusicQueuePositionRequestDto, MusicQueuePositionResponseDto,
-        MusicRatingRequestDto, MusicScrobbleRequestDto, MusicSearchDto, MusicSpotifyImportRequestDto,
-        MusicSpotifyImportResponseDto, MusicStreamUrlDto, MusicTrackDto, PlayerCapabilitiesDto,
+        MusicGenreDto, MusicHomeDto, MusicLyricsDto, MusicNowPlayingResponseDto, MusicPageDto,
+        MusicPlaylistCreateRequestDto, MusicPlaylistDetailDto, MusicPlaylistDto, MusicPlaylistOpsRequestDto,
+        MusicQueueOpsRequestDto, MusicQueueOpsResponseDto, MusicQueuePageDto, MusicQueuePositionRequestDto,
+        MusicQueuePositionResponseDto, MusicRatingRequestDto, MusicScrobbleRequestDto, MusicSearchDto,
+        MusicSpotifyImportRequestDto, MusicSpotifyImportResponseDto, MusicStreamUrlDto, MusicTrackDto,
+        PlayerCapabilitiesDto,
     },
     utils::concat_path_leading_slash,
 };
@@ -162,8 +163,14 @@ impl MusicService {
             .inspect_err(|err| error!("{err}"))
     }
 
-    pub async fn get_album(&self, id: &str) -> Result<Option<Rc<MusicAlbumDetailDto>>, Error> {
-        let url = self.path(&format!("albums/{}", encode_path_segment(id)));
+    pub async fn get_album(
+        &self,
+        id: &str,
+        offset: usize,
+        limit: usize,
+    ) -> Result<Option<Rc<MusicAlbumDetailDto>>, Error> {
+        let url =
+            format!("{}?{}", self.path(&format!("albums/{}", encode_path_segment(id))), paging_query(offset, limit));
         request_get::<Rc<MusicAlbumDetailDto>>(&url, None, Some(Encoding::Cbor))
             .await
             .inspect_err(|err| error!("{err}"))
@@ -185,9 +192,16 @@ impl MusicService {
         id: &str,
         offset: usize,
         limit: usize,
+        albums_offset: usize,
+        albums_limit: usize,
     ) -> Result<Option<Rc<MusicArtistDetailDto>>, Error> {
-        let url =
-            format!("{}?{}", self.path(&format!("artists/{}", encode_path_segment(id))), paging_query(offset, limit));
+        let url = format!(
+            "{}?{}&albums_offset={}&albums_limit={}",
+            self.path(&format!("artists/{}", encode_path_segment(id))),
+            paging_query(offset, limit),
+            albums_offset,
+            albums_limit
+        );
         request_get::<Rc<MusicArtistDetailDto>>(&url, None, Some(Encoding::Cbor))
             .await
             .inspect_err(|err| error!("{err}"))
@@ -231,6 +245,19 @@ impl MusicService {
         limit: usize,
     ) -> Result<Option<MusicPageDto<MusicPlaylistDto>>, Error> {
         let url = format!("{}?{}", self.path("playlists"), paging_query(offset, limit));
+        request_get::<MusicPageDto<MusicPlaylistDto>>(&url, None, Some(Encoding::Cbor))
+            .await
+            .inspect_err(|err| error!("{err}"))
+    }
+
+    /// Only the caller's own playlists, for pickers that never
+    /// list other users' public playlists.
+    pub async fn get_own_playlists(
+        &self,
+        offset: usize,
+        limit: usize,
+    ) -> Result<Option<MusicPageDto<MusicPlaylistDto>>, Error> {
+        let url = format!("{}?own=true&{}", self.path("playlists"), paging_query(offset, limit));
         request_get::<MusicPageDto<MusicPlaylistDto>>(&url, None, Some(Encoding::Cbor))
             .await
             .inspect_err(|err| error!("{err}"))
@@ -387,12 +414,15 @@ impl MusicService {
         .inspect_err(|err| error!("{err}"))
     }
 
-    pub async fn post_now_playing(&self, track_id: &str, body: &MusicScrobbleRequestDto) -> Result<(), Error> {
+    pub async fn post_now_playing(
+        &self,
+        track_id: &str,
+        body: &MusicScrobbleRequestDto,
+    ) -> Result<Option<MusicNowPlayingResponseDto>, Error> {
         let url = self.path(&format!("now-playing/{}", encode_path_segment(track_id)));
-        request_post::<&MusicScrobbleRequestDto, serde_json::Value>(&url, body, None, None)
+        request_post::<&MusicScrobbleRequestDto, MusicNowPlayingResponseDto>(&url, body, None, None)
             .await
             .inspect_err(|err| error!("{err}"))
-            .map(|_| ())
     }
 
     pub async fn post_scrobble(&self, track_id: &str, body: &MusicScrobbleRequestDto) -> Result<(), Error> {

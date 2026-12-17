@@ -15,16 +15,15 @@
 
 use super::subsonic_api::{
     auth::SubsonicUser,
-    browsing::{user_album_list, UserAlbumList},
+    browsing::{user_album_list_page, UserAlbumList},
     lyrics::sidecar_lrc,
     media,
     model::{album_id3, artist_id3, track_child_view},
     params::SubsonicParams,
     response::{SubsonicError, SubsonicErrorCode},
     user::{
-        album_annotations, artist_annotations, create_playlist as ss_create_playlist,
-        delete_playlist as ss_delete_playlist, playlist_owner, scrobble as ss_scrobble, set_rating as ss_set_rating,
-        star as ss_star, track_annotations, unstar as ss_unstar, visible_tracks,
+        album_annotations, artist_annotations, delete_playlist as ss_delete_playlist, playlist_owner,
+        scrobble as ss_scrobble, set_rating as ss_set_rating, star as ss_star, track_annotations, unstar as ss_unstar,
     },
     SubsonicRequest,
 };
@@ -153,6 +152,28 @@ fn parse_paging(params: &Params) -> Result<(usize, usize), Response> {
     Ok((offset, limit))
 }
 
+/// Parses the artist albums page: `albums_offset` (default 0)
+/// and `albums_limit` (default and maximum 500), independent of
+/// the top-tracks page `offset` and `limit` carry.
+#[allow(clippy::result_large_err)]
+fn parse_albums_paging(params: &Params) -> Result<(usize, usize), Response> {
+    let offset = match params.get("albums_offset") {
+        Some(raw) => raw.parse::<usize>().map_err(|_| bad_request("invalid_offset"))?,
+        None => 0,
+    };
+    let limit = match params.get("albums_limit") {
+        Some(raw) => {
+            let parsed: usize = raw.parse().map_err(|_| bad_request("invalid_limit"))?;
+            if parsed == 0 {
+                return Err(bad_request("invalid_limit"));
+            }
+            parsed.min(MAX_LIMIT)
+        }
+        None => MAX_LIMIT,
+    };
+    Ok((offset, limit))
+}
+
 /// Parses `sort` against the allowed values of one endpoint.
 #[allow(clippy::result_large_err)]
 fn parse_sort<'a>(params: &'a Params, allowed: &[&str], default: &'a str) -> Result<&'a str, Response> {
@@ -272,11 +293,14 @@ fn encode_query_value(value: &str) -> String { url::form_urlencoded::byte_serial
 /// The values needed to mint cover URLs for one request: the token
 /// secret, the requesting user music key as token subject, its
 /// public subject handle, and the media base of the request path.
+/// Minted URLs are memoized per cover id for the request, so a
+/// page of tracks on one cover mints its token once.
 struct CoverCtx {
     secret: [u8; 32],
     subject: String,
     subject_handle: String,
     media_base: String,
+    minted: std::sync::Mutex<HashMap<String, String>>,
 }
 
 impl CoverCtx {
@@ -286,6 +310,7 @@ impl CoverCtx {
             subject: access.key.clone(),
             subject_handle: tuliprox_core::model::music_state_subject_handle(&access.key),
             media_base: media_base_from_path(uri.path()),
+            minted: std::sync::Mutex::new(HashMap::new()),
         }
     }
 
@@ -293,14 +318,20 @@ impl CoverCtx {
     /// binds only the subject and the cover id, never the size, so
     /// the UI picks other sizes by replacing `size`.
     fn cover_url(&self, cover_id: &str) -> String {
+        let mut minted = self.minted.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(url) = minted.get(cover_id) {
+            return url.clone();
+        }
         let token = create_cover_access_token(&self.secret, &self.subject, cover_id);
-        format!(
+        let url = format!(
             "{}/cover/{}?s={}&size=300&token={}",
             self.media_base,
             encode_path_segment(cover_id),
             self.subject_handle,
             token
-        )
+        );
+        minted.insert(cover_id.to_string(), url.clone());
+        url
     }
 
     fn url_for(&self, cover_id: Option<&str>) -> Option<String> { cover_id.map(|id| self.cover_url(id)) }
@@ -478,28 +509,6 @@ fn playlist_summary(view: &MusicView, entries: &[String]) -> (usize, u64, Option
     (count, duration, cover_id)
 }
 
-/// Playlist DTO with counts from visible tracks only. The cover
-/// follows the first visible track that carries one.
-fn playlist_dto(view: &MusicView, playlist: &PlaylistData, owner: &str, ctx: &CoverCtx) -> MusicPlaylistDto {
-    let (count, duration, cover_id) = playlist_summary(view, &playlist.entries);
-    let cover_url = ctx.url_for(cover_id.as_deref());
-    MusicPlaylistDto {
-        id: playlist.id.clone(),
-        name: playlist.name.clone(),
-        comment: playlist.comment.clone(),
-        owner: owner.to_string(),
-        public: playlist.public,
-        song_count: u64::try_from(count).unwrap_or(u64::MAX),
-        duration_secs: duration,
-        created_ms: playlist.created_ms,
-        changed_ms: playlist.changed_ms,
-        cover_url,
-        source_url: playlist.source_url.clone(),
-        revision: playlist.revision,
-        view_revision: view.last_modified_ms(),
-    }
-}
-
 /// Playlist DTO from header fields and one computed summary, for
 /// list pages that read only the page playlists in full.
 fn playlist_dto_from_header(
@@ -625,13 +634,8 @@ fn forgotten_favourite_ids(view: &MusicView, data: &UserStateData, now_ms: i64) 
 
 /// The home aggregation for one request at `now_ms`.
 fn home_dto(view: &MusicView, data: &UserStateData, now_ms: i64, ctx: &CoverCtx) -> MusicHomeDto {
-    let mut genres: Vec<MusicGenre> = view.genres().to_vec();
-    genres.sort_by(|a, b| {
-        b.song_count
-            .cmp(&a.song_count)
-            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()).then_with(|| a.name.cmp(&b.name)))
-    });
-    genres.truncate(HOME_GENRES_CAP);
+    let genres: Vec<MusicGenre> =
+        view.genres_by_count().iter().map(|position| view.genres()[*position].clone()).take(HOME_GENRES_CAP).collect();
     MusicHomeDto {
         quick_picks: quick_pick_ids(view, data, now_ms)
             .iter()
@@ -716,10 +720,11 @@ async fn get_albums(
     };
     let view = &access.view;
     let ctx = CoverCtx::new(&state, &access, &uri);
+    let albums_total = view.visible_album_indices().len();
     let (total, items) = match read_projection(&state, &access, |data| {
-        let ordered: Vec<usize> = match sort {
-            "recent" => user_album_list(view, view.index(), data, UserAlbumList::Recent, None),
-            "frequent" => user_album_list(view, view.index(), data, UserAlbumList::Frequent, None),
+        let (total, page): (usize, Vec<usize>) = match sort {
+            "recent" => user_album_list_page(view, view.index(), data, UserAlbumList::Recent, None, offset, limit),
+            "frequent" => user_album_list_page(view, view.index(), data, UserAlbumList::Frequent, None, offset, limit),
             _ => {
                 let list_type = match sort {
                     "artist" => AlbumListType::AlphabeticalByArtist,
@@ -727,26 +732,25 @@ async fn get_albums(
                     "random" => AlbumListType::Random,
                     _ => AlbumListType::AlphabeticalByName,
                 };
-                view.album_list(AlbumListQuery {
+                let indices = view.album_list(AlbumListQuery {
                     list_type,
-                    offset: 0,
-                    size: usize::MAX,
+                    offset,
+                    size: limit,
                     music_folder_id: None,
                     from_year: None,
                     to_year: None,
                     genre: None,
                     seed,
-                })
+                });
+                (albums_total, indices)
             }
         };
-        let page = page_of(&ordered, offset, limit);
         let items: Vec<MusicAlbumDto> = page
-            .items
             .iter()
             .filter_map(|position| view.album_by_index(*position))
             .map(|album| album_dto(view, data, album, &ctx))
             .collect();
-        (page.total, items)
+        (total, items)
     })
     .await
     {
@@ -770,10 +774,15 @@ async fn get_album(
     api_user: ApiUserContext,
     OriginalUri(uri): OriginalUri,
     Path(id): Path<String>,
+    Query(params): Query<Params>,
     ExtractAcceptHeader(accept): ExtractAcceptHeader,
 ) -> Response {
     let access = match resolve_access(&state, &api_user).await {
         Ok(access) => access,
+        Err(response) => return response,
+    };
+    let (offset, limit) = match parse_paging(&params) {
+        Ok(paging) => paging,
         Err(response) => return response,
     };
     let ctx = CoverCtx::new(&state, &access, &uri);
@@ -784,9 +793,15 @@ async fn get_album(
             tracks: track_dtos(
                 view,
                 data,
-                album.track_ids.iter().filter_map(|position| view.index().tracks().get(*position)),
+                album
+                    .track_ids
+                    .iter()
+                    .skip(offset)
+                    .take(limit)
+                    .filter_map(|position| view.index().tracks().get(*position)),
                 &ctx,
             ),
+            tracks_total: album.track_ids.len(),
         })
     })
     .await
@@ -794,10 +809,15 @@ async fn get_album(
         Ok(detail) => detail,
         Err(response) => return response,
     };
-    let Some(MusicAlbumDetailDto { album, tracks }) = detail else { return not_found() };
+    let Some(MusicAlbumDetailDto { album, tracks, tracks_total }) = detail else { return not_found() };
     stream_json_or_bin_object_response(
         accept.as_deref(),
-        vec![object_header_field("album", &album)],
+        vec![
+            object_header_field("album", &album),
+            object_header_field("tracks_total", &tracks_total),
+            object_header_field("offset", &offset),
+            object_header_field("limit", &limit),
+        ],
         vec![object_array_section("tracks", tracks.into_iter())],
         Vec::new(),
     )
@@ -850,45 +870,46 @@ async fn get_artists(
 }
 
 /// Top tracks of one artist from the user's plays: credited
-/// tracks with a play count, most played first. Candidates come
-/// from the artist albums, and only the first `limit` ranks sort:
-/// a partial selection keeps the rest unsorted past the page.
-fn top_track_ids(view: &MusicView, data: &UserStateData, artist_id: &str, limit: usize) -> Vec<std::sync::Arc<str>> {
-    let Some(artist_position) = view.artist_position(artist_id) else { return Vec::new() };
-    let Some(artist) = view.artist_by_id(artist_id) else { return Vec::new() };
-    let mut seen: HashSet<usize> = HashSet::new();
-    let mut scored: Vec<(std::sync::Arc<str>, u64, i64, String)> = Vec::new();
-    for album_position in &artist.album_ids {
-        let Some(album) = view.album_by_index(*album_position) else { continue };
-        for track_position in &album.track_ids {
-            if !seen.insert(*track_position) {
-                continue;
-            }
-            let Some(track) = view.index().tracks().get(*track_position) else { continue };
-            if !track.artist_ids.contains(&artist_position) && !track.album_artist_ids.contains(&artist_position) {
-                continue;
-            }
-            if let Some(stat) = data.plays.get(track.id.as_ref()) {
-                if stat.count > 0 {
-                    scored.push((
-                        std::sync::Arc::clone(&track.id),
-                        stat.count,
-                        stat.last_ms,
-                        track.title.to_lowercase(),
-                    ));
-                }
-            }
-        }
+/// tracks with a play count, most played first, plus the credited
+/// total before paging. Candidates come from the play records, so
+/// a guest credit on another artist's album counts too and the
+/// cost follows the history, not the catalog. Only the first
+/// `limit` ranks sort: a partial selection keeps the rest
+/// unsorted past the page.
+fn top_track_ids(
+    view: &MusicView,
+    data: &UserStateData,
+    artist_id: &str,
+    limit: usize,
+) -> (Vec<std::sync::Arc<str>>, usize) {
+    let Some(artist_position) = view.artist_position(artist_id) else { return (Vec::new(), 0) };
+    if view.artist_by_id(artist_id).is_none() {
+        return (Vec::new(), 0);
     }
+    let mut scored: Vec<(std::sync::Arc<str>, u64, i64, String)> = Vec::new();
+    for (track_id, stat) in &data.plays {
+        if stat.count == 0 {
+            continue;
+        }
+        let Some(track) = view.track_by_id(track_id.as_str()) else { continue };
+        if !track.artist_ids.contains(&artist_position) && !track.album_artist_ids.contains(&artist_position) {
+            continue;
+        }
+        scored.push((std::sync::Arc::clone(&track.id), stat.count, stat.last_ms, track.title.to_lowercase()));
+    }
+    let total = scored.len();
     let by_rank = |a: &(std::sync::Arc<str>, u64, i64, String), b: &(std::sync::Arc<str>, u64, i64, String)| {
         b.1.cmp(&a.1).then_with(|| b.2.cmp(&a.2)).then_with(|| a.3.cmp(&b.3)).then_with(|| a.0.cmp(&b.0))
     };
-    if scored.len() > limit && limit > 0 {
+    if scored.len() > limit {
+        if limit == 0 {
+            return (Vec::new(), total);
+        }
         scored.select_nth_unstable_by(limit - 1, by_rank);
         scored.truncate(limit);
     }
     scored.sort_by(by_rank);
-    scored.into_iter().map(|(id, _, _, _)| id).collect()
+    (scored.into_iter().map(|(id, _, _, _)| id).collect(), total)
 }
 
 async fn get_artist(
@@ -907,16 +928,22 @@ async fn get_artist(
         Ok(paging) => paging,
         Err(response) => return response,
     };
+    let (albums_offset, albums_limit) = match parse_albums_paging(&params) {
+        Ok(paging) => paging,
+        Err(response) => return response,
+    };
     let view = &access.view;
     let ctx = CoverCtx::new(&state, &access, &uri);
     let detail = match read_projection(&state, &access, |data| {
         view.artist_by_id(&id).map(|artist| {
-            let ranked = top_track_ids(view, data, &id, offset.saturating_add(limit));
+            let (ranked, top_tracks_total) = top_track_ids(view, data, &id, offset.saturating_add(limit));
             MusicArtistDetailDto {
                 artist: artist_dto(data, artist, &ctx),
                 albums: artist
                     .album_ids
                     .iter()
+                    .skip(albums_offset)
+                    .take(albums_limit)
                     .filter_map(|position| view.album_by_index(*position))
                     .map(|album| album_dto(view, data, album, &ctx))
                     .collect(),
@@ -927,6 +954,8 @@ async fn get_artist(
                     .filter_map(|track_id| view.track_by_id(track_id.as_ref()))
                     .map(|track| track_dto(view, data, track, &ctx))
                     .collect(),
+                albums_total: artist.album_ids.len(),
+                top_tracks_total,
             }
         })
     })
@@ -935,10 +964,20 @@ async fn get_artist(
         Ok(detail) => detail,
         Err(response) => return response,
     };
-    let Some(MusicArtistDetailDto { artist: artist_value, albums, top_tracks }) = detail else { return not_found() };
+    let Some(MusicArtistDetailDto { artist: artist_value, albums, top_tracks, albums_total, top_tracks_total }) =
+        detail
+    else {
+        return not_found();
+    };
     stream_json_or_bin_object_response(
         accept.as_deref(),
-        vec![object_header_field("artist", &artist_value)],
+        vec![
+            object_header_field("artist", &artist_value),
+            object_header_field("albums_total", &albums_total),
+            object_header_field("top_tracks_total", &top_tracks_total),
+            object_header_field("albums_offset", &albums_offset),
+            object_header_field("albums_limit", &albums_limit),
+        ],
         vec![
             object_array_section("albums", albums.into_iter()),
             object_array_section("top_tracks", top_tracks.into_iter()),
@@ -1061,13 +1100,13 @@ async fn get_genres(
         Err(response) => return response,
     };
     let view = &access.view;
-    let mut ordered: Vec<MusicGenre> = view.genres().to_vec();
-    ordered.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()).then_with(|| a.name.cmp(&b.name)));
-    let page = page_of(&ordered, offset, limit);
-    let items: Vec<MusicGenreDto> = page.items.iter().map(genre_dto).collect();
+    let ordered = view.genres_by_name();
+    let total = ordered.len();
+    let items: Vec<MusicGenreDto> =
+        ordered.iter().skip(offset).take(limit).map(|position| genre_dto(&view.genres()[*position])).collect();
     stream_json_or_bin_object_response(
         accept.as_deref(),
-        vec![object_header_field("total", &page.total)],
+        vec![object_header_field("total", &total)],
         vec![object_array_section("items", items.into_iter())],
         Vec::new(),
     )
@@ -1136,22 +1175,42 @@ async fn get_genre(
     )
 }
 
-/// Headers first, DTOs only for the page: own headers come from
-/// the epoch read, other owners contribute public headers read
-/// under their own locks, and unloaded owners from the shared
-/// disk listing. No whole user state clones here.
+/// Visible count, duration and cover of one listed playlist,
+/// computed once while its header is read.
+type PlaylistSummary = (usize, u64, Option<String>);
+
+/// Headers with their visible summaries first, DTOs only for the
+/// page: own headers come from the epoch read, other owners
+/// contribute public headers read under their own locks, and
+/// unloaded owners from the shared disk listing. Each summary is
+/// computed in the same read that produced its header, so a page
+/// item never re-reads or clones a whole playlist for its counts.
+/// With `own_only` only the caller's playlists list.
 #[allow(clippy::result_large_err)]
 async fn playlist_listing(
     state: &Arc<AppState>,
     access: &MusicAccess,
     username: &str,
-) -> Result<Vec<(String, crate::api::model::PlaylistHeaderInfo)>, Response> {
+    own_only: bool,
+) -> Result<Vec<(String, crate::api::model::PlaylistHeaderInfo, PlaylistSummary)>, Response> {
+    let view = &access.view;
     let own_headers = read_projection(state, access, |data| {
-        data.playlists.iter().map(crate::api::model::PlaylistHeaderInfo::from_playlist).collect::<Vec<_>>()
+        data.playlists
+            .iter()
+            .map(|playlist| {
+                (
+                    crate::api::model::PlaylistHeaderInfo::from_playlist(playlist),
+                    playlist_summary(view, &playlist.entries),
+                )
+            })
+            .collect::<Vec<_>>()
     })
     .await?;
-    let mut headers: Vec<(String, crate::api::model::PlaylistHeaderInfo)> =
-        own_headers.into_iter().map(|header| (username.to_string(), header)).collect();
+    let mut headers: Vec<(String, crate::api::model::PlaylistHeaderInfo, PlaylistSummary)> =
+        own_headers.into_iter().map(|(header, summary)| (username.to_string(), header, summary)).collect();
+    if own_only {
+        return Ok(headers);
+    }
     let mut seen: HashSet<String> = HashSet::new();
     seen.insert(username.to_string());
     for owner in state.subsonic_users.usernames() {
@@ -1159,20 +1218,45 @@ async fn playlist_listing(
             continue;
         }
         let Some(key) = state.subsonic_users.key_for_username(&owner) else { continue };
-        if let Ok(owned) = state.subsonic_users.playlist_headers(&key).await {
+        if !state.subsonic_users.is_loaded(&key) {
+            continue;
+        }
+        let view_ref = &access.view;
+        if let Ok(owned) = state
+            .subsonic_users
+            .read(&key, |data| {
+                data.playlists
+                    .iter()
+                    .filter(|playlist| playlist.public)
+                    .map(|playlist| {
+                        (
+                            crate::api::model::PlaylistHeaderInfo::from_playlist(playlist),
+                            playlist_summary(view_ref, &playlist.entries),
+                        )
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .await
+        {
             seen.insert(owner.clone());
-            headers.extend(owned.into_iter().filter(|header| header.public).map(|header| (owner.clone(), header)));
+            headers.extend(owned.into_iter().map(|(header, summary)| (owner.clone(), header, summary)));
         }
     }
-    for (owner, header) in state.subsonic_users.disk_playlist_headers().await {
-        if seen.contains(&owner) || !header.public {
+    for (owner, data) in state.subsonic_users.disk_snapshots_cached().await {
+        if seen.contains(&owner) {
             continue;
         }
         let Some(key) = state.subsonic_users.key_for_username(&owner) else { continue };
         if state.subsonic_users.is_loaded(&key) {
             continue;
         }
-        headers.push((owner, header));
+        for playlist in data.playlists.iter().filter(|playlist| playlist.public) {
+            headers.push((
+                owner.clone(),
+                crate::api::model::PlaylistHeaderInfo::from_playlist(playlist),
+                playlist_summary(view, &playlist.entries),
+            ));
+        }
     }
     // The listing await can outlive the account: when the
     // incarnation changed meanwhile, the copied own playlists
@@ -1188,8 +1272,40 @@ async fn playlist_listing(
     }
 }
 
-/// One page DTO from its header: the summary reads only this
-/// playlist under its owner lock (or the shared disk listing).
+/// How a listed playlist header fares against the owner's
+/// current record: the cached summary still fits, the record
+/// moved so only its entries can answer, or the playlist is gone
+/// for this viewer (deleted, or private for another user). Every
+/// edit grows the revision, so an unchanged revision means the
+/// header fields and the summary still name the same playlist.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PlaylistRecheck {
+    UseCached,
+    Recompute,
+    Gone,
+}
+
+fn playlist_recheck(
+    header: &crate::api::model::PlaylistHeaderInfo,
+    current: Option<&PlaylistData>,
+    own: bool,
+) -> PlaylistRecheck {
+    let Some(playlist) = current else { return PlaylistRecheck::Gone };
+    if !own && !playlist.public {
+        return PlaylistRecheck::Gone;
+    }
+    if playlist.revision == header.revision {
+        PlaylistRecheck::UseCached
+    } else {
+        PlaylistRecheck::Recompute
+    }
+}
+
+/// One page DTO from its listed header and summary. A loaded
+/// owner is rechecked under its lock at page time: a playlist
+/// that meanwhile turned private or was deleted drops out, and a
+/// loaded owner's in-memory state is authoritative, so no disk
+/// copy answers for it. An unloaded owner keeps its disk summary.
 #[allow(clippy::result_large_err)]
 async fn playlist_page_dto(
     state: &Arc<AppState>,
@@ -1198,43 +1314,57 @@ async fn playlist_page_dto(
     ctx: &CoverCtx,
     owner: &str,
     header: &crate::api::model::PlaylistHeaderInfo,
+    summary: &PlaylistSummary,
 ) -> Result<Option<MusicPlaylistDto>, Response> {
     let view = &access.view;
-    let summary = if owner == username {
+    let fresh = if owner == username {
+        let cached = summary.clone();
         read_projection(state, access, |data| {
-            data.playlists
-                .iter()
-                .find(|playlist| playlist.id == header.id)
-                .map(|playlist| playlist_summary(view, &playlist.entries))
+            data.playlists.iter().find(|playlist| playlist.id == header.id).and_then(|playlist| match playlist_recheck(
+                header,
+                Some(playlist),
+                true,
+            ) {
+                PlaylistRecheck::Gone => None,
+                PlaylistRecheck::UseCached => {
+                    Some((crate::api::model::PlaylistHeaderInfo::from_playlist(playlist), cached.clone()))
+                }
+                PlaylistRecheck::Recompute => Some((
+                    crate::api::model::PlaylistHeaderInfo::from_playlist(playlist),
+                    playlist_summary(view, &playlist.entries),
+                )),
+            })
         })
         .await?
     } else {
-        let loaded_summary = match state.subsonic_users.key_for_username(owner) {
-            Some(key) if state.subsonic_users.is_loaded(&key) => {
-                let view_ref = &access.view;
-                state
-                    .subsonic_users
-                    .read(&key, |data| {
-                        data.playlists
-                            .iter()
-                            .find(|playlist| playlist.id == header.id)
-                            .map(|playlist| playlist_summary(view_ref, &playlist.entries))
+        let Some(key) = state.subsonic_users.key_for_username(owner) else { return Ok(None) };
+        if state.subsonic_users.is_loaded(&key) {
+            let cached = summary.clone();
+            let view_ref = &access.view;
+            state
+                .subsonic_users
+                .read(&key, |data| {
+                    data.playlists.iter().find(|playlist| playlist.id == header.id).and_then(|playlist| {
+                        match playlist_recheck(header, Some(playlist), false) {
+                            PlaylistRecheck::Gone => None,
+                            PlaylistRecheck::UseCached => {
+                                Some((crate::api::model::PlaylistHeaderInfo::from_playlist(playlist), cached.clone()))
+                            }
+                            PlaylistRecheck::Recompute => Some((
+                                crate::api::model::PlaylistHeaderInfo::from_playlist(playlist),
+                                playlist_summary(view_ref, &playlist.entries),
+                            )),
+                        }
                     })
-                    .await
-                    .ok()
-                    .flatten()
-            }
-            _ => None,
-        };
-        match loaded_summary {
-            Some(summary) => Some(summary),
-            None => match state.subsonic_users.disk_playlist(&header.id).await {
-                Some((_, playlist)) => Some(playlist_summary(view, &playlist.entries)),
-                None => None,
-            },
+                })
+                .await
+                .ok()
+                .flatten()
+        } else {
+            Some((header.clone(), summary.clone()))
         }
     };
-    Ok(summary.map(|summary| playlist_dto_from_header(view, header, owner, &summary, ctx)))
+    Ok(fresh.map(|(header, summary)| playlist_dto_from_header(view, &header, owner, &summary, ctx)))
 }
 
 async fn get_playlists(
@@ -1252,16 +1382,21 @@ async fn get_playlists(
         Ok(paging) => paging,
         Err(response) => return response,
     };
+    let own_only = match params.get("own").map(String::as_str) {
+        Some("true") => true,
+        Some("false") | None => false,
+        Some(_) => return bad_request("invalid_own"),
+    };
     let ctx = CoverCtx::new(&state, &access, &uri);
     let username = api_user.user.username.clone();
-    let headers = match playlist_listing(&state, &access, &username).await {
+    let headers = match playlist_listing(&state, &access, &username, own_only).await {
         Ok(headers) => headers,
         Err(response) => return response,
     };
     let total = headers.len();
     let mut items: Vec<MusicPlaylistDto> = Vec::new();
-    for (owner, header) in headers.into_iter().skip(offset).take(limit) {
-        let dto = match playlist_page_dto(&state, &access, &username, &ctx, &owner, &header).await {
+    for (owner, header, summary) in headers.into_iter().skip(offset).take(limit) {
+        let dto = match playlist_page_dto(&state, &access, &username, &ctx, &owner, &header, &summary).await {
             Ok(dto) => dto,
             Err(response) => return response,
         };
@@ -1359,10 +1494,26 @@ async fn get_playlist(
     let username = api_user.user.username.clone();
     let own = match read_projection(&state, &access, |data| {
         data.playlists.iter().find(|playlist| playlist.id == id).map(|playlist| {
-            let visible = visible_tracks(view, &playlist.entries);
-            let total = visible.len();
-            let dto = playlist_dto(view, playlist, &username, &ctx);
-            let tracks = track_dtos(view, data, visible.into_iter().skip(offset).take(limit), &ctx);
+            // One pass: visible total, duration, cover and the page
+            // tracks come from the same entry walk.
+            let mut total: usize = 0;
+            let mut duration: u64 = 0;
+            let mut cover_id: Option<String> = None;
+            let mut page: Vec<&MusicTrack> = Vec::new();
+            for entry in &playlist.entries {
+                let Some(track) = view.track_by_id(entry.as_str()) else { continue };
+                if cover_id.is_none() {
+                    cover_id = view.album_cover_id(track.album_id);
+                }
+                duration += u64::from(track.duration_secs.unwrap_or(0));
+                if total >= offset && page.len() < limit {
+                    page.push(track);
+                }
+                total += 1;
+            }
+            let header = crate::api::model::PlaylistHeaderInfo::from_playlist(playlist);
+            let dto = playlist_dto_from_header(view, &header, &username, &(total, duration, cover_id), &ctx);
+            let tracks = track_dtos(view, data, page.into_iter(), &ctx);
             (dto, total, tracks)
         })
     })
@@ -1376,28 +1527,34 @@ async fn get_playlist(
     }
     if let Some((owner, playlist)) = playlist_owner(&state, &id).await {
         if playlist.public {
-            let dto = playlist_dto(view, &playlist, &owner, &ctx);
-            let total = dto.song_count;
-            let entries = playlist.entries.clone();
+            // One pass over the loaded snapshot, no entry clone:
+            // summary and page track ids come from the same walk.
+            let mut total: usize = 0;
+            let mut duration: u64 = 0;
+            let mut cover_id: Option<String> = None;
+            let mut page_ids: Vec<String> = Vec::new();
+            for entry in &playlist.entries {
+                let Some(track) = view.track_by_id(entry.as_str()) else { continue };
+                if cover_id.is_none() {
+                    cover_id = view.album_cover_id(track.album_id);
+                }
+                duration += u64::from(track.duration_secs.unwrap_or(0));
+                if total >= offset && page_ids.len() < limit {
+                    page_ids.push(track.id.to_string());
+                }
+                total += 1;
+            }
+            let header = crate::api::model::PlaylistHeaderInfo::from_playlist(&playlist);
+            let dto = playlist_dto_from_header(view, &header, &owner, &(total, duration, cover_id), &ctx);
             let tracks = match read_projection(&state, &access, |data| {
-                track_dtos(
-                    view,
-                    data,
-                    entries.iter().filter_map(|track_id| view.track_by_id(track_id.as_str())).skip(offset).take(limit),
-                    &ctx,
-                )
+                track_dtos(view, data, page_ids.iter().filter_map(|track_id| view.track_by_id(track_id.as_str())), &ctx)
             })
             .await
             {
                 Ok(tracks) => tracks,
                 Err(response) => return response,
             };
-            return stream_playlist_detail(
-                accept.as_deref(),
-                &dto,
-                usize::try_from(total).unwrap_or(usize::MAX),
-                tracks,
-            );
+            return stream_playlist_detail(accept.as_deref(), &dto, total, tracks);
         }
     }
     not_found()
@@ -1654,8 +1811,8 @@ async fn post_playlist(
     let ctx = CoverCtx::new(&state, &access, &uri);
     // A source expands into this one create, so a failed expansion
     // or an over-cap source leaves no playlist behind.
-    let mut track_ids: Vec<String> = body.track_ids.clone();
-    if let Some(source) = &body.source {
+    let MusicPlaylistCreateRequestDto { name, mut track_ids, source } = body;
+    if let Some(source) = &source {
         let (ids, total) =
             match expand_source_ids(&state, &access, &source.source, &source.id, MAX_PLAYLIST_ENTRIES).await {
                 Ok(expanded) => expanded,
@@ -1669,35 +1826,46 @@ async fn post_playlist(
         }
         track_ids.extend(ids);
     }
-    let mut pairs: Vec<(&str, &str)> = vec![("name", body.name.as_str())];
-    for track_id in &track_ids {
-        pairs.push(("songId", track_id.as_str()));
+    if track_ids.iter().any(|track_id| !access.view.track_visible(track_id)) {
+        return not_found();
     }
-    let params = subsonic_params(&pairs);
-    let request = jwt_subsonic_request(Arc::clone(&state), &access, &api_user, params);
-    let created = match ss_create_playlist(request).await {
-        Ok(value) => value,
-        Err(err) => return subsonic_error_response(err),
-    };
-    let Some(playlist_id) = created.pointer("/playlist/id").and_then(|value| value.as_str()).map(str::to_string) else {
-        log::warn!("music playlist create answer carries no playlist id");
-        return error_response(StatusCode::INTERNAL_SERVER_ERROR, "internal_error");
-    };
-    let view = &access.view;
-    let username = &api_user.user.username;
-    let header = match read_projection(&state, &access, |data| {
-        data.playlists
-            .iter()
-            .find(|playlist| playlist.id == playlist_id)
-            .map(|playlist| playlist_dto(view, playlist, username, &ctx))
-    })
-    .await
-    {
-        Ok(header) => header,
-        Err(response) => return response,
-    };
-    let Some(header) = header else { return not_found() };
-    (StatusCode::CREATED, Json(header)).into_response()
+    // The create commits here directly and answers from the
+    // header built inside the commit, so no whole-state clone
+    // or protocol payload travels through this handler.
+    let view = Arc::clone(&access.view);
+    let now = now_ms();
+    let result = state
+        .subsonic_users
+        .update_if_epoch(&access.key, access.epoch, move |data| {
+            ensure_name_len(&name)?;
+            ensure_playlist_room(data.playlists.len())?;
+            ensure_playlist_entries(track_ids.len())?;
+            let playlist = PlaylistData {
+                id: format!("pl-{}", uuid::Uuid::new_v4()),
+                name,
+                comment: None,
+                public: false,
+                created_ms: now,
+                changed_ms: now,
+                entries: track_ids,
+                source_url: None,
+                order: data.next_playlist_order,
+                revision: 1,
+            };
+            data.next_playlist_order = data.next_playlist_order.saturating_add(1);
+            let header = crate::api::model::PlaylistHeaderInfo::from_playlist(&playlist);
+            let summary = playlist_summary(&view, &playlist.entries);
+            data.upsert_playlist(playlist);
+            Ok((header, summary))
+        })
+        .await;
+    match result {
+        Ok((header, summary)) => {
+            let dto = playlist_dto_from_header(&access.view, &header, &api_user.user.username, &summary, &ctx);
+            (StatusCode::CREATED, Json(dto)).into_response()
+        }
+        Err(err) => store_error_response(err),
+    }
 }
 
 /// Stored indices of the visible entries, in playlist order.
@@ -1816,6 +1984,7 @@ async fn expand_source_ids(
             }
             read_projection(state, access, |data| {
                 top_track_ids(view, data, id, usize::MAX)
+                    .0
                     .into_iter()
                     .map(|track_id| track_id.to_string())
                     .collect::<Vec<_>>()
@@ -1885,6 +2054,64 @@ async fn resolve_playlist_source_ops(
     Ok((ops, source_totals))
 }
 
+/// Header and visible summary of one applied playlist batch.
+type PlaylistBatchAnswer = (crate::api::model::PlaylistHeaderInfo, (usize, u64, Option<String>));
+
+/// Applies one resolved playlist batch on the stored record.
+/// One entry backup plus the header scalars are the restore
+/// point, so a rejected batch keeps the old name, public flag
+/// and entries without cloning the whole playlist twice.
+#[allow(clippy::result_large_err)]
+fn apply_playlist_batch(
+    playlist: &mut PlaylistData,
+    ops: &[MusicPlaylistOp],
+    source_totals: &[Option<usize>],
+    view: &MusicView,
+    has_ops: bool,
+    now: i64,
+) -> Result<PlaylistBatchAnswer, UserStateError> {
+    let backup_entries = playlist.entries.clone();
+    let backup_name = playlist.name.clone();
+    let backup_comment = playlist.comment.clone();
+    let backup_public = playlist.public;
+    let backup_changed_ms = playlist.changed_ms;
+    let backup_revision = playlist.revision;
+    let mut apply_error: Option<UserStateError> = None;
+    for (op, total) in ops.iter().zip(source_totals.iter()) {
+        if let Some(total) = total {
+            if playlist.entries.len() + *total > MAX_PLAYLIST_ENTRIES {
+                apply_error = Some(UserStateError::limit("limit"));
+                break;
+            }
+        }
+        if let Err(err) = apply_playlist_op(playlist, op, view) {
+            apply_error = Some(err);
+            break;
+        }
+    }
+    if apply_error.is_none() {
+        if let Err(err) = ensure_playlist_entries(playlist.entries.len()) {
+            apply_error = Some(err);
+        }
+    }
+    if let Some(err) = apply_error {
+        playlist.entries = backup_entries;
+        playlist.name = backup_name;
+        playlist.comment = backup_comment;
+        playlist.public = backup_public;
+        playlist.changed_ms = backup_changed_ms;
+        playlist.revision = backup_revision;
+        return Err(err);
+    }
+    if has_ops {
+        playlist.changed_ms = now;
+        playlist.bump_revision();
+    }
+    let header = crate::api::model::PlaylistHeaderInfo::from_playlist(playlist);
+    let summary = playlist_summary(view, &playlist.entries);
+    Ok((header, summary))
+}
+
 async fn post_playlist_ops(
     State(state): State<Arc<AppState>>,
     api_user: ApiUserContext,
@@ -1949,26 +2176,7 @@ async fn post_playlist_ops(
                     return Err(UserStateError::PlaylistSuperseded);
                 }
             }
-            // Every edit runs on a copy first; the stored record
-            // moves only when the whole batch applied within the
-            // entry limit, so a rejected batch keeps the old name,
-            // public flag and entries.
-            let mut work = playlist.clone();
-            for (op, total) in ops.iter().zip(source_totals.iter()) {
-                if let Some(total) = total {
-                    if work.entries.len() + *total > MAX_PLAYLIST_ENTRIES {
-                        return Err(UserStateError::limit("limit"));
-                    }
-                }
-                apply_playlist_op(&mut work, op, &view)?;
-            }
-            ensure_playlist_entries(work.entries.len())?;
-            if has_ops {
-                work.changed_ms = now;
-                work.bump_revision();
-            }
-            *playlist = work;
-            let edited = playlist.clone();
+            let edited = apply_playlist_batch(playlist, &ops, &source_totals, &view, has_ops, now)?;
             data.touch_playlist(&playlist_id);
             Ok(edited)
         })
@@ -1976,7 +2184,10 @@ async fn post_playlist_ops(
     match result {
         // The answer carries the header only; the track list
         // stays with the paged detail read.
-        Ok(playlist) => Json(playlist_dto(&access.view, &playlist, &api_user.user.username, &ctx)).into_response(),
+        Ok((header, summary)) => {
+            Json(playlist_dto_from_header(&access.view, &header, &api_user.user.username, &summary, &ctx))
+                .into_response()
+        }
         // A not-found from the batch itself (a track outside the
         // target) answers 404 like the feeds before it; only a
         // playlist outside the caller's own list takes the
@@ -2071,48 +2282,45 @@ async fn save_spotify_playlist(
     access: &MusicAccess,
     name: &str,
     source_url: &str,
-    entries: &[String],
+    entries: Vec<String>,
     destination_playlist_id: Option<&str>,
-) -> Result<PlaylistData, Response> {
+) -> Result<String, Response> {
     let now = now_ms();
     let name = name.to_string();
     let source_url = source_url.to_string();
-    let entries = entries.to_vec();
     let destination = destination_playlist_id.map(str::to_string);
     let mismatch = std::sync::atomic::AtomicBool::new(false);
+    let mismatch_ref = &mismatch;
     let result = state
         .subsonic_users
-        .update_if_epoch(&access.key, access.epoch, |data| {
+        .update_if_epoch(&access.key, access.epoch, move |data| {
             if let Some(destination_id) = &destination {
                 let Some(existing) = data.playlists.iter_mut().find(|playlist| playlist.id == *destination_id) else {
-                    mismatch.store(true, std::sync::atomic::Ordering::SeqCst);
+                    mismatch_ref.store(true, std::sync::atomic::Ordering::SeqCst);
                     return Err(UserStateError::Superseded);
                 };
                 if existing.source_url.as_deref() != Some(source_url.as_str()) {
-                    mismatch.store(true, std::sync::atomic::Ordering::SeqCst);
+                    mismatch_ref.store(true, std::sync::atomic::Ordering::SeqCst);
                     return Err(UserStateError::Superseded);
                 }
                 ensure_playlist_entries(entries.len())?;
-                existing.entries.clone_from(&entries);
+                let playlist_id = existing.id.clone();
+                existing.entries = entries;
                 existing.changed_ms = now;
                 existing.bump_revision();
-                let edited = existing.clone();
-                if let Some(destination_id) = &destination {
-                    data.touch_playlist(destination_id);
-                }
-                return Ok(edited);
+                data.touch_playlist(&playlist_id);
+                return Ok(playlist_id);
             }
             if let Some(existing) =
                 data.playlists.iter_mut().find(|playlist| playlist.source_url.as_deref() == Some(source_url.as_str()))
             {
                 ensure_playlist_entries(entries.len())?;
-                existing.entries.clone_from(&entries);
+                let playlist_id = existing.id.clone();
+                existing.entries = entries;
                 existing.changed_ms = now;
                 existing.bump_revision();
-                let playlist_id = existing.id.clone();
-                let edited = existing.clone();
                 data.touch_playlist(&playlist_id);
-                return Ok(edited);
+                return Ok(playlist_id);
             }
             // Only the create branch uses the submitted name, so
             // only it checks the name length.
@@ -2123,18 +2331,19 @@ async fn save_spotify_playlist(
             data.next_playlist_order = data.next_playlist_order.saturating_add(1);
             let playlist = PlaylistData {
                 id: format!("pl-{}", uuid::Uuid::new_v4()),
-                name: name.clone(),
+                name,
                 comment: None,
                 public: false,
                 created_ms: now,
                 changed_ms: now,
-                entries: entries.clone(),
-                source_url: Some(source_url.clone()),
+                entries,
+                source_url: Some(source_url),
                 order,
                 revision: 1,
             };
-            data.upsert_playlist(playlist.clone());
-            Ok(playlist)
+            let playlist_id = playlist.id.clone();
+            data.upsert_playlist(playlist);
+            Ok(playlist_id)
         })
         .await;
     if mismatch.load(std::sync::atomic::Ordering::SeqCst) {
@@ -2216,12 +2425,12 @@ async fn post_spotify_import(
             &access,
             &name,
             &source_url,
-            &entries,
+            entries,
             body.destination_playlist_id.as_deref(),
         )
         .await
         {
-            Ok(playlist) => playlist_id = Some(playlist.id),
+            Ok(id) => playlist_id = Some(id),
             Err(response) => return response,
         }
     }
@@ -2265,6 +2474,42 @@ fn parse_queue_paging(params: &Params) -> Result<(usize, usize, bool), Response>
     Ok((offset, limit, around_current))
 }
 
+/// Visible geometry of one queue page: total visible entries,
+/// the visible index of the current entry, the page offset to
+/// answer, and the page entries as entry and track ids.
+type QueuePage = (usize, Option<usize>, usize, Vec<(u64, std::sync::Arc<str>)>);
+
+/// First pass counts the visible entries and locates the current
+/// one without keeping them; second pass collects only the page.
+fn queue_page(view: &MusicView, queue: &QueueData, offset: usize, limit: usize, around_current: bool) -> QueuePage {
+    let mut total: usize = 0;
+    let mut current_index: Option<usize> = None;
+    for entry in &queue.entries {
+        if view.track_visible(entry.track_id.as_str()) {
+            if queue.current_entry_id == Some(entry.entry_id) {
+                current_index = Some(total);
+            }
+            total += 1;
+        }
+    }
+    let page_offset = if around_current { current_index.map_or(offset, |index| index / limit * limit) } else { offset };
+    let end = page_offset.saturating_add(limit);
+    let mut page: Vec<(u64, std::sync::Arc<str>)> = Vec::new();
+    let mut seen: usize = 0;
+    for entry in &queue.entries {
+        if seen >= end {
+            break;
+        }
+        if let Some(track) = view.track_by_id(entry.track_id.as_str()) {
+            if seen >= page_offset {
+                page.push((entry.entry_id, std::sync::Arc::clone(&track.id)));
+            }
+            seen += 1;
+        }
+    }
+    (total, current_index, page_offset, page)
+}
+
 async fn get_queue(
     State(state): State<Arc<AppState>>,
     api_user: ApiUserContext,
@@ -2284,23 +2529,15 @@ async fn get_queue(
     let view = &access.view;
     let projected = match read_projection(&state, &access, |data| {
         let queue = &data.play_queue;
-        let visible: Vec<(u64, &MusicTrack)> = queue
-            .entries
-            .iter()
-            .filter_map(|entry| view.track_by_id(entry.track_id.as_str()).map(|track| (entry.entry_id, track)))
-            .collect();
-        let total = visible.len();
-        let current_index =
-            queue.current_entry_id.and_then(|entry_id| visible.iter().position(|(id, _)| *id == entry_id));
+        let (total, current_index, page_offset, page) = queue_page(view, queue, offset, limit, around_current);
         let current_entry_id = if current_index.is_some() { queue.current_entry_id } else { None };
         let position_ms = if current_index.is_some() { queue.position_ms.max(0) } else { 0 };
-        let page_offset =
-            if around_current { current_index.map_or(offset, |index| index / limit * limit) } else { offset };
-        let entries: Vec<MusicQueueEntryDto> = visible
+        let entries: Vec<MusicQueueEntryDto> = page
             .into_iter()
-            .skip(page_offset)
-            .take(limit)
-            .map(|(entry_id, track)| MusicQueueEntryDto { entry_id, track: track_dto(view, data, track, &ctx) })
+            .filter_map(|(entry_id, track_id)| {
+                view.track_by_id(track_id.as_ref())
+                    .map(|track| MusicQueueEntryDto { entry_id, track: track_dto(view, data, track, &ctx) })
+            })
             .collect();
         (
             queue.revision,
@@ -2621,6 +2858,7 @@ async fn post_queue_ops(
     };
     let view = Arc::clone(&access.view);
     let revision = body.revision;
+    let position_version = body.position_version;
     let now = now_ms();
     let result = state
         .subsonic_users
@@ -2630,6 +2868,21 @@ async fn post_queue_ops(
                     return Err(UserStateError::Superseded);
                 }
             }
+            let before_current = data.play_queue.current_entry_id;
+            let before_position = data.play_queue.position_ms;
+            let stored_position_version = data.play_queue.position_version;
+            // Edits that always write the current slot, on top of
+            // edits that only write it when they remove the
+            // current entry (checked against the applied copy).
+            let direct_current_write = ops.iter().any(|op| {
+                matches!(
+                    op,
+                    ResolvedQueueOp::PlaySource { .. }
+                        | ResolvedQueueOp::Other(
+                            MusicQueueOp::SetCurrent { .. } | MusicQueueOp::Play { .. } | MusicQueueOp::Clear,
+                        )
+                )
+            });
             let mut queue = data.play_queue.clone();
             let mut created: Vec<u64> = Vec::new();
             for op in &ops {
@@ -2639,6 +2892,15 @@ async fn post_queue_ops(
                 }
             }
             ensure_queue_entries(queue.entries.len())?;
+            let writes_current = direct_current_write
+                || queue.current_entry_id != before_current
+                || queue.position_ms != before_position;
+            if writes_current {
+                if position_version != Some(stored_position_version) {
+                    return Err(UserStateError::PositionSuperseded);
+                }
+                queue.bump_position_version();
+            }
             if !ops.is_empty() {
                 queue.bump_revision();
                 queue.changed_ms = now;
@@ -3953,6 +4215,206 @@ mod tests {
         assert_eq!(status, StatusCode::NOT_FOUND, "private playlist of alice");
     }
 
+    #[test]
+    fn queue_page_counts_visible_and_locates_current_without_collecting_all() {
+        let mut tracks = Vec::new();
+        for (index, title) in ["A", "B", "C", "D"].iter().enumerate() {
+            let mut metadata = test_track(title, "Artist", "Album");
+            metadata.duration_secs = Some(60);
+            tracks.push(entry(&format!("/lib/Artist/Album/0{index} - {title}.mp3"), metadata));
+        }
+        let index = Arc::new(MusicIndex::build(
+            &tracks,
+            &[MusicScanDir {
+                path: "/lib".to_string(),
+                name: String::new(),
+                content_type: LibraryContentType::Music,
+                recursive: true,
+            }],
+            "The",
+        ));
+        let track_id = |title: &str| {
+            index.tracks().iter().find(|track| track.title.as_ref() == title).expect("fixture track").id.to_string()
+        };
+        // B stays hidden for this view.
+        let view = MusicView::build(
+            Arc::clone(&index),
+            Arc::new(TargetMusicSet::new([track_id("A"), track_id("C"), track_id("D")])),
+        );
+        let queue_entry = |order: u64, entry_id: u64, title: &str| crate::api::model::QueueEntryData {
+            order,
+            entry_id,
+            track_id: track_id(title),
+        };
+        let queue = QueueData {
+            entries: vec![
+                queue_entry(10, 100, "A"),
+                queue_entry(20, 200, "B"),
+                queue_entry(30, 300, "C"),
+                queue_entry(40, 400, "D"),
+            ],
+            current_entry_id: Some(300),
+            ..QueueData::default()
+        };
+        let (total, current, offset, page) = queue_page(&view, &queue, 0, 1, true);
+        assert_eq!(total, 3);
+        assert_eq!(current, Some(1));
+        assert_eq!(offset, 1);
+        assert_eq!(page, vec![(300, Arc::from(track_id("C").as_str()))]);
+        let (total, current, offset, page) = queue_page(&view, &queue, 0, 2, true);
+        assert_eq!((total, current, offset), (3, Some(1), 0));
+        assert_eq!(page, vec![(100, Arc::from(track_id("A").as_str())), (300, Arc::from(track_id("C").as_str()))]);
+        let (_, _, _, page) = queue_page(&view, &queue, 5, 2, false);
+        assert_eq!(page, Vec::<(u64, Arc<str>)>::new());
+        let hidden_current = QueueData { current_entry_id: Some(200), ..queue.clone() };
+        let (total, current, _, _) = queue_page(&view, &hidden_current, 0, 2, false);
+        assert_eq!((total, current), (3, None), "a hidden current entry has no index");
+    }
+
+    #[test]
+    fn playlist_recheck_drops_private_and_deleted_and_recomputes_moved() {
+        let header = crate::api::model::PlaylistHeaderInfo {
+            id: "pl-1".to_string(),
+            name: "One".to_string(),
+            comment: None,
+            public: true,
+            created_ms: 1,
+            changed_ms: 2,
+            source_url: None,
+            revision: 3,
+        };
+        let playlist = |public: bool, revision: u64| PlaylistData {
+            id: "pl-1".to_string(),
+            name: "One".to_string(),
+            comment: None,
+            public,
+            created_ms: 1,
+            changed_ms: 2,
+            entries: vec!["tr-1".to_string()],
+            source_url: None,
+            order: 0,
+            revision,
+        };
+        assert_eq!(playlist_recheck(&header, None, false), PlaylistRecheck::Gone);
+        assert_eq!(playlist_recheck(&header, None, true), PlaylistRecheck::Gone);
+        assert_eq!(playlist_recheck(&header, Some(&playlist(false, 3)), false), PlaylistRecheck::Gone);
+        assert_eq!(playlist_recheck(&header, Some(&playlist(false, 3)), true), PlaylistRecheck::UseCached);
+        assert_eq!(playlist_recheck(&header, Some(&playlist(true, 3)), false), PlaylistRecheck::UseCached);
+        assert_eq!(playlist_recheck(&header, Some(&playlist(true, 4)), false), PlaylistRecheck::Recompute);
+        assert_eq!(playlist_recheck(&header, Some(&playlist(false, 4)), true), PlaylistRecheck::Recompute);
+    }
+
+    #[test]
+    fn cover_urls_mint_once_per_cover_per_request() {
+        let ctx = CoverCtx {
+            secret: [7; 32],
+            subject: "music:alice-id".to_string(),
+            subject_handle: "0".repeat(32),
+            media_base: "/api/v1/music".to_string(),
+            minted: std::sync::Mutex::new(HashMap::new()),
+        };
+        let first = ctx.cover_url("cover-a");
+        assert_eq!(ctx.cover_url("cover-a"), first);
+        assert_eq!(ctx.minted.lock().expect("minted lock").len(), 1);
+        let other = ctx.cover_url("cover-b");
+        assert_ne!(other, first);
+        assert_eq!(ctx.minted.lock().expect("minted lock").len(), 2);
+        assert_eq!(ctx.url_for(Some("cover-a")), Some(first));
+        assert_eq!(ctx.url_for(None), None);
+    }
+
+    /// A guest-credited track counts for the guest artist even
+    /// though the album artist owns the album: the guest owns no
+    /// album, so only a credited-track scan can find the play.
+    #[test]
+    fn top_tracks_include_guest_credited_tracks() {
+        let mut guest_track = test_track("Guest Song", "Guest Singer", "Zoo");
+        guest_track.album_artist = Some("Beta Band".to_string());
+        guest_track.duration_secs = Some(120);
+        let mut band_track = test_track("Band Song", "Beta Band", "Zoo");
+        band_track.duration_secs = Some(130);
+        let entries = vec![
+            entry("/lib/Beta Band/Zoo/01 - Guest Song.mp3", guest_track),
+            entry("/lib/Beta Band/Zoo/02 - Band Song.mp3", band_track),
+        ];
+        let index = Arc::new(MusicIndex::build(
+            &entries,
+            &[MusicScanDir {
+                path: "/lib".to_string(),
+                name: String::new(),
+                content_type: LibraryContentType::Music,
+                recursive: true,
+            }],
+            "The",
+        ));
+        let track_id = |title: &str| {
+            index.tracks().iter().find(|track| track.title.as_ref() == title).expect("fixture track").id.to_string()
+        };
+        let artist_id = |name: &str| {
+            index.artists().iter().find(|artist| artist.name.as_ref() == name).expect("fixture artist").id.to_string()
+        };
+        let (guest_id, band_id) = (artist_id("Guest Singer"), artist_id("Beta Band"));
+        let (guest_track_id, band_track_id) = (track_id("Guest Song"), track_id("Band Song"));
+        let view = MusicView::build(
+            Arc::clone(&index),
+            Arc::new(TargetMusicSet::new([guest_track_id.clone(), band_track_id.clone()])),
+        );
+        let guest = view.artist_by_id(&guest_id).expect("guest is a visible artist");
+        assert_eq!(guest.album_ids.len(), 0, "the guest owns no album");
+        let mut data = UserStateData::default();
+        data.set_play(guest_track_id.clone(), PlayStat { count: 7, last_ms: 3000 });
+        data.set_play(band_track_id.clone(), PlayStat { count: 5, last_ms: 2000 });
+        assert_eq!(top_track_ids(&view, &data, &guest_id, usize::MAX), (vec![Arc::from(guest_track_id.as_str())], 1));
+        assert_eq!(
+            top_track_ids(&view, &data, &band_id, usize::MAX),
+            (vec![Arc::from(guest_track_id.as_str()), Arc::from(band_track_id.as_str())], 2),
+            "the album artist is credited on both tracks and ranks by plays"
+        );
+        assert_eq!(top_track_ids(&view, &data, &guest_id, 0), (Vec::<Arc<str>>::new(), 1));
+    }
+
+    #[tokio::test]
+    async fn playlists_own_only_listing_excludes_other_owners() {
+        let env = setup_env().await;
+        let (status, body) = get(&env.state, &env.alice, "/api/v1/me/music/playlists?own=true").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["total"], 2);
+        assert_eq!(item_ids(&body), vec!["pl-mine", "pl-alice-public"]);
+        assert_eq!(body["items"][0]["song_count"], 2);
+        assert_eq!(body["items"][0]["revision"], 0);
+        let (status, body) = get(&env.state, &env.alice, "/api/v1/me/music/playlists?own=false").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["total"], 3, "without own=true the public playlists join again");
+    }
+
+    #[tokio::test]
+    async fn album_and_artist_details_page_their_sections() {
+        let env = setup_env().await;
+        let ids = &env.ids;
+        let (status, body) =
+            get(&env.state, &env.alice, &format!("/api/v1/me/music/albums/{}?offset=1&limit=1", ids.abbey_album)).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["tracks_total"], 2);
+        assert_eq!(titles(body["tracks"].as_array().expect("tracks")), vec!["Abbey Two"]);
+        let (status, body) =
+            get(&env.state, &env.alice, &format!("/api/v1/me/music/albums/{}?offset=2&limit=1", ids.abbey_album)).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["tracks_total"], 2);
+        assert_eq!(body["tracks"], serde_json::json!([]));
+
+        let (status, body) = get(
+            &env.state,
+            &env.alice,
+            &format!("/api/v1/me/music/artists/{}?albums_offset=1&albums_limit=1", ids.beta_artist),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["albums_total"], 1);
+        assert_eq!(body["albums"], serde_json::json!([]));
+        assert_eq!(body["top_tracks_total"], 2);
+        assert_eq!(titles(body["top_tracks"].as_array().expect("top tracks")), vec!["Alpha Song", "Zulu Song"]);
+    }
+
     #[tokio::test]
     async fn search_sections_are_exact_and_limited_per_section() {
         let env = setup_env().await;
@@ -4616,25 +5078,26 @@ mod tests {
             &env.alice,
             "POST",
             "/api/v1/me/music/queue/ops",
-            Some(
-                serde_json::json!({ "ops": [{ "op": "play", "track_ids": [ids.alpha, ids.zulu], "start_index": 1 }] }),
-            ),
+            Some(serde_json::json!({
+                "position_version": 0,
+                "ops": [{ "op": "play", "track_ids": [ids.alpha, ids.zulu], "start_index": 1 }]
+            })),
         )
         .await;
         assert_eq!(status, StatusCode::OK, "{body}");
-        assert_eq!(body, serde_json::json!({ "revision": 1, "created_entry_ids": [1, 2], "position_version": 0 }));
+        assert_eq!(body, serde_json::json!({ "revision": 1, "created_entry_ids": [1, 2], "position_version": 1 }));
         let (status, body) = call_jwt(
             &env.state,
             &env.alice,
             "PUT",
             "/api/v1/me/music/queue/position",
-            Some(serde_json::json!({ "revision": 1, "entry_id": 2, "position_ms": 42000 })),
+            Some(serde_json::json!({ "revision": 1, "entry_id": 2, "position_ms": 42000, "position_version": 1 })),
         )
         .await;
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(
             body,
-            serde_json::json!({ "revision": 1, "entry_id": 2, "position_ms": 42000, "position_version": 1 })
+            serde_json::json!({ "revision": 1, "entry_id": 2, "position_ms": 42000, "position_version": 2 })
         );
         let expected_queue_ids = vec![ids.alpha.clone(), ids.zulu.clone()];
         let expected_titles = vec!["Alpha Song".to_string(), "Zulu Song".to_string()];
@@ -4962,11 +5425,14 @@ mod tests {
             &env.alice,
             "POST",
             "/api/v1/me/music/queue/ops",
-            Some(serde_json::json!({ "revision": 3, "ops": [{ "op": "set_current", "entry_id": 3, "position_ms": 7000 }] })),
+            Some(serde_json::json!({
+                "revision": 3, "position_version": 0,
+                "ops": [{ "op": "set_current", "entry_id": 3, "position_ms": 7000 }]
+            })),
         )
         .await;
         assert_eq!(status, StatusCode::OK, "{body}");
-        assert_eq!(body, serde_json::json!({ "revision": 4, "created_entry_ids": [], "position_version": 0 }));
+        assert_eq!(body, serde_json::json!({ "revision": 4, "created_entry_ids": [], "position_version": 1 }));
         let data = snapshot(&env).await;
         assert_eq!(data.play_queue.current_entry_id, Some(3));
         assert_eq!(data.play_queue.position_ms, 7000);
@@ -4980,7 +5446,7 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::OK, "{body}");
-        assert_eq!(body, serde_json::json!({ "revision": 5, "created_entry_ids": [], "position_version": 0 }));
+        assert_eq!(body, serde_json::json!({ "revision": 5, "created_entry_ids": [], "position_version": 1 }));
         let data = snapshot(&env).await;
         assert_eq!(
             tracks_of(&data),
@@ -4998,7 +5464,7 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::OK, "{body}");
-        assert_eq!(body, serde_json::json!({ "revision": 6, "created_entry_ids": [], "position_version": 0 }));
+        assert_eq!(body, serde_json::json!({ "revision": 6, "created_entry_ids": [], "position_version": 1 }));
         let data = snapshot(&env).await;
         assert_eq!(tracks_of(&data), vec![ids.zulu.clone(), ids.alpha.clone(), ids.middle.clone()]);
         assert_eq!(entry_ids_of(&data), vec![2, 1, 3]);
@@ -5008,13 +5474,14 @@ mod tests {
             &env.alice,
             "POST",
             "/api/v1/me/music/queue/ops",
-            Some(
-                serde_json::json!({ "ops": [{ "op": "play", "track_ids": [ids.alpha.clone(), abbey_two], "start_index": 1 }] }),
-            ),
+            Some(serde_json::json!({
+                "position_version": 1,
+                "ops": [{ "op": "play", "track_ids": [ids.alpha.clone(), abbey_two], "start_index": 1 }]
+            })),
         )
         .await;
         assert_eq!(status, StatusCode::OK, "{body}");
-        assert_eq!(body, serde_json::json!({ "revision": 7, "created_entry_ids": [5, 6], "position_version": 0 }));
+        assert_eq!(body, serde_json::json!({ "revision": 7, "created_entry_ids": [5, 6], "position_version": 2 }));
         let data = snapshot(&env).await;
         assert_eq!(tracks_of(&data), vec![ids.alpha.clone(), ids.abbey_two.clone()]);
         assert_eq!(data.play_queue.current_entry_id, Some(6));
@@ -5025,11 +5492,11 @@ mod tests {
             &env.alice,
             "POST",
             "/api/v1/me/music/queue/ops",
-            Some(serde_json::json!({ "ops": [{ "op": "clear" }] })),
+            Some(serde_json::json!({ "position_version": 2, "ops": [{ "op": "clear" }] })),
         )
         .await;
         assert_eq!(status, StatusCode::OK, "{body}");
-        assert_eq!(body, serde_json::json!({ "revision": 8, "created_entry_ids": [], "position_version": 0 }));
+        assert_eq!(body, serde_json::json!({ "revision": 8, "created_entry_ids": [], "position_version": 3 }));
         let data = snapshot(&env).await;
         assert_eq!(data.play_queue.entries.len(), 0, "clear stored no entries");
         assert_eq!(data.play_queue.current_entry_id, None);
@@ -5241,7 +5708,7 @@ mod tests {
             &env.alice,
             "POST",
             "/api/v1/me/music/queue/ops",
-            Some(serde_json::json!({ "ops": [{ "op": "clear" }] })),
+            Some(serde_json::json!({ "position_version": 0, "ops": [{ "op": "clear" }] })),
         )
         .await;
         assert_eq!(status, StatusCode::OK);
@@ -5254,11 +5721,11 @@ mod tests {
             &env.alice,
             "POST",
             "/api/v1/me/music/queue/ops",
-            Some(serde_json::json!({ "ops": [{ "op": "play", "track_ids": [ids.alpha], "start_index": 0 }] })),
+            Some(serde_json::json!({ "position_version": 0, "ops": [{ "op": "play", "track_ids": [ids.alpha], "start_index": 0 }] })),
         )
         .await;
         assert_eq!(status, StatusCode::OK, "{body}");
-        assert_eq!(body, serde_json::json!({ "revision": 5, "created_entry_ids": [4], "position_version": 0 }));
+        assert_eq!(body, serde_json::json!({ "revision": 5, "created_entry_ids": [4], "position_version": 1 }));
         let data = env.state.subsonic_users.snapshot("music:alice-id").await.expect("snapshot");
         assert_eq!(stored_tracks(&data), vec![ids.alpha.clone()], "play drops hidden entries too");
         assert_eq!(data.play_queue.current_entry_id, Some(4));
@@ -6147,7 +6614,7 @@ mod tests {
 
         // An unknown destination answers 409, never the unused name.
         let result =
-            save_spotify_playlist(&env.state, &access, &long_name, source_url, &entries, Some("pl-nope")).await;
+            save_spotify_playlist(&env.state, &access, &long_name, source_url, entries.clone(), Some("pl-nope")).await;
         let response = result.expect_err("unknown destination is rejected");
         assert_eq!(response.status(), StatusCode::CONFLICT);
         let bytes = to_bytes(response.into_body(), 100_000).await.expect("error body reads");
@@ -6155,9 +6622,13 @@ mod tests {
         assert_eq!(body, serde_json::json!({ "error": "import_destination_mismatch" }));
 
         // A matching destination saves without a name check.
-        let saved = save_spotify_playlist(&env.state, &access, &long_name, source_url, &entries, Some("pl-dest"))
-            .await
-            .expect("bound save keeps the destination");
+        let saved_id =
+            save_spotify_playlist(&env.state, &access, &long_name, source_url, entries.clone(), Some("pl-dest"))
+                .await
+                .expect("bound save keeps the destination");
+        assert_eq!(saved_id, "pl-dest", "the bound save keeps the destination");
+        let snapshot = env.state.subsonic_users.snapshot("music:alice-id").await.expect("snapshot");
+        let saved = snapshot.playlists.iter().find(|playlist| playlist.id == saved_id).expect("saved playlist");
         assert_eq!(saved.name, "Dest Old", "the bound save never uses the submitted name");
         assert_eq!(saved.entries, entries);
 
@@ -6167,7 +6638,7 @@ mod tests {
             &access,
             &long_name,
             "https://open.spotify.com/playlist/new1",
-            &entries,
+            entries.clone(),
             None,
         )
         .await;
@@ -6620,7 +7091,7 @@ mod tests {
                 )
             }
         };
-        let play_source = |env: &Env, source: serde_json::Value| {
+        let play_source = |env: &Env, position_version: u64, source: serde_json::Value| {
             let state = env.state.clone();
             let token = env.alice.clone();
             async move {
@@ -6629,16 +7100,16 @@ mod tests {
                     &token,
                     "POST",
                     "/api/v1/me/music/queue/ops",
-                    Some(serde_json::json!({ "ops": [{ "op": "play_source", "source": source }] })),
+                    Some(serde_json::json!({ "position_version": position_version, "ops": [{ "op": "play_source", "source": source }] })),
                 )
                 .await
             }
         };
 
         // pl-mine holds [abbey_one, other (hidden for alice), zulu].
-        let (status, body) = play_source(&env, serde_json::json!({ "source": "playlist", "id": "pl-mine" })).await;
+        let (status, body) = play_source(&env, 0, serde_json::json!({ "source": "playlist", "id": "pl-mine" })).await;
         assert_eq!(status, StatusCode::OK, "{body}");
-        assert_eq!(body, serde_json::json!({ "revision": 1, "created_entry_ids": [1, 2], "position_version": 0 }));
+        assert_eq!(body, serde_json::json!({ "revision": 1, "created_entry_ids": [1, 2], "position_version": 1 }));
         assert_eq!(
             queue_tracks(&env).await,
             (vec![ids.abbey_one.clone(), ids.zulu.clone()], Some(1), 1),
@@ -6646,9 +7117,10 @@ mod tests {
         );
 
         let (status, body) =
-            play_source(&env, serde_json::json!({ "source": "album", "id": ids.abbey_album, "start_index": 1 })).await;
+            play_source(&env, 1, serde_json::json!({ "source": "album", "id": ids.abbey_album, "start_index": 1 }))
+                .await;
         assert_eq!(status, StatusCode::OK, "{body}");
-        assert_eq!(body, serde_json::json!({ "revision": 2, "created_entry_ids": [3, 4], "position_version": 0 }));
+        assert_eq!(body, serde_json::json!({ "revision": 2, "created_entry_ids": [3, 4], "position_version": 2 }));
         assert_eq!(
             queue_tracks(&env).await,
             (vec![ids.abbey_one.clone(), ids.abbey_two.clone()], Some(4), 2),
@@ -6657,9 +7129,10 @@ mod tests {
 
         // Seed 42 shuffles [abbey_one, zulu] to [zulu, abbey_one].
         let (status, body) =
-            play_source(&env, serde_json::json!({ "source": "playlist", "id": "pl-mine", "shuffle_seed": 42 })).await;
+            play_source(&env, 2, serde_json::json!({ "source": "playlist", "id": "pl-mine", "shuffle_seed": 42 }))
+                .await;
         assert_eq!(status, StatusCode::OK, "{body}");
-        assert_eq!(body, serde_json::json!({ "revision": 3, "created_entry_ids": [5, 6], "position_version": 0 }));
+        assert_eq!(body, serde_json::json!({ "revision": 3, "created_entry_ids": [5, 6], "position_version": 3 }));
         assert_eq!(
             queue_tracks(&env).await,
             (vec![ids.zulu.clone(), ids.abbey_one.clone()], Some(5), 3),
@@ -6667,7 +7140,8 @@ mod tests {
         );
 
         // Beta Band top tracks by play count: alpha (4) before zulu (2).
-        let (status, body) = play_source(&env, serde_json::json!({ "source": "artist", "id": ids.beta_artist })).await;
+        let (status, body) =
+            play_source(&env, 3, serde_json::json!({ "source": "artist", "id": ids.beta_artist })).await;
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(
             queue_tracks(&env).await,
@@ -6675,7 +7149,7 @@ mod tests {
             "an artist source plays its top tracks"
         );
 
-        let (status, body) = play_source(&env, serde_json::json!({ "source": "genre", "id": "Rock" })).await;
+        let (status, body) = play_source(&env, 4, serde_json::json!({ "source": "genre", "id": "Rock" })).await;
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(
             queue_tracks(&env).await,
@@ -6684,9 +7158,9 @@ mod tests {
         );
 
         // Mallory public playlist holds [other (hidden), abbey_one].
-        let (status, body) = play_source(&env, serde_json::json!({ "source": "playlist", "id": "pl-public" })).await;
+        let (status, body) = play_source(&env, 5, serde_json::json!({ "source": "playlist", "id": "pl-public" })).await;
         assert_eq!(status, StatusCode::OK, "{body}");
-        assert_eq!(body, serde_json::json!({ "revision": 6, "created_entry_ids": [11], "position_version": 0 }));
+        assert_eq!(body, serde_json::json!({ "revision": 6, "created_entry_ids": [11], "position_version": 6 }));
         assert_eq!(
             queue_tracks(&env).await,
             (vec![ids.abbey_one.clone()], Some(11), 6),
@@ -6854,7 +7328,7 @@ mod tests {
             "POST",
             "/api/v1/me/music/queue/ops",
             Some(
-                serde_json::json!({ "ops": [{ "op": "play_source", "source": { "source": "playlist", "id": "pl-big" } }] }),
+                serde_json::json!({ "position_version": 0, "ops": [{ "op": "play_source", "source": { "source": "playlist", "id": "pl-big" } }] }),
             ),
         )
         .await;
@@ -7053,7 +7527,7 @@ mod tests {
             "POST",
             "/api/v1/me/music/queue/ops",
             Some(serde_json::json!({
-                "ops": [{ "op": "play_source", "source": { "source": "playlist", "id": "pl-huge", "start_index": MAX_PLAY_QUEUE_ENTRIES - 1 } }]
+                "position_version": 0, "ops": [{ "op": "play_source", "source": { "source": "playlist", "id": "pl-huge", "start_index": MAX_PLAY_QUEUE_ENTRIES - 1 } }]
             })),
         )
         .await;
@@ -7073,7 +7547,7 @@ mod tests {
             &env.alice,
             "POST",
             "/api/v1/me/music/queue/ops",
-            Some(serde_json::json!({ "ops": [
+            Some(serde_json::json!({ "position_version": 0, "ops": [
                 { "op": "remove", "entry_ids": [1] },
                 { "op": "append_source", "source": { "source": "album", "id": ids.abbey_album } }
             ] })),
@@ -7180,6 +7654,118 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(body["position_version"], 2, "content ops return the current position version: {body}");
+    }
+
+    #[tokio::test]
+    async fn queue_ops_current_writers_require_the_position_version() {
+        let env = setup_env().await;
+        let ids = &env.ids;
+        seed_queue(&env, queue_of(&[ids.alpha.clone(), ids.zulu.clone()], Some(1), 100, 3)).await;
+
+        let (status, body) = call_jwt(
+            &env.state,
+            &env.alice,
+            "POST",
+            "/api/v1/me/music/queue/ops",
+            Some(serde_json::json!({ "revision": 3, "ops": [{ "op": "set_current", "entry_id": 2, "position_ms": 7000 }] })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "a set_current without the position version is rejected: {body}");
+        assert_eq!(body, serde_json::json!({ "error": "position_superseded" }));
+        let data = env.state.subsonic_users.snapshot("music:alice-id").await.expect("snapshot");
+        assert_eq!(data.play_queue.current_entry_id, Some(1), "the rejected set_current stored nothing");
+        assert_eq!(data.play_queue.position_ms, 100);
+        assert_eq!(data.play_queue.revision, 3);
+
+        let (status, body) = call_jwt(
+            &env.state,
+            &env.alice,
+            "POST",
+            "/api/v1/me/music/queue/ops",
+            Some(serde_json::json!({
+                "revision": 3, "position_version": 7,
+                "ops": [{ "op": "set_current", "entry_id": 2, "position_ms": 7000 }]
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "a stale position version is rejected: {body}");
+        assert_eq!(body, serde_json::json!({ "error": "position_superseded" }));
+
+        let (status, body) = call_jwt(
+            &env.state,
+            &env.alice,
+            "POST",
+            "/api/v1/me/music/queue/ops",
+            Some(serde_json::json!({
+                "revision": 3, "position_version": 0,
+                "ops": [{ "op": "set_current", "entry_id": 2, "position_ms": 7000 }]
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body, serde_json::json!({ "revision": 4, "created_entry_ids": [], "position_version": 1 }));
+
+        let (status, body) = call_jwt(
+            &env.state,
+            &env.alice,
+            "POST",
+            "/api/v1/me/music/queue/ops",
+            Some(serde_json::json!({ "ops": [{ "op": "play", "track_ids": [ids.alpha], "start_index": 0 }] })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "a delayed play without the current version is rejected: {body}");
+        assert_eq!(body, serde_json::json!({ "error": "position_superseded" }));
+        let data = env.state.subsonic_users.snapshot("music:alice-id").await.expect("snapshot");
+        assert_eq!(data.play_queue.entries.len(), 2, "the rejected play stored nothing");
+        assert_eq!(data.play_queue.current_entry_id, Some(2));
+
+        let (status, body) = call_jwt(
+            &env.state,
+            &env.alice,
+            "POST",
+            "/api/v1/me/music/queue/ops",
+            Some(
+                serde_json::json!({ "position_version": 1, "ops": [{ "op": "play", "track_ids": [ids.alpha], "start_index": 0 }] }),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body, serde_json::json!({ "revision": 5, "created_entry_ids": [3], "position_version": 2 }));
+
+        let (status, body) = call_jwt(
+            &env.state,
+            &env.alice,
+            "POST",
+            "/api/v1/me/music/queue/ops",
+            Some(serde_json::json!({ "ops": [{ "op": "append", "track_ids": [ids.middle] }] })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "a content-only batch needs no position version: {body}");
+        assert_eq!(body["position_version"], 2, "content ops do not bump the position version: {body}");
+
+        let (status, body) = call_jwt(
+            &env.state,
+            &env.alice,
+            "POST",
+            "/api/v1/me/music/queue/ops",
+            Some(serde_json::json!({ "ops": [{ "op": "remove", "entry_ids": [3] }] })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "removing the current entry without the version is rejected: {body}");
+        assert_eq!(body, serde_json::json!({ "error": "position_superseded" }));
+
+        let (status, body) = call_jwt(
+            &env.state,
+            &env.alice,
+            "POST",
+            "/api/v1/me/music/queue/ops",
+            Some(serde_json::json!({ "position_version": 2, "ops": [{ "op": "remove", "entry_ids": [3] }] })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["position_version"], 3, "removing the current entry bumps the position version: {body}");
+        let data = env.state.subsonic_users.snapshot("music:alice-id").await.expect("snapshot");
+        assert_eq!(data.play_queue.current_entry_id, Some(4), "the fallback entry becomes current");
     }
 
     #[tokio::test]
@@ -7307,7 +7893,7 @@ mod tests {
             &env.alice,
             "POST",
             "/api/v1/me/music/queue/ops",
-            Some(serde_json::json!({ "ops": [{ "op": "clear" }, source_op("pl-big-2")] })),
+            Some(serde_json::json!({ "position_version": 0, "ops": [{ "op": "clear" }, source_op("pl-big-2")] })),
         )
         .await;
         assert_eq!(status, StatusCode::OK, "{body}");
@@ -7475,6 +8061,34 @@ mod tests {
         assert_eq!(page["total"], 2);
         assert_eq!(page["items"].as_array().expect("items").len(), 1);
         assert_eq!(page["items"][0]["id"], ids.alpha);
+    }
+
+    #[tokio::test]
+    async fn playlist_create_rejects_an_invisible_track_and_a_long_name() {
+        let env = setup_env().await;
+        let ids = &env.ids;
+        let before = env.state.subsonic_users.snapshot("music:alice-id").await.expect("snapshot").playlists.len();
+        let (status, body) = call_jwt(
+            &env.state,
+            &env.alice,
+            "POST",
+            "/api/v1/me/music/playlists",
+            Some(serde_json::json!({ "name": "Nope", "track_ids": [ids.other] })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+        let (status, body) = call_jwt(
+            &env.state,
+            &env.alice,
+            "POST",
+            "/api/v1/me/music/playlists",
+            Some(serde_json::json!({ "name": "x".repeat(257), "track_ids": [ids.alpha] })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(body, serde_json::json!({ "error": "name exceeds 256 characters" }));
+        let after = env.state.subsonic_users.snapshot("music:alice-id").await.expect("snapshot").playlists.len();
+        assert_eq!(after, before, "the rejected creates stored nothing");
     }
 
     #[tokio::test]

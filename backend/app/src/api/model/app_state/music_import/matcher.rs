@@ -5,7 +5,7 @@
 //! artists last.
 
 use super::spotify::SpotifyTrack;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use unicode_normalization::{char::is_combining_mark, UnicodeNormalization};
 
 /// Minimum Jaro-Winkler similarity for a fuzzy title candidate.
@@ -48,8 +48,6 @@ struct IndexedTrack {
     norm_artist: String,
     norm_album_artist: String,
     duration_secs: Option<u64>,
-    title_chars: usize,
-    trigrams: Vec<(char, char, char)>,
 }
 
 /// Normalized title and artist index over a catalog snapshot.
@@ -59,12 +57,8 @@ pub struct MatchIndex {
     entries: Vec<IndexedTrack>,
 }
 
-/// Trigrams of one normalized title, over chars.
-fn title_trigrams(title: &str) -> (usize, Vec<(char, char, char)>) {
-    let chars: Vec<char> = title.chars().collect();
-    let trigrams = chars.windows(3).map(|window| (window[0], window[1], window[2])).collect();
-    (chars.len(), trigrams)
-}
+/// Char length of one normalized title.
+fn title_chars(title: &str) -> usize { title.chars().count() }
 
 impl MatchIndex {
     /// Builds the index. Titles and artists are normalized once;
@@ -77,17 +71,15 @@ impl MatchIndex {
         for track in tracks {
             let position = entries.len();
             let norm_title = normalize_title(&track.title);
-            let (title_chars, trigrams) = title_trigrams(&norm_title);
+            let chars = title_chars(&norm_title);
             by_title.entry(norm_title.clone()).or_default().push(position);
-            by_length.entry(title_chars).or_default().push(position);
+            by_length.entry(chars).or_default().push(position);
             entries.push(IndexedTrack {
                 id: track.id.clone(),
                 norm_title,
                 norm_artist: normalize_artist(&track.artist),
                 norm_album_artist: normalize_artist(&track.album_artist),
                 duration_secs: track.duration_secs.map(u64::from),
-                title_chars,
-                trigrams,
             });
         }
         Self { by_title, by_length, entries }
@@ -118,25 +110,17 @@ impl MatchIndex {
         }
         if best.is_none() {
             // Prefilter before the quadratic similarity: a fuzzy
-            // hit needs a length ratio of at least 0.6 (the Jaro
-            // bound at the 0.92 gate), and long titles that share
-            // no trigram stay below the gate. Short titles skip
-            // the trigram test, where one swap can break every
-            // window of a short string.
-            let (query_chars, query_trigrams) = title_trigrams(&norm_title);
-            let query_set: HashSet<(char, char, char)> = query_trigrams.iter().copied().collect();
+            // hit at the 0.92 gate needs a length ratio of at least
+            // 0.8, so the 0.6 window below keeps every candidate
+            // that can pass. No stronger rejection is sound: a
+            // title pair can clear the gate with no shared trigram.
+            let query_chars = title_chars(&norm_title);
             let low = (query_chars * 3).div_ceil(5);
             let high = query_chars * 5 / 3;
             for positions in self.by_length.range(low..=high).map(|(_, positions)| positions) {
                 for &position in positions {
                     let entry = &self.entries[position];
                     if entry.norm_title.is_empty() {
-                        continue;
-                    }
-                    if query_chars >= 8
-                        && entry.title_chars >= 8
-                        && !entry.trigrams.iter().any(|trigram| query_set.contains(trigram))
-                    {
                         continue;
                     }
                     let title_score = strsim::jaro_winkler(&norm_title, &entry.norm_title);
@@ -541,6 +525,18 @@ mod tests {
         assert_eq!(matched_id(&index, &spotify("Golder Hour", &["JVKE"], Some(189_000))), Some("t1".to_string()));
         let artists = MatchIndex::build(&[catalog("t2", "Song", "Jonas Brother", "Jonas Brother", Some(200))]);
         assert_eq!(matched_id(&artists, &spotify("Song", &["Jonas Brothers"], Some(200_000))), Some("t2".to_string()));
+    }
+
+    #[test]
+    fn swapped_title_without_shared_trigram_still_matches() {
+        // Both titles share no trigram, but Jaro-Winkler stays above
+        // the fuzzy gate, so no prefilter may reject the pair.
+        let similarity = strsim::jaro_winkler("abcdefgh", "abdcefhg");
+        assert_eq!((similarity * 10000.0).round(), 9333.0);
+        let index = MatchIndex::build(&[catalog("t1", "abdcefhg", "Artist", "Artist", Some(200))]);
+        let found = index.best_match(&spotify("abcdefgh", &["Artist"], Some(200_000))).expect("fuzzy pair matches");
+        assert_eq!(found.id, "t1");
+        assert_eq!((found.score * 10000.0).round(), 9633.0);
     }
 
     #[test]
