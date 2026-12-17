@@ -3,8 +3,9 @@ use super::{
     menus::{reconcile_star_overrides_at, use_star_overrides, TextInputDialog},
     model::{
         album_sort_label_key, append_page, format_duration_secs, page_change_action, page_count, page_offset,
-        paged_window, queue_from_offset, song_sort_state, LoadedPageKey, PageChangeAction, PageWindow, SearchGuard,
-        ALBUM_SORTS, LIBRARY_PAGE_LIMIT,
+        page_restarts_exhausted, paged_window, playlist_list_page_action, queue_from_offset, song_sort_state,
+        LoadedPageKey, PageChangeAction, PageWindow, PlaylistListPageAction, SearchGuard, ALBUM_SORTS,
+        LIBRARY_PAGE_LIMIT,
     },
     music_tab::MusicPageProps,
     spotify_import::SpotifyImportDialog,
@@ -875,14 +876,31 @@ pub fn PlaylistsPage(props: &PlaylistsPageProps) -> Html {
             let failed = failed.clone();
             let generation = generation.clone();
             spawn_local(async move {
-                let fetched = fetch_page(music.get_playlists(offset, LIBRARY_PAGE_LIMIT).await);
-                if !generation.borrow().is_current(gen) {
-                    return;
-                }
-                match fetched {
-                    Some(page) => {
+                // A total that moved between pages shifted the
+                // offsets: restart from zero within a bounded
+                // budget instead of appending past the shift or
+                // marking the shifted list complete. Past the
+                // budget the held list stays stale with Retry.
+                let mut fetch_offset = offset;
+                let mut restarts_used = 0u32;
+                loop {
+                    let fetched = fetch_page(music.get_playlists(fetch_offset, LIBRARY_PAGE_LIMIT).await);
+                    if !generation.borrow().is_current(gen) {
+                        return;
+                    }
+                    if let Some(page) = fetched {
                         let count = page.items.len();
-                        if offset == 0 {
+                        let action = playlist_list_page_action(window.total(), page.total, count, fetch_offset);
+                        if action == PlaylistListPageAction::Restart {
+                            if page_restarts_exhausted(restarts_used) {
+                                failed.set(true);
+                                break;
+                            }
+                            restarts_used += 1;
+                            fetch_offset = 0;
+                            continue;
+                        }
+                        if fetch_offset == 0 {
                             playlists.set(Rc::new(page.items));
                         } else {
                             let held = (*playlists).clone();
@@ -890,16 +908,17 @@ pub fn PlaylistsPage(props: &PlaylistsPageProps) -> Html {
                             // so the append reuses the buffer;
                             // no await separates the sets.
                             playlists.set(Rc::new(Vec::new()));
-                            playlists.set(append_page(held, page.items, offset));
+                            playlists.set(append_page(held, page.items, fetch_offset));
                         }
-                        let next_window = paged_window(&window, count, page.total, offset);
+                        let next_window = paged_window(&window, count, page.total, fetch_offset);
                         window.set(next_window);
+                        failed.set(false);
+                        break;
                     }
-                    None => {
-                        if offset == 0 {
-                            failed.set(true);
-                        }
+                    if fetch_offset == 0 {
+                        failed.set(true);
                     }
+                    break;
                 }
                 loading.set(false);
             });
@@ -949,6 +968,15 @@ pub fn PlaylistsPage(props: &PlaylistsPageProps) -> Html {
         let load_next = load_next.clone();
         let failed = failed.clone();
         Callback::from(move |()| {
+            failed.set(false);
+            load_next();
+        })
+    };
+
+    let on_retry_clicked = {
+        let load_next = load_next.clone();
+        let failed = failed.clone();
+        Callback::from(move |_: String| {
             failed.set(false);
             load_next();
         })
@@ -1088,6 +1116,17 @@ pub fn PlaylistsPage(props: &PlaylistsPageProps) -> Html {
                         { for playlists.iter().filter(|playlist| playlist.owner != username).map(|playlist| html! {
                             <PlaylistCard playlist={playlist.clone()} on_open_playlist={props.on_open_playlist.clone()} />
                         }) }
+                    </div>
+                }
+                if *failed {
+                    <div class="tp__music-tab__load-more">
+                        <TextButton
+                            name="music-playlists-retry"
+                            class="secondary"
+                            title={translate.t("LABEL.RETRY")}
+                            disabled={*loading}
+                            onclick={on_retry_clicked}
+                        />
                     </div>
                 }
                 <InfiniteScrollTrigger {on_reached} />

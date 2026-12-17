@@ -472,7 +472,7 @@ number answers 400, a larger limit clamps to 500) and answer `{ "items": [...], 
 | `GET /api/v1/me/music/songs` | Tracks of the target | `title` (default), `artist`, `recent` |
 | `GET /api/v1/me/music/genres` | Genres with counts from visible tracks and albums | - |
 | `GET /api/v1/me/music/genres/{name}` | Genre with one page of its albums and songs | - |
-| `GET /api/v1/me/music/playlists` | Own playlists plus public playlists of other users; `own=true` lists only the caller's own playlists (names, counts and revisions for pickers) and answers 400 `invalid_own` for any other `own` value | - |
+| `GET /api/v1/me/music/playlists` | Own playlists plus public playlists of other users; `own=true` lists only the caller's own playlists (names, counts and revisions for pickers), `own=false` (and an unset `own`) lists own plus public, and any other `own` value answers 400 `invalid_own` | - |
 | `GET /api/v1/me/music/playlists/{id}` | Playlist header fields plus `total` and one `items` page of its visible tracks, like the list envelope; `offset`/`limit` page the items (without a `limit` the default page of 50 tracks answers) | - |
 | `GET /api/v1/me/music/search?q=` | Songs, albums and artists per section, each section one page | - |
 | `GET /api/v1/me/music/lyrics/{track_id}` | Synced lines when a timed `.lrc` sidecar exists, else plain lines | - |
@@ -518,7 +518,12 @@ stores the canonical `source_url` (`https://open.spotify.com/<kind>/<id>`), whic
 as `source_url`; Subsonic answers do not carry it. Importing the same link again replaces the entries of that
 playlist and keeps its id, name and public flag. An optional `destination_playlist_id` binds a re-import save to
 one playlist: the save lands only when that playlist belongs to the user and carries the submitted source,
-otherwise it answers 409 `{ "error": "import_destination_mismatch" }` and stores nothing.
+otherwise it answers 409 `{ "error": "import_destination_mismatch" }` and stores nothing. A
+`destination_revision` read before fetching binds the replace the same way: a playlist edited meanwhile
+answers 409 `{ "error": "playlist_superseded" }` and stores nothing. When a save sends no revision, the
+server snapshots the revision of the playlist it would land in before fetching, so an edit landing while
+the import fetches and matches answers the same 409 and stores nothing; a sent revision wins over the
+snapshot.
 
 One import per user per 10 seconds and 20 per hour are allowed; more answers 429 with `retry_after_secs` in the
 body and a `Retry-After` header. Bad links answer 400 (`invalid_link`, `invalid_id` or `unsupported_kind`), and
@@ -531,7 +536,8 @@ how many of the source tracks were found, the matching tracks with their source 
 (title, artists, duration) with a button that copies the missing list to the clipboard; a truncated source says so
 above the lists. "Save playlist" then performs the import and opens the new playlist. A playlist that carries a
 Spotify `source_url` shows a "Re-import" action on its page instead: the dialog opens with that link prefilled
-(read-only on a re-import) and without the name field, binds the save to the opened playlist, and "Update
+(read-only on a re-import) and without the name field, binds the save to the opened playlist, sends the
+revision that page holds, and shows a reload hint when the playlist changed meanwhile. "Update
 playlist" replaces the entries of the same playlist from the current source content, keeping its id, name and
 public flag. Editing the link after a preview clears the preview and disables Save until a new preview of the
 edited link succeeds; Save sends the previewed link. A rate-limit answer keeps Preview and Save disabled behind a
@@ -665,10 +671,10 @@ fences) as the Subsonic handlers, so both APIs always show the same stars, ratin
 | `POST /api/v1/me/music/playlists/{id}/ops` | `{ "revision"?, "view_revision"?, "ops": [...] }`; atomic playlist edits bound to the read revision, positional edits also to the read `view_revision`, see below. Answers the playlist header only; owner only |
 | `DELETE /api/v1/me/music/playlists/{id}` | Answers 204; owner only |
 | `GET /api/v1/me/music/queue` | One page `{ "revision", "total", "current_entry_id"?, "current_index"?, "position_ms", "position_version", "offset", "limit", "entries": [{ "entry_id", "track" }] }`; `offset` and `limit` (default 100, maximum 500) page the visible entries, `around=current` returns the page holding the current entry; CBOR on `Accept: application/cbor` |
-| `PUT /api/v1/me/music/queue/position` | `{ "revision", "entry_id", "position_ms", "position_version" }`; answers the same fields back with the bumped `position_version`. A stale revision or an unknown entry answers `409 { "error": "queue_superseded" }`, a stale position version answers `409 { "error": "position_superseded" }` |
+| `PUT /api/v1/me/music/queue/position` | `{ "revision", "entry_id", "position_ms", "position_version" }`; answers the same fields back with the bumped `position_version`. A stale revision or an unknown entry answers `409 { "error": "queue_superseded", "position_version" }`, a stale position version answers `409 { "error": "position_superseded", "position_version" }`; both conflict bodies carry the stored `position_version` so the caller can adopt it |
 | `POST /api/v1/me/music/queue/ops` | `{ "revision"?, "position_version"?, "ops": [...] }`; atomic edits, see below. Batches writing the current entry or position must send the current `position_version`. Answers `{ "revision", "position_version", "created_entry_ids" }` |
 | `POST /api/v1/me/music/now-playing/{id}` | `{ "time_ms"?, "playback_id"? }`; notes now playing without counting a play and answers `{ "playback_id" }`: the submitted attempt of this play start, minted by the server when none was sent. The server also mints an id when the submitted one is empty (after trimming) or longer than 128 characters, so always scrobble with the returned `playback_id`: scrobbling with the original overlong id finds no registered attempt and the report is dropped (`{}`). When the per-user report budget (60 reports per minute) is exhausted, this route answers 200 `{}` and registers no attempt, so the client holds no `playback_id` for that play start and must handle the empty answer before submitting a scrobble |
-| `POST /api/v1/me/music/scrobble/{id}` | `{ "time_ms"?, "playback_id"? }`; counts the play, records the history and forwards to external scrobblers. A submission counts only with live evidence of the same user for the track (inside its duration plus one minute of slack), bound to the named playback attempt when one is sent, so two tabs keep separate evidence; at most 60 Web play reports per user per minute are admitted. A dropped report answers `{}` and counts and forwards nothing |
+| `POST /api/v1/me/music/scrobble/{id}` | `{ "time_ms"?, "playback_id"? }`; counts the play, records the history and forwards to external scrobblers. A submission counts only with live evidence of the same user for the track (inside its duration plus one minute of slack), bound to the named playback attempt when one is sent, so two tabs keep separate evidence; at most 60 Web play reports per user per minute are admitted. A recorded play answers `{ "recorded": true }`; a dropped report answers `{ "recorded": false }` and counts and forwards nothing, so the caller retries only a confirmed drop |
 
 The queue is shared with the Subsonic play queue, so other clients resume the same queue. Every entry carries
 a stable per-user entry id and an order key; only the entries an edit names change on disk. The player tracks the
@@ -677,8 +683,10 @@ write. The queue also carries a `position_version` that grows on every accepted 
 Subsonic play-queue save (`savePlayQueue`/`savePlayQueueByIndex`), because that save replaces the current entry
 and position too; queue pages and ops answers return its current value. A position write lands only while its `revision`
 and `position_version` still match and its entry still exists, so a delayed older seek inside one revision
-answers `409 { "error": "position_superseded" }` and stores nothing, while a stale revision or unknown entry
-answers `409 { "error": "queue_superseded" }`. The ops batch binds the same way whenever it writes the current
+answers `409 { "error": "position_superseded", "position_version" }` and stores nothing, while a stale revision or unknown entry
+answers `409 { "error": "queue_superseded", "position_version" }`; both conflict bodies carry the stored
+`position_version`, so a caller whose own acknowledgement a restart lost adopts the server value and retries
+instead of failing every later write. The ops batch binds the same way whenever it writes the current
 entry or the position (`set_current`, `play`, `play_source`, `clear`, or an edit removing the current entry):
 it must send the current `position_version`, a missing or stale one answers `409 { "error": "position_superseded" }`
 with nothing stored, and an accepted batch grows the version it returns. Content-only batches need no

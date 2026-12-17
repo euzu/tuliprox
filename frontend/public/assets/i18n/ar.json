@@ -3068,6 +3068,7 @@
     "MUSIC_IMPORT_SAVED": "تم استيراد قائمة التشغيل",
     "MUSIC_IMPORT_UPDATED": "تم تحديث قائمة التشغيل",
     "MUSIC_IMPORT_DESTINATION_MISMATCH": "لم تعد قائمة التشغيل هذه مطابقة لمصدر الاستيراد. أعد فتحها واستورد منها.",
+    "MUSIC_IMPORT_PLAYLIST_CHANGED": "تغيرت قائمة التشغيل في هذه الأثناء. أعد تحميلها وحاول الاستيراد مرة أخرى.",
     "MUSIC_IMPORT_ERROR_INVALID_LINK": "هذا ليس رابط قائمة تشغيل أو ألبوم Spotify.",
     "MUSIC_IMPORT_ERROR_INVALID_ID": "المعرف في رابط Spotify هذا غير صالح.",
     "MUSIC_IMPORT_ERROR_UNSUPPORTED_KIND": "يمكن استيراد قوائم تشغيل وألبومات Spotify فقط.",

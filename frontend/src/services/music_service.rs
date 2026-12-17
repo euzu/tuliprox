@@ -11,8 +11,8 @@ use shared::{
         MusicGenreDto, MusicHomeDto, MusicLyricsDto, MusicNowPlayingResponseDto, MusicPageDto,
         MusicPlaylistCreateRequestDto, MusicPlaylistDetailDto, MusicPlaylistDto, MusicPlaylistOpsRequestDto,
         MusicQueueOpsRequestDto, MusicQueueOpsResponseDto, MusicQueuePageDto, MusicQueuePositionRequestDto,
-        MusicQueuePositionResponseDto, MusicRatingRequestDto, MusicScrobbleRequestDto, MusicSearchDto,
-        MusicSpotifyImportRequestDto, MusicSpotifyImportResponseDto, MusicStreamUrlDto, MusicTrackDto,
+        MusicQueuePositionResponseDto, MusicRatingRequestDto, MusicScrobbleRequestDto, MusicScrobbleResponseDto,
+        MusicSearchDto, MusicSpotifyImportRequestDto, MusicSpotifyImportResponseDto, MusicStreamUrlDto, MusicTrackDto,
         PlayerCapabilitiesDto,
     },
     utils::concat_path_leading_slash,
@@ -425,12 +425,18 @@ impl MusicService {
             .inspect_err(|err| error!("{err}"))
     }
 
-    pub async fn post_scrobble(&self, track_id: &str, body: &MusicScrobbleRequestDto) -> Result<(), Error> {
+    /// Submits one play. The answer tells a recorded play from
+    /// a dropped submission, so the caller can refresh its
+    /// evidence and retry a drop without repeating a play.
+    pub async fn post_scrobble(
+        &self,
+        track_id: &str,
+        body: &MusicScrobbleRequestDto,
+    ) -> Result<Option<MusicScrobbleResponseDto>, Error> {
         let url = self.path(&format!("scrobble/{}", encode_path_segment(track_id)));
-        request_post::<&MusicScrobbleRequestDto, serde_json::Value>(&url, body, None, None)
+        request_post::<&MusicScrobbleRequestDto, MusicScrobbleResponseDto>(&url, body, None, None)
             .await
             .inspect_err(|err| error!("{err}"))
-            .map(|_| ())
     }
 }
 

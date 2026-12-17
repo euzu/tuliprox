@@ -3076,6 +3076,7 @@
     "MUSIC_IMPORT_SAVED": "Çalma listesi içe aktarıldı",
     "MUSIC_IMPORT_UPDATED": "Çalma listesi güncellendi",
     "MUSIC_IMPORT_DESTINATION_MISMATCH": "Bu çalma listesi artık içe aktarma kaynağıyla eşleşmiyor. Onu yeniden açın ve oradan içe aktarın.",
+    "MUSIC_IMPORT_PLAYLIST_CHANGED": "Çalma listesi bu arada değişti. Yeniden yükleyin ve içe aktarmayı tekrar deneyin.",
     "MUSIC_IMPORT_ERROR_INVALID_LINK": "Bu bir Spotify çalma listesi veya albüm bağlantısı değil.",
     "MUSIC_IMPORT_ERROR_INVALID_ID": "Bu Spotify bağlantısındaki kimlik geçerli değil.",
     "MUSIC_IMPORT_ERROR_UNSUPPORTED_KIND": "Yalnızca Spotify çalma listeleri ve albümleri içe aktarılabilir.",

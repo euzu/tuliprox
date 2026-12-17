@@ -789,10 +789,12 @@ impl UserStateData {
 
     /// Replaces the play queue and tracks every entry record
     /// whose order key appeared, vanished or changed value. A
-    /// queue built through the mutating methods carries the
-    /// order keys it touched, so only those keys resolve here;
-    /// a directly built queue falls back to a two-pointer diff
-    /// over the sorted entry slices by reference.
+    /// queue edited from the stored one carries the order keys
+    /// its edits touched, so only those keys resolve here, plus
+    /// a merge pass that deletes stored orders the new queue no
+    /// longer holds; a directly built queue without tracking
+    /// falls back to a two-pointer diff over the sorted entry
+    /// slices by reference.
     pub fn replace_queue(&mut self, queue: QueueData) {
         let mut queue = queue;
         let dirty_orders = std::mem::take(&mut queue.dirty_orders);
@@ -858,6 +860,28 @@ impl UserStateData {
                 } else {
                     self.mark_removed(queue_entry_key(*order));
                 }
+            }
+            // A queue built fresh instead of edited from the
+            // stored one tracks only its new orders, so stored
+            // orders that vanished without a tracked removal
+            // still need their deletion. Both slices stay sorted
+            // by order, so one merge pass finds them.
+            let mut vanished: Vec<u64> = Vec::new();
+            {
+                let new_entries = &queue.entries;
+                let mut new_index = 0;
+                for entry in &self.play_queue.entries {
+                    while new_index < new_entries.len() && new_entries[new_index].order < entry.order {
+                        new_index += 1;
+                    }
+                    let present = new_entries.get(new_index).is_some_and(|next| next.order == entry.order);
+                    if !present && !removed_orders.contains(&entry.order) {
+                        vanished.push(entry.order);
+                    }
+                }
+            }
+            for order in vanished {
+                self.mark_removed(queue_entry_key(order));
             }
         }
         self.play_queue = queue;
@@ -6276,5 +6300,43 @@ mod tests {
         assert!(data.removed_records.contains(&second_key), "the vanished entry is pending deletion");
         assert_eq!(data.play_queue.entries.len(), 1);
         assert_eq!(data.play_queue.entries[0].track_id, "song-9");
+    }
+
+    #[tokio::test]
+    async fn fresh_queue_replacement_deletes_vanished_entry_records() {
+        let dir = TempDir::new().expect("temp dir");
+        let store = test_store(dir.path());
+        store
+            .update("music:alice", |data| {
+                let mut queue = QueueData::default();
+                queue.push_entry("song-1");
+                queue.push_entry("song-2");
+                data.replace_queue(queue);
+                Ok(())
+            })
+            .await
+            .expect("seed queue");
+        store.flush_user("music:alice").await.expect("seed flush");
+        // A fresh replacement built like the Subsonic save: the
+        // counters carry over and every entry is minted anew, so
+        // the tracked sets name only the new orders.
+        store
+            .update("music:alice", |data| {
+                let mut queue = QueueData {
+                    next_entry_id: data.play_queue.next_entry_id,
+                    revision: data.play_queue.revision,
+                    position_version: data.play_queue.position_version,
+                    ..Default::default()
+                };
+                queue.push_entry("song-3");
+                data.replace_queue(queue);
+                Ok(())
+            })
+            .await
+            .expect("replace queue");
+        store.flush_user("music:alice").await.expect("replace flush");
+        let on_disk = read_state_db(&user_file(dir.path(), "music:alice"));
+        let tracks: Vec<&str> = on_disk.play_queue.entries.iter().map(|entry| entry.track_id.as_str()).collect();
+        assert_eq!(tracks, vec!["song-3"], "the vanished entries stay deleted after a reload: {tracks:?}");
     }
 }

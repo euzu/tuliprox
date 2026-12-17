@@ -3076,6 +3076,7 @@
     "MUSIC_IMPORT_SAVED": "Playlist imported",
     "MUSIC_IMPORT_UPDATED": "Playlist updated",
     "MUSIC_IMPORT_DESTINATION_MISMATCH": "This playlist no longer matches the import source. Open the playlist again and re-import from there.",
+    "MUSIC_IMPORT_PLAYLIST_CHANGED": "The playlist changed in the meantime. Reload it and try the import again.",
     "MUSIC_IMPORT_ERROR_INVALID_LINK": "This is not a Spotify playlist or album link.",
     "MUSIC_IMPORT_ERROR_INVALID_ID": "The id in this Spotify link is not valid.",
     "MUSIC_IMPORT_ERROR_UNSUPPORTED_KIND": "Only Spotify playlists and albums can be imported.",

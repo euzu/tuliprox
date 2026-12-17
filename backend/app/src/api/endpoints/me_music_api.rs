@@ -66,8 +66,9 @@ use shared::{
         MusicPlaylistCreateRequestDto, MusicPlaylistDto, MusicPlaylistOp, MusicPlaylistOpsRequestDto,
         MusicQueueEntryDto, MusicQueueOp, MusicQueueOpsRequestDto, MusicQueueOpsResponseDto,
         MusicQueuePositionRequestDto, MusicQueuePositionResponseDto, MusicQueueSourceDto, MusicRatingRequestDto,
-        MusicScrobbleRequestDto, MusicSearchDto, MusicSpotifyImportRequestDto, MusicSpotifyImportResponseDto,
-        MusicSpotifyMatchedDto, MusicSpotifyMissingDto, MusicStreamUrlDto, MusicTrackDto,
+        MusicScrobbleRequestDto, MusicScrobbleResponseDto, MusicSearchDto, MusicSpotifyImportRequestDto,
+        MusicSpotifyImportResponseDto, MusicSpotifyMatchedDto, MusicSpotifyMissingDto, MusicStreamUrlDto,
+        MusicTrackDto,
     },
     utils::sanitize_sensitive_info,
 };
@@ -416,6 +417,32 @@ fn store_error_response(err: UserStateError) -> Response {
             error_response(StatusCode::INTERNAL_SERVER_ERROR, "internal_error")
         }
     }
+}
+
+/// One queue write conflict: the error code plus the stored
+/// position version at the moment of the refusal, so the caller
+/// can adopt it and retry instead of staying stuck on its own
+/// newer acknowledgement after a restart.
+fn queue_conflict_response(code: &str, position_version: Option<u64>) -> Response {
+    match position_version {
+        Some(version) => {
+            (StatusCode::CONFLICT, Json(serde_json::json!({ "error": code, "position_version": version })))
+                .into_response()
+        }
+        None => error_response(StatusCode::CONFLICT, code),
+    }
+}
+
+/// Records the position version one queue write closure refused
+/// against, for its conflict answer.
+fn capture_position_version(captured: &Arc<std::sync::Mutex<Option<u64>>>, version: u64) {
+    let mut slot = captured.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    *slot = Some(version);
+}
+
+/// The position version one queue write closure captured, if any.
+fn captured_position_version(captured: &Arc<std::sync::Mutex<Option<u64>>>) -> Option<u64> {
+    *captured.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 /// Track DTO from the shared Subsonic conversion, so album labels,
@@ -1176,38 +1203,36 @@ async fn get_genre(
 }
 
 /// Visible count, duration and cover of one listed playlist,
-/// computed once while its header is read.
+/// computed at page time from the rechecked playlist entries.
 type PlaylistSummary = (usize, u64, Option<String>);
 
-/// Headers with their visible summaries first, DTOs only for the
-/// page: own headers come from the epoch read, other owners
-/// contribute public headers read under their own locks, and
-/// unloaded owners from the shared disk listing. Each summary is
-/// computed in the same read that produced its header, so a page
-/// item never re-reads or clones a whole playlist for its counts.
-/// With `own_only` only the caller's playlists list.
+/// One listed playlist: its owner, its header read without
+/// walking its entries, and the shared disk snapshot when the
+/// owner was unloaded at listing time (`None` for a loaded
+/// owner, rechecked under its lock when the page item is
+/// built).
+type PlaylistListingEntry = (String, crate::api::model::PlaylistHeaderInfo, Option<Arc<UserStateData>>);
+
+/// Lightweight headers first, summaries only for the page: own
+/// headers come from the epoch read, other owners contribute
+/// public headers read under their own locks, and unloaded
+/// owners from the shared disk listing. The page build
+/// rechecks each item and computes its summary from that same
+/// read, so off-page entries are never walked. With `own_only`
+/// only the caller's playlists list.
 #[allow(clippy::result_large_err)]
 async fn playlist_listing(
     state: &Arc<AppState>,
     access: &MusicAccess,
     username: &str,
     own_only: bool,
-) -> Result<Vec<(String, crate::api::model::PlaylistHeaderInfo, PlaylistSummary)>, Response> {
-    let view = &access.view;
+) -> Result<Vec<PlaylistListingEntry>, Response> {
     let own_headers = read_projection(state, access, |data| {
-        data.playlists
-            .iter()
-            .map(|playlist| {
-                (
-                    crate::api::model::PlaylistHeaderInfo::from_playlist(playlist),
-                    playlist_summary(view, &playlist.entries),
-                )
-            })
-            .collect::<Vec<_>>()
+        data.playlists.iter().map(crate::api::model::PlaylistHeaderInfo::from_playlist).collect::<Vec<_>>()
     })
     .await?;
-    let mut headers: Vec<(String, crate::api::model::PlaylistHeaderInfo, PlaylistSummary)> =
-        own_headers.into_iter().map(|(header, summary)| (username.to_string(), header, summary)).collect();
+    let mut headers: Vec<PlaylistListingEntry> =
+        own_headers.into_iter().map(|header| (username.to_string(), header, None)).collect();
     if own_only {
         return Ok(headers);
     }
@@ -1221,25 +1246,19 @@ async fn playlist_listing(
         if !state.subsonic_users.is_loaded(&key) {
             continue;
         }
-        let view_ref = &access.view;
         if let Ok(owned) = state
             .subsonic_users
             .read(&key, |data| {
                 data.playlists
                     .iter()
                     .filter(|playlist| playlist.public)
-                    .map(|playlist| {
-                        (
-                            crate::api::model::PlaylistHeaderInfo::from_playlist(playlist),
-                            playlist_summary(view_ref, &playlist.entries),
-                        )
-                    })
+                    .map(crate::api::model::PlaylistHeaderInfo::from_playlist)
                     .collect::<Vec<_>>()
             })
             .await
         {
             seen.insert(owner.clone());
-            headers.extend(owned.into_iter().map(|(header, summary)| (owner.clone(), header, summary)));
+            headers.extend(owned.into_iter().map(|header| (owner.clone(), header, None)));
         }
     }
     for (owner, data) in state.subsonic_users.disk_snapshots_cached().await {
@@ -1254,7 +1273,7 @@ async fn playlist_listing(
             headers.push((
                 owner.clone(),
                 crate::api::model::PlaylistHeaderInfo::from_playlist(playlist),
-                playlist_summary(view, &playlist.entries),
+                Some(Arc::clone(&data)),
             ));
         }
     }
@@ -1272,40 +1291,31 @@ async fn playlist_listing(
     }
 }
 
-/// How a listed playlist header fares against the owner's
-/// current record: the cached summary still fits, the record
-/// moved so only its entries can answer, or the playlist is gone
-/// for this viewer (deleted, or private for another user). Every
-/// edit grows the revision, so an unchanged revision means the
-/// header fields and the summary still name the same playlist.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum PlaylistRecheck {
-    UseCached,
-    Recompute,
-    Gone,
-}
-
-fn playlist_recheck(
+/// The page-time recheck of one listed playlist against the
+/// owner's current record: the playlist must still exist (and
+/// stay public for another owner), then its header and summary
+/// come from this same read, so off-page entries are never
+/// walked for a summary.
+fn playlist_page_entry(
+    view: &MusicView,
+    data: &UserStateData,
     header: &crate::api::model::PlaylistHeaderInfo,
-    current: Option<&PlaylistData>,
     own: bool,
-) -> PlaylistRecheck {
-    let Some(playlist) = current else { return PlaylistRecheck::Gone };
+) -> Option<(crate::api::model::PlaylistHeaderInfo, PlaylistSummary)> {
+    let playlist = data.playlists.iter().find(|playlist| playlist.id == header.id)?;
     if !own && !playlist.public {
-        return PlaylistRecheck::Gone;
+        return None;
     }
-    if playlist.revision == header.revision {
-        PlaylistRecheck::UseCached
-    } else {
-        PlaylistRecheck::Recompute
-    }
+    Some((crate::api::model::PlaylistHeaderInfo::from_playlist(playlist), playlist_summary(view, &playlist.entries)))
 }
 
-/// One page DTO from its listed header and summary. A loaded
-/// owner is rechecked under its lock at page time: a playlist
-/// that meanwhile turned private or was deleted drops out, and a
-/// loaded owner's in-memory state is authoritative, so no disk
-/// copy answers for it. An unloaded owner keeps its disk summary.
+/// One page DTO from its listed header. A loaded owner is
+/// rechecked under its lock at page time: a playlist that
+/// meanwhile turned private or was deleted drops out, and its
+/// summary is computed from that same read. An owner unloaded
+/// at page time keeps its disk snapshot summary; an owner that
+/// was loaded at listing time and is gone by page time drops
+/// out with it.
 #[allow(clippy::result_large_err)]
 async fn playlist_page_dto(
     state: &Arc<AppState>,
@@ -1314,54 +1324,25 @@ async fn playlist_page_dto(
     ctx: &CoverCtx,
     owner: &str,
     header: &crate::api::model::PlaylistHeaderInfo,
-    summary: &PlaylistSummary,
+    disk: Option<&Arc<UserStateData>>,
 ) -> Result<Option<MusicPlaylistDto>, Response> {
     let view = &access.view;
     let fresh = if owner == username {
-        let cached = summary.clone();
-        read_projection(state, access, |data| {
-            data.playlists.iter().find(|playlist| playlist.id == header.id).and_then(|playlist| match playlist_recheck(
-                header,
-                Some(playlist),
-                true,
-            ) {
-                PlaylistRecheck::Gone => None,
-                PlaylistRecheck::UseCached => {
-                    Some((crate::api::model::PlaylistHeaderInfo::from_playlist(playlist), cached.clone()))
-                }
-                PlaylistRecheck::Recompute => Some((
-                    crate::api::model::PlaylistHeaderInfo::from_playlist(playlist),
-                    playlist_summary(view, &playlist.entries),
-                )),
-            })
-        })
-        .await?
+        read_projection(state, access, |data| playlist_page_entry(view, data, header, true)).await?
     } else {
         let Some(key) = state.subsonic_users.key_for_username(owner) else { return Ok(None) };
         if state.subsonic_users.is_loaded(&key) {
-            let cached = summary.clone();
             let view_ref = &access.view;
             state
                 .subsonic_users
-                .read(&key, |data| {
-                    data.playlists.iter().find(|playlist| playlist.id == header.id).and_then(|playlist| {
-                        match playlist_recheck(header, Some(playlist), false) {
-                            PlaylistRecheck::Gone => None,
-                            PlaylistRecheck::UseCached => {
-                                Some((crate::api::model::PlaylistHeaderInfo::from_playlist(playlist), cached.clone()))
-                            }
-                            PlaylistRecheck::Recompute => Some((
-                                crate::api::model::PlaylistHeaderInfo::from_playlist(playlist),
-                                playlist_summary(view_ref, &playlist.entries),
-                            )),
-                        }
-                    })
-                })
+                .read(&key, |data| playlist_page_entry(view_ref, data, header, false))
                 .await
                 .ok()
                 .flatten()
+        } else if let Some(snapshot) = disk {
+            playlist_page_entry(view, snapshot, header, false)
         } else {
-            Some((header.clone(), summary.clone()))
+            None
         }
     };
     Ok(fresh.map(|(header, summary)| playlist_dto_from_header(view, &header, owner, &summary, ctx)))
@@ -1395,8 +1376,8 @@ async fn get_playlists(
     };
     let total = headers.len();
     let mut items: Vec<MusicPlaylistDto> = Vec::new();
-    for (owner, header, summary) in headers.into_iter().skip(offset).take(limit) {
-        let dto = match playlist_page_dto(&state, &access, &username, &ctx, &owner, &header, &summary).await {
+    for (owner, header, disk) in headers.into_iter().skip(offset).take(limit) {
+        let dto = match playlist_page_dto(&state, &access, &username, &ctx, &owner, &header, disk.as_ref()).await {
             Ok(dto) => dto,
             Err(response) => return response,
         };
@@ -2270,12 +2251,32 @@ async fn spotify_match_ids(view: Arc<MusicView>, tracks: Arc<[SpotifyTrack]>) ->
     }
 }
 
+/// The revision the playlist a save would land in carries right
+/// now: the named destination when one is sent, otherwise the
+/// playlist that carries the submitted source. None when no such
+/// playlist exists, so a first save stays a plain create.
+fn spotify_destination_revision_snapshot(
+    data: &UserStateData,
+    destination_id: Option<&str>,
+    source_url: &str,
+) -> Option<u64> {
+    if let Some(destination_id) = destination_id {
+        return data.playlists.iter().find(|playlist| playlist.id == destination_id).map(|playlist| playlist.revision);
+    }
+    data.playlists
+        .iter()
+        .find(|playlist| playlist.source_url.as_deref() == Some(source_url))
+        .map(|playlist| playlist.revision)
+}
+
 /// Saves one import as a normal playlist under the access incarnation.
 /// A playlist that already carries the same `source_url` keeps its id,
 /// name and public flag and only takes the new entries. A named
 /// destination binds the save to that playlist: it must exist in the
 /// caller's own playlists and carry the submitted source, otherwise
-/// the commit answers 409 and stores nothing.
+/// the commit answers 409 and stores nothing. A sent destination
+/// revision binds the replace to that read: a playlist edited since
+/// answers 409 `playlist_superseded` instead of losing the edit.
 #[allow(clippy::result_large_err)]
 async fn save_spotify_playlist(
     state: &Arc<AppState>,
@@ -2284,6 +2285,7 @@ async fn save_spotify_playlist(
     source_url: &str,
     entries: Vec<String>,
     destination_playlist_id: Option<&str>,
+    destination_revision: Option<u64>,
 ) -> Result<String, Response> {
     let now = now_ms();
     let name = name.to_string();
@@ -2303,6 +2305,11 @@ async fn save_spotify_playlist(
                     mismatch_ref.store(true, std::sync::atomic::Ordering::SeqCst);
                     return Err(UserStateError::Superseded);
                 }
+                if let Some(expected) = destination_revision {
+                    if expected != existing.revision {
+                        return Err(UserStateError::PlaylistSuperseded);
+                    }
+                }
                 ensure_playlist_entries(entries.len())?;
                 let playlist_id = existing.id.clone();
                 existing.entries = entries;
@@ -2314,6 +2321,11 @@ async fn save_spotify_playlist(
             if let Some(existing) =
                 data.playlists.iter_mut().find(|playlist| playlist.source_url.as_deref() == Some(source_url.as_str()))
             {
+                if let Some(expected) = destination_revision {
+                    if expected != existing.revision {
+                        return Err(UserStateError::PlaylistSuperseded);
+                    }
+                }
                 ensure_playlist_entries(entries.len())?;
                 let playlist_id = existing.id.clone();
                 existing.entries = entries;
@@ -2383,6 +2395,26 @@ async fn post_spotify_import(
     if let Err(retry_after_secs) = state.auth.spotify_import_limiter.check(&access.key, Instant::now()) {
         return too_many_requests(retry_after_secs);
     }
+    // A save that sends no destination revision snapshots the
+    // revision of the playlist it would land in before the fetch
+    // and matching run. A playlist edited meanwhile has moved
+    // past the snapshot, so the commit answers 409 instead of
+    // losing the edit. A sent revision wins and skips the read.
+    let expected_revision = match body.destination_revision {
+        Some(revision) => Some(revision),
+        None if !body.preview => {
+            let source_url = format!("https://open.spotify.com/{}/{}", reference.kind.as_str(), reference.id);
+            match read_projection(&state, &access, |data| {
+                spotify_destination_revision_snapshot(data, body.destination_playlist_id.as_deref(), &source_url)
+            })
+            .await
+            {
+                Ok(revision) => revision,
+                Err(response) => return response,
+            }
+        }
+        None => None,
+    };
     let fetcher: Arc<dyn SpotifyEmbedFetcher> = match fetcher {
         Some(Extension(fetcher)) => fetcher,
         None => Arc::new(HttpEmbedFetcher::new(Arc::clone(&state.http_clients))),
@@ -2427,6 +2459,7 @@ async fn post_spotify_import(
             &source_url,
             entries,
             body.destination_playlist_id.as_deref(),
+            expected_revision,
         )
         .await
         {
@@ -2597,9 +2630,12 @@ async fn put_queue_position(
     let position_ms = body.position_ms;
     let position_version = body.position_version;
     let now = now_ms();
+    let conflict_version = Arc::new(std::sync::Mutex::new(None));
+    let captured_version = Arc::clone(&conflict_version);
     let result = state
         .subsonic_users
-        .update_if_epoch(&access.key, access.epoch, |data| {
+        .update_if_epoch(&access.key, access.epoch, move |data| {
+            capture_position_version(&captured_version, data.play_queue.position_version);
             if data.play_queue.revision != revision {
                 return Err(UserStateError::Superseded);
             }
@@ -2617,6 +2653,12 @@ async fn put_queue_position(
         .await;
     match result {
         Ok(dto) => Json(dto).into_response(),
+        Err(UserStateError::PositionSuperseded) => {
+            queue_conflict_response("position_superseded", captured_position_version(&conflict_version))
+        }
+        Err(UserStateError::Superseded) => {
+            queue_conflict_response("queue_superseded", captured_position_version(&conflict_version))
+        }
         Err(err) => store_error_response(err),
     }
 }
@@ -2860,9 +2902,12 @@ async fn post_queue_ops(
     let revision = body.revision;
     let position_version = body.position_version;
     let now = now_ms();
+    let conflict_version = Arc::new(std::sync::Mutex::new(None));
+    let captured_version = Arc::clone(&conflict_version);
     let result = state
         .subsonic_users
-        .update_if_epoch(&access.key, access.epoch, |data| {
+        .update_if_epoch(&access.key, access.epoch, move |data| {
+            capture_position_version(&captured_version, data.play_queue.position_version);
             if let Some(expected) = revision {
                 if expected != data.play_queue.revision {
                     return Err(UserStateError::Superseded);
@@ -2915,6 +2960,12 @@ async fn post_queue_ops(
     match result {
         Ok(dto) => Json(dto).into_response(),
         Err(UserStateError::Limit(_)) => error_response(StatusCode::BAD_REQUEST, "limit"),
+        Err(UserStateError::PositionSuperseded) => {
+            queue_conflict_response("position_superseded", captured_position_version(&conflict_version))
+        }
+        Err(UserStateError::Superseded) => {
+            queue_conflict_response("queue_superseded", captured_position_version(&conflict_version))
+        }
         Err(err) => store_error_response(err),
     }
 }
@@ -2959,7 +3010,10 @@ async fn report_play(
     // live evidence of the same user and track, bound to its
     // playback attempt when one is named, and every admitted
     // report spends from the per-minute budget. A dropped
-    // report answers ok and enqueues nothing. An invisible
+    // submission answers recorded false and enqueues nothing,
+    // so its caller can refresh the evidence and retry without
+    // repeating a recorded play; a dropped now-playing note
+    // answers empty and registers no attempt. An invisible
     // track skips admission so the handler below keeps its
     // not-found answer.
     let visible = access.view.track_visible(id);
@@ -2967,7 +3021,11 @@ async fn report_play(
     if visible
         && !state.subsonic_users.admit_web_play_report(&access.key, id, submission, body.playback_id.as_deref(), now)
     {
-        return Json(serde_json::json!({})).into_response();
+        return if submission {
+            Json(MusicScrobbleResponseDto { recorded: false }).into_response()
+        } else {
+            Json(serde_json::json!({})).into_response()
+        };
     }
     // An admitted now-playing note registers or refreshes its
     // playback attempt, so a resume after a long pause evidences
@@ -2989,7 +3047,7 @@ async fn report_play(
     match ss_scrobble(request).await {
         Ok(_) => {
             if submission {
-                Json(serde_json::json!({})).into_response()
+                Json(MusicScrobbleResponseDto { recorded: true }).into_response()
             } else {
                 Json(MusicNowPlayingResponseDto { playback_id: attempt_id }).into_response()
             }
@@ -4215,6 +4273,40 @@ mod tests {
         assert_eq!(status, StatusCode::NOT_FOUND, "private playlist of alice");
     }
 
+    #[tokio::test]
+    async fn playlists_page_items_carry_their_own_summaries_and_the_total() {
+        let env = setup_env().await;
+        let (status, body) = get(&env.state, &env.alice, "/api/v1/me/music/playlists?limit=1&offset=0").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["total"], 3);
+        assert_eq!(item_ids(&body), vec!["pl-mine"]);
+        assert_eq!(body["items"][0]["owner"], "alice");
+        assert_eq!(body["items"][0]["song_count"], 2);
+        assert_eq!(body["items"][0]["duration_secs"], 100 + 130);
+
+        let (status, body) = get(&env.state, &env.alice, "/api/v1/me/music/playlists?limit=1&offset=1").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["total"], 3);
+        assert_eq!(item_ids(&body), vec!["pl-alice-public"]);
+        assert_eq!(body["items"][0]["song_count"], 1);
+        assert_eq!(body["items"][0]["duration_secs"], 120);
+
+        let (status, body) = get(&env.state, &env.alice, "/api/v1/me/music/playlists?limit=1&offset=2").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["total"], 3);
+        assert_eq!(item_ids(&body), vec!["pl-public"]);
+        assert_eq!(body["items"][0]["owner"], "mallory");
+        assert_eq!(body["items"][0]["song_count"], 1);
+        assert_eq!(body["items"][0]["duration_secs"], 100);
+
+        let (status, body) = get(&env.state, &env.alice, "/api/v1/me/music/playlists?own=true&limit=1&offset=1").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["total"], 2);
+        assert_eq!(item_ids(&body), vec!["pl-alice-public"]);
+        assert_eq!(body["items"][0]["song_count"], 1);
+        assert_eq!(body["items"][0]["duration_secs"], 120);
+    }
+
     #[test]
     fn queue_page_counts_visible_and_locates_current_without_collecting_all() {
         let mut tracks = Vec::new();
@@ -4272,7 +4364,18 @@ mod tests {
     }
 
     #[test]
-    fn playlist_recheck_drops_private_and_deleted_and_recomputes_moved() {
+    fn playlist_page_entry_drops_private_and_deleted_and_answers_the_current_record() {
+        let index = Arc::new(MusicIndex::build(
+            &[entry("/lib/Artist/Album/01 - Song.mp3", test_track("Song", "Artist", "Album"))],
+            &[MusicScanDir {
+                path: "/lib".to_string(),
+                name: String::new(),
+                content_type: LibraryContentType::Music,
+                recursive: true,
+            }],
+            "The",
+        ));
+        let view = MusicView::build(Arc::clone(&index), Arc::new(TargetMusicSet::new(["tr-1".to_string()])));
         let header = crate::api::model::PlaylistHeaderInfo {
             id: "pl-1".to_string(),
             name: "One".to_string(),
@@ -4283,6 +4386,8 @@ mod tests {
             source_url: None,
             revision: 3,
         };
+        let data_with =
+            |playlist: PlaylistData| UserStateData { playlists: vec![playlist], ..UserStateData::default() };
         let playlist = |public: bool, revision: u64| PlaylistData {
             id: "pl-1".to_string(),
             name: "One".to_string(),
@@ -4295,13 +4400,28 @@ mod tests {
             order: 0,
             revision,
         };
-        assert_eq!(playlist_recheck(&header, None, false), PlaylistRecheck::Gone);
-        assert_eq!(playlist_recheck(&header, None, true), PlaylistRecheck::Gone);
-        assert_eq!(playlist_recheck(&header, Some(&playlist(false, 3)), false), PlaylistRecheck::Gone);
-        assert_eq!(playlist_recheck(&header, Some(&playlist(false, 3)), true), PlaylistRecheck::UseCached);
-        assert_eq!(playlist_recheck(&header, Some(&playlist(true, 3)), false), PlaylistRecheck::UseCached);
-        assert_eq!(playlist_recheck(&header, Some(&playlist(true, 4)), false), PlaylistRecheck::Recompute);
-        assert_eq!(playlist_recheck(&header, Some(&playlist(false, 4)), true), PlaylistRecheck::Recompute);
+        let empty = |view: &MusicView, own: bool| playlist_page_entry(view, &UserStateData::default(), &header, own);
+        assert_eq!(empty(&view, false), None, "a deleted playlist drops out for another owner");
+        assert_eq!(empty(&view, true), None, "a deleted playlist drops out for its owner");
+        let entry_of = |data: &UserStateData, own: bool| {
+            playlist_page_entry(&view, data, &header, own)
+                .map(|(current, summary)| (current.id, current.revision, summary))
+        };
+        assert_eq!(
+            entry_of(&data_with(playlist(false, 3)), false),
+            None,
+            "a private playlist drops out for another owner"
+        );
+        assert_eq!(
+            entry_of(&data_with(playlist(false, 3)), true),
+            Some(("pl-1".to_string(), 3, (0, 0, None))),
+            "the owner keeps its private playlist with the current header"
+        );
+        assert_eq!(
+            entry_of(&data_with(playlist(true, 4)), false),
+            Some(("pl-1".to_string(), 4, (0, 0, None))),
+            "a moved public playlist answers its current revision"
+        );
     }
 
     #[test]
@@ -5569,7 +5689,11 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::CONFLICT, "{body}");
-        assert_eq!(body, serde_json::json!({ "error": "queue_superseded" }), "the rejection body is exact");
+        assert_eq!(
+            body,
+            serde_json::json!({ "error": "queue_superseded", "position_version": 0 }),
+            "the rejection body is exact"
+        );
         let data = env.state.subsonic_users.snapshot("music:alice-id").await.expect("snapshot");
         assert_eq!(stored_tracks(&data), vec![ids.alpha.clone(), ids.zulu.clone()], "one bad op applies nothing");
         assert_eq!(stored_entry_ids(&data), vec![1, 2]);
@@ -5603,7 +5727,11 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::CONFLICT, "{body}");
-        assert_eq!(body, serde_json::json!({ "error": "queue_superseded" }), "a stale position body is exact");
+        assert_eq!(
+            body,
+            serde_json::json!({ "error": "queue_superseded", "position_version": 0 }),
+            "a stale position body is exact"
+        );
 
         let (status, body) = call_jwt(
             &env.state,
@@ -5614,7 +5742,11 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::CONFLICT, "{body}");
-        assert_eq!(body, serde_json::json!({ "error": "queue_superseded" }), "an unknown entry body is exact");
+        assert_eq!(
+            body,
+            serde_json::json!({ "error": "queue_superseded", "position_version": 0 }),
+            "an unknown entry body is exact"
+        );
 
         let (status, body) = call_jwt(
             &env.state,
@@ -5646,7 +5778,11 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::CONFLICT, "{body}");
-        assert_eq!(body, serde_json::json!({ "error": "queue_superseded" }), "a stale set_current body is exact");
+        assert_eq!(
+            body,
+            serde_json::json!({ "error": "queue_superseded", "position_version": 1 }),
+            "a stale set_current body is exact"
+        );
         let data = env.state.subsonic_users.snapshot("music:alice-id").await.expect("snapshot");
         assert_eq!(data.play_queue.position_ms, 42000, "the rejected set_current stored nothing");
         assert_eq!(data.play_queue.current_entry_id, Some(2));
@@ -6068,7 +6204,7 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::CONFLICT);
-        assert_eq!(body, serde_json::json!({ "error": "queue_superseded" }));
+        assert_eq!(body, serde_json::json!({ "error": "queue_superseded", "position_version": 0 }));
         assert_eq!(snapshot(&env).await.play_queue.entries.len(), 5000, "the rejected edit stored nothing");
     }
 
@@ -6100,8 +6236,54 @@ mod tests {
         }
     }
 
-    fn import_router(state: &Arc<AppState>, fake: &Arc<FakeEmbedFetcher>) -> axum::Router {
-        let fetcher: Arc<dyn SpotifyEmbedFetcher> = fake.clone();
+    /// Fetcher double that commits one playlist edit while the
+    /// import fetch runs, so tests can land an edit between the
+    /// revision snapshot and the save.
+    struct EditingEmbedFetcher {
+        state: Arc<AppState>,
+        page: std::sync::Mutex<String>,
+        edit: std::sync::Mutex<Option<(String, String)>>,
+    }
+
+    impl EditingEmbedFetcher {
+        fn new(state: Arc<AppState>, page: String) -> Self {
+            Self { state, page: std::sync::Mutex::new(page), edit: std::sync::Mutex::new(None) }
+        }
+
+        fn arm_edit(&self, playlist_id: &str, track_id: &str) {
+            *self.edit.lock().expect("edit lock") = Some((playlist_id.to_string(), track_id.to_string()));
+        }
+    }
+
+    impl SpotifyEmbedFetcher for EditingEmbedFetcher {
+        fn fetch_embed(
+            &self,
+            _url: &str,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<String, EmbedFetchError>> + Send + '_>> {
+            let state = Arc::clone(&self.state);
+            let page = self.page.lock().expect("page lock").clone();
+            let edit = self.edit.lock().expect("edit lock").take();
+            Box::pin(async move {
+                if let Some((playlist_id, track_id)) = edit {
+                    let _ = state
+                        .subsonic_users
+                        .update("music:alice-id", move |data| {
+                            if let Some(playlist) =
+                                data.playlists.iter_mut().find(|playlist| playlist.id == playlist_id)
+                            {
+                                playlist.entries.push(track_id);
+                                playlist.bump_revision();
+                            }
+                            Ok(())
+                        })
+                        .await;
+                }
+                Ok(page)
+            })
+        }
+    }
+
+    fn import_router_with_fetcher(state: &Arc<AppState>, fetcher: Arc<dyn SpotifyEmbedFetcher>) -> axum::Router {
         crate::api::endpoints::me_player_api::me_player_api_register("")
             .layer(axum::extract::Extension(fetcher))
             .layer(axum::extract::connect_info::MockConnectInfo(SocketAddr::from(([127, 0, 0, 1], 12345))))
@@ -6114,6 +6296,15 @@ mod tests {
         token: &str,
         body: serde_json::Value,
     ) -> (StatusCode, HeaderMap, serde_json::Value) {
+        import_call_with_fetcher(state, fake.clone(), token, body).await
+    }
+
+    async fn import_call_with_fetcher(
+        state: &Arc<AppState>,
+        fetcher: Arc<dyn SpotifyEmbedFetcher>,
+        token: &str,
+        body: serde_json::Value,
+    ) -> (StatusCode, HeaderMap, serde_json::Value) {
         let request = Request::builder()
             .method("POST")
             .uri("/api/v1/me/music/import/spotify")
@@ -6121,7 +6312,7 @@ mod tests {
             .header("Content-Type", "application/json")
             .body(Body::from(body.to_string()))
             .expect("request builds");
-        let response = import_router(state, fake).oneshot(request).await.expect("router answers");
+        let response = import_router_with_fetcher(state, fetcher).oneshot(request).await.expect("router answers");
         let status = response.status();
         let headers = response.headers().clone();
         let bytes = to_bytes(response.into_body(), 10_000_000).await.expect("body reads");
@@ -6478,6 +6669,243 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn spotify_reimport_with_a_stale_destination_revision_answers_superseded() {
+        let env = setup_env().await;
+        let ids = &env.ids;
+        let fake = Arc::new(FakeEmbedFetcher::new(Ok(spotify_page(
+            "First Page",
+            "playlist",
+            &[("Abbey One", "Alpha Artist", 100_000)],
+        ))));
+        let (status, _, body) = import_call(
+            &env.state,
+            &fake,
+            &env.alice,
+            serde_json::json!({ "link": IMPORT_PLAYLIST_LINK, "preview": false }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let playlist_id = body["playlist_id"].as_str().expect("saved playlist id").to_string();
+
+        // A later edit grows the revision past the one a
+        // re-import read before fetching.
+        let (status, body) = call_jwt(
+            &env.state,
+            &env.alice,
+            "POST",
+            &format!("/api/v1/me/music/playlists/{playlist_id}/ops"),
+            Some(serde_json::json!({ "ops": [{ "op": "append", "track_ids": [ids.zulu] }] })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["revision"], 2);
+        let edited = vec![ids.abbey_one.clone(), ids.zulu.clone()];
+
+        fake.set(Ok(spotify_page("Second Page", "playlist", &[("Middle Song", "Solo", 90_000)])));
+        env.state.auth.spotify_import_limiter.clear_for_test("music:alice-id");
+        let (status, _, body) = import_call(
+            &env.state,
+            &fake,
+            &env.alice,
+            serde_json::json!({
+                "link": IMPORT_PLAYLIST_LINK,
+                "preview": false,
+                "destination_playlist_id": playlist_id,
+                "destination_revision": 1,
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(body, serde_json::json!({ "error": "playlist_superseded" }));
+        let stored = alice_playlists(&env).await;
+        let saved = stored.iter().find(|playlist| playlist.id == playlist_id).expect("destination stored");
+        assert_eq!(saved.entries, edited, "the superseded re-import stored nothing");
+        assert_eq!(saved.revision, 2);
+
+        // The same stale revision without a destination id
+        // answers the same 409 for the playlist the source names.
+        env.state.auth.spotify_import_limiter.clear_for_test("music:alice-id");
+        let (status, _, body) = import_call(
+            &env.state,
+            &fake,
+            &env.alice,
+            serde_json::json!({ "link": IMPORT_PLAYLIST_LINK, "preview": false, "destination_revision": 1 }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(body, serde_json::json!({ "error": "playlist_superseded" }));
+        let stored = alice_playlists(&env).await;
+        let saved = stored.iter().find(|playlist| playlist.id == playlist_id).expect("destination stored");
+        assert_eq!(saved.entries, edited, "the source-resolved superseded re-import stored nothing");
+
+        // The current revision takes the new entries.
+        env.state.auth.spotify_import_limiter.clear_for_test("music:alice-id");
+        let (status, _, body) = import_call(
+            &env.state,
+            &fake,
+            &env.alice,
+            serde_json::json!({
+                "link": IMPORT_PLAYLIST_LINK,
+                "preview": false,
+                "destination_playlist_id": playlist_id,
+                "destination_revision": 2,
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["playlist_id"], playlist_id);
+        let stored = alice_playlists(&env).await;
+        let saved = stored.iter().find(|playlist| playlist.id == playlist_id).expect("destination stored");
+        assert_eq!(saved.entries, vec![ids.middle.clone()]);
+        assert_eq!(saved.revision, 3);
+
+        // Without an existing playlist for the source the
+        // revision blocks nothing and the save still creates.
+        fake.set(Ok(spotify_page("Blue in Green", "album", &[("Abbey One", "Alpha Artist", 100_000)])));
+        env.state.auth.spotify_import_limiter.clear_for_test("music:alice-id");
+        let (status, _, body) = import_call(
+            &env.state,
+            &fake,
+            &env.alice,
+            serde_json::json!({
+                "link": "https://open.spotify.com/album/ZYXWVUTSRQPONMLKJIHGFE",
+                "preview": false,
+                "destination_revision": 9,
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(body["playlist_id"].as_str().is_some(), "the create save names its playlist: {body}");
+    }
+
+    #[tokio::test]
+    async fn spotify_reimport_without_revision_detects_an_edit_during_fetch() {
+        let env = setup_env().await;
+        let ids = &env.ids;
+        let fake = Arc::new(FakeEmbedFetcher::new(Ok(spotify_page(
+            "First Page",
+            "playlist",
+            &[("Abbey One", "Alpha Artist", 100_000)],
+        ))));
+        let (status, _, body) = import_call(
+            &env.state,
+            &fake,
+            &env.alice,
+            serde_json::json!({ "link": IMPORT_PLAYLIST_LINK, "preview": false }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let playlist_id = body["playlist_id"].as_str().expect("saved playlist id").to_string();
+
+        // An edit landing while the fetch runs must stop a
+        // destination-bound re-import that sent no revision: the
+        // server snapshot predates the edit, so the commit finds
+        // a newer revision and stores nothing.
+        let editing = Arc::new(EditingEmbedFetcher::new(
+            Arc::clone(&env.state),
+            spotify_page("Second Page", "playlist", &[("Middle Song", "Solo", 90_000)]),
+        ));
+        editing.arm_edit(&playlist_id, &ids.zulu);
+        env.state.auth.spotify_import_limiter.clear_for_test("music:alice-id");
+        let fetcher: Arc<dyn SpotifyEmbedFetcher> = editing.clone();
+        let (status, _, body) = import_call_with_fetcher(
+            &env.state,
+            fetcher.clone(),
+            &env.alice,
+            serde_json::json!({
+                "link": IMPORT_PLAYLIST_LINK,
+                "preview": false,
+                "destination_playlist_id": playlist_id,
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(body, serde_json::json!({ "error": "playlist_superseded" }));
+        let stored = alice_playlists(&env).await;
+        let saved = stored.iter().find(|playlist| playlist.id == playlist_id).expect("destination stored");
+        assert_eq!(saved.entries, vec![ids.abbey_one.clone(), ids.zulu.clone()], "the edit during fetch stays intact");
+        assert_eq!(saved.revision, 2);
+
+        // The same interleaved edit stops a source-resolved
+        // re-import that sent neither destination nor revision.
+        editing.arm_edit(&playlist_id, &ids.middle);
+        env.state.auth.spotify_import_limiter.clear_for_test("music:alice-id");
+        let (status, _, body) = import_call_with_fetcher(
+            &env.state,
+            fetcher.clone(),
+            &env.alice,
+            serde_json::json!({ "link": IMPORT_PLAYLIST_LINK, "preview": false }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(body, serde_json::json!({ "error": "playlist_superseded" }));
+        let stored = alice_playlists(&env).await;
+        let saved = stored.iter().find(|playlist| playlist.id == playlist_id).expect("destination stored");
+        assert_eq!(
+            saved.entries,
+            vec![ids.abbey_one.clone(), ids.zulu.clone(), ids.middle.clone()],
+            "the second edit during fetch stays intact"
+        );
+        assert_eq!(saved.revision, 3);
+
+        // A revision sent by the client wins over the snapshot:
+        // revision 1 is stale against the stored 3 even though a
+        // fresh snapshot would read 3.
+        fake.set(Ok(spotify_page("Second Page", "playlist", &[("Middle Song", "Solo", 90_000)])));
+        env.state.auth.spotify_import_limiter.clear_for_test("music:alice-id");
+        let (status, _, body) = import_call(
+            &env.state,
+            &fake,
+            &env.alice,
+            serde_json::json!({
+                "link": IMPORT_PLAYLIST_LINK,
+                "preview": false,
+                "destination_playlist_id": playlist_id,
+                "destination_revision": 1,
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(body, serde_json::json!({ "error": "playlist_superseded" }));
+
+        // Without an interleaved edit both branches still save.
+        env.state.auth.spotify_import_limiter.clear_for_test("music:alice-id");
+        let (status, _, body) = import_call(
+            &env.state,
+            &fake,
+            &env.alice,
+            serde_json::json!({
+                "link": IMPORT_PLAYLIST_LINK,
+                "preview": false,
+                "destination_playlist_id": playlist_id,
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["playlist_id"], playlist_id);
+        let stored = alice_playlists(&env).await;
+        let saved = stored.iter().find(|playlist| playlist.id == playlist_id).expect("destination stored");
+        assert_eq!(saved.entries, vec![ids.middle.clone()]);
+        assert_eq!(saved.revision, 4);
+
+        fake.set(Ok(spotify_page("First Page", "playlist", &[("Abbey One", "Alpha Artist", 100_000)])));
+        env.state.auth.spotify_import_limiter.clear_for_test("music:alice-id");
+        let (status, _, body) = import_call(
+            &env.state,
+            &fake,
+            &env.alice,
+            serde_json::json!({ "link": IMPORT_PLAYLIST_LINK, "preview": false }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["playlist_id"], playlist_id);
+        let stored = alice_playlists(&env).await;
+        let saved = stored.iter().find(|playlist| playlist.id == playlist_id).expect("destination stored");
+        assert_eq!(saved.entries, vec![ids.abbey_one.clone()]);
+        assert_eq!(saved.revision, 5);
+    }
+
+    #[tokio::test]
     async fn spotify_import_album_creates_a_playlist() {
         let env = setup_env().await;
         let fake = Arc::new(FakeEmbedFetcher::new(Ok(spotify_page(
@@ -6614,7 +7042,8 @@ mod tests {
 
         // An unknown destination answers 409, never the unused name.
         let result =
-            save_spotify_playlist(&env.state, &access, &long_name, source_url, entries.clone(), Some("pl-nope")).await;
+            save_spotify_playlist(&env.state, &access, &long_name, source_url, entries.clone(), Some("pl-nope"), None)
+                .await;
         let response = result.expect_err("unknown destination is rejected");
         assert_eq!(response.status(), StatusCode::CONFLICT);
         let bytes = to_bytes(response.into_body(), 100_000).await.expect("error body reads");
@@ -6623,7 +7052,7 @@ mod tests {
 
         // A matching destination saves without a name check.
         let saved_id =
-            save_spotify_playlist(&env.state, &access, &long_name, source_url, entries.clone(), Some("pl-dest"))
+            save_spotify_playlist(&env.state, &access, &long_name, source_url, entries.clone(), Some("pl-dest"), None)
                 .await
                 .expect("bound save keeps the destination");
         assert_eq!(saved_id, "pl-dest", "the bound save keeps the destination");
@@ -6639,6 +7068,7 @@ mod tests {
             &long_name,
             "https://open.spotify.com/playlist/new1",
             entries.clone(),
+            None,
             None,
         )
         .await;
@@ -7600,7 +8030,11 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::CONFLICT, "{body}");
-        assert_eq!(body, serde_json::json!({ "error": "position_superseded" }));
+        assert_eq!(
+            body,
+            serde_json::json!({ "error": "position_superseded", "position_version": 0 }),
+            "the conflict carries the stored position version"
+        );
 
         let (status, body) = call_jwt(
             &env.state,
@@ -7625,7 +8059,11 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::CONFLICT, "{body}");
-        assert_eq!(body, serde_json::json!({ "error": "position_superseded" }));
+        assert_eq!(
+            body,
+            serde_json::json!({ "error": "position_superseded", "position_version": 1 }),
+            "the conflict carries the version the earlier write bumped to"
+        );
         let data = env.state.subsonic_users.snapshot("music:alice-id").await.expect("snapshot");
         assert_eq!(data.play_queue.position_ms, 5000, "the delayed older save stored nothing");
 
@@ -7671,7 +8109,7 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::CONFLICT, "a set_current without the position version is rejected: {body}");
-        assert_eq!(body, serde_json::json!({ "error": "position_superseded" }));
+        assert_eq!(body, serde_json::json!({ "error": "position_superseded", "position_version": 0 }));
         let data = env.state.subsonic_users.snapshot("music:alice-id").await.expect("snapshot");
         assert_eq!(data.play_queue.current_entry_id, Some(1), "the rejected set_current stored nothing");
         assert_eq!(data.play_queue.position_ms, 100);
@@ -7689,7 +8127,7 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::CONFLICT, "a stale position version is rejected: {body}");
-        assert_eq!(body, serde_json::json!({ "error": "position_superseded" }));
+        assert_eq!(body, serde_json::json!({ "error": "position_superseded", "position_version": 0 }));
 
         let (status, body) = call_jwt(
             &env.state,
@@ -7714,7 +8152,7 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::CONFLICT, "a delayed play without the current version is rejected: {body}");
-        assert_eq!(body, serde_json::json!({ "error": "position_superseded" }));
+        assert_eq!(body, serde_json::json!({ "error": "position_superseded", "position_version": 1 }));
         let data = env.state.subsonic_users.snapshot("music:alice-id").await.expect("snapshot");
         assert_eq!(data.play_queue.entries.len(), 2, "the rejected play stored nothing");
         assert_eq!(data.play_queue.current_entry_id, Some(2));
@@ -7752,7 +8190,7 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::CONFLICT, "removing the current entry without the version is rejected: {body}");
-        assert_eq!(body, serde_json::json!({ "error": "position_superseded" }));
+        assert_eq!(body, serde_json::json!({ "error": "position_superseded", "position_version": 2 }));
 
         let (status, body) = call_jwt(
             &env.state,
@@ -7906,7 +8344,7 @@ mod tests {
         let ids = &env.ids;
         let before = env.state.subsonic_users.snapshot("music:alice-id").await.expect("snapshot");
         let recent_before = before.recent_plays.len();
-        let (status, _) = call_jwt(
+        let (status, body) = call_jwt(
             &env.state,
             &env.alice,
             "POST",
@@ -7915,6 +8353,7 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::OK, "a dropped report still answers ok");
+        assert_eq!(body, serde_json::json!({ "recorded": false }), "a dropped report answers recorded false");
         let after = env.state.subsonic_users.snapshot("music:alice-id").await.expect("snapshot");
         assert_eq!(after.recent_plays.len(), recent_before, "no now-playing evidence, no counted play");
         assert_eq!(
@@ -7931,7 +8370,7 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::OK);
-        let (status, _) = call_jwt(
+        let (status, body) = call_jwt(
             &env.state,
             &env.alice,
             "POST",
@@ -7940,6 +8379,7 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, serde_json::json!({ "recorded": true }), "the evidenced scrobble answers recorded true");
         let after = env.state.subsonic_users.snapshot("music:alice-id").await.expect("snapshot");
         assert_eq!(after.recent_plays.len(), recent_before + 1, "the evidenced scrobble counts");
     }
@@ -7960,7 +8400,7 @@ mod tests {
             assert_eq!(status, StatusCode::OK);
         }
         let before = env.state.subsonic_users.snapshot("music:alice-id").await.expect("snapshot");
-        let (status, _) = call_jwt(
+        let (status, body) = call_jwt(
             &env.state,
             &env.alice,
             "POST",
@@ -7969,6 +8409,7 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::OK, "a rate-dropped report still answers ok");
+        assert_eq!(body, serde_json::json!({ "recorded": false }), "a rate-dropped report answers recorded false");
         let after = env.state.subsonic_users.snapshot("music:alice-id").await.expect("snapshot");
         assert_eq!(after.recent_plays.len(), before.recent_plays.len(), "the 61st report in a minute counts no play");
     }
@@ -7999,7 +8440,7 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::OK, "{body_b}");
         assert_eq!(body_b["playback_id"], "tab-b");
-        let (status, _) = call_jwt(
+        let (status, body) = call_jwt(
             &env.state,
             &env.alice,
             "POST",
@@ -8008,13 +8449,14 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, serde_json::json!({ "recorded": true }), "the owning tab submission answers recorded true");
         let after = env.state.subsonic_users.snapshot("music:alice-id").await.expect("snapshot");
         assert_eq!(after.recent_plays.len(), recent_before + 1, "tab A submission counts after tab B started");
         assert_eq!(
             after.plays.get(&ids.alpha).map(|stat| stat.count),
             Some(before.plays.get(&ids.alpha).map_or(1, |stat| stat.count + 1))
         );
-        let (status, _) = call_jwt(
+        let (status, body) = call_jwt(
             &env.state,
             &env.alice,
             "POST",
@@ -8023,6 +8465,7 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, serde_json::json!({ "recorded": false }), "another tab attempt answers recorded false");
         let after = env.state.subsonic_users.snapshot("music:alice-id").await.expect("snapshot");
         assert_eq!(
             after.recent_plays.len(),

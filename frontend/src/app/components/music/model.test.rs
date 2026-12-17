@@ -837,3 +837,57 @@ fn a_header_keeps_loaded_rows_only_when_the_view_revision_matches() {
     assert!(!playlist_header_keeps_rows(42, 43), "a newer catalog view shifts visible positions");
     assert!(!playlist_header_keeps_rows(43, 42), "an older catalog view does not keep the rows either");
 }
+
+#[test]
+fn a_delayed_header_never_replaces_a_newer_held_header() {
+    assert!(playlist_header_applies(7, 8), "a newer answer applies");
+    assert!(playlist_header_applies(7, 7), "a same-revision answer applies");
+    assert!(!playlist_header_applies(9, 7), "an older answer is ignored");
+}
+
+#[test]
+fn a_list_page_restarts_when_the_total_changes_between_pages() {
+    assert_eq!(
+        playlist_list_page_action(Some(101), 101, 100, 100),
+        PlaylistListPageAction::Append,
+        "a steady total appends"
+    );
+    assert_eq!(
+        playlist_list_page_action(Some(101), 100, 100, 100),
+        PlaylistListPageAction::Restart,
+        "a shrunk total restarts from zero"
+    );
+    assert_eq!(
+        playlist_list_page_action(Some(101), 102, 1, 100),
+        PlaylistListPageAction::Restart,
+        "a grown total restarts from zero"
+    );
+    assert_eq!(
+        playlist_list_page_action(Some(101), 101, 0, 100),
+        PlaylistListPageAction::Restart,
+        "an empty later page means the list shifted under the offset"
+    );
+    assert_eq!(
+        playlist_list_page_action(None, 5, 5, 0),
+        PlaylistListPageAction::Append,
+        "the first page always establishes the list"
+    );
+    assert!(!page_restarts_exhausted(0));
+    assert!(!page_restarts_exhausted(1));
+    assert!(page_restarts_exhausted(MAX_LIST_PAGE_RESTARTS), "the restart budget stays bounded");
+    assert_eq!(MAX_LIST_PAGE_RESTARTS, 2);
+}
+
+#[test]
+fn a_top_tracks_page_restarts_when_the_ranking_shifted() {
+    let held = vec![track("t-1"), track("t-2")];
+    let shifted = vec![track("t-2"), track("t-3")];
+    let fresh = vec![track("t-3"), track("t-4")];
+    assert!(
+        top_tracks_page_needs_restart(&held, 4, &shifted, 4),
+        "a track already held reappearing means the ranking moved"
+    );
+    assert!(top_tracks_page_needs_restart(&held, 4, &fresh, 5), "a changed total restarts the ranking");
+    assert!(!top_tracks_page_needs_restart(&held, 4, &fresh, 4), "new tracks at a steady total append");
+    assert!(!top_tracks_page_needs_restart(&held, 4, &[], 4), "an empty page at a steady total appends nothing");
+}

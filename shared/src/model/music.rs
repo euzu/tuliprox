@@ -475,6 +475,17 @@ pub struct MusicScrobbleRequestDto {
     pub playback_id: Option<String>,
 }
 
+/// Answer of the scrobble route: `recorded` tells a stored play
+/// from a dropped report. A dropped submission (an expired or
+/// evicted playback attempt, or a spent per-minute budget)
+/// stores and forwards nothing, so the caller may refresh its
+/// evidence and retry it without repeating a recorded play.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct MusicScrobbleResponseDto {
+    #[serde(default)]
+    pub recorded: bool,
+}
+
 /// Answer of the now-playing route: the playback attempt the
 /// submission must name. Empty when no attempt was registered.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -489,6 +500,13 @@ pub struct MusicNowPlayingResponseDto {
 /// `destination_playlist_id` binds a re-import save to the playlist
 /// it opened from: the save lands only when that playlist exists in
 /// the caller's own playlists and carries the submitted source.
+/// `destination_revision` is that playlist's revision read before
+/// fetching: when sent, the save replaces its entries only while
+/// the stored revision still matches, otherwise it answers 409
+/// `playlist_superseded` and stores nothing. When omitted on a
+/// save, the server snapshots that revision itself before
+/// fetching, so an edit landing meanwhile still answers the same
+/// 409 instead of being overwritten.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct MusicSpotifyImportRequestDto {
     #[serde(default)]
@@ -499,6 +517,8 @@ pub struct MusicSpotifyImportRequestDto {
     pub playlist_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub destination_playlist_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub destination_revision: Option<u64>,
 }
 
 /// One matched import entry: the catalog track plus its index in
@@ -614,6 +634,11 @@ mod tests {
         );
         let report: MusicScrobbleRequestDto = serde_json::from_str("{}").expect("empty report body");
         assert_eq!(report, MusicScrobbleRequestDto { time_ms: None, playback_id: None });
+        let recorded: MusicScrobbleResponseDto =
+            serde_json::from_str("{\"recorded\":true}").expect("recorded body parses");
+        assert_eq!(recorded, MusicScrobbleResponseDto { recorded: true });
+        let dropped: MusicScrobbleResponseDto = serde_json::from_str("{}").expect("empty scrobble body parses");
+        assert_eq!(dropped, MusicScrobbleResponseDto { recorded: false });
         let update: MusicPlaylistOpsRequestDto =
             serde_json::from_str("{\"ops\":[{\"op\":\"set_public\",\"public\":true}]}").expect("playlist ops body");
         assert_eq!(
@@ -747,6 +772,7 @@ mod tests {
                 preview: false,
                 playlist_name: None,
                 destination_playlist_id: None,
+                destination_revision: None,
             }
         );
 

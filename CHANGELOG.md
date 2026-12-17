@@ -13,6 +13,31 @@
   queue no longer trips the development hook check, and a playlist rename or visibility change whose answer
   carries a newer catalog view reloads the loaded tracks before any removal can bind to shifted rows.
 
+- **Scrobble answers say whether the play landed, queue conflicts carry the position version, Spotify
+  re-imports respect intervening playlist edits, and playlist listings summarize only the page.** The Web
+  scrobble route answers `{ "recorded": true }` for a stored play and `{ "recorded": false }` for a dropped
+  submission, so the player retries a confirmed drop without repeating a recorded one. Queue conflict
+  answers carry the stored `position_version`, so a tab that outlived a restart adopts the server version
+  instead of failing every later write. A Spotify re-import can send the destination playlist revision read
+  before fetching and answers `409 playlist_superseded` when the playlist changed meanwhile; when the
+  request sends no revision, the server snapshots it before fetching, so an edit landing while the import
+  runs answers the same 409 instead of being overwritten, and the re-import dialog sends the revision its
+  page holds and shows a reload hint on that answer. Playlist
+  listings collect headers first and compute each visible count, duration and cover only for the requested
+  page. Two Subsonic fixes ride along: a replaced play queue deletes the records of the entries it dropped,
+  so they do not reappear after a restart, and album lists with `size=0` answer no albums.
+
+- **The Web player adopts the server position version after a conflict, retries dropped scrobbles, and
+  keeps its batches and lists honest under concurrent edits.** A conflicting write forgets the in-memory
+  revision and version, so the recovery page adopts the server values even when a restart lost an
+  acknowledged save; edits that write the current entry wait behind this client's own position save and
+  for a known version, independent appends never share a batch that the position check can reject, and a
+  source append always sends alone. A dropped scrobble refreshes its playback evidence and retries within
+  a bounded budget, kept alive after the track ends, and evidence age counts from dispatch. Pausing during
+  a source play still loads the accepted track, paused. Artist top tracks restart when the ranking moved
+  (albums keep paging), a delayed playlist rename never replaces a newer header, and the playlist lists
+  restart from zero when their total moves between pages instead of marking a shifted list complete.
+
 - **Music list reads reuse cached catalog orders and carry playlist counts with their headers, album and
   artist details page their sections, guest credits reach an artist's top tracks, and playlist listings
   recheck the owner at page time.** Album name, artist, year and newest orders, genre name and count orders,

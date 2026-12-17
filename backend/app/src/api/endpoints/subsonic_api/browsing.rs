@@ -539,6 +539,9 @@ pub(crate) fn user_album_list_page(
 ) -> (usize, Vec<usize>) {
     let mut scored = user_album_list_scored(view, data, kind, folder_id);
     let total = scored.len();
+    if size == 0 {
+        return (total, Vec::new());
+    }
     if offset >= total {
         return (total, Vec::new());
     }

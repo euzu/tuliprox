@@ -616,6 +616,22 @@ impl MusicQueue {
 
     pub fn set_position_version(&mut self, version: u64) { self.reconcile_position_version(version); }
 
+    /// Adopts one server position version as the held one,
+    /// lower included: an authoritative recovery page or an
+    /// empty restore is the server truth after a restart, and
+    /// keeping a higher in-memory acknowledgement would strand
+    /// every later write on a version the server never stored.
+    pub fn adopt_position_version(&mut self, version: u64) { self.server_position_version = Some(version); }
+
+    /// Forgets the acknowledged revision and position version
+    /// after a conflict: the next authoritative page applies
+    /// even when the recovered server state is older than the
+    /// in-memory one, and writes that need a version wait for it.
+    pub fn clear_server_versions(&mut self) {
+        self.server_revision = None;
+        self.server_position_version = None;
+    }
+
     /// Keeps the highest acknowledged position version: a page
     /// captured before a position write acknowledged must never
     /// lower the version the next write sends back.
@@ -1029,7 +1045,7 @@ impl MusicQueue {
     /// server total. Keys follow server entry ids only.
     pub fn replace_window(&mut self, page: &MusicQueuePageDto) {
         self.server_revision = Some(page.revision);
-        self.reconcile_position_version(page.position_version);
+        self.adopt_position_version(page.position_version);
         self.total = page.total;
         let by_id = self.key_by_entry_id();
         let previous_current = self.current_local_key;
@@ -1248,7 +1264,10 @@ pub fn resolve_edit(edit: &PendingEdit, queue: &MusicQueue) -> Option<MusicQueue
 /// Whether one queued edit may ride in a shared ops batch with
 /// the independent edits behind it. A move binds the batch
 /// revision, and a play or source play writes the current entry
-/// through its own intent flow, so those always send alone.
+/// through its own intent flow, so those always send alone. A
+/// source append also sends alone: it creates server entries
+/// without contributing created local keys, so a shared
+/// acknowledgement would hand its entry ids to later edits.
 #[must_use]
 pub fn edit_can_batch(edit: &PendingEdit) -> bool {
     matches!(
@@ -1258,8 +1277,25 @@ pub fn edit_can_batch(edit: &PendingEdit) -> bool {
             | PendingEdit::Remove { .. }
             | PendingEdit::RemoveAfter { .. }
             | PendingEdit::ShuffleAfter { .. }
-            | PendingEdit::AppendSource { .. }
     )
+}
+
+/// Whether one edit can change the server current entry or its
+/// saved position, so the server checks it against the held
+/// position version. Plays always can; a removal can when it
+/// takes the current entry or clears past it; tail edits
+/// anchored on the current entry cannot.
+#[must_use]
+pub fn edit_may_write_current(edit: &PendingEdit, queue: &MusicQueue) -> bool {
+    let current = queue.current_local_key();
+    match edit {
+        PendingEdit::Play { .. } | PendingEdit::PlaySource { .. } | PendingEdit::Move { .. } => true,
+        PendingEdit::Append { .. } | PendingEdit::InsertAfter { .. } => false,
+        PendingEdit::AppendSource { .. } => queue.total() == 0,
+        PendingEdit::Remove { local_keys } => current.is_some_and(|key| local_keys.contains(&key)),
+        PendingEdit::RemoveAfter { after_local_key } => *after_local_key != current,
+        PendingEdit::ShuffleAfter { after_local_key, .. } => *after_local_key != current,
+    }
 }
 
 /// Takes the next sendable batch from the head of the queued
@@ -1267,11 +1303,15 @@ pub fn edit_can_batch(edit: &PendingEdit) -> bool {
 /// ride together while each one still resolves against the
 /// queue as it stands: an edit naming a fresh entry stops the
 /// batch, because its entry id only exists once the creating
-/// edit lands. An empty return with a
-/// non-empty queue means the head resolves to nothing yet.
+/// edit lands. Edits that may write the current entry never
+/// share a batch with independent appends, so a rejected
+/// position check cannot discard an append behind them. An
+/// empty return with a non-empty queue means the head resolves
+/// to nothing yet.
 #[must_use]
 pub fn take_edit_batch(edits: &mut VecDeque<PendingEdit>, queue: &MusicQueue, max: usize) -> Vec<PendingEdit> {
     let mut batch = Vec::new();
+    let mut batch_writes_current: Option<bool> = None;
     while batch.len() < max.max(1) {
         let Some(head) = edits.front() else { break };
         if !edit_can_batch(head) {
@@ -1282,9 +1322,14 @@ pub fn take_edit_batch(edits: &mut VecDeque<PendingEdit>, queue: &MusicQueue, ma
             }
             break;
         }
+        let writes_current = edit_may_write_current(head, queue);
+        if batch_writes_current.is_some_and(|writes| writes != writes_current) {
+            break;
+        }
         if resolve_edit(head, queue).is_none() {
             break;
         }
+        batch_writes_current = Some(writes_current);
         if let Some(edit) = edits.pop_front() {
             batch.push(edit);
         }
@@ -2311,13 +2356,17 @@ mod tests {
     }
 
     #[test]
-    fn a_page_never_lowers_the_acknowledged_position_version() {
+    fn a_replacing_page_adopts_the_server_position_version() {
         let mut queue = MusicQueue::restore_window(&page_of(0, &[(1, "a"), (2, "b")], 4, 1, Some(1)));
         queue.set_position_version(5);
-        let mut stale = page_of(0, &[(1, "a"), (2, "b")], 4, 1, Some(1));
-        stale.position_version = 3;
-        queue.replace_window(&stale);
-        assert_eq!(queue.server_position_version(), Some(5), "a captured page keeps the acknowledged version");
+        let mut recovered = page_of(0, &[(1, "a"), (2, "b")], 4, 1, Some(1));
+        recovered.position_version = 3;
+        queue.replace_window(&recovered);
+        assert_eq!(
+            queue.server_position_version(),
+            Some(3),
+            "an authoritative page replaces the stale in-memory version instead of keeping the maximum"
+        );
         let mut newer = page_of(2, &[(3, "c"), (4, "d")], 4, 1, Some(1));
         newer.position_version = 7;
         assert!(queue.merge_extend(&newer));
@@ -2392,7 +2441,10 @@ mod tests {
         };
         assert!(edit_can_batch(&PendingEdit::Append { local_keys: vec![9], track_ids: vec!["z".to_string()] }));
         assert!(edit_can_batch(&PendingEdit::Remove { local_keys: vec![9] }));
-        assert!(edit_can_batch(&PendingEdit::AppendSource { source: source.clone() }));
+        assert!(
+            !edit_can_batch(&PendingEdit::AppendSource { source: source.clone() }),
+            "a source append creates server entries outside the batch keys and sends alone"
+        );
         assert!(
             !edit_can_batch(&PendingEdit::Move { local_key: 9, after_local_key: None }),
             "a move binds its revision"
@@ -2442,5 +2494,56 @@ mod tests {
         assert!(matches!(single[0], PendingEdit::Move { .. }));
         let capped = take_edit_batch(&mut queue_moves, &queue, 1);
         assert_eq!(capped.len(), 1, "the batch cap holds");
+    }
+
+    #[test]
+    fn an_append_never_batches_with_an_edit_that_writes_the_current_entry() {
+        let queue = MusicQueue::restore_window(&page_of(0, &[(1, "a"), (2, "b")], 2, 1, Some(1)));
+        let key_a = queue.entries()[0].local_key;
+        let mut edits: std::collections::VecDeque<PendingEdit> = [
+            PendingEdit::Append { local_keys: vec![900], track_ids: vec!["z".to_string()] },
+            PendingEdit::Remove { local_keys: vec![key_a] },
+        ]
+        .into_iter()
+        .collect();
+        let batch = take_edit_batch(&mut edits, &queue, 16);
+        assert_eq!(batch.len(), 1, "the append sends without the position-checked removal");
+        assert!(matches!(batch[0], PendingEdit::Append { .. }));
+        assert_eq!(edits.len(), 1, "the current removal stays queued for its own batch");
+
+        let mut reversed: std::collections::VecDeque<PendingEdit> = [
+            PendingEdit::Remove { local_keys: vec![key_a] },
+            PendingEdit::Append { local_keys: vec![900], track_ids: vec!["z".to_string()] },
+        ]
+        .into_iter()
+        .collect();
+        let batch = take_edit_batch(&mut reversed, &queue, 16);
+        assert_eq!(batch.len(), 1, "the current removal sends without the append behind it");
+        assert!(matches!(batch[0], PendingEdit::Remove { .. }));
+    }
+
+    #[test]
+    fn a_source_append_sends_alone_between_batchable_edits() {
+        let source = MusicQueueSourceDto {
+            source: "album".to_string(),
+            id: "al-1".to_string(),
+            start_index: None,
+            shuffle_seed: None,
+        };
+        let queue = MusicQueue::restore_window(&page_of(0, &[(1, "a"), (2, "b")], 2, 1, Some(1)));
+        let mut edits: std::collections::VecDeque<PendingEdit> = [
+            PendingEdit::Append { local_keys: vec![900], track_ids: vec!["z".to_string()] },
+            PendingEdit::AppendSource { source: source.clone() },
+            PendingEdit::Append { local_keys: vec![901], track_ids: vec!["y".to_string()] },
+        ]
+        .into_iter()
+        .collect();
+        let first = take_edit_batch(&mut edits, &queue, 16);
+        assert_eq!(first.len(), 1, "the append before a source append keeps its own batch");
+        let second = take_edit_batch(&mut edits, &queue, 16);
+        assert_eq!(second.len(), 1, "the source append sends alone");
+        assert!(matches!(second[0], PendingEdit::AppendSource { .. }));
+        let third = take_edit_batch(&mut edits, &queue, 16);
+        assert_eq!(third.len(), 1, "the append after a source append sends in its own batch");
     }
 }

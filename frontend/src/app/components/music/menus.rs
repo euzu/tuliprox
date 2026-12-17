@@ -1,5 +1,6 @@
 use super::model::{
-    playlist_revision_in, playlist_source, queue_source, shuffle_seed_for, StarOverrides, StarOwnerCell,
+    page_restarts_exhausted, playlist_list_page_action, playlist_revision_in, playlist_source, queue_source,
+    shuffle_seed_for, PlaylistListPageAction, StarOverrides, StarOwnerCell,
 };
 use crate::{
     app::components::{
@@ -19,10 +20,16 @@ use shared::model::{
 /// page cap can hide own playlists behind the first page.
 /// Returns none when any page fails, so callers keep the list
 /// stale instead of binding an edit to a partial revision set.
+/// A total that moves between pages shifts the offsets, so the
+/// load restarts from zero within a bounded budget; past it the
+/// list stays stale instead of reporting a shifted prefix as
+/// the whole list.
 async fn fetch_own_playlists(service: &crate::services::MusicService, username: &str) -> Option<Vec<MusicPlaylistDto>> {
     const PAGE: usize = 500;
     let mut own = Vec::new();
     let mut offset = 0usize;
+    let mut first_total: Option<usize> = None;
+    let mut restarts_used = 0u32;
     loop {
         let page = match service.get_own_playlists(offset, PAGE).await {
             Ok(Some(page)) => page,
@@ -30,9 +37,22 @@ async fn fetch_own_playlists(service: &crate::services::MusicService, username: 
         };
         let received = page.items.len();
         let total = page.total;
+        if playlist_list_page_action(first_total, total, received, offset) == PlaylistListPageAction::Restart {
+            if page_restarts_exhausted(restarts_used) {
+                return None;
+            }
+            restarts_used += 1;
+            own.clear();
+            offset = 0;
+            first_total = None;
+            continue;
+        }
+        if offset == 0 {
+            first_total = Some(total);
+        }
         own.extend(page.items.into_iter().filter(|playlist| playlist.owner == username));
         offset += received;
-        if received == 0 || offset >= total {
+        if offset >= total {
             return Some(own);
         }
     }

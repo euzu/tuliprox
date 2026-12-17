@@ -131,6 +131,7 @@ pub fn spotify_import_error_key(code: &str) -> &'static str {
         "too_large" => "LABEL.MUSIC_IMPORT_ERROR_TOO_LARGE",
         "schema_changed" => "LABEL.MUSIC_IMPORT_ERROR_SCHEMA_CHANGED",
         "import_destination_mismatch" => "LABEL.MUSIC_IMPORT_DESTINATION_MISMATCH",
+        "playlist_superseded" => "LABEL.MUSIC_IMPORT_PLAYLIST_CHANGED",
         _ => "LABEL.MUSIC_IMPORT_ERROR_GENERIC",
     }
 }
@@ -208,6 +209,11 @@ pub struct SpotifyImportDialogProps {
     /// counts as done only when the answer names this playlist.
     #[prop_or_default]
     pub destination_playlist_id: Option<String>,
+    /// The revision the opened playlist page holds. A re-import
+    /// save sends it, so an edit landing meanwhile answers 409
+    /// `playlist_superseded` instead of being overwritten.
+    #[prop_or_default]
+    pub destination_revision: Option<u64>,
     pub on_close: Callback<()>,
     pub on_saved: Callback<String>,
 }
@@ -226,6 +232,7 @@ pub fn SpotifyImportDialog(props: &SpotifyImportDialogProps) -> Html {
     let countdown = use_state(|| 0u64);
     let hide_name = props.hide_name;
     let destination_playlist_id = props.destination_playlist_id.clone();
+    let destination_revision = props.destination_revision;
 
     {
         let countdown = countdown.clone();
@@ -305,12 +312,14 @@ pub fn SpotifyImportDialog(props: &SpotifyImportDialogProps) -> Html {
             let close = close.clone();
             let destination_playlist_id = destination_playlist_id.clone();
             let previewed_link = link_text.clone();
+            let request_revision = destination_revision;
             spawn_local(async move {
                 let body = MusicSpotifyImportRequestDto {
                     link: link_text,
                     preview: !save,
                     playlist_name,
                     destination_playlist_id: destination_playlist_id.clone(),
+                    destination_revision: request_revision,
                 };
                 match service.import_spotify(&body).await {
                     Ok(result) => {
@@ -664,6 +673,7 @@ mod tests {
         assert_eq!(spotify_import_error_key("too_large"), "LABEL.MUSIC_IMPORT_ERROR_TOO_LARGE");
         assert_eq!(spotify_import_error_key("schema_changed"), "LABEL.MUSIC_IMPORT_ERROR_SCHEMA_CHANGED");
         assert_eq!(spotify_import_error_key("import_destination_mismatch"), "LABEL.MUSIC_IMPORT_DESTINATION_MISMATCH");
+        assert_eq!(spotify_import_error_key("playlist_superseded"), "LABEL.MUSIC_IMPORT_PLAYLIST_CHANGED");
         assert_eq!(spotify_import_error_key("brand_new_code"), "LABEL.MUSIC_IMPORT_ERROR_GENERIC");
         assert_eq!(spotify_import_error_key(""), "LABEL.MUSIC_IMPORT_ERROR_GENERIC");
     }

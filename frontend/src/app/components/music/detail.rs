@@ -3,9 +3,10 @@ use super::{
     library::InfiniteScrollTrigger,
     menus::{play_source, reconcile_star_overrides_at, use_star_overrides, MusicStarButton, TextInputDialog},
     model::{
-        append_page, format_duration_secs, group_tracks_by_disc, mosaic_cover_urls, playlist_header_keeps_rows,
-        playlist_page_action, playlist_paging_blocked, playlist_retry_action, spans_multiple_discs, PlaylistPageAction,
-        PlaylistRetry, SearchGuard, COVER_SIZE_CARD, COVER_SIZE_LARGE, COVER_SIZE_SMALL, LIBRARY_PAGE_LIMIT,
+        append_page, format_duration_secs, group_tracks_by_disc, mosaic_cover_urls, playlist_header_applies,
+        playlist_header_keeps_rows, playlist_page_action, playlist_paging_blocked, playlist_retry_action,
+        spans_multiple_discs, top_tracks_page_needs_restart, PlaylistPageAction, PlaylistRetry, SearchGuard,
+        COVER_SIZE_CARD, COVER_SIZE_LARGE, COVER_SIZE_SMALL, LIBRARY_PAGE_LIMIT,
     },
     music_tab::MusicPageProps,
     spotify_import::SpotifyImportDialog,
@@ -446,17 +447,47 @@ pub fn ArtistPage(props: &ArtistPageProps) -> Html {
                             let Some((_, current)) = held_now else { return };
                             let held_tracks = current.top_tracks.clone();
                             let held_albums = current.albums.clone();
+                            let held_top_total = current.top_tracks_total;
+                            // A page from a moved ranking restarts
+                            // the top list from zero; the album
+                            // page of the same answer appends as
+                            // usual, independent of the ranking.
+                            let top_restart = top_offset > 0
+                                && top_tracks_page_needs_restart(
+                                    &held_tracks,
+                                    held_top_total,
+                                    &dto.top_tracks,
+                                    dto.top_tracks_total,
+                                );
                             // Release the held references first so
                             // the appends reuse the buffers; no
                             // await separates the sets.
                             detail.set(None);
                             drop(current);
+                            let albums = append_page(held_albums, dto.albums, albums_offset);
+                            let (top_tracks, top_tracks_total) = if top_restart {
+                                loading_more.set(true);
+                                let first = music.get_artist(&artist_id, 0, LIBRARY_PAGE_LIMIT, 0, 1).await;
+                                if !generation.borrow().is_current(gen) {
+                                    return;
+                                }
+                                loading_more.set(false);
+                                match first {
+                                    Ok(Some(first)) => {
+                                        let first = owned(first);
+                                        (Rc::new(first.top_tracks), first.top_tracks_total)
+                                    }
+                                    _ => (held_tracks, held_top_total),
+                                }
+                            } else {
+                                (append_page(held_tracks, dto.top_tracks, top_offset), dto.top_tracks_total)
+                            };
                             let loaded = ArtistDetail {
                                 artist: dto.artist,
-                                albums: append_page(held_albums, dto.albums, albums_offset),
+                                albums,
                                 albums_total: dto.albums_total,
-                                top_tracks: append_page(held_tracks, dto.top_tracks, top_offset),
-                                top_tracks_total: dto.top_tracks_total,
+                                top_tracks,
+                                top_tracks_total,
                             };
                             detail.set(Some((artist_id, Rc::new(loaded))));
                         }
@@ -1045,6 +1076,11 @@ pub fn PlaylistPage(props: &PlaylistPageProps) -> Html {
         let playlist_id = playlist.id.clone();
         Rc::new(move |header: MusicPlaylistDto, remove_position: Option<usize>| {
             if let Some((id, current)) = (*detail).clone().filter(|(id, _)| id == &playlist_id) {
+                if !playlist_header_applies(current.playlist.revision, header.revision) {
+                    // A delayed answer older than the held
+                    // header leaves the newer header alone.
+                    return;
+                }
                 let held_items = current.items.clone();
                 drop(current);
                 let items = match remove_position {
@@ -1084,6 +1120,7 @@ pub fn PlaylistPage(props: &PlaylistPageProps) -> Html {
         let retire_page_reads = retire_page_reads.clone();
         let reload_prefix = reload_prefix.clone();
         let renaming = renaming.clone();
+        let detail = detail.clone();
         let playlist_id = playlist.id.clone();
         let revision = playlist.revision;
         let view_revision = playlist.view_revision;
@@ -1096,6 +1133,7 @@ pub fn PlaylistPage(props: &PlaylistPageProps) -> Html {
             let translate = translate.clone();
             let apply_header = apply_header.clone();
             let reload_prefix = reload_prefix.clone();
+            let detail = detail.clone();
             let playlist_id = playlist_id.clone();
             spawn_local(async move {
                 let body = MusicPlaylistOpsRequestDto {
@@ -1105,15 +1143,29 @@ pub fn PlaylistPage(props: &PlaylistPageProps) -> Html {
                 };
                 match service.post_playlist_ops(&playlist_id, &body).await {
                     Ok(Some(header)) => {
-                        toastr.success(translate.t("LABEL.MUSIC_BROWSE_PLAYLIST_RENAMED"));
-                        // A newer view in the answer means the
-                        // catalog moved under the loaded rows:
-                        // reload them before any positional edit
-                        // can bind to this header.
-                        if playlist_header_keeps_rows(view_revision, header.view_revision) {
-                            apply_header(header, None);
-                        } else {
-                            reload_prefix(loaded_count);
+                        // Compare against the detail held now, not
+                        // at submit time: a page read that landed
+                        // meanwhile may hold a newer revision, and
+                        // this delayed answer must not replace it.
+                        let held_now = (*detail).clone().filter(|(id, _)| id == &playlist_id);
+                        let accepted = held_now
+                            .as_ref()
+                            .is_none_or(|(_, held)| playlist_header_applies(held.playlist.revision, header.revision));
+                        if accepted {
+                            toastr.success(translate.t("LABEL.MUSIC_BROWSE_PLAYLIST_RENAMED"));
+                            // The rows stay only when they match
+                            // the view of the held detail; a newer
+                            // view in the answer means the catalog
+                            // moved under them, so reload before
+                            // any positional edit binds to them.
+                            let keeps_rows = held_now.as_ref().is_none_or(|(_, held)| {
+                                playlist_header_keeps_rows(held.playlist.view_revision, header.view_revision)
+                            });
+                            if keeps_rows {
+                                apply_header(header, None);
+                            } else {
+                                reload_prefix(loaded_count);
+                            }
                         }
                     }
                     Err(crate::error::Error::Conflict(_)) => {
@@ -1134,6 +1186,7 @@ pub fn PlaylistPage(props: &PlaylistPageProps) -> Html {
         let retire_page_reads = retire_page_reads.clone();
         let reload_prefix = reload_prefix.clone();
         let busy = busy.clone();
+        let detail = detail.clone();
         let playlist_id = playlist.id.clone();
         let next_public = !playlist.public;
         let revision = playlist.revision;
@@ -1151,6 +1204,7 @@ pub fn PlaylistPage(props: &PlaylistPageProps) -> Html {
             let apply_header = apply_header.clone();
             let reload_prefix = reload_prefix.clone();
             let busy = busy.clone();
+            let detail = detail.clone();
             let playlist_id = playlist_id.clone();
             spawn_local(async move {
                 let body = MusicPlaylistOpsRequestDto {
@@ -1160,15 +1214,24 @@ pub fn PlaylistPage(props: &PlaylistPageProps) -> Html {
                 };
                 match service.post_playlist_ops(&playlist_id, &body).await {
                     Ok(Some(header)) => {
-                        toastr.success(translate.t(if next_public {
-                            "LABEL.MUSIC_BROWSE_PLAYLIST_PUBLIC"
-                        } else {
-                            "LABEL.MUSIC_BROWSE_PLAYLIST_PRIVATE"
-                        }));
-                        if playlist_header_keeps_rows(view_revision, header.view_revision) {
-                            apply_header(header, None);
-                        } else {
-                            reload_prefix(loaded_count);
+                        let held_now = (*detail).clone().filter(|(id, _)| id == &playlist_id);
+                        let accepted = held_now
+                            .as_ref()
+                            .is_none_or(|(_, held)| playlist_header_applies(held.playlist.revision, header.revision));
+                        if accepted {
+                            toastr.success(translate.t(if next_public {
+                                "LABEL.MUSIC_BROWSE_PLAYLIST_PUBLIC"
+                            } else {
+                                "LABEL.MUSIC_BROWSE_PLAYLIST_PRIVATE"
+                            }));
+                            let keeps_rows = held_now.as_ref().is_none_or(|(_, held)| {
+                                playlist_header_keeps_rows(held.playlist.view_revision, header.view_revision)
+                            });
+                            if keeps_rows {
+                                apply_header(header, None);
+                            } else {
+                                reload_prefix(loaded_count);
+                            }
                         }
                     }
                     Err(crate::error::Error::Conflict(_)) => {
@@ -1317,6 +1380,7 @@ pub fn PlaylistPage(props: &PlaylistPageProps) -> Html {
                     initial_link={Some(source_url.clone())}
                     hide_name={true}
                     destination_playlist_id={Some(playlist.id.clone())}
+                    destination_revision={Some(playlist.revision)}
                     on_close={close_reimport.clone()}
                     on_saved={on_reimport_saved.clone()}
                 />

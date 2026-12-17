@@ -334,6 +334,10 @@ impl PageWindow {
     #[cfg(test)]
     pub const fn loaded(&self) -> usize { self.loaded }
 
+    /// The server total the held pages were read against, once
+    /// a page reported one.
+    pub fn total(&self) -> Option<usize> { self.total }
+
     /// Whether more items wait on the server. Before the first page
     /// the total is unknown, so more may exist.
     pub fn has_more(&self) -> bool { !self.ended && self.total.is_none_or(|total| self.loaded < total) }
@@ -383,6 +387,64 @@ pub fn append_page<T: Clone>(existing: Rc<Vec<T>>, page: Vec<T>, offset: usize) 
 /// never came from.
 pub fn playlist_header_keeps_rows(held_view_revision: i64, header_view_revision: i64) -> bool {
     held_view_revision == header_view_revision
+}
+
+/// Whether a delayed header answer may replace the header the
+/// view holds at completion: only when it is not older than the
+/// held revision. A page read that landed meanwhile installs a
+/// newer revision, and the older answer must leave it alone.
+pub fn playlist_header_applies(held_revision: u64, header_revision: u64) -> bool { header_revision >= held_revision }
+
+/// How many times one list load may restart from offset zero
+/// after the server total moved between pages. Past the budget
+/// the held list stays stale for a manual retry.
+pub const MAX_LIST_PAGE_RESTARTS: u32 = 2;
+
+/// Whether the restart budget of one list load is spent.
+pub fn page_restarts_exhausted(restarts_used: u32) -> bool { restarts_used >= MAX_LIST_PAGE_RESTARTS }
+
+/// How one page of an offset-paged list joins the held rows.
+/// The first page establishes the list. A later page appends
+/// only while the server total still matches the total the held
+/// pages came from and the page carries rows: a moved total or
+/// an empty page means entries shifted under the offset, so the
+/// load restarts from zero instead of marking the shifted list
+/// complete. A total that preserves its value while entries
+/// swap stays undetectable here and keeps appending.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlaylistListPageAction {
+    Append,
+    Restart,
+}
+
+pub fn playlist_list_page_action(
+    held_total: Option<usize>,
+    page_total: usize,
+    page_items: usize,
+    offset: usize,
+) -> PlaylistListPageAction {
+    if offset == 0 {
+        return PlaylistListPageAction::Append;
+    }
+    match held_total {
+        Some(total) if total == page_total && page_items > 0 => PlaylistListPageAction::Append,
+        _ => PlaylistListPageAction::Restart,
+    }
+}
+
+/// Whether a later top-tracks page belongs to a different
+/// ranking than the held pages: the credited total moved, or a
+/// track already held appears again because the recomputed
+/// ranking shifted it across the page boundary. The caller then
+/// restarts the top list from offset zero; album paging stays
+/// independent and keeps appending.
+pub fn top_tracks_page_needs_restart(
+    held: &[MusicTrackDto],
+    held_total: usize,
+    page: &[MusicTrackDto],
+    page_total: usize,
+) -> bool {
+    held_total != page_total || page.iter().any(|track| held.iter().any(|held| held.id == track.id))
 }
 
 /// How one fetched playlist page joins the rows already held.

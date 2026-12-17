@@ -1,9 +1,10 @@
 use super::{
     super::model::SearchGuard,
     queue::{
-        format_track_time, resolve_edit, should_scrobble, take_edit_batch, window_fetch_offset, HeardTracker,
-        MusicQueue, PendingEdit, PositionSave, PositionSyncDebouncer, QueuedTrack, RestoreGuard, SeekCoalescer,
-        MAX_QUEUE_ENTRIES, PRELOAD_REMAINING_SECS, QUEUE_SYNC_DEBOUNCE_MS, QUEUE_WINDOW_PAGE, SEEK_COALESCE_MS,
+        edit_may_write_current, format_track_time, resolve_edit, should_scrobble, take_edit_batch, window_fetch_offset,
+        HeardTracker, MusicQueue, PendingEdit, PositionSave, PositionSyncDebouncer, QueuedTrack, RestoreGuard,
+        SeekCoalescer, MAX_QUEUE_ENTRIES, PRELOAD_REMAINING_SECS, QUEUE_SYNC_DEBOUNCE_MS, QUEUE_WINDOW_PAGE,
+        SEEK_COALESCE_MS,
     },
 };
 use crate::services::{cover_url_with_size, media_url_with_param, MusicService, STAR_KIND_TRACK};
@@ -16,7 +17,7 @@ use gloo_timers::{
 use log::warn;
 use shared::model::{
     MusicNowPlayingResponseDto, MusicQueueOpsRequestDto, MusicQueuePageDto, MusicQueuePositionRequestDto,
-    MusicQueueSourceDto, MusicScrobbleRequestDto, MusicTrackDto,
+    MusicQueueSourceDto, MusicScrobbleRequestDto, MusicScrobbleResponseDto, MusicTrackDto,
 };
 use std::{
     cell::RefCell,
@@ -180,6 +181,28 @@ fn evidence_expired(confirmed_at_ms: Option<i64>, now_ms: i64) -> bool {
         None => true,
     }
 }
+
+/// The confirmation stamp of one registration answer: the
+/// instant its request went out. The server counts evidence
+/// age from registration, so a slow answer must not buy the
+/// attempt a fresh window on this client.
+fn playback_evidence_stamp(dispatched_at_ms: i64, _arrived_at_ms: i64) -> i64 { dispatched_at_ms }
+
+/// Whether a scrobble answer recorded the play. A dropped
+/// submission answers without recording, and an answer without
+/// a body records nothing either.
+fn scrobble_was_recorded(answer: Option<&MusicScrobbleResponseDto>) -> bool {
+    answer.is_some_and(|answer| answer.recorded)
+}
+
+/// Submissions one scrobble attempt may make before it drops:
+/// a confirmed drop refreshes its evidence and retries within
+/// this budget, and a failed refresh spends from the same one.
+const MAX_SCROBBLE_SUBMISSIONS: u8 = 3;
+
+/// Whether an attempt with the given submissions already made
+/// stays retryable for one more drive.
+fn scrobble_keeps_retry(submissions_made: u8) -> bool { submissions_made < MAX_SCROBBLE_SUBMISSIONS }
 
 /// Whether a scrobble must register or refresh its playback
 /// attempt before it submits: the attempt is unconfirmed, a
@@ -547,10 +570,12 @@ fn read_ops_pending(state: &EngineState) -> bool {
     state.ops_in_flight || !state.ops_pending.is_empty() || state.queue.has_pending_edits()
 }
 
-/// A source refetch may autoplay only on an acknowledged
-/// source play whose intent is still the latest selection.
-/// A timed-out source write never autoplays the old queue.
-fn should_autoplay_source_refetch(acked: bool, intent_current: bool) -> bool { acked && intent_current }
+/// Whether an acknowledged source play refetch loads its
+/// accepted track: only while its intent is still the latest
+/// selection. A pause that landed during the read suppresses
+/// the autoplay only, never the source replacement, so the
+/// paused player shows the track it actually holds.
+fn source_refetch_should_load(intent_current: bool, _stopped_while_reading: bool) -> bool { intent_current }
 
 /// A failed page read releases the pending past-window move:
 /// no later fetch retries it against a window that stayed put.
@@ -598,6 +623,16 @@ async fn fetch_queue_page(
     }
 }
 
+/// One qualifying play whose submission dropped or never
+/// confirmed, kept retryable after the player advanced past
+/// its track: later ticks drive it until it records or its
+/// bounded submission budget runs out.
+struct PendingScrobbleRetry {
+    track_id: String,
+    playback_id: Option<String>,
+    submissions_made: u8,
+}
+
 struct EngineState {
     current_audio: Option<HtmlAudioElement>,
     next_audio: Option<HtmlAudioElement>,
@@ -617,6 +652,8 @@ struct EngineState {
     loading_next: bool,
     scrobbled_track_id: Option<String>,
     scrobble_pending: Option<(String, Option<String>)>,
+    scrobble_retry: Option<PendingScrobbleRetry>,
+    scrobble_retry_in_flight: bool,
     playback_confirmed_id: Option<String>,
     playback_confirmed_at_ms: Option<i64>,
     stop_generation: u64,
@@ -692,6 +729,8 @@ impl MusicPlayerEngine {
             loading_next: false,
             scrobbled_track_id: None,
             scrobble_pending: None,
+            scrobble_retry: None,
+            scrobble_retry_in_flight: false,
             playback_confirmed_id: None,
             playback_confirmed_at_ms: None,
             stop_generation: 0,
@@ -1039,10 +1078,13 @@ impl MusicPlayerEngine {
     }
 
     /// Ends the in-flight position write and sends the pending
-    /// latest save when one came due meanwhile.
+    /// latest save when one came due meanwhile. Edits that
+    /// waited behind the write resume now, with the version
+    /// this write acknowledged.
     fn finish_position_send(&self) {
         self.state.borrow_mut().position_in_flight = false;
         self.flush_position_sync();
+        self.kick_ops();
     }
 
     /// Moves every edit the local queue queued into the ops
@@ -1088,6 +1130,30 @@ impl MusicPlayerEngine {
             warn!("music queue edit dropped: its entry has no server id yet");
             self.state.borrow_mut().ops_pending.pop_front();
         };
+        // An edit that writes the current entry serializes with
+        // this client's own position write and with a known
+        // version: behind an in-flight save it would carry the
+        // previous acknowledgement and the server would reject
+        // it once the save lands, and without a known version
+        // (before the first read, or after a conflict cleared
+        // it) it has nothing valid to carry. The batch goes
+        // back to the head; the position finish and the next
+        // page apply kick the sender again.
+        {
+            let waiting = {
+                let state = self.state.borrow();
+                let writes_current = batch.iter().any(|edit| edit_may_write_current(edit, &state.queue));
+                writes_current && (state.position_in_flight || state.queue.server_position_version().is_none())
+            };
+            if waiting {
+                let mut state = self.state.borrow_mut();
+                state.ops_in_flight = false;
+                for edit in batch.into_iter().rev() {
+                    state.ops_pending.push_front(edit);
+                }
+                return;
+            }
+        }
         let mut ops: Vec<shared::model::MusicQueueOp> = Vec::with_capacity(batch.len());
         let mut unresolved = false;
         {
@@ -1291,6 +1357,11 @@ impl MusicPlayerEngine {
             state.deferred_scroll = None;
             state.deferred_source_play = None;
             state.queue.drain_pending_edits();
+            // The recovery page is the server truth, older
+            // revision and version included: forgetting the
+            // in-memory acknowledgements lets it apply instead
+            // of deferring forever behind them.
+            state.queue.clear_server_versions();
         }
         self.refetch_around_current();
     }
@@ -1344,6 +1415,13 @@ impl MusicPlayerEngine {
                 );
                 if action == QueueReadAction::Defer {
                     state.queue_read_deferred = true;
+                    // A recovery read that defers behind a local
+                    // edit still hands over the server version:
+                    // held current-writing edits wait on it, and
+                    // the deferred re-read adopts the window.
+                    if state.queue.server_position_version().is_none() {
+                        state.queue.adopt_position_version(page.position_version);
+                    }
                     (false, true)
                 } else {
                     // A local selection made while this read ran
@@ -1487,8 +1565,9 @@ impl MusicPlayerEngine {
                 return;
             }
             let stopped = engine.state.borrow().stop_generation != captured_stop;
-            let autoplay = source_refetch_autoplay(engine.is_current_play_intent(intent), stopped);
-            if current.is_some() && should_autoplay_source_refetch(autoplay, true) {
+            let intent_current = engine.is_current_play_intent(intent);
+            let autoplay = source_refetch_autoplay(intent_current, stopped);
+            if current.is_some() && source_refetch_should_load(intent_current, stopped) {
                 {
                     let mut state = engine.state.borrow_mut();
                     state.position_secs = 0.0;
@@ -1497,7 +1576,7 @@ impl MusicPlayerEngine {
                     state.last_position_save_secs = 0.0;
                 }
                 engine.notify(PlayerEvent::Track);
-                engine.load_current_track(true, None);
+                engine.load_current_track(autoplay, None);
                 engine.maybe_prefetch_edge();
             }
             engine.maybe_refetch_after_ops();
@@ -1873,23 +1952,30 @@ impl MusicPlayerEngine {
         spawn_local(async move {
             let sent_id = playback_id.clone();
             let body = MusicScrobbleRequestDto { time_ms: Some(now_ms()), playback_id };
+            let dispatched_at_ms = elapsed_ms();
             if let Ok(answer) = service.post_now_playing(&track_id, &body).await {
                 if playback_registration_confirmed(answer.as_ref(), sent_id.as_deref()) {
                     let mut state = state_handle.borrow_mut();
                     if state.playback_id == sent_id {
                         state.playback_confirmed_id = sent_id;
-                        state.playback_confirmed_at_ms = Some(elapsed_ms());
+                        state.playback_confirmed_at_ms = Some(playback_evidence_stamp(dispatched_at_ms, elapsed_ms()));
                     }
                 }
             }
         });
     }
 
-    fn report_scrobble(&self, track_id: &str) {
+    /// Submits one qualifying play under its own playback
+    /// attempt. The submission counts only with a confirmed
+    /// registration, and only a recorded answer marks the play:
+    /// a confirmed drop refreshes the evidence and retries
+    /// within the bounded budget, and any attempt that still
+    /// has budget stays in the independent retry slot, so a
+    /// track that ended meanwhile keeps its retry.
+    fn report_scrobble(&self, track_id: &str, playback_id: Option<String>, prior_submissions: u8) {
         let service = self.service.clone();
         let state_handle = self.state.clone();
         let track_id = track_id.to_string();
-        let playback_id = self.current_playback_id();
         let needs_registration = {
             let state = self.state.borrow();
             scrobble_needs_registration(
@@ -1901,41 +1987,130 @@ impl MusicPlayerEngine {
             )
         };
         spawn_local(async move {
-            // The submission counts only with a confirmed
-            // registration, so an unconfirmed or stale attempt
-            // registers (or refreshes) and waits for its answer
-            // before anything submits. Without a confirmed
-            // answer nothing counts as scrobbled: the pending
-            // mark clears and a later tick retries.
-            if needs_registration {
-                let refresh = MusicScrobbleRequestDto { time_ms: Some(now_ms()), playback_id: playback_id.clone() };
-                let answer = service.post_now_playing(&track_id, &refresh).await;
-                let confirmed = matches!(&answer, Ok(answer) if playback_registration_confirmed(answer.as_ref(), playback_id.as_deref()));
-                if !confirmed {
-                    let mut state = state_handle.borrow_mut();
+            let work_handle = state_handle.clone();
+            async move {
+                let mut submissions_made = prior_submissions;
+                // Settles one drive: clears the pending mark of
+                // this attempt and either keeps it in the retry
+                // slot with its spent budget or drops it for good.
+                let settle = |state: &mut EngineState, submissions_made: u8, recorded: bool| {
                     if state.scrobble_pending == Some((track_id.clone(), playback_id.clone())) {
                         state.scrobble_pending = None;
                     }
-                    return;
+                    if recorded {
+                        if state
+                            .scrobble_retry
+                            .as_ref()
+                            .is_some_and(|retry| retry.track_id == track_id && retry.playback_id == playback_id)
+                        {
+                            state.scrobble_retry = None;
+                        }
+                        if state.playback_id == playback_id {
+                            state.scrobbled_track_id = Some(track_id.clone());
+                            state.evidence_stale = false;
+                        }
+                    } else if scrobble_keeps_retry(submissions_made) {
+                        state.scrobble_retry = Some(PendingScrobbleRetry {
+                            track_id: track_id.clone(),
+                            playback_id: playback_id.clone(),
+                            submissions_made,
+                        });
+                    } else if state
+                        .scrobble_retry
+                        .as_ref()
+                        .is_some_and(|retry| retry.track_id == track_id && retry.playback_id == playback_id)
+                    {
+                        state.scrobble_retry = None;
+                    }
+                };
+                if needs_registration {
+                    let refresh =
+                        MusicScrobbleRequestDto { time_ms: Some(now_ms()), playback_id: playback_id.clone() };
+                    let dispatched_at_ms = elapsed_ms();
+                    let answer = service.post_now_playing(&track_id, &refresh).await;
+                    let confirmed = matches!(&answer, Ok(answer) if playback_registration_confirmed(answer.as_ref(), playback_id.as_deref()));
+                    if !confirmed {
+                        submissions_made = submissions_made.saturating_add(1);
+                        settle(&mut work_handle.borrow_mut(), submissions_made, false);
+                        return;
+                    }
+                    let mut state = work_handle.borrow_mut();
+                    if state.playback_id == playback_id {
+                        state.playback_confirmed_id = playback_id.clone();
+                        state.playback_confirmed_at_ms =
+                            Some(playback_evidence_stamp(dispatched_at_ms, elapsed_ms()));
+                        state.evidence_stale = false;
+                    }
+                    drop(state);
                 }
-                let mut state = state_handle.borrow_mut();
-                if state.playback_id == playback_id {
-                    state.playback_confirmed_id = playback_id.clone();
-                    state.playback_confirmed_at_ms = Some(elapsed_ms());
-                    state.evidence_stale = false;
+                loop {
+                    let body =
+                        MusicScrobbleRequestDto { time_ms: Some(now_ms()), playback_id: playback_id.clone() };
+                    let answer = service.post_scrobble(&track_id, &body).await;
+                    let recorded = matches!(&answer, Ok(answer) if scrobble_was_recorded(answer.as_ref()));
+                    submissions_made = submissions_made.saturating_add(1);
+                    if recorded {
+                        settle(&mut work_handle.borrow_mut(), submissions_made, true);
+                        return;
+                    }
+                    if !scrobble_keeps_retry(submissions_made) {
+                        settle(&mut work_handle.borrow_mut(), submissions_made, false);
+                        return;
+                    }
+                    if answer.is_err() {
+                        settle(&mut work_handle.borrow_mut(), submissions_made, false);
+                        return;
+                    }
+                    // A confirmed drop: refresh the evidence,
+                    // then submit again within the same budget.
+                    let refresh =
+                        MusicScrobbleRequestDto { time_ms: Some(now_ms()), playback_id: playback_id.clone() };
+                    let dispatched_at_ms = elapsed_ms();
+                    let refresh_answer = service.post_now_playing(&track_id, &refresh).await;
+                    let confirmed = matches!(&refresh_answer, Ok(answer) if playback_registration_confirmed(answer.as_ref(), playback_id.as_deref()));
+                    if !confirmed {
+                        settle(&mut work_handle.borrow_mut(), submissions_made, false);
+                        return;
+                    }
+                    {
+                        let mut state = work_handle.borrow_mut();
+                        if state.playback_id == playback_id {
+                            state.playback_confirmed_id = playback_id.clone();
+                            state.playback_confirmed_at_ms =
+                                Some(playback_evidence_stamp(dispatched_at_ms, elapsed_ms()));
+                            state.evidence_stale = false;
+                        }
+                    }
                 }
             }
-            let body = MusicScrobbleRequestDto { time_ms: Some(now_ms()), playback_id: playback_id.clone() };
-            let submitted = service.post_scrobble(&track_id, &body).await.is_ok();
-            let mut state = state_handle.borrow_mut();
-            if state.scrobble_pending == Some((track_id.clone(), playback_id.clone())) {
-                state.scrobble_pending = None;
-            }
-            if submitted && state.playback_id == playback_id {
-                state.scrobbled_track_id = Some(track_id.clone());
-                state.evidence_stale = false;
-            }
+            .await;
+            state_handle.borrow_mut().scrobble_retry_in_flight = false;
         });
+    }
+
+    /// Drives the retained scrobble retry once per tick while
+    /// no drive is already running.
+    fn drive_scrobble_retry(&self) {
+        let due = {
+            let mut state = self.state.borrow_mut();
+            if state.scrobble_retry_in_flight {
+                None
+            } else if let Some(retry) = state.scrobble_retry.as_ref() {
+                if scrobble_keeps_retry(retry.submissions_made) {
+                    let due = (retry.track_id.clone(), retry.playback_id.clone(), retry.submissions_made);
+                    state.scrobble_retry_in_flight = true;
+                    Some(due)
+                } else {
+                    state.scrobble_retry = None;
+                    None
+                }
+            } else {
+                None
+            }
+        };
+        if let Some((track_id, playback_id, submissions_made)) = due {
+            self.report_scrobble(&track_id, playback_id, submissions_made);
+        }
     }
 
     /// Replaces the queue with a list and plays the chosen track.
@@ -2481,21 +2656,41 @@ impl MusicPlayerEngine {
                 }
             };
             if page.entries.is_empty() {
-                let _ = engine.state.borrow_mut().restore_guard.succeed(attempt);
+                {
+                    let mut state = engine.state.borrow_mut();
+                    let _ = state.restore_guard.succeed(attempt);
+                    // Even an empty restore carries the server
+                    // versions: a play intent made while this
+                    // read ran waits on them and sends now.
+                    state.queue.set_server_revision(page.revision);
+                    state.queue.adopt_position_version(page.position_version);
+                }
+                engine.kick_ops();
                 return;
             }
             let queue = MusicQueue::restore_window(&page);
             if queue.is_empty() {
-                let _ = engine.state.borrow_mut().restore_guard.succeed(attempt);
+                {
+                    let mut state = engine.state.borrow_mut();
+                    let _ = state.restore_guard.succeed(attempt);
+                    state.queue.set_server_revision(page.revision);
+                    state.queue.adopt_position_version(page.position_version);
+                }
+                engine.kick_ops();
                 return;
             }
             let position_secs = if page.position_ms > 0 { page.position_ms as f64 / 1000.0 } else { 0.0 };
             {
                 let mut state = engine.state.borrow_mut();
                 let _ = state.restore_guard.succeed(attempt);
-                if state.queue_revision != sequence_revision {
+                if state.queue_revision != sequence_revision || state.queue.has_pending_edits() {
                     // The user already changed the queue while the
                     // saved one was loading; never restore over it.
+                    // Its held edits still take the page version,
+                    // so a play intent made during the read sends.
+                    state.queue.adopt_position_version(page.position_version);
+                    drop(state);
+                    engine.kick_ops();
                     return;
                 }
                 state.queue = queue;
@@ -2507,6 +2702,7 @@ impl MusicPlayerEngine {
             }
             engine.notify(PlayerEvent::Queue);
             engine.notify(PlayerEvent::Track);
+            engine.kick_ops();
             engine.load_current_track(false, (position_secs > 0.0).then_some(position_secs));
         });
     }
@@ -2593,16 +2789,17 @@ impl MusicPlayerEngine {
                     && should_scrobble(state.heard.heard_secs(), duration_secs)
                 {
                     state.scrobble_pending = Some((track_id.clone(), state.playback_id.clone()));
-                    Some(track_id)
+                    Some((track_id, state.playback_id.clone()))
                 } else {
                     None
                 }
             });
             (scrobble_id, emit_position)
         };
-        if let Some(track_id) = scrobble_id {
-            self.report_scrobble(&track_id);
+        if let Some((track_id, playback_id)) = scrobble_id {
+            self.report_scrobble(&track_id, playback_id, 0);
         }
+        self.drive_scrobble_retry();
         let periodic_due = {
             let state = self.state.borrow();
             state.playing
@@ -2757,14 +2954,14 @@ impl MusicPlayerEngine {
                 });
                 if !already && should_scrobble(state.heard.heard_secs(), duration) {
                     state.scrobble_pending = Some((track.id.clone(), state.playback_id.clone()));
-                    Some(track.id)
+                    Some((track.id, state.playback_id.clone()))
                 } else {
                     None
                 }
             })
         };
-        if let Some(track_id) = scrobble_id {
-            self.report_scrobble(&track_id);
+        if let Some((track_id, playback_id)) = scrobble_id {
+            self.report_scrobble(&track_id, playback_id, 0);
         }
         let advanced = {
             let mut state = self.state.borrow_mut();
@@ -3284,11 +3481,44 @@ mod tests {
     }
 
     #[test]
-    fn source_autoplay_requires_ack_and_current_intent() {
-        assert!(should_autoplay_source_refetch(true, true));
-        assert!(!should_autoplay_source_refetch(false, true), "a timed-out source write never autoplays");
-        assert!(!should_autoplay_source_refetch(true, false), "a stale intent never autoplays");
-        assert!(!should_autoplay_source_refetch(false, false));
+    fn a_source_refetch_loads_its_track_even_when_a_pause_suppresses_autoplay() {
+        assert!(source_refetch_should_load(true, false), "a current intent loads and plays");
+        assert!(source_refetch_should_load(true, true), "a paused intent still loads the accepted track");
+        assert!(!source_refetch_should_load(false, false), "a retired intent never loads");
+        assert!(!source_refetch_should_load(false, true));
+        assert!(source_refetch_autoplay(true, false), "no pause means autoplay");
+        assert!(!source_refetch_autoplay(true, true), "a pause passes autoplay=false to the load");
+    }
+
+    #[test]
+    fn only_a_recorded_scrobble_answer_counts_as_played() {
+        let recorded = shared::model::MusicScrobbleResponseDto { recorded: true };
+        let dropped = shared::model::MusicScrobbleResponseDto { recorded: false };
+        assert!(scrobble_was_recorded(Some(&recorded)), "a recorded answer marks the play");
+        assert!(!scrobble_was_recorded(Some(&dropped)), "a dropped answer never marks the play");
+        assert!(!scrobble_was_recorded(None), "an answer without a body never marks the play");
+    }
+
+    #[test]
+    fn a_dropped_scrobble_retries_only_within_its_bounded_budget() {
+        assert!(scrobble_keeps_retry(0), "a first dropped submission stays retryable");
+        assert!(scrobble_keeps_retry(1));
+        assert!(scrobble_keeps_retry(MAX_SCROBBLE_SUBMISSIONS - 1));
+        assert!(!scrobble_keeps_retry(MAX_SCROBBLE_SUBMISSIONS), "the budget spent drops the retry");
+        assert_eq!(MAX_SCROBBLE_SUBMISSIONS, 3);
+    }
+
+    #[test]
+    fn evidence_age_is_measured_from_dispatch_not_arrival() {
+        let dispatched = 10_000;
+        let arrived = dispatched + PLAYBACK_EVIDENCE_TTL_MS - 1_000;
+        let stamp = playback_evidence_stamp(dispatched, arrived);
+        assert_eq!(stamp, dispatched, "the confirmation stamp is the dispatch instant");
+        assert!(
+            evidence_expired(Some(stamp), dispatched + PLAYBACK_EVIDENCE_TTL_MS),
+            "evidence confirmed by a slow answer still expires on the server schedule"
+        );
+        assert!(!evidence_expired(Some(stamp), arrived), "the stamp is fresh at arrival");
     }
 
     #[test]

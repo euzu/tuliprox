@@ -1050,6 +1050,50 @@ fn album_ids_of(body: &str, key: &str) -> Vec<String> {
 }
 
 #[tokio::test]
+async fn album_list_recent_with_size_zero_answers_no_albums() {
+    let dir = tempfile::TempDir::new().expect("temp dir");
+    let (state, fixture) = state_with_fixture_in(Some(dir.path()));
+    let auth = auth_query("alice", "musicpass");
+    let alpha = fixture.track_id("Alpha Song");
+    let cafe = fixture.track_id("Café Song");
+    let hits = fixture.album_id("Hits");
+    let nuit = fixture.album_id("Nuit");
+    for (id, time) in [(&alpha, 2000), (&cafe, 1000)] {
+        let (_, body) =
+            call(&state, Method::GET, &format!("/rest/scrobble?f=json&id={id}&time={time}&{auth}"), None).await;
+        assert_eq!(status_field(&body), "ok", "{body}");
+    }
+    let (_, body) = call(&state, Method::GET, &format!("/rest/getAlbumList?f=json&type=recent&{auth}"), None).await;
+    assert_eq!(album_ids_of(&body, "albumList"), vec![hits.clone(), nuit.clone()], "recent ranks both albums: {body}");
+    for offset in [0, 1] {
+        let (_, body) = call(
+            &state,
+            Method::GET,
+            &format!("/rest/getAlbumList?f=json&type=recent&offset={offset}&size=0&{auth}"),
+            None,
+        )
+        .await;
+        assert_eq!(status_field(&body), "ok", "{body}");
+        assert!(
+            payload_of(&body)["albumList"].get("album").is_none(),
+            "size=0 answers no albums at offset {offset}: {body}"
+        );
+        let (_, body) = call(
+            &state,
+            Method::GET,
+            &format!("/rest/getAlbumList2?f=json&type=recent&offset={offset}&size=0&{auth}"),
+            None,
+        )
+        .await;
+        assert_eq!(status_field(&body), "ok", "{body}");
+        assert!(
+            payload_of(&body)["albumList2"].get("album").is_none(),
+            "size=0 answers no albums at offset {offset}: {body}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn album_lists_page_and_filter_exactly() {
     let (state, fixture) = state_with_fixture();
     let auth = auth_query("alice", "musicpass");
@@ -3178,9 +3222,10 @@ async fn get_playlists_disk_pass_skips_owner_loaded_mid_call() {
         );
         assert!(!state.subsonic_users.is_loaded(key), "{owner} is not loaded in the fixture store");
     }
-    // A test hold parks every `aaa` load at the gate inside the
-    // first load, before any file read starts. One poll of the load
-    // therefore always parks, on every scheduler and platform.
+    // A test hold parks the handler on the read of a loaded
+    // other owner after the loaded-owner pass has taken its
+    // list, so bob (still unloaded then) stays out of that pass
+    // and only the disk-pass loaded recheck can drop his copy.
     state.subsonic_users.seed_accounts_for_test(&[
         ("aaa", Some("aaa-id")),
         ("alice", Some("alice-id")),
@@ -3192,9 +3237,11 @@ async fn get_playlists_disk_pass_skips_owner_loaded_mid_call() {
         ("grace", Some("grace-id")),
         ("mallory", Some("mallory-id")),
     ]);
-    // The handler parks on its first load (the own state) at
-    // this gate, before it reads any other owner's playlists.
-    let hold = state.subsonic_users.arm_test_hold("music:alice-id", crate::api::model::TestGatePoint::Load);
+    // Dave loads now, so the handler parks on his read: account
+    // names sort, so bob and carol were already checked (both
+    // unloaded) when the gate counts the handler in.
+    state.subsonic_users.snapshot("music:dave-id").await.expect("dave load");
+    let hold = state.subsonic_users.arm_test_hold("music:dave-id", crate::api::model::TestGatePoint::BeforeDataLock);
     let waker = std::task::Waker::noop();
     let mut cx = std::task::Context::from_waker(waker);
     let config = state.app_config.config.load().subsonic.clone().expect("subsonic config");
@@ -3220,9 +3267,9 @@ async fn get_playlists_disk_pass_skips_owner_loaded_mid_call() {
         method: Method::GET,
     };
     let mut pending = std::pin::pin!(super::user::get_playlists(request));
-    // Drive the handler until its own load parks at the gate.
-    // Reaching it proves the handler started its state reads, on
-    // every scheduler.
+    // Drive the handler until its other-owner read parks at the
+    // gate. Reaching it proves the loaded-owner pass already
+    // checked bob and carol as unloaded, on every scheduler.
     for _ in 0..1000 {
         if hold.entered_count() >= 1 {
             break;
@@ -3230,11 +3277,11 @@ async fn get_playlists_disk_pass_skips_owner_loaded_mid_call() {
         let _ = pending.as_mut().poll(&mut cx);
         tokio::time::sleep(std::time::Duration::from_millis(2)).await;
     }
-    assert_eq!(hold.entered_count(), 1, "the handler parked on its own load");
+    assert_eq!(hold.entered_count(), 1, "the handler parked on the other-owner read past the loaded checks");
     // Bob loads and marks the playlist private while the handler
-    // is parked. Only the use-time loaded check can drop his
-    // stale disk copy. The disk copy stays public while the
-    // flush is debounced.
+    // is parked past the loaded-owner pass. Only the disk-pass
+    // loaded recheck can drop his stale disk copy. The disk copy
+    // stays public while the flush is debounced.
     state
         .subsonic_users
         .update("music:bob-id", |data| {
