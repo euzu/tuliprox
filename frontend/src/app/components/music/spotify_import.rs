@@ -8,7 +8,7 @@ use crate::{
     i18n::use_translation,
     services::MusicImportError,
 };
-use gloo_timers::callback::Interval;
+use gloo_timers::callback::Timeout;
 use shared::model::{MusicSpotifyImportRequestDto, MusicSpotifyImportResponseDto, MusicSpotifyMissingDto};
 use std::rc::Rc;
 use wasm_bindgen_futures::JsFuture;
@@ -138,6 +138,10 @@ pub fn spotify_import_error_key(code: &str) -> &'static str {
 
 /// Formats a wait in seconds as `m:ss`, or `h:mm:ss` from one hour.
 pub fn format_countdown(secs: u64) -> String { format_duration_secs(Some(secs)) }
+
+/// The countdown value one second later: one step down, floored
+/// at zero so a finished countdown stays finished.
+pub fn countdown_after_tick(value: u64) -> u64 { value.saturating_sub(1) }
 
 /// Formats a source duration given in milliseconds as `m:ss`
 /// (rounded to the nearest second). An unknown duration stays empty.
@@ -310,15 +314,18 @@ pub fn SpotifyImportDialog(props: &SpotifyImportDialogProps) -> Html {
     }
 
     {
+        // One timeout per countdown value: the effect re-arms
+        // whenever the value changes, so the tick always reads
+        // the live countdown instead of the mount-time one.
         let countdown = countdown.clone();
-        use_effect_with((), move |()| {
+        use_effect_with(*countdown, move |value| {
+            if *value == 0 {
+                return Box::new(|| ()) as Box<dyn FnOnce()>;
+            }
             let countdown = countdown.clone();
-            let interval = Interval::new(1_000, move || {
-                if *countdown > 0 {
-                    countdown.set(*countdown - 1);
-                }
-            });
-            move || drop(interval)
+            let current = *value;
+            let timeout = Timeout::new(1_000, move || countdown.set(countdown_after_tick(current)));
+            Box::new(move || drop(timeout)) as Box<dyn FnOnce()>
         });
     }
 
@@ -796,6 +803,13 @@ mod tests {
 
     const PLAYLIST_ID: &str = "0123456789ABCDEFGHIJKL";
     const ALBUM_ID: &str = "ZYXWVUTSRQPONMLKJIHGFE";
+
+    #[test]
+    fn a_countdown_tick_steps_down_and_floors_at_zero() {
+        assert_eq!(countdown_after_tick(3), 2);
+        assert_eq!(countdown_after_tick(1), 0);
+        assert_eq!(countdown_after_tick(0), 0, "a finished countdown stays at zero");
+    }
 
     #[test]
     fn link_check_accepts_the_server_forms() {

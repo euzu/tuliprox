@@ -1179,7 +1179,7 @@ async fn scaled_cover(storage: &MetadataStorage, source: &Path, key: &str, size:
     }
     let permit = acquire_cover_scale_permit(cover_scale_semaphore()).await?;
     let tmp_path = cover_tmp_path(&dir, key, size);
-    let tmp_guard = CoverTmpGuard::new(tmp_path.clone());
+    let mut tmp_guard = CoverTmpGuard::new(tmp_path.clone());
     let input = source.to_string_lossy().into_owned();
     if FfmpegExecutor::new().scale_image_to_jpeg(&input, &tmp_path, size).await.is_err() {
         return None;
@@ -1187,6 +1187,7 @@ async fn scaled_cover(storage: &MetadataStorage, source: &Path, key: &str, size:
     if tokio::fs::rename(&tmp_path, &cache_path).await.is_err() {
         return None;
     }
+    tmp_guard.disarm();
     drop(tmp_guard);
     drop(permit);
     read_cover_capped(&cache_path).await
@@ -1202,18 +1203,24 @@ fn cover_tmp_path(dir: &Path, key: &str, size: u32) -> PathBuf {
 }
 
 /// Removes the render temp file on drop, covering failed and
-/// cancelled renders. After a successful rename the path is gone,
-/// so the drop cleanup finds nothing to do.
+/// cancelled renders. A successful rename disarms the guard, so
+/// its drop runs no file removal on the renamed cache path.
 struct CoverTmpGuard {
-    path: PathBuf,
+    path: Option<PathBuf>,
 }
 
 impl CoverTmpGuard {
-    fn new(path: PathBuf) -> Self { Self { path } }
+    fn new(path: PathBuf) -> Self { Self { path: Some(path) } }
+
+    fn disarm(&mut self) { self.path = None; }
 }
 
 impl Drop for CoverTmpGuard {
-    fn drop(&mut self) { let _ = std::fs::remove_file(&self.path); }
+    fn drop(&mut self) {
+        if let Some(path) = &self.path {
+            let _ = std::fs::remove_file(path);
+        }
+    }
 }
 
 /// Caps the cache directory by deleting the oldest files first.
@@ -2051,6 +2058,17 @@ mod tests {
         let second = super::cover_tmp_path(dir, "key", 32);
         assert_ne!(first, second);
         assert!(first.starts_with(dir));
+    }
+
+    #[tokio::test]
+    async fn cover_tmp_guard_disarm_keeps_the_renamed_file() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let path = super::cover_tmp_path(dir.path(), "key", 32);
+        std::fs::write(&path, b"renamed").expect("temp cover writes");
+        let mut guard = super::CoverTmpGuard::new(path.clone());
+        guard.disarm();
+        drop(guard);
+        assert_eq!(std::fs::read(&path).expect("renamed cover reads"), b"renamed");
     }
 
     #[tokio::test]

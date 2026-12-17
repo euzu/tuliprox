@@ -1,6 +1,6 @@
 use super::{
     accent::{apply_accent, load_accent_color, page_is_dark},
-    lyrics::{lyric_seek_secs, should_autoscroll, synced_line_index},
+    lyrics::{is_programmatic_scroll, lyric_seek_secs, should_autoscroll, synced_line_index},
     provider::{use_music_player, use_player_events},
     queue_list::QueueList,
     transport::{SeekBar, TransportButtons, VolumeControl},
@@ -69,14 +69,25 @@ pub fn NowPlaying(props: &NowPlayingProps) -> Html {
     let panel_ref = use_node_ref();
     let lyrics_ref = use_node_ref();
     let last_scroll_ms = use_mut_ref(|| None::<i64>);
+    // Generation of the current lyrics fetch: a late answer of
+    // an older track must not overwrite the newer track state.
+    let lyrics_generation = use_mut_ref(|| 0u64);
+    // Scroll top the auto-scroll set itself, so the scroll event
+    // it triggers does not count as a manual scroll.
+    let programmatic_scroll_top = use_mut_ref(|| None::<i32>);
 
     let track_id = track.as_ref().map_or_else(String::new, |track| track.id.clone());
     {
         let music = Rc::clone(&services.music);
         let lyrics = lyrics.clone();
         let lyrics_for = lyrics_for.clone();
-        let fetch_id = track_id.clone();
+        let lyrics_generation = lyrics_generation.clone();
         use_effect_with(track_id.clone(), move |track_id| {
+            let generation = {
+                let mut counter = lyrics_generation.borrow_mut();
+                *counter = counter.wrapping_add(1);
+                *counter
+            };
             if track_id.is_empty() {
                 lyrics.set(None);
                 lyrics_for.set(String::new());
@@ -85,14 +96,21 @@ pub fn NowPlaying(props: &NowPlayingProps) -> Html {
             let music = music.clone();
             let lyrics = lyrics.clone();
             let lyrics_for = lyrics_for.clone();
+            let lyrics_generation = lyrics_generation.clone();
+            let cleanup_generation = lyrics_generation.clone();
             let track_id = track_id.clone();
             spawn_local(async move {
                 let fetched = music.get_lyrics(&track_id).await.ok().flatten();
+                if *lyrics_generation.borrow() != generation {
+                    return;
+                }
                 lyrics.set(fetched);
                 lyrics_for.set(track_id);
             });
-            let _ = fetch_id;
-            Box::new(|| ()) as Box<dyn FnOnce()>
+            Box::new(move || {
+                let mut counter = cleanup_generation.borrow_mut();
+                *counter = counter.wrapping_add(1);
+            }) as Box<dyn FnOnce()>
         });
     }
 
@@ -137,20 +155,10 @@ pub fn NowPlaying(props: &NowPlayingProps) -> Html {
         </div>
     };
 
-    let Some(track) = track else {
-        return html! {
-            <CustomDialog open=true modal=true close_on_backdrop_click=true class="tp__music-now-playing-dialog" aria_label={Some(translate.t("LABEL.MUSIC_NOW_PLAYING"))} on_close={Some(props.on_close.clone())}>
-                <div class="tp__music-now-playing" ref={panel_ref}>
-                    { header }
-                    <p class="tp__music-now-playing__hint">{ translate.t("LABEL.MUSIC_QUEUE_EMPTY") }</p>
-                </div>
-            </CustomDialog>
-        };
-    };
-
-    let duration = snapshot.effective_duration_secs();
+    // Lyrics position reads run before the empty-track early
+    // return below, so every hook runs on every render.
     let position_ms = (snapshot.position_secs * 1000.0) as i64;
-    let loaded_lyrics = (*lyrics_for == track.id).then(|| (*lyrics).clone()).flatten();
+    let loaded_lyrics = track.as_ref().and_then(|track| (*lyrics_for == track.id).then(|| (*lyrics).clone()).flatten());
     let active_line = loaded_lyrics
         .as_ref()
         .and_then(|dto| dto.synced.then(|| synced_line_index(&dto.lines, position_ms, dto.offset_ms)).flatten());
@@ -158,7 +166,8 @@ pub fn NowPlaying(props: &NowPlayingProps) -> Html {
     {
         let lyrics_ref = lyrics_ref.clone();
         let last_scroll_ms = last_scroll_ms.clone();
-        use_effect_with((active_line, *tab, track.id.clone()), move |(active, tab, _)| {
+        let programmatic_scroll_top = programmatic_scroll_top.clone();
+        use_effect_with((active_line, *tab, track_id.clone()), move |(active, tab, _)| {
             if *tab != NowPlayingTab::Lyrics {
                 return Box::new(|| ()) as Box<dyn FnOnce()>;
             }
@@ -171,7 +180,9 @@ pub fn NowPlaying(props: &NowPlayingProps) -> Html {
                     if let Some(node) = nodes.item(active as u32) {
                         if let Ok(line) = node.dyn_into::<HtmlElement>() {
                             let target = line.offset_top() - container.client_height() / 2 + line.client_height() / 2;
-                            container.set_scroll_top(target.max(0));
+                            let target = target.max(0);
+                            *programmatic_scroll_top.borrow_mut() = Some(target);
+                            container.set_scroll_top(target);
                         }
                     }
                 }
@@ -180,9 +191,38 @@ pub fn NowPlaying(props: &NowPlayingProps) -> Html {
         });
     }
 
+    let Some(track) = track else {
+        return html! {
+            <CustomDialog open=true modal=true close_on_backdrop_click=true class="tp__music-now-playing-dialog" aria_label={Some(translate.t("LABEL.MUSIC_NOW_PLAYING"))} on_close={Some(props.on_close.clone())}>
+                <div class="tp__music-now-playing" ref={panel_ref}>
+                    { header }
+                    <p class="tp__music-now-playing__hint">{ translate.t("LABEL.MUSIC_QUEUE_EMPTY") }</p>
+                </div>
+            </CustomDialog>
+        };
+    };
+
+    let duration = snapshot.effective_duration_secs();
+
     let on_lyrics_scroll = {
         let last_scroll_ms = last_scroll_ms.clone();
-        Callback::from(move |_event: ScrollEvent| {
+        let programmatic_scroll_top = programmatic_scroll_top.clone();
+        Callback::from(move |event: ScrollEvent| {
+            // The auto-scroll's own scroll event lands on the
+            // recorded target: consume it without starting the
+            // manual-scroll suppression window.
+            let scrolled_top =
+                event.target().and_then(|target| target.dyn_into::<HtmlElement>().ok()).map(|el| el.scroll_top());
+            if let Some(top) = scrolled_top {
+                let mut pending = programmatic_scroll_top.borrow_mut();
+                if pending.is_some() {
+                    if is_programmatic_scroll(*pending, top) {
+                        *pending = None;
+                        return;
+                    }
+                    *pending = None;
+                }
+            }
             *last_scroll_ms.borrow_mut() = Some(js_sys::Date::now() as i64);
         })
     };
@@ -337,9 +377,9 @@ fn lyrics_panel(
     if !dto.synced {
         return html! {
             <div class="tp__music-now-playing__lyrics-plain">
-                { for dto.lines.iter().map(|line| {
+                { for dto.lines.iter().enumerate().map(|(index, line)| {
                     let text = if line.value.is_empty() { " ".to_string() } else { line.value.clone() };
-                    html! { <p key={text.clone()}>{ text }</p> }
+                    html! { <p key={format!("plain-{index}")}>{ text }</p> }
                 }) }
             </div>
         };

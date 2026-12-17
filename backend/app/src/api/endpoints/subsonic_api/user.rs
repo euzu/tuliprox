@@ -18,8 +18,8 @@ use super::{
 };
 use crate::api::model::{
     ensure_bookmark_room, ensure_comment_len, ensure_name_len, ensure_playlist_entries, ensure_playlist_room,
-    ensure_queue_entries, AppState, BookmarkData, MusicView, NowPlayingEntry, PlaylistData, QueueData, ScrobbleEvent,
-    UserStateData, UserStateError,
+    ensure_queue_entries, ensure_scrobble_batch, AppState, BookmarkData, MusicView, NowPlayingEntry, PlaylistData,
+    QueueData, ScrobbleEvent, UserStateData, UserStateError,
 };
 use serde::Serialize;
 use serde_json::Value;
@@ -658,27 +658,38 @@ fn starred_sorted(data: &UserStateData) -> Vec<(String, i64)> {
 
 fn folder_matches(folder: Option<u32>, wanted: Option<u32>) -> bool { wanted.is_none_or(|id| folder == Some(id)) }
 
+/// Artist indices credited by a visible track in the wanted
+/// folder, built once per request so a starred list scans the
+/// visible tracks once instead of once per starred artist.
+pub(super) fn credited_artist_indices_in_folder(view: &MusicView, index: &MusicIndex, wanted: u32) -> HashSet<usize> {
+    let mut credited = HashSet::new();
+    for idx in view.visible_track_indices() {
+        let track = &index.tracks()[*idx];
+        if track.music_folder_id == Some(wanted) {
+            credited.extend(track.artist_ids.iter().copied());
+            credited.extend(track.album_artist_ids.iter().copied());
+        }
+    }
+    credited
+}
+
 /// Whether a starred artist belongs to the wanted folder: it owns
 /// a visible album in the folder, or a visible track in the folder
 /// credits it. Track-only artists own no album, so their track
 /// credits decide, like in search.
-fn starred_artist_in_folder(req: &SubsonicRequest, artist: &MusicArtist, wanted: u32) -> bool {
+fn starred_artist_in_folder(
+    req: &SubsonicRequest,
+    artist: &MusicArtist,
+    wanted: u32,
+    credited_in_folder: &HashSet<usize>,
+) -> bool {
     let own_album = artist.album_ids.iter().filter_map(|album_id| req.view.album_by_index(*album_id)).any(|album| {
         album.in_music_folder(wanted)
             || album.track_ids.iter().any(|track_id| {
                 req.index.tracks().get(*track_id).is_some_and(|track| track.music_folder_id == Some(wanted))
             })
     });
-    own_album
-        || req.view.visible_track_indices().iter().any(|idx| {
-            let track = &req.index.tracks()[*idx];
-            track.music_folder_id == Some(wanted)
-                && track
-                    .artist_ids
-                    .iter()
-                    .chain(track.album_artist_ids.iter())
-                    .any(|artist_id| req.index.artists()[*artist_id].id.as_ref() == artist.id.as_ref())
-        })
+    own_album || req.view.artist_position(artist.id.as_ref()).is_some_and(|pos| credited_in_folder.contains(&pos))
 }
 
 #[derive(Serialize)]
@@ -698,6 +709,8 @@ struct StarredBody {
 
 pub async fn get_starred(req: SubsonicRequest) -> SubsonicResult<Value> {
     let folder_id = folder_filter(&req)?;
+    let credited_in_folder: HashSet<usize> =
+        folder_id.map_or_else(HashSet::new, |wanted| credited_artist_indices_in_folder(&req.view, &req.index, wanted));
     let data = own_snapshot(&req).await?;
     let mut artists = Vec::new();
     let mut albums = Vec::new();
@@ -712,7 +725,8 @@ pub async fn get_starred(req: SubsonicRequest) -> SubsonicResult<Value> {
                 albums.push(album_child(&req.index, album, Some(&album_annotations(&data, &req.index, album))));
             }
         } else if let Some(artist) = req.view.artist_by_id(&id) {
-            let in_folder = folder_id.is_none_or(|wanted| starred_artist_in_folder(&req, artist, wanted));
+            let in_folder =
+                folder_id.is_none_or(|wanted| starred_artist_in_folder(&req, artist, wanted, &credited_in_folder));
             if in_folder {
                 artists.push(artist_entry(artist, Some(&artist_annotations(&data, artist))));
             }
@@ -738,6 +752,8 @@ struct Starred2Body {
 
 pub async fn get_starred2(req: SubsonicRequest) -> SubsonicResult<Value> {
     let folder_id = folder_filter(&req)?;
+    let credited_in_folder: HashSet<usize> =
+        folder_id.map_or_else(HashSet::new, |wanted| credited_artist_indices_in_folder(&req.view, &req.index, wanted));
     let data = own_snapshot(&req).await?;
     let mut artists = Vec::new();
     let mut albums = Vec::new();
@@ -752,7 +768,8 @@ pub async fn get_starred2(req: SubsonicRequest) -> SubsonicResult<Value> {
                 albums.push(album_id3(&req.index, album, Some(&album_annotations(&data, &req.index, album))));
             }
         } else if let Some(artist) = req.view.artist_by_id(&id) {
-            let in_folder = folder_id.is_none_or(|wanted| starred_artist_in_folder(&req, artist, wanted));
+            let in_folder =
+                folder_id.is_none_or(|wanted| starred_artist_in_folder(&req, artist, wanted, &credited_in_folder));
             if in_folder {
                 artists.push(artist_id3(artist, Some(&artist_annotations(&data, artist))));
             }
@@ -809,6 +826,7 @@ pub async fn scrobble(req: SubsonicRequest) -> SubsonicResult<Value> {
     if ids.is_empty() {
         return Err(SubsonicError::missing_parameter("id"));
     }
+    ensure_scrobble_batch(ids.len()).map_err(store_error)?;
     let times: Vec<i64> =
         req.params.get_all("time").iter().map(|raw| parse_scrobble_time(raw)).collect::<SubsonicResult<Vec<_>>>()?;
     if !times.is_empty() && times.len() != ids.len() {
@@ -856,12 +874,10 @@ pub async fn scrobble(req: SubsonicRequest) -> SubsonicResult<Value> {
             .update_if_epoch(&key, auth_epoch, |data| {
                 for (id, at) in &known {
                     data.record_play(id, *at);
-                    match &playback_id {
-                        Some(playback_id) => {
-                            data.record_recent_play_with_playback_source(id, *at, playback_id, from_web);
-                        }
-                        None => data.record_recent_play(id, *at),
-                    }
+                }
+                match &playback_id {
+                    Some(playback_id) => data.record_recent_plays(&known, playback_id, from_web),
+                    None => data.record_recent_plays(&known, "", false),
                 }
                 Ok(())
             })

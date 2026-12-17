@@ -12,7 +12,7 @@ use crate::{
     services::cover_url_with_size,
 };
 use shared::model::{MusicAlbumDto, MusicArtistDto, MusicGenreDto, MusicTrackDto};
-use std::rc::Rc;
+use std::{cell::RefCell, rc::Rc};
 use yew::prelude::*;
 
 /// A cover in a fixed square box: the box keeps its aspect ratio
@@ -54,7 +54,7 @@ pub fn CoverImage(props: &CoverImageProps) -> Html {
 #[derive(Properties, PartialEq)]
 pub struct TrackTileProps {
     pub track: MusicTrackDto,
-    pub play_tracks: Rc<Vec<MusicTrackDto>>,
+    pub play_tracks: Rc<RefCell<Vec<MusicTrackDto>>>,
     pub play_index: usize,
     pub on_add_to_playlist: Callback<MusicTrackDto>,
     #[prop_or_default]
@@ -80,7 +80,7 @@ pub fn TrackTile(props: &TrackTileProps) -> Html {
         let play_tracks = props.play_tracks.clone();
         let play_index = props.play_index;
         Callback::from(move |_: String| {
-            engine.play_now((*play_tracks).clone(), play_index);
+            engine.play_now(play_tracks.borrow().clone(), play_index);
         })
     };
     let play_cover = {
@@ -131,7 +131,7 @@ pub fn TrackTile(props: &TrackTileProps) -> Html {
 /// with page buttons that scroll one visible page at a time.
 #[derive(Properties, PartialEq)]
 pub struct TrackGridProps {
-    pub tracks: Rc<Vec<MusicTrackDto>>,
+    pub tracks: Rc<RefCell<Vec<MusicTrackDto>>>,
     pub rows: usize,
     pub on_add_to_playlist: Callback<MusicTrackDto>,
     #[prop_or_default]
@@ -162,7 +162,8 @@ pub fn TrackGrid(props: &TrackGridProps) -> Html {
     {
         let on_overrides = on_overrides.clone();
         let shared = props.overrides.is_some();
-        let fresh: Vec<(String, bool)> = props.tracks.iter().map(|track| (track.id.clone(), track.starred)).collect();
+        let fresh: Vec<(String, bool)> =
+            props.tracks.borrow().iter().map(|track| (track.id.clone(), track.starred)).collect();
         use_effect_with((fresh, shared), move |(fresh, shared)| {
             if !*shared {
                 reconcile_star_overrides(&on_overrides, fresh.clone());
@@ -206,7 +207,7 @@ pub fn TrackGrid(props: &TrackGridProps) -> Html {
                 style={format!("--music-grid-rows: {rows}")}
                 ref={scroller_ref}
             >
-                { for props.tracks.iter().enumerate().map(|(index, track)| html! {
+                { for props.tracks.borrow().iter().enumerate().map(|(index, track)| html! {
                     <TrackTile
                         key={track.id.clone()}
                         track={track.clone()}

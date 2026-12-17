@@ -2585,6 +2585,28 @@ async fn scrobble_now_playing_counts_and_hook() {
 }
 
 #[tokio::test]
+async fn scrobble_batch_over_the_limit_is_rejected_before_counting() {
+    let dir = tempfile::TempDir::new().expect("temp dir");
+    let (state, fixture) = state_with_fixture_in(Some(dir.path()));
+    let auth = auth_query("alice", "musicpass");
+    let alpha = fixture.track_id("Alpha Song");
+    let batch = |count: usize| (0..count).map(|_| format!("id={alpha}")).collect::<Vec<_>>().join("&");
+
+    let (_, body) = call(&state, Method::GET, &format!("/rest/scrobble?f=json&{}&{auth}", batch(500)), None).await;
+    assert_eq!(status_field(&body), "ok", "{body}");
+    let data = state.subsonic_users.snapshot("music:alice-id").await.expect("snapshot");
+    assert_eq!(data.recent_plays.len(), 500);
+    assert_eq!(data.plays.get(&alpha).map(|stat| stat.count), Some(500));
+
+    let (_, body) = call(&state, Method::GET, &format!("/rest/scrobble?f=json&{}&{auth}", batch(501)), None).await;
+    assert_eq!(error_code(&body), 0, "{body}");
+    assert_eq!(payload_of(&body)["error"]["message"], "scrobble batch limit of 500 entries exceeded", "{body}");
+    let data = state.subsonic_users.snapshot("music:alice-id").await.expect("snapshot");
+    assert_eq!(data.recent_plays.len(), 500, "the rejected batch stored nothing");
+    assert_eq!(data.plays.get(&alpha).map(|stat| stat.count), Some(500));
+}
+
+#[tokio::test]
 async fn rest_scrobble_playback_id_never_answers_the_web_receipt() {
     let dir = tempfile::TempDir::new().expect("temp dir");
     let (state, fixture) = state_with_fixture_in(Some(dir.path()));
@@ -5711,6 +5733,36 @@ async fn starred_track_only_artist_matches_its_music_folder() {
         vec![artist_a.clone()],
         "the folder filter keeps the track-only artist: {body}"
     );
+}
+
+#[tokio::test]
+async fn credited_artist_indices_in_folder_covers_every_fixture_credit() {
+    let dir = tempfile::TempDir::new().expect("temp dir");
+    let (state, fixture) = state_with_fixture_in(Some(dir.path()));
+    let index = state.music_index.load();
+    let all_ids: Vec<String> = fixture.index.tracks().iter().map(|track| track.id.to_string()).collect();
+    let view = crate::api::model::MusicView::build(
+        Arc::clone(&index),
+        Arc::new(crate::api::model::TargetMusicSet::new(all_ids)),
+    );
+    let folder = fixture
+        .index
+        .tracks()
+        .iter()
+        .find(|track| track.title.as_ref() == "Alpha Song")
+        .expect("alpha track")
+        .music_folder_id
+        .expect("alpha folder");
+    let credited = super::user::credited_artist_indices_in_folder(&view, &index, folder);
+    let position = |name: &str| {
+        fixture.index.artists().iter().position(|artist| artist.name.as_ref() == name).expect("fixture artist")
+    };
+    let expected: std::collections::HashSet<usize> =
+        ["Artist A", "Artist B", "Various Artists", "Béatrice", "The Echoes", "Root Artist"]
+            .iter()
+            .map(|name| position(name))
+            .collect();
+    assert_eq!(credited, expected);
 }
 
 #[tokio::test]

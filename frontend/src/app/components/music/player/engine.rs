@@ -134,6 +134,13 @@ fn effective_position(element_secs: f64, transcode_offset_secs: f64) -> f64 {
     }
 }
 
+/// The position one tick reads: a stored pending seek wins over
+/// the element time, because the element still reports its old
+/// (zero) time until the metadata handler applies the seek.
+fn tick_reading_position(element_secs: f64, transcode_offset_secs: f64, pending_seek: Option<f64>) -> f64 {
+    pending_seek.unwrap_or_else(|| effective_position(element_secs, transcode_offset_secs))
+}
+
 /// The element duration worth keeping, if any. A transcoded stream
 /// holds only the remaining audio, so its duration must never
 /// replace the track duration: forward seeks would clamp to the
@@ -176,10 +183,16 @@ fn mint_if_missing(playback_id: &mut Option<String>, sequence: &mut u64, mint: i
 /// One client playback attempt id for one play start. The
 /// sequence keeps starts apart in one tab; time and random
 /// keep tabs apart.
+#[cfg(target_arch = "wasm32")]
 fn mint_playback_id(sequence: u64) -> String {
     let random = (js_sys::Math::random() * 1_000_000_000.0) as u64;
     format!("pb-{}-{sequence}-{random}", now_ms())
 }
+
+/// Native tests run off-browser, so the id stays deterministic
+/// there; the sequence alone keeps test attempts apart.
+#[cfg(not(target_arch = "wasm32"))]
+fn mint_playback_id(sequence: u64) -> String { format!("pb-0-{sequence}-0") }
 
 /// How long a confirmed playback attempt stays submittable.
 /// The server expiry is the track duration plus this window, so
@@ -1057,6 +1070,14 @@ enum QueueWriteKind {
     Ops,
 }
 
+/// One audio-element listener kept for removal on disposal:
+/// the element it hangs on, its event name, and its closure.
+type DomClosure = (HtmlAudioElement, &'static str, Closure<dyn FnMut(Event)>);
+
+/// One media-session handler kept for removal on disposal: the
+/// action name and its closure.
+type MediaClosure = (&'static str, Closure<dyn FnMut(JsValue)>);
+
 struct EngineState {
     current_audio: Option<HtmlAudioElement>,
     next_audio: Option<HtmlAudioElement>,
@@ -1093,8 +1114,9 @@ struct EngineState {
     tick_interval: Option<Interval>,
     listeners: Vec<(usize, Callback<PlayerEvent>)>,
     next_listener_id: usize,
-    dom_closures: Vec<Closure<dyn FnMut(Event)>>,
-    media_closures: Vec<Closure<dyn FnMut(JsValue)>>,
+    dom_closures: Vec<DomClosure>,
+    media_closures: Vec<MediaClosure>,
+    disposed: bool,
     restore_guard: RestoreGuard,
     restore_retry: Option<Timeout>,
     queue_rows_snapshot: Rc<Vec<QueuedTrack>>,
@@ -1183,6 +1205,7 @@ impl MusicPlayerEngine {
             next_listener_id: 1,
             dom_closures: Vec::new(),
             media_closures: Vec::new(),
+            disposed: false,
             restore_guard: RestoreGuard::new(),
             restore_retry: None,
             queue_rows_snapshot: Rc::new(Vec::new()),
@@ -1216,7 +1239,93 @@ impl MusicPlayerEngine {
     fn from_state(state: Rc<RefCell<EngineState>>, service: Rc<MusicService>) -> Self { Self { state, service } }
 
     fn upgrade(weak: &Weak<RefCell<EngineState>>, service: &Rc<MusicService>) -> Option<Self> {
-        weak.upgrade().map(|state| Self::from_state(state, Rc::clone(service)))
+        let state = weak.upgrade()?;
+        // A disposed engine drops its timers and listeners, so a
+        // late timer, media, or audio event must not revive it.
+        if state.borrow().disposed {
+            return None;
+        }
+        Some(Self::from_state(state, Rc::clone(service)))
+    }
+
+    fn is_disposed(&self) -> bool { self.state.borrow().disposed }
+
+    /// Tears the engine down for good: both audio elements stop
+    /// and lose their sources, every timer drops (dropping a
+    /// timer cancels it), the audio and media-session listeners
+    /// come off, the media session clears, and subscribers drop.
+    /// The disposed flag plus the generation bump make every
+    /// captured async completion inert afterwards.
+    pub fn dispose(&self) {
+        let (dom, media, audios) = {
+            let mut state = self.state.borrow_mut();
+            if state.disposed {
+                return;
+            }
+            Self::dispose_locked(&mut state);
+            (
+                std::mem::take(&mut state.dom_closures),
+                std::mem::take(&mut state.media_closures),
+                [state.current_audio.clone(), state.next_audio.clone()],
+            )
+        };
+        for (audio, event_name, closure) in &dom {
+            let _ = audio.remove_event_listener_with_callback(event_name, closure.as_ref().unchecked_ref());
+        }
+        drop(dom);
+        if let Some(session) = media_session() {
+            if let Ok(handler) = js_sys::Reflect::get(&session, &JsValue::from("setActionHandler")) {
+                if let Ok(handler) = handler.dyn_into::<js_sys::Function>() {
+                    for (name, _) in &media {
+                        let _ = handler.call2(&session, &JsValue::from(*name), &JsValue::NULL);
+                    }
+                }
+            }
+            let _ = js_sys::Reflect::set(&session, &JsValue::from("metadata"), &JsValue::NULL);
+            let _ = js_sys::Reflect::set(&session, &JsValue::from("playbackState"), &JsValue::from("none"));
+        }
+        drop(media);
+        for audio in audios.into_iter().flatten() {
+            let _ = audio.pause();
+            audio.set_src("");
+            audio.load();
+        }
+    }
+
+    /// The locked half of disposal: flags, generation, playback
+    /// state, timers, and subscribers. DOM cleanup that needs
+    /// the drained closures and elements runs after the lock.
+    fn dispose_locked(state: &mut EngineState) {
+        state.disposed = true;
+        state.generation = state.generation.wrapping_add(1);
+        state.source_generation = 0;
+        state.playing = false;
+        state.pending_play = false;
+        state.tick_interval = None;
+        state.position_timeout = None;
+        state.seek_timeout = None;
+        state.scrobble_timer = None;
+        state.restore_retry = None;
+        state.writer_read_retry = None;
+        state.listeners.clear();
+        // The closure vecs stay for the caller to drain: they
+        // come off their elements before they drop.
+    }
+
+    /// Clears a showing seek preview and reports whether one was
+    /// showing, so the caller publishes the restored position.
+    fn clear_position_preview_locked(state: &mut EngineState) -> bool {
+        let was_showing = state.position_preview;
+        state.position_preview = false;
+        was_showing
+    }
+
+    /// Ends playback at the queue end: the stream url, transcode
+    /// offset, pending seek, and playback id all reset with the
+    /// track flags, so the next explicit play starts fresh.
+    fn finish_queue_end_locked(state: &mut EngineState) {
+        state.playing = false;
+        Self::reset_track_flags_locked(state);
     }
 
     /// Registers a listener and returns its id for removal.
@@ -1233,6 +1342,9 @@ impl MusicPlayerEngine {
     }
 
     fn notify(&self, event: PlayerEvent) {
+        if self.is_disposed() {
+            return;
+        }
         let listeners: Vec<Callback<PlayerEvent>> =
             self.state.borrow().listeners.iter().map(|(_, callback)| callback.clone()).collect();
         for callback in listeners {
@@ -1407,6 +1519,9 @@ impl MusicPlayerEngine {
     /// burst of seeks writes only the newest position. Deadlines
     /// run on the monotonic clock the browser timers use.
     fn schedule_position_save(&self) {
+        if self.is_disposed() {
+            return;
+        }
         let save = {
             let state = self.state.borrow();
             state.queue.current_local_key().and_then(|local_key| {
@@ -1437,6 +1552,9 @@ impl MusicPlayerEngine {
     }
 
     fn flush_position_sync(&self) {
+        if self.is_disposed() {
+            return;
+        }
         // One queue writer runs at a time in both directions: a
         // save that comes due while an ops batch is in flight (or
         // another save is) stays in the debouncer as the pending
@@ -1580,6 +1698,9 @@ impl MusicPlayerEngine {
     /// Moves every edit the local queue queued into the ops
     /// sender and starts it when idle.
     fn kick_ops(&self) {
+        if self.is_disposed() {
+            return;
+        }
         {
             let mut state = self.state.borrow_mut();
             let edits = state.queue.drain_pending_edits();
@@ -1920,6 +2041,9 @@ impl MusicPlayerEngine {
             )
         };
         if self.state.borrow().window_fetch_in_flight {
+            // The in-flight read predates this request, so park
+            // the refresh: the drain runs it once the read lands.
+            self.state.borrow_mut().queue_refresh_after_ops = true;
             return;
         }
         self.state.borrow_mut().window_fetch_in_flight = true;
@@ -2105,6 +2229,9 @@ impl MusicPlayerEngine {
             (state.playing, state.queue.local_edit_epoch(), state.stop_generation)
         };
         if self.state.borrow().window_fetch_in_flight {
+            // Same parking as the plain refresh: the deferred
+            // intent re-runs this read once the in-flight one lands.
+            self.state.borrow_mut().deferred_source_play = Some(intent);
             return;
         }
         self.state.borrow_mut().window_fetch_in_flight = true;
@@ -2681,6 +2808,9 @@ impl MusicPlayerEngine {
     /// already running. Ticks and track ends only mark attempts
     /// qualifying; this one driver (plus its retry timer) sends.
     fn drive_scrobble_attempts(&self) {
+        if self.is_disposed() {
+            return;
+        }
         let due = {
             let mut state = self.state.borrow_mut();
             if state.scrobble_in_flight {
@@ -3043,6 +3173,12 @@ impl MusicPlayerEngine {
                 Self::stop_current_audio_locked(&mut state);
             }
         }
+        if was_current && now_empty {
+            // No track remains to tick or show: stop the backup
+            // tick and clear the media session with the audio.
+            self.stop_tick_interval();
+            self.update_media_session();
+        }
         self.notify(PlayerEvent::Queue);
         if was_current {
             self.notify(PlayerEvent::Track);
@@ -3101,6 +3237,8 @@ impl MusicPlayerEngine {
                     let mut state = self.state.borrow_mut();
                     state.playing = true;
                     state.pending_play = true;
+                    // Play ends any seek drag preview with it.
+                    Self::clear_position_preview_locked(&mut state);
                     // Resuming publishes now playing for the
                     // current playback id: the loaded row may
                     // have expired while paused. Until that
@@ -3110,7 +3248,10 @@ impl MusicPlayerEngine {
                     state.evidence_stale = true;
                     state.generation
                 };
-                if let Some(audio) = self.state.borrow().current_audio.clone() {
+                // Bind before the call: play_audio_element can
+                // bounce a rejection straight back into the state.
+                let audio = self.state.borrow().current_audio.clone();
+                if let Some(audio) = audio {
                     self.play_audio_element(audio, generation);
                 }
                 self.start_tick_interval();
@@ -3127,6 +3268,8 @@ impl MusicPlayerEngine {
             let mut state = self.state.borrow_mut();
             state.playing = false;
             state.pending_play = false;
+            // A pause ends any seek drag preview with it.
+            Self::clear_position_preview_locked(&mut state);
             state.stop_generation = state.stop_generation.wrapping_add(1);
             if let Some(audio) = state.current_audio.clone() {
                 let _ = audio.pause();
@@ -3187,6 +3330,19 @@ impl MusicPlayerEngine {
     /// Shows a seek position without seeking: slider drags move
     /// only the displayed position until the release seeks. The
     /// position tick leaves a previewed position untouched.
+    /// Drops a showing seek preview without seeking, for a drag
+    /// that ended on its start value (no change event follows)
+    /// or lost focus mid-drag. Publishes once when one showed.
+    pub fn clear_position_preview(&self) {
+        let was_showing = {
+            let mut state = self.state.borrow_mut();
+            Self::clear_position_preview_locked(&mut state)
+        };
+        if was_showing {
+            self.notify(PlayerEvent::Position);
+        }
+    }
+
     pub fn preview_position(&self, secs: f64) {
         if !secs.is_finite() {
             return;
@@ -3242,7 +3398,8 @@ impl MusicPlayerEngine {
         match dest {
             SeekDest::TranscodeReload => self.load_current_track(was_playing, Some(target)),
             SeekDest::Direct => {
-                if let Some(audio) = self.state.borrow().current_audio.clone() {
+                let audio = self.state.borrow().current_audio.clone();
+                if let Some(audio) = audio {
                     audio.set_current_time(target);
                 }
             }
@@ -3406,6 +3563,9 @@ impl MusicPlayerEngine {
     /// sequence started from: a local edit in between cancels
     /// the restore instead of being overwritten by a later retry.
     pub fn restore(&self) {
+        if self.is_disposed() {
+            return;
+        }
         let (attempt, sequence_revision, captured_version_generation) = {
             let mut state = self.state.borrow_mut();
             let queue_revision = state.queue_revision;
@@ -3562,7 +3722,8 @@ impl MusicPlayerEngine {
             let mut state = self.state.borrow_mut();
             if Self::source_is_current(&state) {
                 if let Some(audio) = state.current_audio.clone() {
-                    let position = effective_position(audio.current_time(), state.transcode_offset_secs);
+                    let position =
+                        tick_reading_position(audio.current_time(), state.transcode_offset_secs, state.pending_seek);
                     let playing = state.playing;
                     let preview = state.position_preview;
                     state.heard.observe(position, playing, preview);
@@ -3798,10 +3959,10 @@ impl MusicPlayerEngine {
                 return;
             }
             let mut state = self.state.borrow_mut();
-            state.playing = false;
-            state.position_secs = 0.0;
+            Self::finish_queue_end_locked(&mut state);
             drop(state);
             self.stop_tick_interval();
+            self.update_media_session();
             self.notify(PlayerEvent::Playback);
             self.schedule_position_save();
             return;
@@ -3810,7 +3971,9 @@ impl MusicPlayerEngine {
         let swapped_preloaded = self.state.borrow().current_stream_url.is_some();
         if swapped_preloaded {
             let generation = self.state.borrow().generation;
-            if let Some(audio) = self.state.borrow().current_audio.clone() {
+            // Bind before the call: a play rejection re-enters.
+            let audio = self.state.borrow().current_audio.clone();
+            if let Some(audio) = audio {
                 self.play_audio_element(audio, generation);
             }
             self.start_tick_interval();
@@ -3963,7 +4126,7 @@ impl MusicPlayerEngine {
                     }
                 }));
                 let _ = audio.add_event_listener_with_callback(event_name, closure.as_ref().unchecked_ref());
-                self.state.borrow_mut().dom_closures.push(closure);
+                self.state.borrow_mut().dom_closures.push((audio.clone(), event_name, closure));
             }
         }
     }
@@ -4042,7 +4205,7 @@ impl MusicPlayerEngine {
             }));
             let callback: js_sys::Function = closure.as_ref().unchecked_ref::<js_sys::Function>().clone();
             let _ = handler.call2(&session, &JsValue::from(name), &JsValue::from(callback));
-            self.state.borrow_mut().media_closures.push(closure);
+            self.state.borrow_mut().media_closures.push((name, closure));
         }
     }
 }
@@ -4180,6 +4343,132 @@ mod tests {
         let playing = PlayerSnapshot { position_secs: 5.0, duration_secs: 125.0, playing: true, ..snapshot };
         assert_eq!(playing.effective_duration_secs(), 125.0);
         assert_eq!(playing.seek_aria_value_text(), "0:05 / 2:05");
+    }
+
+    fn test_state() -> EngineState {
+        EngineState {
+            current_audio: None,
+            next_audio: None,
+            queue: MusicQueue::new(),
+            playing: false,
+            position_secs: 0.0,
+            duration_secs: 0.0,
+            volume: 1.0,
+            muted: false,
+            generation: 0,
+            current_stream_url: None,
+            current_is_transcode: false,
+            remint_used: false,
+            pending_seek: None,
+            pending_play: false,
+            preload: None,
+            loading_next: false,
+            scrobble_attempts: ScrobbleAttempts::new(),
+            scrobble_in_flight: false,
+            scrobble_timer: None,
+            playback_confirmed_id: None,
+            playback_confirmed_at_ms: None,
+            stop_generation: 0,
+            playback_id: None,
+            playback_seq: 0,
+            evidence_stale: false,
+            position_debouncer: PositionSyncDebouncer::new(),
+            queue_write_in_flight: None,
+            seek_coalescer: SeekCoalescer::new(),
+            seek_base: None,
+            seek_timeout: None,
+            position_preview: false,
+            position_timeout: None,
+            tick_interval: None,
+            listeners: Vec::new(),
+            next_listener_id: 1,
+            dom_closures: Vec::new(),
+            media_closures: Vec::new(),
+            restore_guard: RestoreGuard::new(),
+            restore_retry: None,
+            queue_rows_snapshot: Rc::new(Vec::new()),
+            source_play_refresh: None,
+            queue_refresh_after_ops: false,
+            queue_revision: 0,
+            play_intents: SearchGuard::new(),
+            ops_pending: VecDeque::new(),
+            writer_read_in_flight: false,
+            writer_read_retry: None,
+            window_fetch_in_flight: false,
+            queue_read_deferred: false,
+            deferred_scroll: None,
+            deferred_source_play: None,
+            position_emit_second: None,
+            pending_advance: None,
+            older_page_retries: 0,
+            structural_rollback_retries: 0,
+            last_position_save_secs: 0.0,
+            heard: HeardTracker::new(),
+            transcode_offset_secs: 0.0,
+            source_generation: 0,
+            queue_limit_notice: 0,
+            disposed: false,
+        }
+    }
+
+    #[test]
+    fn tick_reading_prefers_a_pending_seek_over_the_element_time() {
+        assert_eq!(
+            tick_reading_position(0.0, 60.0, Some(75.0)),
+            75.0,
+            "a stored seek wins over the not-yet-seeked element"
+        );
+        assert_eq!(tick_reading_position(12.5, 60.0, None), 72.5, "without a pending seek the element time counts");
+        assert_eq!(tick_reading_position(12.5, 0.0, Some(0.0)), 0.0, "a pending seek to the start wins too");
+    }
+
+    #[test]
+    fn clearing_a_position_preview_reports_whether_one_was_showing() {
+        let mut state = test_state();
+        state.position_preview = true;
+        assert!(MusicPlayerEngine::clear_position_preview_locked(&mut state), "a showing preview clears");
+        assert!(!state.position_preview);
+        assert!(!MusicPlayerEngine::clear_position_preview_locked(&mut state), "a second clear is a no-op");
+    }
+
+    #[test]
+    fn finishing_at_the_queue_end_resets_the_track_playback_state() {
+        let mut state = test_state();
+        state.playing = true;
+        state.position_secs = 99.0;
+        state.current_stream_url = Some("https://example.invalid/stream".to_string());
+        state.current_is_transcode = true;
+        state.transcode_offset_secs = 60.0;
+        state.pending_seek = Some(5.0);
+        state.position_preview = true;
+        state.playback_id = Some("pb-old".to_string());
+        state.playback_seq = 7;
+        MusicPlayerEngine::finish_queue_end_locked(&mut state);
+        assert!(!state.playing, "playback stops at the queue end");
+        assert_eq!(state.position_secs, 0.0);
+        assert_eq!(state.current_stream_url, None, "the next play mints a fresh stream url");
+        assert!(!state.current_is_transcode);
+        assert_eq!(state.transcode_offset_secs, 0.0, "the transcode seek offset resets");
+        assert_eq!(state.pending_seek, None);
+        assert!(!state.position_preview);
+        assert_eq!(state.playback_id, Some("pb-0-8-0".to_string()), "the playback id resets to a fresh attempt");
+    }
+
+    #[test]
+    fn disposing_the_engine_state_stops_playback_and_drops_listeners() {
+        let mut state = test_state();
+        state.playing = true;
+        state.pending_play = true;
+        state.generation = 5;
+        state.source_generation = 5;
+        state.listeners.push((1, Callback::from(|_| {})));
+        MusicPlayerEngine::dispose_locked(&mut state);
+        assert!(state.disposed, "async completions see the disposed flag");
+        assert_eq!(state.generation, 6, "captured generations no longer match");
+        assert_eq!(state.source_generation, 0);
+        assert!(!state.playing);
+        assert!(!state.pending_play);
+        assert!(state.listeners.is_empty(), "subscribers drop with the engine");
     }
 
     #[test]

@@ -82,6 +82,10 @@ pub fn MusicPlayerProvider(props: &MusicPlayerProviderProps) -> Html {
         let restore_engine = (*engine).clone();
         use_effect_with((), move |()| {
             restore_engine.restore();
+            let cleanup_engine = restore_engine.clone();
+            // Unmount (logout, user switch) tears the engine
+            // down: audio stops and late completions go inert.
+            move || cleanup_engine.dispose()
         });
     }
 

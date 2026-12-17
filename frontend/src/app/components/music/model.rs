@@ -1,5 +1,5 @@
 use shared::model::{MusicHomeDto, MusicPlaylistSourceDto, MusicQueueSourceDto, MusicTrackDto, SortOrder};
-use std::{collections::HashMap, rc::Rc};
+use std::{cell::RefCell, collections::HashMap, rc::Rc};
 
 /// Page size of the infinite-scroll library lists.
 pub const LIBRARY_PAGE_LIMIT: usize = 100;
@@ -363,20 +363,24 @@ impl PageWindow {
     pub fn reset(&mut self) { *self = Self::default(); }
 }
 
-/// The rows after one accepted page of an infinite list. Offset
-/// zero starts a new list, so its rows come from the page alone
-/// and never from whatever a previous render still held; later
-/// offsets append the page to the loaded rows. The caller hands
-/// over its held rows and releases its own reference first, so a
-/// sole owner extends the same buffer instead of recloning every
-/// loaded row per page.
-pub fn append_page<T: Clone>(existing: Rc<Vec<T>>, page: Vec<T>, offset: usize) -> Rc<Vec<T>> {
+/// Appends one accepted page to rows shared behind a cell.
+/// Offset zero replaces the rows; later offsets extend them in
+/// place, so every holder of the cell sees the new page and no
+/// loaded row clones on append.
+pub fn append_page_shared<T>(existing: &Rc<RefCell<Vec<T>>>, page: Vec<T>, offset: usize) {
     if offset == 0 {
-        return Rc::new(page);
+        *existing.borrow_mut() = page;
+    } else {
+        existing.borrow_mut().extend(page);
     }
-    let mut next = existing;
-    Rc::make_mut(&mut next).extend(page);
-    next
+}
+
+/// Whether an async playlist edit may still apply its answer:
+/// only while the live detail is the very revision the edit
+/// submitted against. A page read or another edit that landed
+/// meanwhile moved the revision, so the answer reloads instead.
+pub fn playlist_edit_still_current(live_revision: Option<u64>, submit_revision: u64) -> bool {
+    live_revision == Some(submit_revision)
 }
 
 /// Whether a header-only ops answer may keep the loaded rows:

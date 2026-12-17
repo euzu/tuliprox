@@ -4,7 +4,7 @@ use crate::{
     i18n::use_translation,
 };
 use std::rc::Rc;
-use web_sys::MouseEvent;
+use web_sys::{FocusEvent, MouseEvent, PointerEvent};
 use yew::prelude::*;
 
 /// The transport buttons shared by the player bar and the now
@@ -94,11 +94,22 @@ pub fn SeekBar(props: &SeekBarProps) -> Html {
         let engine = props.engine.clone();
         Callback::from(move |value: f64| engine.preview_position(value))
     };
+    // A drag released on its start value (or a blur mid-drag)
+    // fires no change event, so the preview clears here instead.
+    // A real release still seeks through the change callback.
+    let clear_preview_pointer = {
+        let engine = props.engine.clone();
+        Callback::from(move |_: PointerEvent| engine.clear_position_preview())
+    };
+    let clear_preview_focus = {
+        let engine = props.engine.clone();
+        Callback::from(move |_: FocusEvent| engine.clear_position_preview())
+    };
     let aria_text = props.aria_value_text.clone();
     html! {
         <div class={classes!("tp__music-transport__seek", props.class.clone())}>
             <span class="tp__music-transport__time">{ format_track_time(props.position_secs) }</span>
-            <span class="tp__music-transport__seek-slider">
+            <span class="tp__music-transport__seek-slider" onpointerup={clear_preview_pointer} onfocusout={clear_preview_focus}>
                 <NumericRangeSlider
                     name="music-seek"
                     value={props.position_secs}

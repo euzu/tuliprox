@@ -11,7 +11,7 @@ use crate::{
 };
 use gloo_timers::callback::Timeout;
 use shared::model::MusicSearchDto;
-use std::rc::Rc;
+use std::{cell::RefCell, rc::Rc};
 use yew::{platform::spawn_local, prelude::*};
 
 /// Debounce of the search input in milliseconds.
@@ -123,7 +123,7 @@ pub fn SearchPage(props: &SearchPageProps) -> Html {
 
     let sections = match &*results {
         Some(dto) if !dto.songs.is_empty() || !dto.albums.is_empty() || !dto.artists.is_empty() => {
-            let songs = Rc::new(dto.songs.clone());
+            let songs = Rc::new(RefCell::new(dto.songs.clone()));
             html! {
                 <>
                     if !dto.songs.is_empty() {

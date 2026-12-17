@@ -46,6 +46,9 @@ pub const MAX_NOW_PLAYING_TOTAL: usize = 1000;
 pub const MAX_NAME_CHARS: usize = 256;
 pub const MAX_COMMENT_CHARS: usize = 1024;
 pub const MAX_RECENT_PLAYS: usize = 1500;
+/// Most track ids one scrobble call may carry. A larger batch
+/// answers the limit error and counts nothing.
+pub const MAX_SCROBBLE_BATCH: usize = 500;
 /// Admitted Web UI play reports per user per minute.
 pub const MAX_WEB_REPORTS_PER_MINUTE: usize = 60;
 /// Length of the Web UI play report window in milliseconds.
@@ -970,6 +973,16 @@ impl UserStateData {
         playback_id: &str,
         from_web: bool,
     ) {
+        self.record_recent_plays(&[(track_id.to_string(), played_at_ms)], playback_id, from_web);
+    }
+
+    /// Append a batch of counted plays under one playback id and
+    /// source, then sort and evict once for the whole batch. Each
+    /// play takes the next per-user sequence in batch order.
+    pub fn record_recent_plays(&mut self, plays: &[(String, i64)], playback_id: &str, from_web: bool) {
+        if plays.is_empty() {
+            return;
+        }
         // Plays pushed outside this method have no sequence yet;
         // give them the next ones so both lists stay aligned.
         if self.recent_play_seqs.len() < self.recent_plays.len() {
@@ -1001,12 +1014,16 @@ impl UserStateData {
             self.recent_playback_from_web.push(false);
         }
         self.recent_playback_from_web.truncate(self.recent_plays.len());
-        let seq = self.next_play_seq;
-        self.next_play_seq = self.next_play_seq.saturating_add(1);
-        self.recent_plays.push((track_id.to_string(), played_at_ms));
-        self.recent_play_seqs.push(seq);
-        self.recent_playback_ids.push(playback_id.to_string());
-        self.recent_playback_from_web.push(from_web);
+        let mut inserted: Vec<(i64, u64)> = Vec::with_capacity(plays.len());
+        for (track_id, played_at_ms) in plays {
+            let seq = self.next_play_seq;
+            self.next_play_seq = self.next_play_seq.saturating_add(1);
+            self.recent_plays.push((track_id.clone(), *played_at_ms));
+            self.recent_play_seqs.push(seq);
+            self.recent_playback_ids.push(playback_id.to_string());
+            self.recent_playback_from_web.push(from_web);
+            inserted.push((*played_at_ms, seq));
+        }
         // Sort plays together with their sequences, ids and
         // sources, so neither leaves the play it was assigned to.
         let mut paired: Vec<((String, i64), u64, String, bool)> = std::mem::take(&mut self.recent_plays)
@@ -1022,10 +1039,12 @@ impl UserStateData {
             self.mark_removed(recent_play_key(*played_at_ms, *evicted_seq));
         }
         paired.drain(..excess);
-        // The new play tracks even when it sorted past the cap
+        // The new plays track even when one sorted past the cap
         // and left again in the same call.
-        if paired.iter().any(|(_, play_seq, _, _)| *play_seq == seq) {
-            self.mark_dirty(recent_play_key(played_at_ms, seq));
+        for (inserted_at_ms, inserted_seq) in inserted {
+            if paired.iter().any(|(_, play_seq, _, _)| *play_seq == inserted_seq) {
+                self.mark_dirty(recent_play_key(inserted_at_ms, inserted_seq));
+            }
         }
         let mut plays = Vec::with_capacity(paired.len());
         let mut seqs = Vec::with_capacity(paired.len());
@@ -1401,6 +1420,14 @@ pub fn ensure_playlist_room(count: usize) -> Result<(), UserStateError> {
 pub fn ensure_playlist_entries(count: usize) -> Result<(), UserStateError> {
     if count > MAX_PLAYLIST_ENTRIES {
         return Err(UserStateError::limit(format!("playlist entry limit of {MAX_PLAYLIST_ENTRIES} exceeded")));
+    }
+    Ok(())
+}
+
+/// Fails when one scrobble call carries more ids than the batch limit.
+pub fn ensure_scrobble_batch(count: usize) -> Result<(), UserStateError> {
+    if count > MAX_SCROBBLE_BATCH {
+        return Err(UserStateError::limit(format!("scrobble batch limit of {MAX_SCROBBLE_BATCH} entries exceeded")));
     }
     Ok(())
 }
@@ -2573,7 +2600,7 @@ impl SubsonicUserState {
                 let mut corrupt_name = path.clone().into_os_string();
                 corrupt_name.push(format!(".corrupt-{secs}"));
                 let corrupt = PathBuf::from(corrupt_name);
-                match std::fs::rename(&path, &corrupt) {
+                match tokio::fs::rename(&path, &corrupt).await {
                     Ok(()) => {
                         // The log and index sidecars belong to the
                         // corrupt database; keep none of them beside
@@ -2583,7 +2610,7 @@ impl SubsonicUserState {
                             tuliprox_repository::wal_temporary_path(&path),
                             tuliprox_repository::get_file_path_for_db_index(&path),
                         ] {
-                            let _ = std::fs::remove_file(&sidecar);
+                            let _ = tokio::fs::remove_file(&sidecar).await;
                         }
                         log::warn!(
                             "Subsonic user state {} is unreadable: {err}. Moved to {}. Starting empty.",
@@ -4767,9 +4794,9 @@ fn write_user_diff_inner(
 mod tests {
     use super::{
         diff_records, ensure_bookmark_room, ensure_comment_len, ensure_name_len, ensure_playlist_entries,
-        ensure_playlist_room, ensure_queue_entries, persist_snapshot, FlushSnapshot, NowPlayingEntry, PersistOutcome,
-        QueueData, QueueEntryData, ScrobbleEvent, ScrobbleHook, SubsonicUserState, UserStateData, UserStateError,
-        WebPlayAdmission, KIND_META, KIND_QUEUE_ENTRY, QUEUE_ORDER_STEP,
+        ensure_playlist_room, ensure_queue_entries, ensure_scrobble_batch, persist_snapshot, FlushSnapshot,
+        NowPlayingEntry, PersistOutcome, QueueData, QueueEntryData, ScrobbleEvent, ScrobbleHook, SubsonicUserState,
+        UserStateData, UserStateError, WebPlayAdmission, KIND_META, KIND_QUEUE_ENTRY, QUEUE_ORDER_STEP,
     };
     use std::{path::PathBuf, sync::Arc};
     use tempfile::TempDir;
@@ -6659,6 +6686,51 @@ mod tests {
         assert_eq!(capped.recent_plays.len(), 1500);
         assert_eq!(capped.recent_plays.first(), Some(&("track-0".to_string(), 1000)));
         assert_eq!(capped.recent_plays.last(), Some(&("track-1499".to_string(), 2499)));
+        assert!(!capped.recent_plays.iter().any(|(id, _)| id == "backdated"));
+    }
+
+    #[test]
+    fn scrobble_batch_limit_rejects_only_over_the_limit() {
+        assert_eq!(ensure_scrobble_batch(0), Ok(()));
+        assert_eq!(ensure_scrobble_batch(500), Ok(()));
+        match ensure_scrobble_batch(501) {
+            Err(UserStateError::Limit(message)) => {
+                assert_eq!(message, "scrobble batch limit of 500 entries exceeded");
+            }
+            other => panic!("501 entries must fail with the limit error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn recent_plays_batch_sorts_once_and_keeps_playback_pairing() {
+        let mut data = UserStateData::default();
+        data.record_recent_play("seed", 500);
+        data.record_recent_plays(
+            &[("b".to_string(), 2000), ("a".to_string(), 1000), ("c".to_string(), 2000)],
+            "pb-1",
+            true,
+        );
+        assert_eq!(
+            data.recent_plays,
+            [("seed".to_string(), 500), ("a".to_string(), 1000), ("b".to_string(), 2000), ("c".to_string(), 2000)]
+        );
+        assert_eq!(data.recent_play_seqs, vec![0, 2, 1, 3]);
+        assert!(data.recorded_playback_in("b", "pb-1"), "the batch play keeps its playback id and web source");
+        assert!(!data.recorded_playback_in("seed", "pb-1"), "the seed play carries no playback id");
+
+        let mut capped = UserStateData::default();
+        for index in 0..1500_i64 {
+            capped.record_recent_play(&format!("track-{index}"), index + 1000);
+        }
+        capped.record_recent_plays(
+            &[("new-1".to_string(), 3000), ("backdated".to_string(), 1), ("new-2".to_string(), 3001)],
+            "",
+            false,
+        );
+        assert_eq!(capped.recent_plays.len(), 1500);
+        assert_eq!(capped.recent_plays.first(), Some(&("track-2".to_string(), 1002)));
+        assert_eq!(capped.recent_plays[1498], ("new-1".to_string(), 3000));
+        assert_eq!(capped.recent_plays.last(), Some(&("new-2".to_string(), 3001)));
         assert!(!capped.recent_plays.iter().any(|(id, _)| id == "backdated"));
     }
 

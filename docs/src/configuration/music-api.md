@@ -433,6 +433,7 @@ Limits per user: 1000 playlists with at most 10000 entries each (names up to 256
 a play queue of at most 5000 entries, and at most 1000 bookmarks. Ratings run from 0 to 5; 0 clears the rating. A
 playlist with `public: true` is visible to other music users in `getPlaylists` and `getPlaylist`. Play counts grow
 only on a scrobble submission (`submission=true`, the default); `submission=false` only sets the now-playing entry.
+One `scrobble` call carries at most 500 track ids; a larger batch answers a generic error and counts nothing.
 
 The now-playing list behind `getNowPlaying` is in memory only and is empty after a restart. The current-row
 check runs when a report is handed to the scrobbling providers: it forwards only while its row is still the
@@ -620,7 +621,8 @@ heroes of one page share one star state: a write started in one place blocks the
 confirmed star shows as Unstar everywhere, and fresh page data replaces a confirmed value another client has
 since changed. Album pages add Play, Shuffle and Star over the whole album
 with tracks grouped by disc on multi-disc albums, and its tracks load in pages as you scroll; artist pages
-add Play and Shuffle over the top tracks (from your play counts) above the albums grid, and both lists load
+add Play and Shuffle (top tracks from your play counts first, then the remaining tracks of the artist's albums)
+above the albums grid, and both lists load
 in pages as you scroll. Search debounces input by 250 ms, drops stale answers, shows
 Songs, Albums and Artists sections, and plays the first song hit on Enter. Covers are lazy loaded in fixed square
 boxes at sizes 128 (rows and tiles), 300 (cards) and 600 (detail heroes), so grids do not shift while loading.
@@ -760,7 +762,8 @@ never the whole queue.
 (the genre name for a genre). The server expands the visible tracks of the source, so the browser sends no
 track list for a whole playlist, album, artist or genre play. A playlist source names an own playlist or
 another user's public playlist; an album source keeps album order; an artist source keeps the top-tracks
-ranking (most played first), like the artist detail answer; a genre source keeps title order. `play_source`
+ranking (most played first) and then appends the remaining visible tracks of the artist's albums in album
+order, without duplicates; a genre source keeps title order. `play_source`
 caps the expansion at 5000 tracks, then shuffles it with `shuffle_seed` when given, and `start_index` counts
 the capped list (default 0) and becomes the current entry; an index at or past the capped list answers
 `400 { "error": "invalid_start_index" }`. `append_source` shuffles the same way when a seed is given and
@@ -813,7 +816,9 @@ the user's target answer 404 on the write routes and store nothing, like on `/re
 A signed-in API user who may browse music (the `music` player feature is on and `capabilities.music` answers
 `true`) sees a **Playlist | Music** tab switch in the API user view. Users without the capability see the playlist
 view unchanged. The music player engine sits above the tab switch, so playback continues while the user moves
-between the tabs, and the player bar stays pinned to the bottom of the view.
+between the tabs, and the player bar stays pinned to the bottom of the view. Leaving the signed-in view
+(signing out or switching users) tears the player down instead: both audio elements stop, timers and listeners
+drop, pending writes go inert, and the media session clears, so no track keeps playing under the next account.
 
 The Music tab holds the home shelves, the browse pages, search and the now playing view described under
 "Web UI pages" above.

@@ -2,7 +2,7 @@ use super::{
     cards::{AlbumCard, ArtistCard, CoverImage, GenreCard, ShelfHeading, SkeletonCards, SkeletonRows},
     menus::{reconcile_star_overrides_at, use_star_overrides, TextInputDialog},
     model::{
-        album_sort_label_key, append_page, failed_page_keeps_restart_pending, failed_restart_retry_offset,
+        album_sort_label_key, append_page_shared, failed_page_keeps_restart_pending, failed_restart_retry_offset,
         format_duration_secs, page_change_action, page_count, page_offset, page_restarts_exhausted, paged_window,
         paging_blocked_by_failed_restart, playlist_list_page_action, queue_from_offset, song_sort_state, LoadedPageKey,
         PageChangeAction, PageWindow, PlaylistListPageAction, SearchGuard, ALBUM_SORTS, LIBRARY_PAGE_LIMIT,
@@ -113,7 +113,9 @@ pub fn AlbumsPage(props: &AlbumsPageProps) -> Html {
     let props = &props.page_props;
     let services = use_service_context();
     let translate = use_translation();
-    let items = use_state(|| Rc::new(Vec::<MusicAlbumDto>::new()));
+    let items = use_mut_ref(Vec::<MusicAlbumDto>::new);
+    let items_tick = use_state(|| 0u64);
+    let _items_version = *items_tick;
     let window = use_state(PageWindow::new);
     let loading = use_state(|| false);
     let failed = use_state(|| false);
@@ -132,6 +134,7 @@ pub fn AlbumsPage(props: &AlbumsPageProps) -> Html {
     let load_page: Rc<dyn Fn(String, usize, Option<u64>)> = {
         let service = Rc::clone(&services.music);
         let items = items.clone();
+        let items_tick = items_tick.clone();
         let window = window.clone();
         let loading = loading.clone();
         let failed = failed.clone();
@@ -145,6 +148,7 @@ pub fn AlbumsPage(props: &AlbumsPageProps) -> Html {
             loading.set(true);
             let service = service.clone();
             let items = items.clone();
+            let items_tick = items_tick.clone();
             let window = window.clone();
             let loading = loading.clone();
             let failed = failed.clone();
@@ -165,16 +169,8 @@ pub fn AlbumsPage(props: &AlbumsPageProps) -> Html {
                             page.items.iter().map(|album| (album.id.clone(), album.starred)).collect();
                         reconcile_star_overrides_at(&on_star_overrides, fresh, fetch_revision);
                         let count = page.items.len();
-                        if offset == 0 {
-                            items.set(Rc::new(page.items));
-                        } else {
-                            let held = (*items).clone();
-                            // Release the state reference first
-                            // so the append reuses the buffer;
-                            // no await separates the sets.
-                            items.set(Rc::new(Vec::new()));
-                            items.set(append_page(held, page.items, offset));
-                        }
+                        append_page_shared(&items, page.items, offset);
+                        items_tick.set(0);
                         let next_window = paged_window(&window, count, page.total, offset);
                         window.set(next_window);
                     }
@@ -192,6 +188,7 @@ pub fn AlbumsPage(props: &AlbumsPageProps) -> Html {
     {
         let load_page = load_page.clone();
         let items = items.clone();
+        let items_tick = items_tick.clone();
         let window = window.clone();
         let loading = loading.clone();
         let failed = failed.clone();
@@ -199,7 +196,8 @@ pub fn AlbumsPage(props: &AlbumsPageProps) -> Html {
         let generation = generation.clone();
         use_effect_with((*sort).clone(), move |sort_value| {
             generation.borrow_mut().invalidate();
-            items.set(Rc::new(Vec::new()));
+            items.borrow_mut().clear();
+            items_tick.set(0);
             window.set(PageWindow::new());
             failed.set(false);
             seed.set(None);
@@ -256,7 +254,7 @@ pub fn AlbumsPage(props: &AlbumsPageProps) -> Html {
         Callback::from(move |_: String| load_next())
     };
 
-    if items.is_empty() && *failed {
+    if items.borrow().is_empty() && *failed {
         return html! {
             <div class="tp__music-tab__page">
                 <NoContent
@@ -285,7 +283,7 @@ pub fn AlbumsPage(props: &AlbumsPageProps) -> Html {
                     />
                 </div>
             </div>
-            if items.is_empty() {
+            if items.borrow().is_empty() {
                 if *loading {
                     <SkeletonCards count={12} />
                 } else {
@@ -293,7 +291,7 @@ pub fn AlbumsPage(props: &AlbumsPageProps) -> Html {
                 }
             } else {
                 <div class="tp__music-tab__card-grid">
-                    { for items.iter().map(|album| html! {
+                    { for items.borrow().iter().map(|album| html! {
                         <AlbumCard
                             key={album.id.clone()}
                             album={album.clone()}
@@ -333,7 +331,9 @@ pub fn ArtistsPage(props: &ArtistsPageProps) -> Html {
     let props = &props.page_props;
     let services = use_service_context();
     let translate = use_translation();
-    let items = use_state(|| Rc::new(Vec::<MusicArtistDto>::new()));
+    let items = use_mut_ref(Vec::<MusicArtistDto>::new);
+    let items_tick = use_state(|| 0u64);
+    let _items_version = *items_tick;
     let window = use_state(PageWindow::new);
     let loading = use_state(|| false);
     let failed = use_state(|| false);
@@ -346,6 +346,7 @@ pub fn ArtistsPage(props: &ArtistsPageProps) -> Html {
     let load_page: Rc<dyn Fn(usize)> = {
         let service = Rc::clone(&services.music);
         let items = items.clone();
+        let items_tick = items_tick.clone();
         let window = window.clone();
         let loading = loading.clone();
         let failed = failed.clone();
@@ -358,6 +359,7 @@ pub fn ArtistsPage(props: &ArtistsPageProps) -> Html {
             loading.set(true);
             let service = service.clone();
             let items = items.clone();
+            let items_tick = items_tick.clone();
             let window = window.clone();
             let loading = loading.clone();
             let failed = failed.clone();
@@ -374,16 +376,8 @@ pub fn ArtistsPage(props: &ArtistsPageProps) -> Html {
                             page.items.iter().map(|artist| (artist.id.clone(), artist.starred)).collect();
                         reconcile_star_overrides_at(&on_star_overrides, fresh, fetch_revision);
                         let count = page.items.len();
-                        if offset == 0 {
-                            items.set(Rc::new(page.items));
-                        } else {
-                            let held = (*items).clone();
-                            // Release the state reference first
-                            // so the append reuses the buffer;
-                            // no await separates the sets.
-                            items.set(Rc::new(Vec::new()));
-                            items.set(append_page(held, page.items, offset));
-                        }
+                        append_page_shared(&items, page.items, offset);
+                        items_tick.set(0);
                         let next_window = paged_window(&window, count, page.total, offset);
                         window.set(next_window);
                     }
@@ -431,7 +425,7 @@ pub fn ArtistsPage(props: &ArtistsPageProps) -> Html {
         })
     };
 
-    if items.is_empty() && *failed {
+    if items.borrow().is_empty() && *failed {
         return html! {
             <div class="tp__music-tab__page">
                 <NoContent
@@ -449,7 +443,7 @@ pub fn ArtistsPage(props: &ArtistsPageProps) -> Html {
     html! {
         <div class="tp__music-tab__page">
             <ShelfHeading title={translate.t("LABEL.MUSIC_BROWSE_ARTISTS")} />
-            if items.is_empty() {
+            if items.borrow().is_empty() {
                 if *loading {
                     <SkeletonCards count={12} round=true />
                 } else {
@@ -457,7 +451,7 @@ pub fn ArtistsPage(props: &ArtistsPageProps) -> Html {
                 }
             } else {
                 <div class="tp__music-tab__card-grid">
-                    { for items.iter().map(|artist| html! {
+                    { for items.borrow().iter().map(|artist| html! {
                         <ArtistCard
                             key={artist.id.clone()}
                             artist={artist.clone()}
@@ -485,7 +479,9 @@ pub fn SongsPage(props: &SongsPageProps) -> Html {
     let props = &props.page_props;
     let services = use_service_context();
     let translate = use_translation();
-    let items = use_state(|| Rc::new(Vec::<MusicTrackDto>::new()));
+    let items = use_mut_ref(Vec::<MusicTrackDto>::new);
+    let items_tick = use_state(|| 0u64);
+    let _items_version = *items_tick;
     let total = use_state(|| 0u64);
     let loading = use_state(|| false);
     let failed = use_state(|| false);
@@ -501,6 +497,7 @@ pub fn SongsPage(props: &SongsPageProps) -> Html {
 
     {
         let items = items.clone();
+        let items_tick = items_tick.clone();
         let total = total.clone();
         let loading = loading.clone();
         let failed = failed.clone();
@@ -520,6 +517,7 @@ pub fn SongsPage(props: &SongsPageProps) -> Html {
                 let fetch_revision = star_live.write_revision();
                 let music = music.clone();
                 let items = items.clone();
+                let items_tick = items_tick.clone();
                 let total = total.clone();
                 let loading = loading.clone();
                 let failed = failed.clone();
@@ -538,7 +536,8 @@ pub fn SongsPage(props: &SongsPageProps) -> Html {
                                 fetched.items.iter().map(|track| (track.id.clone(), track.starred)).collect();
                             reconcile_star_overrides_at(&on_star_overrides, fresh, fetch_revision);
                             total.set(fetched.total as u64);
-                            items.set(Rc::new(fetched.items));
+                            *items.borrow_mut() = fetched.items;
+                            items_tick.set(0);
                             loaded_key.set(Some(key));
                             failed.set(false);
                         }
@@ -605,7 +604,7 @@ pub fn SongsPage(props: &SongsPageProps) -> Html {
             // page position come from the key that loaded them, not
             // from the page the user has since selected.
             let Some(key) = (*loaded_key_state).clone() else { return };
-            let visible = (*items_state).clone();
+            let visible = items_state.borrow().clone();
             if visible.is_empty() {
                 return;
             }
@@ -620,7 +619,7 @@ pub fn SongsPage(props: &SongsPageProps) -> Html {
                         engine.play_now_if_current(intent, queue, 0);
                     }
                     _ => {
-                        engine.play_now_if_current(intent, (*visible).clone(), in_page.min(visible.len() - 1));
+                        engine.play_now_if_current(intent, visible.clone(), in_page.min(visible.len() - 1));
                     }
                 }
             });
@@ -654,12 +653,12 @@ pub fn SongsPage(props: &SongsPageProps) -> Html {
     let rows_current = shown_key.as_ref().is_some_and(|key| key.matches(*page, *page_size, &sort));
     let display_key =
         shown_key.clone().unwrap_or(LoadedPageKey { page: *page, page_size: *page_size, sort: (*sort).clone() });
-    let show_rows = !items.is_empty() && (rows_current || !*loading);
+    let show_rows = !items.borrow().is_empty() && (rows_current || !*loading);
 
     html! {
         <div class="tp__music-tab__page">
             <ShelfHeading title={translate.t("LABEL.MUSIC_BROWSE_SONGS")} />
-            if *failed && items.is_empty() && !*loading {
+            if *failed && items.borrow().is_empty() && !*loading {
                 <NoContent
                     icon="Headphones"
                     text={translate.t("LABEL.MUSIC_LOAD_FAILED")}
@@ -668,7 +667,7 @@ pub fn SongsPage(props: &SongsPageProps) -> Html {
                     action_icon="Refresh"
                     onaction={on_retry}
                 />
-            } else if items.is_empty() && !*loading {
+            } else if items.borrow().is_empty() && !*loading {
                 <NoContent icon="Headphones" text={translate.t("LABEL.MUSIC_BROWSE_SONGS_EMPTY")} hint={translate.t("LABEL.MUSIC_BROWSE_SONGS_EMPTY_HINT")} />
             } else if !show_rows {
                 <SkeletonRows count={10} />
@@ -689,7 +688,7 @@ pub fn SongsPage(props: &SongsPageProps) -> Html {
                     </div>
                 }
                 <TrackPagedTable
-                    tracks={(*items).clone()}
+                    tracks={items.clone()}
                     first_number={display_key.first_number()}
                     total_items={*total}
                     page={display_key.page}
@@ -847,7 +846,9 @@ pub fn PlaylistsPage(props: &PlaylistsPageProps) -> Html {
     let props = &props.page_props;
     let services = use_service_context();
     let translate = use_translation();
-    let playlists = use_state(|| Rc::new(Vec::<MusicPlaylistDto>::new()));
+    let playlists = use_mut_ref(Vec::<MusicPlaylistDto>::new);
+    let playlists_tick = use_state(|| 0u64);
+    let _playlists_version = *playlists_tick;
     let window = use_state(PageWindow::new);
     let loading = use_state(|| false);
     let failed = use_state(|| false);
@@ -865,6 +866,7 @@ pub fn PlaylistsPage(props: &PlaylistsPageProps) -> Html {
     let load_page: Rc<dyn Fn(usize)> = {
         let music = Rc::clone(&services.music);
         let playlists = playlists.clone();
+        let playlists_tick = playlists_tick.clone();
         let window = window.clone();
         let loading = loading.clone();
         let failed = failed.clone();
@@ -875,6 +877,7 @@ pub fn PlaylistsPage(props: &PlaylistsPageProps) -> Html {
             loading.set(true);
             let music = music.clone();
             let playlists = playlists.clone();
+            let playlists_tick = playlists_tick.clone();
             let window = window.clone();
             let loading = loading.clone();
             let failed = failed.clone();
@@ -906,16 +909,8 @@ pub fn PlaylistsPage(props: &PlaylistsPageProps) -> Html {
                             fetch_offset = 0;
                             continue;
                         }
-                        if fetch_offset == 0 {
-                            playlists.set(Rc::new(page.items));
-                        } else {
-                            let held = (*playlists).clone();
-                            // Release the state reference first
-                            // so the append reuses the buffer;
-                            // no await separates the sets.
-                            playlists.set(Rc::new(Vec::new()));
-                            playlists.set(append_page(held, page.items, fetch_offset));
-                        }
+                        append_page_shared(&playlists, page.items, fetch_offset);
+                        playlists_tick.set(0);
                         let next_window = paged_window(&window, count, page.total, fetch_offset);
                         window.set(next_window);
                         failed.set(false);
@@ -941,6 +936,7 @@ pub fn PlaylistsPage(props: &PlaylistsPageProps) -> Html {
     {
         let load_page = load_page.clone();
         let playlists = playlists.clone();
+        let playlists_tick = playlists_tick.clone();
         let window = window.clone();
         let loading = loading.clone();
         let failed = failed.clone();
@@ -948,7 +944,8 @@ pub fn PlaylistsPage(props: &PlaylistsPageProps) -> Html {
         let generation = generation.clone();
         use_effect_with(*retry, move |_| {
             generation.borrow_mut().invalidate();
-            playlists.set(Rc::new(Vec::new()));
+            playlists.borrow_mut().clear();
+            playlists_tick.set(0);
             window.set(PageWindow::new());
             failed.set(false);
             restart_failed.set(false);
@@ -1107,7 +1104,7 @@ pub fn PlaylistsPage(props: &PlaylistsPageProps) -> Html {
         html! {}
     };
 
-    let body = if playlists.is_empty() && *failed {
+    let body = if playlists.borrow().is_empty() && *failed {
         html! {
             <NoContent
                 icon="Playlist"
@@ -1118,21 +1115,21 @@ pub fn PlaylistsPage(props: &PlaylistsPageProps) -> Html {
                 onaction={on_retry}
             />
         }
-    } else if playlists.is_empty() && *loading {
+    } else if playlists.borrow().is_empty() && *loading {
         html! { <SkeletonCards count={6} /> }
-    } else if playlists.is_empty() {
+    } else if playlists.borrow().is_empty() {
         html! {
             <NoContent icon="Playlist" text={translate.t("LABEL.MUSIC_BROWSE_PLAYLISTS_EMPTY")} hint={translate.t("LABEL.MUSIC_BROWSE_PLAYLISTS_EMPTY_HINT")} />
         }
     } else {
-        let has_own = playlists.iter().any(|playlist| playlist.owner == username);
-        let has_public = playlists.iter().any(|playlist| playlist.owner != username);
+        let has_own = playlists.borrow().iter().any(|playlist| playlist.owner == username);
+        let has_public = playlists.borrow().iter().any(|playlist| playlist.owner != username);
         html! {
             <>
                 if has_own {
                     <ShelfHeading title={translate.t("LABEL.MUSIC_BROWSE_OWN_PLAYLISTS")} />
                     <div class="tp__music-tab__card-grid">
-                        { for playlists.iter().filter(|playlist| playlist.owner == username).map(|playlist| html! {
+                        { for playlists.borrow().iter().filter(|playlist| playlist.owner == username).map(|playlist| html! {
                             <PlaylistCard playlist={playlist.clone()} on_open_playlist={props.on_open_playlist.clone()} />
                         }) }
                     </div>
@@ -1140,7 +1137,7 @@ pub fn PlaylistsPage(props: &PlaylistsPageProps) -> Html {
                 if has_public {
                     <ShelfHeading title={translate.t("LABEL.MUSIC_BROWSE_PUBLIC_PLAYLISTS")} />
                     <div class="tp__music-tab__card-grid">
-                        { for playlists.iter().filter(|playlist| playlist.owner != username).map(|playlist| html! {
+                        { for playlists.borrow().iter().filter(|playlist| playlist.owner != username).map(|playlist| html! {
                             <PlaylistCard playlist={playlist.clone()} on_open_playlist={props.on_open_playlist.clone()} />
                         }) }
                     </div>

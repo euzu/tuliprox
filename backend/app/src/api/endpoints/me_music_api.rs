@@ -2059,9 +2059,11 @@ fn apply_playlist_op(
 /// `cap` ids in source order. The answer also carries the
 /// visible total before the cap, so a play start index counts
 /// the whole source. An artist source expands to the artist
-/// top-tracks ranking (most played first), like the artist
-/// detail answer. Unknown or invisible sources answer 404.
-/// Only the expansion itself is read out of the stored state.
+/// top-tracks ranking (most played first) followed by the
+/// remaining visible tracks of the artist's albums in album
+/// order, without duplicates. Unknown or invisible sources
+/// answer 404. Only the expansion itself is read out of the
+/// stored state.
 #[allow(clippy::result_large_err)]
 async fn expand_source_ids(
     state: &Arc<AppState>,
@@ -2098,15 +2100,28 @@ async fn expand_source_ids(
                 .collect()
         }
         "artist" => {
-            if view.artist_by_id(id).is_none() {
-                return Err(not_found());
-            }
+            let Some(artist) = view.artist_by_id(id) else { return Err(not_found()) };
             read_projection(state, access, |data| {
-                top_track_ids(view, data, id, usize::MAX)
+                let mut ids: Vec<String> = top_track_ids(view, data, id, usize::MAX)
                     .0
                     .into_iter()
                     .map(|track_id| track_id.to_string())
-                    .collect::<Vec<_>>()
+                    .collect();
+                let mut seen: HashSet<String> = ids.iter().cloned().collect();
+                for album_idx in &artist.album_ids {
+                    let Some(album) = view.album_by_index(*album_idx) else { continue };
+                    for position in &album.track_ids {
+                        let Some(track) = index.tracks().get(*position) else { continue };
+                        if !view.track_visible(&track.id) {
+                            continue;
+                        }
+                        let track_id = track.id.to_string();
+                        if seen.insert(track_id.clone()) {
+                            ids.push(track_id);
+                        }
+                    }
+                }
+                ids
             })
             .await?
         }
@@ -8328,6 +8343,50 @@ mod tests {
         let snapshot = env.state.subsonic_users.snapshot("music:alice-id").await.expect("snapshot");
         let playlist = snapshot.playlists.iter().find(|playlist| playlist.id == "pl-mine").expect("playlist");
         assert_eq!(playlist.entries, expected, "a rejected source append stored nothing");
+    }
+
+    #[tokio::test]
+    async fn queue_artist_source_appends_unplayed_album_tracks_after_top_tracks() {
+        let env = setup_env().await;
+        let ids = &env.ids;
+        // Alice played abbey_one (count 5) but never abbey_two, so the
+        // artist source keeps the top track first and appends the rest
+        // of the Abbey album in album order.
+        let (status, body) = call_jwt(
+            &env.state,
+            &env.alice,
+            "POST",
+            "/api/v1/me/music/queue/ops",
+            Some(serde_json::json!({
+                "position_version": 0,
+                "ops": [{ "op": "play_source", "source": { "source": "artist", "id": ids.alpha_artist } }]
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body, serde_json::json!({ "revision": 1, "created_entry_ids": [1, 2], "position_version": 1 }));
+        let snapshot = env.state.subsonic_users.snapshot("music:alice-id").await.expect("snapshot");
+        let queued: Vec<String> = snapshot.play_queue.entries.iter().map(|entry| entry.track_id.clone()).collect();
+        assert_eq!(queued, vec![ids.abbey_one.clone(), ids.abbey_two.clone()]);
+
+        // Mallory never played the only track of the other artist, so
+        // the source still expands instead of answering 404.
+        let (status, body) = call_jwt(
+            &env.state,
+            &env.mallory,
+            "POST",
+            "/api/v1/me/music/queue/ops",
+            Some(serde_json::json!({
+                "position_version": 0,
+                "ops": [{ "op": "play_source", "source": { "source": "artist", "id": ids.other_artist } }]
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body, serde_json::json!({ "revision": 1, "created_entry_ids": [1], "position_version": 1 }));
+        let snapshot = env.state.subsonic_users.snapshot("music:mallory-id").await.expect("snapshot");
+        let queued: Vec<String> = snapshot.play_queue.entries.iter().map(|entry| entry.track_id.clone()).collect();
+        assert_eq!(queued, vec![ids.other.clone()]);
     }
 
     #[tokio::test]

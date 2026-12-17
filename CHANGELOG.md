@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+- **Music web player fixes: drag reorder, sign-out teardown, and resilient queue and playlist editing.** Dragging a
+  queue row now reorders it again, the browser and in-app back buttons leave detail pages reliably, and signing
+  out or switching users stops playback and clears the media session instead of leaving the old track sounding.
+  The Spotify import rate-limit countdown ticks down again, ending the queue resets the stream and playback
+  state for a fresh play, a seek preview clears when a drag ends on its start value, and removing the last
+  playing track stops the tick and clears the media session. Lyrics follow late answers and auto-scroll without
+  treating its own scroll as a manual one, playlist rename, visibility and remove edits wait for their own
+  operation and reload when a newer page landed meanwhile, playlist stars share the page star state, the queue
+  list stops jumping when older pages load, and long lists append new pages without recloning the loaded rows.
+- **Bounded scrobble batches and full artist sources.** One Subsonic `scrobble` call now carries at most 500
+  track ids and a larger batch answers a generic error without counting any play; accepted batches append
+  their plays and sort the history once. An artist source in play, shuffle, queue append and playlist append
+  now queues the artist top tracks first and then the remaining visible tracks of the artist albums in album
+  order, so an unplayed artist queues its tracks instead of answering 404.
 - **Bounded creation sync chain, generation-tagged pending syncs, and epoch-bound credential flushes.** A
   music database creation now syncs only the containing directories of the configured storage directory,
   `subsonic`, `users` and the database itself; ancestors above the storage directory are the operator's

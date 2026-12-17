@@ -57,7 +57,7 @@ fn rgb_to_hsl((r, g, b): (u8, u8, u8)) -> (f64, f64, f64) {
     let delta = max - min;
     let saturation = if lightness > 0.5 { delta / (2.0 - max - min) } else { delta / (max + min) };
     let hue = if (max - r).abs() < f64::EPSILON {
-        ((g - b) / delta) % 6.0
+        ((g - b) / delta).rem_euclid(6.0)
     } else if (max - g).abs() < f64::EPSILON {
         (b - r) / delta + 2.0
     } else {
@@ -218,6 +218,13 @@ mod tests {
         assert_eq!(clamp_accent_lightness((10, 100, 200), true), (36, 135, 244));
         assert_eq!(clamp_accent_lightness((10, 100, 200), false), (10, 100, 200), "inside the window stays unchanged");
         assert_eq!(accent_css_value((255, 26, 26)), "rgb(255, 26, 26)");
+    }
+
+    #[test]
+    fn hue_wraps_into_the_positive_range_for_red_dominant_colors() {
+        let (hue, _, _) = rgb_to_hsl((255, 0, 128));
+        assert_eq!((hue * 100.0).round(), 32988.0, "red with blue above green wraps past 360, not below zero");
+        assert_eq!(hsl_to_rgb(hue, 1.0, 0.5), (255, 0, 128), "the wrapped hue round-trips to the same color");
     }
 
     #[test]

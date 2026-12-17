@@ -3,11 +3,11 @@ use super::{
     library::InfiniteScrollTrigger,
     menus::{play_source, reconcile_star_overrides_at, use_star_overrides, MusicStarButton, TextInputDialog},
     model::{
-        append_page, artist_next_page, artist_page_reconciles_top_tracks, format_duration_secs, group_tracks_by_disc,
-        mosaic_cover_urls, playlist_header_applies, playlist_header_keeps_rows, playlist_page_action,
-        playlist_paging_blocked, playlist_retry_action, spans_multiple_discs, top_tracks_page_needs_restart,
-        PlaylistPageAction, PlaylistRetry, SearchGuard, COVER_SIZE_CARD, COVER_SIZE_LARGE, COVER_SIZE_SMALL,
-        LIBRARY_PAGE_LIMIT,
+        append_page_shared, artist_next_page, artist_page_reconciles_top_tracks, format_duration_secs,
+        group_tracks_by_disc, mosaic_cover_urls, playlist_edit_still_current, playlist_header_applies,
+        playlist_header_keeps_rows, playlist_page_action, playlist_paging_blocked, playlist_retry_action,
+        spans_multiple_discs, top_tracks_page_needs_restart, PlaylistPageAction, PlaylistRetry, SearchGuard,
+        COVER_SIZE_CARD, COVER_SIZE_LARGE, COVER_SIZE_SMALL, LIBRARY_PAGE_LIMIT,
     },
     music_tab::MusicPageProps,
     spotify_import::SpotifyImportDialog,
@@ -24,7 +24,7 @@ use shared::model::{
     MusicAlbumDto, MusicArtistDto, MusicGenreDto, MusicPlaylistDetailDto, MusicPlaylistDto, MusicPlaylistOp,
     MusicPlaylistOpsRequestDto, MusicTrackDto,
 };
-use std::rc::Rc;
+use std::{cell::RefCell, rc::Rc};
 use web_sys::HtmlElement;
 use yew::{platform::spawn_local, prelude::*};
 
@@ -68,21 +68,21 @@ fn meta_line(parts: Vec<String>) -> String {
 }
 
 /// One loaded album page set: the header plus every track page
-/// loaded so far behind one shared rows buffer, so rendering
-/// and appending never clone the loaded tracks again.
+/// loaded so far behind one shared rows cell, so appending a
+/// page never clones the loaded tracks again.
 struct AlbumDetail {
     album: MusicAlbumDto,
-    tracks: Rc<Vec<MusicTrackDto>>,
+    tracks: Rc<RefCell<Vec<MusicTrackDto>>>,
     tracks_total: usize,
 }
 
 /// One loaded artist page set: header, albums and top tracks,
-/// each behind its own shared rows buffer.
+/// each behind its own shared rows cell.
 struct ArtistDetail {
     artist: MusicArtistDto,
-    albums: Rc<Vec<MusicAlbumDto>>,
+    albums: Rc<RefCell<Vec<MusicAlbumDto>>>,
     albums_total: usize,
-    top_tracks: Rc<Vec<MusicTrackDto>>,
+    top_tracks: Rc<RefCell<Vec<MusicTrackDto>>>,
     top_tracks_total: usize,
     top_tracks_revision: u64,
 }
@@ -92,16 +92,16 @@ struct ArtistDetail {
 struct GenreDetail {
     genre: MusicGenreDto,
     albums: Vec<MusicAlbumDto>,
-    songs: Rc<Vec<MusicTrackDto>>,
+    songs: Rc<RefCell<Vec<MusicTrackDto>>>,
     songs_total: usize,
 }
 
 /// One loaded playlist prefix: header, total, and every track
-/// page loaded so far behind one shared rows buffer.
+/// page loaded so far behind one shared rows cell.
 struct PlaylistDetail {
     playlist: MusicPlaylistDto,
     total: usize,
-    items: Rc<Vec<MusicTrackDto>>,
+    items: Rc<RefCell<Vec<MusicTrackDto>>>,
 }
 
 /// Moves a freshly fetched detail dto out of its shared
@@ -116,7 +116,7 @@ fn owned<T: Clone>(rc: Rc<T>) -> T {
 
 fn playlist_detail_of(dto: Rc<MusicPlaylistDetailDto>) -> Rc<PlaylistDetail> {
     let dto = owned(dto);
-    Rc::new(PlaylistDetail { playlist: dto.playlist, total: dto.total, items: Rc::new(dto.items) })
+    Rc::new(PlaylistDetail { playlist: dto.playlist, total: dto.total, items: Rc::new(RefCell::new(dto.items)) })
 }
 
 #[derive(Properties, PartialEq)]
@@ -180,7 +180,7 @@ pub fn AlbumPage(props: &AlbumPageProps) -> Html {
                         if offset == 0 {
                             let loaded = AlbumDetail {
                                 album: dto.album,
-                                tracks: Rc::new(dto.tracks),
+                                tracks: Rc::new(RefCell::new(dto.tracks)),
                                 tracks_total: dto.tracks_total,
                             };
                             detail.set(Some((album_id, Rc::new(loaded))));
@@ -188,14 +188,10 @@ pub fn AlbumPage(props: &AlbumPageProps) -> Html {
                             let held_now = (*detail).clone().filter(|(id, _)| id == &album_id);
                             let Some((_, current)) = held_now else { return };
                             let held_tracks = current.tracks.clone();
-                            // Release the held references first so
-                            // the append reuses the buffer; no await
-                            // separates the sets, so no empty render
-                            // lands between them.
-                            detail.set(None);
                             drop(current);
-                            let tracks = append_page(held_tracks, dto.tracks, offset);
-                            let loaded = AlbumDetail { album: dto.album, tracks, tracks_total: dto.tracks_total };
+                            append_page_shared(&held_tracks, dto.tracks, offset);
+                            let loaded =
+                                AlbumDetail { album: dto.album, tracks: held_tracks, tracks_total: dto.tracks_total };
                             detail.set(Some((album_id, Rc::new(loaded))));
                         }
                     }
@@ -243,7 +239,7 @@ pub fn AlbumPage(props: &AlbumPageProps) -> Html {
 
     let album = &detail.album;
     let tracks = detail.tracks.clone();
-    let has_more = tracks.len() < detail.tracks_total;
+    let has_more = tracks.borrow().len() < detail.tracks_total;
     let load_next: Rc<dyn Fn()> = {
         let load_page = load_page.clone();
         let detail_handle = detail_handle.clone();
@@ -255,8 +251,8 @@ pub fn AlbumPage(props: &AlbumPageProps) -> Html {
             }
             let loaded_now = (*detail_handle).clone().filter(|(id, _)| id == &album_id);
             if let Some((_, current)) = loaded_now {
-                if current.tracks.len() < current.tracks_total {
-                    load_page(current.tracks.len());
+                if current.tracks.borrow().len() < current.tracks_total {
+                    load_page(current.tracks.borrow().len());
                 }
             }
         })
@@ -304,10 +300,10 @@ pub fn AlbumPage(props: &AlbumPageProps) -> Html {
         format_duration_secs(Some(album.duration_secs)),
     ]);
 
-    let tables = if spans_multiple_discs(&detail.tracks) {
+    let tables = if spans_multiple_discs(&detail.tracks.borrow()) {
         html! {
             <>
-                { for group_tracks_by_disc(&detail.tracks).into_iter().map(|group| {
+                { for group_tracks_by_disc(&detail.tracks.borrow()).into_iter().map(|group| {
                     let disc_label = match group.disc_no {
                         Some(disc) => translate.t("LABEL.MUSIC_BROWSE_DISC").replace("{disc}", &disc.to_string()),
                         None => translate.t("LABEL.MUSIC_BROWSE_DISC_UNKNOWN"),
@@ -316,7 +312,7 @@ pub fn AlbumPage(props: &AlbumPageProps) -> Html {
                         <div class="tp__music-tab__disc-group" key={format!("disc-{:?}", group.disc_no)}>
                             <h3 class="tp__music-tab__disc-title">{ disc_label }</h3>
                             <TrackTable
-                                tracks={Rc::new(group.tracks)}
+                                tracks={Rc::new(RefCell::new(group.tracks))}
                                 on_add_to_playlist={nav.on_add_to_playlist.clone()}
                                 on_open_album={Some(nav.on_open_album.clone())}
                                 on_open_artist={Some(nav.on_open_artist.clone())}
@@ -446,7 +442,7 @@ pub fn ArtistPage(props: &ArtistPageProps) -> Html {
                                 top_tracks_page_needs_restart(
                                     current.top_tracks_revision,
                                     dto.top_tracks_revision,
-                                    &current.top_tracks,
+                                    &current.top_tracks.borrow(),
                                     current.top_tracks_total,
                                     &dto.top_tracks,
                                     dto.top_tracks_total,
@@ -461,9 +457,9 @@ pub fn ArtistPage(props: &ArtistPageProps) -> Html {
                         if top_offset == 0 && albums_offset == 0 {
                             let loaded = ArtistDetail {
                                 artist: dto.artist,
-                                albums: Rc::new(dto.albums),
+                                albums: Rc::new(RefCell::new(dto.albums)),
                                 albums_total: dto.albums_total,
-                                top_tracks: Rc::new(dto.top_tracks),
+                                top_tracks: Rc::new(RefCell::new(dto.top_tracks)),
                                 top_tracks_total: dto.top_tracks_total,
                                 top_tracks_revision: dto.top_tracks_revision,
                             };
@@ -479,16 +475,12 @@ pub fn ArtistPage(props: &ArtistPageProps) -> Html {
                             // the top list from zero; the album
                             // page of the same answer appends as
                             // usual, independent of the ranking.
-                            // Release the held references first so
-                            // the appends reuse the buffers; no
-                            // await separates the sets, so the page
-                            // never renders unloaded. A restart
-                            // keeps the loaded page mounted with
-                            // its old tracks while offset zero
-                            // loads, instead of showing a skeleton.
-                            detail.set(None);
+                            // The shared cells append in place, so
+                            // the loaded page stays mounted while a
+                            // restart reloads from offset zero.
                             drop(current);
-                            let albums = append_page(held_albums, dto.albums, albums_offset);
+                            append_page_shared(&held_albums, dto.albums, albums_offset);
+                            let albums = held_albums;
                             let (top_tracks, top_tracks_total, top_tracks_revision) = if top_restart {
                                 top_restart_failed.set(false);
                                 let mounted = ArtistDetail {
@@ -515,17 +507,18 @@ pub fn ArtistPage(props: &ArtistPageProps) -> Html {
                                         .map(|track| (track.id.clone(), track.starred))
                                         .collect();
                                     reconcile_star_overrides_at(&on_star_overrides, fresh, restart_revision);
-                                    (Rc::new(first.top_tracks), first.top_tracks_total, first.top_tracks_revision)
+                                    (
+                                        Rc::new(RefCell::new(first.top_tracks)),
+                                        first.top_tracks_total,
+                                        first.top_tracks_revision,
+                                    )
                                 } else {
                                     top_restart_failed.set(true);
                                     (held_tracks, held_top_total, held_top_revision)
                                 }
                             } else if advance_top {
-                                (
-                                    append_page(held_tracks, dto.top_tracks, top_offset),
-                                    dto.top_tracks_total,
-                                    dto.top_tracks_revision,
-                                )
+                                append_page_shared(&held_tracks, dto.top_tracks, top_offset);
+                                (held_tracks, dto.top_tracks_total, dto.top_tracks_revision)
                             } else {
                                 (held_tracks, held_top_total, held_top_revision)
                             };
@@ -591,7 +584,7 @@ pub fn ArtistPage(props: &ArtistPageProps) -> Html {
                                 artist: current.artist.clone(),
                                 albums: current.albums.clone(),
                                 albums_total: current.albums_total,
-                                top_tracks: Rc::new(first.top_tracks),
+                                top_tracks: Rc::new(RefCell::new(first.top_tracks)),
                                 top_tracks_total: first.top_tracks_total,
                                 top_tracks_revision: first.top_tracks_revision,
                             };
@@ -641,8 +634,8 @@ pub fn ArtistPage(props: &ArtistPageProps) -> Html {
 
     let artist = &detail.artist;
     let top_tracks = detail.top_tracks.clone();
-    let has_more_tracks = top_tracks.len() < detail.top_tracks_total;
-    let has_more_albums = detail.albums.len() < detail.albums_total;
+    let has_more_tracks = top_tracks.borrow().len() < detail.top_tracks_total;
+    let has_more_albums = detail.albums.borrow().len() < detail.albums_total;
     let has_more = has_more_tracks || has_more_albums;
     let load_next: Rc<dyn Fn()> = {
         let load_page = load_page.clone();
@@ -657,9 +650,9 @@ pub fn ArtistPage(props: &ArtistPageProps) -> Html {
             let loaded_now = (*detail_handle).clone().filter(|(id, _)| id == &artist_id);
             if let Some((_, current)) = loaded_now {
                 if let Some((top_offset, albums_offset, advance_top)) = artist_next_page(
-                    current.top_tracks.len(),
+                    current.top_tracks.borrow().len(),
                     current.top_tracks_total,
-                    current.albums.len(),
+                    current.albums.borrow().len(),
                     current.albums_total,
                     *top_restart_failed,
                 ) {
@@ -707,7 +700,7 @@ pub fn ArtistPage(props: &ArtistPageProps) -> Html {
                     </div>
                 </div>
             </div>
-            if !detail.top_tracks.is_empty() {
+            if !detail.top_tracks.borrow().is_empty() {
                 <h2 class="tp__music-tab__shelf-title">{ translate.t("LABEL.MUSIC_BROWSE_TOP_TRACKS") }</h2>
                 <TrackTable
                     tracks={top_tracks.clone()}
@@ -729,10 +722,10 @@ pub fn ArtistPage(props: &ArtistPageProps) -> Html {
                     />
                 </div>
             }
-            if !detail.albums.is_empty() {
+            if !detail.albums.borrow().is_empty() {
                 <h2 class="tp__music-tab__shelf-title">{ translate.t("LABEL.MUSIC_BROWSE_ALBUMS") }</h2>
                 <div class="tp__music-tab__card-grid">
-                    { for detail.albums.iter().map(|album| html! {
+                    { for detail.albums.borrow().iter().map(|album| html! {
                         <AlbumCard
                             key={album.id.clone()}
                             album={album.clone()}
@@ -818,7 +811,7 @@ pub fn GenrePage(props: &GenrePageProps) -> Html {
                         let loaded = GenreDetail {
                             genre: dto.genre,
                             albums: dto.albums,
-                            songs: Rc::new(dto.songs),
+                            songs: Rc::new(RefCell::new(dto.songs)),
                             songs_total: dto.songs_total,
                         };
                         detail.set(Some((genre_name, Rc::new(loaded))));
@@ -853,7 +846,7 @@ pub fn GenrePage(props: &GenrePageProps) -> Html {
         .replace("{songs}", &genre.song_count.to_string())
         .replace("{albums}", &genre.album_count.to_string());
     let songs = detail.songs.clone();
-    let truncated = detail.songs.len() < detail.songs_total;
+    let truncated = detail.songs.borrow().len() < detail.songs_total;
     let play = {
         let engine = engine.clone();
         let genre_name = genre.name.clone();
@@ -892,11 +885,11 @@ pub fn GenrePage(props: &GenrePageProps) -> Html {
                     }) }
                 </div>
             }
-            if !detail.songs.is_empty() {
+            if !detail.songs.borrow().is_empty() {
                 <h2 class="tp__music-tab__shelf-title">{ translate.t("LABEL.MUSIC_BROWSE_SONGS") }</h2>
                 if truncated {
                     <p class="tp__music-tab__count-hint">
-                        { translate.t("LABEL.MUSIC_BROWSE_FIRST_SONGS").replace("{shown}", &detail.songs.len().to_string()).replace("{total}", &detail.songs_total.to_string()) }
+                        { translate.t("LABEL.MUSIC_BROWSE_FIRST_SONGS").replace("{shown}", &detail.songs.borrow().len().to_string()).replace("{total}", &detail.songs_total.to_string()) }
                     </p>
                 }
                 <TrackTable
@@ -908,7 +901,7 @@ pub fn GenrePage(props: &GenrePageProps) -> Html {
                     on_overrides={on_star_overrides.clone()}
                 />
             }
-            if detail.albums.is_empty() && detail.songs.is_empty() {
+            if detail.albums.is_empty() && detail.songs.borrow().is_empty() {
                 <NoContent icon="Music" text={translate.t("LABEL.MUSIC_BROWSE_GENRE_EMPTY")} />
             }
         </div>
@@ -946,6 +939,13 @@ pub fn PlaylistPage(props: &PlaylistPageProps) -> Html {
     let loading_more = use_state(|| false);
     let generation = use_mut_ref(SearchGuard::new);
     let username = services.auth.get_username();
+    // Live mirror of the detail state for async completions: a
+    // handle moved into a spawned task can read stale, the
+    // mirror always holds the detail of the latest render.
+    let detail_live = use_mut_ref(|| None::<(String, Rc<PlaylistDetail>)>);
+    *detail_live.borrow_mut() = (*detail).clone();
+    // One star owner for the track table, reconciled per page.
+    let (star_overrides, on_star_overrides, star_live) = use_star_overrides();
 
     // Loads one track page. Offset zero replaces the loaded
     // detail; later offsets append through the shared paging
@@ -953,22 +953,28 @@ pub fn PlaylistPage(props: &PlaylistPageProps) -> Html {
     let load_page: Rc<dyn Fn(usize)> = {
         let music = Rc::clone(&services.music);
         let detail = detail.clone();
+        let detail_live = detail_live.clone();
         let failed = failed.clone();
         let page_failed = page_failed.clone();
         let prefix_target = prefix_target.clone();
         let loading_more = loading_more.clone();
         let generation = generation.clone();
+        let star_live = star_live.clone();
+        let on_star_overrides = on_star_overrides.clone();
         let playlist_id = props.playlist_id.clone();
         Rc::new(move |offset: usize| {
             let gen = generation.borrow_mut().begin();
+            let fetch_revision = star_live.write_revision();
             loading_more.set(true);
             let music = music.clone();
             let detail = detail.clone();
+            let detail_live = detail_live.clone();
             let failed = failed.clone();
             let page_failed = page_failed.clone();
             let prefix_target = prefix_target.clone();
             let loading_more = loading_more.clone();
             let generation = generation.clone();
+            let on_star_overrides = on_star_overrides.clone();
             let playlist_id = playlist_id.clone();
             spawn_local(async move {
                 let result = music.get_playlist(&playlist_id, offset, LIBRARY_PAGE_LIMIT).await;
@@ -979,11 +985,14 @@ pub fn PlaylistPage(props: &PlaylistPageProps) -> Html {
                 match result {
                     Ok(Some(dto)) => {
                         page_failed.set(false);
+                        let fresh: Vec<(String, bool)> =
+                            dto.items.iter().map(|track| (track.id.clone(), track.starred)).collect();
+                        reconcile_star_overrides_at(&on_star_overrides, fresh, fetch_revision);
                         if offset == 0 {
                             prefix_target.set(None);
                             detail.set(Some((playlist_id, playlist_detail_of(dto))));
                         } else {
-                            let loaded_now = (*detail).clone().filter(|(id, _)| id == &playlist_id);
+                            let loaded_now = detail_live.borrow().clone().filter(|(id, _)| id == &playlist_id);
                             let held_revisions = loaded_now
                                 .as_ref()
                                 .map(|(_, current)| (current.playlist.revision, current.playlist.view_revision));
@@ -997,17 +1006,10 @@ pub fn PlaylistPage(props: &PlaylistPageProps) -> Html {
                                     let dto = owned(dto);
                                     let Some((_, current)) = loaded_now else { return };
                                     let held_items = current.items.clone();
-                                    // Release the held references
-                                    // first so the append reuses
-                                    // the buffer; no await
-                                    // separates the sets.
-                                    detail.set(None);
                                     drop(current);
-                                    let loaded = PlaylistDetail {
-                                        playlist: dto.playlist,
-                                        total: dto.total,
-                                        items: append_page(held_items, dto.items, offset),
-                                    };
+                                    append_page_shared(&held_items, dto.items, offset);
+                                    let loaded =
+                                        PlaylistDetail { playlist: dto.playlist, total: dto.total, items: held_items };
                                     detail.set(Some((playlist_id, Rc::new(loaded))));
                                 }
                                 PlaylistPageAction::Restart => {
@@ -1056,9 +1058,12 @@ pub fn PlaylistPage(props: &PlaylistPageProps) -> Html {
         let prefix_target = prefix_target.clone();
         let loading_more = loading_more.clone();
         let generation = generation.clone();
+        let star_live = star_live.clone();
+        let on_star_overrides = on_star_overrides.clone();
         let playlist_id = props.playlist_id.clone();
         Rc::new(move |count: usize| {
             let gen = generation.borrow_mut().begin();
+            let fetch_revision = star_live.write_revision();
             loading_more.set(true);
             page_failed.set(false);
             prefix_target.set(Some(count));
@@ -1068,6 +1073,7 @@ pub fn PlaylistPage(props: &PlaylistPageProps) -> Html {
             let prefix_target = prefix_target.clone();
             let loading_more = loading_more.clone();
             let generation = generation.clone();
+            let on_star_overrides = on_star_overrides.clone();
             let playlist_id = playlist_id.clone();
             spawn_local(async move {
                 let mut items: Vec<MusicTrackDto> = Vec::new();
@@ -1116,7 +1122,10 @@ pub fn PlaylistPage(props: &PlaylistPageProps) -> Html {
                 loading_more.set(false);
                 if let Some(playlist) = header {
                     prefix_target.set(None);
-                    let loaded = PlaylistDetail { playlist, total, items: Rc::new(items) };
+                    let fresh: Vec<(String, bool)> =
+                        items.iter().map(|track| (track.id.clone(), track.starred)).collect();
+                    reconcile_star_overrides_at(&on_star_overrides, fresh, fetch_revision);
+                    let loaded = PlaylistDetail { playlist, total, items: Rc::new(RefCell::new(items)) };
                     detail.set(Some((playlist_id, Rc::new(loaded))));
                 }
             });
@@ -1158,7 +1167,7 @@ pub fn PlaylistPage(props: &PlaylistPageProps) -> Html {
     let playlist = &loaded.playlist;
     let is_owner = playlist.owner == username;
     let tracks = loaded.items.clone();
-    let has_more = tracks.len() < loaded.total;
+    let has_more = tracks.borrow().len() < loaded.total;
     let load_next: Rc<dyn Fn()> = {
         let load_page = load_page.clone();
         let detail = detail.clone();
@@ -1173,8 +1182,8 @@ pub fn PlaylistPage(props: &PlaylistPageProps) -> Html {
             }
             let loaded_now = (*detail).clone().filter(|(id, _)| id == &playlist_id);
             if let Some((_, current)) = loaded_now {
-                if current.items.len() < current.total {
-                    load_page(current.items.len());
+                if current.items.borrow().len() < current.total {
+                    load_page(current.items.borrow().len());
                 }
             }
         })
@@ -1199,9 +1208,10 @@ pub fn PlaylistPage(props: &PlaylistPageProps) -> Html {
     // stays, minus the removed row when one went.
     let apply_header: Rc<dyn Fn(MusicPlaylistDto, Option<usize>)> = {
         let detail = detail.clone();
+        let detail_live = detail_live.clone();
         let playlist_id = playlist.id.clone();
         Rc::new(move |header: MusicPlaylistDto, remove_position: Option<usize>| {
-            if let Some((id, current)) = (*detail).clone().filter(|(id, _)| id == &playlist_id) {
+            if let Some((id, current)) = detail_live.borrow().clone().filter(|(id, _)| id == &playlist_id) {
                 if !playlist_header_applies(current.playlist.revision, header.revision) {
                     // A delayed answer older than the held
                     // header leaves the newer header alone.
@@ -1209,18 +1219,13 @@ pub fn PlaylistPage(props: &PlaylistPageProps) -> Html {
                 }
                 let held_items = current.items.clone();
                 drop(current);
-                let items = match remove_position {
-                    Some(position) if position < held_items.len() => {
-                        // Release the state reference first so
-                        // the removal reuses the buffer.
-                        detail.set(None);
-                        let mut items = held_items;
-                        Rc::make_mut(&mut items).remove(position);
-                        items
+                if let Some(position) = remove_position {
+                    if position < held_items.borrow().len() {
+                        held_items.borrow_mut().remove(position);
                     }
-                    _ => held_items,
-                };
-                let total = usize::try_from(header.song_count).unwrap_or(items.len());
+                }
+                let items = held_items;
+                let total = usize::try_from(header.song_count).unwrap_or(items.borrow().len());
                 let loaded = PlaylistDetail { playlist: header, total, items };
                 detail.set(Some((id, Rc::new(loaded))));
             }
@@ -1246,12 +1251,17 @@ pub fn PlaylistPage(props: &PlaylistPageProps) -> Html {
         let retire_page_reads = retire_page_reads.clone();
         let reload_prefix = reload_prefix.clone();
         let renaming = renaming.clone();
-        let detail = detail.clone();
+        let busy = busy.clone();
+        let detail_live = detail_live.clone();
         let playlist_id = playlist.id.clone();
         let revision = playlist.revision;
         let view_revision = playlist.view_revision;
-        let loaded_count = loaded.items.len();
+        let loaded_count = loaded.items.borrow().len();
         Callback::from(move |name: String| {
+            if *busy {
+                return;
+            }
+            busy.set(true);
             renaming.set(false);
             retire_page_reads();
             let service = service.clone();
@@ -1259,7 +1269,8 @@ pub fn PlaylistPage(props: &PlaylistPageProps) -> Html {
             let translate = translate.clone();
             let apply_header = apply_header.clone();
             let reload_prefix = reload_prefix.clone();
-            let detail = detail.clone();
+            let busy = busy.clone();
+            let detail_live = detail_live.clone();
             let playlist_id = playlist_id.clone();
             spawn_local(async move {
                 let body = MusicPlaylistOpsRequestDto {
@@ -1269,14 +1280,17 @@ pub fn PlaylistPage(props: &PlaylistPageProps) -> Html {
                 };
                 match service.post_playlist_ops(&playlist_id, &body).await {
                     Ok(Some(header)) => {
-                        // Compare against the detail held now, not
-                        // at submit time: a page read that landed
-                        // meanwhile may hold a newer revision, and
-                        // this delayed answer must not replace it.
-                        let held_now = (*detail).clone().filter(|(id, _)| id == &playlist_id);
-                        let accepted = held_now
-                            .as_ref()
-                            .is_none_or(|(_, held)| playlist_header_applies(held.playlist.revision, header.revision));
+                        // Compare against the live detail, not at
+                        // submit time: a page read that landed
+                        // meanwhile moved the revision, and this
+                        // delayed answer reloads instead of
+                        // replacing the newer held rows.
+                        let held_now = detail_live.borrow().clone().filter(|(id, _)| id == &playlist_id);
+                        let live_revision = held_now.as_ref().map(|(_, held)| held.playlist.revision);
+                        let accepted = playlist_edit_still_current(live_revision, revision)
+                            && held_now.as_ref().is_none_or(|(_, held)| {
+                                playlist_header_applies(held.playlist.revision, header.revision)
+                            });
                         if accepted {
                             toastr.success(translate.t("LABEL.MUSIC_BROWSE_PLAYLIST_RENAMED"));
                             // The rows stay only when they match
@@ -1292,6 +1306,12 @@ pub fn PlaylistPage(props: &PlaylistPageProps) -> Html {
                             } else {
                                 reload_prefix(loaded_count);
                             }
+                        } else {
+                            // The rename landed on the server but
+                            // the held detail moved: reload so the
+                            // new name and rows come from one read.
+                            toastr.success(translate.t("LABEL.MUSIC_BROWSE_PLAYLIST_RENAMED"));
+                            reload_prefix(loaded_count);
                         }
                     }
                     Err(crate::error::Error::Conflict(_)) => {
@@ -1300,6 +1320,7 @@ pub fn PlaylistPage(props: &PlaylistPageProps) -> Html {
                     }
                     _ => toastr.error(translate.t("LABEL.MUSIC_BROWSE_PLAYLIST_FAILED")),
                 }
+                busy.set(false);
             });
         })
     };
@@ -1312,12 +1333,12 @@ pub fn PlaylistPage(props: &PlaylistPageProps) -> Html {
         let retire_page_reads = retire_page_reads.clone();
         let reload_prefix = reload_prefix.clone();
         let busy = busy.clone();
-        let detail = detail.clone();
+        let detail_live = detail_live.clone();
         let playlist_id = playlist.id.clone();
         let next_public = !playlist.public;
         let revision = playlist.revision;
         let view_revision = playlist.view_revision;
-        let loaded_count = loaded.items.len();
+        let loaded_count = loaded.items.borrow().len();
         Callback::from(move |_: String| {
             if *busy {
                 return;
@@ -1330,7 +1351,7 @@ pub fn PlaylistPage(props: &PlaylistPageProps) -> Html {
             let apply_header = apply_header.clone();
             let reload_prefix = reload_prefix.clone();
             let busy = busy.clone();
-            let detail = detail.clone();
+            let detail_live = detail_live.clone();
             let playlist_id = playlist_id.clone();
             spawn_local(async move {
                 let body = MusicPlaylistOpsRequestDto {
@@ -1340,10 +1361,12 @@ pub fn PlaylistPage(props: &PlaylistPageProps) -> Html {
                 };
                 match service.post_playlist_ops(&playlist_id, &body).await {
                     Ok(Some(header)) => {
-                        let held_now = (*detail).clone().filter(|(id, _)| id == &playlist_id);
-                        let accepted = held_now
-                            .as_ref()
-                            .is_none_or(|(_, held)| playlist_header_applies(held.playlist.revision, header.revision));
+                        let held_now = detail_live.borrow().clone().filter(|(id, _)| id == &playlist_id);
+                        let live_revision = held_now.as_ref().map(|(_, held)| held.playlist.revision);
+                        let accepted = playlist_edit_still_current(live_revision, revision)
+                            && held_now.as_ref().is_none_or(|(_, held)| {
+                                playlist_header_applies(held.playlist.revision, header.revision)
+                            });
                         if accepted {
                             toastr.success(translate.t(if next_public {
                                 "LABEL.MUSIC_BROWSE_PLAYLIST_PUBLIC"
@@ -1358,6 +1381,16 @@ pub fn PlaylistPage(props: &PlaylistPageProps) -> Html {
                             } else {
                                 reload_prefix(loaded_count);
                             }
+                        } else {
+                            // The change landed on the server but
+                            // the held detail moved: reload so the
+                            // header and rows come from one read.
+                            toastr.success(translate.t(if next_public {
+                                "LABEL.MUSIC_BROWSE_PLAYLIST_PUBLIC"
+                            } else {
+                                "LABEL.MUSIC_BROWSE_PLAYLIST_PRIVATE"
+                            }));
+                            reload_prefix(loaded_count);
                         }
                     }
                     Err(crate::error::Error::Conflict(_)) => {
@@ -1421,10 +1454,11 @@ pub fn PlaylistPage(props: &PlaylistPageProps) -> Html {
         let retire_page_reads = retire_page_reads.clone();
         let reload_prefix = reload_prefix.clone();
         let busy = busy.clone();
+        let detail_live = detail_live.clone();
         let playlist_id = playlist.id.clone();
         let revision = playlist.revision;
         let view_revision = playlist.view_revision;
-        let loaded_count = loaded.items.len();
+        let loaded_count = loaded.items.borrow().len();
         Some(Callback::from(move |(_track, position): (MusicTrackDto, usize)| {
             if *busy {
                 return;
@@ -1437,6 +1471,7 @@ pub fn PlaylistPage(props: &PlaylistPageProps) -> Html {
             let apply_header = apply_header.clone();
             let reload_prefix = reload_prefix.clone();
             let busy = busy.clone();
+            let detail_live = detail_live.clone();
             let playlist_id = playlist_id.clone();
             spawn_local(async move {
                 // The row index is the visible position in the
@@ -1451,14 +1486,24 @@ pub fn PlaylistPage(props: &PlaylistPageProps) -> Html {
                 };
                 match service.post_playlist_ops(&playlist_id, &body).await {
                     Ok(Some(header)) => {
-                        // The local rows already match the answer:
-                        // the removed row leaves and the header
-                        // carries the new revisions, so the next
-                        // page loads at the shortened length with
-                        // no prefix reload. Only a conflict
-                        // reloads the prefix.
+                        // The local rows already match the answer
+                        // while the live detail is still the
+                        // submitted revision: the removed row
+                        // leaves and the header carries the new
+                        // revisions, so the next page loads at the
+                        // shortened length with no prefix reload.
+                        // A moved live revision reloads instead.
+                        let live_revision = detail_live
+                            .borrow()
+                            .clone()
+                            .filter(|(id, _)| id == &playlist_id)
+                            .map(|(_, held)| held.playlist.revision);
                         toastr.success(translate.t("LABEL.MUSIC_BROWSE_REMOVED_FROM_PLAYLIST"));
-                        apply_header(header, Some(position));
+                        if playlist_edit_still_current(live_revision, revision) {
+                            apply_header(header, Some(position));
+                        } else {
+                            reload_prefix(loaded_count);
+                        }
                     }
                     Err(crate::error::Error::Conflict(_)) => {
                         toastr.error(translate.t("LABEL.MUSIC_BROWSE_PLAYLIST_FAILED"));
@@ -1475,7 +1520,12 @@ pub fn PlaylistPage(props: &PlaylistPageProps) -> Html {
 
     let open_rename = {
         let renaming = renaming.clone();
-        Callback::from(move |_: String| renaming.set(true))
+        let busy = busy.clone();
+        Callback::from(move |_: String| {
+            if !*busy {
+                renaming.set(true);
+            }
+        })
     };
     let close_rename = {
         let renaming = renaming.clone();
@@ -1484,7 +1534,12 @@ pub fn PlaylistPage(props: &PlaylistPageProps) -> Html {
 
     let open_reimport = {
         let reimporting = reimporting.clone();
-        Callback::from(move |_: String| reimporting.set(true))
+        let busy = busy.clone();
+        Callback::from(move |_: String| {
+            if !*busy {
+                reimporting.set(true);
+            }
+        })
     };
     let close_reimport = {
         let reimporting = reimporting.clone();
@@ -1550,13 +1605,13 @@ pub fn PlaylistPage(props: &PlaylistPageProps) -> Html {
             PlaylistRetry::LoadNextPage => {
                 let loaded_now = (*detail).clone().filter(|(id, _)| id == &playlist_id);
                 if let Some((_, current)) = loaded_now {
-                    load_page(current.items.len());
+                    load_page(current.items.borrow().len());
                 }
             }
         })
     };
 
-    let mosaic_covers = mosaic_cover_urls(&loaded.items, 4);
+    let mosaic_covers = mosaic_cover_urls(&loaded.items.borrow(), 4);
     let mosaic = if mosaic_covers.is_empty() {
         html! { <CoverImage cover_url={None} size={COVER_SIZE_CARD} class="tp__music-tab__hero-cover" /> }
     } else {
@@ -1581,9 +1636,9 @@ pub fn PlaylistPage(props: &PlaylistPageProps) -> Html {
                         <TextButton name="playlist-shuffle" icon="Shuffle" class="secondary" title={translate.t("LABEL.MUSIC_SHUFFLE")} onclick={shuffle} />
                         if is_owner {
                             if playlist.source_url.as_ref().is_some_and(|url| !url.is_empty()) {
-                                <TextButton name="playlist-reimport" icon="Refresh" class="secondary" title={translate.t("LABEL.MUSIC_IMPORT_REIMPORT")} onclick={open_reimport} />
+                                <TextButton name="playlist-reimport" icon="Refresh" class="secondary" title={translate.t("LABEL.MUSIC_IMPORT_REIMPORT")} disabled={*busy} onclick={open_reimport} />
                             }
-                            <TextButton name="playlist-rename" icon="Edit" class="secondary" title={translate.t("LABEL.MUSIC_BROWSE_RENAME_PLAYLIST")} onclick={open_rename} />
+                            <TextButton name="playlist-rename" icon="Edit" class="secondary" title={translate.t("LABEL.MUSIC_BROWSE_RENAME_PLAYLIST")} disabled={*busy} onclick={open_rename} />
                             <TextButton
                                 name="playlist-public"
                                 icon={if playlist.public { "Lock" } else { "Globe" }}
@@ -1597,7 +1652,7 @@ pub fn PlaylistPage(props: &PlaylistPageProps) -> Html {
                     </div>
                 </div>
             </div>
-            if loaded.items.is_empty() {
+            if loaded.items.borrow().is_empty() {
                 <NoContent icon="Playlist" text={translate.t("LABEL.MUSIC_BROWSE_PLAYLIST_EMPTY")} hint={translate.t("LABEL.MUSIC_BROWSE_PLAYLIST_EMPTY_HINT")} />
             } else {
                 <TrackTable
@@ -1606,6 +1661,8 @@ pub fn PlaylistPage(props: &PlaylistPageProps) -> Html {
                     on_open_album={Some(nav.on_open_album.clone())}
                     on_open_artist={Some(nav.on_open_artist.clone())}
                     on_remove={on_remove}
+                    overrides={star_overrides.clone()}
+                    on_overrides={on_star_overrides.clone()}
                 />
                 if has_more {
                     <InfiniteScrollTrigger on_reached={on_reached.clone()} />

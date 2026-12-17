@@ -13,7 +13,7 @@ use crate::{
     services::STAR_KIND_TRACK,
 };
 use shared::model::{MusicTrackDto, SortOrder};
-use std::rc::Rc;
+use std::{cell::RefCell, rc::Rc};
 use yew::prelude::*;
 
 define_table_columns! {
@@ -63,7 +63,7 @@ pub const TITLE_COLUMN_INDEX: usize = TrackColumn::Title as usize;
 struct TrackTableWiring {
     columns: Rc<Vec<TableColumn>>,
     rows: Rc<Vec<Rc<TrackRow>>>,
-    play_tracks: Rc<Vec<MusicTrackDto>>,
+    play_tracks: Rc<RefCell<Vec<MusicTrackDto>>>,
     engine: Rc<MusicPlayerEngine>,
     on_add_to_playlist: Callback<MusicTrackDto>,
     on_open_album: Option<Callback<(String, String)>>,
@@ -198,7 +198,7 @@ fn build_track_definition(wiring: TrackTableWiring) -> Rc<TableDefinition<TrackR
 struct TrackTableContext {
     wiring: TrackTableWiring,
     engine: Rc<MusicPlayerEngine>,
-    play_tracks: Rc<Vec<MusicTrackDto>>,
+    play_tracks: Rc<RefCell<Vec<MusicTrackDto>>>,
     first_number: usize,
     on_play_from_offset: Option<Callback<usize>>,
 }
@@ -215,7 +215,7 @@ impl TrackTableContext {
         let engine = self.engine.clone();
         let play_tracks = self.play_tracks.clone();
         Callback::from(move |row: Rc<TrackRow>| {
-            engine.play_now((*play_tracks).clone(), row.index);
+            engine.play_now(play_tracks.borrow().clone(), row.index);
         })
     }
 
@@ -256,7 +256,8 @@ fn use_track_table_context(props: &TrackTableProps) -> TrackTableContext {
     {
         let on_overrides = on_overrides.clone();
         let shared = props.overrides.is_some();
-        let fresh: Vec<(String, bool)> = props.tracks.iter().map(|track| (track.id.clone(), track.starred)).collect();
+        let fresh: Vec<(String, bool)> =
+            props.tracks.borrow().iter().map(|track| (track.id.clone(), track.starred)).collect();
         use_effect_with((fresh, shared), move |(fresh, shared)| {
             if !*shared {
                 reconcile_star_overrides(&on_overrides, fresh.clone());
@@ -265,7 +266,7 @@ fn use_track_table_context(props: &TrackTableProps) -> TrackTableContext {
         });
     }
     let rows = use_memo((props.tracks.clone(), props.first_number), |(tracks, first_number)| {
-        track_rows(tracks, *first_number)
+        track_rows(&tracks.borrow(), *first_number)
     });
     TrackTableContext {
         wiring: TrackTableWiring {
@@ -294,7 +295,7 @@ fn use_track_table_context(props: &TrackTableProps) -> TrackTableContext {
 /// the row context menu, and the star column toggles optimistically.
 #[derive(Properties, PartialEq)]
 pub struct TrackTableProps {
-    pub tracks: Rc<Vec<MusicTrackDto>>,
+    pub tracks: Rc<RefCell<Vec<MusicTrackDto>>>,
     /// Shown number of the first row (one-based).
     #[prop_or(1)]
     pub first_number: usize,
@@ -336,7 +337,7 @@ pub fn TrackTable(props: &TrackTableProps) -> Html {
 /// shown list is one server page; double-click plays this page.
 #[derive(Properties, PartialEq)]
 pub struct TrackPagedTableProps {
-    pub tracks: Rc<Vec<MusicTrackDto>>,
+    pub tracks: Rc<RefCell<Vec<MusicTrackDto>>>,
     #[prop_or(1)]
     pub first_number: usize,
     pub total_items: u64,

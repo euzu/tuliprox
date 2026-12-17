@@ -33,6 +33,13 @@ pub fn should_autoscroll(last_user_scroll_ms: Option<i64>, now_ms: i64) -> bool 
     }
 }
 
+/// Whether a scroll landing on the programmatic target belongs
+/// to the auto-scroll itself, not to the user. Programmatic
+/// scrolls must not start the manual-scroll suppression window.
+pub fn is_programmatic_scroll(programmatic_top: Option<i32>, scroll_top: i32) -> bool {
+    programmatic_top == Some(scroll_top)
+}
+
 /// The seek target in seconds for a clicked synced line, floored
 /// at zero. Plain lines cannot seek.
 pub fn lyric_seek_secs(start_ms: Option<i64>, offset_ms: i64) -> Option<f64> {
@@ -82,6 +89,13 @@ mod tests {
         assert!(!should_autoscroll(Some(10_000), 13_999), "3999 ms after scrolling still suppresses");
         assert!(should_autoscroll(Some(10_000), 14_000), "4000 ms after scrolling resumes");
         assert!(should_autoscroll(Some(10_000), 99_000));
+    }
+
+    #[test]
+    fn only_a_scroll_landing_on_the_programmatic_target_counts_as_programmatic() {
+        assert!(is_programmatic_scroll(Some(120), 120), "the self-triggered scroll lands on the set target");
+        assert!(!is_programmatic_scroll(Some(120), 121), "a different position is a user scroll");
+        assert!(!is_programmatic_scroll(None, 120), "no pending programmatic scroll means a user scroll");
     }
 
     #[test]

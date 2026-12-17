@@ -57,7 +57,10 @@ async fn fetch_own_playlists(service: &crate::services::MusicService, username: 
         }
     }
 }
-use std::{cell::Cell, rc::Rc};
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
+};
 use yew::{platform::spawn_local, prelude::*};
 
 /// One optimistic star write: the item, its server state, and the
@@ -271,7 +274,7 @@ pub fn MusicStarButton(props: &MusicStarButtonProps) -> Html {
 #[derive(Properties, PartialEq)]
 pub struct TrackMenuButtonProps {
     pub track: MusicTrackDto,
-    pub play_tracks: Rc<Vec<MusicTrackDto>>,
+    pub play_tracks: Rc<RefCell<Vec<MusicTrackDto>>>,
     pub play_index: usize,
     pub on_add_to_playlist: Callback<MusicTrackDto>,
     #[prop_or_default]
@@ -350,7 +353,7 @@ pub fn TrackMenuButton(props: &TrackMenuButtonProps) -> Html {
             let track = track.clone();
             match selection_first(&selection) {
                 Some("play") => {
-                    engine.play_now((*play_tracks).clone(), play_index);
+                    engine.play_now(play_tracks.borrow().clone(), play_index);
                 }
                 Some("play_next") => {
                     engine.play_next(track);

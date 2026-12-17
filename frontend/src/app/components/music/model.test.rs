@@ -654,18 +654,13 @@ fn one_shared_star_map_blocks_and_shows_both_surfaces() {
 
 #[test]
 fn first_page_replaces_rows_and_window_instead_of_appending() {
-    let existing = Rc::new(vec!["old-1".to_string(), "old-2".to_string()]);
-    let page = vec!["new-1".to_string()];
-    assert_eq!(
-        append_page(existing.clone(), page.clone(), 0).as_slice(),
-        page.as_slice(),
-        "offset zero builds rows from the page alone"
-    );
-    assert_eq!(
-        append_page(existing, page, 2).as_slice(),
-        ["old-1", "old-2", "new-1"],
-        "later offsets append to the loaded rows"
-    );
+    use std::cell::RefCell;
+    let existing = Rc::new(RefCell::new(vec!["old-1".to_string(), "old-2".to_string()]));
+    append_page_shared(&existing, vec!["new-1".to_string()], 0);
+    assert_eq!(existing.borrow().as_slice(), ["new-1"], "offset zero builds rows from the page alone");
+    append_page_shared(&existing, vec!["old-1".to_string(), "old-2".to_string()], 0);
+    append_page_shared(&existing, vec!["new-1".to_string()], 2);
+    assert_eq!(existing.borrow().as_slice(), ["old-1", "old-2", "new-1"], "later offsets append to the loaded rows");
 
     let mut window = PageWindow::new();
     assert!(window.append(2, 10));
@@ -818,17 +813,26 @@ fn refreshed_playlist_list_gives_the_retry_the_new_revision() {
 }
 
 #[test]
-fn append_page_replaces_at_zero_and_appends_in_place_after() {
-    let existing = Rc::new(vec!["old-1".to_string(), "old-2".to_string()]);
-    let replaced = append_page(existing.clone(), vec!["new-1".to_string()], 0);
-    assert_eq!((*replaced).as_slice(), ["new-1"], "offset zero builds rows from the page alone");
-    let appended = append_page(existing.clone(), vec!["new-1".to_string()], 2);
-    assert_eq!(appended.as_slice(), ["old-1", "old-2", "new-1"], "later offsets append the page to the loaded rows");
-    let held = Rc::new(vec!["a".to_string(), "b".to_string()]);
-    let allocation = Rc::as_ptr(&held);
-    let grown = append_page(held, vec!["c".to_string()], 2);
-    assert_eq!(Rc::as_ptr(&grown), allocation, "a sole owner appends into the same buffer without recloning rows");
-    assert_eq!(grown.as_slice(), ["a", "b", "c"]);
+fn append_page_shared_appends_in_place_for_every_holder() {
+    use std::cell::RefCell;
+    let mut initial = Vec::with_capacity(8);
+    initial.push("a".to_string());
+    initial.push("b".to_string());
+    let held = Rc::new(RefCell::new(initial));
+    let mirror = held.clone();
+    let buffer = held.borrow().as_ptr();
+    append_page_shared(&held, vec!["c".to_string()], 2);
+    assert_eq!(mirror.borrow().as_slice(), ["a", "b", "c"], "a second holder sees the appended page");
+    assert_eq!(held.borrow().as_ptr(), buffer, "appending reuses the same buffer");
+    append_page_shared(&held, vec!["z".to_string()], 0);
+    assert_eq!(mirror.borrow().as_slice(), ["z"], "offset zero replaces the shared rows");
+}
+
+#[test]
+fn a_playlist_edit_applies_only_while_the_live_revision_is_the_submitted_one() {
+    assert!(playlist_edit_still_current(Some(7), 7), "unchanged revision applies");
+    assert!(!playlist_edit_still_current(Some(8), 7), "a newer live revision means a page or edit landed meanwhile");
+    assert!(!playlist_edit_still_current(None, 7), "a missing live detail never applies");
 }
 
 #[test]

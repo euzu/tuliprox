@@ -53,6 +53,24 @@ pub fn visible_range(
     (start, end.max(start))
 }
 
+/// The anchor to record for one scroll position: the window
+/// offset, the key of the row under the scroll top, and that
+/// row's pixel offset inside the viewport. Recording runs on
+/// scroll changes only, so a window slide that prepends rows
+/// never re-reads the anchor at the stale pixel position.
+pub fn anchor_at(
+    rows: &[QueuedTrack],
+    scroll_top: f64,
+    row_pitch: f64,
+    queue_offset: usize,
+) -> (usize, Option<String>, f64) {
+    if rows.is_empty() || !row_pitch.is_finite() || row_pitch <= 0.0 {
+        return (queue_offset, None, 0.0);
+    }
+    let first = ((scroll_top / row_pitch).floor() as usize).min(rows.len() - 1);
+    (queue_offset, rows.get(first).map(queued_row_key), (scroll_top - first as f64 * row_pitch).max(0.0))
+}
+
 /// The stable key of one queue row: its server entry id, or
 /// its temporary local key until the creating edit lands.
 fn queued_row_key(row: &QueuedTrack) -> String {
@@ -149,21 +167,18 @@ pub fn QueueList(props: &QueueListProps) -> Html {
         });
     }
     {
+        // Record on scroll changes only. A window slide changes
+        // the row count without moving the scroll top, and
+        // re-reading the anchor then would name the wrong row
+        // at the stale pixel position.
         let anchor = anchor.clone();
         let rows_now = props.rows.clone();
         let scroll_top_handle = scroll_top.clone();
         let row_pitch_handle = row_pitch.clone();
         let recorded_offset = props.queue_offset;
-        use_effect_with((visible_start, len), move |_| {
-            let pitch = *row_pitch_handle;
+        use_effect_with(*scroll_top, move |_| {
             let top = *scroll_top_handle;
-            let (key, pixel_offset) = if len == 0 || !pitch.is_finite() || pitch <= 0.0 {
-                (None, 0.0)
-            } else {
-                let first = ((top / pitch).floor() as usize).min(len - 1);
-                (rows_now.get(first).map(queued_row_key), (top - first as f64 * pitch).max(0.0))
-            };
-            *anchor.borrow_mut() = (recorded_offset, key, pixel_offset);
+            *anchor.borrow_mut() = anchor_at(&rows_now, top, *row_pitch_handle, recorded_offset);
             || ()
         });
     }
@@ -261,7 +276,12 @@ pub fn QueueList(props: &QueueListProps) -> Html {
                     let on_drag_start = {
                         let drag_index = drag_index.clone();
                         Callback::from(move |event: DragEvent| {
-                            event.prevent_default();
+                            // No prevent_default here: cancelling
+                            // dragstart aborts the whole drag. The
+                            // row index rides along as drag data.
+                            if let Some(transfer) = event.data_transfer() {
+                                let _ = transfer.set_data("text/plain", &index.to_string());
+                            }
                             drag_index.set(Some(index));
                         })
                     };
@@ -361,6 +381,41 @@ mod tests {
         assert_eq!(visible_range(0.0, 400.0, 0.0, 7, 5), (0, 7), "an unknown pitch renders everything");
         assert_eq!(visible_range(-50.0, 400.0, 40.0, 100, 5), (0, 15), "a negative scroll reads as the top");
         assert_eq!(visible_range(f64::NAN, 400.0, 40.0, 100, 5), (0, 15));
+    }
+
+    #[test]
+    fn anchor_at_names_the_row_under_the_scroll_top() {
+        let rows: Vec<QueuedTrack> = (1..=5)
+            .map(|entry_id| QueuedTrack {
+                entry_id,
+                local_key: 0,
+                track: shared::model::MusicTrackDto {
+                    id: format!("t{entry_id}"),
+                    title: "T".to_string(),
+                    artist: None,
+                    album: None,
+                    album_id: None,
+                    artist_id: None,
+                    duration_secs: None,
+                    track_no: None,
+                    disc_no: None,
+                    year: None,
+                    genre: None,
+                    starred: false,
+                    rating: 0,
+                    play_count: 0,
+                    cover_id: None,
+                    suffix: None,
+                    content_type: None,
+                    bitrate: None,
+                    cover_url: None,
+                },
+            })
+            .collect();
+        assert_eq!(anchor_at(&rows, 85.0, 40.0, 10), (10, Some("e3".to_string()), 5.0));
+        assert_eq!(anchor_at(&rows, 0.0, 40.0, 0), (0, Some("e1".to_string()), 0.0));
+        assert_eq!(anchor_at(&rows, 85.0, 0.0, 10), (10, None, 0.0), "an unknown pitch records no anchor row");
+        assert_eq!(anchor_at(&[], 85.0, 40.0, 3), (3, None, 0.0), "an empty window records no anchor row");
     }
 
     #[test]

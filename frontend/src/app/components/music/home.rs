@@ -10,7 +10,7 @@ use crate::{
     i18n::use_translation,
 };
 use shared::model::MusicHomeDto;
-use std::rc::Rc;
+use std::{cell::RefCell, rc::Rc};
 use yew::{platform::spawn_local, prelude::*};
 
 /// The music home page: the ranked shelves of one home call.
@@ -111,8 +111,8 @@ pub fn HomePage(props: &HomePageProps) -> Html {
         };
     }
 
-    let quick_picks = Rc::new(home.quick_picks.clone());
-    let forgotten = Rc::new(home.forgotten_favourites.clone());
+    let quick_picks = Rc::new(RefCell::new(home.quick_picks.clone()));
+    let forgotten = Rc::new(RefCell::new(home.forgotten_favourites.clone()));
     let listen_again = Rc::new(home.listen_again.clone());
     let recently_added = Rc::new(home.recently_added.clone());
 
@@ -121,7 +121,7 @@ pub fn HomePage(props: &HomePageProps) -> Html {
             if !home_has_history(&home) {
                 <p class="tp__music-tab__hint">{ translate.t("LABEL.MUSIC_BROWSE_NO_HISTORY") }</p>
             }
-            if !quick_picks.is_empty() {
+            if !quick_picks.borrow().is_empty() {
                 <section class="tp__music-tab__shelf">
                     <ShelfHeading title={translate.t("LABEL.MUSIC_QUICK_PICKS")} />
                     <TrackGrid
@@ -167,7 +167,7 @@ pub fn HomePage(props: &HomePageProps) -> Html {
                     </div>
                 </section>
             }
-            if !forgotten.is_empty() {
+            if !forgotten.borrow().is_empty() {
                 <section class="tp__music-tab__shelf">
                     <ShelfHeading title={translate.t("LABEL.MUSIC_FORGOTTEN_FAVOURITES")} />
                     <TrackGrid
