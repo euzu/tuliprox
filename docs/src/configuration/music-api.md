@@ -910,7 +910,8 @@ disconnect leaves the provider off in this process: the in-memory state is alrea
 it stays off unless a credential is installed again.
 Retrying the request runs a new clear: it also removes a credential that was installed after the failed one,
 and a credential change that lands between that clear and its flush can still supersede it.
-A failed replacement of a ListenBrainz token keeps the new token active in memory instead: the token passed validation and stays stored in this process, so new scrobbles
+A failed replacement of a ListenBrainz token keeps the new token active in memory instead: the token passed
+validation and stays stored in this process, so new scrobbles
 can forward to it while ListenBrainz forwarding is enabled, and the error is no confirmation that forwarding
 stopped. When the account is removed and re-added under the same music id between the change and the flush, the
 answer is HTTP 409 instead: the flush of the successor entry is never acknowledged as the changed entry, the
