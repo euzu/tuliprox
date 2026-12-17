@@ -1309,6 +1309,11 @@ pub struct NowPlayingEntry {
     pub username: String,
     pub track_id: String,
     pub client: String,
+    /// Trusted report origin: a Web adapter report carries true,
+    /// a REST report false. Rows replace only within one origin,
+    /// so a REST client named like the Web player never replaces
+    /// the browser row. The client name stays for display.
+    pub from_web: bool,
     pub player_id: i64,
     pub started_ms: i64,
     /// Moment after which this entry counts as expired and the next
@@ -2926,8 +2931,9 @@ impl SubsonicUserState {
     }
 
     /// Prunes the expired now playing entries, replaces the entry of
-    /// the same key and client, then appends the new one. This keeps
-    /// the list bounded when clients use unique names forever.
+    /// the same key, origin and client, then appends the new one.
+    /// This keeps the list bounded when clients use unique names
+    /// forever.
     pub fn set_now_playing(&self, entry: NowPlayingEntry) -> u64 {
         let now = now_ms();
         let mut entries = lock(&self.now_playing);
@@ -2938,7 +2944,9 @@ impl SubsonicUserState {
             return 0;
         }
         entries.retain(|existing| existing.expires_at_ms > now);
-        entries.retain(|existing| !(existing.key == entry.key && existing.client == entry.client));
+        entries.retain(|existing| {
+            !(existing.key == entry.key && existing.from_web == entry.from_web && existing.client == entry.client)
+        });
         let report_seq = self.next_now_playing_report();
         let key = entry.key.clone();
         entries.push(NowPlayingEntry { report_seq, ..entry });
@@ -2963,19 +2971,24 @@ impl SubsonicUserState {
     }
 
     /// Whether the row with this report sequence is still the
-    /// current row of its user and client. A report that waited
-    /// on a load checks this before it enqueues its forward, so a
-    /// newer report of the same client wins even when it enqueued
-    /// first. The check runs under the same lock that accepts
-    /// newer reports. Once queued, the provider worker does not
-    /// check the row again before sending.
-    pub fn now_playing_is_current(&self, key: &str, client: &str, report_seq: u64) -> bool {
+    /// current row of its user, origin and client. A report that
+    /// waited on a load checks this before it enqueues its
+    /// forward, so a newer report of the same client and origin
+    /// wins even when it enqueued first, while the other origin
+    /// keeps its own row. The check runs under the same lock
+    /// that accepts newer reports. Once queued, the provider
+    /// worker does not check the row again before sending.
+    pub fn now_playing_is_current(&self, key: &str, from_web: bool, client: &str, report_seq: u64) -> bool {
         if report_seq == 0 {
             return false;
         }
         let now = now_ms();
         lock(&self.now_playing).iter().any(|entry| {
-            entry.key == key && entry.client == client && entry.report_seq == report_seq && entry.expires_at_ms > now
+            entry.key == key
+                && entry.from_web == from_web
+                && entry.client == client
+                && entry.report_seq == report_seq
+                && entry.expires_at_ms > now
         })
     }
 
@@ -5483,6 +5496,7 @@ mod tests {
             username: "alice".to_string(),
             track_id: "song-1".to_string(),
             client: client.to_string(),
+            from_web: false,
             player_id: 0,
             started_ms: 1000,
             expires_at_ms,
@@ -5693,6 +5707,7 @@ mod tests {
             username: "alice".to_string(),
             track_id: track.to_string(),
             client: client.to_string(),
+            from_web: false,
             player_id: 0,
             started_ms: 1000,
             expires_at_ms: 4_000_000_000_000,
@@ -6096,6 +6111,7 @@ mod tests {
                 username: username.to_string(),
                 track_id: "song-1".to_string(),
                 client: client.to_string(),
+                from_web: false,
                 player_id: 0,
                 started_ms: 1000,
                 expires_at_ms: 4_000_000_000_000,
@@ -6240,6 +6256,7 @@ mod tests {
             username: "alice".to_string(),
             track_id: "song-1".to_string(),
             client: "phone".to_string(),
+            from_web: false,
             player_id: 0,
             started_ms: 1000,
             expires_at_ms: 4_000_000_000_000,
@@ -7457,11 +7474,12 @@ mod tests {
     fn now_playing_superseded_report_is_not_current() {
         let dir = TempDir::new().expect("temp dir");
         let store = test_store(dir.path());
-        let entry = |track: &str, epoch: u64| NowPlayingEntry {
+        let entry = |track: &str, epoch: u64, from_web: bool| NowPlayingEntry {
             key: "music:alice".to_string(),
             username: "alice".to_string(),
             track_id: track.to_string(),
             client: "phone".to_string(),
+            from_web,
             player_id: 0,
             started_ms: 1000,
             expires_at_ms: 4_000_000_000_000,
@@ -7469,19 +7487,46 @@ mod tests {
             report_seq: 0,
         };
         let epoch = store.epoch("music:alice");
-        let first = store.set_now_playing(entry("song-1", epoch));
+        let first = store.set_now_playing(entry("song-1", epoch, false));
         assert_eq!(first, 1, "the first accepted report takes sequence one");
-        assert!(store.now_playing_is_current("music:alice", "phone", first), "the only report is current");
-        let second = store.set_now_playing(entry("song-2", epoch));
+        assert!(store.now_playing_is_current("music:alice", false, "phone", first), "the only report is current");
+        let second = store.set_now_playing(entry("song-2", epoch, false));
         assert_eq!(second, 2, "the replacement report takes the next sequence");
-        assert!(!store.now_playing_is_current("music:alice", "phone", first), "the replaced report is superseded");
-        assert!(store.now_playing_is_current("music:alice", "phone", second), "the replacement report is current");
-        assert!(!store.now_playing_is_current("music:alice", "desktop", second), "another client does not match");
-        assert!(!store.now_playing_is_current("music:alice", "phone", 0), "an unassigned report never forwards");
-        let dropped = store.set_now_playing(entry("song-3", epoch + 99));
+        assert!(
+            !store.now_playing_is_current("music:alice", false, "phone", first),
+            "the replaced report is superseded"
+        );
+        assert!(
+            store.now_playing_is_current("music:alice", false, "phone", second),
+            "the replacement report is current"
+        );
+        assert!(
+            !store.now_playing_is_current("music:alice", false, "desktop", second),
+            "another client does not match"
+        );
+        assert!(
+            !store.now_playing_is_current("music:alice", true, "phone", second),
+            "the Web origin does not match a REST row"
+        );
+        assert!(!store.now_playing_is_current("music:alice", false, "phone", 0), "an unassigned report never forwards");
+        let web = store.set_now_playing(entry("song-3", epoch, true));
+        assert_eq!(web, 3, "a Web report of the same client name takes the next sequence");
+        assert!(
+            store.now_playing_is_current("music:alice", true, "phone", web),
+            "the Web report is current in its origin"
+        );
+        assert!(
+            store.now_playing_is_current("music:alice", false, "phone", second),
+            "the Web report leaves the REST row current"
+        );
+        assert_eq!(store.now_playing_entries().len(), 2, "both origins keep a row for the same client name");
+        let dropped = store.set_now_playing(entry("song-4", epoch + 99, false));
         assert_eq!(dropped, 0, "a stale-epoch report is dropped at insert");
-        assert!(!store.now_playing_is_current("music:alice", "phone", dropped));
-        assert!(store.now_playing_is_current("music:alice", "phone", second), "the dropped report replaces nothing");
+        assert!(!store.now_playing_is_current("music:alice", false, "phone", dropped));
+        assert!(
+            store.now_playing_is_current("music:alice", false, "phone", second),
+            "the dropped report replaces nothing"
+        );
     }
 
     #[test]

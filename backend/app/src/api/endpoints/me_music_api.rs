@@ -9374,6 +9374,7 @@ mod tests {
             username: "alice".to_string(),
             track_id: ids.alpha.clone(),
             client: String::new(),
+            from_web: false,
             player_id: 0,
             started_ms: now,
             expires_at_ms: now + 600_000,
@@ -9402,6 +9403,72 @@ mod tests {
             entries,
             vec![(String::new(), ids.alpha.clone()), ("tuliprox-web".to_string(), ids.zulu.clone()),],
             "a Web start keeps its own row and does not replace the unnamed REST row"
+        );
+    }
+
+    #[tokio::test]
+    async fn web_now_playing_keeps_a_rest_row_named_like_the_web_client() {
+        let env = setup_env().await;
+        let ids = &env.ids;
+        let key = "music:alice-id";
+        let epoch = env.state.subsonic_users.epoch(key);
+        let now = now_ms();
+        let rest_seq = env.state.subsonic_users.set_now_playing(crate::api::model::NowPlayingEntry {
+            key: key.to_string(),
+            username: "alice".to_string(),
+            track_id: ids.alpha.clone(),
+            client: "tuliprox-web".to_string(),
+            from_web: false,
+            player_id: 0,
+            started_ms: now,
+            expires_at_ms: now + 600_000,
+            epoch,
+            report_seq: 0,
+        });
+        assert_ne!(rest_seq, 0, "the REST row named like the Web client is accepted");
+        let (status, body) = call_jwt(
+            &env.state,
+            &env.alice,
+            "POST",
+            &format!("/api/v1/me/music/now-playing/{}", ids.zulu),
+            Some(serde_json::json!({})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let entries: Vec<(String, String)> = env
+            .state
+            .subsonic_users
+            .now_playing_entries()
+            .into_iter()
+            .filter(|entry| entry.key == key)
+            .map(|entry| (entry.client, entry.track_id))
+            .collect();
+        assert_eq!(
+            entries,
+            vec![("tuliprox-web".to_string(), ids.alpha.clone()), ("tuliprox-web".to_string(), ids.zulu.clone()),],
+            "a Web start keeps its own row beside a REST row with the same client name"
+        );
+        let (status, body) = call_jwt(
+            &env.state,
+            &env.alice,
+            "POST",
+            &format!("/api/v1/me/music/now-playing/{}", ids.alpha),
+            Some(serde_json::json!({})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let entries: Vec<(String, String)> = env
+            .state
+            .subsonic_users
+            .now_playing_entries()
+            .into_iter()
+            .filter(|entry| entry.key == key)
+            .map(|entry| (entry.client, entry.track_id))
+            .collect();
+        assert_eq!(
+            entries,
+            vec![("tuliprox-web".to_string(), ids.alpha.clone()), ("tuliprox-web".to_string(), ids.alpha.clone()),],
+            "a second Web start replaces only the Web row and keeps the REST row"
         );
     }
 

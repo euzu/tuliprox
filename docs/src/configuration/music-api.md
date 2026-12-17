@@ -442,10 +442,11 @@ The now-playing list behind `getNowPlaying` is in memory only and is empty after
 users of one catalog, as with every Subsonic client: Web player playback publishes into the same list, so another
 signed-in music user whose target carries the track can see the Web listener's username, the track, and the
 approximate start time, even when neither scrobbling provider is enabled. The Web player reports under the fixed
-client name `tuliprox-web`, so its row is separate from the row of a REST client that reports without a client name
-and never replaces it. The current-row
-check runs when a report is handed to the scrobbling providers: it forwards only while its row is still the
-current row of its user and client, so a newer report from the same client keeps the provider order even
+client name `tuliprox-web`, and rows are keyed by report origin as well as name, so its row is separate from the
+row of a REST client that reports without a client name or under the same name and never replaces it. The
+current-row check runs when a report is handed to the scrobbling providers: it forwards only while its row is
+still the current row of its user, origin and client, so a newer report from the same client and origin keeps the
+provider order even
 when the older report waited on the connection load. Once a note is queued for a provider, the queue does
 not check the row again: a newer report can replace the row, or the row can expire, while the note waits,
 and the older note can still be sent, as with a Subsonic REST report.
@@ -660,8 +661,8 @@ and play count. The browser back button leaves detail pages: opening one pushes 
 stack, and Back and Forward restore the entry they land on. Web playback is shared like any Subsonic client: while a
 track plays in the Web player, signed-in music users whose target carries the track can see the listener's username,
 the track, and the approximate start time in `getNowPlaying`, even when no scrobbling provider is enabled. The Web
-player reports under the fixed client name `tuliprox-web`, so its row never replaces the row of a REST client that
-reports without a client name.
+player reports under the fixed client name `tuliprox-web`, and its row is keyed by report origin, so it never
+replaces the row of a REST client that reports without a client name or under the same name.
 
 | Key | Action |
 | :--- | :--- |

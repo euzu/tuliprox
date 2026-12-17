@@ -37,6 +37,20 @@ fn push_music_history_entry(history_id: u64) {
     }
 }
 
+/// Restamps the current browser entry with the root id zero
+/// after a reset established a new root there. The next detail
+/// push then lands above a root entry, so one Back restores the
+/// reset root and Forward still restores the detail.
+fn replace_music_history_entry(history_id: u64) {
+    if let Some(win) = window() {
+        if let Ok(history) = win.history() {
+            let state = js_sys::Object::new();
+            let _ = js_sys::Reflect::set(&state, &JsValue::from(HISTORY_STATE_KEY), &JsValue::from(history_id as f64));
+            let _ = history.replace_state_with_url(&state.into(), "", None);
+        }
+    }
+}
+
 /// Reads the music stack id a popstate arrival carries, or
 /// none when the destination entry is no music entry.
 fn history_destination(event: &web_sys::Event) -> Option<u64> {
@@ -54,20 +68,6 @@ fn history_destination(event: &web_sys::Event) -> Option<u64> {
     }
 }
 
-/// Opens one detail entry on both stacks and reports the id
-/// to stamp on the history entry when one must be pushed.
-fn apply_open(
-    stack: &RouteStack,
-    bookkeeper: &HistoryBookkeeper,
-    entry: RouteEntry,
-) -> (RouteStack, HistoryBookkeeper, Option<u64>) {
-    let mut next_stack = stack.clone();
-    next_stack.open(entry);
-    let mut next_bookkeeper = bookkeeper.clone();
-    let pushed = next_bookkeeper.on_detail_opened(stack.depth(), next_stack.depth(), next_stack.entries());
-    (next_stack, next_bookkeeper, pushed)
-}
-
 /// The route stack and its history bookkeeping behind one
 /// shared cell. Long-lived handlers (the popstate listener and
 /// the registered now-playing callbacks) capture this cell, so
@@ -81,6 +81,16 @@ struct NavState {
 
 impl Default for NavState {
     fn default() -> Self { Self { stack: RouteStack::default(), history: HistoryBookkeeper::new(), version: 0 } }
+}
+
+/// Opens one detail entry on both live stacks in place and
+/// reports the id to stamp on the history entry when one must
+/// be pushed. No stack or bookkeeper clone crosses the update.
+fn open_in_place(state: &mut NavState, entry: RouteEntry) -> Option<u64> {
+    let before = state.stack.depth();
+    state.stack.open(entry);
+    let after = state.stack.depth();
+    state.history.on_detail_opened(before, after, state.stack.entries())
 }
 
 /// Runs one navigation update in the shared cell, bumps its
@@ -134,6 +144,7 @@ pub fn MusicTab() -> Html {
                 let entries = state.stack.entries().to_vec();
                 state.history.reset(&entries);
             });
+            replace_music_history_entry(0);
         })
     };
 
@@ -142,12 +153,7 @@ pub fn MusicTab() -> Html {
         let nav_tick = nav_tick.clone();
         Callback::from(move |(id, name): (String, String)| {
             let entry = RouteEntry::detail(route(id), name);
-            let pushed = with_nav(&nav_state, &nav_tick, move |state| {
-                let (next_stack, next_history, pushed) = apply_open(&state.stack, &state.history, entry);
-                state.stack = next_stack;
-                state.history = next_history;
-                pushed
-            });
+            let pushed = with_nav(&nav_state, &nav_tick, move |state| open_in_place(state, entry));
             if let Some(history_id) = pushed {
                 push_music_history_entry(history_id);
             }
@@ -161,12 +167,7 @@ pub fn MusicTab() -> Html {
         let nav_tick = nav_tick.clone();
         Callback::from(move |name: String| {
             let entry = RouteEntry::detail(MusicRoute::Genre(name.clone()), name);
-            let pushed = with_nav(&nav_state, &nav_tick, move |state| {
-                let (next_stack, next_history, pushed) = apply_open(&state.stack, &state.history, entry);
-                state.stack = next_stack;
-                state.history = next_history;
-                pushed
-            });
+            let pushed = with_nav(&nav_state, &nav_tick, move |state| open_in_place(state, entry));
             if let Some(history_id) = pushed {
                 push_music_history_entry(history_id);
             }
@@ -178,12 +179,7 @@ pub fn MusicTab() -> Html {
         let nav_tick = nav_tick.clone();
         Callback::from(move |playlist: MusicPlaylistDto| {
             let entry = RouteEntry::detail(MusicRoute::Playlist(playlist.id.clone()), playlist.name.clone());
-            let pushed = with_nav(&nav_state, &nav_tick, move |state| {
-                let (next_stack, next_history, pushed) = apply_open(&state.stack, &state.history, entry);
-                state.stack = next_stack;
-                state.history = next_history;
-                pushed
-            });
+            let pushed = with_nav(&nav_state, &nav_tick, move |state| open_in_place(state, entry));
             if let Some(history_id) = pushed {
                 push_music_history_entry(history_id);
             }
@@ -209,8 +205,7 @@ pub fn MusicTab() -> Html {
             let closure = Closure::<dyn FnMut(web_sys::Event)>::wrap(Box::new(move |event: web_sys::Event| {
                 let destination = history_destination(&event);
                 with_nav(&nav_state, &nav_tick, move |state| {
-                    let current = state.stack.entries().to_vec();
-                    if let Some(entries) = state.history.on_popstate(destination, &current) {
+                    if let Some(entries) = state.history.on_popstate(destination, state.stack.entries()) {
                         state.stack.restore(entries);
                     }
                 });
@@ -239,9 +234,9 @@ pub fn MusicTab() -> Html {
         on_add_to_playlist: add_to_playlist.clone(),
     };
 
-    let (stack_snapshot, history_snapshot) = {
+    let (stack_snapshot, back_action) = {
         let guard = nav_state.borrow();
-        (guard.stack.clone(), guard.history.clone())
+        (guard.stack.clone(), guard.history.internal_back())
     };
     let current = stack_snapshot.current().clone();
     let current_section = current.section();
@@ -258,9 +253,8 @@ pub fn MusicTab() -> Html {
     let on_back = {
         let nav_state = nav_state.clone();
         let nav_tick = nav_tick.clone();
-        let history = history_snapshot.clone();
         Callback::from(move |_: (String, MouseEvent)| {
-            if history.internal_back() == BackAction::BrowserHistory {
+            if back_action == BackAction::BrowserHistory {
                 if let Some(win) = window() {
                     if let Ok(browser_history) = win.history() {
                         let _ = browser_history.back();
@@ -283,6 +277,7 @@ pub fn MusicTab() -> Html {
                 let entries = state.stack.entries().to_vec();
                 state.history.reset(&entries);
             });
+            replace_music_history_entry(0);
         })
     };
 
@@ -339,7 +334,7 @@ pub fn MusicTab() -> Html {
                 let deleted_id = playlist_id.clone();
                 Callback::from(move |()| {
                     let deleted_id = deleted_id.clone();
-                    with_nav(&nav_state, &nav_tick, move |state| {
+                    let reset_done = with_nav(&nav_state, &nav_tick, move |state| {
                         // The delete may finish after the user
                         // picked another route: only a still
                         // current deleted playlist leaves.
@@ -349,8 +344,14 @@ pub fn MusicTab() -> Html {
                             }
                             let entries = state.stack.entries().to_vec();
                             state.history.reset(&entries);
+                            true
+                        } else {
+                            false
                         }
                     });
+                    if reset_done {
+                        replace_music_history_entry(0);
+                    }
                 })
             };
             html! { <PlaylistPage playlist_id={playlist_id.clone()} {on_deleted} page_props={page_props.clone()} /> }

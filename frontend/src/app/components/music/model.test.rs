@@ -400,6 +400,91 @@ fn history_bookkeeper_restores_the_destination_on_back_and_forward() {
 }
 
 #[test]
+fn history_snapshots_stay_linear_over_600_alternating_opens() {
+    let mut stack = RouteStack::new(MusicSection::Albums);
+    let mut bookkeeper = HistoryBookkeeper::new();
+    for index in 0..600 {
+        let entry = if index % 2 == 0 {
+            RouteEntry::detail(MusicRoute::Album("al-1".to_string()), "Album".to_string())
+        } else {
+            RouteEntry::detail(MusicRoute::Artist("ar-1".to_string()), "Artist".to_string())
+        };
+        let before = stack.depth();
+        stack.open(entry);
+        bookkeeper.on_detail_opened(before, stack.depth(), stack.entries());
+    }
+    assert_eq!(bookkeeper.stored_route_count(), 601, "600 opens store one root entry plus one entry per open");
+    assert_eq!(bookkeeper.pushed(), 600);
+}
+
+#[test]
+fn history_reset_root_arrives_under_id_zero_and_clears_pushed() {
+    let mut bookkeeper = HistoryBookkeeper::new();
+    let section = RouteEntry::section(MusicSection::Artists);
+    let album = RouteEntry::detail(MusicRoute::Album("al-1".to_string()), "Album".to_string());
+    let artist = RouteEntry::detail(MusicRoute::Artist("ar-1".to_string()), "Artist".to_string());
+    let album_stack = vec![section.clone(), album];
+    let artist_stack = vec![section.clone(), artist];
+    let root_stack = vec![section];
+
+    assert_eq!(bookkeeper.on_detail_opened(1, 2, &album_stack), Some(1));
+    bookkeeper.reset(&root_stack);
+    assert_eq!(
+        bookkeeper.on_popstate(Some(0), &root_stack),
+        Some(root_stack.clone()),
+        "the reset root restores on an id zero arrival"
+    );
+    assert_eq!(bookkeeper.pushed(), 0, "a root arrival clears every pushed entry");
+    assert_eq!(bookkeeper.on_detail_opened(1, 2, &artist_stack), Some(2));
+    assert_eq!(
+        bookkeeper.on_popstate(Some(0), &artist_stack),
+        Some(root_stack.clone()),
+        "back from the new detail restores the reset root"
+    );
+    assert_eq!(bookkeeper.pushed(), 0);
+    assert_eq!(bookkeeper.on_popstate(Some(2), &root_stack), Some(artist_stack.clone()), "forward restores the detail");
+    assert_eq!(bookkeeper.pushed(), 1);
+    assert_eq!(artist_stack.len(), 2);
+}
+
+#[test]
+fn history_new_push_after_back_drops_the_forward_branch() {
+    let mut bookkeeper = HistoryBookkeeper::new();
+    let section = RouteEntry::section(MusicSection::Albums);
+    let album = RouteEntry::detail(MusicRoute::Album("al-1".to_string()), "Album".to_string());
+    let artist = RouteEntry::detail(MusicRoute::Artist("ar-1".to_string()), "Artist".to_string());
+    let playlist = RouteEntry::detail(MusicRoute::Playlist("pl-1".to_string()), "Mix".to_string());
+    let album_stack = vec![section.clone(), album.clone()];
+    let artist_stack = vec![section.clone(), album.clone(), artist];
+    let playlist_stack = vec![section.clone(), album, playlist];
+
+    assert_eq!(bookkeeper.on_detail_opened(1, 2, &album_stack), Some(1));
+    assert_eq!(bookkeeper.on_detail_opened(2, 3, &artist_stack), Some(2));
+    assert_eq!(bookkeeper.stored_route_count(), 3, "the root plus one entry per pushed detail");
+    assert_eq!(bookkeeper.on_popstate(Some(1), &artist_stack), Some(album_stack.clone()));
+    assert_eq!(bookkeeper.stored_route_count(), 3, "an ordinary Back keeps the forward entry for Forward");
+    assert_eq!(bookkeeper.on_detail_opened(2, 3, &playlist_stack), Some(3));
+    assert_eq!(bookkeeper.stored_route_count(), 3, "the new push releases the dropped forward entry");
+    assert_eq!(bookkeeper.on_popstate(Some(2), &playlist_stack), None, "the dropped forward entry restores nothing");
+    assert_eq!(bookkeeper.on_popstate(Some(3), &album_stack), Some(playlist_stack.clone()));
+    assert_eq!(bookkeeper.on_popstate(Some(1), &playlist_stack), Some(album_stack));
+    assert_eq!(bookkeeper.pushed(), 1);
+}
+
+#[test]
+fn shared_rows_versions_advance_once_per_mutation_across_holders() {
+    let counter = std::rc::Rc::new(std::cell::Cell::new(0u64));
+    let append_holder = counter.clone();
+    let removal_holder = counter.clone();
+    assert_eq!(bump_rows_version(&append_holder), 1, "the append takes version one");
+    assert_eq!(bump_rows_version(&removal_holder), 2, "the removal takes the next version, never a repeat");
+    assert_eq!(counter.get(), 2);
+    let wrapped = std::cell::Cell::new(u64::MAX);
+    assert_eq!(bump_rows_version(&wrapped), 0, "the counter wraps like the version helper");
+    assert_eq!(wrapped.get(), 0);
+}
+
+#[test]
 fn queue_from_offset_takes_the_clicked_song_and_followers_capped() {
     let tracks: Vec<MusicTrackDto> = (0..5).map(|index| track(&format!("tr-{index}"))).collect();
     let queued = queue_from_offset(&tracks, 2);

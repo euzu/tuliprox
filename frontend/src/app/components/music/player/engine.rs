@@ -141,6 +141,27 @@ fn tick_reading_position(element_secs: f64, transcode_offset_secs: f64, pending_
     pending_seek.unwrap_or_else(|| effective_position(element_secs, transcode_offset_secs))
 }
 
+/// The position a cancelled seek preview restores for a save:
+/// a stored pending seek wins, then the current source
+/// position, then the committed position held when the preview
+/// started. A pause during a drag therefore saves where the
+/// audio actually is, not where the drag began.
+fn preview_cancel_restore(pending_seek: Option<f64>, source_secs: Option<f64>, committed_secs: f64) -> f64 {
+    pending_seek.or(source_secs).unwrap_or(committed_secs)
+}
+
+/// Whether an active scrobble drive may start another request.
+/// The drive checks this after every wait, so disposal during a
+/// refresh or a submission stops it before the next request.
+fn scrobble_may_continue(disposed: bool) -> bool { !disposed }
+
+/// Whether a Previous call that cleared a showing preview must
+/// publish the restored position itself: only when no restart
+/// seek and no track change already published a position.
+fn previous_must_publish_restored(was_showing: bool, moved: bool, restarted: bool) -> bool {
+    was_showing && !moved && !restarted
+}
+
 /// The element duration worth keeping, if any. A transcoded stream
 /// holds only the remaining audio, so its duration must never
 /// replace the track duration: forward seeks would clamp to the
@@ -1326,6 +1347,21 @@ impl MusicPlayerEngine {
         state.position_preview = false;
         if let Some(committed) = state.position_preview_before.take() {
             state.position_secs = committed;
+        }
+        was_showing
+    }
+
+    /// Clears a showing seek preview for a pause save: the
+    /// restored position is the real playhead (or the pending
+    /// committed seek), not the position held when the drag
+    /// started. Reports whether one was showing.
+    fn cancel_preview_at_real_position_locked(state: &mut EngineState, source_secs: Option<f64>) -> bool {
+        let was_showing = state.position_preview;
+        state.position_preview = false;
+        if let Some(committed) = state.position_preview_before.take() {
+            state.position_secs = preview_cancel_restore(state.pending_seek, source_secs, committed);
+        } else if was_showing {
+            state.position_secs = preview_cancel_restore(state.pending_seek, source_secs, state.position_secs);
         }
         was_showing
     }
@@ -2898,7 +2934,10 @@ impl MusicPlayerEngine {
     /// within the same bounded budget, and any attempt that
     /// still has budget keeps its place in the attempt map, so
     /// a track that ended meanwhile keeps its retry without a
-    /// delayed failure of another playback replacing it.
+    /// delayed failure of another playback replacing it. The
+    /// drive rechecks disposal after every wait and before
+    /// every next request, so a disposed engine starts no new
+    /// refresh or submission.
     fn drive_scrobble_attempt(&self, due: DueScrobble) {
         let service = self.service.clone();
         let state_handle = self.state.clone();
@@ -2910,6 +2949,9 @@ impl MusicPlayerEngine {
         spawn_local(async move {
             let work_handle = state_handle.clone();
             async move {
+                if !scrobble_may_continue(work_handle.borrow().disposed) {
+                    return;
+                }
                 let mut submissions_made = prior_submissions;
                 // An unnamed attempt mints its id here, before any
                 // registration or submission, so every retry names
@@ -2959,6 +3001,9 @@ impl MusicPlayerEngine {
                 if needs_registration {
                     let dispatched_at_ms = elapsed_ms();
                     let answer = scrobble_call(refresh_playback_evidence(&service, &track_id, &named_id)).await;
+                    if !scrobble_may_continue(work_handle.borrow().disposed) {
+                        return;
+                    }
                     let adopted = match &answer {
                         Ok(answer) => adopted_playback_id(answer.as_ref(), Some(&named_id)),
                         Err(_) => None,
@@ -2988,6 +3033,9 @@ impl MusicPlayerEngine {
                 loop {
                     let body = MusicScrobbleRequestDto { time_ms: Some(now_ms()), playback_id: playback_id.clone() };
                     let answer = scrobble_call(service.post_scrobble(&track_id, &body)).await;
+                    if !scrobble_may_continue(work_handle.borrow().disposed) {
+                        return;
+                    }
                     let recorded = matches!(&answer, Ok(answer) if scrobble_was_recorded(answer.as_ref()));
                     submissions_made = submissions_made.saturating_add(1);
                     if recorded {
@@ -3009,6 +3057,9 @@ impl MusicPlayerEngine {
                     let sent_id = playback_id.clone().unwrap_or_default();
                     let dispatched_at_ms = elapsed_ms();
                     let refresh_answer = scrobble_call(refresh_playback_evidence(&service, &track_id, &sent_id)).await;
+                    if !scrobble_may_continue(work_handle.borrow().disposed) {
+                        return;
+                    }
                     let adopted = match &refresh_answer {
                         Ok(answer) => adopted_playback_id(answer.as_ref(), Some(&sent_id)),
                         Err(_) => None,
@@ -3305,8 +3356,20 @@ impl MusicPlayerEngine {
             let mut state = self.state.borrow_mut();
             state.playing = false;
             state.pending_play = false;
-            // A pause ends any seek drag preview with it.
-            Self::clear_position_preview_locked(&mut state);
+            // A pause ends any seek drag preview with it. The
+            // save below must carry the real playhead, so the
+            // cancelled preview restores the source position
+            // (or the pending committed seek) before the save
+            // reads the position.
+            let source_secs = if Self::source_is_current(&state) {
+                state
+                    .current_audio
+                    .as_ref()
+                    .map(|audio| effective_position(audio.current_time(), state.transcode_offset_secs))
+            } else {
+                None
+            };
+            Self::cancel_preview_at_real_position_locked(&mut state, source_secs);
             state.stop_generation = state.stop_generation.wrapping_add(1);
             if let Some(audio) = state.current_audio.clone() {
                 let _ = audio.pause();
@@ -3340,10 +3403,10 @@ impl MusicPlayerEngine {
     }
 
     pub fn previous(&self) {
-        {
+        let was_showing = {
             let mut state = self.state.borrow_mut();
-            let _ = Self::clear_position_preview_locked(&mut state);
-        }
+            Self::clear_position_preview_locked(&mut state)
+        };
         if self.state.borrow().position_secs > RESTART_THRESHOLD_SECS {
             self.seek_to(0.0);
             return;
@@ -3360,6 +3423,12 @@ impl MusicPlayerEngine {
         };
         if !moved {
             self.begin_pending_advance(PendingAdvance::Previous, true);
+            // No seek and no track change publishes the restored
+            // position here, so the seek controls must hear it
+            // now or they keep showing the cancelled preview.
+            if previous_must_publish_restored(was_showing, moved, false) {
+                self.notify(PlayerEvent::Position);
+            }
             return;
         }
         self.notify(PlayerEvent::Track);
@@ -4502,6 +4571,55 @@ mod tests {
         assert_eq!(state.position_preview_before, None, "the stored committed position drops");
         assert!(!MusicPlayerEngine::clear_position_preview_locked(&mut state), "a second clear is a no-op");
         assert_eq!(state.position_secs, 20.0, "a second clear keeps the committed position");
+    }
+
+    #[test]
+    fn cancelling_a_preview_for_a_pause_restores_the_real_playhead() {
+        assert_eq!(
+            preview_cancel_restore(None, Some(27.0), 20.0),
+            27.0,
+            "the source position wins over the drag start"
+        );
+        assert_eq!(preview_cancel_restore(Some(5.0), Some(27.0), 20.0), 5.0, "a pending seek wins over the source");
+        assert_eq!(preview_cancel_restore(Some(0.0), Some(27.0), 20.0), 0.0, "a pending seek to zero wins too");
+        assert_eq!(preview_cancel_restore(None, None, 20.0), 20.0, "without a source the committed position returns");
+
+        let mut state = test_state();
+        state.position_secs = 80.0;
+        state.position_preview = true;
+        state.position_preview_before = Some(20.0);
+        assert!(
+            MusicPlayerEngine::cancel_preview_at_real_position_locked(&mut state, Some(27.0)),
+            "a showing preview clears"
+        );
+        assert_eq!(state.position_secs, 27.0, "the pause save reads the real playhead, not the drag start");
+        assert_eq!(state.position_preview_before, None);
+
+        let mut pending_state = test_state();
+        pending_state.position_secs = 80.0;
+        pending_state.position_preview = true;
+        pending_state.position_preview_before = Some(20.0);
+        pending_state.pending_seek = Some(33.0);
+        assert!(
+            MusicPlayerEngine::cancel_preview_at_real_position_locked(&mut pending_state, Some(27.0)),
+            "a showing preview clears"
+        );
+        assert_eq!(pending_state.position_secs, 33.0, "a pending committed seek wins when the source is not ready");
+    }
+
+    #[test]
+    fn a_disposed_engine_stops_the_scrobble_drive_between_requests() {
+        assert!(scrobble_may_continue(false), "a live engine keeps its bounded retries");
+        assert!(!scrobble_may_continue(true), "a disposed engine starts no new request");
+    }
+
+    #[test]
+    fn previous_publishes_the_restored_position_only_when_nothing_else_does() {
+        assert!(previous_must_publish_restored(true, false, false), "a cancelled preview publishes when stuck");
+        assert!(!previous_must_publish_restored(false, false, false), "no preview means nothing to publish");
+        assert!(!previous_must_publish_restored(true, true, false), "a track change already publishes");
+        assert!(!previous_must_publish_restored(true, true, true), "a restart seek already publishes");
+        assert!(!previous_must_publish_restored(true, false, true), "a restart seek already publishes when stuck");
     }
 
     #[test]

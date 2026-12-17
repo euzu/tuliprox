@@ -1,5 +1,9 @@
 use shared::model::{MusicHomeDto, MusicPlaylistSourceDto, MusicQueueSourceDto, MusicTrackDto, SortOrder};
-use std::{cell::RefCell, collections::HashMap, rc::Rc};
+use std::{
+    cell::{Cell, RefCell},
+    collections::HashMap,
+    rc::Rc,
+};
 
 /// Page size of the infinite-scroll library lists.
 pub const LIBRARY_PAGE_LIMIT: usize = 100;
@@ -164,21 +168,36 @@ pub enum BackAction {
     RouteStack,
 }
 
+/// One pushed detail entry: the route it added plus the id of
+/// the entry below it. The full stack rebuilds by walking the
+/// parent chain back to the root, so stacked detail pages share
+/// every prefix entry instead of storing a copy each.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct HistoryNode {
+    parent: u64,
+    entry: RouteEntry,
+}
+
 /// Bookkeeping of the browser history entries a detail page
 /// pushed. Opening a detail page pushes one entry stamped with
-/// the next id and stores the stack snapshot under that id, so
-/// a browser arrival restores its destination entry for Back
-/// and Forward alike. The section root snapshot rides under id
-/// zero, which is the destination of a back arrival that
-/// carries no music state. Stack only navigations (section
-/// change, breadcrumb jump) forget every snapshot, because
-/// their entries can no longer be told apart; the id counter
-/// keeps rising, so a stale entry never matches a new snapshot.
+/// the next id and stores one node for it, so a browser arrival
+/// restores its destination entry for Back and Forward alike.
+/// The root stack rides under id zero: a reset stores the new
+/// root there and the tab shell stamps it on the current
+/// browser entry, and a back arrival with no music state also
+/// lands there. Opening a detail after a Back drops the forward
+/// branch nodes, because the new browser entry replaces them;
+/// an ordinary Back keeps them for Forward. Stack only
+/// navigations (section change, breadcrumb jump) forget every
+/// node, because their entries can no longer be told apart; the
+/// id counter keeps rising, so a stale entry never matches a
+/// new node.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct HistoryBookkeeper {
     pushed: Vec<u64>,
     next_id: u64,
-    snapshots: HashMap<u64, Vec<RouteEntry>>,
+    root: Vec<RouteEntry>,
+    nodes: HashMap<u64, HistoryNode>,
 }
 
 impl HistoryBookkeeper {
@@ -188,16 +207,59 @@ impl HistoryBookkeeper {
     #[cfg(test)]
     pub fn pushed(&self) -> usize { self.pushed.len() }
 
+    /// Route entries held across the root and every node. Each
+    /// node holds exactly one entry, so the count grows linearly
+    /// with the number of pushed detail pages.
+    #[cfg(test)]
+    pub fn stored_route_count(&self) -> usize { self.root.len() + self.nodes.len() }
+
+    /// Rebuilds the stack of one entry from its parent chain.
+    /// Id zero answers the root stack; an unknown id answers
+    /// none.
+    fn reconstruct(&self, id: u64) -> Option<Vec<RouteEntry>> {
+        if id == 0 {
+            return if self.root.is_empty() { None } else { Some(self.root.clone()) };
+        }
+        let mut entries: Vec<RouteEntry> = Vec::new();
+        let mut current = id;
+        while current != 0 {
+            let node = self.nodes.get(&current)?;
+            entries.push(node.entry.clone());
+            current = node.parent;
+        }
+        entries.reverse();
+        let mut stack = self.root.clone();
+        stack.extend(entries);
+        Some(stack)
+    }
+
     /// Records one detail opening. Returns the id to stamp on
     /// the history entry when the stack grew past its section.
+    /// The new node parents on the entry below it and drops
+    /// every node that is not its ancestor, which releases the
+    /// forward branch a Back left behind.
     pub fn on_detail_opened(&mut self, depth_before: usize, depth_after: usize, stack: &[RouteEntry]) -> Option<u64> {
         if depth_after <= depth_before || stack.is_empty() {
             return None;
         }
-        self.snapshots.entry(0).or_insert_with(|| vec![stack[0].clone()]);
+        let last = stack.last()?;
+        if self.root.is_empty() {
+            self.root = vec![stack[0].clone()];
+        }
+        let parent = self.pushed.last().copied().unwrap_or(0);
+        let mut ancestors: Vec<u64> = Vec::new();
+        let mut current = parent;
+        while current != 0 {
+            ancestors.push(current);
+            match self.nodes.get(&current) {
+                Some(node) => current = node.parent,
+                None => break,
+            }
+        }
+        self.nodes.retain(|id, _| ancestors.contains(id));
         self.next_id = self.next_id.wrapping_add(1).max(1);
         let id = self.next_id;
-        self.snapshots.insert(id, stack.to_vec());
+        self.nodes.insert(id, HistoryNode { parent, entry: last.clone() });
         self.pushed.push(id);
         Some(id)
     }
@@ -205,20 +267,33 @@ impl HistoryBookkeeper {
     /// Records one browser arrival and returns the stack to
     /// restore for its destination entry. An unknown or
     /// forgotten destination restores nothing and the stack
-    /// stays, as does an arrival with nothing pushed.
+    /// stays, as does an arrival with nothing pushed. An id
+    /// zero arrival restores the root and clears the pushed
+    /// entries, so the next detail opening starts a fresh
+    /// branch from the root.
     pub fn on_popstate(&mut self, destination: Option<u64>, _current: &[RouteEntry]) -> Option<Vec<RouteEntry>> {
-        if let Some(id) = destination {
-            let snapshot = self.snapshots.get(&id)?.clone();
-            match self.pushed.iter().position(|pushed| *pushed == id) {
-                Some(position) => self.pushed.truncate(position + 1),
-                None => self.pushed.push(id),
+        match destination {
+            Some(0) => {
+                let snapshot = self.reconstruct(0)?;
+                self.pushed.clear();
+                Some(snapshot)
             }
-            Some(snapshot)
-        } else if self.pushed.is_empty() {
-            None
-        } else {
-            self.pushed.clear();
-            self.snapshots.get(&0).cloned()
+            Some(id) => {
+                let snapshot = self.reconstruct(id)?;
+                match self.pushed.iter().position(|pushed| *pushed == id) {
+                    Some(position) => self.pushed.truncate(position + 1),
+                    None => self.pushed.push(id),
+                }
+                Some(snapshot)
+            }
+            None => {
+                if self.pushed.is_empty() {
+                    None
+                } else {
+                    self.pushed.clear();
+                    self.reconstruct(0)
+                }
+            }
         }
     }
 
@@ -233,14 +308,13 @@ impl HistoryBookkeeper {
         }
     }
 
-    /// Forgets every pushed entry and snapshot after a stack
-    /// only navigation, keeping the given stack as the root.
+    /// Forgets every pushed entry and node after a stack only
+    /// navigation, keeping the given stack as the root under id
+    /// zero.
     pub fn reset(&mut self, stack: &[RouteEntry]) {
         self.pushed.clear();
-        self.snapshots.clear();
-        if !stack.is_empty() {
-            self.snapshots.insert(0, stack.to_vec());
-        }
+        self.nodes.clear();
+        self.root = if stack.is_empty() { Vec::new() } else { stack.to_vec() };
     }
 }
 
@@ -430,6 +504,16 @@ pub fn playlist_edit_still_current_in_view(live: Option<(u64, i64)>, submit_revi
 /// on the version, so an in-place append or removal rerenders
 /// instead of serving the cached rows.
 pub fn next_rows_version(current: u64) -> u64 { current.wrapping_add(1) }
+
+/// Advances one shared rows counter in place and answers the
+/// new value. Every holder of the counter cell bumps the same
+/// cell, so an append and a removal landing back to back still
+/// publish distinct versions.
+pub fn bump_rows_version(counter: &Cell<u64>) -> u64 {
+    let next = next_rows_version(counter.get());
+    counter.set(next);
+    next
+}
 
 /// Whether a finished playlist deletion may change navigation:
 /// only while that playlist is still the current route. A user

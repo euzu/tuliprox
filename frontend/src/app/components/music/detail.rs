@@ -3,8 +3,8 @@ use super::{
     library::InfiniteScrollTrigger,
     menus::{play_source, reconcile_star_overrides_at, use_star_overrides, MusicStarButton, TextInputDialog},
     model::{
-        append_page_shared, artist_next_page, artist_page_reconciles_top_tracks, format_duration_secs,
-        group_tracks_by_disc, mosaic_cover_urls, next_rows_version, playlist_edit_still_current,
+        append_page_shared, artist_next_page, artist_page_reconciles_top_tracks, bump_rows_version,
+        format_duration_secs, group_tracks_by_disc, mosaic_cover_urls, playlist_edit_still_current,
         playlist_edit_still_current_in_view, playlist_header_applies, playlist_header_keeps_rows, playlist_page_action,
         playlist_page_reconciles_stars, playlist_paging_blocked, playlist_retry_action, spans_multiple_discs,
         top_tracks_page_needs_restart, PlaylistPageAction, PlaylistRetry, SearchGuard, COVER_SIZE_CARD,
@@ -25,7 +25,10 @@ use shared::model::{
     MusicAlbumDto, MusicArtistDto, MusicGenreDto, MusicPlaylistDetailDto, MusicPlaylistDto, MusicPlaylistOp,
     MusicPlaylistOpsRequestDto, MusicTrackDto,
 };
-use std::{cell::RefCell, rc::Rc};
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
+};
 use web_sys::HtmlElement;
 use yew::{platform::spawn_local, prelude::*};
 
@@ -137,7 +140,8 @@ pub fn AlbumPage(props: &AlbumPageProps) -> Html {
     let detail = use_state(|| None::<(String, Rc<AlbumDetail>)>);
     let failed = use_state(|| None::<String>);
     let loading_more = use_state(|| false);
-    let rows_version = use_state(|| 0u64);
+    // One live counter cell for every rows mutation on this page.
+    let rows_version = use_state(|| Rc::new(Cell::new(0u64)));
     let retry = use_state(|| 0u32);
     let generation = use_mut_ref(SearchGuard::new);
     // One star owner for the hero button and the track tables.
@@ -197,7 +201,7 @@ pub fn AlbumPage(props: &AlbumPageProps) -> Html {
                             drop(current);
                             append_page_shared(&held_tracks, dto.tracks, offset);
                             reconcile_star_overrides_at(&on_star_overrides, fresh, fetch_revision);
-                            rows_version.set(next_rows_version(*rows_version));
+                            bump_rows_version(&rows_version);
                             let loaded =
                                 AlbumDetail { album: dto.album, tracks: held_tracks, tracks_total: dto.tracks_total };
                             detail.set(Some((album_id, Rc::new(loaded))));
@@ -321,7 +325,7 @@ pub fn AlbumPage(props: &AlbumPageProps) -> Html {
                             <h3 class="tp__music-tab__disc-title">{ disc_label }</h3>
                             <TrackTable
                                 tracks={Rc::new(RefCell::new(group.tracks))}
-                                rows_version={*rows_version}
+                                rows_version={rows_version.get()}
                                 on_add_to_playlist={nav.on_add_to_playlist.clone()}
                                 on_open_album={Some(nav.on_open_album.clone())}
                                 on_open_artist={Some(nav.on_open_artist.clone())}
@@ -337,7 +341,7 @@ pub fn AlbumPage(props: &AlbumPageProps) -> Html {
         html! {
             <TrackTable
                 tracks={tracks.clone()}
-                rows_version={*rows_version}
+                rows_version={rows_version.get()}
                 on_add_to_playlist={nav.on_add_to_playlist.clone()}
                 on_open_album={Some(nav.on_open_album.clone())}
                 on_open_artist={Some(nav.on_open_artist.clone())}
@@ -399,7 +403,8 @@ pub fn ArtistPage(props: &ArtistPageProps) -> Html {
     // stays mounted with its old tracks and only the retry loads.
     let top_restart_failed = use_state(|| false);
     let loading_more = use_state(|| false);
-    let rows_version = use_state(|| 0u64);
+    // One live counter cell for every rows mutation on this page.
+    let rows_version = use_state(|| Rc::new(Cell::new(0u64)));
     let retry = use_state(|| 0u32);
     let generation = use_mut_ref(SearchGuard::new);
     // One star owner for the hero button, the track table and
@@ -520,6 +525,7 @@ pub fn ArtistPage(props: &ArtistPageProps) -> Html {
                                         .map(|track| (track.id.clone(), track.starred))
                                         .collect();
                                     reconcile_star_overrides_at(&on_star_overrides, fresh, restart_revision);
+                                    bump_rows_version(&rows_version);
                                     (
                                         Rc::new(RefCell::new(first.top_tracks)),
                                         first.top_tracks_total,
@@ -531,7 +537,7 @@ pub fn ArtistPage(props: &ArtistPageProps) -> Html {
                                 }
                             } else if advance_top {
                                 append_page_shared(&held_tracks, dto.top_tracks, top_offset);
-                                rows_version.set(next_rows_version(*rows_version));
+                                bump_rows_version(&rows_version);
                                 (held_tracks, dto.top_tracks_total, dto.top_tracks_revision)
                             } else {
                                 (held_tracks, held_top_total, held_top_revision)
@@ -718,7 +724,7 @@ pub fn ArtistPage(props: &ArtistPageProps) -> Html {
                 <h2 class="tp__music-tab__shelf-title">{ translate.t("LABEL.MUSIC_BROWSE_TOP_TRACKS") }</h2>
                 <TrackTable
                     tracks={top_tracks.clone()}
-                    rows_version={*rows_version}
+                    rows_version={rows_version.get()}
                     on_add_to_playlist={nav.on_add_to_playlist.clone()}
                     on_open_album={Some(nav.on_open_album.clone())}
                     on_open_artist={Some(nav.on_open_artist.clone())}
@@ -952,7 +958,9 @@ pub fn PlaylistPage(props: &PlaylistPageProps) -> Html {
     let reimporting = use_state(|| false);
     let busy = use_state(|| false);
     let loading_more = use_state(|| false);
-    let rows_version = use_state(|| 0u64);
+    // One live counter cell for every rows mutation on this page:
+    // appends, removals and restarts all bump the same cell.
+    let rows_version = use_state(|| Rc::new(Cell::new(0u64)));
     let generation = use_mut_ref(SearchGuard::new);
     let username = services.auth.get_username();
     // Live mirror of the detail state for async completions: a
@@ -1038,7 +1046,7 @@ pub fn PlaylistPage(props: &PlaylistPageProps) -> Html {
                                     let held_items = current.items.clone();
                                     drop(current);
                                     append_page_shared(&held_items, dto.items, offset);
-                                    rows_version.set(next_rows_version(*rows_version));
+                                    bump_rows_version(&rows_version);
                                     let loaded =
                                         PlaylistDetail { playlist: dto.playlist, total: dto.total, items: held_items };
                                     detail.set(Some((playlist_id, Rc::new(loaded))));
@@ -1063,12 +1071,14 @@ pub fn PlaylistPage(props: &PlaylistPageProps) -> Html {
                                                 .map(|track| (track.id.clone(), track.starred))
                                                 .collect();
                                             reconcile_star_overrides_at(&on_star_overrides, fresh, restart_revision);
+                                            bump_rows_version(&rows_version);
                                             detail.set(Some((playlist_id, playlist_detail_of(first))));
                                         }
                                         _ => page_failed.set(true),
                                     }
                                 }
                                 PlaylistPageAction::Replace => {
+                                    bump_rows_version(&rows_version);
                                     detail.set(Some((playlist_id, playlist_detail_of(dto))));
                                 }
                             }
@@ -1263,7 +1273,7 @@ pub fn PlaylistPage(props: &PlaylistPageProps) -> Html {
                 if let Some(position) = remove_position {
                     if position < held_items.borrow().len() {
                         held_items.borrow_mut().remove(position);
-                        rows_version.set(next_rows_version(*rows_version));
+                        bump_rows_version(&rows_version);
                     }
                 }
                 let items = held_items;
@@ -1699,7 +1709,7 @@ pub fn PlaylistPage(props: &PlaylistPageProps) -> Html {
             } else {
                 <TrackTable
                     tracks={tracks}
-                    rows_version={*rows_version}
+                    rows_version={rows_version.get()}
                     on_add_to_playlist={nav.on_add_to_playlist.clone()}
                     on_open_album={Some(nav.on_open_album.clone())}
                     on_open_artist={Some(nav.on_open_artist.clone())}

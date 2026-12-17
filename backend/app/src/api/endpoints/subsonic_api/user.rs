@@ -913,6 +913,7 @@ pub async fn scrobble(req: SubsonicRequest) -> SubsonicResult<Value> {
                 username: name.clone(),
                 track_id: first.clone(),
                 client: client.clone(),
+                from_web: req.web_adapter,
                 player_id: 0,
                 started_ms: now,
                 expires_at_ms,
@@ -928,7 +929,9 @@ pub async fn scrobble(req: SubsonicRequest) -> SubsonicResult<Value> {
             // dropped at insert carries no sequence and keeps its
             // captured epoch on the event, so the hook drops it
             // by epoch instead.
-            if report_seq != 0 && !req.state.subsonic_users.now_playing_is_current(&key, &client, report_seq) {
+            if report_seq != 0
+                && !req.state.subsonic_users.now_playing_is_current(&key, req.web_adapter, &client, report_seq)
+            {
                 return Ok(empty_value());
             }
             req.state.subsonic_users.fire_scrobble(&ScrobbleEvent {
