@@ -1,0 +1,82 @@
+schema_version: 1
+name: tv-channel-shared-ts
+tuliprox:
+  base_url: http://fixture.invalid
+  execution_mode: isolated_fixture
+  update_on_boot: true
+  bootstrap:
+    command: "${env:TULIPROX_TESTKIT_SUT_BINARY}"
+    arguments: ["-s", "-c", "{config_file}", "-i", "{source_file}", "-a", "{api_proxy_file}"]
+    readiness_url: "{base_url}/healthcheck"
+origin:
+  run_id: tv-channel-shared-ts
+actors:
+  - id: viewer-a
+    agent: local
+    username: viewer-user
+    user_agent: tuliprox-testkit/viewer-a
+    client_ip: { mode: forwarded, value: 10.20.2.10 }
+  - id: viewer-b
+    agent: local
+    username: viewer-user
+    user_agent: tuliprox-testkit/viewer-b
+    client_ip: { mode: forwarded, value: 10.20.2.11 }
+  - id: limited-a
+    agent: local
+    username: limited-user
+    user_agent: tuliprox-testkit/limited-a
+    client_ip: { mode: forwarded, value: 10.20.2.20 }
+  - id: limited-b
+    agent: local
+    username: limited-user
+    user_agent: tuliprox-testkit/limited-b
+    client_ip: { mode: forwarded, value: 10.20.2.21 }
+tv:
+  channel_name: Test TV
+steps:
+  - command_id: ts-1
+    tv_listen: { actor: viewer-a, playback_id: pb-1, format: ts }
+  - command_id: ts-2
+    tv_listen: { actor: viewer-b, playback_id: pb-2, format: ts }
+  - command_id: check-ts-1
+    assert_tv_ts: { playback_id: pb-1 }
+  - command_id: check-ts-2
+    assert_tv_ts: { playback_id: pb-2 }
+  - command_id: check-one-remux
+    assert_tv_remux_count: { equals: 1, timeout_millis: 30000 }
+  - command_id: check-one-encoder
+    assert_encoder_count: { max: 1 }
+  - command_id: limited-ts-1
+    tv_listen: { actor: limited-a, playback_id: pb-limited-1, format: ts }
+  - command_id: limited-ts-2
+    expect: rejected
+    tv_listen: { actor: limited-b, playback_id: pb-limited-2, format: ts }
+  - command_id: stop-limited-1
+    stop: { playback_id: pb-limited-1 }
+  - command_id: limited-ts-2-reopen
+    tv_listen: { actor: limited-b, playback_id: pb-limited-2-open, format: ts }
+  - command_id: stop-limited-2
+    stop: { playback_id: pb-limited-2-open }
+  - command_id: stop-1
+    stop: { playback_id: pb-1 }
+  - command_id: check-other-alive
+    assert_tv_ts: { playback_id: pb-2 }
+  - command_id: check-still-one-remux
+    assert_tv_remux_count: { equals: 1, timeout_millis: 30000 }
+  - command_id: stop-2
+    stop: { playback_id: pb-2 }
+  - command_id: check-remux-off
+    assert_tv_remux_count: { equals: 0, timeout_millis: 90000 }
+  - command_id: check-encoders-off
+    assert_encoder_count: { equals: 0, timeout_millis: 90000 }
+policy_contract:
+  user_access_control: true
+  hls_session_ttl_secs: 10
+  users:
+    viewer-user:
+      max_connections: 3
+      soft_connections: 0
+    limited-user:
+      max_connections: 1
+      soft_connections: 0
+  admission_strategies: []

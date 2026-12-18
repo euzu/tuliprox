@@ -60,6 +60,15 @@ pub struct PendingProviderState {
     pub wake_source: Option<PendingProviderWakeSource>,
 }
 
+/// Fence captured when a grace timeout is armed: the provisional
+/// lifecycle and the version it carried at arming time. A timeout
+/// resolves only while the session still carries this exact fence.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GraceResolutionFence {
+    GraceActive(u64),
+    PendingProvider(u64),
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum PlaybackLifecycle {
     #[default]
