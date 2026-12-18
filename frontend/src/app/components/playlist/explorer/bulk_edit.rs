@@ -3,6 +3,10 @@ use crate::{
         custom_dialog::CustomDialog,
         input::Input,
         playlist::explorer::{
+            bulk_tools::{
+                capture_undo_state, patch_items_with_provenance, resolve_save_revision, undo_after_save, BulkTools,
+                CachedOverrideEntries,
+            },
             edit_panel::explorer_rating_source,
             epg_picker::EpgPicker,
             identity::{item_override_id, CatalogGeneration, GroupOrderUpdate, Id},
@@ -10,6 +14,7 @@ use crate::{
             sidebar::{
                 handle_group_order_save_result, placement_group_order, target_group_cluster, GroupOrderSaveOutcome,
             },
+            sort::ExplorerSort,
         },
         DropDownOption, DropDownSelection, FieldLabel, IconButton, Select, TextButton,
     },
@@ -84,7 +89,13 @@ pub fn prepare_bulk_input_save_requests(
         .into_iter()
         .map(|(input_name, patches)| {
             let base_revision = base_revisions.get(&input_name).cloned().unwrap_or_default();
-            OverrideSaveRequest { scope: OverrideScopeDto::Input, name: input_name, base_revision, patches }
+            OverrideSaveRequest {
+                scope: OverrideScopeDto::Input,
+                name: input_name,
+                base_revision,
+                patches,
+                rewrite: None,
+            }
         })
         .collect()
 }
@@ -111,6 +122,7 @@ pub fn prepare_bulk_target_save_request(
         name: target_name.to_string(),
         base_revision: base_revision.to_string(),
         patches,
+        rewrite: None,
     }
 }
 
@@ -169,50 +181,21 @@ pub fn patch_playlist_item_bulk(
     )
 }
 
-/// Fields whose local `Reset` needs the stored layers (provenance) to know the remaining value.
-fn patch_needs_provenance(patch: &ItemOverridePatch) -> bool {
-    let is_reset = |op: Option<&OverrideFieldOp<String>>| matches!(op, Some(OverrideFieldOp::Reset));
-    is_reset(patch.name.as_ref())
-        || is_reset(patch.title.as_ref())
-        || is_reset(patch.group.as_ref())
-        || is_reset(patch.logo.as_ref())
-        || is_reset(patch.epg_channel_id.as_ref())
-        || matches!(patch.rating, Some(OverrideFieldOp::Reset))
-        || matches!(patch.chno, Some(OverrideFieldOp::Reset))
-}
-
-/// Patches the saved items locally. A reset needs the remaining value, and an input-scope edit in a
-/// target view needs the target overrides that shadow it; only the stored layers know both, so these
-/// patches fetch each item's provenance. Other patches stay local.
-async fn patch_saved_items<'a>(
+/// Patches the saved items locally using file-derived provenance first and batched item queries
+/// only for `Reset` fields that lack layer coverage.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn patch_saved_items<'a>(
     services: &Services,
     items: impl Iterator<Item = &'a Rc<UiPlaylistItem>>,
     patch: &ItemOverridePatch,
     scope: OverrideScopeDto,
     target_id: Option<u16>,
+    target_name: Option<&str>,
+    cached_entries: Option<&CachedOverrideEntries>,
     rating_source: ImdbRatingSource,
-) -> Vec<UiPlaylistItem> {
-    let needs_provenance = patch_needs_provenance(patch) || (scope == OverrideScopeDto::Input && target_id.is_some());
-    let mut patched = Vec::new();
-    for item in items {
-        let provenance = if needs_provenance {
-            services
-                .playlist
-                .get_override_item(
-                    item.input_name.as_ref(),
-                    OverrideItemKind::from(item.item_type),
-                    item_override_id(item),
-                    target_id,
-                )
-                .await
-                .ok()
-                .flatten()
-        } else {
-            None
-        };
-        patched.push(patch_playlist_item_bulk(item, patch, scope, provenance.as_ref(), rating_source));
-    }
-    patched
+) -> (Vec<UiPlaylistItem>, Option<String>) {
+    let pairs: Vec<(&Rc<UiPlaylistItem>, &ItemOverridePatch)> = items.map(|item| (item, patch)).collect();
+    patch_items_with_provenance(services, pairs, scope, target_id, target_name, cached_entries, rating_source).await
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -515,6 +498,14 @@ pub struct BulkEditPanelProps {
     pub cluster_groups: Rc<Vec<String>>,
     #[prop_or_default]
     pub on_group_order_saved: Option<Callback<GroupOrderUpdate>>,
+    #[prop_or_default]
+    pub explorer_sort: Option<ExplorerSort>,
+    #[prop_or_default]
+    pub explorer_sort_desc: bool,
+    #[prop_or_default]
+    pub all_items: Option<Id<Vec<Rc<UiPlaylistItem>>>>,
+    #[prop_or_default]
+    pub on_capture_undo: Option<Callback<Option<Vec<ItemPatchDto>>>>,
     pub on_close: Callback<()>,
     pub on_saved: Callback<(CatalogGeneration, Vec<UiPlaylistItem>)>,
 }
@@ -598,6 +589,7 @@ pub fn BulkEditPanel(props: &BulkEditPanelProps) -> Html {
         let selected_real_group = props.selected_real_group.clone();
         let existing_groups = (*props.cluster_groups).clone();
         let on_group_order_saved = props.on_group_order_saved.clone();
+        let on_capture_undo = props.on_capture_undo.clone();
         let translate = translate.clone();
         let expected_gen = props.generation.clone();
         let is_mounted = is_mounted.clone();
@@ -622,12 +614,32 @@ pub fn BulkEditPanel(props: &BulkEditPanelProps) -> Html {
             let selected_real_group = selected_real_group.clone();
             let existing_groups = existing_groups.clone();
             let on_group_order_saved = on_group_order_saved.clone();
+            let on_capture_undo = on_capture_undo.clone();
             let translate = translate.clone();
             let expected_gen = expected_gen.clone();
             let is_mounted = is_mounted.clone();
             let latest_generation = latest_generation.clone();
 
             spawn_local(async move {
+                // The snapshot reads pre-save state now but is
+                // emitted only after a successful save while this
+                // request generation is still active; a failed
+                // capture clears the previous snapshot instead of
+                // guessing.
+                let captured_state = match &on_capture_undo {
+                    Some(_) => {
+                        let capture_patches: Vec<ItemPatchDto> = if scope == OverrideScopeDto::Input {
+                            group_patches_by_parent_input(&items[..], &patch).into_values().flatten().collect()
+                        } else {
+                            prepare_bulk_target_save_request(&target_name, "", &items[..], &patch).patches
+                        };
+                        capture_undo_state(&services, scope, Some(&target_name), &capture_patches).await.ok()
+                    }
+                    None => None,
+                };
+                let known_revisions = captured_state.as_ref().map(|c| c.revisions.clone()).unwrap_or_default();
+                let cached_entries = captured_state.as_ref().map(|c| c.entries_by_file.clone());
+                let captured_undo = captured_state.map(|c| c.patches);
                 let is_still_active =
                     || is_bulk_request_active(*is_mounted.borrow(), &expected_gen, &latest_generation.borrow());
 
@@ -639,19 +651,23 @@ pub fn BulkEditPanel(props: &BulkEditPanelProps) -> Html {
                     // Every request finishes once the user confirmed the save; a stale panel only
                     // suppresses the UI reconciliation below.
                     for (input_name, patches) in &grouped {
-                        match services.playlist.get_overrides(OverrideScopeDto::Input, input_name).await {
-                            Ok(Some(f)) => {
-                                base_revisions.insert(input_name.clone(), f.revision);
-                            }
-                            Ok(None) => {
-                                base_revisions.insert(input_name.clone(), String::new());
-                            }
-                            Err(err) => {
-                                input_results.push(BulkInputResult {
-                                    input: input_name.clone(),
-                                    count: patches.len(),
-                                    status: BulkInputStatus::Error(err.to_string()),
-                                });
+                        if let Some(rev) = resolve_save_revision(&known_revisions, input_name) {
+                            base_revisions.insert(input_name.clone(), rev.to_string());
+                        } else {
+                            match services.playlist.get_overrides(OverrideScopeDto::Input, input_name).await {
+                                Ok(Some(f)) => {
+                                    base_revisions.insert(input_name.clone(), f.revision);
+                                }
+                                Ok(None) => {
+                                    base_revisions.insert(input_name.clone(), String::new());
+                                }
+                                Err(err) => {
+                                    input_results.push(BulkInputResult {
+                                        input: input_name.clone(),
+                                        count: patches.len(),
+                                        status: BulkInputStatus::Error(err.to_string()),
+                                    });
+                                }
                             }
                         }
                     }
@@ -682,16 +698,40 @@ pub fn BulkEditPanel(props: &BulkEditPanelProps) -> Html {
                     if BulkSaveProgress::after_await(is_still_active()).reconciles_ui() {
                         let successful_inputs: HashSet<String> = summary.successful_inputs().into_iter().collect();
 
+                        if let Some(callback) = &on_capture_undo {
+                            match undo_after_save(captured_undo.clone(), !successful_inputs.is_empty()) {
+                                Some(Some(undo)) => {
+                                    let saved_undo: Vec<ItemPatchDto> = undo
+                                        .iter()
+                                        .filter(|patch| {
+                                            patch.input.as_ref().is_some_and(|input| successful_inputs.contains(input))
+                                        })
+                                        .cloned()
+                                        .collect();
+                                    if !saved_undo.is_empty() {
+                                        callback.emit(Some(saved_undo));
+                                    }
+                                }
+                                Some(None) => callback.emit(None),
+                                None => {}
+                            }
+                        }
+
                         // Locally patch items from successful inputs
-                        let patched_items = patch_saved_items(
+                        let (patched_items, prov_warning) = patch_saved_items(
                             &services,
                             items.iter().filter(|it| successful_inputs.contains(it.input_name.as_ref())),
                             &patch,
                             scope,
                             target_id,
+                            (!target_name.is_empty()).then_some(target_name.as_str()),
+                            cached_entries.as_ref(),
                             rating_source,
                         )
                         .await;
+                        if let Some(warning) = prov_warning {
+                            services.toastr.warning(warning);
+                        }
 
                         if !patched_items.is_empty() {
                             on_saved.emit((expected_gen.clone(), patched_items));
@@ -701,7 +741,9 @@ pub fn BulkEditPanel(props: &BulkEditPanelProps) -> Html {
                     }
                 } else {
                     // Target scope: one request
-                    let current_rev =
+                    let current_rev = if let Some(rev) = resolve_save_revision(&known_revisions, &target_name) {
+                        rev.to_string()
+                    } else {
                         match services.playlist.get_overrides(OverrideScopeDto::Target, &target_name).await {
                             Ok(Some(f)) => f.revision,
                             Ok(None) => String::new(),
@@ -716,7 +758,8 @@ pub fn BulkEditPanel(props: &BulkEditPanelProps) -> Html {
                                 is_saving.set(false);
                                 return;
                             }
-                        };
+                        }
+                    };
 
                     let req = prepare_bulk_target_save_request(&target_name, &current_rev, &items[..], &patch);
                     let save_res = services.playlist.save_overrides(&req).await;
@@ -740,8 +783,25 @@ pub fn BulkEditPanel(props: &BulkEditPanelProps) -> Html {
                     let plan = plan_target_bulk_save(is_success, BulkSaveProgress::after_await(is_still_active()));
 
                     if plan.patch_items {
-                        let patched_items =
-                            patch_saved_items(&services, items.iter(), &patch, scope, target_id, rating_source).await;
+                        if let Some(callback) = &on_capture_undo {
+                            if let Some(emission) = undo_after_save(captured_undo.clone(), true) {
+                                callback.emit(emission);
+                            }
+                        }
+                        let (patched_items, prov_warning) = patch_saved_items(
+                            &services,
+                            items.iter(),
+                            &patch,
+                            scope,
+                            target_id,
+                            (!target_name.is_empty()).then_some(target_name.as_str()),
+                            cached_entries.as_ref(),
+                            rating_source,
+                        )
+                        .await;
+                        if let Some(warning) = prov_warning {
+                            services.toastr.warning(warning);
+                        }
                         on_saved.emit((expected_gen.clone(), patched_items));
                     }
 
@@ -1279,6 +1339,19 @@ pub fn BulkEditPanel(props: &BulkEditPanelProps) -> Html {
                     </div>
                 </div>
             </div>
+
+            <BulkTools
+                items={props.items.clone()}
+                scope={*props.active_scope}
+                target_id={props.target_id}
+                target_name={props.target_name.clone()}
+                generation={props.generation.clone()}
+                explorer_sort={props.explorer_sort}
+                explorer_sort_desc={props.explorer_sort_desc}
+                all_items={props.all_items.clone()}
+                on_capture_undo={props.on_capture_undo.clone()}
+                on_saved={props.on_saved.clone()}
+            />
 
             // Confirmation Dialog
             {

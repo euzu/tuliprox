@@ -1,6 +1,7 @@
 use crate::{
     app::components::{
         playlist::explorer::{
+            bulk_tools::item_override_key,
             identity::Id,
             sort::{
                 effective_rating_display, extract_added, extract_last_modified, extract_year, is_edited,
@@ -12,7 +13,7 @@ use crate::{
     },
     i18n::use_translation,
 };
-use shared::model::{UiPlaylistItem, XtreamCluster};
+use shared::model::{OverrideItemKind, UiPlaylistItem, XtreamCluster};
 use std::rc::Rc;
 use wasm_bindgen::JsCast;
 use yew::prelude::*;
@@ -44,6 +45,8 @@ pub struct ExplorerPosterGridProps {
     pub is_list_view: bool,
     #[prop_or_default]
     pub selected_ids: Rc<std::collections::HashSet<u32>>,
+    #[prop_or_default]
+    pub hidden_ids: Rc<std::collections::HashSet<(String, OverrideItemKind, String)>>,
     #[prop_or_default]
     pub on_toggle_select: Callback<u32>,
     #[prop_or_default]
@@ -391,6 +394,13 @@ pub fn ExplorerPosterGrid(props: &ExplorerPosterGridProps) -> Html {
                                         }
                                     }
                                     <span class="post-markers">
+                                        {
+                                            if props.hidden_ids.contains(&item_override_key(&pli)) {
+                                                html! { <span class="hdn" title={translate.t("LABEL.EXPLORER_HIDDEN")}>{ translate.t("LABEL.EXPLORER_HIDDEN") }</span> }
+                                            } else {
+                                                html! {}
+                                            }
+                                        }
                                         {
                                             if pli.override_state().is_some_and(|s| s.pending) {
                                                 html! { <span class="pnd" title={translate.t("LABEL.EXPLORER_PENDING_UNTIL_UPDATE")}>{ "⏳" }</span> }

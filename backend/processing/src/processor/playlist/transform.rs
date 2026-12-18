@@ -785,17 +785,22 @@ pub(crate) async fn execute_pipe_with_insertions<'a, P: PluginHost>(
     let mut items: Vec<PlaylistItem> = source.into_items().collect();
     let total_items = items.len();
 
-    let (applied_count, ambiguous_count) =
+    let (applied_count, ambiguous_count, hidden_uuids) =
         if let Some(set) = overrides.filter(|set| set.has_overrides_for(fpl.input.name.as_ref())) {
             let outcome = apply_overrides(&mut items, set);
             set.target_locked.lock().extend(outcome.target_locked);
             set.record_ambiguous_keys(outcome.ambiguous.len());
-            (outcome.applied, outcome.ambiguous.len())
+            (outcome.applied, outcome.ambiguous.len(), outcome.hidden_uuids)
         } else {
-            (0, 0)
+            (0, 0, std::collections::HashSet::new())
         };
+    let hidden_count = hidden_uuids.len();
 
     items.retain_mut(|item| {
+        // Hidden overrides drop the item here, before grouping, so no output type can carry it.
+        if !hidden_uuids.is_empty() && resolve_item_uuid(item).is_some_and(|uuid| hidden_uuids.contains(&uuid)) {
+            return false;
+        }
         if bouquet_filter.is_some_and(|filter| !filter.allows(item.header.xtream_cluster, &item.header.group)) {
             rejected += 1;
             return false;
@@ -820,6 +825,9 @@ pub(crate) async fn execute_pipe_with_insertions<'a, P: PluginHost>(
             "Target '{}' input '{}': applied {} override(s), {} ambiguous item(s)",
             target.name, fpl.input.name, applied_count, ambiguous_count
         );
+    }
+    if hidden_count > 0 {
+        debug!("Target '{}' input '{}': dropped {} hidden item(s)", target.name, fpl.input.name, hidden_count);
     }
     if rejected > 0 {
         debug!(

@@ -158,12 +158,14 @@ pub(crate) async fn process_input_job_inner<E: EventSink + Clone + 'static, M: M
         error!("Failed to persist input playlist {}", input.name);
         download.errors.push(err);
     }
-    let epg =
-        if matches!(input_type, InputType::Library | InputType::MusicLibrary) || download.partial || storage_failed {
-            None
-        } else {
-            download_input_epg(ctx, input, &mut download.errors).await
-        };
+    let epg = if matches!(input_type, InputType::Library | InputType::MusicLibrary | InputType::MusicRadio)
+        || download.partial
+        || storage_failed
+    {
+        None
+    } else {
+        download_input_epg(ctx, input, &mut download.errors).await
+    };
     let group_count = download.source.get_group_count();
     let channel_count = download.source.get_channel_count();
     if state == InputJobState::Failed && download.source.is_empty() && download.accepted_empty_clusters.is_empty() {
@@ -446,6 +448,15 @@ pub(crate) async fn download_input_epg<E: EventSink + Clone + 'static, M: Metada
     // not there.
     if !error_list.is_empty() {
         return None;
+    }
+    if input.input_type.is_tv_channel() {
+        // The guide is generated from the channel playouts, not downloaded.
+        let storage_dir = { ctx.config.config.load().storage_dir.clone() };
+        let now_ms = shared::utils::current_time_secs().saturating_mul(1_000);
+        let (guide, errors) =
+            crate::processor::library::build_tv_epg_guide(&ctx.config, input, &storage_dir, now_ms).await;
+        error_list.extend(errors);
+        return guide;
     }
     let provider = XmltvEpgProvider::new(ctx);
     // The XMLTV path produces documents, not programme records, so nothing reaches the

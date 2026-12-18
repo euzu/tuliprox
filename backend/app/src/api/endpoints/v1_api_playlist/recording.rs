@@ -293,6 +293,7 @@ pub(crate) async fn playlist_recording_stream(
             query.provider_allocation_id,
             join_shared,
             query.priority,
+            false,
         )
         .await
         .into_response();
@@ -328,6 +329,7 @@ pub(crate) async fn playlist_recording_stream(
         None,
         None,
         join_shared,
+        false,
     )
     .await
     .into_response()

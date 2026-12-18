@@ -9,10 +9,14 @@
 //! status document from the storage path; both are fixed for the lifetime of the process, which
 //! is what makes a single cached instance correct.
 
-use super::AppState;
+use super::{
+    hidden_overlay::{HiddenOverlayCache, HiddenOverlayKey},
+    AppState,
+};
 use std::{
+    collections::HashMap,
     path::PathBuf,
-    sync::{Arc, OnceLock, RwLock},
+    sync::{Arc, Mutex, OnceLock, RwLock},
 };
 use tuliprox_core::utils::resolve_override_dir;
 use tuliprox_repository::{OverrideRepository, OverrideStatusStore};
@@ -22,9 +26,31 @@ use tuliprox_repository::{OverrideRepository, OverrideStatusStore};
 pub struct OverrideState {
     repository: OnceLock<Arc<OverrideRepository>>,
     status: RwLock<Option<(PathBuf, Arc<OverrideStatusStore>)>>,
+    hidden_cache: Mutex<HiddenOverlayCache>,
+    hidden_gates: Mutex<HashMap<HiddenOverlayKey, Arc<tokio::sync::Mutex<()>>>>,
 }
 
 impl OverrideState {
+    /// The cache of resolved hidden overlay rows, shared by every request.
+    pub fn hidden_cache(&self) -> &Mutex<HiddenOverlayCache> { &self.hidden_cache }
+
+    /// The shared gate of one hidden overlay key, created on first use.
+    /// An entry exists only while a resolve of the key runs or waiters
+    /// hold the gate; the resolver removes it before releasing the gate.
+    pub fn hidden_gate(&self, key: HiddenOverlayKey) -> Arc<tokio::sync::Mutex<()>> {
+        let mut gates = self.hidden_gates.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        Arc::clone(gates.entry(key).or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))))
+    }
+
+    /// Removes the gate of `key` from the map when it is still the
+    /// mapped gate, so later resolves of the key register a fresh one.
+    pub fn release_hidden_gate(&self, key: &HiddenOverlayKey, gate: &Arc<tokio::sync::Mutex<()>>) {
+        let mut gates = self.hidden_gates.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if gates.get(key).is_some_and(|mapped| Arc::ptr_eq(mapped, gate)) {
+            gates.remove(key);
+        }
+    }
+
     /// The repository of `override_dir`, created on first use.
     pub fn repository(&self, override_dir: PathBuf) -> Arc<OverrideRepository> {
         Arc::clone(self.repository.get_or_init(|| Arc::new(OverrideRepository::new(override_dir))))

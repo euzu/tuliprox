@@ -12,8 +12,8 @@ use super::{
         persist_finalized_cluster_snapshots,
     },
     CacheStatusScope, InputDownloadResult, InputRunOutcome, LibraryProvider, MediaServerProvider, MusicLibraryProvider,
-    PendingInputStatusUpdate, PlaylistDownloadResult, PlaylistProcessingContext, PlaylistUpdateExecutionRef,
-    StalkerProvider, PIPELINE_TRANSPARENCY_CLUSTERS,
+    MusicRadioProvider, PendingInputStatusUpdate, PlaylistDownloadResult, PlaylistProcessingContext,
+    PlaylistUpdateExecutionRef, StalkerProvider, TvChannelProvider, PIPELINE_TRANSPARENCY_CLUSTERS,
 };
 use crate::{input_cache, metadata_sink::MetadataUpdateSink, processor::StalkerRefreshMode};
 use log::{debug, warn};
@@ -176,6 +176,8 @@ async fn playlist_download_from_input<E: EventSink, P: PluginHost>(
         }
         InputType::Library => LibraryProvider.fetch(&request).await,
         InputType::MusicLibrary => MusicLibraryProvider.fetch(&request).await,
+        InputType::MusicRadio => MusicRadioProvider.fetch(&request).await,
+        InputType::TvChannel => TvChannelProvider.fetch(&request).await,
         InputType::Plex | InputType::Emby | InputType::Jellyfin | InputType::Silo => {
             MediaServerProvider.fetch(&request).await
         }

@@ -46,7 +46,7 @@ impl InputUpdateCapabilities {
             InputType::Plex | InputType::Jellyfin | InputType::Emby | InputType::Silo => {
                 Self::Manual { policies: &[InputRefreshPolicy::NORMAL, InputRefreshPolicy::REFRESH] }
             }
-            InputType::Library | InputType::MusicLibrary => Self::Rescan,
+            InputType::Library | InputType::MusicLibrary | InputType::MusicRadio | InputType::TvChannel => Self::Rescan,
             InputType::Staged => Self::BulkOnly,
         }
     }

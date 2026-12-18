@@ -302,6 +302,64 @@ fn two_targets_different_group_same_input_name() {
 }
 
 #[tokio::test]
+async fn hidden_items_leave_every_output_group() {
+    let input = ConfigInput { name: "test-input".intern(), ..ConfigInput::default() };
+    let items = vec![
+        make_live_item("10", "test-input", "Alpha", "News"),
+        make_live_item("11", "test-input", "Beta", "News"),
+        make_live_item("12", "test-input", "Gamma", "News"),
+    ];
+    let source = MemoryPlaylistSource::new(vec![PlaylistGroup {
+        id: 1,
+        title: "News".intern(),
+        channels: items,
+        xtream_cluster: XtreamCluster::Live,
+    }])
+    .into_source();
+    let mut fetched = FetchedPlaylist { input: &input, source, epg: None, managed_epg: ManagedEpg::default() };
+    let mut duplicates = std::collections::HashSet::new();
+    let target = ConfigTarget::from(&ConfigTargetDto::default());
+    let pipe = get_processing_pipe(&target);
+
+    // The input layer hides Alpha and Beta; the target layer shows Alpha again and hides Gamma.
+    let mut input_map = HashMap::new();
+    let mut input_lookup = HashMap::new();
+    input_lookup.insert(
+        OverrideKey::new(OverrideItemKind::Live, "10"),
+        Arc::new(ItemOverride { hidden: FieldDelta::Set(true), ..Default::default() }),
+    );
+    input_lookup.insert(
+        OverrideKey::new(OverrideItemKind::Live, "11"),
+        Arc::new(ItemOverride { hidden: FieldDelta::Set(true), ..Default::default() }),
+    );
+    input_map.insert(Arc::from("test-input"), OverrideLookup::new(input_lookup));
+
+    let mut target_map = HashMap::new();
+    let mut target_lookup = HashMap::new();
+    target_lookup.insert(
+        OverrideKey::new(OverrideItemKind::Live, "10"),
+        Arc::new(ItemOverride { hidden: FieldDelta::Clear, ..Default::default() }),
+    );
+    target_lookup.insert(
+        OverrideKey::new(OverrideItemKind::Live, "12"),
+        Arc::new(ItemOverride { hidden: FieldDelta::Set(true), ..Default::default() }),
+    );
+    target_map.insert(Arc::from("test-input"), OverrideLookup::new(target_lookup));
+
+    let aliases = InputAliasMap::from_inputs(&[Arc::new(input.clone())]);
+    let set = TargetOverrideSet::new(input_map, target_map, aliases, Vec::new());
+    let (mut processed, _) =
+        execute_pipe(&target, &pipe, &mut fetched, &mut duplicates, false, None, &NoPlugins, Some(&set))
+            .await
+            .expect("execution with hidden overrides must succeed");
+
+    let groups = processed.source.take_groups();
+    let visible_ids: Vec<String> =
+        groups.iter().flat_map(|group| group.channels.iter().map(|item| item.header.id.to_string())).collect();
+    assert_eq!(visible_ids, vec!["10".to_string()]);
+}
+
+#[tokio::test]
 async fn no_override_dir_no_allocation() {
     let temp = tempdir().expect("tempdir");
     let non_existent = temp.path().join("overrides_missing");

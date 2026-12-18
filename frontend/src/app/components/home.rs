@@ -12,8 +12,8 @@ use crate::{
             AppIcon, DashboardView, EpgView, ErrorBoundary, HealthBanner, IconButton, JobsView, LanguagePicker,
             LogsView, NoAccess, Panel, ParticleFlowBackground, PlaylistExplorerView, PlaylistSettingsView,
             PlaylistStatsView, PlaylistUpdateView, PluginMenuPage, PluginUiProvider, PluginsView, RbacView, Setup,
-            Sidebar, SourceEditor, StatsView, StreamHistoryView, StreamsView, ThemePicker, ToastrView, UserlistView,
-            WebsocketStatus,
+            Sidebar, SourceEditor, StatsView, StreamHistoryView, StreamsView, ThemePicker, ToastrView, TvChannelsView,
+            UserlistView, WebsocketStatus,
         },
         context::{ConfigContext, FailoverGroupsNavigation, PlaylistContext, StatusContext},
     },
@@ -98,6 +98,7 @@ fn is_allowed_home_view(view: ViewType, access: HomeViewAccess) -> bool {
         ViewType::Jobs => access.can_read_job_lanes,
         ViewType::StreamHistory => access.show_stream_history && access.can_read_system_status,
         ViewType::Streams => access.show_streams_page && access.can_read_system_status,
+        ViewType::TvChannels => access.can_read_system_status,
         ViewType::Users => access.can_read_users || access.can_write_users,
         ViewType::Plans => access.can_read_config,
         ViewType::Config => access.can_read_config,
@@ -121,6 +122,7 @@ fn first_allowed_home_view(access: HomeViewAccess) -> ViewType {
         ViewType::Dashboard,
         ViewType::Stats,
         ViewType::Streams,
+        ViewType::TvChannels,
         ViewType::Logs,
         ViewType::Jobs,
         ViewType::StreamHistory,
@@ -643,6 +645,13 @@ pub fn Home() -> Html {
                                             </Panel>
                                         })}
                                         { html_if!(can_read_system_status, {
+                                            <Panel class="tp__full-width" value={ViewType::TvChannels.intern()} active={view_page.clone()}>
+                                              <ErrorBoundary name={translate.t("LABEL.TV_CHANNELS")}>
+                                                <TvChannelsView active={view_page == ViewType::TvChannels.intern()} />
+                                              </ErrorBoundary>
+                                            </Panel>
+                                        })}
+                                        { html_if!(can_read_system_status, {
                                             <Panel class="tp__full-width tp__full-height" value={ViewType::Logs.intern()} active={view_page.clone()}>
                                                 <ErrorBoundary name={translate.t("LABEL.LOGS")}>
                                                   <LogsView active={view_page == ViewType::Logs.intern()}/>
@@ -959,5 +968,14 @@ mod tests {
 
         access.can_read_playlist = false;
         assert!(!is_allowed_home_view(ViewType::PlaylistStats, access));
+    }
+
+    #[test]
+    fn is_allowed_home_view_tv_channels_requires_system_read() {
+        let mut access = full_access();
+        assert!(is_allowed_home_view(ViewType::TvChannels, access));
+
+        access.can_read_system_status = false;
+        assert!(!is_allowed_home_view(ViewType::TvChannels, access));
     }
 }

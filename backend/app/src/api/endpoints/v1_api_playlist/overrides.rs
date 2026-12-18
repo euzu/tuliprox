@@ -38,11 +38,12 @@ use serde_json::Value;
 use shared::{
     error::TuliproxError,
     model::{
-        EpgChannel, EpgSearchResultDto, FieldError, InputOverrideSections, ItemFieldsDto, ItemOverride,
-        ItemOverridePatch, ItemPatchDto, M3uPlaylistItem, OrphanedOverrideFileDto, OverrideConflictDto,
-        OverrideDiscardRequest, OverrideEntryDto, OverrideEntryState, OverrideFieldErrorsDto, OverrideFieldOp,
-        OverrideFileDto, OverrideItemKind, OverrideOrphanEntryDto, OverrideOrphansDto, OverrideProvenanceDto,
-        OverrideRevisionDto, OverrideSaveRequest, OverrideScopeDto, TargetType, XtreamCluster, XtreamPlaylistItem,
+        EpgChannel, EpgProposalDto, EpgProposalRequestDto, EpgProposalsResponseDto, EpgSearchResultDto, FieldError,
+        InputOverrideSections, ItemFieldsDto, ItemOverride, ItemOverridePatch, ItemPatchDto, M3uPlaylistItem,
+        NameRewriteSpecDto, OrphanedOverrideFileDto, OverrideConflictDto, OverrideDiscardRequest, OverrideEntryDto,
+        OverrideEntryState, OverrideFieldErrorsDto, OverrideFieldOp, OverrideFileDto, OverrideItemKind,
+        OverrideOrphanEntryDto, OverrideOrphansDto, OverrideProvenanceDto, OverrideRevisionDto, OverrideSaveRequest,
+        OverrideScopeDto, TargetType, XtreamCluster, XtreamPlaylistItem,
     },
 };
 use std::{
@@ -820,6 +821,293 @@ async fn write_error(app_state: &Arc<AppState>, scope: &OverrideScope, err: Over
     }
 }
 
+fn fields_dto_value<'a>(fields: &'a ItemFieldsDto, field: &str) -> &'a str {
+    match field {
+        "title" => fields.title.as_str(),
+        _ => fields.name.as_str(),
+    }
+}
+
+fn override_layer_value(layer: Option<&BTreeMap<String, Value>>, field: &str) -> Option<String> {
+    layer.and_then(|map| map.get(field)).and_then(Value::as_str).map(str::to_string)
+}
+
+/// The value a rewrite starts from: the winning override layer, else the stored record's field.
+fn rewrite_current_value(provenance: &OverrideProvenanceDto, is_target_scope: bool, field: &str) -> Option<String> {
+    if is_target_scope {
+        if let Some(value) = override_layer_value(provenance.target_override.as_ref(), field) {
+            return Some(value);
+        }
+        if let Some(processed) = &provenance.processed {
+            return Some(fields_dto_value(processed, field).to_string());
+        }
+    }
+    if let Some(value) = override_layer_value(provenance.input_override.as_ref(), field) {
+        return Some(value);
+    }
+    provenance.provider.as_ref().map(|provider| fields_dto_value(provider, field).to_string())
+}
+
+/// Provider fields of the wanted keys of one input, first match per key.
+///
+/// One pass per kind that carries a wanted key; alias inventories are read only for keys the
+/// parent scan missed, mirroring the single-item provenance lookup.
+async fn scan_input_providers(
+    app_state: &Arc<AppState>,
+    input: &ConfigInput,
+    aliases: &InputAliasMap,
+    wanted: &HashSet<OverrideKey>,
+) -> Result<HashMap<OverrideKey, ItemFieldsDto>, OverrideApiError> {
+    let mut providers: HashMap<OverrideKey, ItemFieldsDto> = HashMap::new();
+    for kind in ALL_KINDS {
+        let mut remaining: HashSet<Arc<str>> =
+            wanted.iter().filter(|key| key.kind == kind).map(|key| Arc::clone(&key.id)).collect();
+        if remaining.is_empty() {
+            continue;
+        }
+        scan_input_cluster(app_state, input, cluster_for(kind), aliases, |found| {
+            if found.key.kind == kind && remaining.remove(found.key.id.as_ref()) {
+                providers.entry(found.key.clone()).or_insert(found.fields);
+            }
+            remaining.is_empty()
+        })
+        .await?;
+        if !remaining.is_empty() {
+            for alias in input.aliases.as_deref().unwrap_or_default().iter().filter(|alias| alias.enabled) {
+                let alias_input = input.as_input(alias);
+                scan_input_cluster(app_state, &alias_input, cluster_for(kind), aliases, |found| {
+                    if found.key.kind == kind && remaining.remove(found.key.id.as_ref()) {
+                        providers.entry(found.key.clone()).or_insert(found.fields);
+                    }
+                    remaining.is_empty()
+                })
+                .await?;
+                if remaining.is_empty() {
+                    break;
+                }
+            }
+        }
+    }
+    Ok(providers)
+}
+
+/// Processed fields of the wanted keys of one target, first match
+/// per (parent input, key): the same override id can arrive from
+/// two inputs that both feed the target, so the parent is part of
+/// every wanted and stored key. One pass per kind.
+async fn scan_target_providers(
+    app_state: &Arc<AppState>,
+    target: &ConfigTarget,
+    aliases: &InputAliasMap,
+    wanted: &HashMap<String, HashSet<OverrideKey>>,
+) -> Result<HashMap<(String, OverrideKey), ItemFieldsDto>, OverrideApiError> {
+    let mut providers: HashMap<(String, OverrideKey), ItemFieldsDto> = HashMap::new();
+    let app_config = &app_state.app_config;
+    for kind in ALL_KINDS {
+        let mut remaining: HashSet<(String, Arc<str>)> = wanted
+            .iter()
+            .flat_map(|(parent, keys)| {
+                keys.iter().filter(move |key| key.kind == kind).map(move |key| (parent.clone(), Arc::clone(&key.id)))
+            })
+            .collect();
+        if remaining.is_empty() {
+            continue;
+        }
+        let cluster = cluster_for(kind);
+        if target.has_output(TargetType::Xtream) {
+            if let Some(mut records) = iter_raw_xtream_target_playlist(app_config, target, cluster).await {
+                while let Some(entry) = records.next().await {
+                    let item = entry.map_err(|err| read_failure("target", &target.name, &err))?;
+                    if let Some(found) = xtream_inventory_item(&item, aliases) {
+                        if found.key.kind == kind {
+                            let parent = parent_input_name(aliases, &item.input_name);
+                            if remaining.remove(&(parent.clone(), Arc::clone(&found.key.id))) {
+                                providers.entry((parent, found.key.clone())).or_insert(found.fields);
+                            }
+                        }
+                    }
+                    if remaining.is_empty() {
+                        break;
+                    }
+                }
+            }
+        } else if target.has_output(TargetType::M3u) {
+            if let Some(mut records) = iter_raw_m3u_target_playlist(app_config, target, Some(cluster)).await {
+                while let Some(entry) = records.next().await {
+                    let item = entry.map_err(|err| read_failure("target", &target.name, &err))?;
+                    if let Some(found) = m3u_inventory_item(&item, aliases) {
+                        if found.key.kind == kind {
+                            let parent = parent_input_name(aliases, &item.input_name);
+                            if remaining.remove(&(parent.clone(), Arc::clone(&found.key.id))) {
+                                providers.entry((parent, found.key.clone())).or_insert(found.fields);
+                            }
+                        }
+                    }
+                    if remaining.is_empty() {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    Ok(providers)
+}
+
+/// Provider fields and the loaded input file of one parent input, for rewrite verification.
+struct ParentRewriteData {
+    parent_name: String,
+    providers: HashMap<OverrideKey, ItemFieldsDto>,
+    input_file: Option<ParsedOverrideFile>,
+}
+
+/// Loads the provider fields and input override file of every parent in `parent_order`, once each.
+async fn load_rewrite_parents(
+    app_state: &Arc<AppState>,
+    parent_order: &[String],
+    wanted_by_parent: &HashMap<String, HashSet<OverrideKey>>,
+    aliases: &InputAliasMap,
+) -> Result<HashMap<String, ParentRewriteData>, OverrideApiError> {
+    let mut parents: HashMap<String, ParentRewriteData> = HashMap::new();
+    for parent in parent_order {
+        let resolved = resolve_scope(app_state, OverrideScopeDto::Input, parent)?;
+        let parent_name = resolved.scope.name().to_string();
+        let Some(input) = resolved.input else {
+            return Err(OverrideApiError::not_found(format!("Unknown input '{parent}'")));
+        };
+        let wanted = wanted_by_parent.get(parent).cloned().unwrap_or_default();
+        let providers = scan_input_providers(app_state, &input, aliases, &wanted).await?;
+        let loaded = load_scope(app_state, &OverrideScope::Input(parent_name.clone())).await?;
+        let input_file = match loaded.parsed {
+            OverrideParseResult::Valid { file, .. } => Some(file),
+            _ => None,
+        };
+        parents.insert(parent.clone(), ParentRewriteData { parent_name, providers, input_file });
+    }
+    Ok(parents)
+}
+
+/// Re-runs the shared rewrite on apply: every `name`/`title` set must equal the value the
+/// rewrite derives from the item's current effective field, so a stale or edited preview
+/// cannot write a value the user never saw.
+///
+/// The current values come from batched lookups: one pass per (input, kind) for the provider
+/// fields, one pass per kind for the processed target fields, and each override file read
+/// once. A bulk save of N items therefore scans each touched inventory once, not N times.
+async fn verify_rewrite_patches(
+    app_state: &Arc<AppState>,
+    scope: &OverrideScope,
+    patches: &[NormalizedPatch],
+    spec: &NameRewriteSpecDto,
+) -> Result<(), OverrideApiError> {
+    let compiled = spec
+        .compile_regex()
+        .map_err(|err| OverrideApiError::FieldErrors(vec![FieldError::new("name", err.message_key)]))?;
+    let is_target_scope = matches!(scope, OverrideScope::Target(_));
+
+    // Every set-valued name/title op, in request order. Clears and resets rewrite nothing.
+    let mut checks: Vec<(&NormalizedPatch, &'static str, &String)> = Vec::new();
+    for patch in patches {
+        if let Some(OverrideFieldOp::Set(value)) = patch.patch.name.as_ref() {
+            checks.push((patch, "name", value));
+        }
+        if let Some(OverrideFieldOp::Set(value)) = patch.patch.title.as_ref() {
+            checks.push((patch, "title", value));
+        }
+    }
+    if checks.is_empty() {
+        return Ok(());
+    }
+
+    let target_id = match scope {
+        OverrideScope::Target(name) => find_target_by_name(&app_state.app_config, name).map(|target| target.id),
+        OverrideScope::Input(_) => None,
+    };
+    let target = match target_id {
+        Some(id) => Some(
+            app_state
+                .app_config
+                .get_target_by_id(id)
+                .ok_or_else(|| OverrideApiError::not_found(format!("Unknown target id {id}")))?,
+        ),
+        None => None,
+    };
+    let sources = app_state.app_config.sources.load();
+    let aliases = InputAliasMap::from_inputs(&sources.inputs);
+    drop(sources);
+
+    // Group the checks by their parent input string, in first-seen order.
+    let mut parent_order: Vec<String> = Vec::new();
+    let mut wanted_by_parent: HashMap<String, HashSet<OverrideKey>> = HashMap::new();
+    for (patch, _, _) in &checks {
+        let parent = patch.input.clone().unwrap_or_else(|| scope.name().to_string());
+        if !wanted_by_parent.contains_key(&parent) {
+            parent_order.push(parent.clone());
+        }
+        wanted_by_parent.entry(parent).or_default().insert(OverrideKey::new(patch.kind, Arc::from(patch.id.as_str())));
+    }
+
+    let parents = load_rewrite_parents(app_state, &parent_order, &wanted_by_parent, &aliases).await?;
+
+    let target_file = match &target {
+        Some(target) => {
+            let loaded = load_scope(app_state, &OverrideScope::Target(target.name.clone())).await?;
+            match loaded.parsed {
+                OverrideParseResult::Valid { file, .. } => Some(file),
+                _ => None,
+            }
+        }
+        None => None,
+    };
+    let processed = match &target {
+        Some(target) => scan_target_providers(app_state, target, &aliases, &wanted_by_parent).await?,
+        None => HashMap::new(),
+    };
+
+    let mut errors = Vec::new();
+    for (patch, field, value) in checks {
+        let parent = patch.input.clone().unwrap_or_else(|| scope.name().to_string());
+        let Some(data) = parents.get(&parent) else {
+            errors.push(FieldError::new(field, "error.bulk_rewrite_mismatch").with_entry(patch.id.clone()));
+            continue;
+        };
+        let key = OverrideKey::new(patch.kind, Arc::from(patch.id.as_str()));
+        let provenance = OverrideProvenanceDto {
+            provider: data.providers.get(&key).cloned(),
+            input_override: data
+                .input_file
+                .as_ref()
+                .and_then(|file| stored_item(file, None, patch.kind, &patch.id))
+                .map(fields_of),
+            target_override: target_file
+                .as_ref()
+                .and_then(|file| stored_item(file, Some(&data.parent_name), patch.kind, &patch.id))
+                .map(fields_of),
+            processed: processed.get(&(data.parent_name.clone(), key.clone())).cloned(),
+            pending_per_target: Vec::new(),
+            ambiguous: false,
+        };
+        // Without a current value from any layer the rewrite cannot
+        // be verified: the patch names an item that no source
+        // carries, so it must not pass silently.
+        let Some(current) = rewrite_current_value(&provenance, is_target_scope, field) else {
+            errors.push(FieldError::new(field, "error.bulk_rewrite_mismatch").with_entry(patch.id.clone()));
+            continue;
+        };
+        match shared::model::rewrite_value(&current, spec, compiled.as_ref()) {
+            Ok(expected) if expected == *value => {}
+            Ok(_) => {
+                errors.push(FieldError::new(field, "error.bulk_rewrite_mismatch").with_entry(patch.id.clone()));
+            }
+            Err(err) => errors.push(FieldError::new(field, err.message_key).with_entry(patch.id.clone())),
+        }
+    }
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(OverrideApiError::FieldErrors(errors))
+    }
+}
+
 async fn save_overrides(
     app_state: &Arc<AppState>,
     request: OverrideSaveRequest,
@@ -832,7 +1120,11 @@ async fn save_overrides(
     let sources = app_state.app_config.sources.load();
     let aliases = InputAliasMap::from_inputs(&sources.inputs);
     drop(sources);
+    let rewrite = request.rewrite.clone();
     let patches = normalize_patches(&scope, &aliases, request.patches)?;
+    if let Some(spec) = &rewrite {
+        verify_rewrite_patches(app_state, &scope, &patches, spec).await?;
+    }
     let patch_items = build_patch_items(app_state, &aliases, &scope, patches).await;
     let base = OverrideRevision(request.base_revision);
     match app_state.override_repository().apply_patches(&scope, &base, patch_items).await {
@@ -1179,6 +1471,7 @@ fn discard_patch(existing: Option<&ItemOverride>) -> ItemOverridePatch {
         time_shift: Some(OverrideFieldOp::Reset),
         title: Some(OverrideFieldOp::Reset),
         tmdb: Some(OverrideFieldOp::Reset),
+        hidden: Some(OverrideFieldOp::Reset),
         remove_unknown: existing.map(|item| item.unknown.keys().cloned().collect()).unwrap_or_default(),
     }
 }
@@ -1479,6 +1772,132 @@ pub(super) async fn playlist_epg_search(
 ) -> Response {
     match epg_search(&app_state, &query).await {
         Ok(results) => ok_json(results),
+        Err(err) => err.into_response(),
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// POST /playlist/epg/proposals
+// ---------------------------------------------------------------------------------------------
+
+/// Upper bound of guide channels one proposal request offers to the matcher.
+const EPG_PROPOSAL_MAX_GUIDE_CHANNELS: usize = 10_000;
+
+/// Upper bound of items one proposal request may name. A listing
+/// page stays far below this; batches past it never reach the
+/// matcher.
+const EPG_PROPOSAL_MAX_ITEMS: usize = 1_000;
+
+/// Every channel of a target's EPG database as `(id, display name)` pairs, for the smart matcher.
+async fn target_guide_channels(
+    app_state: &Arc<AppState>,
+    target: &ConfigTarget,
+) -> Result<Vec<(String, String)>, OverrideApiError> {
+    let config = app_state.app_config.config.load();
+    let epg_path = get_epg_path_for_target_by_type(&config, target, TargetType::Xtream)
+        .or_else(|| get_epg_path_for_target_by_type(&config, target, TargetType::M3u));
+    drop(config);
+    let Some(epg_path) = epg_path else {
+        return Ok(Vec::new());
+    };
+    if !tokio::fs::try_exists(&epg_path).await.unwrap_or(false) {
+        return Ok(Vec::new());
+    }
+    with_epg_query(&app_state.epg_scans, &app_state.app_config.file_locks, &epg_path, move |query, epg_path, cancel| {
+        let mut channels = Vec::new();
+        for entry in query.iter() {
+            check_scan_cancelled(cancel)?;
+            let (_key, channel) = entry.map_err(|err| {
+                TuliproxError::RepositoryEpg(format!("Cannot read EPG database {}: {err}", epg_path.display()))
+            })?;
+            let display_name =
+                channel.title.as_deref().map(str::trim).filter(|title| !title.is_empty()).unwrap_or(&channel.id);
+            channels.push((channel.id.to_string(), display_name.to_string()));
+            if channels.len() >= EPG_PROPOSAL_MAX_GUIDE_CHANNELS {
+                break;
+            }
+        }
+        Ok(channels)
+    })
+    .await
+    .map_err(|err| OverrideApiError::internal(format!("Failed to read the EPG database: {err}")))
+}
+
+/// The smart-match configuration of the first input of the target's source block, else an enabled default.
+fn smart_match_for_target(
+    app_state: &Arc<AppState>,
+    target: &ConfigTarget,
+) -> tuliprox_core::model::EpgSmartMatchConfig {
+    let sources = app_state.app_config.sources.load();
+    if let Some(block) =
+        sources.sources.iter().find(|block| block.targets.iter().any(|candidate| candidate.name == target.name))
+    {
+        for input_name in &block.inputs {
+            if let Some(input) = sources.inputs.iter().find(|input| &input.name == input_name) {
+                if let Some(config) = input.epg.as_ref().and_then(|epg| epg.smart_match.clone()) {
+                    return config;
+                }
+            }
+        }
+    }
+    let mut dto = shared::model::EpgSmartMatchConfigDto { enabled: true, fuzzy_matching: true, ..Default::default() };
+    let _ = dto.prepare();
+    tuliprox_core::model::EpgSmartMatchConfig::from(dto)
+}
+
+async fn epg_proposals(
+    app_state: &Arc<AppState>,
+    request: EpgProposalRequestDto,
+) -> Result<EpgProposalsResponseDto, OverrideApiError> {
+    if request.items.len() > EPG_PROPOSAL_MAX_ITEMS {
+        return Err(OverrideApiError::bad_request(format!(
+            "Too many items: {} (maximum {EPG_PROPOSAL_MAX_ITEMS})",
+            request.items.len()
+        )));
+    }
+    let target = app_state
+        .app_config
+        .get_target_by_id(request.target_id)
+        .ok_or_else(|| OverrideApiError::not_found(format!("Unknown target id {}", request.target_id)))?;
+    let guide = target_guide_channels(app_state, &target).await?;
+    let smart_match = smart_match_for_target(app_state, &target);
+    let names: Vec<String> = request.items.iter().map(|item| item.name.clone()).collect();
+    // Matching is CPU-bound over the whole guide: keep it off the
+    // async workers so a large batch cannot stall streams.
+    let (threshold, proposals) = tokio::task::spawn_blocking(move || {
+        tuliprox_processing::processor::EpgIdCache::proposals_for(&names, &guide, &smart_match)
+    })
+    .await
+    .map_err(|err| OverrideApiError::internal(format!("EPG proposal matching failed: {err}")))?;
+    let proposals = request
+        .items
+        .into_iter()
+        .zip(proposals)
+        .map(|(item, proposal)| {
+            let (epg_channel_id, score, exact) = match proposal {
+                Some((id, score, exact)) => (Some(id), Some(score), exact),
+                None => (None, None, false),
+            };
+            EpgProposalDto {
+                input: item.input,
+                kind: item.kind,
+                id: item.id,
+                name: item.name,
+                epg_channel_id,
+                score,
+                exact,
+            }
+        })
+        .collect();
+    Ok(EpgProposalsResponseDto { threshold, proposals })
+}
+
+pub(super) async fn playlist_epg_proposals(
+    State(app_state): State<Arc<AppState>>,
+    axum::extract::Json(request): axum::extract::Json<EpgProposalRequestDto>,
+) -> Response {
+    match epg_proposals(&app_state, request).await {
+        Ok(dto) => ok_json(dto),
         Err(err) => err.into_response(),
     }
 }

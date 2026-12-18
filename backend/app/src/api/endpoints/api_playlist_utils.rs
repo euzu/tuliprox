@@ -172,6 +172,12 @@ pub(in crate::api::endpoints) async fn get_playlist_for_target(
                 Err(error) => Some(Err(error)),
             });
             return stream_json_or_bin_response_try_stream(accept, converted_stream).into_response();
+        } else if target.has_output(TargetType::Subsonic) && app_state.app_config.target_has_music(&target.name) {
+            // A music-only target has no playlist items; the explorer
+            // shows its music catalog instead of an error. A Subsonic
+            // output without a music input is a misconfiguration and
+            // falls through to the invalid-arguments answer instead.
+            return empty_json_list_response();
         }
     }
     (axum::http::StatusCode::BAD_REQUEST, axum::Json(json!({"error": "Invalid Arguments"}))).into_response()
@@ -843,5 +849,120 @@ mod tests {
         let other_source = super::apply_raw_item_effective_rating(other_source, Some(&provider_config));
         assert_eq!(other_source.effective_rating, Some(5.5));
         assert_eq!(other_source.rating_origin, Some(shared::model::UiRatingOrigin::Provider));
+    }
+
+    #[tokio::test]
+    async fn playlist_for_music_only_target_answers_an_empty_list() {
+        use crate::{
+            api::model::create_test_app_state,
+            model::{Config, ConfigInput, ConfigSource, ConfigTarget, SourcesConfig},
+        };
+        use axum::response::IntoResponse;
+        use shared::model::InputType;
+        use std::sync::Arc;
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let config = Config {
+            storage_dir: dir.path().to_string_lossy().to_string(),
+            backup_dir: Some(dir.path().join("backup").to_string_lossy().into_owned()),
+            ..Config::default()
+        };
+        let app_state = create_test_app_state(config);
+        let target = Arc::new(ConfigTarget {
+            managed_channels: Vec::new(),
+            curation: None,
+            id: 9,
+            enabled: true,
+            name: "music-only".to_string(),
+            options: None,
+            sort: None,
+            filter: tuliprox_core::model::StagedFilter::default(),
+            output: vec![tuliprox_core::model::TargetOutput::Subsonic(
+                tuliprox_core::model::SubsonicTargetOutput::default(),
+            )],
+            rename: None,
+            mapping_ids: None,
+            mapping: Arc::default(),
+            favourites: None,
+            processing_order: shared::model::ProcessingOrder::default(),
+            execution_plan: tuliprox_core::model::TargetExecutionPlan::default(),
+            watch: None,
+            use_memory_cache: false,
+        });
+        app_state.app_config.sources.store(Arc::new(SourcesConfig {
+            inputs: vec![Arc::new(ConfigInput {
+                name: Arc::from("music-lib"),
+                input_type: InputType::MusicLibrary,
+                enabled: true,
+                ..ConfigInput::default()
+            })],
+            sources: vec![ConfigSource { inputs: vec![Arc::from("music-lib")], targets: vec![Arc::clone(&target)] }],
+            ..SourcesConfig::default()
+        }));
+
+        let response = super::get_playlist_for_target(Some(&target), &app_state, XtreamCluster::Live, None, true)
+            .await
+            .into_response();
+        assert_eq!(response.status(), axum::http::StatusCode::OK);
+        let bytes = axum::body::to_bytes(response.into_body(), 1_000_000).await.expect("body reads");
+        assert_eq!(bytes.as_ref(), b"[]");
+    }
+
+    #[tokio::test]
+    async fn playlist_for_subsonic_target_without_music_input_is_bad_request() {
+        use crate::{
+            api::model::create_test_app_state,
+            model::{Config, ConfigInput, ConfigSource, ConfigTarget, SourcesConfig},
+        };
+        use axum::response::IntoResponse;
+        use shared::model::InputType;
+        use std::sync::Arc;
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let config = Config {
+            storage_dir: dir.path().to_string_lossy().to_string(),
+            backup_dir: Some(dir.path().join("backup").to_string_lossy().into_owned()),
+            ..Config::default()
+        };
+        let app_state = create_test_app_state(config);
+        let target = Arc::new(ConfigTarget {
+            managed_channels: Vec::new(),
+            curation: None,
+            id: 9,
+            enabled: true,
+            name: "misconfigured-music".to_string(),
+            options: None,
+            sort: None,
+            filter: tuliprox_core::model::StagedFilter::default(),
+            output: vec![tuliprox_core::model::TargetOutput::Subsonic(
+                tuliprox_core::model::SubsonicTargetOutput::default(),
+            )],
+            rename: None,
+            mapping_ids: None,
+            mapping: Arc::default(),
+            favourites: None,
+            processing_order: shared::model::ProcessingOrder::default(),
+            execution_plan: tuliprox_core::model::TargetExecutionPlan::default(),
+            watch: None,
+            use_memory_cache: false,
+        });
+        // The Subsonic output is fed only by a plain M3U input: no
+        // music input reaches the target, so the empty-list shortcut
+        // must not mask the misconfiguration.
+        app_state.app_config.sources.store(Arc::new(SourcesConfig {
+            inputs: vec![Arc::new(ConfigInput {
+                name: Arc::from("plain-m3u"),
+                input_type: InputType::M3u,
+                enabled: true,
+                ..ConfigInput::default()
+            })],
+            sources: vec![ConfigSource { inputs: vec![Arc::from("plain-m3u")], targets: vec![Arc::clone(&target)] }],
+            ..SourcesConfig::default()
+        }));
+
+        let response = super::get_playlist_for_target(Some(&target), &app_state, XtreamCluster::Live, None, true)
+            .await
+            .into_response();
+        assert_eq!(response.status(), axum::http::StatusCode::BAD_REQUEST);
     }
 }

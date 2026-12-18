@@ -259,6 +259,10 @@ pub struct ConfigTargetViewProps {
     pub(crate) target: Option<Rc<ConfigTargetDto>>,
     #[prop_or(true)]
     pub(crate) allow_write: bool,
+    /// The edited target reads music inputs only: IPTV-only settings
+    /// and pages stay hidden then.
+    #[prop_or_default]
+    pub(crate) music_only: bool,
 }
 
 #[component]
@@ -291,7 +295,24 @@ pub fn ConfigTargetView(props: &ConfigTargetViewProps) -> Html {
         });
     }
 
-    let show_managed = is_managed_channel_available(&plugins, !target_form_state.form.managed_channels.is_empty());
+    let show_managed = !props.music_only
+        && is_managed_channel_available(&plugins, !target_form_state.form.managed_channels.is_empty());
+    {
+        let view_visible = view_visible.clone();
+        use_effect_with(props.music_only, move |music_only| {
+            if *music_only
+                && matches!(
+                    *view_visible,
+                    TargetFormPage::FailoverGroups
+                        | TargetFormPage::Mapping
+                        | TargetFormPage::Watch
+                        | TargetFormPage::ManagedChannels
+                )
+            {
+                view_visible.set(TargetFormPage::Main);
+            }
+        });
+    }
     {
         let view_visible = view_visible.clone();
         use_effect_with(show_managed, move |show| {
@@ -452,8 +473,11 @@ pub fn ConfigTargetView(props: &ConfigTargetViewProps) -> Html {
             html! {
                 <Card class="tp__config-view__card">
                 <div class="tp__target-options">
-                    { edit_field_bool!(target_options_state, translate.t(LABEL_IGNORE_LOGO), ignore_logo,  ConfigTargetOptionsFormAction::IgnoreLogo) }
+                    { html_if!(!props.music_only, {
+                        edit_field_bool!(target_options_state, translate.t(LABEL_IGNORE_LOGO), ignore_logo,  ConfigTargetOptionsFormAction::IgnoreLogo)
+                    }) }
                     { edit_field_bool!(target_options_state, translate.t(LABEL_REMOVE_DUPLICATES), remove_duplicates, ConfigTargetOptionsFormAction::RemoveDuplicates) }
+                    { html_if!(!props.music_only, {
                     <div class="tp__target-options__group">
                         <div class="tp__target-options__heading">
                             <span class="tp__form-field__label">{ translate.t(LABEL_SHARE_LIVE_STREAMS) }</span>
@@ -475,7 +499,9 @@ pub fn ConfigTargetView(props: &ConfigTargetViewProps) -> Html {
                             ) }
                         </div>
                     </div>
-                    { render_epg_output(false) }
+                    }) }
+                    { html_if!(!props.music_only, { render_epg_output(false) }) }
+                    { html_if!(!props.music_only, {
                     <div class="tp__target-options__group">
                         <div class="tp__target-options__heading">
                             <span class="tp__form-field__label">{ translate.t(LABEL_FORCE_REDIRECT) }</span>
@@ -493,6 +519,7 @@ pub fn ConfigTargetView(props: &ConfigTargetViewProps) -> Html {
                             </div>
                         </div>
                     </div>
+                    }) }
                 </div>
                 </Card>
             }
@@ -500,8 +527,11 @@ pub fn ConfigTargetView(props: &ConfigTargetViewProps) -> Html {
             html! {
                 <Card class="tp__config-view__card">
                     <div class="tp__target-options">
-                        { config_field_bool!(target_options_state.form, translate.t(LABEL_IGNORE_LOGO), ignore_logo) }
+                        { html_if!(!props.music_only, {
+                            config_field_bool!(target_options_state.form, translate.t(LABEL_IGNORE_LOGO), ignore_logo)
+                        }) }
                         { config_field_bool!(target_options_state.form, translate.t(LABEL_REMOVE_DUPLICATES), remove_duplicates) }
+                        { html_if!(!props.music_only, {
                         <div class="tp__target-options__group">
                             <div class="tp__target-options__heading">
                                 <span class="tp__form-field__label">{ translate.t(LABEL_SHARE_LIVE_STREAMS) }</span>
@@ -523,7 +553,9 @@ pub fn ConfigTargetView(props: &ConfigTargetViewProps) -> Html {
                                 ) }
                             </div>
                         </div>
-                        { render_epg_output(true) }
+                        }) }
+                        { html_if!(!props.music_only, { render_epg_output(true) }) }
+                        { html_if!(!props.music_only, {
                         <div class="tp__target-options__group">
                             <div class="tp__target-options__heading">
                                 <span class="tp__form-field__label">{ translate.t(LABEL_FORCE_REDIRECT) }</span>
@@ -536,6 +568,7 @@ pub fn ConfigTargetView(props: &ConfigTargetViewProps) -> Html {
                                 </div>
                             </div>
                         </div>
+                        }) }
                     </div>
                 </Card>
             }
@@ -543,7 +576,7 @@ pub fn ConfigTargetView(props: &ConfigTargetViewProps) -> Html {
     };
 
     let render_bouquet_input = || {
-        if !can_read_bouquets {
+        if props.music_only || !can_read_bouquets {
             return html! {};
         }
         let status = match &*bouquet_status {
@@ -593,7 +626,7 @@ pub fn ConfigTargetView(props: &ConfigTargetViewProps) -> Html {
 
     let render_failover_groups_link = || {
         let enabled = target_options_state.form.failover_groups.is_some_and(|config| config.enabled);
-        if !can_read_bouquets || !enabled || bouquet_target_name.is_empty() {
+        if props.music_only || !can_read_bouquets || !enabled || bouquet_target_name.is_empty() {
             return html! {};
         }
         let on_open = {
@@ -631,7 +664,9 @@ pub fn ConfigTargetView(props: &ConfigTargetViewProps) -> Html {
                 <Card class="tp__config-view__card">
                 <div class="tp__config-view__cols-2">
                 { edit_field_bool!(target_form_state, translate.t(LABEL_ENABLED), enabled,  ConfigTargetFormAction::Enabled) }
-                { edit_field_bool!(target_form_state, translate.t(LABEL_USE_MEMORY_CACHE), use_memory_cache,  ConfigTargetFormAction::UseMemoryCache) }
+                { html_if!(!props.music_only, {
+                    edit_field_bool!(target_form_state, translate.t(LABEL_USE_MEMORY_CACHE), use_memory_cache,  ConfigTargetFormAction::UseMemoryCache)
+                }) }
                 </div>
                 { edit_field_text!(target_form_state, translate.t(LABEL_NAME), name, ConfigTargetFormAction::Name) }
                 { config_field_child!(translate.t(LABEL_FILTER), "TARGET_FORM.FILTER", {
@@ -645,7 +680,8 @@ pub fn ConfigTargetView(props: &ConfigTargetViewProps) -> Html {
                 })}
                 { render_bouquet_input() }
                 { render_failover_groups_link() }
-                { config_field_child!(translate.t(LABEL_PERSIST_FILTER), "TARGET_FORM.PERSIST_FILTER", {
+                { html_if!(!props.music_only, {
+                config_field_child!(translate.t(LABEL_PERSIST_FILTER), "TARGET_FORM.PERSIST_FILTER", {
                        html! {
                             <FilterInput filter={target_form_state_3.form.filter.persist.clone()} on_change={Callback::from(move |new_filter: Option<String>| {
                                 let mut filter = target_form_state_3.form.filter.clone();
@@ -653,9 +689,10 @@ pub fn ConfigTargetView(props: &ConfigTargetViewProps) -> Html {
                                 target_form_state_3.dispatch(ConfigTargetFormAction::Filter(filter));
                             })} />
                        }
-                })}
+                }) }) }
 
-                { config_field_child!(translate.t(LABEL_PROCESSING_ORDER), "TARGET_FORM.PROCESSING_ORDER", {
+                { html_if!(!props.music_only, {
+                config_field_child!(translate.t(LABEL_PROCESSING_ORDER), "TARGET_FORM.PROCESSING_ORDER", {
                        html! {
                            <Select
                             name={"processing_order"}
@@ -668,7 +705,7 @@ pub fn ConfigTargetView(props: &ConfigTargetViewProps) -> Html {
                             })}
                             options={processing_orders.clone()}
                         />
-                   }})}
+                   }}) }) }
                 </Card>
             }
         } else {
@@ -676,7 +713,9 @@ pub fn ConfigTargetView(props: &ConfigTargetViewProps) -> Html {
                 <Card class="tp__config-view__card">
                     <div class="tp__config-view__cols-2">
                         { config_field_bool!(target_form_state.form, translate.t(LABEL_ENABLED), enabled) }
-                        { config_field_bool!(target_form_state.form, translate.t(LABEL_USE_MEMORY_CACHE), use_memory_cache) }
+                        { html_if!(!props.music_only, {
+                            config_field_bool!(target_form_state.form, translate.t(LABEL_USE_MEMORY_CACHE), use_memory_cache)
+                        }) }
                     </div>
                     { config_field!(target_form_state.form, translate.t(LABEL_NAME), name) }
                     { config_field_child!(
@@ -684,18 +723,20 @@ pub fn ConfigTargetView(props: &ConfigTargetViewProps) -> Html {
                         "TARGET_FORM.FILTER",
                         { html! { <span class="tp__form-field__value">{target_form_state.form.filter.processing.clone().unwrap_or_default()}</span> } }
                     ) }
-                    { config_field_child!(
+                    { html_if!(!props.music_only, {
+                    config_field_child!(
                         translate.t(LABEL_PERSIST_FILTER),
                         "TARGET_FORM.PERSIST_FILTER",
                         { html! { <span class="tp__form-field__value">{target_form_state.form.filter.persist.clone().unwrap_or_default()}</span> } }
-                    ) }
+                    ) }) }
                     { render_bouquet_input() }
                     { render_failover_groups_link() }
-                    { config_field_child!(
+                    { html_if!(!props.music_only, {
+                    config_field_child!(
                         translate.t(LABEL_PROCESSING_ORDER),
                         "TARGET_FORM.PROCESSING_ORDER",
                         { html! { <span class="tp__form-field__value">{target_form_state.form.processing_order.to_string()}</span> } }
-                    ) }
+                    ) }) }
                 </Card>
             }
         }
@@ -724,6 +765,9 @@ pub fn ConfigTargetView(props: &ConfigTargetViewProps) -> Html {
     };
 
     let render_mapping = || {
+        if props.music_only {
+            return html! {};
+        }
         if props.allow_write {
             html! {
                 <Card class="tp__config-view__card">
@@ -767,7 +811,7 @@ pub fn ConfigTargetView(props: &ConfigTargetViewProps) -> Html {
     let render_edit_mode = || {
         html! {
             <div class="tp__source-editor-form__body">
-            if let Some(curation) = &target_form_state.form.curation {
+            if let Some(curation) = target_form_state.form.curation.as_ref().filter(|_| !props.music_only) {
                 <Card class="tp__config-view__card">
                     <p>{translate.t("LABEL.CURATION_YAML_NOTICE")}</p>
                     { config_field_bool!(curation, translate.t(LABEL_ENABLED), enabled) }
@@ -788,15 +832,21 @@ pub fn ConfigTargetView(props: &ConfigTargetViewProps) -> Html {
                 <Panel value={TargetFormPage::Options.intern()} active={view_visible.intern()}>
                 {render_options()}
                 </Panel>
-                <Panel value={TargetFormPage::FailoverGroups.intern()} active={view_visible.intern()}>
-                {render_failover_groups()}
-                </Panel>
-                <Panel value={TargetFormPage::Mapping.intern()} active={view_visible.intern()}>
-                {render_mapping()}
-                </Panel>
-                <Panel value={TargetFormPage::Watch.intern()} active={view_visible.intern()}>
-                {render_watch()}
-                </Panel>
+                {html_if!(!props.music_only, {
+                    <Panel value={TargetFormPage::FailoverGroups.intern()} active={view_visible.intern()}>
+                    {render_failover_groups()}
+                    </Panel>
+                })}
+                {html_if!(!props.music_only, {
+                    <Panel value={TargetFormPage::Mapping.intern()} active={view_visible.intern()}>
+                    {render_mapping()}
+                    </Panel>
+                })}
+                {html_if!(!props.music_only, {
+                    <Panel value={TargetFormPage::Watch.intern()} active={view_visible.intern()}>
+                    {render_watch()}
+                    </Panel>
+                })}
                 {html_if!(show_managed, {
                     <Panel value={TargetFormPage::ManagedChannels.intern()} active={view_visible.intern()}>
                     {render_managed()}
@@ -812,9 +862,13 @@ pub fn ConfigTargetView(props: &ConfigTargetViewProps) -> Html {
             <div class="tp__source-editor-form__sidebar">
             <IconButton class={format!("tp__app-sidebar-menu--{}{}", TargetFormPage::Main, if *view_visible == TargetFormPage::Main { " active" } else {""})}  icon="Settings" hint={translate.t(LABEL_MAIN)} name={TargetFormPage::Main.to_string()} onclick={&handle_menu_click}></IconButton>
             <IconButton class={format!("tp__app-sidebar-menu--{}{}", TargetFormPage::Options, if *view_visible == TargetFormPage::Options { " active" } else {""})}  icon="Options" hint={translate.t(LABEL_OPTIONS)} name={TargetFormPage::Options.to_string()} onclick={&handle_menu_click}></IconButton>
+            {html_if!(!props.music_only, {
+            <>
             <IconButton class={format!("tp__app-sidebar-menu--{}{}", TargetFormPage::FailoverGroups, if *view_visible == TargetFormPage::FailoverGroups { " active" } else {""})}  icon="Failover" hint={translate.t(LABEL_FAILOVER_GROUPS)} name={TargetFormPage::FailoverGroups.to_string()} onclick={&handle_menu_click}></IconButton>
             <IconButton class={format!("tp__app-sidebar-menu--{}{}", TargetFormPage::Mapping, if *view_visible == TargetFormPage::Mapping { " active" } else {""})}  icon="Mapping" hint={translate.t(LABEL_MAPPING)} name={TargetFormPage::Mapping.to_string()} onclick={&handle_menu_click}></IconButton>
             <IconButton class={format!("tp__app-sidebar-menu--{}{}", TargetFormPage::Watch, if *view_visible == TargetFormPage::Watch { " active" } else {""})}  icon="Visibility" hint={translate.t(LABEL_WATCH)} name={TargetFormPage::Watch.to_string()} onclick={&handle_menu_click}></IconButton>
+            </>
+            })}
             {html_if!(show_managed, {
                 <IconButton class={format!("tp__app-sidebar-menu--{}{}", TargetFormPage::ManagedChannels, if *view_visible == TargetFormPage::ManagedChannels { " active" } else {""})} icon="Plugin" hint={translate.t(LABEL_MANAGED_CHANNELS)} name={TargetFormPage::ManagedChannels.to_string()} onclick={&handle_menu_click}></IconButton>
             })}

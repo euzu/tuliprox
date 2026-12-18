@@ -70,6 +70,7 @@ pub(super) async fn playlist_webplayer_stream(
             &app_state,
             target_id,
             ApiStreamRequest::from_access_token(ctxt, &token, &stream_id, ""),
+            false,
         )
         .await
         .into_response();
@@ -117,6 +118,7 @@ pub(super) async fn playlist_webplayer_stream(
         None,
         Some(source),
         Some(resolved_target.clone()),
+        false,
         false,
     )
     .await;

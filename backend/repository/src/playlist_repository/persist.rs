@@ -26,7 +26,7 @@ use crate::{
 use log::warn;
 use shared::{
     error::TuliproxError,
-    model::{archive_info, ClusterFlags, PlaylistGroup, UUIDType, VirtualId, XtreamCluster},
+    model::{archive_info, ClusterFlags, PlaylistGroup, TargetType, UUIDType, VirtualId, XtreamCluster},
 };
 use std::{
     collections::HashSet,
@@ -34,7 +34,7 @@ use std::{
     sync::Arc,
 };
 use tuliprox_core::{
-    model::{AppConfig, Config, ConfigTarget, Epg, TargetOutput},
+    model::{AppConfig, Config, ConfigTarget, Epg, M3uTargetOutput, TargetOutput},
     utils::FileWriteGuard,
 };
 
@@ -615,6 +615,24 @@ async fn persist_locked_playlist_views(
             // Rendered afterwards by the processing crate, which owns the plugin host (plan §18
             // *W6a seam freeze*, output providers); like HdHomeRun there is nothing to persist here.
             TargetOutput::HdHomeRun(_) | TargetOutput::Plugin(_) => Ok(()),
+            // No playlist file; without an xtream or m3u output the music
+            // radio list reads the stations from this database.
+            TargetOutput::Subsonic(_) => {
+                if target.has_output(TargetType::M3u) || target.has_output(TargetType::Xtream) {
+                    Ok(())
+                } else {
+                    m3u_write_playlist_tracked(
+                        app_config,
+                        target,
+                        &M3uTargetOutput::default(),
+                        &target_path,
+                        pl,
+                        allows_empty_base,
+                        publication,
+                    )
+                    .await
+                }
+            }
         };
 
         match result {

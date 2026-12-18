@@ -1476,6 +1476,7 @@ pub fn ExplorerEditPanel(props: &ExplorerEditPanelProps) -> Html {
                 name: scope_name,
                 base_revision: base_rev,
                 patches: vec![patch_dto],
+                rewrite: None,
             };
 
             is_saving.set(true);

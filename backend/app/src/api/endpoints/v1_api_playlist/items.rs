@@ -14,13 +14,14 @@ use super::{
 use crate::{
     api::{
         endpoints::{extract_form_query::FormQuery, xmltv_api::get_epg_path_for_target_by_type},
-        model::{AppState, EpgKeySet},
+        model::{AppState, EpgKeySet, HiddenInputFingerprint, HiddenOverlayFingerprint, HiddenOverlayKey},
     },
     model::{ConfigInput, ConfigTarget},
     repository::{
-        get_input_media_server_playlist_file_path, get_input_storage_path, iter_raw_m3u_input_playlist,
-        iter_raw_m3u_target_playlist, iter_raw_playlist, iter_raw_xtream_input_playlist,
-        iter_raw_xtream_target_playlist, LockedReceiverStream, Xtream,
+        get_input_m3u_playlist_file_path, get_input_media_server_playlist_file_path, get_input_storage_path,
+        iter_raw_m3u_input_playlist, iter_raw_m3u_target_playlist, iter_raw_playlist, iter_raw_xtream_input_playlist,
+        iter_raw_xtream_target_playlist, xtream_get_file_path, LockedReceiverStream, OverrideParseResult,
+        OverrideScope, Xtream,
     },
     utils::{with_folded_epg_id, EpgIdOutputCase},
 };
@@ -31,13 +32,22 @@ use serde_json::Value;
 use shared::{
     error::TuliproxError,
     model::{
-        InputType, M3uPlaylistItem, PlaylistItemType, StreamProperties, TargetType, UUIDType, XtreamCluster,
+        FieldDelta, InputOverrideSections, InputType, ItemOverride, M3uPlaylistItem, OverrideItemKind, PlaylistItem,
+        PlaylistItemHeader, PlaylistItemType, StreamProperties, TargetType, UUIDType, XtreamCluster,
         XtreamPlaylistItem,
     },
 };
-use std::{borrow::Cow, future::Future, ops::ControlFlow, sync::Arc};
+use std::{
+    borrow::Cow,
+    collections::{BTreeMap, HashMap, HashSet},
+    future::Future,
+    ops::ControlFlow,
+    pin::Pin,
+    sync::Arc,
+    time::UNIX_EPOCH,
+};
 use tokio_stream::StreamExt;
-use tuliprox_core::model::{override_key_for, AppConfig, InputAliasMap, ProxyUserCredentials};
+use tuliprox_core::model::{apply_override, override_key_for, AppConfig, InputAliasMap, ProxyUserCredentials};
 
 query_enum! {
     /// Record fields a client can project with `fields`.
@@ -214,6 +224,35 @@ impl StoredPlaylistRecord for M3uPlaylistItem {
     fn cluster(&self) -> XtreamCluster { self.item_type.cluster() }
 
     fn category_id(&self) -> Option<u32> { None }
+
+    fn channel_no(&self) -> u32 { self.chno }
+
+    fn source_ordinal(&self) -> u32 { self.source_ordinal }
+
+    fn additional_properties(&self) -> Option<&StreamProperties> { self.additional_properties.as_ref() }
+}
+
+impl StoredPlaylistRecord for PlaylistItemHeader {
+    shared_str_accessors!(name, title, group, logo, logo_small, parent_code, rec, input_name, input_stream_id);
+
+    fn virtual_id(&self) -> u32 { self.virtual_id.get() }
+
+    fn provider_id(&self) -> Cow<'_, str> { Cow::Borrowed(&self.id) }
+
+    fn with_provider_id<T>(&self, visit: impl FnOnce(&str) -> T) -> T { visit(&self.id) }
+
+    fn override_id(&self, aliases: &InputAliasMap) -> Option<Arc<str>> {
+        let url = if self.input_url.is_empty() { &self.url } else { &self.input_url };
+        override_key_for(&self.id, url, &self.input_name, self.item_type, aliases).map(|key| key.id)
+    }
+
+    fn epg_channel_id(&self) -> Option<&str> { self.epg_channel_id.as_deref() }
+
+    fn item_type(&self) -> PlaylistItemType { self.item_type }
+
+    fn cluster(&self) -> XtreamCluster { self.xtream_cluster }
+
+    fn category_id(&self) -> Option<u32> { Some(self.category_id) }
 
     fn channel_no(&self) -> u32 { self.chno }
 
@@ -453,6 +492,40 @@ struct ItemPage {
     /// Stored records the database reader could not decode; they are in neither `total_matched` nor `items`.
     skipped_records: usize,
     items: Vec<ItemRow>,
+    /// `(parent input, kind name, override id)` of matched stored
+    /// records that are also hidden overlay rows; collected only
+    /// for target listings, bounded by the hidden key set, so a
+    /// full scan keeps no per-record keys.
+    matched_keys: Vec<(String, &'static str, String)>,
+}
+
+/// The override kind of one listing cluster.
+fn kind_for_cluster(cluster: XtreamCluster) -> OverrideItemKind {
+    match cluster {
+        XtreamCluster::Live => OverrideItemKind::Live,
+        XtreamCluster::Video => OverrideItemKind::Vod,
+        XtreamCluster::Series => OverrideItemKind::Series,
+    }
+}
+
+/// Wire name of an override kind, as used in hidden key tuples.
+fn override_kind_name(kind: OverrideItemKind) -> &'static str {
+    match kind {
+        OverrideItemKind::Live => "live",
+        OverrideItemKind::Vod => "vod",
+        OverrideItemKind::Series => "series",
+    }
+}
+
+/// The hidden-overlay identity of one record: parent input, kind
+/// name and override id. `None` without an override id.
+fn stored_item_key<R: StoredPlaylistRecord>(
+    record: &R,
+    aliases: &InputAliasMap,
+) -> Option<(String, &'static str, String)> {
+    let id = record.override_id(aliases)?;
+    let parent = aliases.parent_of(record.input_name()).unwrap_or(record.input_name()).to_string();
+    Some((parent, override_kind_name(OverrideItemKind::from(record.item_type())), id.to_string()))
 }
 
 /// Drains a record stream, calls `visit` for every record and returns how many stored records the reader could not
@@ -487,6 +560,8 @@ where
 }
 
 /// One pass over the stored records: counts every match and keeps only the requested window.
+/// No per-record keys are retained; callers that need the hidden
+/// intersection use [`collect_page_tracked`] with the hidden set.
 async fn collect_page<R>(
     records: LockedReceiverStream<Result<R, TuliproxError>>,
     visible: impl Fn(&R) -> bool,
@@ -497,11 +572,53 @@ async fn collect_page<R>(
 where
     R: StoredPlaylistRecord,
 {
+    collect_page_inner(records, visible, filter, fields, window, None).await
+}
+
+/// [`collect_page`] variant that retains only the matched keys
+/// present in `track_intersection`, so retained keys stay bounded
+/// by the hidden overlay size instead of the playlist size.
+#[allow(clippy::too_many_arguments)]
+async fn collect_page_tracked<R>(
+    records: LockedReceiverStream<Result<R, TuliproxError>>,
+    visible: impl Fn(&R) -> bool,
+    filter: &ItemFilter<'_>,
+    fields: &[ItemField],
+    window: PageWindow,
+    track_intersection: Option<&std::collections::HashSet<(String, &'static str, String)>>,
+) -> Result<ItemPage, TuliproxError>
+where
+    R: StoredPlaylistRecord,
+{
+    collect_page_inner(records, visible, filter, fields, window, track_intersection).await
+}
+
+async fn collect_page_inner<R>(
+    records: LockedReceiverStream<Result<R, TuliproxError>>,
+    visible: impl Fn(&R) -> bool,
+    filter: &ItemFilter<'_>,
+    fields: &[ItemField],
+    window: PageWindow,
+    track_intersection: Option<&std::collections::HashSet<(String, &'static str, String)>>,
+) -> Result<ItemPage, TuliproxError>
+where
+    R: StoredPlaylistRecord,
+{
     let mut total_matched = 0_usize;
     let mut items = Vec::with_capacity(window.limit.min(DEFAULT_PAGE_LIMIT as usize));
+    let mut matched_keys: Vec<(String, &'static str, String)> = Vec::new();
     let skipped_records = drain_records(records, |record| {
         if !visible(&record) || !filter.matches(&record) {
             return ControlFlow::Continue(());
+        }
+        if let Some(track) = track_intersection {
+            if let Some(aliases) = filter.aliases {
+                if let Some(key) = stored_item_key(&record, aliases) {
+                    if track.contains(&key) {
+                        matched_keys.push(key);
+                    }
+                }
+            }
         }
         if window.contains(total_matched) {
             items.push(project(&record, fields, filter.epg, filter.aliases));
@@ -510,7 +627,7 @@ where
         ControlFlow::Continue(())
     })
     .await?;
-    Ok(ItemPage { total_matched, skipped_records, items })
+    Ok(ItemPage { total_matched, skipped_records, items, matched_keys })
 }
 
 /// [`collect_page`] over the optional record stream of a source; `None` when no database is stored.
@@ -525,6 +642,23 @@ where
     R: StoredPlaylistRecord,
 {
     read_stored(records, |records| collect_page(records, visible, filter, fields, window)).await
+}
+
+/// [`collect_page_tracked`] over the optional record stream of a source.
+#[allow(clippy::too_many_arguments)]
+async fn collect_stored_page_tracked<R>(
+    records: Option<LockedReceiverStream<Result<R, TuliproxError>>>,
+    visible: impl Fn(&R) -> bool,
+    filter: &ItemFilter<'_>,
+    fields: &[ItemField],
+    window: PageWindow,
+    track_intersection: Option<&std::collections::HashSet<(String, &'static str, String)>>,
+) -> Result<Option<ItemPage>, TuliproxError>
+where
+    R: StoredPlaylistRecord,
+{
+    read_stored(records, |records| collect_page_tracked(records, visible, filter, fields, window, track_intersection))
+        .await
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -651,7 +785,12 @@ impl<'a> ItemsResponse<'a> {
             Some(page) if page.skipped_records > 0 => Some(skipped_records_note(page.skipped_records)),
             Some(_) => None,
         };
-        let page = page.unwrap_or(ItemPage { total_matched: 0, skipped_records: 0, items: Vec::new() });
+        let page = page.unwrap_or(ItemPage {
+            total_matched: 0,
+            skipped_records: 0,
+            items: Vec::new(),
+            matched_keys: Vec::new(),
+        });
         let returned = page.items.len();
         Self {
             source: SourceRef { kind, name },
@@ -674,6 +813,509 @@ fn read_failure(source: &str, err: &TuliproxError) -> InspectError {
     InspectError::internal("Failed to read the stored playlist database; see the server log")
 }
 
+/// Whether the effective override delta hides the item: the target delta wins over the input
+/// delta, and a clear or an explicit `false` shows the item again.
+fn effective_hidden(input_override: Option<&ItemOverride>, target_override: Option<&ItemOverride>) -> bool {
+    match target_override {
+        Some(item) if !item.hidden.is_keep() => matches!(item.hidden, FieldDelta::Set(true)),
+        _ => input_override.is_some_and(|item| matches!(item.hidden, FieldDelta::Set(true))),
+    }
+}
+
+fn override_section(sections: &InputOverrideSections, kind: OverrideItemKind) -> &BTreeMap<String, ItemOverride> {
+    match kind {
+        OverrideItemKind::Live => &sections.live,
+        OverrideItemKind::Vod => &sections.vod,
+        OverrideItemKind::Series => &sections.series,
+    }
+}
+
+/// Appends hidden overlay rows after the preset rows: their global positions start at the preset
+/// match count, so only the slice inside the requested window is kept.
+fn merge_hidden_items(page: &mut ItemPage, hidden: Vec<ItemRow>, window: PageWindow) {
+    let preset_total = page.total_matched;
+    page.total_matched += hidden.len();
+    let start = window.offset.max(preset_total);
+    let end = (window.offset + window.limit).min(preset_total + hidden.len());
+    if start < end {
+        page.items.extend(hidden.into_iter().skip(start - preset_total).take(end - start));
+    }
+}
+
+/// Stream of raw input records reduced to their headers, as the hidden overlay consumes them.
+type HiddenHeaderStream = futures::stream::BoxStream<'static, Result<PlaylistItemHeader, TuliproxError>>;
+
+/// One effectively hidden override id of one parent input, with both override layers.
+struct HiddenWanted {
+    kind: OverrideItemKind,
+    kind_name: &'static str,
+    id: String,
+    input_override: Option<ItemOverride>,
+    target_override: Option<ItemOverride>,
+}
+
+/// The wanted ids of one parent input: one streamed pass resolves all of them.
+struct HiddenGroup {
+    parent: String,
+    input: Arc<ConfigInput>,
+    wanted: Vec<HiddenWanted>,
+}
+
+/// Groups the hidden keys by parent input, keeping the (parent, kind, id) order of the map.
+fn group_hidden_keys(keys: &HiddenKeyMap, inputs_by_parent: &HashMap<String, Arc<ConfigInput>>) -> Vec<HiddenGroup> {
+    let mut groups: Vec<HiddenGroup> = Vec::new();
+    for ((parent, kind_name, id), (kind, input_override, target_override)) in keys {
+        let Some(input) = inputs_by_parent.get(parent) else {
+            continue;
+        };
+        let wanted = HiddenWanted {
+            kind: *kind,
+            kind_name,
+            id: id.clone(),
+            input_override: input_override.clone(),
+            target_override: target_override.clone(),
+        };
+        match groups.iter_mut().find(|group| &group.parent == parent) {
+            Some(group) => group.wanted.push(wanted),
+            None => groups.push(HiddenGroup { parent: parent.clone(), input: Arc::clone(input), wanted: vec![wanted] }),
+        }
+    }
+    groups
+}
+
+/// Parent inputs feeding `target`, in source order, plus the alias map of the loaded sources.
+fn hidden_parents(
+    app_state: &AppState,
+    target: &ConfigTarget,
+) -> (Vec<String>, InputAliasMap, HashMap<String, Arc<ConfigInput>>) {
+    let sources = app_state.app_config.sources.load();
+    let aliases = InputAliasMap::from_inputs(&sources.inputs);
+    let mut parents: Vec<String> = Vec::new();
+    let mut inputs_by_parent: HashMap<String, Arc<ConfigInput>> = HashMap::new();
+    for block in &sources.sources {
+        if block.targets.iter().any(|candidate| candidate.name == target.name) {
+            for input_name in &block.inputs {
+                let parent = aliases.parent_of(input_name).unwrap_or(input_name.as_ref()).to_string();
+                if !parents.contains(&parent) {
+                    parents.push(parent);
+                }
+            }
+        }
+    }
+    for parent in &parents {
+        if let Some(input) = sources
+            .inputs
+            .iter()
+            .find(|input| aliases.parent_of(&input.name).unwrap_or(input.name.as_ref()) == parent.as_str())
+        {
+            inputs_by_parent.insert(parent.clone(), Arc::clone(input));
+        }
+    }
+    (parents, aliases, inputs_by_parent)
+}
+
+/// Length and modification time of the stored input database `input` serves for `cluster`.
+async fn hidden_input_db_stamp(app_state: &AppState, input: &ConfigInput, cluster: XtreamCluster) -> (u64, u128) {
+    let app_config = &app_state.app_config;
+    let storage_dir = app_config.config.load().storage_dir.clone();
+    let storage_path = get_input_storage_path(&input.name, &storage_dir).await.ok();
+    let path = match storage_path {
+        Some(storage_path) if input.input_type.is_xtream() => Some(xtream_get_file_path(&storage_path, cluster)),
+        Some(storage_path) if input.input_type.is_m3u() => {
+            Some(get_input_m3u_playlist_file_path(&storage_path, &input.name))
+        }
+        Some(storage_path) if input.is_media_server_with_plugins(&app_state.plugins) => {
+            Some(get_input_media_server_playlist_file_path(&storage_path, &input.name))
+        }
+        _ => None,
+    };
+    let Some(path) = path else {
+        return (0, 0);
+    };
+    match tokio::fs::metadata(&path).await {
+        Ok(meta) => {
+            let nanos = meta
+                .modified()
+                .ok()
+                .and_then(|modified| modified.duration_since(UNIX_EPOCH).ok())
+                .map_or(0, |duration| duration.as_nanos());
+            (meta.len(), nanos)
+        }
+        Err(_) => (0, 0),
+    }
+}
+
+/// The fingerprint hidden rows depend on: override content revisions (read without parsing)
+/// and the database stamps of the feeding inputs.
+async fn hidden_fingerprint(
+    app_state: &AppState,
+    target: &ConfigTarget,
+    cluster: XtreamCluster,
+    parents: &[String],
+    inputs_by_parent: &HashMap<String, Arc<ConfigInput>>,
+) -> HiddenOverlayFingerprint {
+    let repository = app_state.override_repository();
+    let target_revision = match repository.revision(&OverrideScope::Target(target.name.clone())).await {
+        Ok(revision) => revision.to_string(),
+        Err(err) => {
+            error!("Failed to read the target override revision for hidden items of '{}': {err}", target.name);
+            String::new()
+        }
+    };
+    let mut inputs = Vec::with_capacity(parents.len());
+    for parent in parents {
+        let override_revision = match repository.revision(&OverrideScope::Input(parent.clone())).await {
+            Ok(revision) => revision.to_string(),
+            Err(_) => String::new(),
+        };
+        let (db_len, db_mtime_nanos) = match inputs_by_parent.get(parent) {
+            Some(input) => hidden_input_db_stamp(app_state, input, cluster).await,
+            None => (0, 0),
+        };
+        inputs.push(HiddenInputFingerprint { parent: parent.clone(), override_revision, db_len, db_mtime_nanos });
+    }
+    HiddenOverlayFingerprint { target_revision, inputs }
+}
+
+/// Loads the target and input override files and collects the effectively hidden items
+/// of the one kind the requested cluster lists. Other kinds never
+/// resolve from this cluster's records, so collecting them would
+/// send every listing into a full input scan that cannot finish.
+async fn collect_hidden_keys(
+    app_state: &Arc<AppState>,
+    target: &ConfigTarget,
+    parents: &[String],
+    cluster: XtreamCluster,
+) -> HiddenKeyMap {
+    let target_file = match app_state.override_repository().load(&OverrideScope::Target(target.name.clone())).await {
+        Ok(loaded) => match loaded.parsed {
+            OverrideParseResult::Valid { file: crate::repository::ParsedOverrideFile::Target(file), .. } => file,
+            _ => return HiddenKeyMap::new(),
+        },
+        Err(err) => {
+            error!("Failed to read the target overrides for hidden items of '{}': {err}", target.name);
+            return HiddenKeyMap::new();
+        }
+    };
+
+    let mut hidden_keys: HiddenKeyMap = BTreeMap::new();
+    for parent in parents {
+        let input_sections = match app_state.override_repository().load(&OverrideScope::Input(parent.clone())).await {
+            Ok(loaded) => match loaded.parsed {
+                OverrideParseResult::Valid { file: crate::repository::ParsedOverrideFile::Input(file), .. } => {
+                    Some(file.sections)
+                }
+                _ => None,
+            },
+            Err(_) => None,
+        };
+        let target_sections = target_file.inputs.get(parent);
+        for kind in [kind_for_cluster(cluster)] {
+            let mut ids: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
+            if let Some(sections) = &input_sections {
+                ids.extend(override_section(sections, kind).keys().map(String::as_str));
+            }
+            if let Some(sections) = target_sections {
+                ids.extend(override_section(sections, kind).keys().map(String::as_str));
+            }
+            for id in ids {
+                let input_override =
+                    input_sections.as_ref().and_then(|sections| override_section(sections, kind).get(id));
+                let target_override = target_sections.and_then(|sections| override_section(sections, kind).get(id));
+                if effective_hidden(input_override, target_override) {
+                    let kind_name = override_kind_name(kind);
+                    hidden_keys.insert(
+                        (parent.clone(), kind_name, id.to_string()),
+                        (kind, input_override.cloned(), target_override.cloned()),
+                    );
+                }
+            }
+        }
+    }
+    hidden_keys
+}
+
+/// (parent, kind name, id) -> (kind, input override, target override) for effectively hidden items.
+type HiddenKeyMap =
+    BTreeMap<(String, &'static str, String), (OverrideItemKind, Option<ItemOverride>, Option<ItemOverride>)>;
+
+/// Resolves every hidden group with one streamed pass per parent input: the pass stops as
+/// soon as every wanted id of the group is found, so no group rescans the input per item.
+/// The override id is not the database key in general (Xtream keys are numeric, M3U url-hash
+/// ids differ from provider ids), so a keyed lookup cannot replace the pass. Rows keep the
+/// (parent, kind, id) order of the hidden key map.
+async fn resolve_hidden_rows<O, Fut>(
+    groups: Vec<HiddenGroup>,
+    cluster: XtreamCluster,
+    aliases: &InputAliasMap,
+    opener: &mut O,
+) -> (Vec<PlaylistItemHeader>, bool)
+where
+    O: FnMut(Arc<ConfigInput>, XtreamCluster) -> Fut,
+    Fut: Future<Output = Option<HiddenHeaderStream>> + Send,
+{
+    let mut resolved: Vec<(String, &'static str, String, PlaylistItemHeader)> = Vec::new();
+    // A stream error or a missing input stream leaves the rows partial: the
+    // caller serves them once but must not cache them under a fingerprint
+    // that a later successful read would still match.
+    let mut complete = true;
+    for group in groups {
+        let mut pending: HashMap<String, Vec<HiddenWanted>> = HashMap::new();
+        for wanted in group.wanted {
+            pending.entry(wanted.id.clone()).or_default().push(wanted);
+        }
+        let Some(mut records) = opener(Arc::clone(&group.input), cluster).await else {
+            complete = false;
+            continue;
+        };
+        while let Some(entry) = records.next().await {
+            let mut header = match entry {
+                Ok(header) => header,
+                Err(err) => {
+                    error!("Failed to read hidden items of input '{}': {err}", group.input.name);
+                    complete = false;
+                    break;
+                }
+            };
+            if !visible_in_target_listing(cluster, &header) {
+                continue;
+            }
+            let Some(id) = header.override_id(aliases) else {
+                continue;
+            };
+            let kind = OverrideItemKind::from(header.item_type);
+            let Some(candidates) = pending.get_mut(id.as_ref()) else {
+                continue;
+            };
+            let Some(position) = candidates.iter().position(|wanted| wanted.kind == kind) else {
+                continue;
+            };
+            let wanted = candidates.remove(position);
+            if candidates.is_empty() {
+                pending.remove(id.as_ref());
+            }
+            if let Some(override_item) = &wanted.input_override {
+                apply_override(&mut header, override_item);
+            }
+            if let Some(override_item) = &wanted.target_override {
+                apply_override(&mut header, override_item);
+            }
+            resolved.push((group.parent.clone(), wanted.kind_name, wanted.id, header));
+            if pending.is_empty() {
+                break;
+            }
+        }
+    }
+    resolved.sort_by(|left, right| (&left.0, left.1, &left.2).cmp(&(&right.0, right.1, &right.2)));
+    (resolved.into_iter().map(|(_, _, _, header)| header).collect(), complete)
+}
+
+/// The production opener: one header stream over the raw input records of one parent.
+fn production_hidden_opener(
+    app_state: &Arc<AppState>,
+) -> impl FnMut(Arc<ConfigInput>, XtreamCluster) -> Pin<Box<dyn Future<Output = Option<HiddenHeaderStream>> + Send>> {
+    let app_state = Arc::clone(app_state);
+    move |input: Arc<ConfigInput>, cluster: XtreamCluster| {
+        let app_state = Arc::clone(&app_state);
+        Box::pin(async move {
+            let app_config = &app_state.app_config;
+            if input.input_type.is_m3u() {
+                let records = iter_raw_m3u_input_playlist(app_config, &input, Some(cluster)).await?;
+                Some(<_ as futures::StreamExt>::boxed(<_ as futures::StreamExt>::map(records, |entry| {
+                    entry.map(|record| PlaylistItem::from(&record).header)
+                })))
+            } else if input.input_type.is_xtream() {
+                let records = iter_raw_xtream_input_playlist(app_config, &input, cluster).await?;
+                Some(<_ as futures::StreamExt>::boxed(<_ as futures::StreamExt>::map(records, |entry| {
+                    entry.map(|record| PlaylistItem::from(&record).header)
+                })))
+            } else if input.is_media_server_with_plugins(&app_state.plugins) {
+                let records = iter_media_server_input_playlist(app_config, &input).await?;
+                Some(<_ as futures::StreamExt>::boxed(<_ as futures::StreamExt>::map(records, |entry| {
+                    entry.map(|record| PlaylistItem::from(&record).header)
+                })))
+            } else {
+                None
+            }
+        }) as Pin<Box<dyn Future<Output = Option<HiddenHeaderStream>> + Send>>
+    }
+}
+
+/// Hidden items of a target listing, with the input opener as the counting seam for tests.
+///
+/// A cache hit under a standing fingerprint costs two override revisions and one stat per
+/// feeding input, and no input pass. A miss parses the override files once, resolves every
+/// hidden id with one pass per parent input, and caches the rows before filter and
+/// projection; the filter and the projection still run per request on the cached headers.
+/// An empty result is cached under its fingerprint as well, so hidden ids that resolve
+/// to nothing do not rescan the inputs on every listing. Concurrent misses of one key
+/// coalesce through a per-key gate: waiters recheck the cache after the running resolve
+/// stored its result and reuse it instead of scanning the inputs a second time. A resolve
+/// that hit a read error or a missing input stream is served once but never cached, and
+/// parents and fingerprint are recomputed after the gate wait, so an edit that lands
+/// during the wait is resolved under its own fingerprint instead of the pre-edit one.
+async fn hidden_overlay_rows_with_opener<O, Fut>(
+    app_state: &Arc<AppState>,
+    target: &ConfigTarget,
+    cluster: XtreamCluster,
+    opener: &mut O,
+) -> (Arc<Vec<PlaylistItemHeader>>, InputAliasMap)
+where
+    O: FnMut(Arc<ConfigInput>, XtreamCluster) -> Fut,
+    Fut: Future<Output = Option<HiddenHeaderStream>> + Send,
+{
+    let (mut parents, mut aliases, mut inputs_by_parent) = hidden_parents(app_state, target);
+    let mut fingerprint = hidden_fingerprint(app_state, target, cluster, &parents, &inputs_by_parent).await;
+    let key = HiddenOverlayKey { target: target.name.clone(), cluster };
+    let rows = if let Some(rows) = app_state.hidden_overlay_cached(&key, &fingerprint) {
+        rows
+    } else {
+        let gate = app_state.hidden_overlay_gate(&key);
+        let guard = gate.lock().await;
+        // Overrides and inputs can change while waiting on the gate, and the
+        // override files are only read after the wait: parents and fingerprint
+        // must describe the files this resolve is about to read.
+        (parents, aliases, inputs_by_parent) = hidden_parents(app_state, target);
+        fingerprint = hidden_fingerprint(app_state, target, cluster, &parents, &inputs_by_parent).await;
+        let rows = if let Some(rows) = app_state.hidden_overlay_cached(&key, &fingerprint) {
+            rows
+        } else {
+            let hidden_keys = collect_hidden_keys(app_state, target, &parents, cluster).await;
+            if hidden_keys.is_empty() {
+                let rows = Arc::new(Vec::new());
+                store_hidden_overlay_if_unchanged(
+                    app_state,
+                    &key,
+                    &fingerprint,
+                    target,
+                    cluster,
+                    &parents,
+                    &inputs_by_parent,
+                    Vec::new(),
+                )
+                .await;
+                rows
+            } else {
+                let groups = group_hidden_keys(&hidden_keys, &inputs_by_parent);
+                let (resolved, complete) = resolve_hidden_rows(groups, cluster, &aliases, opener).await;
+                if complete {
+                    store_hidden_overlay_if_unchanged(
+                        app_state,
+                        &key,
+                        &fingerprint,
+                        target,
+                        cluster,
+                        &parents,
+                        &inputs_by_parent,
+                        resolved.clone(),
+                    )
+                    .await;
+                }
+                Arc::new(resolved)
+            }
+        };
+        app_state.hidden_overlay_release_gate(&key, &gate);
+        drop(guard);
+        rows
+    };
+    (rows, aliases)
+}
+
+/// Stores a resolved overlay only while the fingerprint taken before the
+/// override read and the input scan still stands. An edit or an input
+/// rebuild that lands during the scan changes the fingerprint: the rows are
+/// served once, but caching them would pin a torn snapshot under a
+/// fingerprint a later revert can reproduce.
+#[allow(clippy::too_many_arguments)]
+async fn store_hidden_overlay_if_unchanged(
+    app_state: &Arc<AppState>,
+    key: &HiddenOverlayKey,
+    fingerprint: &HiddenOverlayFingerprint,
+    target: &ConfigTarget,
+    cluster: XtreamCluster,
+    parents: &[String],
+    inputs_by_parent: &HashMap<String, Arc<ConfigInput>>,
+    rows: Vec<PlaylistItemHeader>,
+) {
+    let current = hidden_fingerprint(app_state, target, cluster, parents, inputs_by_parent).await;
+    if current == *fingerprint {
+        app_state.store_hidden_overlay(key.clone(), fingerprint.clone(), rows);
+    }
+}
+
+#[cfg(test)]
+async fn hidden_overlay_items_with_opener<O, Fut>(
+    app_state: &Arc<AppState>,
+    target: &ConfigTarget,
+    cluster: XtreamCluster,
+    filter: &ItemFilter<'_>,
+    fields: &[ItemField],
+    opener: &mut O,
+    exclude: &HashSet<(String, &'static str, String)>,
+) -> Vec<ItemRow>
+where
+    O: FnMut(Arc<ConfigInput>, XtreamCluster) -> Fut,
+    Fut: Future<Output = Option<HiddenHeaderStream>> + Send,
+{
+    let (rows, aliases) = hidden_overlay_rows_with_opener(app_state, target, cluster, opener).await;
+    // An item the stored target page already lists (hidden since
+    // the last rebuild) must not appear a second time from the
+    // overlay: the preset row stays the one listing entry.
+    rows.iter()
+        .filter(|header| !stored_item_key(*header, &aliases).is_some_and(|key| exclude.contains(&key)))
+        .filter(|header| filter.matches(*header))
+        .map(|header| project(header, fields, filter.epg, filter.aliases))
+        .collect()
+}
+
+/// Stored target pass plus hidden overlay merge. The hidden rows
+/// resolve before the pass: their key set bounds the matched-key
+/// tracking, so a full scan retains no per-record keys. Without a
+/// stored target database there is no page to merge into.
+#[allow(clippy::too_many_arguments)]
+async fn finish_target_page<R>(
+    records: Option<LockedReceiverStream<Result<R, TuliproxError>>>,
+    visible: impl Fn(&R) -> bool,
+    app_state: &Arc<AppState>,
+    target: &ConfigTarget,
+    cluster: XtreamCluster,
+    filter: &ItemFilter<'_>,
+    fields: &[ItemField],
+    window: PageWindow,
+) -> Result<SourcePage, InspectError>
+where
+    R: StoredPlaylistRecord,
+{
+    let (hidden_rows, hidden_aliases) = if records.is_some() {
+        let mut opener = production_hidden_opener(app_state);
+        hidden_overlay_rows_with_opener(app_state, target, cluster, &mut opener).await
+    } else {
+        (Arc::new(Vec::new()), InputAliasMap::from_inputs(&app_state.app_config.sources.load().inputs))
+    };
+    let track_intersection: Option<HashSet<(String, &'static str, String)>> = if hidden_rows.is_empty() {
+        None
+    } else {
+        Some(hidden_rows.iter().filter_map(|header| stored_item_key(header, &hidden_aliases)).collect())
+    };
+    let mut page = collect_stored_page_tracked(records, visible, filter, fields, window, track_intersection.as_ref())
+        .await
+        .map_err(|err| read_failure(&format!("target '{}'", target.name), &err))?;
+    if let Some(page) = page.as_mut() {
+        let exclude: HashSet<(String, &'static str, String)> = page.matched_keys.iter().cloned().collect();
+        // An item the stored page already lists (hidden since the
+        // last rebuild) must not appear a second time from the
+        // overlay: the preset row stays the one listing entry.
+        let hidden: Vec<ItemRow> = hidden_rows
+            .iter()
+            .filter(|header| !stored_item_key(*header, &hidden_aliases).is_some_and(|key| exclude.contains(&key)))
+            .filter(|header| filter.matches(*header))
+            .map(|header| project(header, fields, filter.epg, filter.aliases))
+            .collect();
+        merge_hidden_items(page, hidden, window);
+    }
+    Ok(page)
+}
+
 async fn read_target_page(
     app_state: &Arc<AppState>,
     target: &ConfigTarget,
@@ -692,21 +1334,34 @@ async fn read_target_page(
     };
 
     let lookup = if query.wants_epg() { Some(load_epg_lookup(app_state, target, output).await?) } else { None };
+    let app_config = &app_state.app_config;
+    // The stored pass records matched override keys for the hidden
+    // overlay exclusion, so a target listing always carries the
+    // alias map, not only when override ids are projected.
+    let owned_aliases;
+    let effective_aliases = if let Some(aliases) = aliases {
+        aliases
+    } else {
+        owned_aliases = InputAliasMap::from_inputs(&app_config.sources.load().inputs);
+        &owned_aliases
+    };
     let filter = ItemFilter {
         needle: query.needle.as_ref(),
         search_fields: &query.search_fields,
         group: query.group.as_deref(),
         epg: lookup.as_ref(),
         epg_status: &query.epg_status,
-        aliases,
+        aliases: Some(effective_aliases),
     };
     let cluster = query.cluster;
-    let app_config = &app_state.app_config;
-    let page = if output == TargetType::Xtream {
+    if output == TargetType::Xtream {
         let records = iter_raw_xtream_target_playlist(app_config, target, cluster).await;
-        collect_stored_page(
+        finish_target_page(
             records,
             |record: &XtreamPlaylistItem| visible_in_target_listing(cluster, record),
+            app_state,
+            target,
+            cluster,
             &filter,
             &query.fields,
             query.window,
@@ -714,16 +1369,18 @@ async fn read_target_page(
         .await
     } else {
         let records = iter_raw_m3u_target_playlist(app_config, target, Some(cluster)).await;
-        collect_stored_page(
+        finish_target_page(
             records,
             |record: &M3uPlaylistItem| visible_in_target_listing(cluster, record),
+            app_state,
+            target,
+            cluster,
             &filter,
             &query.fields,
             query.window,
         )
         .await
-    };
-    page.map_err(|err| read_failure(&format!("target '{}'", target.name), &err))
+    }
 }
 
 async fn read_input_page(

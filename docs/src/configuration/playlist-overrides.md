@@ -137,7 +137,7 @@ patch it, so a hand-made file cannot silently lose its content. Fix or delete it
 The allowed fields depend on the item kind. `live` covers live channels, `vod` covers movies and `series` covers
 series entries.
 
-- **All kinds**: `name`, `title`, `group`, `logo`.
+- **All kinds**: `name`, `title`, `group`, `logo`, `hidden`.
 - **Live only**: `logo_small`, `epg_channel_id`, `chno`, `parent_code`, `audio_track`, `time_shift`, `rec`, `catchup`.
 - **VOD and series only**: `tmdb`, `plot`, `genre`, `cast`, `director`, `release_date`, `rating`.
 
@@ -153,6 +153,8 @@ Validation rules, checked on every save and reported as field errors (`422`):
 - `release_date` — `YYYY-MM-DD`.
 - `rating` — between 0 and 10.
 - `plot`, `genre`, `cast`, `director` — free text.
+- `hidden` — `true` or `false`; an item whose effective value is `true` leaves every target output (M3U, Xtream,
+  HDHomeRun, STRM). A target-layer `false` or a clear shows an item again that an input-layer `true` hid.
 
 A field that is not allowed for the item kind (for example `tmdb` on a live channel) is rejected with
 `error.field_not_allowed`; it is not silently dropped.
@@ -667,6 +669,38 @@ stores the order (`source.write`) and answers the stored order and `pending` (`t
 Names are stored exactly as sent; a name made only of whitespace is rejected, and names must be unique, at most
 10000 per cluster (`422` with field errors otherwise); an unknown target answers `404`, a concurrent change of
 `source.yml` or an unsupported layout `409`.
+
+### 12.6 Bulk tools: numbering, rewriting, EPG match and hiding
+
+The bulk edit panel carries five tools over the current selection. Every tool writes ordinary per-item
+overrides through the same save path as the field editor, so each change survives provider refreshes and the
+usual revision and permission rules apply (`playlist.write`). The last bulk operation can be undone once from
+the selection bar; undo restores the previous stored values, including fields that had no override before
+(those are reset). The undo state is kept for the session only and is cleared when the source, target or
+cluster changes. **Shift-click** a checkbox to select the range from the last clicked item, and
+*Select all in group* selects every item of the sidebar group.
+
+- **Number channels** (live items): assigns sequential `chno` overrides in the Explorer's current sort order.
+  Start number and step are required (both at least 1, every result at most 999999); with *Skip numbers already
+  used by other items* the sequence steps over numbers that other items of the target already carry. The dialog
+  previews item to number before applying.
+- **Rewrite names**: find and replace on the per-item values. Live items rewrite `name`; VOD and series items
+  rewrite `title` and `name`. Modes are a regex with capture groups (`$1`, `$2`, ...) or a simple prefix or
+  suffix. The dialog previews before and after per item; items whose result would be empty are skipped and
+  listed, and an invalid regex is reported inline. The backend re-runs the same rewrite on apply and rejects
+  a value that no longer matches (`error.bulk_rewrite_mismatch`).
+- **Match EPG** (live items, target view): proposes an `epg_channel_id` per item from the target's EPG database
+  with the same smart matcher target processing uses. The dialog lists the proposal and its score per item
+  (items without a match read *No match*); proposals at or above the configured smart-match threshold are
+  pre-selected. Applying writes `epg_channel_id` overrides for the checked rows. Proposals come from
+  `POST /api/v1/playlist/epg/proposals` (`playlist.read`); it answers `404` for an unknown target and never
+  contacts a provider.
+- **Hide / show selection**: writes the `hidden` override for the selection. Hidden items stay visible in the
+  Explorer with a *Hidden* badge; the *Show hidden* toggle filters them out of the list on request. After the
+  next playlist update they leave every output (M3U, Xtream, HDHomeRun, STRM) until shown again; the Explorer
+  target listing overlays them from the raw input records (with the input and target overrides applied) so
+  they stay listed, counted and searchable there. The overlay resolves each feeding input once and caches the rows
+  per target and cluster; saving an override or refreshing an input invalidates the cache.
 
 ## 13. Related documentation
 

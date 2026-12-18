@@ -1,4 +1,7 @@
-use super::providers::{LibraryProvider, MediaServerProvider, MusicLibraryProvider, StalkerProvider, XmltvEpgProvider};
+use super::providers::{
+    LibraryProvider, MediaServerProvider, MusicLibraryProvider, MusicRadioProvider, StalkerProvider, TvChannelProvider,
+    XmltvEpgProvider,
+};
 use crate::{
     fetched_playlist::FetchedPlaylist,
     imdb::ImdbRatingRuntime,

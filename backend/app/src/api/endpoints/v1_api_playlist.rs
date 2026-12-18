@@ -103,8 +103,8 @@ use self::{
     group_order::{playlist_group_order, playlist_group_order_save},
     items::{list_playlist_sources, query_playlist_items},
     overrides::{
-        playlist_epg_search, playlist_override_item, playlist_overrides_discard, playlist_overrides_get,
-        playlist_overrides_orphans, playlist_overrides_save,
+        playlist_epg_proposals, playlist_epg_search, playlist_override_item, playlist_overrides_discard,
+        playlist_overrides_get, playlist_overrides_orphans, playlist_overrides_save,
     },
     resources::{
         create_config_input_for_m3u, create_config_input_for_xtream, playlist_resolve_url, playlist_resource,

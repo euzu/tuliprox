@@ -20,7 +20,10 @@ use crate::{
     BPlusTree, FailoverGroupStagedPublication, LineupGuideView, PlaylistM3uStorage, PlaylistStorageState,
     PlaylistXtreamStorage, TargetIdMapping, TargetPlaylistStorage,
 };
-use shared::{error::TuliproxError, model::PlaylistGroup};
+use shared::{
+    error::TuliproxError,
+    model::{PlaylistGroup, TargetType},
+};
 use std::{
     collections::BTreeMap,
     io,
@@ -35,7 +38,7 @@ use tokio::{
     time::{timeout_at, Instant},
 };
 use tuliprox_core::{
-    model::{AppConfig, ConfigTarget, Epg, TargetOutput},
+    model::{AppConfig, ConfigTarget, Epg, M3uTargetOutput, TargetOutput},
     utils::FileWriteGuard,
 };
 use uuid::Uuid;
@@ -386,6 +389,20 @@ impl TargetReplacement {
                         stage_strm_playlist(app, target, output, target_path, playlist, self.token).await?;
                     staged.lock_paths.push(index);
                     self.files.extend(files);
+                    continue;
+                }
+                TargetOutput::Subsonic(_) => {
+                    // No playlist file; without an xtream or m3u output the
+                    // music radio list reads the stations from this database.
+                    if target.has_output(TargetType::M3u) || target.has_output(TargetType::Xtream) {
+                        continue;
+                    }
+                    let (m3u, files) =
+                        stage_m3u_playlist(app, target, &M3uTargetOutput::default(), target_path, playlist, self.token)
+                            .await?;
+                    staged.m3u = m3u;
+                    self.files.extend(files);
+                    staged.lock_paths.push(m3u_get_file_path_for_db(target_path));
                     continue;
                 }
                 TargetOutput::HdHomeRun(_) | TargetOutput::Plugin(_) => continue,

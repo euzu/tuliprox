@@ -198,7 +198,8 @@ $port-size: 10px;
     background-color: var(--brick-input-m3u-background-color);
   }
 
-  &-InputLibrary {
+  &-InputLibrary,
+  &-InputTvChannel {
     border-color: var(--brick-input-library-border-color);
     background-color: var(--brick-input-library-background-color);
   }
@@ -338,7 +339,8 @@ $port-size: 10px;
     @include brick-handle-input-color(var(--brick-input-m3u-background-color), var(--brick-input-m3u-border-color));
   }
 
-  &-InputLibrary {
+  &-InputLibrary,
+  &-InputTvChannel {
     @include brick-handle-input-color(var(--brick-input-library-background-color), var(--brick-input-library-border-color));
   }
 

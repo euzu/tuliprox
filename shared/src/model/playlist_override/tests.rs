@@ -32,6 +32,32 @@ fn delta_absent_null_value_roundtrip() {
 }
 
 #[test]
+fn hidden_override_parses_serializes_and_applies() {
+    let yaml = "schema_version: 1\nlive:\n  '12345':\n    hidden: true\n";
+    let (file, errors) = parse_input_override_file(yaml).expect("parse input override from yaml");
+    assert_eq!(errors, &[] as &[FieldError]);
+    let item = file.live.get("12345").expect("entry 12345");
+    assert_eq!(item.hidden, FieldDelta::Set(true));
+    assert!(item.is_hidden());
+    assert!(!item.is_empty());
+    assert_eq!(item.validate(OverrideItemKind::Live), Vec::<FieldError>::new());
+    assert_eq!(item.validate(OverrideItemKind::Vod), Vec::<FieldError>::new());
+    assert_eq!(serde_saphyr::to_string(item).expect("serialize hidden override to yaml"), "hidden: true\n");
+
+    let mut shown = ItemOverride { hidden: FieldDelta::Set(false), ..Default::default() };
+    assert!(!shown.is_hidden());
+    assert_eq!(serde_saphyr::to_string(&shown).expect("serialize shown override to yaml"), "hidden: false\n");
+
+    let patch = ItemOverridePatch { hidden: Some(OverrideFieldOp::Set(true)), ..Default::default() };
+    shown.apply_patch(&patch);
+    assert_eq!(shown.hidden, FieldDelta::Set(true));
+    let reset = ItemOverridePatch { hidden: Some(OverrideFieldOp::Reset), ..Default::default() };
+    shown.apply_patch(&reset);
+    assert_eq!(shown.hidden, FieldDelta::Keep);
+    assert!(shown.is_empty());
+}
+
+#[test]
 fn catchup_override_parses_validates_and_serializes() {
     let yaml = "schema_version: 1\nlive:\n  '12345':\n    catchup: 0\n";
     let (file, errors) = parse_input_override_file(yaml).expect("parse input override from yaml");

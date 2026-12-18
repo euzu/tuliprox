@@ -829,6 +829,60 @@ impl EpgIdCache {
         Some((Arc::clone(epg_id), kind))
     }
 
+    /// The configured smart-match threshold proposals are accepted at by default.
+    #[must_use]
+    pub fn smart_match_threshold(&self) -> u16 { self.smart_match_config.match_threshold }
+
+    /// Registers one playlist channel name for a proposal, as target processing registers its items.
+    pub fn register_proposal_name(&mut self, name: &str) { self.normalize_and_store(name, None); }
+
+    /// Offers one guide channel (id and display names) to the registered names through the shared matcher.
+    pub fn offer_guide_channel(&mut self, epg_id: &str, display_names: &[&str]) {
+        let id = epg_id.intern();
+        let mut candidates: Vec<&str> = display_names.iter().copied().filter(|name| !name.trim().is_empty()).collect();
+        candidates.push(epg_id);
+        let normalized = self.normalize_candidates(candidates);
+        self.match_epg_channel_candidates(&id, &normalized, 0, 0);
+    }
+
+    /// Proposals for `names` against a fixture or stored guide of `(epg id, display name)` pairs.
+    ///
+    /// Runs the same registration and matching target processing runs, so the dialog proposes
+    /// exactly what a processing run would assign. Returns the configured threshold with one
+    /// proposal per name, in input order.
+    #[must_use]
+    #[allow(clippy::type_complexity)]
+    pub fn proposals_for(
+        names: &[String],
+        guide: &[(String, String)],
+        smart_match: &EpgSmartMatchConfig,
+    ) -> (u16, Vec<Option<(String, u16, bool)>>) {
+        let epg_config =
+            EpgConfig { configured_sources: None, sources: Vec::new(), smart_match: Some(smart_match.clone()) };
+        let mut cache = Self::new(Some(&epg_config));
+        for name in names {
+            cache.register_proposal_name(name);
+        }
+        for (epg_id, display_name) in guide {
+            cache.offer_guide_channel(epg_id, &[display_name.as_str()]);
+        }
+        let threshold = cache.smart_match_threshold();
+        let proposals = names
+            .iter()
+            .map(|name| cache.epg_proposal(name).map(|(id, score, exact)| (id.to_string(), score, exact)))
+            .collect();
+        (threshold, proposals)
+    }
+
+    /// The proposal for a registered name: guide id, matcher score and kind (`true` for an exact match).
+    #[must_use]
+    pub fn epg_proposal(&self, name: &str) -> Option<(Arc<str>, u16, bool)> {
+        let (epg_id, kind) = self.matched_epg_id(name)?;
+        let normalized = self.normalize(name).intern();
+        let score = self.match_ranks.get(&normalized)?.score;
+        Some((epg_id, score, kind == SmartMatchKind::Exact))
+    }
+
     /// The normalized key a playlist channel name is matched under, `None` when
     /// the name normalizes to nothing.
     fn match_key(&self, name: &str) -> Option<Arc<str>> {
@@ -2195,6 +2249,28 @@ mod tests {
         assert!(cache.match_epg_channel_candidates(&"rmc.weak".intern(), &weaker, 0, 0));
         assert!(cache.match_epg_channel_candidates(&"rmc.strong".intern(), &stronger, 0, 0));
         assert_eq!(cache.normalized.get(&key).and_then(Option::as_deref), Some("rmc.strong"));
+    }
+
+    #[test]
+    fn proposals_for_uses_the_shared_matcher_with_exact_scores() {
+        let mut dto = shared::model::EpgSmartMatchConfigDto {
+            enabled: true,
+            fuzzy_matching: true,
+            match_threshold: 80,
+            best_match_threshold: 95,
+            ..shared::model::EpgSmartMatchConfigDto::default()
+        };
+        dto.prepare().expect("valid smart-match config");
+        let config = EpgSmartMatchConfig::from(dto);
+        let guide =
+            vec![("bbc-one.uk".to_string(), "BBC One".to_string()), ("ard.de".to_string(), "Das Erste".to_string())];
+        let names = vec!["BBC One".to_string(), "Das Erste".to_string(), "Unknown XYZ".to_string()];
+        let (threshold, proposals) = super::EpgIdCache::proposals_for(&names, &guide, &config);
+        assert_eq!(threshold, 80);
+        assert_eq!(
+            proposals,
+            vec![Some(("bbc-one.uk".to_string(), 100, true)), Some(("ard.de".to_string(), 100, true)), None,]
+        );
     }
 
     #[test]
