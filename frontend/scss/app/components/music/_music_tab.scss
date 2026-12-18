@@ -174,7 +174,9 @@
   &__album-card:hover &__tile-play,
   &__album-card:focus-within &__tile-play,
   &__album-card:hover &__tile-menu,
-  &__album-card:focus-within &__tile-menu {
+  &__album-card:focus-within &__tile-menu,
+  &__station-card:hover &__tile-play,
+  &__station-card:focus-within &__tile-play {
     opacity: 1;
   }
 
@@ -233,12 +235,40 @@
       justify-content: center;
       width: 100%;
       height: 100%;
-      color: var(--modest-text-color);
+      color: var(--text-color);
 
       svg {
         width: 2rem;
         height: 2rem;
+        fill: currentColor;
       }
+    }
+
+    // Generated cover without artwork: the hue comes from the
+    // entity id inline style, the mid-tone background keeps the
+    // light initials readable in dark and light themes.
+    &__generated {
+      display: flex;
+      flex-flow: column;
+      align-items: center;
+      justify-content: center;
+      gap: var(--gap-small);
+      width: 100%;
+      height: 100%;
+      background-color: hsl(var(--generated-hue, 210) 45% 40%);
+      color: hsl(var(--generated-hue, 210) 60% 94%);
+
+      svg {
+        width: 1.5rem;
+        height: 1.5rem;
+        fill: currentColor;
+      }
+    }
+
+    &__generated-initials {
+      font-size: 1.75rem;
+      font-weight: 700;
+      line-height: 1;
     }
 
     &--round {
@@ -260,7 +290,8 @@
     padding-bottom: var(--gap-small);
     scrollbar-width: thin;
 
-    > .tp__music-tab__album-card {
+    > .tp__music-tab__album-card,
+    > .tp__music-tab__station-card {
       flex: 0 0 size.$music-card-width;
       width: size.$music-card-width;
     }
@@ -379,6 +410,15 @@
   &__cover-box.tp__music-tab__hero-cover {
     width: size.$music-hero-cover-width;
     flex: none;
+
+    .tp__music-tab__cover-box__generated-initials {
+      font-size: 3rem;
+    }
+
+    .tp__music-tab__cover-box__generated svg {
+      width: 2.5rem;
+      height: 2.5rem;
+    }
   }
 
   &__hero-text {
@@ -755,6 +795,51 @@
     }
   }
 
+  // Radio station cards: logo cover or a generated initials tile
+  // over the theme accent, with a Live badge on the cover.
+  &__station-card {
+    display: flex;
+    flex-flow: column nowrap;
+    gap: var(--gap-small);
+    min-width: 0;
+  }
+
+  &__station-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(size.$music-card-width, 1fr));
+    gap: var(--gap-large);
+    min-width: 0;
+  }
+
+  &__station-tile {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    background-color: var(--theme-brand-tertiary-surface);
+    border: 1px solid var(--theme-brand-tertiary-border);
+  }
+
+  &__station-initials {
+    color: var(--theme-brand-tertiary-text);
+    font-size: var(--font-size-xl, 2rem);
+    font-weight: bold;
+    letter-spacing: 0.04em;
+  }
+
+  &__station-live-badge {
+    position: absolute;
+    top: var(--gap-small);
+    inset-inline-start: var(--gap-small);
+    z-index: 2;
+    padding: var(--padding-mini) var(--padding-small, 0.5rem);
+    border-radius: var(--border-radius-small);
+    background-color: var(--theme-brand-primary);
+    color: var(--theme-brand-text-inverse);
+    font-size: var(--font-size-sm);
+    font-weight: bold;
+    line-height: 1.2;
+  }
+
   @media (prefers-reduced-motion: reduce) {
     &__skeleton-box,
     &__skeleton-line {
@@ -781,4 +866,88 @@
 // The detail back chevron points back in reading direction.
 [dir="rtl"] .tp__music-tab__detail-header .icon-ChevronLeft {
   transform: scaleX(-1);
+}
+
+// Admin metadata editing: sticky bulk bar and edit dialog fields.
+.tp__music-tab__bulk-bar {
+  position: sticky;
+  bottom: var(--gap-small);
+  z-index: 3;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--gap-small);
+  margin-top: var(--gap-small);
+  padding: var(--padding-small) var(--padding-default);
+  border-radius: var(--border-radius);
+  background-color: var(--card-background-color);
+  border: 1px solid var(--border-color);
+  box-shadow: var(--popup-shadow);
+
+  &__hint {
+    color: var(--modest-text-color);
+    font-size: var(--font-size-sm);
+  }
+}
+
+.tp__music-edit {
+  &__body {
+    display: flex;
+    flex-direction: column;
+    gap: var(--gap-small);
+  }
+
+  &__field-head {
+    display: flex;
+    align-items: center;
+    gap: var(--gap-mini);
+    margin-bottom: var(--gap-mini);
+  }
+
+  &__label {
+    font-weight: bold;
+    color: var(--text-color);
+  }
+
+  &__source {
+    padding: 0 var(--padding-mini);
+    border-radius: var(--border-radius-small);
+    background-color: var(--theme-brand-primary);
+    color: var(--theme-brand-text-inverse);
+    font-size: var(--font-size-xs);
+    line-height: 1.4;
+  }
+
+  &__reset {
+    margin-inline-start: auto;
+  }
+
+  &__cover {
+    display: flex;
+    flex-direction: column;
+    gap: var(--gap-small);
+    align-items: flex-start;
+  }
+
+  &__cover-image {
+    width: 8rem;
+    height: 8rem;
+  }
+
+  &__cover-actions {
+    display: flex;
+    gap: var(--gap-small);
+    flex-wrap: wrap;
+  }
+
+  &__file {
+    display: none;
+  }
+
+  &__renumber {
+    display: flex;
+    align-items: center;
+    gap: var(--gap-small);
+    cursor: pointer;
+  }
 }

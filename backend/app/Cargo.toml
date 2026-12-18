@@ -38,6 +38,7 @@ tuliprox-dvr = { workspace = true }
 tuliprox-repository = { workspace = true }
 tuliprox-session = { workspace = true }
 tuliprox-media-server = { workspace = true }
+tuliprox-channels = { workspace = true }
 tuliprox-metadata = { workspace = true }
 tuliprox-mpegts = { workspace = true }
 serde.workspace = true

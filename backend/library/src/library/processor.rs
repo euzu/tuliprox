@@ -6,7 +6,7 @@ use crate::library::{
     metadata_resolver::MetadataResolver,
     metadata_storage::MetadataStorage,
     music::{
-        album_directory, find_cover_image_name, find_lyrics_file_name, parse_music_probe, DerivedMusicNames,
+        album_directory, find_cover_image_name, find_lyrics_file_name, parse_music_probe, DerivedMusicNames, MusicTags,
         ParsedMusicProbe,
     },
     scanner::{
@@ -247,6 +247,12 @@ fn classification_fingerprint(config: &LibraryConfig, directory: &LibraryScanDir
     input.push_str(&content_type.len().to_string());
     input.push(':');
     input.push_str(&content_type);
+    input.push(';');
+    let name_pattern = directory.name_pattern.trim();
+    input.push_str("name_pattern:");
+    input.push_str(&name_pattern.len().to_string());
+    input.push(':');
+    input.push_str(name_pattern);
     input.push(';');
     blake3::hash(input.as_bytes()).to_hex().to_string()
 }
@@ -1646,43 +1652,44 @@ impl LibraryProcessor {
         created: Option<i64>,
         stored_sidecars: Option<(Option<String>, Option<String>, Option<String>)>,
     ) -> (MediaMetadata, Option<String>) {
-        let MediaGroup::Track { file, artist, album, title, track, disc, year } = group else {
+        let MediaGroup::Track { file, .. } = group else {
+            return (MediaMetadata::Music(MusicMetadata::default()), None);
+        };
+        let probe = if music_state.can_probe { self.probe_music_file(&file.file_path).await } else { None };
+        self.build_music_metadata_with_probe(group, music_state, created, stored_sidecars, probe.as_ref()).await
+    }
+
+    async fn build_music_metadata_with_probe(
+        &self,
+        group: &MediaGroup,
+        music_state: &mut MusicScanState,
+        created: Option<i64>,
+        stored_sidecars: Option<(Option<String>, Option<String>, Option<String>)>,
+        probe: Option<&ParsedMusicProbe>,
+    ) -> (MediaMetadata, Option<String>) {
+        let MediaGroup::Track { file, artist, album_artist, album, title, track, disc, year } = group else {
             return (MediaMetadata::Music(MusicMetadata::default()), None);
         };
 
-        let probe = if music_state.can_probe { self.probe_music_file(&file.file_path).await } else { None };
-        let tags = probe.as_ref().map(|parsed| &parsed.tags);
+        let tags = probe.map(|parsed| &parsed.tags);
         let tag_title = tags.and_then(|tags| tags.title.clone());
-        let tag_artist = tags.and_then(|tags| tags.artist.clone());
-        let tag_album_artist = tags.and_then(|tags| tags.album_artist.clone());
         let tag_album = tags.and_then(|tags| tags.album.clone());
-        let tag_artists = tags.map_or_else(Vec::new, |tags| tags.artists.clone());
-        let tag_album_artists = tags.map_or_else(Vec::new, |tags| tags.album_artists.clone());
-        let has_tags = tags.is_some_and(crate::library::music::MusicTags::has_any_tag);
+        let has_tags = tags.is_some_and(MusicTags::has_any_tag);
 
         let derived = DerivedMusicNames {
             artist: artist.clone(),
+            album_artist: album_artist.clone(),
             album: album.clone(),
             title: title.clone(),
             track: *track,
             disc: *disc,
             year: *year,
         };
-
-        // The album artist falls back to the display artist, so a track
-        // without an album artist tag still groups under its artist.
-        let display_artist = tag_artist
-            .clone()
-            .or_else(|| tag_artists.first().cloned())
-            .or_else(|| tag_album_artist.clone())
-            .unwrap_or_else(|| derived.artist.clone());
-        let album_artist =
-            tag_album_artist.clone().or_else(|| tag_artist.clone()).unwrap_or_else(|| display_artist.clone());
-        let artists = if tag_artists.is_empty() { vec![display_artist.clone()] } else { tag_artists };
-        let album_artists = if tag_album_artists.is_empty() { vec![album_artist.clone()] } else { tag_album_artists };
+        let (display_artist, album_artist, artists, album_artists, used_derived_album_artist) =
+            Self::resolve_music_artists(tags, &derived);
 
         let stored_cover = stored_sidecars.as_ref().map(|stored| (stored.0.clone(), stored.1.clone()));
-        let cover = self.resolve_music_cover(file, probe.as_ref(), music_state, stored_cover).await;
+        let cover = self.resolve_music_cover(file, probe, music_state, stored_cover).await;
         let lyrics_path = match find_track_lyrics_path(file, &self.config.scan_directories, music_state).await {
             Ok(path) => path,
             Err(err) => {
@@ -1701,11 +1708,11 @@ impl LibraryProcessor {
             disc: tags.and_then(|tags| tags.disc).or(derived.disc),
             year: tags.and_then(|tags| tags.year).or(derived.year),
             genre: tags.and_then(|tags| tags.genre.clone()),
-            duration_secs: probe.as_ref().and_then(|parsed| parsed.duration_secs),
-            bit_rate_kbps: probe.as_ref().and_then(|parsed| parsed.bit_rate_kbps),
-            sample_rate: probe.as_ref().and_then(|parsed| parsed.sample_rate),
-            bit_depth: probe.as_ref().and_then(|parsed| parsed.bit_depth),
-            channels: probe.as_ref().and_then(|parsed| parsed.channels),
+            duration_secs: probe.and_then(|parsed| parsed.duration_secs),
+            bit_rate_kbps: probe.and_then(|parsed| parsed.bit_rate_kbps),
+            sample_rate: probe.and_then(|parsed| parsed.sample_rate),
+            bit_depth: probe.and_then(|parsed| parsed.bit_depth),
+            channels: probe.and_then(|parsed| parsed.channels),
             size_bytes: file.size_bytes,
             suffix: file.extension.clone(),
             content_type: content_type_from_ext(&file.extension).to_string(),
@@ -1719,7 +1726,11 @@ impl LibraryProcessor {
             title_sort: tags.and_then(|tags| tags.title_sort.clone()),
             artist_sort: tags.and_then(|tags| tags.artist_sort.clone()),
             album_sort: tags.and_then(|tags| tags.album_sort.clone()),
-            album_artist_sort: tags.and_then(|tags| tags.album_artist_sort.clone()),
+            album_artist_sort: if used_derived_album_artist {
+                None
+            } else {
+                tags.and_then(|tags| tags.album_artist_sort.clone())
+            },
             mb_track_id: tags.and_then(|tags| tags.mb_track_id.clone()),
             mb_recording_id: tags.and_then(|tags| tags.mb_recording_id.clone()),
             mb_album_id: tags.and_then(|tags| tags.mb_album_id.clone()),
@@ -1737,6 +1748,58 @@ impl LibraryProcessor {
             probe_incomplete: probe.is_none(),
         };
         (MediaMetadata::Music(metadata), cover.1)
+    }
+
+    fn resolve_music_artists(
+        tags: Option<&MusicTags>,
+        derived: &DerivedMusicNames,
+    ) -> (String, String, Vec<String>, Vec<String>, bool) {
+        let tag_artist = tags.and_then(|tags| tags.artist.clone());
+        let tag_album_artist = tags.and_then(|tags| tags.album_artist.clone());
+        let tag_artists = tags.map_or_else(Vec::new, |tags| tags.artists.clone());
+        let tag_album_artists = tags.map_or_else(Vec::new, |tags| tags.album_artists.clone());
+
+        // When no album-artist tag exists (or no mb_album_artist_id
+        // distinguishes an album-artist tag matching the track artist),
+        // a pattern {albumartist} overrides the parser's artist fallback
+        // for both scalar and list fields.
+        let has_mb_album_artist =
+            tags.and_then(|tags| tags.mb_album_artist_id.as_deref()).is_some_and(|id| !id.trim().is_empty());
+        let tag_album_artist_inferred = !has_mb_album_artist
+            && match (tag_artist.as_deref().map(str::trim), tag_album_artist.as_deref().map(str::trim)) {
+                (Some(artist), album_artist) if !artist.is_empty() => {
+                    album_artist
+                        .filter(|value| !value.is_empty())
+                        .is_none_or(|value| value.eq_ignore_ascii_case(artist))
+                        && tag_album_artists
+                            .iter()
+                            .map(|value| value.trim())
+                            .filter(|value| !value.is_empty())
+                            .all(|value| value.eq_ignore_ascii_case(artist))
+                }
+                _ => false,
+            };
+        let derived_album_artist = derived.album_artist.clone().filter(|value| !value.trim().is_empty());
+        let use_derived_album_artist =
+            derived_album_artist.as_ref().filter(|_| tag_album_artist.is_none() || tag_album_artist_inferred);
+
+        let display_artist = tag_artist
+            .clone()
+            .or_else(|| tag_artists.first().cloned())
+            .or_else(|| tag_album_artist.clone())
+            .unwrap_or_else(|| derived.artist.clone());
+        let album_artist = use_derived_album_artist
+            .cloned()
+            .or_else(|| tag_album_artist.clone())
+            .or_else(|| tag_artist.clone())
+            .unwrap_or_else(|| display_artist.clone());
+        let artists = if tag_artists.is_empty() { vec![display_artist.clone()] } else { tag_artists };
+        let album_artists = if use_derived_album_artist.is_some() || tag_album_artists.is_empty() {
+            vec![album_artist.clone()]
+        } else {
+            tag_album_artists
+        };
+        (display_artist, album_artist, artists, album_artists, use_derived_album_artist.is_some())
     }
 
     async fn probe_music_file(&self, file_path: &str) -> Option<ParsedMusicProbe> {
@@ -3186,6 +3249,7 @@ mod tests {
                 path: media.path().to_string_lossy().into_owned(),
                 content_type: LibraryContentType::Music,
                 follow_symlinks: false,
+                name_pattern: String::new(),
                 ..LibraryScanDirectoryDto::default()
             }],
             ..LibraryConfigDto::default()
@@ -3308,6 +3372,121 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn scan_music_pattern_albumartist_populates_album_artist_when_artist_also_captured() {
+        let storage = tempfile::tempdir().unwrap();
+        let music_root = tempfile::tempdir().unwrap();
+        let album_dir = music_root.path().join("Various Artists").join("Soundtrack");
+        tokio::fs::create_dir_all(&album_dir).await.unwrap();
+        tokio::fs::write(album_dir.join("Track Artist - Song.mp3"), b"fake audio").await.unwrap();
+
+        let config = LibraryConfig::from(&LibraryConfigDto {
+            enabled: true,
+            scan_directories: vec![LibraryScanDirectoryDto {
+                path: music_root.path().to_string_lossy().into_owned(),
+                content_type: LibraryContentType::Music,
+                name_pattern: "{albumartist}/{album}/{artist} - {title}".to_string(),
+                ..LibraryScanDirectoryDto::default()
+            }],
+            ..LibraryConfigDto::default()
+        });
+        let processor = LibraryProcessor::new(config, None, reqwest::Client::new(), storage.path().to_str().unwrap());
+        let result = processor.scan(false).await.unwrap();
+        assert_eq!(result.errors, 0);
+        let entries = processor.get_all_entries().await.unwrap();
+        let music: Vec<MusicMetadata> = entries
+            .into_iter()
+            .filter_map(|entry| match entry.metadata {
+                MediaMetadata::Music(music) => Some(music),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(music.len(), 1);
+        assert_eq!(music[0].artist, "Track Artist");
+        assert_eq!(music[0].album_artist.as_deref(), Some("Various Artists"));
+        assert_eq!(music[0].album_artists, vec!["Various Artists".to_string()]);
+        assert_eq!(music[0].album, "Soundtrack");
+        assert_eq!(music[0].title, "Song");
+    }
+
+    #[tokio::test]
+    async fn build_music_metadata_uses_pattern_albumartist_when_tag_album_artist_is_inferred() {
+        let storage = tempfile::tempdir().unwrap();
+        let music_root = tempfile::tempdir().unwrap();
+        let album_dir = music_root.path().join("Various Artists").join("Soundtrack");
+        tokio::fs::create_dir_all(&album_dir).await.unwrap();
+        let track_path = album_dir.join("Track Artist - Song.mp3");
+        tokio::fs::write(&track_path, b"fake audio").await.unwrap();
+        let processor = music_scan_processor(storage.path(), music_root.path());
+        let file = ScannedMediaFile {
+            relative_folders: vec!["Various Artists".to_string(), "Soundtrack".to_string()],
+            name_pattern: Some("{albumartist}/{album}/{artist} - {title}".to_string()),
+            ..track_file(track_path, 10, 42)
+        };
+        let group = MediaGroup::Track {
+            file,
+            artist: "Track Artist".to_string(),
+            album_artist: Some("Various Artists".to_string()),
+            album: "Soundtrack".to_string(),
+            title: "Song".to_string(),
+            track: None,
+            disc: None,
+            year: None,
+        };
+        let mut state = music_state(false);
+
+        // Tagged file with artist only (parse_music_probe sets album_artist = artist).
+        let inferred_probe = parse_music_probe(&serde_json::json!({
+            "format": {"tags": {"title": "Song", "artist": "Track Artist", "album": "Soundtrack"}},
+            "streams": []
+        }));
+        let (MediaMetadata::Music(built), _) =
+            processor.build_music_metadata_with_probe(&group, &mut state, None, None, Some(&inferred_probe)).await
+        else {
+            panic!("expected music metadata");
+        };
+        assert_eq!(built.artist, "Track Artist");
+        assert_eq!(built.album_artist.as_deref(), Some("Various Artists"));
+        assert_eq!(built.album_artists, vec!["Various Artists".to_string()]);
+
+        // Explicit album_artist tag (or mb_album_artist_id) must still win over pattern.
+        let explicit_probe = parse_music_probe(&serde_json::json!({
+            "format": {"tags": {
+                "title": "Song",
+                "artist": "Track Artist",
+                "album_artist": "Explicit Album Artist",
+                "album": "Soundtrack"
+            }},
+            "streams": []
+        }));
+        let (MediaMetadata::Music(explicit), _) =
+            processor.build_music_metadata_with_probe(&group, &mut state, None, None, Some(&explicit_probe)).await
+        else {
+            panic!("expected music metadata");
+        };
+        assert_eq!(explicit.album_artist.as_deref(), Some("Explicit Album Artist"));
+        assert_eq!(explicit.album_artists, vec!["Explicit Album Artist".to_string()]);
+
+        // Same-name album_artist backed by mb_album_artist_id is explicit, not inferred.
+        let mb_probe = parse_music_probe(&serde_json::json!({
+            "format": {"tags": {
+                "title": "Song",
+                "artist": "Track Artist",
+                "album_artist": "Track Artist",
+                "musicbrainz_albumartistid": "mb-aa-1",
+                "album": "Soundtrack"
+            }},
+            "streams": []
+        }));
+        let (MediaMetadata::Music(with_mb), _) =
+            processor.build_music_metadata_with_probe(&group, &mut state, None, None, Some(&mb_probe)).await
+        else {
+            panic!("expected music metadata");
+        };
+        assert_eq!(with_mb.album_artist.as_deref(), Some("Track Artist"));
+        assert_eq!(with_mb.album_artists, vec!["Track Artist".to_string()]);
+    }
+
+    #[tokio::test]
     async fn failed_cover_extraction_retries_up_to_three_attempts_per_folder() {
         let temp = tempfile::tempdir().unwrap();
         let processor = music_scan_processor(temp.path(), temp.path());
@@ -3323,6 +3502,7 @@ mod tests {
             modified_timestamp: 1,
             content_type: shared::model::LibraryContentType::Music,
             relative_folders: Vec::new(),
+            name_pattern: None,
         };
         let probe = ParsedMusicProbe { has_cover_art: true, ..ParsedMusicProbe::default() };
         let mut state = MusicScanState {
@@ -3362,6 +3542,7 @@ mod tests {
             modified_timestamp: 1,
             content_type: shared::model::LibraryContentType::Music,
             relative_folders: Vec::new(),
+            name_pattern: None,
         };
         let probe = ParsedMusicProbe { has_cover_art: true, ..ParsedMusicProbe::default() };
         let hash = "coverhash123".to_string();
@@ -3485,6 +3666,7 @@ mod tests {
             modified_timestamp,
             content_type: LibraryContentType::Music,
             relative_folders: vec!["Artist".to_string(), "Album".to_string()],
+            name_pattern: None,
         }
     }
 
@@ -3492,6 +3674,7 @@ mod tests {
         MediaGroup::Track {
             file,
             artist: "Artist".to_string(),
+            album_artist: None,
             album: "Album".to_string(),
             title: "Song".to_string(),
             track: None,
@@ -3854,6 +4037,7 @@ mod tests {
             content_type: LibraryContentType::Music,
             recursive: true,
             follow_symlinks,
+            name_pattern: String::new(),
         };
         let dir = Path::new("/media/album");
         assert!(
@@ -4769,6 +4953,33 @@ mod tests {
         );
     }
 
+    #[test]
+    fn classification_fingerprint_includes_name_pattern() {
+        let make_config = |pattern: &str| {
+            LibraryConfig::from(&LibraryConfigDto {
+                enabled: true,
+                scan_directories: vec![LibraryScanDirectoryDto {
+                    path: "/music".to_string(),
+                    name: "music".to_string(),
+                    name_pattern: pattern.to_string(),
+                    ..LibraryScanDirectoryDto::default()
+                }],
+                ..LibraryConfigDto::default()
+            })
+        };
+        let empty_config = make_config("");
+        let empty = classification_fingerprint(&empty_config, &empty_config.scan_directories[0]);
+        let patterned_config = make_config("{artist}/{title}");
+        let patterned = classification_fingerprint(&patterned_config, &patterned_config.scan_directories[0]);
+        assert_ne!(patterned, empty, "a name_pattern change must change the classification fingerprint");
+        let padded_config = make_config("  {artist}/{title}  ");
+        assert_eq!(
+            classification_fingerprint(&padded_config, &padded_config.scan_directories[0]),
+            patterned,
+            "surrounding whitespace in name_pattern does not change the fingerprint"
+        );
+    }
+
     #[tokio::test]
     async fn failed_new_movie_lets_unrelated_root_advance() {
         let storage = tempfile::tempdir().unwrap();
@@ -5648,6 +5859,7 @@ mod tests {
                         content_type: LibraryContentType::Auto,
                         recursive: false,
                         follow_symlinks: true,
+                        name_pattern: String::new(),
                         ..LibraryScanDirectoryDto::default()
                     },
                     LibraryScanDirectoryDto {
@@ -7474,6 +7686,7 @@ mod tests {
             input_type: InputType::Library,
             enabled: true,
             directories: vec![Arc::from("dvr")],
+            radio: None,
             ..ConfigInput::default()
         })];
         let all_video_input = vec![Arc::new(ConfigInput {

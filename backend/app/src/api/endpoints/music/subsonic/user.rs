@@ -348,6 +348,110 @@ fn song_ids_exist(req: &SubsonicRequest, ids: &[String]) -> SubsonicResult<()> {
     Ok(())
 }
 
+#[derive(Serialize)]
+struct InternetRadioStationsPayload {
+    #[serde(rename = "internetRadioStations")]
+    stations: InternetRadioStations,
+}
+
+#[derive(Serialize)]
+struct InternetRadioStations {
+    #[serde(rename = "internetRadioStation")]
+    stations: Vec<InternetRadioStation>,
+}
+
+#[derive(Serialize)]
+struct InternetRadioStation {
+    id: String,
+    name: String,
+    #[serde(rename = "streamUrl")]
+    stream_url: String,
+    #[serde(rename = "homePageUrl")]
+    home_page_url: String,
+}
+
+fn url_encode_part(value: &str) -> String { url::form_urlencoded::byte_serialize(value.as_bytes()).collect() }
+
+/// Signed `/rest/stream` URL of one station. The music secret signs
+/// the token, so the URL never carries the IPTV password.
+fn rest_stream_url(origin: &str, username: &str, secret: &str, station_id: &str) -> String {
+    let salt = format!("{:016x}", fastrand::u64(..));
+    let token = super::auth::token_hex(secret, &salt);
+    format!(
+        "{origin}/rest/stream?id={}&u={}&t={token}&s={salt}&v=1.16.1&c=tuliprox",
+        url_encode_part(station_id),
+        url_encode_part(username),
+    )
+}
+
+/// Stations visible in the user target, each with the user live
+/// stream URL of its playlist item. Create, update, and delete stay
+/// unimplemented: stations come from the configuration.
+pub async fn get_internet_radio_stations(req: SubsonicRequest) -> SubsonicResult<Value> {
+    let user = req.user.clone().ok_or_else(SubsonicError::not_authorized)?;
+    let visible = crate::api::model::visible_radio_stations(&req.state.app_config, &user.target).await;
+    // The Xtream and M3U stream routes mount at the server root, so
+    // the origin carries no web UI path. A configured server wins
+    // over the Host header (protocol, host, port).
+    let origin = req.state.app_config.get_user_server_info(&user.credentials).map_or_else(
+        || {
+            let host = req.headers.get("host").and_then(|value| value.to_str().ok()).unwrap_or_default();
+            format!("http://{host}")
+        },
+        |info| info.get_base_url(),
+    );
+    // With a music-only password every station streams through the
+    // signed Subsonic route: a direct IPTV URL would hand the
+    // cleartext IPTV password to a music-only caller.
+    let music_secret = user.credentials.subsonic_password.clone();
+    let mut stations = Vec::with_capacity(visible.len());
+    for station in &visible {
+        let stream_url = if let Some(secret) = music_secret.as_deref() {
+            rest_stream_url(&origin, &user.username, secret, &station.id)
+        } else {
+            match (station.xtream_item.as_ref(), station.m3u_item.as_ref()) {
+                (Some(item), _) => {
+                    let use_prefix =
+                        req.state.app_config.get_input_by_name(&item.input_name).is_none_or(|input| {
+                            input.has_flag(crate::model::ConfigInputFlags::XtreamLiveStreamUsePrefix)
+                        });
+                    let user_enc = shared::utils::percent_encode_unreserved(&user.username);
+                    let pass_enc = shared::utils::percent_encode_unreserved(&user.credentials.password);
+                    crate::processing::parser::xtream::get_xtream_url(
+                        shared::model::XtreamCluster::Live,
+                        &origin,
+                        &user_enc,
+                        &pass_enc,
+                        station.virtual_id,
+                        None,
+                        use_prefix,
+                        false,
+                    )
+                }
+                (None, Some(_)) => {
+                    let include_type = user.target.get_m3u_output().is_some_and(|output| output.include_type_in_url);
+                    let m3u_path = tuliprox_repository::storage_const::M3U_STREAM_PATH;
+                    let user_enc = shared::utils::percent_encode_unreserved(&user.username);
+                    let pass_enc = shared::utils::percent_encode_unreserved(&user.credentials.password);
+                    if include_type {
+                        format!("{origin}/{m3u_path}/live/{user_enc}/{pass_enc}/{}", station.virtual_id)
+                    } else {
+                        format!("{origin}/{m3u_path}/{user_enc}/{pass_enc}/{}", station.virtual_id)
+                    }
+                }
+                (None, None) => rest_stream_url(&origin, &user.username, &user.credentials.password, &station.id),
+            }
+        };
+        stations.push(InternetRadioStation {
+            id: station.id.clone(),
+            name: station.name.clone(),
+            stream_url,
+            home_page_url: String::new(),
+        });
+    }
+    payload(InternetRadioStationsPayload { stations: InternetRadioStations { stations } })
+}
+
 pub async fn get_playlists(req: SubsonicRequest) -> SubsonicResult<Value> {
     let name = username(&req)?;
     if let Some(other) = req.params.get("username") {

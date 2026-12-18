@@ -2,8 +2,8 @@ use crate::{
     model::WebConfig,
     services::{
         AuthService, ConfigService, EventService, FlagsService, MusicService, PlaylistService, PluginService,
-        RbacService, StatusService, StreamHistoryService, StreamsService, ToastrService, UserApiService, UserService,
-        WebSocketService,
+        RbacService, StatusService, StreamHistoryService, StreamsService, ToastrService, TvChannelsService,
+        UserApiService, UserService, WebSocketService,
     },
 };
 use std::rc::Rc;
@@ -27,6 +27,7 @@ pub struct Services {
     pub flags: Rc<FlagsService>,
     pub maintenance: Rc<crate::services::MaintenanceService>,
     pub music: Rc<MusicService>,
+    pub tv_channels: Rc<TvChannelsService>,
 }
 
 impl Services {
@@ -48,6 +49,7 @@ impl Services {
         let user_settings = Rc::new(crate::services::UserSettingsService::new());
         let maintenance = Rc::new(crate::services::MaintenanceService::new());
         let music = Rc::new(MusicService::new());
+        let tv_channels = Rc::new(TvChannelsService::new());
         Self {
             auth,
             user_settings,
@@ -66,6 +68,35 @@ impl Services {
             flags,
             maintenance,
             music,
+            tv_channels,
+        }
+    }
+}
+
+impl Services {
+    /// A copy of these services with one music service. The admin
+    /// music view swaps in its target service and every music
+    /// component below it reads from the new context.
+    pub fn with_music_service(&self, music: Rc<MusicService>) -> Self {
+        Self {
+            auth: Rc::clone(&self.auth),
+            user_settings: Rc::clone(&self.user_settings),
+            config: Rc::clone(&self.config),
+            user: Rc::clone(&self.user),
+            user_api: Rc::clone(&self.user_api),
+            status: Rc::clone(&self.status),
+            stream_history: Rc::clone(&self.stream_history),
+            streams: Rc::clone(&self.streams),
+            event: Rc::clone(&self.event),
+            playlist: Rc::clone(&self.playlist),
+            plugins: Rc::clone(&self.plugins),
+            toastr: Rc::clone(&self.toastr),
+            websocket: Rc::clone(&self.websocket),
+            rbac: Rc::clone(&self.rbac),
+            flags: self.flags.clone(),
+            maintenance: Rc::clone(&self.maintenance),
+            music,
+            tv_channels: Rc::clone(&self.tv_channels),
         }
     }
 }
@@ -85,6 +116,8 @@ impl ServiceContext {
     pub fn new(config: &WebConfig, flags: FlagsService) -> Self {
         Self { services: Rc::new(Services::new(config, flags)) }
     }
+
+    pub fn from_services(services: Rc<Services>) -> Self { Self { services } }
 
     pub fn services(&self) -> Rc<Services> { self.services.clone() }
 }

@@ -1,5 +1,6 @@
 use super::{
     super::model::SearchGuard,
+    live::{LiveMode, LiveStation, LIVE_POLL_INTERVAL_MS},
     queue::{
         edit_may_write_current, format_track_time, position_save_is_current, resolve_edit, should_scrobble,
         take_edit_batch, window_fetch_offset, HeardTracker, MusicQueue, PendingEdit, PositionSave,
@@ -7,7 +8,7 @@ use super::{
         QUEUE_SYNC_DEBOUNCE_MS, QUEUE_WINDOW_PAGE, SEEK_COALESCE_MS,
     },
 };
-use crate::services::{cover_url_with_size, media_url_with_param, MusicService, STAR_KIND_TRACK};
+use crate::services::{cover_url_with_size, media_url_with_param, MusicService, MusicSource, STAR_KIND_TRACK};
 use futures::{future::Either, FutureExt};
 use gloo_storage::{LocalStorage, Storage};
 use gloo_timers::{
@@ -17,8 +18,8 @@ use gloo_timers::{
 use log::warn;
 use shared::model::{
     MusicNowPlayingResponseDto, MusicPlaybackRefreshRequestDto, MusicQueueOpsRequestDto, MusicQueuePageDto,
-    MusicQueuePositionRequestDto, MusicQueueSourceDto, MusicScrobbleRequestDto, MusicScrobbleResponseDto,
-    MusicTrackDto,
+    MusicQueuePositionRequestDto, MusicQueueSourceDto, MusicRadioNowPlayingDto, MusicRadioStationDto,
+    MusicScrobbleRequestDto, MusicScrobbleResponseDto, MusicTrackDto,
 };
 use std::{
     cell::RefCell,
@@ -31,6 +32,7 @@ use yew::{platform::spawn_local, Callback};
 
 /// Local storage key of the persisted music volume.
 pub const VOLUME_STORAGE_KEY: &str = "tuliprox.music.volume";
+#[cfg(target_arch = "wasm32")]
 const TICK_MS: u32 = 250;
 const TRANSCODE_FORMAT: &str = "mp3";
 const RESTART_THRESHOLD_SECS: f64 = 3.0;
@@ -78,6 +80,8 @@ pub struct PlayerSnapshot {
     pub volume: f64,
     pub muted: bool,
     pub shuffle: bool,
+    /// The station of a live playback; set instead of a track.
+    pub live: Option<LiveStation>,
     /// Sequence of queue-limit rejections: rises on every rejected
     /// edit, so the bar toasts once per rejection instead of
     /// watching a boolean a clear can hide a second rejection in.
@@ -184,6 +188,11 @@ pub fn clamp_volume(volume: f64) -> f64 {
 }
 
 fn stored_volume() -> f64 { LocalStorage::get::<f64>(VOLUME_STORAGE_KEY).map_or(1.0, clamp_volume) }
+
+/// Whether write calls may save for one music source. The admin
+/// source is read-only: playback runs, but queue, scrobble and
+/// star writes stay off.
+fn source_allows_writes(source: &MusicSource) -> bool { source.is_writable() }
 
 fn now_ms() -> i64 { js_sys::Date::now() as i64 }
 
@@ -341,6 +350,42 @@ fn media_error_action(remint_used: bool, has_stream: bool) -> MediaErrorAction {
         MediaErrorAction::Exhausted
     } else {
         MediaErrorAction::Remint
+    }
+}
+
+/// Whether the engine may run server queue sync at all. A
+/// read-only engine (admin preview of another user's library)
+/// never learned the server queue versions, so every sync entry
+/// point stays off and playback remains purely local.
+fn queue_sync_allowed(read_only: bool, disposed: bool, live_allows: bool) -> bool {
+    !read_only && !disposed && live_allows
+}
+
+/// Whether a blocked queue kick drops the pending edits: a
+/// read-only engine never syncs them, so they drain instead of
+/// accumulating for the engine lifetime. Live mode keeps them
+/// for the next sync, and a disposed engine drops its state.
+fn blocked_kick_drains_edits(read_only: bool, disposed: bool) -> bool { read_only && !disposed }
+
+/// What a media error on a live station does next.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LiveRemintDecision {
+    /// No station is loaded, so the error is not ours to handle.
+    Ignore,
+    /// Mint a fresh stream URL once and reload the station.
+    Remint,
+    /// Recovery is spent or failed: stop playback so the bar
+    /// does not keep showing a dead stream as playing.
+    Stop,
+}
+
+fn live_remint_decision(remint_used: bool, has_station: bool) -> LiveRemintDecision {
+    if !has_station {
+        LiveRemintDecision::Ignore
+    } else if remint_used {
+        LiveRemintDecision::Stop
+    } else {
+        LiveRemintDecision::Remint
     }
 }
 
@@ -1099,6 +1144,11 @@ type DomClosure = (HtmlAudioElement, &'static str, Closure<dyn FnMut(Event)>);
 /// action name and its closure.
 type MediaClosure = (&'static str, Closure<dyn FnMut(JsValue)>);
 
+struct TickTimer {
+    #[cfg(target_arch = "wasm32")]
+    _interval: Interval,
+}
+
 struct EngineState {
     current_audio: Option<HtmlAudioElement>,
     next_audio: Option<HtmlAudioElement>,
@@ -1133,7 +1183,9 @@ struct EngineState {
     position_preview: bool,
     position_preview_before: Option<f64>,
     position_timeout: Option<Timeout>,
-    tick_interval: Option<Interval>,
+    tick_interval: Option<TickTimer>,
+    poll_interval: Option<Interval>,
+    live: LiveMode,
     listeners: Vec<(usize, Callback<PlayerEvent>)>,
     next_listener_id: usize,
     dom_closures: Vec<DomClosure>,
@@ -1224,6 +1276,8 @@ impl MusicPlayerEngine {
             position_preview_before: None,
             position_timeout: None,
             tick_interval: None,
+            poll_interval: None,
+            live: LiveMode::new(),
             listeners: Vec::new(),
             next_listener_id: 1,
             dom_closures: Vec::new(),
@@ -1255,11 +1309,18 @@ impl MusicPlayerEngine {
         }));
         let engine = Self { state: state.clone(), service: service.clone() };
         engine.attach_audio_events();
+        engine.start_tick_interval();
+        engine.start_poll_interval();
         engine.register_media_session_handlers();
         engine
     }
 
     fn from_state(state: Rc<RefCell<EngineState>>, service: Rc<MusicService>) -> Self { Self { state, service } }
+
+    /// Whether this engine may write to the server. Read-only
+    /// playback skips queue sync, scrobble, now playing and star
+    /// writes; the service layer rejects them too.
+    fn read_only(&self) -> bool { !source_allows_writes(self.service.source()) }
 
     fn upgrade(weak: &Weak<RefCell<EngineState>>, service: &Rc<MusicService>) -> Option<Self> {
         let state = weak.upgrade()?;
@@ -1327,6 +1388,7 @@ impl MusicPlayerEngine {
         state.playing = false;
         state.pending_play = false;
         state.tick_interval = None;
+        state.poll_interval = None;
         state.position_timeout = None;
         state.seek_timeout = None;
         state.scrobble_timer = None;
@@ -1426,6 +1488,7 @@ impl MusicPlayerEngine {
             volume: if state.muted { 0.0 } else { state.volume },
             muted: state.muted,
             shuffle: state.queue.is_shuffle(),
+            live: state.live.station().cloned(),
             queue_limit_notice: state.queue_limit_notice,
         }
     }
@@ -1578,7 +1641,7 @@ impl MusicPlayerEngine {
     /// burst of seeks writes only the newest position. Deadlines
     /// run on the monotonic clock the browser timers use.
     fn schedule_position_save(&self) {
-        if self.is_disposed() {
+        if self.is_disposed() || self.read_only() {
             return;
         }
         let save = {
@@ -1611,7 +1674,7 @@ impl MusicPlayerEngine {
     }
 
     fn flush_position_sync(&self) {
-        if self.is_disposed() {
+        if self.is_disposed() || self.read_only() {
             return;
         }
         // One queue writer runs at a time in both directions: a
@@ -1761,7 +1824,11 @@ impl MusicPlayerEngine {
     /// Moves every edit the local queue queued into the ops
     /// sender and starts it when idle.
     fn kick_ops(&self) {
-        if self.is_disposed() {
+        let live_allows = self.state.borrow().live.allows_queue_sync();
+        if !queue_sync_allowed(self.read_only(), self.is_disposed(), live_allows) {
+            if blocked_kick_drains_edits(self.read_only(), self.is_disposed()) {
+                self.state.borrow_mut().queue.drain_pending_edits();
+            }
             return;
         }
         {
@@ -1780,6 +1847,9 @@ impl MusicPlayerEngine {
     /// the known position version, which the server checks on
     /// batches that write the current entry.
     fn send_next_op(&self) {
+        if self.is_disposed() || self.read_only() {
+            return;
+        }
         const MAX_OPS_BATCH: usize = 16;
         let batch: Vec<PendingEdit> = loop {
             let taken = {
@@ -2030,6 +2100,9 @@ impl MusicPlayerEngine {
     /// the queued edit behind an unknown version forever. The
     /// read ending also resumes the sender.
     fn maybe_start_writer_read(&self) {
+        if self.is_disposed() || self.read_only() {
+            return;
+        }
         let needed = {
             let state = self.state.borrow();
             queue_writer_read_needed(
@@ -2751,6 +2824,9 @@ impl MusicPlayerEngine {
     /// transcoded playback carries it as `time_offset`, regular
     /// playback applies it to `currentTime` once metadata arrives.
     fn load_current_track(&self, autoplay: bool, seek_to: Option<f64>) {
+        if self.state.borrow().live.is_live() {
+            return;
+        }
         let (track, generation) = {
             let mut state = self.state.borrow_mut();
             if state.disposed {
@@ -2863,6 +2939,9 @@ impl MusicPlayerEngine {
     }
 
     fn report_now_playing(&self, track_id: &str) {
+        if self.read_only() || !self.state.borrow().live.allows_now_playing_report() {
+            return;
+        }
         let service = self.service.clone();
         let state_handle = self.state.clone();
         let track_id = track_id.to_string();
@@ -2891,6 +2970,9 @@ impl MusicPlayerEngine {
     /// qualifying; this one driver (plus its retry timer) sends.
     fn drive_scrobble_attempts(&self) {
         if self.is_disposed() {
+            return;
+        }
+        if self.read_only() || !self.state.borrow().live.allows_scrobble() {
             return;
         }
         let due = {
@@ -3108,6 +3190,86 @@ impl MusicPlayerEngine {
         });
     }
 
+    fn enter_live_station_locked(state: &mut EngineState, station: &MusicRadioStationDto) {
+        state.generation += 1;
+        state.source_generation = state.generation;
+        state.live.enter(LiveStation::from(station));
+        state.remint_used = false;
+        state.position_secs = 0.0;
+        state.duration_secs = 0.0;
+        state.position_preview = false;
+        state.pending_seek = None;
+        state.pending_play = true;
+        state.playing = true;
+        state.preload = None;
+        state.loading_next = false;
+        state.scrobble_attempts = ScrobbleAttempts::new();
+        state.current_stream_url = Some(station.stream_url.clone());
+        state.current_is_transcode = false;
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    fn stop_live_locked(state: &mut EngineState) {
+        state.live.leave();
+        state.playing = false;
+        state.pending_play = false;
+        state.current_stream_url = None;
+        state.generation += 1;
+        Self::stop_current_audio_locked(state);
+    }
+
+    fn pause_live_locked(state: &mut EngineState) -> bool {
+        if !state.live.is_live() {
+            return false;
+        }
+        state.playing = false;
+        state.pending_play = false;
+        state.stop_generation = state.stop_generation.wrapping_add(1);
+        true
+    }
+
+    fn resume_live_locked(state: &mut EngineState) -> Option<u64> {
+        if !state.live.is_live() || state.current_stream_url.is_none() {
+            return None;
+        }
+        state.playing = true;
+        state.pending_play = true;
+        Some(state.generation)
+    }
+
+    /// Plays one radio station in live mode: the bound stream URL
+    /// loads directly, with no mint, report or queue write. The
+    /// queue stays untouched until a track plays again.
+    pub fn play_station(&self, station: MusicRadioStationDto) {
+        let stream_url = station.stream_url.clone();
+        {
+            let mut state = self.state.borrow_mut();
+            Self::enter_live_station_locked(&mut state, &station);
+            if let Some(audio) = state.current_audio.clone() {
+                audio.set_src(&stream_url);
+                audio.load();
+            }
+        }
+        self.start_tick_interval();
+        self.update_media_session();
+        self.notify(PlayerEvent::Track);
+        self.notify(PlayerEvent::Playback);
+    }
+
+    /// Stops playback and leaves live mode, so the next track play
+    /// behaves normally again.
+    #[allow(dead_code)]
+    pub fn stop(&self) {
+        {
+            let mut state = self.state.borrow_mut();
+            Self::stop_live_locked(&mut state);
+        }
+        self.stop_tick_interval();
+        self.update_media_session();
+        self.notify(PlayerEvent::Track);
+        self.notify(PlayerEvent::Playback);
+    }
+
     /// Replaces the queue with a list and plays the chosen track.
     /// Returns false when the list is empty or exceeds the server
     /// queue limit; the current queue then stays untouched. An
@@ -3120,6 +3282,7 @@ impl MusicPlayerEngine {
         let accepted = {
             let mut state = self.state.borrow_mut();
             if state.queue.play_now(tracks, start_index).is_some() {
+                state.live.leave();
                 state.play_intents.begin();
                 Self::touch_queue_locked(&mut state);
                 Self::reset_track_flags_locked(&mut state);
@@ -3146,6 +3309,7 @@ impl MusicPlayerEngine {
             if state.queue.jump_to(index).is_none() {
                 return;
             }
+            state.live.leave();
             state.play_intents.begin();
             Self::touch_queue_locked(&mut state);
             Self::reset_track_flags_locked(&mut state);
@@ -3319,6 +3483,62 @@ impl MusicPlayerEngine {
     }
 
     pub fn play(&self) {
+        // An exhausted live station has no stream URL and no
+        // queue track to load, so the track path below would
+        // no-op forever. Replay it by minting a fresh URL for
+        // the loaded station instead.
+        let replay = {
+            let mut state = self.state.borrow_mut();
+            let _ = Self::clear_position_preview_locked(&mut state);
+            Self::begin_live_replay_locked(&mut state)
+        };
+        if let Some((station_id, generation)) = replay {
+            let service = self.service.clone();
+            let engine = self.clone();
+            spawn_local(async move {
+                let stations = if let Ok(Some(stations)) = service.get_radio().await {
+                    stations
+                } else {
+                    engine.stop_live_after_failed_remint(&station_id, generation);
+                    return;
+                };
+                let Some(station) = stations.into_iter().find(|station| station.id == station_id) else {
+                    engine.stop_live_after_failed_remint(&station_id, generation);
+                    return;
+                };
+                {
+                    let mut state = engine.state.borrow_mut();
+                    if !Self::apply_live_replay_locked(&mut state, &station_id, generation, &station.stream_url) {
+                        return;
+                    }
+                    if let Some(audio) = state.current_audio.clone() {
+                        audio.set_src(&station.stream_url);
+                        audio.load();
+                    }
+                }
+                engine.start_tick_interval();
+                engine.update_media_session();
+                engine.notify(PlayerEvent::Track);
+                engine.notify(PlayerEvent::Playback);
+            });
+            return;
+        }
+        let resume_live = {
+            let mut state = self.state.borrow_mut();
+            Self::resume_live_locked(&mut state).map(|generation| (generation, state.current_audio.clone()))
+        };
+        if let Some((generation, audio)) = resume_live {
+            if let Some(audio) = audio {
+                self.play_audio_element(audio, generation);
+            }
+            self.start_tick_interval();
+            self.update_media_session();
+            self.notify(PlayerEvent::Playback);
+            return;
+        }
+        if self.state.borrow().live.is_live() {
+            return;
+        }
         let (track, needs_load, position) = {
             let mut state = self.state.borrow_mut();
             // Play ends any seek drag preview with it: the
@@ -3365,6 +3585,20 @@ impl MusicPlayerEngine {
     }
 
     pub fn pause(&self) {
+        if self.state.borrow().live.is_live() {
+            let audio = {
+                let mut state = self.state.borrow_mut();
+                Self::pause_live_locked(&mut state);
+                state.current_audio.clone()
+            };
+            if let Some(audio) = audio {
+                let _ = audio.pause();
+            }
+            self.stop_tick_interval();
+            self.update_media_session();
+            self.notify(PlayerEvent::Playback);
+            return;
+        }
         {
             let mut state = self.state.borrow_mut();
             state.playing = false;
@@ -3388,6 +3622,9 @@ impl MusicPlayerEngine {
     }
 
     pub fn next(&self) {
+        if !self.state.borrow().live.allows_skip() {
+            return;
+        }
         let moved = {
             let mut state = self.state.borrow_mut();
             let moved = state.queue.advance_next().is_some();
@@ -3409,6 +3646,9 @@ impl MusicPlayerEngine {
     }
 
     pub fn previous(&self) {
+        if !self.state.borrow().live.allows_skip() {
+            return;
+        }
         // A showing seek preview resolves to the real playhead (or
         // the pending committed seek) before the restart check, so
         // the threshold and the published position follow the audio.
@@ -3464,7 +3704,7 @@ impl MusicPlayerEngine {
     }
 
     pub fn preview_position(&self, secs: f64) {
-        if !secs.is_finite() {
+        if !secs.is_finite() || !self.state.borrow().live.allows_seek() {
             return;
         }
         {
@@ -3489,7 +3729,7 @@ impl MusicPlayerEngine {
     /// direct seek leaves no pending target behind. A direct seek
     /// drops any coalescing keyboard burst still waiting.
     pub fn seek_to(&self, secs: f64) {
-        if !secs.is_finite() {
+        if !secs.is_finite() || !self.state.borrow().live.allows_seek() {
             return;
         }
         let (target, dest, was_playing) = {
@@ -3537,7 +3777,7 @@ impl MusicPlayerEngine {
     /// moves right away, but repeated keys inside one coalesce
     /// window add up and seek once when the window passes.
     pub fn seek_by(&self, delta_secs: f64) {
-        if !delta_secs.is_finite() || delta_secs == 0.0 {
+        if !delta_secs.is_finite() || delta_secs == 0.0 || !self.state.borrow().live.allows_seek() {
             return;
         }
         let burst_opened = {
@@ -3631,6 +3871,9 @@ impl MusicPlayerEngine {
     /// Turns shuffle on or off. Turning it on shuffles the queue
     /// with the current track first.
     pub fn set_shuffle(&self, enabled: bool) {
+        if self.state.borrow().live.is_live() {
+            return;
+        }
         if enabled {
             let seed = now_ms() as u64;
             let mut state = self.state.borrow_mut();
@@ -3650,6 +3893,9 @@ impl MusicPlayerEngine {
     /// Stars or unstars the current track on the server and updates
     /// every copy of it in the queue on success.
     pub fn toggle_star_current(&self) {
+        if self.read_only() || self.state.borrow().live.is_live() {
+            return;
+        }
         // Read the track into a local first: the toggle
         // completion takes a mutable borrow later.
         let track = {
@@ -3693,7 +3939,7 @@ impl MusicPlayerEngine {
     /// sequence started from: a local edit in between cancels
     /// the restore instead of being overwritten by a later retry.
     pub fn restore(&self) {
-        if self.is_disposed() {
+        if self.is_disposed() || self.read_only() {
             return;
         }
         let (attempt, sequence_revision, captured_version_generation) = {
@@ -3890,6 +4136,7 @@ impl MusicPlayerEngine {
             let playback_id = state.playback_id.clone();
             let newly_qualifying = current.is_some_and(|(track_id, duration_secs)| {
                 state.playing
+                    && state.live.allows_scrobble()
                     && !state.position_preview
                     && should_scrobble(state.heard.heard_secs(), duration_secs)
                     && state.scrobble_attempts.mark_qualifying(&track_id, playback_id.as_deref())
@@ -3921,7 +4168,7 @@ impl MusicPlayerEngine {
     fn maybe_preload_next(&self) {
         let next_track = {
             let state = self.state.borrow();
-            if !state.playing || state.loading_next {
+            if !state.playing || state.loading_next || !state.live.allows_preload() {
                 return;
             }
             let duration = if state.duration_secs > 0.0 {
@@ -4025,7 +4272,7 @@ impl MusicPlayerEngine {
     fn on_ended(&self, fired: &HtmlAudioElement) {
         {
             let state = self.state.borrow();
-            if !is_current_audio(&state, fired) || !Self::source_is_current(&state) {
+            if !is_current_audio(&state, fired) || state.live.is_live() || !Self::source_is_current(&state) {
                 return;
             }
         }
@@ -4137,6 +4384,10 @@ impl MusicPlayerEngine {
     /// position with the failed URL cleared, so the next explicit
     /// Play mints a fresh URL instead of replaying the dead source.
     fn on_error(&self, fired: &HtmlAudioElement) {
+        if self.state.borrow().live.is_live() {
+            self.on_live_error(fired);
+            return;
+        }
         let (track, generation, saved_position, is_transcode) = {
             let mut state = self.state.borrow_mut();
             if !is_current_audio(&state, fired) || !Self::source_is_current(&state) {
@@ -4223,6 +4474,217 @@ impl MusicPlayerEngine {
         });
     }
 
+    fn begin_live_remint_locked(state: &mut EngineState) -> Option<(String, u64, bool)> {
+        if state.remint_used {
+            return None;
+        }
+        let station = state.live.station().cloned()?;
+        state.remint_used = true;
+        state.generation += 1;
+        state.source_generation = 0;
+        state.pending_play = state.playing;
+        Some((station.id, state.generation, state.playing))
+    }
+
+    fn apply_live_remint_locked(
+        state: &mut EngineState,
+        station_id: &str,
+        generation: u64,
+        stream_url: &str,
+        was_playing: bool,
+    ) -> bool {
+        if state.generation != generation || state.live.station().is_none_or(|now| now.id != station_id) {
+            return false;
+        }
+        state.current_stream_url = Some(stream_url.to_string());
+        state.source_generation = generation;
+        state.pending_play = was_playing;
+        true
+    }
+
+    /// Starts a fresh mint for an exhausted station on an
+    /// explicit Play press. The station stays loaded while the
+    /// fetch runs; a spent remint budget no longer applies
+    /// because the press is a new user intent.
+    fn begin_live_replay_locked(state: &mut EngineState) -> Option<(String, u64)> {
+        if state.current_stream_url.is_some() {
+            return None;
+        }
+        let station = state.live.station().cloned()?;
+        state.remint_used = true;
+        state.generation += 1;
+        state.source_generation = 0;
+        state.pending_play = true;
+        Some((station.id, state.generation))
+    }
+
+    /// Installs the freshly fetched station stream of a replay
+    /// started by [`Self::begin_live_replay_locked`]. A stale
+    /// generation or a station that left in the meantime
+    /// applies nothing.
+    fn apply_live_replay_locked(state: &mut EngineState, station_id: &str, generation: u64, stream_url: &str) -> bool {
+        if state.generation != generation || state.live.station().is_none_or(|now| now.id != station_id) {
+            return false;
+        }
+        state.current_stream_url = Some(stream_url.to_string());
+        state.source_generation = generation;
+        state.pending_play = true;
+        state.playing = true;
+        state.remint_used = false;
+        true
+    }
+
+    /// Stops live playback after its error recovery ran out,
+    /// mirroring the track path: the station stays loaded and
+    /// paused, the dead stream URL clears, and the next Play
+    /// mints a fresh URL.
+    fn exhaust_live_error_locked(state: &mut EngineState) {
+        state.playing = false;
+        state.pending_play = false;
+        state.current_stream_url = None;
+        state.remint_used = false;
+        Self::stop_current_audio_locked(state);
+    }
+
+    fn stop_live_after_failed_remint(&self, station_id: &str, generation: u64) {
+        {
+            let mut state = self.state.borrow_mut();
+            if state.generation != generation || state.live.station().is_none_or(|now| now.id != station_id) {
+                return;
+            }
+            Self::exhaust_live_error_locked(&mut state);
+        }
+        self.stop_tick_interval();
+        self.update_media_session();
+        self.notify(PlayerEvent::Playback);
+        self.notify(PlayerEvent::Track);
+    }
+
+    /// A media error on a station re-mints its bound stream URL
+    /// once through the radio endpoint and reloads the stream.
+    /// A spent remint, a failed fetch, or a station that no
+    /// longer exists stops playback instead of leaving the bar
+    /// showing a dead stream as playing.
+    fn on_live_error(&self, fired: &HtmlAudioElement) {
+        enum LiveErrorStart {
+            Remint(String, u64, bool),
+            Stop,
+            Ignore,
+        }
+        let start = {
+            let mut state = self.state.borrow_mut();
+            if is_current_audio(&state, fired) {
+                match live_remint_decision(state.remint_used, state.live.station().is_some()) {
+                    LiveRemintDecision::Ignore => LiveErrorStart::Ignore,
+                    LiveRemintDecision::Stop => LiveErrorStart::Stop,
+                    LiveRemintDecision::Remint => match Self::begin_live_remint_locked(&mut state) {
+                        Some((station_id, generation, was_playing)) => {
+                            LiveErrorStart::Remint(station_id, generation, was_playing)
+                        }
+                        None => LiveErrorStart::Ignore,
+                    },
+                }
+            } else {
+                LiveErrorStart::Ignore
+            }
+        };
+        let (station_id, generation, was_playing) = match start {
+            LiveErrorStart::Ignore => return,
+            LiveErrorStart::Stop => {
+                let stopped = {
+                    let mut state = self.state.borrow_mut();
+                    if is_current_audio(&state, fired) && state.live.is_live() {
+                        Self::exhaust_live_error_locked(&mut state);
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if stopped {
+                    self.stop_tick_interval();
+                    self.update_media_session();
+                    self.notify(PlayerEvent::Playback);
+                    self.notify(PlayerEvent::Track);
+                }
+                return;
+            }
+            LiveErrorStart::Remint(station_id, generation, was_playing) => (station_id, generation, was_playing),
+        };
+        let service = self.service.clone();
+        let engine = self.clone();
+        spawn_local(async move {
+            let stations = if let Ok(Some(stations)) = service.get_radio().await {
+                stations
+            } else {
+                engine.stop_live_after_failed_remint(&station_id, generation);
+                return;
+            };
+            let Some(station) = stations.into_iter().find(|station| station.id == station_id) else {
+                engine.stop_live_after_failed_remint(&station_id, generation);
+                return;
+            };
+            {
+                let mut state = engine.state.borrow_mut();
+                if !Self::apply_live_remint_locked(
+                    &mut state,
+                    &station_id,
+                    generation,
+                    &station.stream_url,
+                    was_playing,
+                ) {
+                    return;
+                }
+                if let Some(audio) = state.current_audio.clone() {
+                    audio.set_src(&station.stream_url);
+                    audio.load();
+                }
+            }
+            if was_playing {
+                engine.start_tick_interval();
+            }
+            engine.notify(PlayerEvent::Playback);
+        });
+    }
+
+    /// One poll tick of the live now playing title. The poll runs
+    /// only while a station plays and the tab stays visible.
+    fn on_radio_poll_tick(&self) {
+        let (station_id, poll_seq, generation) = {
+            let mut state = self.state.borrow_mut();
+            let playing = state.playing;
+            let Some((station_id, poll_seq)) = state.live.begin_poll(now_ms(), document_visible(), playing) else {
+                return;
+            };
+            (station_id, poll_seq, state.generation)
+        };
+        let service = self.service.clone();
+        let engine = self.clone();
+        spawn_local(async move {
+            let Ok(Some(stations)) = service.get_radio().await else {
+                engine.state.borrow_mut().live.cancel_poll(poll_seq);
+                return;
+            };
+            let Some(station) = stations.into_iter().find(|station| station.id == station_id) else {
+                engine.state.borrow_mut().live.cancel_poll(poll_seq);
+                return;
+            };
+            let now_playing: Option<MusicRadioNowPlayingDto> = station.now_playing.clone();
+            let applied = {
+                let mut state = engine.state.borrow_mut();
+                if state.generation == generation {
+                    state.live.finish_poll(poll_seq, &station_id, now_playing, now_ms())
+                } else {
+                    state.live.cancel_poll(poll_seq);
+                    false
+                }
+            };
+            if applied {
+                engine.update_media_session();
+                engine.notify(PlayerEvent::Track);
+            }
+        });
+    }
+
     fn attach_audio_events(&self) {
         let audios: Vec<HtmlAudioElement> =
             [self.state.borrow().current_audio.clone(), self.state.borrow().next_audio.clone()]
@@ -4273,14 +4735,31 @@ impl MusicPlayerEngine {
         if self.state.borrow().disposed || self.state.borrow().tick_interval.is_some() {
             return;
         }
+        #[cfg(target_arch = "wasm32")]
+        let timer = {
+            let weak: Weak<RefCell<EngineState>> = Rc::downgrade(&self.state);
+            let service = self.service.clone();
+            let interval = Interval::new(TICK_MS, move || {
+                if let Some(engine) = Self::upgrade(&weak, &service) {
+                    engine.on_tick();
+                }
+            });
+            TickTimer { _interval: interval }
+        };
+        #[cfg(not(target_arch = "wasm32"))]
+        let timer = TickTimer {};
+        self.state.borrow_mut().tick_interval = Some(timer);
+    }
+
+    fn start_poll_interval(&self) {
         let weak: Weak<RefCell<EngineState>> = Rc::downgrade(&self.state);
         let service = self.service.clone();
-        let interval = Interval::new(TICK_MS, move || {
+        let interval = Interval::new(u32::try_from(LIVE_POLL_INTERVAL_MS).unwrap_or(15_000), move || {
             if let Some(engine) = Self::upgrade(&weak, &service) {
-                engine.on_tick();
+                engine.on_radio_poll_tick();
             }
         });
-        self.state.borrow_mut().tick_interval = Some(interval);
+        self.state.borrow_mut().poll_interval = Some(interval);
     }
 
     /// Stops the backup position tick. Dropping the interval
@@ -4297,17 +4776,21 @@ impl MusicPlayerEngine {
         }
         let Some(session) = media_session() else { return };
         let snapshot = self.snapshot();
-        match snapshot.current_track.clone() {
-            Some(track) => {
-                if let Some(metadata) = media_metadata_for(&track) {
-                    let _ = js_sys::Reflect::set(&session, &JsValue::from("metadata"), &metadata);
-                }
+        let metadata = match (&snapshot.live, &snapshot.current_track) {
+            (Some(station), _) => media_metadata_for_live(station),
+            (None, Some(track)) => media_metadata_for(track),
+            (None, None) => None,
+        };
+        match metadata {
+            Some(metadata) => {
+                let _ = js_sys::Reflect::set(&session, &JsValue::from("metadata"), &metadata);
             }
             None => {
                 let _ = js_sys::Reflect::set(&session, &JsValue::from("metadata"), &JsValue::NULL);
             }
         }
-        let state_name = media_session_state(snapshot.current_track.is_some(), snapshot.playing);
+        let state_name =
+            media_session_state(snapshot.live.is_some() || snapshot.current_track.is_some(), snapshot.playing);
         let _ = js_sys::Reflect::set(&session, &JsValue::from("playbackState"), &JsValue::from(state_name));
     }
 
@@ -4387,14 +4870,56 @@ fn media_session_state(has_track: bool, playing: bool) -> &'static str {
 /// The typed web-sys binding sits behind an unstable flag, so the
 /// player reads the object dynamically instead.
 fn media_session() -> Option<JsValue> {
-    let window = window()?;
-    let navigator: js_sys::Object = window.navigator().unchecked_into();
-    let session = js_sys::Reflect::get(&navigator, &JsValue::from("mediaSession")).ok()?;
-    if session.is_undefined() || session.is_null() {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
         None
-    } else {
-        Some(session)
     }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let window = window()?;
+        let navigator: js_sys::Object = window.navigator().unchecked_into();
+        let session = js_sys::Reflect::get(&navigator, &JsValue::from("mediaSession")).ok()?;
+        if session.is_undefined() || session.is_null() {
+            None
+        } else {
+            Some(session)
+        }
+    }
+}
+
+/// Whether the document tab is visible. Browsers without the
+/// visibility state count as visible, so the poll still runs.
+fn document_visible() -> bool {
+    let Some(document) = window().and_then(|win| win.document()) else { return true };
+    js_sys::Reflect::get(&document, &JsValue::from("visibilityState"))
+        .ok()
+        .and_then(|state| state.as_string())
+        .is_none_or(|state| state == "visible")
+}
+
+fn media_metadata_for_live(station: &LiveStation) -> Option<JsValue> {
+    let window = window()?;
+    let window_object: js_sys::Object = window.unchecked_into();
+    let constructor = js_sys::Reflect::get(&window_object, &JsValue::from("MediaMetadata")).ok()?;
+    let constructor = constructor.dyn_into::<js_sys::Function>().ok()?;
+    let init = js_sys::Object::new();
+    let (title, artist) = match &station.now_playing {
+        Some(now_playing) => (now_playing.title.clone(), now_playing.artist.clone()),
+        None => (station.name.clone(), String::new()),
+    };
+    let _ = js_sys::Reflect::set(&init, &JsValue::from("title"), &JsValue::from(&title));
+    let _ = js_sys::Reflect::set(&init, &JsValue::from("artist"), &JsValue::from(&artist));
+    let _ = js_sys::Reflect::set(&init, &JsValue::from("album"), &JsValue::from(&station.name));
+    if let Some(logo) = station.logo.as_deref().filter(|logo| !logo.is_empty()) {
+        let artwork = js_sys::Array::new();
+        let image = js_sys::Object::new();
+        let _ = js_sys::Reflect::set(&image, &JsValue::from("src"), &JsValue::from(logo));
+        artwork.push(&image);
+        let _ = js_sys::Reflect::set(&init, &JsValue::from("artwork"), &JsValue::from(artwork));
+    }
+    let arguments = js_sys::Array::new();
+    arguments.push(&init);
+    js_sys::Reflect::construct(&constructor, &arguments).ok()
 }
 
 fn media_metadata_for(track: &MusicTrackDto) -> Option<JsValue> {
@@ -4473,6 +4998,7 @@ mod tests {
             volume: 1.0,
             muted: false,
             shuffle: false,
+            live: None,
             queue_limit_notice: 0,
         };
         assert_eq!(snapshot.effective_duration_secs(), 0.0);
@@ -4519,6 +5045,8 @@ mod tests {
             position_preview_before: None,
             position_timeout: None,
             tick_interval: None,
+            poll_interval: None,
+            live: LiveMode::new(),
             listeners: Vec::new(),
             next_listener_id: 1,
             dom_closures: Vec::new(),
@@ -4700,6 +5228,15 @@ mod tests {
     }
 
     #[test]
+    fn admin_source_blocks_engine_writes() {
+        assert!(source_allows_writes(&MusicSource::Me), "the user source may write queue, scrobble and star");
+        assert!(
+            !source_allows_writes(&MusicSource::AdminTarget("music".to_string())),
+            "the admin source stays read-only"
+        );
+    }
+
+    #[test]
     fn queue_limit_notices_count_up_and_wrap_past_zero() {
         assert_eq!(next_queue_limit_notice(0), 1);
         assert_eq!(next_queue_limit_notice(1), 2);
@@ -4724,6 +5261,111 @@ mod tests {
         assert_eq!(media_error_action(true, true), MediaErrorAction::Exhausted);
         assert_eq!(media_error_action(false, false), MediaErrorAction::Ignore);
         assert_eq!(media_error_action(true, false), MediaErrorAction::Ignore);
+    }
+
+    #[test]
+    fn read_only_engines_never_run_queue_sync() {
+        assert!(queue_sync_allowed(false, false, true));
+        assert!(!queue_sync_allowed(true, false, true), "admin preview has no server queue versions");
+        assert!(!queue_sync_allowed(false, true, true));
+        assert!(!queue_sync_allowed(false, false, false), "live mode already blocks queue sync");
+    }
+
+    #[test]
+    fn live_errors_stop_once_the_remint_is_spent() {
+        assert_eq!(live_remint_decision(false, true), LiveRemintDecision::Remint);
+        assert_eq!(live_remint_decision(true, true), LiveRemintDecision::Stop);
+        assert_eq!(live_remint_decision(false, false), LiveRemintDecision::Ignore);
+        assert_eq!(live_remint_decision(true, false), LiveRemintDecision::Ignore);
+
+        let mut state = test_state();
+        state.playing = true;
+        state.pending_play = true;
+        state.remint_used = true;
+        state.current_stream_url = Some("https://example.invalid/dead".to_string());
+        MusicPlayerEngine::exhaust_live_error_locked(&mut state);
+        assert!(!state.playing);
+        assert!(!state.pending_play);
+        assert_eq!(state.current_stream_url, None);
+        assert!(!state.remint_used, "the next explicit Play may mint a fresh URL");
+    }
+
+    #[test]
+    fn live_replay_after_exhaust_mints_a_fresh_url_on_play() {
+        let mut state = test_state();
+        let station = MusicRadioStationDto {
+            id: "radio::jazz".to_string(),
+            name: "Jazz".to_string(),
+            logo: None,
+            now_playing: None,
+            stream_url: "/api/v1/music/radio/radio%3A%3Ajazz?s=a&token=1".to_string(),
+        };
+        MusicPlayerEngine::enter_live_station_locked(&mut state, &station);
+        state.remint_used = true;
+        MusicPlayerEngine::exhaust_live_error_locked(&mut state);
+        assert!(state.live.is_live());
+        assert_eq!(state.current_stream_url, None);
+        let (station_id, generation) =
+            MusicPlayerEngine::begin_live_replay_locked(&mut state).expect("exhausted station replays on play");
+        assert_eq!(station_id, "radio::jazz");
+        assert!(
+            !MusicPlayerEngine::apply_live_replay_locked(
+                &mut state,
+                &station_id,
+                generation - 1,
+                "/api/v1/music/radio/radio%3A%3Ajazz?s=a&token=2"
+            ),
+            "a stale replay generation applies nothing"
+        );
+        assert!(MusicPlayerEngine::apply_live_replay_locked(
+            &mut state,
+            &station_id,
+            generation,
+            "/api/v1/music/radio/radio%3A%3Ajazz?s=a&token=2"
+        ));
+        assert!(state.playing);
+        assert_eq!(state.current_stream_url.as_deref(), Some("/api/v1/music/radio/radio%3A%3Ajazz?s=a&token=2"));
+        assert!(!state.remint_used);
+        assert!(MusicPlayerEngine::source_is_current(&state));
+        assert_eq!(
+            MusicPlayerEngine::begin_live_replay_locked(&mut state),
+            None,
+            "a station with a stream needs no replay"
+        );
+    }
+
+    #[test]
+    fn blocked_kick_drains_read_only_queue_edits_instead_of_accumulating() {
+        assert!(blocked_kick_drains_edits(true, false));
+        assert!(!blocked_kick_drains_edits(false, false), "live mode keeps edits for the next sync");
+        assert!(!blocked_kick_drains_edits(true, true), "a disposed engine drops state with itself");
+        assert!(!blocked_kick_drains_edits(false, true));
+        let mut state = test_state();
+        state.queue.play_next(MusicTrackDto {
+            id: "t1".to_string(),
+            title: "Title t1".to_string(),
+            artist: Some("Artist".to_string()),
+            album: None,
+            album_id: None,
+            artist_id: None,
+            duration_secs: Some(100),
+            track_no: None,
+            disc_no: None,
+            year: None,
+            genre: None,
+            starred: false,
+            rating: 0,
+            play_count: 0,
+            cover_id: None,
+            suffix: Some("mp3".to_string()),
+            content_type: Some("audio/mpeg".to_string()),
+            bitrate: None,
+            cover_url: None,
+        });
+        assert!(state.queue.has_pending_edits());
+        let drained = state.queue.drain_pending_edits();
+        assert_eq!(drained.len(), 1);
+        assert!(!state.queue.has_pending_edits());
     }
 
     #[test]
@@ -4801,6 +5443,94 @@ mod tests {
             RefreshAfterOps::None,
             "a running queue read keeps the refresh pending"
         );
+    }
+
+    #[test]
+    fn live_station_playback_remint_and_stop_keep_source_generation_current() {
+        let mut state = test_state();
+        let station = MusicRadioStationDto {
+            id: "radio::jazz".to_string(),
+            name: "Jazz".to_string(),
+            logo: None,
+            now_playing: None,
+            stream_url: "/api/v1/music/radio/radio%3A%3Ajazz?s=a&token=1".to_string(),
+        };
+
+        MusicPlayerEngine::enter_live_station_locked(&mut state, &station);
+        assert_eq!(state.generation, 1);
+        assert_eq!(state.source_generation, 1);
+        assert!(MusicPlayerEngine::source_is_current(&state));
+
+        let (id, remint_gen, was_playing) =
+            MusicPlayerEngine::begin_live_remint_locked(&mut state).expect("remint allowed once");
+        assert_eq!((id.as_str(), remint_gen, was_playing), ("radio::jazz", 2, true));
+        assert_eq!(state.source_generation, 0);
+        assert!(!MusicPlayerEngine::source_is_current(&state));
+
+        assert!(MusicPlayerEngine::apply_live_remint_locked(
+            &mut state,
+            "radio::jazz",
+            remint_gen,
+            "/api/v1/music/radio/radio%3A%3Ajazz?s=a&token=2",
+            was_playing,
+        ));
+        assert_eq!(state.source_generation, 2);
+        assert!(MusicPlayerEngine::source_is_current(&state));
+
+        MusicPlayerEngine::stop_live_locked(&mut state);
+        assert_eq!(state.source_generation, 0);
+        assert!(!MusicPlayerEngine::source_is_current(&state));
+        assert!(!state.playing);
+        assert!(!state.live.is_live());
+        assert_eq!(state.current_stream_url, None);
+    }
+
+    #[test]
+    fn pausing_and_resuming_a_live_station_keeps_station_and_stream_url() {
+        let mut state = test_state();
+        let station = MusicRadioStationDto {
+            id: "radio::jazz".to_string(),
+            name: "Jazz".to_string(),
+            logo: None,
+            now_playing: None,
+            stream_url: "/api/v1/music/radio/radio%3A%3Ajazz?s=a&token=1".to_string(),
+        };
+        MusicPlayerEngine::enter_live_station_locked(&mut state, &station);
+        assert!(MusicPlayerEngine::pause_live_locked(&mut state));
+        assert!(state.live.is_live(), "pausing live keeps the station loaded");
+        assert!(!state.playing);
+        assert_eq!(state.current_stream_url.as_deref(), Some("/api/v1/music/radio/radio%3A%3Ajazz?s=a&token=1"));
+
+        let resumed_gen = MusicPlayerEngine::resume_live_locked(&mut state).expect("paused live station resumes");
+        assert_eq!(resumed_gen, state.generation);
+        assert!(state.live.is_live());
+        assert!(state.playing);
+        assert!(state.pending_play);
+    }
+
+    #[test]
+    fn live_resume_restarts_tick_interval() {
+        let engine = MusicPlayerEngine::from_state(
+            Rc::new(RefCell::new(test_state())),
+            Rc::new(MusicService::for_test(MusicSource::Me)),
+        );
+        let station = MusicRadioStationDto {
+            id: "radio::jazz".to_string(),
+            name: "Jazz".to_string(),
+            logo: None,
+            now_playing: None,
+            stream_url: "/api/v1/music/radio/radio%3A%3Ajazz?s=a&token=1".to_string(),
+        };
+        engine.play_station(station.clone());
+        assert!(engine.state.borrow().tick_interval.is_some(), "play_station starts tick interval");
+        engine.pause();
+        assert!(engine.state.borrow().tick_interval.is_none(), "live pause stops tick interval");
+        engine.play();
+        assert!(engine.state.borrow().tick_interval.is_some(), "live resume must restart tick interval");
+        engine.stop();
+        assert!(engine.state.borrow().tick_interval.is_none(), "live stop stops tick interval");
+        engine.play_station(station);
+        assert!(engine.state.borrow().tick_interval.is_some(), "play_station after stop restarts tick interval");
     }
 
     #[test]

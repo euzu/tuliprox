@@ -2,10 +2,13 @@ use super::{
     letter_of, normalize_words, MusicAlbum, MusicArtist, MusicCover, MusicDir, MusicDiscSubtitle, MusicFolder,
     MusicGenre, MusicIndex, MusicReplayGain, MusicScanDir, MusicTrack,
 };
-use crate::library::{MediaMetadata, MetadataCacheEntry, MusicMetadata, UNKNOWN_ALBUM, UNKNOWN_ARTIST};
+use crate::library::{
+    apply_folder_decision, apply_override_to_metadata, DeezerArtwork, MediaMetadata, MetadataCacheEntry, MusicMetadata,
+    TrackMetadataOverride, UNKNOWN_ALBUM, UNKNOWN_ARTIST,
+};
 use shared::model::LibraryContentType;
 use std::{
-    collections::{BTreeSet, HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -105,6 +108,25 @@ fn title_fallback(path: &str) -> String {
     }
 }
 
+/// Cover precedence rank: custom art wins over embedded
+/// thumbnails, folder art, and Deezer artwork last.
+fn cover_rank(cover: &MusicCover) -> u8 {
+    match cover {
+        MusicCover::Custom(_) => 4,
+        MusicCover::Thumbnail(_) => 3,
+        MusicCover::Path(_) => 2,
+        MusicCover::Deezer(_) => 1,
+    }
+}
+
+/// Keeps the highest-precedence cover seen so far; ties keep the
+/// cover already held, so the first track or album wins its rank.
+fn keep_best_cover(current: &mut Option<MusicCover>, candidate: &MusicCover) {
+    if current.as_ref().is_none_or(|existing| cover_rank(candidate) > cover_rank(existing)) {
+        *current = Some(candidate.clone());
+    }
+}
+
 fn track_cover(m: &MusicMetadata, thumbnail_hash: Option<&str>) -> Option<MusicCover> {
     // A thumbnail hash wins over the stored path: embedded art lives
     // in the metadata storage, which can lie outside the scan roots.
@@ -119,6 +141,7 @@ struct Root {
     path: PathBuf,
     name: String,
     recursive: bool,
+    has_name_pattern: bool,
 }
 
 fn normalize_root(path: &str) -> PathBuf {
@@ -261,13 +284,20 @@ pub(super) fn build_index(
     entries: &[MetadataCacheEntry],
     scan_dirs: &[MusicScanDir],
     ignored_articles: &str,
+    deezer: &DeezerArtwork,
+    overrides: &BTreeMap<String, TrackMetadataOverride>,
 ) -> MusicIndex {
     let articles_lower: Vec<String> = ignored_articles.split_whitespace().map(str::to_lowercase).collect();
     let sorted = sorted_music_entries(entries);
     let roots: Vec<Root> = scan_dirs
         .iter()
         .filter(|dir| matches!(dir.content_type, LibraryContentType::Music | LibraryContentType::Auto))
-        .map(|dir| Root { path: normalize_root(&dir.path), name: dir.name.clone(), recursive: dir.recursive })
+        .map(|dir| Root {
+            path: normalize_root(&dir.path),
+            name: dir.name.clone(),
+            recursive: dir.recursive,
+            has_name_pattern: dir.has_name_pattern,
+        })
         .collect();
     let root_of: Vec<Option<usize>> = sorted.iter().map(|(_, entry)| assign_root(&roots, &entry.file_path)).collect();
     let (folders, folder_id_of_root) = build_folders(&roots, &root_of);
@@ -280,12 +310,40 @@ pub(super) fn build_index(
             continue;
         };
         let folder_id = folder_id_of_root.get(&root).copied();
-        push_track(&mut builders, &mut tracks, entry, metadata, folder_id);
+        // A stored folder resolution refines the derived names
+        // before grouping; tags still win inside the overlay.
+        let owned_metadata = if deezer.folders.is_empty() || roots[root].has_name_pattern {
+            None
+        } else {
+            deezer.folder_decision(&roots[root].path, Path::new(&entry.file_path)).map(|decision| {
+                let mut refined = (*metadata).clone();
+                let folders = relative_folder_names(&roots[root].path, &entry.file_path);
+                let file_name = Path::new(&entry.file_path)
+                    .file_name()
+                    .map_or_else(String::new, |name| name.to_string_lossy().into_owned());
+                apply_folder_decision(&mut refined, &folders, &file_name, decision);
+                refined
+            })
+        };
+        // An admin override wins over the tag-or-derived merge and
+        // over the folder resolution, field by field.
+        let track_override = overrides.get(&entry.file_path);
+        let overridden_metadata;
+        let effective = if let Some(override_) = track_override {
+            let mut refined = owned_metadata.unwrap_or_else(|| (*metadata).clone());
+            apply_override_to_metadata(&mut refined, override_);
+            overridden_metadata = refined;
+            &overridden_metadata
+        } else {
+            owned_metadata.as_ref().unwrap_or(metadata)
+        };
+        let custom_cover = track_override.and_then(|override_| override_.cover_file.as_deref());
+        push_track(&mut builders, &mut tracks, entry, effective, folder_id, deezer, custom_cover);
     }
 
     let genre_names = sort_genres(&builders.genre_names, &mut tracks);
-    let albums = finalize_albums(&builders, &tracks, &genre_names);
-    let artists = finalize_artists(&builders, &albums, &articles_lower);
+    let albums = finalize_albums(&builders, &tracks, &genre_names, deezer);
+    let artists = finalize_artists(&builders, &albums, &articles_lower, deezer);
     let (dirs, folder_root_dirs) = build_dirs(&tracks, &folders, &roots);
     let search_strings = build_search(&tracks, &albums, &artists);
     let genre_by_name: HashMap<Arc<str>, usize> =
@@ -311,6 +369,21 @@ pub(super) fn build_index(
         built_at_ms: 0,
         ignored_articles: ignored_articles.to_string(),
     }
+}
+
+/// Folder names below `root` holding one file, for the folder
+/// resolution overlay. Empty outside the root.
+fn relative_folder_names(root: &Path, file_path: &str) -> Vec<String> {
+    let path = Path::new(file_path);
+    let Some(parent) = path.parent() else { return Vec::new() };
+    let Ok(relative) = parent.strip_prefix(root) else { return Vec::new() };
+    relative
+        .components()
+        .filter_map(|component| match component {
+            std::path::Component::Normal(part) => Some(part.to_string_lossy().into_owned()),
+            _ => None,
+        })
+        .collect()
 }
 
 fn sorted_music_entries(entries: &[MetadataCacheEntry]) -> Vec<(&MusicMetadata, &MetadataCacheEntry)> {
@@ -462,6 +535,8 @@ fn push_track(
     entry: &MetadataCacheEntry,
     m: &MusicMetadata,
     folder_id: Option<u32>,
+    deezer: &DeezerArtwork,
+    custom_cover: Option<&str>,
 ) {
     let mut artist_names = effective_artists(m);
     if artist_names.is_empty() {
@@ -498,7 +573,16 @@ fn push_track(
         genre_ids,
         duration_secs: m.duration_secs,
         path: Arc::from(entry.file_path.as_str()),
-        cover: track_cover(m, entry.thumbnail_hash.as_deref()),
+        cover: custom_cover.filter(|name| !name.is_empty()).map_or_else(
+            || {
+                track_cover(m, entry.thumbnail_hash.as_deref()).or_else(|| {
+                    deezer
+                        .track_cover(primary_album_name, non_empty(&m.album).unwrap_or(UNKNOWN_ALBUM), title)
+                        .map(|file| MusicCover::Deezer(Arc::from(file)))
+                })
+            },
+            |name| Some(MusicCover::Custom(Arc::from(name))),
+        ),
         created: m.created,
         compilation: m.compilation,
         music_folder_id: folder_id,
@@ -569,7 +653,12 @@ fn track_order_key(track: &MusicTrack) -> (u32, u32, String, Arc<str>) {
     )
 }
 
-fn finalize_albums(builders: &Builders, tracks: &[MusicTrack], genre_names: &[Arc<str>]) -> Vec<MusicAlbum> {
+fn finalize_albums(
+    builders: &Builders,
+    tracks: &[MusicTrack],
+    genre_names: &[Arc<str>],
+    deezer: &DeezerArtwork,
+) -> Vec<MusicAlbum> {
     builders
         .albums
         .iter()
@@ -598,8 +687,8 @@ fn finalize_albums(builders: &Builders, tracks: &[MusicTrack], genre_names: &[Ar
                 duration_secs += u64::from(track.duration_secs.unwrap_or(0));
                 created = Some(created.map_or(track.created, |current| current.min(track.created)));
                 compilation |= track.compilation;
-                if cover.is_none() {
-                    cover.clone_from(&track.cover);
+                if let Some(track_cover) = &track.cover {
+                    keep_best_cover(&mut cover, track_cover);
                 }
                 if let Some(subtitle) = &track.disc_subtitle {
                     let disc = track.disc.unwrap_or(DEFAULT_DISC);
@@ -609,6 +698,14 @@ fn finalize_albums(builders: &Builders, tracks: &[MusicTrack], genre_names: &[Ar
                     {
                         disc_subtitles.push(MusicDiscSubtitle { disc, title: Arc::clone(subtitle) });
                     }
+                }
+            }
+            if cover.is_none() {
+                let album_artist_name = builders.artists[build.album_artist].name.as_ref();
+                if !album_artist_name.eq_ignore_ascii_case(UNKNOWN_ARTIST) {
+                    cover = deezer
+                        .album_cover(album_artist_name, build.name.as_ref())
+                        .map(|file| MusicCover::Deezer(Arc::from(file)));
                 }
             }
             let mut genre_ids: Vec<usize> = genre_counts.keys().copied().collect();
@@ -644,7 +741,12 @@ fn finalize_albums(builders: &Builders, tracks: &[MusicTrack], genre_names: &[Ar
         .collect()
 }
 
-fn finalize_artists(builders: &Builders, albums: &[MusicAlbum], articles_lower: &[String]) -> Vec<MusicArtist> {
+fn finalize_artists(
+    builders: &Builders,
+    albums: &[MusicAlbum],
+    articles_lower: &[String],
+    deezer: &DeezerArtwork,
+) -> Vec<MusicArtist> {
     builders
         .artists
         .iter()
@@ -660,7 +762,17 @@ fn finalize_artists(builders: &Builders, albums: &[MusicAlbum], articles_lower: 
                 let album = &albums[*index];
                 (album.year.is_none(), album.year.unwrap_or(0), album.name.to_lowercase(), Arc::clone(&album.id))
             });
-            let cover = album_ids.iter().find_map(|index| albums[*index].cover.clone());
+            let mut cover: Option<MusicCover> = None;
+            for index in &album_ids {
+                if let Some(album_cover) = &albums[*index].cover {
+                    keep_best_cover(&mut cover, album_cover);
+                }
+            }
+            let cover = cover.or_else(|| {
+                (!build.name.eq_ignore_ascii_case(UNKNOWN_ARTIST))
+                    .then(|| deezer.artist_cover(build.name.as_ref()).map(|file| MusicCover::Deezer(Arc::from(file))))
+                    .flatten()
+            });
             MusicArtist {
                 id: Arc::clone(&build.id),
                 name: Arc::clone(&build.name),

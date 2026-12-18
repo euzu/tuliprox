@@ -182,26 +182,27 @@ This setup distinguishes between the **Docker Stage** (image flavor) and the **R
 architecture).
 You can strictly target specific environments using the `--target` and `--build-arg` flags:
 
-* **`--target`**: Choose the image base. Use `scratch-final` for a hardened, minimal footprint or `alpine-final` if you
-  need a shell for debugging.
+* **`--target`**: Choose the build stage. Use `final` (default when omitted) for the production image or `debug` for
+  interactive remote debugging.
 * **`--build-arg RUST_TARGET`**: Defines the Instruction Set Architecture (ISA) for the binary.
 
 ```bash
 # Build for x86_64 Linux (Standard Cloud/Desktop)
 docker build --rm -f docker/Dockerfile -t tuliprox \
-  --target scratch-final \
+  --target final \
   --build-arg RUST_TARGET=x86_64-unknown-linux-musl .
 
 # Build for ARM 64-bit (Apple Silicon / Raspberry Pi 4 & 5)
 docker build --rm -f docker/Dockerfile -t tuliprox \
-  --target scratch-final \
+  --target final \
   --build-arg RUST_TARGET=aarch64-unknown-linux-musl .
 
-# Build for ARMv7 (Raspberry Pi 3 / Older IoT)
-docker build --rm -f docker/Dockerfile -t tuliprox \
-  --target scratch-final \
-  --build-arg RUST_TARGET=armv7-unknown-linux-musleabihf .
 ```
+
+The `final` stage is based on `linuxserver/ffmpeg`, which exists only for `amd64` and `arm64`. For `armv7`
+(Raspberry Pi 3 and older) use the release binary or `cross` as described above. The image starts the app under
+`tini`, which reaps orphaned `ffmpeg` processes; a custom image without an init process needs `init: true` in
+`docker-compose.yml`.
 
 ### Running the Custom Image (`docker-compose.yml`)
 

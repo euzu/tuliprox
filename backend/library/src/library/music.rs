@@ -103,6 +103,7 @@ pub struct ParsedMusicProbe {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DerivedMusicNames {
     pub artist: String,
+    pub album_artist: Option<String>,
     pub album: String,
     pub title: String,
     pub track: Option<u32>,
@@ -458,60 +459,331 @@ fn split_leading_track(stem: &str) -> (Option<u32>, String) {
     (None, trimmed.to_string())
 }
 
-fn split_artist_title(rest: &str) -> (Option<String>, String) {
-    if let Some(index) = rest.find(" - ") {
-        let artist = rest[..index].trim();
-        let title = rest[index + 3..].trim();
-        if !artist.is_empty() && !title.is_empty() {
-            return (Some(artist.to_string()), title.to_string());
-        }
+/// Normalizes a name part: underscores become spaces, runs of
+/// spaces collapse, ends trim, and trailing separators are
+/// stripped. Full Unicode is kept.
+fn normalize_name_text(text: &str) -> String {
+    let replaced: String = text.chars().map(|ch| if ch == '_' { ' ' } else { ch }).collect();
+    let mut joined: String = replaced.split_whitespace().collect::<Vec<_>>().join(" ");
+    while joined.ends_with('-') || joined.ends_with('\u{2013}') {
+        joined.pop();
+        joined = joined.trim_end().to_string();
     }
-    (None, rest.trim().to_string())
+    joined
 }
 
-/// Derives names from folder components relative to the scan root and a
-/// file name. A single folder counts as the album folder. Disc folders
-/// move the album to the parent folder.
+/// Splits a CamelCase word into words for display, for example
+/// `DarioMoreno` -> `Dario Moreno`. Names that already contain
+/// spaces stay unchanged.
+fn split_camel_words(name: &str) -> String {
+    if name.contains(' ') || name.is_empty() {
+        return name.to_string();
+    }
+    let chars: Vec<char> = name.chars().collect();
+    let mut out = String::with_capacity(name.len() + 4);
+    for (index, ch) in chars.iter().enumerate() {
+        if index > 0 {
+            let prev = chars[index - 1];
+            let next_is_lower = chars.get(index + 1).is_some_and(|next| next.is_lowercase());
+            let boundary = (prev.is_lowercase() || prev.is_numeric()) && ch.is_uppercase()
+                || (prev.is_uppercase() && ch.is_uppercase() && next_is_lower);
+            if boundary {
+                out.push(' ');
+            }
+        }
+        out.push(*ch);
+    }
+    out
+}
+
+/// Display form of a folder name: normalized, CamelCase split,
+/// then a trailing or leading year removed.
+fn folder_display(raw: &str) -> (String, Option<u32>) {
+    let cleaned = split_camel_words(&normalize_name_text(raw));
+    split_album_year(&cleaned)
+}
+
+/// Display form of folder or stem text used as a name.
+fn display_words(raw: &str) -> String { split_camel_words(&normalize_name_text(raw)) }
+
+/// Comparison key without spaces or underscores, Unicode case
+/// folded. Turkish letters fold like any other letter.
+fn fold_key(text: &str) -> String {
+    text.chars().filter(|ch| !ch.is_whitespace() && *ch != '_').flat_map(char::to_lowercase).collect()
+}
+
+/// Byte index in `text` just past the first `fold_len` folded
+/// characters, when `text` carries that many.
+fn fold_prefix_end(text: &str, fold_len: usize) -> Option<usize> {
+    if fold_len == 0 {
+        return Some(0);
+    }
+    let mut seen = 0usize;
+    let mut end = None;
+    for (index, ch) in text.char_indices() {
+        if ch.is_whitespace() || ch == '_' {
+            continue;
+        }
+        seen += ch.to_lowercase().count();
+        if seen >= fold_len {
+            // A boundary inside one folded character (for example
+            // a dotted capital I) still ends after that character;
+            // the caller compares the folded prefix before use.
+            end = Some(index + ch.len_utf8());
+            break;
+        }
+    }
+    end
+}
+
+fn has_rule_a_boundary(prefix: &str, rest_raw: &str) -> bool {
+    let mut rest_chars = rest_raw.chars();
+    let Some(next) = rest_chars.next() else {
+        return false;
+    };
+    if next.is_whitespace() || matches!(next, '-' | '\u{2013}' | '(' | '[') {
+        return true;
+    }
+    let Some(prev) = prefix.chars().last() else {
+        return false;
+    };
+    let after_next_is_lower = rest_chars.next().is_some_and(char::is_lowercase);
+    (prev.is_lowercase() || prev.is_numeric()) && next.is_uppercase()
+        || (prev.is_uppercase() && next.is_uppercase() && after_next_is_lower)
+}
+
+fn find_artist_separator(text: &str) -> Option<(usize, usize)> {
+    let hyphen = text.find(" - ").map(|index| (index, index + 3));
+    let en_dash = text.find(" \u{2013} ").map(|index| (index, index + 5));
+    match (hyphen, en_dash) {
+        (Some(left), Some(right)) => Some(left.min(right)),
+        (Some(found), None) | (None, Some(found)) => Some(found),
+        (None, None) => None,
+    }
+}
+
+fn split_artist_title(rest: &str) -> (Option<String>, String) {
+    if let Some((start, end)) = find_artist_separator(rest) {
+        let artist = display_words(&rest[..start]);
+        let title = normalize_name_text(&rest[end..]);
+        if !artist.is_empty() && !title.is_empty() {
+            return (Some(artist), title);
+        }
+    }
+    (None, normalize_name_text(rest))
+}
+
+/// Derives names from folder components relative to the scan root
+/// and a file name. A trailing disc folder sets the disc number
+/// and drops out of the folder levels.
+///
+/// With two or more folders the last folder is the album and the
+/// one before it the artist, as before. With a single folder the
+/// rules run in order: (a) when the stem starts with the folder
+/// name (compared without spaces or underscores, case folded),
+/// the folder is the artist and the rest is the title with no
+/// album; (b) when the stem has an artist/title separator
+/// (` - ` or ` – `, also written `_-_` before normalization), the
+/// stem gives artist and title and the folder is the album;
+/// (c) otherwise the folder is the album, the title is the
+/// normalized stem, and the artist stays unknown. With no folder
+/// only rule (b) can apply. Folder names used as artist or album
+/// get CamelCase word splitting for display.
 pub fn derive_music_names_from_components(folders: &[String], file_name: &str) -> DerivedMusicNames {
+    derive_music_names_with_pattern(folders, file_name, None)
+}
+
+/// Derives names like [`derive_music_names_from_components`], but
+/// a non-empty `name_pattern` replaces the heuristics.
+/// [`shared::model::apply_name_pattern`] matches the pattern
+/// against the folders plus stem; a path the pattern does not
+/// match keeps unknown artist and album with the normalized stem
+/// as title.
+pub fn derive_music_names_with_pattern(
+    folders: &[String],
+    file_name: &str,
+    name_pattern: Option<&str>,
+) -> DerivedMusicNames {
     let stem = Path::new(file_name).file_stem().and_then(|value| value.to_str()).unwrap_or(file_name);
-    let (track, after_track) = split_leading_track(stem);
-    let (artist_from_name, title_from_name) = split_artist_title(&after_track);
+    let normalized = normalize_name_text(stem);
+    let fallback_title = if normalized.is_empty() { stem.trim().to_string() } else { normalized };
+    let (track, after_track) = split_leading_track(&fallback_title);
 
     let mut disc = None;
-    let mut artist_folder: Option<String> = None;
-    let mut album_folder: Option<String> = None;
+    let mut effective_len = folders.len();
     if let Some(last) = folders.last() {
         if let Some(disc_number) = parse_disc_folder(last) {
             disc = Some(disc_number);
-            album_folder = folders.len().checked_sub(2).and_then(|index| folders.get(index)).cloned();
-            artist_folder = folders.len().checked_sub(3).and_then(|index| folders.get(index)).cloned();
-        } else {
-            album_folder = Some(last.clone());
-            if folders.len() >= 2 {
-                artist_folder = folders.get(folders.len() - 2).cloned();
-            }
+            effective_len = effective_len.saturating_sub(1);
         }
     }
+    let effective: &[String] = &folders[..effective_len];
 
-    let (album, year) = match &album_folder {
-        Some(raw) => split_album_year(raw),
-        None => (String::new(), None),
-    };
-    let artist = artist_from_name
-        .filter(|value| !value.trim().is_empty())
-        .or_else(|| artist_folder.filter(|value| !value.trim().is_empty()))
-        .map(|value| value.trim().to_string())
-        .filter(|value| !value.is_empty())
-        .unwrap_or_else(|| UNKNOWN_ARTIST.to_string());
+    if let Some(pattern) = name_pattern.filter(|pattern| !pattern.trim().is_empty()) {
+        return derive_from_pattern(pattern, folders, stem, &after_track, track, disc);
+    }
 
+    if effective.len() >= 2 {
+        let album_folder = &effective[effective.len() - 1];
+        let artist_folder = &effective[effective.len() - 2];
+        let (album, year) = folder_display(album_folder);
+        let (artist_from_name, title) = split_artist_title(&after_track);
+        let artist = artist_from_name.filter(|value| !value.is_empty()).unwrap_or_else(|| display_words(artist_folder));
+        return DerivedMusicNames {
+            artist: if artist.is_empty() { UNKNOWN_ARTIST.to_string() } else { artist },
+            album_artist: None,
+            album: if album.is_empty() { UNKNOWN_ALBUM.to_string() } else { album },
+            title: if title.is_empty() { fallback_title } else { title },
+            track,
+            disc,
+            year,
+        };
+    }
+
+    if let Some(folder) = effective.first() {
+        // Rule (a): the stem starts with the folder name on a separator or CamelCase boundary.
+        let folder_fold_len = fold_key(folder).chars().count();
+        if folder_fold_len > 0 {
+            if let Some(end) = fold_prefix_end(&after_track, folder_fold_len)
+                .filter(|end| fold_key(&after_track[..*end]) == fold_key(folder))
+            {
+                let prefix = &after_track[..end];
+                let rest_raw = after_track.get(end..).unwrap_or_default();
+                if has_rule_a_boundary(prefix, rest_raw) {
+                    let rest = normalize_name_text(rest_raw.trim_start_matches([' ', '-', '\u{2013}']));
+                    if !rest.is_empty() {
+                        let artist = display_words(prefix);
+                        return DerivedMusicNames {
+                            artist: if artist.is_empty() { UNKNOWN_ARTIST.to_string() } else { artist },
+                            album_artist: None,
+                            album: UNKNOWN_ALBUM.to_string(),
+                            title: rest,
+                            track,
+                            disc,
+                            year: None,
+                        };
+                    }
+                }
+            }
+        }
+        // Rule (b): an artist/title separator in the stem.
+        let (artist_from_name, title) = split_artist_title(&after_track);
+        let (album, year) = folder_display(folder);
+        if let (Some(artist), false) = (artist_from_name, title.is_empty()) {
+            return DerivedMusicNames {
+                artist,
+                album_artist: None,
+                album: if album.is_empty() { UNKNOWN_ALBUM.to_string() } else { album },
+                title,
+                track,
+                disc,
+                year,
+            };
+        }
+        // Rule (c): folder is the album, artist unknown.
+        return DerivedMusicNames {
+            artist: UNKNOWN_ARTIST.to_string(),
+            album_artist: None,
+            album: if album.is_empty() { UNKNOWN_ALBUM.to_string() } else { album },
+            title: if title.is_empty() { fallback_title } else { title },
+            track,
+            disc,
+            year,
+        };
+    }
+
+    let (artist_from_name, title) = split_artist_title(&after_track);
     DerivedMusicNames {
-        artist,
-        album: if album.is_empty() { UNKNOWN_ALBUM.to_string() } else { album },
-        title: if title_from_name.is_empty() { stem.trim().to_string() } else { title_from_name },
+        artist: artist_from_name.unwrap_or_else(|| UNKNOWN_ARTIST.to_string()),
+        album_artist: None,
+        album: UNKNOWN_ALBUM.to_string(),
+        title: if title.is_empty() { fallback_title } else { title },
         track,
         disc,
-        year,
+        year: None,
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn derive_from_pattern(
+    pattern: &str,
+    folders: &[String],
+    stem: &str,
+    after_track: &str,
+    leading_track: Option<u32>,
+    disc_folder: Option<u32>,
+) -> DerivedMusicNames {
+    let Some(captures) = shared::model::apply_name_pattern(pattern, folders, stem) else {
+        return DerivedMusicNames {
+            artist: UNKNOWN_ARTIST.to_string(),
+            album_artist: None,
+            album: UNKNOWN_ALBUM.to_string(),
+            title: if after_track.is_empty() { stem.trim().to_string() } else { after_track.to_string() },
+            track: leading_track,
+            disc: disc_folder,
+            year: None,
+        };
+    };
+    let (album, album_year) = match &captures.album {
+        Some(raw) => folder_display(raw),
+        None => (String::new(), None),
+    };
+    // A captured title keeps the pattern's track (or none): the raw
+    // stem leading number only fills in when the pattern captured
+    // no title, so a disc or ignore capture cannot leak into track.
+    let mut track = captures.track;
+    let title = if let Some(title_text) = captures.title.filter(|value| !value.is_empty()) {
+        if captures.track.is_none() {
+            let (leading, rest) = split_leading_track(&title_text);
+            if leading.is_some() && !rest.is_empty() {
+                track = leading;
+                rest
+            } else {
+                title_text
+            }
+        } else {
+            title_text
+        }
+    } else {
+        track = track.or(leading_track);
+        after_track.to_string()
+    };
+    let album_artist = captures.album_artist.filter(|value| !value.is_empty());
+    let artist = captures
+        .artist
+        .filter(|value| !value.is_empty())
+        .or_else(|| album_artist.clone())
+        .unwrap_or_else(|| UNKNOWN_ARTIST.to_string());
+    DerivedMusicNames {
+        artist,
+        album_artist,
+        album: if album.is_empty() { UNKNOWN_ALBUM.to_string() } else { album },
+        title: if title.is_empty() { stem.trim().to_string() } else { title },
+        track,
+        disc: captures.disc.or(disc_folder),
+        year: captures.year.or(album_year),
+    }
+}
+
+/// Returns the raw single folder when the derivation lands on
+/// rule (c) for `file_name`: one effective folder (a trailing disc
+/// folder does not count), the folder as album, and the artist
+/// unknown. `None` for every other derivation, including a
+/// two-folder layout and rules (a) and (b).
+pub fn rule_c_single_folder(folders: &[String], file_name: &str) -> Option<String> {
+    let mut effective_len = folders.len();
+    if let Some(last) = folders.last() {
+        if parse_disc_folder(last).is_some() {
+            effective_len = effective_len.saturating_sub(1);
+        }
+    }
+    if effective_len != 1 {
+        return None;
+    }
+    let folder = folders.first()?;
+    let derived = derive_music_names_from_components(folders, file_name);
+    let (album, _) = folder_display(folder);
+    (!album.is_empty() && derived.artist == UNKNOWN_ARTIST && derived.album == album).then(|| folder.clone())
 }
 
 /// Returns the album folder for a track. A disc folder below the scan
@@ -563,9 +835,9 @@ pub fn find_cover_image_name(names: &[String]) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::{
-        album_directory, derive_music_names_from_components, find_cover_image_name, find_lyrics_file_name,
-        parse_disc_folder, parse_music_probe, parse_track_number, parse_year, split_album_year, ReplayGain,
-        MAX_LYRICS_BYTES,
+        album_directory, derive_music_names_from_components, derive_music_names_with_pattern, find_cover_image_name,
+        find_lyrics_file_name, parse_disc_folder, parse_music_probe, parse_track_number, parse_year, split_album_year,
+        ReplayGain, MAX_LYRICS_BYTES,
     };
     use serde_json::json;
     use std::path::{Path, PathBuf};
@@ -1088,11 +1360,177 @@ mod tests {
     }
 
     #[test]
+    fn derive_single_folder_examples_match_rules_exactly() {
+        let nukhet = derive_music_names_from_components(&folders(&["NukhetDuru"]), "Nukhet_DuruKapildim_Gitti.mp3");
+        assert_eq!(nukhet.artist, "Nukhet Duru");
+        assert_eq!(nukhet.album, "Unknown Album");
+        assert_eq!(nukhet.title, "Kapildim Gitti");
+        assert_eq!(nukhet.track, None);
+
+        let nilufer = derive_music_names_from_components(
+            &folders(&["Nilufer"]),
+            "Muzeyyen_Senar_-_NiluferDalgalandim_Da_Duruldum_.mp3",
+        );
+        assert_eq!(nilufer.artist, "Muzeyyen Senar");
+        assert_eq!(nilufer.album, "Nilufer");
+        assert_eq!(nilufer.title, "NiluferDalgalandim Da Duruldum");
+
+        let dario = derive_music_names_from_components(&folders(&["DarioMoreno"]), "Ah_Canim_Sevgilim.mp3");
+        assert_eq!(dario.artist, "Unknown Artist");
+        assert_eq!(dario.album, "Dario Moreno");
+        assert_eq!(dario.title, "Ah Canim Sevgilim");
+
+        let guncel = derive_music_names_from_components(&folders(&["Guncel"]), "Aleyna_Tilki_Sir.mp3");
+        assert_eq!(guncel.artist, "Unknown Artist");
+        assert_eq!(guncel.album, "Guncel");
+        assert_eq!(guncel.title, "Aleyna Tilki Sir");
+
+        let bach = derive_music_names_from_components(&folders(&["Bach"]), "Bach_Cello_Suite_No1.mp3");
+        assert_eq!(bach.artist, "Bach");
+        assert_eq!(bach.album, "Unknown Album");
+        assert_eq!(bach.title, "Cello Suite No1");
+    }
+
+    #[test]
+    fn derive_single_folder_camel_prefix_and_unicode_folding() {
+        let zeynep =
+            derive_music_names_from_components(&folders(&["ZeynepBaksiKaratag"]), "Zeynep_Baksi_KaratagBir_Yildiz.mp3");
+        assert_eq!(zeynep.artist, "Zeynep Baksi Karatag");
+        assert_eq!(zeynep.album, "Unknown Album");
+        assert_eq!(zeynep.title, "Bir Yildiz");
+
+        let nilufer = derive_music_names_from_components(&folders(&["Nilüfer"]), "NILÜFERGece.mp3");
+        assert_eq!(nilufer.artist, "NILÜFER");
+        assert_eq!(nilufer.album, "Unknown Album");
+        assert_eq!(nilufer.title, "Gece");
+
+        let en_dash =
+            derive_music_names_from_components(&folders(&["Derleme"]), "Sanat\u{131}ci \u{2013} \u{15e}arki.mp3");
+        assert_eq!(en_dash.artist, "Sanat\u{131}ci");
+        assert_eq!(en_dash.album, "Derleme");
+        assert_eq!(en_dash.title, "\u{15e}arki");
+    }
+
+    #[test]
+    fn derive_with_pattern_uses_tokens_and_replaces_heuristics() {
+        let derived = derive_music_names_with_pattern(
+            &folders(&["Someone", "Collection"]),
+            "03 - Song.mp3",
+            Some("{artist}/{album}/{track} - {title}"),
+        );
+        assert_eq!(derived.artist, "Someone");
+        assert_eq!(derived.album, "Collection");
+        assert_eq!(derived.title, "Song");
+        assert_eq!(derived.track, Some(3));
+
+        let two = derive_music_names_with_pattern(&folders(&["The Band"]), "A Title.mp3", Some("{artist}/{title}"));
+        assert_eq!(two.artist, "The Band");
+        assert_eq!(two.album, "Unknown Album");
+        assert_eq!(two.title, "A Title");
+
+        let full = derive_music_names_with_pattern(
+            &folders(&["The Band", "1999", "Promo"]),
+            "07 - Song.mp3",
+            Some("{albumartist}/{year}/{ignore}/{track} - {title}"),
+        );
+        assert_eq!(full.artist, "The Band");
+        assert_eq!(full.album, "Unknown Album");
+        assert_eq!(full.title, "Song");
+        assert_eq!(full.track, Some(7));
+        assert_eq!(full.year, Some(1999));
+
+        let disc =
+            derive_music_names_with_pattern(&folders(&["Artist"]), "2 - Song.mp3", Some("{artist}/{disc} - {title}"));
+        assert_eq!(disc.disc, Some(2));
+        assert_eq!(disc.title, "Song");
+    }
+
+    #[test]
+    fn pattern_without_track_token_keeps_leading_number_out_of_track() {
+        let disc =
+            derive_music_names_with_pattern(&folders(&["Artist"]), "2 - Song.mp3", Some("{artist}/{disc} - {title}"));
+        assert_eq!(disc.disc, Some(2));
+        assert_eq!(disc.track, None);
+        assert_eq!(disc.title, "Song");
+
+        let ignored =
+            derive_music_names_with_pattern(&folders(&["Artist"]), "2 - Song.mp3", Some("{artist}/{ignore} - {title}"));
+        assert_eq!(ignored.disc, None);
+        assert_eq!(ignored.track, None);
+        assert_eq!(ignored.title, "Song");
+    }
+
+    #[test]
+    fn derive_with_pattern_mismatch_falls_back_to_unknowns() {
+        let derived = derive_music_names_with_pattern(
+            &folders(&["One", "Two", "Three"]),
+            "01 - Song.mp3",
+            Some("{artist}/{title}"),
+        );
+        assert_eq!(derived.artist, "Unknown Artist");
+        assert_eq!(derived.album, "Unknown Album");
+        assert_eq!(derived.title, "Song");
+        assert_eq!(derived.track, Some(1));
+    }
+
+    #[test]
+    fn name_pattern_validation_errors_are_exact() {
+        for (pattern, expected) in [
+            ("{artist/{title}", "Invalid name_pattern '{artist/{title}': unclosed '{'"),
+            ("{unknown}/{title}", "Invalid name_pattern '{unknown}/{title}': unknown token 'unknown'"),
+            ("{}/{title}", "Invalid name_pattern '{}/{title}': empty token"),
+            ("{artist}}/{title}", "Invalid name_pattern '{artist}}/{title}': unexpected '}'"),
+            ("{artist}//{title}", "Invalid name_pattern '{artist}//{title}': empty path component"),
+            (
+                "{artist}/{track}{title}",
+                "Invalid name_pattern '{artist}/{track}{title}': adjacent tokens must be separated by a literal",
+            ),
+            ("/{title}", "Invalid name_pattern '/{title}': empty path component"),
+        ] {
+            let err = shared::model::validate_name_pattern(pattern).expect_err("invalid pattern must fail");
+            assert!(err.to_string().contains(expected), "expected {expected:?} in {err}");
+        }
+        assert!(shared::model::validate_name_pattern("").is_ok());
+        assert!(shared::model::validate_name_pattern("{artist}/{track} - {title}").is_ok());
+    }
+
+    #[test]
     fn lyrics_sidecar_stem_match_is_case_sensitive() {
         let names = folders(&["song.lrc", "Song.LRC", "SONG.LrC"]);
         assert_eq!(find_lyrics_file_name(&names, "Song.mp3").as_deref(), Some("Song.LRC"));
         assert_eq!(find_lyrics_file_name(&names, "song.mp3").as_deref(), Some("song.lrc"));
         assert_eq!(find_lyrics_file_name(&names, "SONG.flac").as_deref(), Some("SONG.LrC"));
         assert_eq!(find_lyrics_file_name(&names, "SoNg.mp3"), None);
+    }
+
+    #[test]
+    fn rule_a_requires_separator_or_camel_case_boundary() {
+        let beatles = derive_music_names_from_components(&folders(&["Beat"]), "Beatles - Hey Jude.mp3");
+        assert_eq!(beatles.artist, "Beatles");
+        assert_eq!(beatles.album, "Beat");
+        assert_eq!(beatles.title, "Hey Jude");
+
+        let rocket = derive_music_names_from_components(&folders(&["Rock"]), "Rocket_Man.mp3");
+        assert_eq!(rocket.artist, "Unknown Artist");
+        assert_eq!(rocket.album, "Rock");
+        assert_eq!(rocket.title, "Rocket Man");
+
+        let abba = derive_music_names_from_components(&folders(&["A"]), "ABBA - Waterloo.mp3");
+        assert_eq!(abba.artist, "ABBA");
+        assert_eq!(abba.album, "A");
+        assert_eq!(abba.title, "Waterloo");
+    }
+
+    #[test]
+    fn pattern_preserves_album_artist_alongside_artist() {
+        let derived = derive_music_names_with_pattern(
+            &folders(&["Various Artists", "Soundtrack"]),
+            "Track Artist - Song.mp3",
+            Some("{albumartist}/{album}/{artist} - {title}"),
+        );
+        assert_eq!(derived.artist, "Track Artist");
+        assert_eq!(derived.album_artist.as_deref(), Some("Various Artists"));
+        assert_eq!(derived.album, "Soundtrack");
+        assert_eq!(derived.title, "Song");
     }
 }

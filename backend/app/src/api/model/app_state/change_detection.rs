@@ -132,10 +132,11 @@ impl AppState {
     }
 
     pub(super) fn detect_changes_for_sources(&self, sources: &SourcesConfig) -> UpdateChanges {
-        let (file_watch_changed, provider_dns_changed, target_changes) = {
+        let (file_watch_changed, provider_dns_changed, music_target_changed, target_changes) = {
             let old_sources = self.app_config.sources.load();
             let file_watch_changed = old_sources.get_input_files() != sources.get_input_files();
             let provider_dns_changed = providers_changed(&old_sources.provider, &sources.provider);
+            let music_target_changed = old_sources.any_target_has_music() != sources.any_target_has_music();
 
             let mut target_changes = HashMap::new();
             for source in &old_sources.sources {
@@ -185,12 +186,13 @@ impl AppState {
                 }
             }
 
-            (file_watch_changed, provider_dns_changed, target_changes)
+            (file_watch_changed, provider_dns_changed, music_target_changed, target_changes)
         };
 
         let mut changes = UpdateChanges { flags: UpdateChangesFlagsSet::new(), targets: Some(target_changes) };
         changes.set_flag_if(file_watch_changed, UpdateChangesFlags::FileWatch);
         changes.set_flag_if(provider_dns_changed, UpdateChangesFlags::ProviderDns);
+        changes.set_flag_if(music_target_changed, UpdateChangesFlags::MusicIndex);
         changes
     }
 }
@@ -337,5 +339,58 @@ mod tests {
         });
         assert!(has(metadata_changed.flags, UpdateChangesFlags::MusicIndex), "metadata path change rebuilds the index");
         assert!(!has(metadata_changed.flags, UpdateChangesFlags::Metadata), "metadata path alone skips metadata flag");
+    }
+
+    fn sources_with_music_target(with_subsonic_output: bool) -> crate::model::SourcesConfig {
+        use crate::model::{ConfigInput, ConfigSource, ConfigTarget, SourcesConfig};
+        let output = if with_subsonic_output {
+            vec![crate::model::TargetOutput::Subsonic(crate::model::SubsonicTargetOutput::default())]
+        } else {
+            vec![crate::model::TargetOutput::M3u(crate::model::M3uTargetOutput::default())]
+        };
+        SourcesConfig {
+            inputs: vec![Arc::new(ConfigInput {
+                name: Arc::from("musicin"),
+                input_type: shared::model::InputType::MusicLibrary,
+                ..ConfigInput::default()
+            })],
+            sources: vec![ConfigSource {
+                inputs: vec![Arc::from("musicin")],
+                targets: vec![Arc::new(ConfigTarget {
+                    managed_channels: Vec::new(),
+                    curation: None,
+                    id: 1,
+                    enabled: true,
+                    name: "music".to_string(),
+                    options: None,
+                    sort: None,
+                    filter: tuliprox_core::model::StagedFilter::default(),
+                    output,
+                    rename: None,
+                    mapping_ids: None,
+                    mapping: Arc::default(),
+                    favourites: None,
+                    processing_order: shared::model::ProcessingOrder::default(),
+                    execution_plan: tuliprox_core::model::TargetExecutionPlan::default(),
+                    watch: None,
+                    use_memory_cache: false,
+                })],
+            }],
+            ..SourcesConfig::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn music_index_flag_tracks_music_target_changes_in_sources() {
+        let state = base_state();
+        let added = state.detect_changes_for_sources(&sources_with_music_target(true));
+        assert!(has(added.flags, UpdateChangesFlags::MusicIndex), "a new music target rebuilds the index");
+
+        state.app_config.sources.store(Arc::new(sources_with_music_target(true)));
+        let unchanged = state.detect_changes_for_sources(&sources_with_music_target(true));
+        assert!(!has(unchanged.flags, UpdateChangesFlags::MusicIndex), "the same music target keeps the index");
+
+        let removed = state.detect_changes_for_sources(&sources_with_music_target(false));
+        assert!(has(removed.flags, UpdateChangesFlags::MusicIndex), "losing the music target rebuilds the index");
     }
 }

@@ -923,8 +923,18 @@ impl ActiveUserManager {
     ) {
         let (connection_changed, user_removed, promotions, divergence_snapshot) = {
             let mut user_connections = self.write_connections().await;
-            user_connections.pending_member_bindings.remove(session_token);
-            let (connection_changed, user_removed, promotions, divergence_snapshot) = {
+            // Without the user or the session the binding has no
+            // owner left: it goes now. A live stream or a stale
+            // transition version below keeps it, behind the fence.
+            let session_missing = user_connections
+                .by_key
+                .get(username)
+                .is_none_or(|data| !data.sessions.iter().any(|session| session.token == session_token));
+            if session_missing {
+                user_connections.pending_member_bindings.remove(session_token);
+                return;
+            }
+            let (connection_changed, user_removed, promotions, divergence_snapshot, clear_pending_binding) = {
                 let Some(connection_data) = user_connections.by_key.get_mut(username) else {
                     return;
                 };
@@ -944,7 +954,6 @@ impl ActiveUserManager {
                 {
                     return;
                 }
-
                 let mut connection_changed = false;
                 if connection_data.sessions[session_index].lifecycle.is_counted() {
                     let kind =
@@ -981,9 +990,14 @@ impl ActiveUserManager {
                     && connection_data.sessions.is_empty();
                 let divergence_snapshot = Self::collect_divergence_snapshot(connection_data, username);
 
-                (connection_changed, user_removed, promotions, divergence_snapshot)
+                // Every fence passed to reach this point, so this
+                // release owns the token and its pending binding.
+                (connection_changed, user_removed, promotions, divergence_snapshot, true)
             };
 
+            if clear_pending_binding {
+                user_connections.pending_member_bindings.remove(session_token);
+            }
             if user_removed {
                 user_connections.by_key.remove(username);
             }

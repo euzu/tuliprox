@@ -760,6 +760,8 @@ mod tests {
             music_target_catalogs: Arc::new(crate::api::model::MusicTargetCatalogs::new()),
             music_views: Arc::new(crate::api::model::MusicViewCache::new()),
             subsonic_transcodes: Arc::new(crate::api::model::TranscodeGate::new()),
+            radio: Arc::new(crate::api::model::RadioRegistry::new(4)),
+            tv: Arc::new(crate::api::model::TvRegistry::new(4)),
             subsonic_users: crate::api::model::SubsonicUserState::for_app_config(&app_cfg, None),
             auth: crate::api::model::AuthState::for_tests(),
             jobs: tuliprox_jobs::JobRegistry::new(),
@@ -770,6 +772,7 @@ mod tests {
             member_health: Arc::new(tuliprox_session::MemberHealthIndex::default()),
             failover_switch_registry: Arc::default(),
             plugins: crate::api::model::AppPlugins::default(),
+            shutdown_once: tokio::sync::OnceCell::new(),
         })
     }
 

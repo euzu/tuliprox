@@ -1,6 +1,7 @@
 pub mod accent;
 pub mod bar;
 pub mod engine;
+pub mod live;
 pub mod lyrics;
 pub mod now_playing;
 pub mod provider;

@@ -3,9 +3,10 @@
 
 pub mod import;
 mod index;
+mod radio;
 mod scrobble;
 mod subsonic;
 mod target_catalogs;
 mod view;
 
-pub use self::{scrobble::*, subsonic::*, target_catalogs::*, view::*};
+pub use self::{radio::*, scrobble::*, subsonic::*, target_catalogs::*, view::*};

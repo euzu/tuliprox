@@ -10,12 +10,18 @@ pub enum UnsignedInputError {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum I64InputDecision {
+pub(crate) enum I64InputDecision {
     Emit(Option<i64>),
     Restore,
 }
 
-fn decide_i64_input(raw: &str, allow_empty: bool, min: Option<i64>, max: Option<i64>) -> I64InputDecision {
+pub(crate) fn decide_i64_input(
+    raw: &str,
+    allow_empty: bool,
+    allow_intermediate: bool,
+    min: Option<i64>,
+    max: Option<i64>,
+) -> I64InputDecision {
     let raw = raw.trim();
     if raw.is_empty() {
         if (min.is_some() || max.is_some()) && !allow_empty {
@@ -25,21 +31,27 @@ fn decide_i64_input(raw: &str, allow_empty: bool, min: Option<i64>, max: Option<
         }
     } else {
         match raw.parse::<i64>() {
-            Ok(value) if min.is_none_or(|min| value >= min) && max.is_none_or(|max| value <= max) => {
+            // With intermediates allowed the field is a free
+            // edit: every parseable value goes to the caller,
+            // which validates the final value. Restoring each
+            // keystroke would make most values untypeable.
+            Ok(value)
+                if allow_intermediate || (min.is_none_or(|min| value >= min) && max.is_none_or(|max| value <= max)) =>
+            {
                 I64InputDecision::Emit(Some(value))
             }
             _ => {
-                if min.is_some() || max.is_some() {
-                    I64InputDecision::Restore
-                } else {
+                if allow_intermediate || (min.is_none() && max.is_none()) {
                     I64InputDecision::Emit(None)
+                } else {
+                    I64InputDecision::Restore
                 }
             }
         }
     }
 }
 
-fn parse_unsigned_input(
+pub(crate) fn parse_unsigned_input(
     raw: &str,
     allow_empty: bool,
     min: Option<u64>,
@@ -84,6 +96,8 @@ pub struct NumberInputProps {
     pub max_i64: Option<i64>,
     #[prop_or_default]
     pub allow_empty_i64: bool,
+    #[prop_or_default]
+    pub allow_intermediate_i64: bool,
     #[prop_or_default]
     pub u64_value: Option<u64>,
     #[prop_or_default]
@@ -136,6 +150,7 @@ pub fn NumberInput(props: &NumberInputProps) -> Html {
         let min_i64 = props.min_i64;
         let max_i64 = props.max_i64;
         let allow_empty_i64 = props.allow_empty_i64;
+        let allow_intermediate_i64 = props.allow_intermediate_i64;
         let u64_value = props.u64_value;
         let min_u64 = props.min_u64;
         let max_u64 = props.max_u64;
@@ -174,7 +189,7 @@ pub fn NumberInput(props: &NumberInputProps) -> Html {
                         cb.emit(parsed);
                     }
                 } else {
-                    match decide_i64_input(&raw, allow_empty_i64, min_i64, max_i64) {
+                    match decide_i64_input(&raw, allow_empty_i64, allow_intermediate_i64, min_i64, max_i64) {
                         I64InputDecision::Emit(val) => onchange_int.emit(val),
                         I64InputDecision::Restore => {
                             input.set_value(&int_value.map(|value| value.to_string()).unwrap_or_default());
@@ -252,6 +267,18 @@ mod tests {
     }
 
     #[test]
+    fn decide_i64_input_emits_intermediate_values_when_empty_is_allowed() {
+        // Typing towards a value in range passes through out-of-range
+        // intermediates; the caller validates the final value.
+        assert_eq!(decide_i64_input("19", true, true, Some(64), Some(320)), I64InputDecision::Emit(Some(19)));
+        assert_eq!(decide_i64_input("321", true, true, Some(64), Some(320)), I64InputDecision::Emit(Some(321)));
+        assert_eq!(decide_i64_input("2", true, true, Some(1), None), I64InputDecision::Emit(Some(2)));
+        assert_eq!(decide_i64_input("", true, true, Some(1), None), I64InputDecision::Emit(None));
+        // Without the opt-in the range still restores the old value.
+        assert_eq!(decide_i64_input("19", false, false, Some(64), Some(320)), I64InputDecision::Restore);
+    }
+
+    #[test]
     fn parse_unsigned_input_enforces_inclusive_range() {
         assert_eq!(parse_unsigned_input("9", false, Some(10), None), Err(UnsignedInputError::Range));
         assert_eq!(parse_unsigned_input("101", false, None, Some(100)), Err(UnsignedInputError::Range));
@@ -264,27 +291,27 @@ mod tests {
         let max = Some(i64::from(u32::MAX));
 
         // When allow_empty is true, empty input emits None instead of restoring
-        assert_eq!(decide_i64_input("", true, min, max), I64InputDecision::Emit(None));
-        assert_eq!(decide_i64_input("   ", true, min, max), I64InputDecision::Emit(None));
+        assert_eq!(decide_i64_input("", true, false, min, max), I64InputDecision::Emit(None));
+        assert_eq!(decide_i64_input("   ", true, false, min, max), I64InputDecision::Emit(None));
 
         // When allow_empty is false, empty input with bounds restores
-        assert_eq!(decide_i64_input("", false, min, max), I64InputDecision::Restore);
+        assert_eq!(decide_i64_input("", false, false, min, max), I64InputDecision::Restore);
 
         // Valid values within bounds emit value
-        assert_eq!(decide_i64_input("0", true, min, max), I64InputDecision::Emit(Some(0)));
-        assert_eq!(decide_i64_input("42", true, min, max), I64InputDecision::Emit(Some(42)));
+        assert_eq!(decide_i64_input("0", true, false, min, max), I64InputDecision::Emit(Some(0)));
+        assert_eq!(decide_i64_input("42", true, false, min, max), I64InputDecision::Emit(Some(42)));
         assert_eq!(
-            decide_i64_input(&u32::MAX.to_string(), true, min, max),
+            decide_i64_input(&u32::MAX.to_string(), true, false, min, max),
             I64InputDecision::Emit(Some(i64::from(u32::MAX)))
         );
 
         // Rejected values (negative, overflow, non-number) restore saved value
-        assert_eq!(decide_i64_input("-1", true, min, max), I64InputDecision::Restore);
-        assert_eq!(decide_i64_input("4294967296", true, min, max), I64InputDecision::Restore);
-        assert_eq!(decide_i64_input("abc", true, min, max), I64InputDecision::Restore);
+        assert_eq!(decide_i64_input("-1", true, false, min, max), I64InputDecision::Restore);
+        assert_eq!(decide_i64_input("4294967296", true, false, min, max), I64InputDecision::Restore);
+        assert_eq!(decide_i64_input("abc", true, false, min, max), I64InputDecision::Restore);
 
         // Without bounds, empty emits None
-        assert_eq!(decide_i64_input("", false, None, None), I64InputDecision::Emit(None));
+        assert_eq!(decide_i64_input("", false, false, None, None), I64InputDecision::Emit(None));
     }
 }
 

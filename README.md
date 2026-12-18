@@ -567,7 +567,7 @@ requiring full administrative privileges or exposing provider details.
 
 ### 21. Operations and Deployment
 
-- Alpine and Scratch Docker images
+- Unified Ubuntu-based Docker image with hardware-capable FFmpeg (`vaapi`, `qsv`, `nvenc`, `libx264`)
 - Docker Compose templates for Traefik, CrowdSec, Gluetun/SOCKS5, iptv-org/epg, and Tuliprox
 - Zero-downtime configuration swaps with `ArcSwap<Config>`
 - Disk-based processing for large playlists
@@ -653,7 +653,7 @@ Start the latest Docker image:
 services:
   tuliprox:
     container_name: tuliprox
-    image: ghcr.io/euzu/tuliprox-alpine:latest
+    image: ghcr.io/euzu/tuliprox:latest
     working_dir: /app
     volumes:
       - /home/tuliprox/config:/app/config

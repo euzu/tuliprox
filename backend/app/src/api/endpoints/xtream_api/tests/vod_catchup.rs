@@ -208,6 +208,7 @@ async fn vod_catchup_published_guide_and_timeshift_agree() {
                     &format!("60/{}", now + start),
                 ),
                 Some((user.clone(), target.clone())),
+                false,
             )
             .await
             .into_response();

@@ -55,13 +55,36 @@
       align-items: center;
       justify-content: center;
       background-color: var(--input-background-color);
-      color: var(--modest-text-color);
+      color: var(--text-color);
 
       svg {
         width: 1.4rem;
         height: 1.4rem;
+        fill: currentColor;
       }
     }
+
+    &--generated {
+      display: flex;
+      flex-flow: column;
+      align-items: center;
+      justify-content: center;
+      gap: var(--gap-mini);
+      background-color: hsl(var(--generated-hue, 210) 45% 40%);
+      color: hsl(var(--generated-hue, 210) 60% 94%);
+
+      svg {
+        width: 1rem;
+        height: 1rem;
+        fill: currentColor;
+      }
+    }
+  }
+
+  &__generated-initials {
+    font-size: var(--font-size-sm);
+    font-weight: 700;
+    line-height: 1;
   }
 
   &__track {
@@ -247,8 +270,45 @@
     svg {
       width: 1.1rem;
       height: 1.1rem;
+      fill: currentColor;
     }
   }
+}
+
+// Live radio badge in the seek row and the station cover tile.
+.tp__music-transport__live-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: var(--padding-mini) var(--padding-small);
+  border-radius: var(--border-radius-small);
+  background-color: var(--theme-brand-primary);
+  color: var(--theme-brand-text-inverse);
+  font-size: var(--font-size-sm);
+  font-weight: bold;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+}
+
+.tp__music-player-bar__cover--station {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background-color: var(--theme-brand-tertiary-surface);
+  border: 1px solid var(--theme-brand-tertiary-border);
+  color: var(--theme-brand-tertiary-text);
+  font-weight: bold;
+}
+
+.tp__radio-station-dialog__fields {
+  display: flex;
+  flex-flow: column nowrap;
+  gap: var(--gap-default);
+  min-width: min(26rem, 80vw);
+}
+
+.tp__radio-station-dialog__error {
+  color: var(--error-color, var(--theme-palette-error-500));
+  font-size: var(--font-size-sm);
 }
 
 // Directional media icons mirror in RTL layouts.

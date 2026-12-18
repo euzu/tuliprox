@@ -1,7 +1,7 @@
 use super::{
     create_provider_header_session, provider_header_test_manager, session_identity, test_adaptive_channel,
     test_channel, test_series_channel, ActiveUserConnectionParams, ActiveUserManager, CreateUserSessionParams,
-    PendingProviderReason, PendingProviderState, PendingProviderWakeSource, PlaybackLifecycle,
+    GraceResolutionFence, PendingProviderReason, PendingProviderState, PendingProviderWakeSource, PlaybackLifecycle,
     PlaybackSessionRegistration, UserConnectionData, UserSession,
 };
 use crate::{active_provider_manager::ConnectionKind, EventManager};
@@ -628,6 +628,282 @@ async fn expire_pending_provider_marks_session_exhausted() {
     assert_eq!(session.permission, UserConnectionPermission::Exhausted);
     assert!(!matches!(session.lifecycle, PlaybackLifecycle::PendingProvider { .. }));
     assert!(!session.lifecycle.is_counted());
+}
+
+#[tokio::test]
+async fn resolve_grace_at_timeout_activates_only_one_of_two_pending_sessions() {
+    let config = Config::default();
+    let geoip = Arc::new(ArcSwapOption::<GeoIp>::default());
+    let event_manager = Arc::new(EventManager::new());
+    let manager = Arc::new(ActiveUserManager::new(&config, &geoip, &event_manager));
+    let addr: SocketAddr = "127.0.0.1:55025".parse().unwrap_or_else(|_| unreachable!());
+    let mut user = ProxyUserCredentials::default();
+    user.username = "grace-timeout-race".to_string();
+    user.max_connections = 1;
+
+    let mut fences = Vec::new();
+    for token in ["tok-grace-a", "tok-grace-b"] {
+        let _ = manager
+            .create_user_session(CreateUserSessionParams {
+                user: &user,
+                session_token: token,
+                virtual_id: 1005,
+                provider: "provider-a",
+                stream_url: "http://provider/live/1005.m3u8",
+                addr: &addr,
+                connection_permission: UserConnectionPermission::GracePeriod,
+                connection_kind: Some(ConnectionKind::Normal),
+                socket_bound: false,
+            })
+            .await;
+        let version = manager
+            .mark_pending_provider(&user.username, token, PendingProviderReason::GraceHold, 6_000)
+            .await
+            .expect("pending version should be created");
+        let identity = manager
+            .get_and_update_user_session(&user.username, token)
+            .await
+            .expect("pending session should exist")
+            .identity();
+        fences.push((token, identity, version));
+    }
+
+    // A stale fence leaves the session untouched.
+    let (token_a, identity_a, version_a) = fences[0];
+    manager
+        .resolve_grace_at_timeout(
+            &user.username,
+            token_a,
+            identity_a,
+            GraceResolutionFence::PendingProvider(version_a + 99),
+        )
+        .await;
+    let session = manager.get_and_update_user_session(&user.username, token_a).await.expect("session exists");
+    assert!(matches!(session.lifecycle, PlaybackLifecycle::PendingProvider { .. }), "stale fence must not resolve");
+
+    let resolve = |token: &'static str, identity: crate::SessionIdentity, version: u64| {
+        let manager = Arc::clone(&manager);
+        let username = user.username.clone();
+        async move {
+            manager
+                .resolve_grace_at_timeout(&username, token, identity, GraceResolutionFence::PendingProvider(version))
+                .await;
+        }
+    };
+    let (first, _, _) = fences[0];
+    let (second, identity_b, version_b) = fences[1];
+    tokio::join!(resolve(first, identity_a, version_a), resolve(second, identity_b, version_b));
+
+    let mut active = 0;
+    let mut exhausted = 0;
+    for token in ["tok-grace-a", "tok-grace-b"] {
+        let session = manager.get_and_update_user_session(&user.username, token).await.expect("session exists");
+        if session.lifecycle == PlaybackLifecycle::Active {
+            active += 1;
+        } else {
+            assert_eq!(session.permission, UserConnectionPermission::Exhausted);
+            exhausted += 1;
+        }
+    }
+    assert_eq!(active, 1, "exactly one pending session may take the single slot");
+    assert_eq!(exhausted, 1);
+    assert_eq!(manager.user_connections(&user.username).await, 1);
+}
+
+async fn grace_pending_session(
+    manager: &ActiveUserManager,
+    user: &ProxyUserCredentials,
+    token: &str,
+    kind: ConnectionKind,
+) -> (crate::SessionIdentity, u64) {
+    let addr: SocketAddr = "127.0.0.1:55026".parse().unwrap_or_else(|_| unreachable!());
+    let _ = manager
+        .create_user_session(CreateUserSessionParams {
+            user,
+            session_token: token,
+            virtual_id: 1006,
+            provider: "provider-a",
+            stream_url: "http://provider/live/1006.m3u8",
+            addr: &addr,
+            connection_permission: UserConnectionPermission::GracePeriod,
+            connection_kind: Some(kind),
+            socket_bound: false,
+        })
+        .await;
+    let version = manager
+        .mark_pending_provider(&user.username, token, PendingProviderReason::GraceHold, 6_000)
+        .await
+        .expect("pending version should be created");
+    let identity = manager
+        .get_and_update_user_session(&user.username, token)
+        .await
+        .expect("pending session should exist")
+        .identity();
+    (identity, version)
+}
+
+/// Creates the counted Normal holder filling the single normal slot.
+async fn grace_holder(manager: &ActiveUserManager, user: &ProxyUserCredentials) -> String {
+    let addr: SocketAddr = "127.0.0.1:55027".parse().unwrap_or_else(|_| unreachable!());
+    let token = "tok-grace-holder".to_string();
+    let _ = manager
+        .create_user_session(CreateUserSessionParams {
+            user,
+            session_token: &token,
+            virtual_id: 1007,
+            provider: "provider-a",
+            stream_url: "http://provider/live/1007.m3u8",
+            addr: &addr,
+            connection_permission: UserConnectionPermission::GracePeriod,
+            connection_kind: Some(ConnectionKind::Normal),
+            socket_bound: false,
+        })
+        .await;
+    manager.mark_grace_active(&user.username, &token).await;
+    token
+}
+
+#[tokio::test]
+async fn resolve_grace_at_timeout_counts_the_decided_kind_not_the_stored_kind() {
+    let config = Config::default();
+    let geoip = Arc::new(ArcSwapOption::<GeoIp>::default());
+    let event_manager = Arc::new(EventManager::new());
+    let manager = Arc::new(ActiveUserManager::new(&config, &geoip, &event_manager));
+    let mut user = ProxyUserCredentials::default();
+    user.username = "grace-decided-kind".to_string();
+    user.max_connections = 1;
+    user.soft_connections = 1;
+
+    let holder = grace_holder(&manager, &user).await;
+    let mut fences = Vec::new();
+    for token in ["tok-grace-soft-a", "tok-grace-soft-b", "tok-grace-soft-c"] {
+        fences.push((token, grace_pending_session(&manager, &user, token, ConnectionKind::Soft).await));
+    }
+    assert!(manager.terminate_session(&user.username, &holder).await, "holder ends before the timers fire");
+    assert_eq!(manager.connection_accounting_for_test(&user.username).await, Some((0, 0, Vec::new())));
+
+    let ((identity_a, version_a), (identity_b, version_b), (identity_c, version_c)) =
+        (fences[0].1, fences[1].1, fences[2].1);
+
+    // The normal slot is free, so the first timer decides Normal even
+    // though the session stored a Soft admission kind.
+    manager
+        .resolve_grace_at_timeout(
+            &user.username,
+            "tok-grace-soft-a",
+            identity_a,
+            GraceResolutionFence::PendingProvider(version_a),
+        )
+        .await;
+    let session =
+        manager.get_and_update_user_session(&user.username, "tok-grace-soft-a").await.expect("session exists");
+    assert_eq!(session.lifecycle, PlaybackLifecycle::Active);
+    assert_eq!(session.connection_kind, Some(ConnectionKind::Normal), "the decided kind is stored");
+    assert_eq!(
+        manager.connection_accounting_for_test(&user.username).await,
+        Some((1, 0, Vec::new())),
+        "the decided Normal kind is counted"
+    );
+
+    // Normal is full now; the second timer decides the single Soft slot.
+    manager
+        .resolve_grace_at_timeout(
+            &user.username,
+            "tok-grace-soft-b",
+            identity_b,
+            GraceResolutionFence::PendingProvider(version_b),
+        )
+        .await;
+    let session =
+        manager.get_and_update_user_session(&user.username, "tok-grace-soft-b").await.expect("session exists");
+    assert_eq!(session.lifecycle, PlaybackLifecycle::Active);
+    assert_eq!(session.connection_kind, Some(ConnectionKind::Soft), "the decided Soft kind is stored");
+    assert_eq!(manager.connection_accounting_for_test(&user.username).await, Some((1, 1, Vec::new())));
+
+    // Both slots are taken: the third pending session must not activate.
+    manager
+        .resolve_grace_at_timeout(
+            &user.username,
+            "tok-grace-soft-c",
+            identity_c,
+            GraceResolutionFence::PendingProvider(version_c),
+        )
+        .await;
+    let session =
+        manager.get_and_update_user_session(&user.username, "tok-grace-soft-c").await.expect("session exists");
+    assert_ne!(session.lifecycle, PlaybackLifecycle::Active, "no slot is left for the third pending session");
+    assert_eq!(session.permission, UserConnectionPermission::Exhausted);
+    assert_eq!(manager.connection_accounting_for_test(&user.username).await, Some((1, 1, Vec::new())));
+}
+
+#[tokio::test]
+async fn resolve_grace_at_timeout_stale_timer_does_not_rewrite_stored_limits() {
+    let config = Config::default();
+    let geoip = Arc::new(ArcSwapOption::<GeoIp>::default());
+    let event_manager = Arc::new(EventManager::new());
+    let manager = Arc::new(ActiveUserManager::new(&config, &geoip, &event_manager));
+    let mut user = ProxyUserCredentials::default();
+    user.username = "grace-stale-limits".to_string();
+    user.max_connections = 1;
+    user.soft_connections = 0;
+
+    let _holder = grace_holder(&manager, &user).await;
+    let (identity, version) = grace_pending_session(&manager, &user, "tok-grace-stale", ConnectionKind::Normal).await;
+
+    // A stale timer (wrong fence) must leave the live user's stored
+    // limits untouched.
+    manager
+        .resolve_grace_at_timeout(
+            &user.username,
+            "tok-grace-stale",
+            identity,
+            GraceResolutionFence::PendingProvider(version + 99),
+        )
+        .await;
+
+    let connections = manager.connections.read().await;
+    let data = connections.by_key.get(&user.username).expect("user connections exist");
+    assert_eq!(data.max_connections, 1, "a stale timer must not rewrite the stored max connections");
+    assert_eq!(data.soft_connections, 0, "a stale timer must not rewrite the stored soft connections");
+    let session = data.sessions.iter().find(|session| session.token == "tok-grace-stale").expect("session exists");
+    assert!(
+        matches!(session.lifecycle, PlaybackLifecycle::PendingProvider { .. }),
+        "a stale timer must not resolve the session"
+    );
+}
+
+#[tokio::test]
+async fn resolve_grace_at_timeout_decides_with_stored_limits_not_arm_time_values() {
+    let config = Config::default();
+    let geoip = Arc::new(ArcSwapOption::<GeoIp>::default());
+    let event_manager = Arc::new(EventManager::new());
+    let manager = Arc::new(ActiveUserManager::new(&config, &geoip, &event_manager));
+    let mut user = ProxyUserCredentials::default();
+    user.username = "grace-stored-limits".to_string();
+    user.max_connections = 1;
+    user.soft_connections = 0;
+
+    // The holder fills the single stored normal slot.
+    let _holder = grace_holder(&manager, &user).await;
+    let (identity, version) = grace_pending_session(&manager, &user, "tok-grace-stored", ConnectionKind::Normal).await;
+
+    // The decision runs under the stored limits (max 1, already
+    // taken), so the pending session exhausts instead of activating
+    // over the limit.
+    manager
+        .resolve_grace_at_timeout(
+            &user.username,
+            "tok-grace-stored",
+            identity,
+            GraceResolutionFence::PendingProvider(version),
+        )
+        .await;
+
+    let session =
+        manager.get_and_update_user_session(&user.username, "tok-grace-stored").await.expect("session exists");
+    assert_ne!(session.lifecycle, PlaybackLifecycle::Active, "stored max 1 is already taken by the holder");
+    assert_eq!(session.permission, UserConnectionPermission::Exhausted);
+    assert_eq!(manager.connection_accounting_for_test(&user.username).await, Some((1, 0, Vec::new())));
 }
 
 #[tokio::test]
@@ -1720,4 +1996,231 @@ async fn instant_grace_session_stays_registrable_after_refresh_at_the_limit() ->
         "the grace-admitted switch must register its stream"
     );
     Ok(())
+}
+
+#[tokio::test]
+async fn stale_identity_termination_keeps_pending_binding_and_session() {
+    let config = Config::default();
+    let geoip = Arc::new(ArcSwapOption::<GeoIp>::default());
+    let event_manager = Arc::new(EventManager::new());
+    let manager = ActiveUserManager::new(&config, &geoip, &event_manager);
+    let addr: SocketAddr = "127.0.0.1:55501".parse().unwrap_or_else(|_| unreachable!());
+    let mut user = ProxyUserCredentials::default();
+    user.username = "stale-binding-user".to_string();
+    manager
+        .create_user_session(CreateUserSessionParams {
+            user: &user,
+            session_token: "tok-stale-binding",
+            virtual_id: 7001,
+            provider: "provider-a",
+            stream_url: "http://provider/live/7001.m3u8",
+            addr: &addr,
+            connection_permission: UserConnectionPermission::Allowed,
+            connection_kind: Some(ConnectionKind::Normal),
+            socket_bound: false,
+        })
+        .await;
+    let stale_identity =
+        session_identity(&manager, &user.username, "tok-stale-binding").await.expect("session identity before binding");
+    let binding = crate::MemberBinding {
+        group_vid: 70,
+        member_vid: 701,
+        member_index: 0,
+        input_name: "provider-input".intern(),
+        member_title: "Member 1".intern(),
+        provider: "provider-a".intern(),
+    };
+    manager.bind_member(&user.username, "tok-stale-binding", binding.clone()).await;
+    let current_identity =
+        session_identity(&manager, &user.username, "tok-stale-binding").await.expect("session identity after binding");
+    assert!(current_identity.binding_generation > stale_identity.binding_generation);
+    {
+        let connections = manager.connections.read().await;
+        let (_, pending) = connections
+            .pending_member_bindings
+            .get("tok-stale-binding")
+            .expect("pending binding stored for the new incarnation");
+        assert_eq!(*pending, binding);
+    }
+
+    let terminated = manager.terminate_session_if_identity(&user.username, "tok-stale-binding", stale_identity).await;
+    assert!(!terminated, "stale incarnation must not terminate the current session");
+    {
+        let connections = manager.connections.read().await;
+        let (_, pending) = connections
+            .pending_member_bindings
+            .get("tok-stale-binding")
+            .expect("stale termination must keep the pending binding");
+        assert_eq!(*pending, binding);
+    }
+    assert_eq!(
+        session_identity(&manager, &user.username, "tok-stale-binding").await,
+        Some(current_identity),
+        "session stays unchanged after stale termination"
+    );
+
+    assert!(manager.terminate_session_if_identity(&user.username, "tok-stale-binding", current_identity).await);
+    assert_eq!(session_identity(&manager, &user.username, "tok-stale-binding").await, None);
+    assert!(!manager.connections.read().await.pending_member_bindings.contains_key("tok-stale-binding"));
+}
+
+#[tokio::test]
+async fn stale_version_release_keeps_pending_binding() {
+    let config = Config::default();
+    let geoip = Arc::new(ArcSwapOption::<GeoIp>::default());
+    let event_manager = Arc::new(EventManager::new());
+    let manager = ActiveUserManager::new(&config, &geoip, &event_manager);
+    let addr: SocketAddr = "127.0.0.1:55502".parse().unwrap_or_else(|_| unreachable!());
+    let mut user = ProxyUserCredentials::default();
+    user.username = "stale-release-user".to_string();
+    manager
+        .create_user_session(CreateUserSessionParams {
+            user: &user,
+            session_token: "tok-stale-release",
+            virtual_id: 7002,
+            provider: "provider-a",
+            stream_url: "http://provider/live/7002.m3u8",
+            addr: &addr,
+            connection_permission: UserConnectionPermission::Allowed,
+            connection_kind: Some(ConnectionKind::Normal),
+            socket_bound: false,
+        })
+        .await;
+    let binding = crate::MemberBinding {
+        group_vid: 70,
+        member_vid: 702,
+        member_index: 0,
+        input_name: "provider-input".intern(),
+        member_title: "Member 2".intern(),
+        provider: "provider-a".intern(),
+    };
+    manager.bind_member(&user.username, "tok-stale-release", binding.clone()).await;
+    let session = manager.get_user_session(&user.username, "tok-stale-release").await.expect("session exists");
+    let current_version = session.transition_version;
+
+    manager
+        .release_unbound_session_reservation(&user.username, "tok-stale-release", Some(current_version + 999), false)
+        .await;
+    {
+        let connections = manager.connections.read().await;
+        let (_, pending) = connections
+            .pending_member_bindings
+            .get("tok-stale-release")
+            .expect("stale release must keep the pending binding");
+        assert_eq!(*pending, binding);
+    }
+    let session = manager.get_user_session(&user.username, "tok-stale-release").await.expect("session stays");
+    assert_eq!(session.transition_version, current_version, "stale release changed no session state");
+
+    manager
+        .release_unbound_session_reservation(&user.username, "tok-stale-release", Some(current_version), false)
+        .await;
+    assert!(
+        !manager.connections.read().await.pending_member_bindings.contains_key("tok-stale-release"),
+        "current release clears the pending binding"
+    );
+}
+
+fn pending_binding() -> crate::MemberBinding {
+    crate::MemberBinding {
+        group_vid: 70,
+        member_vid: 703,
+        member_index: 0,
+        input_name: "provider-input".intern(),
+        member_title: "Member 3".intern(),
+        provider: "provider-a".intern(),
+    }
+}
+
+async fn insert_pending_binding(manager: &ActiveUserManager, token: &str) {
+    manager
+        .connections
+        .write()
+        .await
+        .pending_member_bindings
+        .insert(token.to_string(), (std::time::Instant::now() + Duration::from_secs(60), pending_binding()));
+}
+
+#[tokio::test]
+async fn release_unbound_reservation_removes_binding_without_session() {
+    let config = Config::default();
+    let geoip = Arc::new(ArcSwapOption::<GeoIp>::default());
+    let event_manager = Arc::new(EventManager::new());
+    let manager = ActiveUserManager::new(&config, &geoip, &event_manager);
+
+    insert_pending_binding(&manager, "tok-no-user-release").await;
+    manager.release_unbound_session_reservation("no-such-user", "tok-no-user-release", None, false).await;
+    assert!(
+        !manager.connections.read().await.pending_member_bindings.contains_key("tok-no-user-release"),
+        "a missing user leaves no owner for the binding"
+    );
+
+    let addr: SocketAddr = "127.0.0.1:55503".parse().unwrap_or_else(|_| unreachable!());
+    let mut user = ProxyUserCredentials::default();
+    user.username = "release-missing-user".to_string();
+    manager
+        .create_user_session(CreateUserSessionParams {
+            user: &user,
+            session_token: "tok-present-release",
+            virtual_id: 7003,
+            provider: "provider-a",
+            stream_url: "http://provider/live/7003.m3u8",
+            addr: &addr,
+            connection_permission: UserConnectionPermission::Allowed,
+            connection_kind: Some(ConnectionKind::Normal),
+            socket_bound: false,
+        })
+        .await;
+    insert_pending_binding(&manager, "tok-absent-release").await;
+    manager.release_unbound_session_reservation(&user.username, "tok-absent-release", None, false).await;
+    assert!(
+        !manager.connections.read().await.pending_member_bindings.contains_key("tok-absent-release"),
+        "a missing session leaves no owner for the binding"
+    );
+    assert!(
+        manager.get_user_session(&user.username, "tok-present-release").await.is_some(),
+        "the present session stays untouched"
+    );
+}
+
+#[tokio::test]
+async fn terminate_session_removes_binding_without_session() {
+    let config = Config::default();
+    let geoip = Arc::new(ArcSwapOption::<GeoIp>::default());
+    let event_manager = Arc::new(EventManager::new());
+    let manager = ActiveUserManager::new(&config, &geoip, &event_manager);
+
+    insert_pending_binding(&manager, "tok-no-user-terminate").await;
+    assert!(!manager.terminate_session("no-such-user", "tok-no-user-terminate").await);
+    assert!(
+        !manager.connections.read().await.pending_member_bindings.contains_key("tok-no-user-terminate"),
+        "a missing user leaves no owner for the binding"
+    );
+
+    let addr: SocketAddr = "127.0.0.1:55504".parse().unwrap_or_else(|_| unreachable!());
+    let mut user = ProxyUserCredentials::default();
+    user.username = "terminate-missing-user".to_string();
+    manager
+        .create_user_session(CreateUserSessionParams {
+            user: &user,
+            session_token: "tok-present-terminate",
+            virtual_id: 7004,
+            provider: "provider-a",
+            stream_url: "http://provider/live/7004.m3u8",
+            addr: &addr,
+            connection_permission: UserConnectionPermission::Allowed,
+            connection_kind: Some(ConnectionKind::Normal),
+            socket_bound: false,
+        })
+        .await;
+    insert_pending_binding(&manager, "tok-absent-terminate").await;
+    assert!(!manager.terminate_session(&user.username, "tok-absent-terminate").await);
+    assert!(
+        !manager.connections.read().await.pending_member_bindings.contains_key("tok-absent-terminate"),
+        "a missing session leaves no owner for the binding"
+    );
+    assert!(
+        manager.get_user_session(&user.username, "tok-present-terminate").await.is_some(),
+        "the present session stays untouched"
+    );
 }

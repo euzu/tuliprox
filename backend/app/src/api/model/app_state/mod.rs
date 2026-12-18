@@ -19,6 +19,7 @@ use tuliprox_metadata::manager::MetadataUpdateManager;
 mod auth_state;
 mod cancel_tokens;
 mod change_detection;
+mod hidden_overlay;
 mod hls_state;
 mod http_clients;
 pub mod music;
@@ -38,6 +39,7 @@ mod test_support;
 #[cfg(test)]
 mod tests;
 mod transcode_gate;
+mod tv;
 mod view;
 
 #[cfg(feature = "plugins")]
@@ -53,9 +55,9 @@ pub use self::test_support::{
     sample_job_changed_event, sample_job_changed_event_job, test_storage_dir,
 };
 pub use self::{
-    auth_state::*, cancel_tokens::*, hls_state::*, http_clients::*, music::*, override_state::*, player_rpc_windows::*,
-    playlist_update_control::*, plugin_state::*, recording_state::*, reload::*, resource_cache::*, system_jobs::*,
-    transcode_gate::*, view::*,
+    auth_state::*, cancel_tokens::*, hidden_overlay::*, hls_state::*, http_clients::*, music::*, override_state::*,
+    player_rpc_windows::*, playlist_update_control::*, plugin_state::*, recording_state::*, reload::*,
+    resource_cache::*, system_jobs::*, transcode_gate::*, tv::*, view::*,
 };
 
 /// Root server state. It always lives behind one `Arc<AppState>` and is never
@@ -87,6 +89,10 @@ pub struct AppState {
     pub music_views: Arc<MusicViewCache>,
     /// Running Subsonic transcodes, capped by the live config value.
     pub subsonic_transcodes: Arc<TranscodeGate>,
+    /// Radio stations and their supervised pipelines.
+    pub radio: Arc<RadioRegistry>,
+    /// TV channels and their supervised HLS pipelines.
+    pub tv: Arc<TvRegistry>,
     /// Per-user Subsonic state: stars, ratings, plays, playlists, queue, bookmarks.
     pub subsonic_users: Arc<SubsonicUserState>,
     pub auth: AuthState,
@@ -103,6 +109,10 @@ pub struct AppState {
     pub failover_switch_registry: Arc<crate::api::api_utils::failover_group_runtime::FailoverSwitchRegistry>,
     /// Plugin hooks handed to every playlist update this server runs.
     pub plugins: AppPlugins,
+    /// Runs the final shutdown sequence once: the signal task and
+    /// the main task share this cell, so the second caller awaits
+    /// the first run instead of running the sequence again.
+    pub(crate) shutdown_once: tokio::sync::OnceCell<()>,
 }
 
 impl AppState {

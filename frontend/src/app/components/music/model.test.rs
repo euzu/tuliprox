@@ -100,7 +100,7 @@ fn route_stack_opens_details_backs_and_jumps() {
 #[test]
 fn section_ids_and_label_keys_cover_every_section_once() {
     let ids: Vec<&str> = MusicSection::ALL.iter().map(|section| section.id()).collect();
-    assert_eq!(ids, ["home", "search", "albums", "artists", "songs", "genres", "playlists"]);
+    assert_eq!(ids, ["home", "search", "albums", "artists", "songs", "genres", "playlists", "radio"]);
     for section in MusicSection::ALL {
         assert!(section.label_key().starts_with("LABEL."), "{}", section.id());
     }
@@ -644,6 +644,26 @@ fn queue_from_offset_takes_the_clicked_song_and_followers_capped() {
 }
 
 #[test]
+fn generated_cover_hue_is_deterministic_with_exact_values() {
+    assert_eq!(generated_cover_hue("al-1"), 42);
+    assert_eq!(generated_cover_hue("ar-1"), 276);
+    assert_eq!(generated_cover_hue("tr-1"), 41);
+    assert_eq!(generated_cover_hue(""), 61);
+    assert_eq!(generated_cover("al-abc123", "Some Album").hue, 223);
+    assert_eq!(generated_cover_hue("al-1"), generated_cover_hue("al-1"));
+}
+
+#[test]
+fn generated_cover_initials_cover_word_counts_and_empty_names() {
+    assert_eq!(generated_cover_initials("Jazz"), "J");
+    assert_eq!(generated_cover_initials("jazz fusion"), "JF");
+    assert_eq!(generated_cover_initials("  Jazz   Fusion Night  "), "JF");
+    assert_eq!(generated_cover_initials(""), "?");
+    assert_eq!(generated_cover_initials("   "), "?");
+    assert_eq!(generated_cover("al-1", "Blue Sky").initials, "BS");
+}
+
+#[test]
 fn loaded_page_key_binds_rows_numbers_and_offsets_to_their_request() {
     let key = LoadedPageKey { page: 2, page_size: 50, sort: "title".to_string() };
     assert!(key.matches(2, 50, "title"));
@@ -658,6 +678,92 @@ fn loaded_page_key_binds_rows_numbers_and_offsets_to_their_request() {
     let first = LoadedPageKey { page: 1, page_size: 50, sort: "artist".to_string() };
     assert_eq!(first.first_number(), 1);
     assert_eq!(first.offset_in_page(0), 0);
+}
+
+fn metadata(
+    id: &str,
+    artist: Option<&str>,
+    album_artist: Option<&str>,
+    album: Option<&str>,
+    genres: &[&str],
+    year: Option<u32>,
+) -> MusicTrackMetadataDto {
+    MusicTrackMetadataDto {
+        id: id.to_string(),
+        title: Some(format!("Title {id}")),
+        title_source: "tag".to_string(),
+        artist: artist.map(str::to_string),
+        artist_source: "tag".to_string(),
+        album_artist: album_artist.map(str::to_string),
+        album_artist_source: "tag".to_string(),
+        album: album.map(str::to_string),
+        album_source: "tag".to_string(),
+        genres: genres.iter().map(std::string::ToString::to_string).collect(),
+        genre_source: "tag".to_string(),
+        year,
+        year_source: "tag".to_string(),
+        track: Some(1),
+        track_source: "tag".to_string(),
+        disc: None,
+        disc_source: "derived".to_string(),
+        cover_url: None,
+        cover_source: None,
+        has_custom_cover: false,
+    }
+}
+
+#[test]
+fn bulk_field_states_report_common_values_and_mixed_fields() {
+    let items = vec![
+        metadata("tr-1", Some("Alpha"), Some("Alpha"), Some("One"), &["Jazz"], Some(2001)),
+        metadata("tr-2", Some("Alpha"), Some("Beta"), Some("One"), &["Jazz"], Some(2002)),
+        metadata("tr-3", Some("Alpha"), None, Some("Two"), &["Rock"], None),
+    ];
+    assert_eq!(bulk_artist_state(&items), BulkFieldState::Common(Some("Alpha".to_string())));
+    assert_eq!(bulk_album_artist_state(&items), BulkFieldState::Mixed);
+    assert_eq!(bulk_album_state(&items), BulkFieldState::Mixed);
+    assert_eq!(bulk_genres_state(&items), BulkFieldState::Mixed);
+    assert_eq!(bulk_year_state(&items), BulkFieldState::Mixed);
+    assert!(bulk_album_artist_state(&items).is_mixed());
+    assert_eq!(bulk_album_artist_state(&items).common(), None);
+
+    let same = vec![
+        metadata("tr-1", Some("Alpha"), Some("Alpha"), Some("One"), &["Jazz"], Some(2001)),
+        metadata("tr-2", Some("Alpha"), Some("Alpha"), Some("One"), &["Jazz"], Some(2001)),
+    ];
+    assert_eq!(bulk_album_artist_state(&same), BulkFieldState::Common(Some("Alpha".to_string())));
+    assert_eq!(bulk_genres_state(&same), BulkFieldState::Common(Some(vec!["Jazz".to_string()])));
+    assert_eq!(bulk_year_state(&same), BulkFieldState::Common(Some(2001)));
+
+    let empty: Vec<MusicTrackMetadataDto> = Vec::new();
+    assert_eq!(bulk_artist_state(&empty), BulkFieldState::Common(None));
+}
+
+#[test]
+fn bulk_request_builder_only_sets_edited_fields() {
+    let ids = vec!["tr-1".to_string(), "tr-2".to_string()];
+    let edits = BulkMetadataEdits {
+        artist: Some("New Artist".to_string()),
+        album_artist: None,
+        album: None,
+        genres: Some(Vec::new()),
+        year: Some(2010),
+        renumber_by_filename: true,
+    };
+    let request = build_bulk_request(&ids, &edits);
+    assert_eq!(request.ids, ids);
+    assert_eq!(request.set.artist.as_deref(), Some("New Artist"));
+    assert_eq!(request.set.album_artist, None, "untouched mixed field stays out");
+    assert_eq!(request.set.album, None, "untouched mixed field stays out");
+    assert_eq!(request.set.genres, None, "an emptied genre list clears instead of setting");
+    assert_eq!(request.clear, vec!["genre".to_string()]);
+    assert_eq!(request.set.year, Some(2010));
+    assert!(request.renumber_by_filename);
+
+    let untouched = build_bulk_request(&ids, &BulkMetadataEdits::default());
+    assert_eq!(untouched.set, shared::model::MusicBulkMetadataSetDto::default());
+    assert_eq!(untouched.clear, Vec::<String>::new());
+    assert!(!untouched.renumber_by_filename);
 }
 
 #[test]

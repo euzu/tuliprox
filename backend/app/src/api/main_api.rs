@@ -508,6 +508,8 @@ async fn create_shared_data(
         music_target_catalogs: Arc::new(crate::api::model::MusicTargetCatalogs::new()),
         music_views: Arc::new(crate::api::model::MusicViewCache::new()),
         subsonic_transcodes: Arc::new(crate::api::model::TranscodeGate::new()),
+        radio: Arc::new(crate::api::model::RadioRegistry::from_config(&app_config.config.load())),
+        tv: Arc::new(crate::api::model::TvRegistry::from_config(&app_config.config.load())),
         subsonic_users: crate::api::model::SubsonicUserState::for_app_config(
             app_config,
             Some(subsonic_shutdown.clone()),
@@ -521,6 +523,7 @@ async fn create_shared_data(
         member_health,
         failover_switch_registry: Arc::default(),
         plugins,
+        shutdown_once: tokio::sync::OnceCell::new(),
     };
 
     // Forward scrobbles to the configured external services. The
@@ -538,6 +541,17 @@ async fn create_shared_data(
     // store before anyone can authenticate. State files of accounts
     // that are not published stay on disk untouched.
     app_state.subsonic_users.sync_from_config(app_config);
+
+    // Stations exist from the first boot, before any reload syncs them.
+    app_state.radio.sync(&app_state).await;
+
+    // TV segment directories of a previous run never survive a
+    // restart; channels register before anyone can watch.
+    let boot_storage_dir = app_config.config.load().storage_dir.clone();
+    if let Err(err) = tuliprox_channels::clean_tv_channel_dirs(std::path::Path::new(&boot_storage_dir)).await {
+        warn!("TV channel dir cleanup on boot failed: {err}");
+    }
+    app_state.tv.sync(&app_state).await;
 
     Ok((app_state, lanes.system_binding))
 }
@@ -564,6 +578,16 @@ async fn cancel_all_service_tokens(app_state: &Arc<AppState>) {
     // Use the manager's shutdown() rather than cancelling the token directly so
     // the is_shutdown flag is set and workers do not attempt to restart after cancellation.
     app_state.metadata_manager.shutdown();
+    // A station or channel stop can park on a boundary handoff; bound
+    // both like the flush and the connection-manager shutdown above,
+    // so one stuck stop cannot block the once-only sequence and exit.
+    if tokio::time::timeout(std::time::Duration::from_secs(30), app_state.radio.shutdown()).await.is_err() {
+        warn!("Radio shutdown timed out after 30s, forcing exit");
+    }
+    let storage_dir = app_state.app_config.config.load().storage_dir.clone();
+    if tokio::time::timeout(std::time::Duration::from_secs(30), app_state.tv.shutdown(&storage_dir)).await.is_err() {
+        warn!("TV shutdown timed out after 30s, forcing exit");
+    }
     if tokio::time::timeout(std::time::Duration::from_secs(30), app_state.connection_manager.shutdown()).await.is_err()
     {
         warn!("Connection manager shutdown timed out after 30s, forcing exit");
@@ -572,6 +596,22 @@ async fn cancel_all_service_tokens(app_state: &Arc<AppState>) {
     // streams actually transferred. `Drop` cancels the sampler but cannot
     // await, which left the last window's bytes unreported.
     app_state.event_manager.shutdown().await;
+}
+
+/// Runs `init` exactly once for `cell`. Concurrent callers wait
+/// for the running call to finish instead of running it again;
+/// later callers return as soon as the cell is set.
+async fn run_shutdown_once<Fut: std::future::Future<Output = ()>>(
+    cell: &tokio::sync::OnceCell<()>,
+    init: impl FnOnce() -> Fut,
+) {
+    let () = cell.get_or_init(init).await;
+}
+
+/// The server shutdown sequence, run once however the shutdown
+/// arrives: from the signal task or after `serve` returns.
+async fn shutdown_services_once(app_state: &Arc<AppState>) {
+    run_shutdown_once(&app_state.shutdown_once, || cancel_all_service_tokens(app_state)).await;
 }
 
 #[cfg(unix)]
@@ -729,6 +769,8 @@ pub async fn start_server(app_config: Arc<AppConfig>, targets: Arc<ProcessTarget
     }
     let (app_shared_data, job_lanes) = create_shared_data(&app_config, &targets).await?;
     let app_state = Arc::new(app_shared_data);
+    app_state.radio.bind_app_state(&app_state).await;
+    app_state.tv.bind_app_state(&app_state).await;
     // Jobs restored from disk wait for this and for the listener below before they run.
     job_lanes.bind(&app_state);
 
@@ -932,13 +974,19 @@ pub async fn start_server(app_config: Arc<AppConfig>, targets: Arc<ProcessTarget
         match wait_for_shutdown_signal().await {
             Ok(signal_name) => {
                 info!("Received shutdown signal ({signal_name}), cancelling all background services");
-                // Before `cancel_all_service_tokens`, which stops the outbox
-                // that would carry this to a channel.
+                // Before the shutdown sequence, which stops the outbox
+                // that would carry this to a channel. The sequence
+                // runs once (shared cell): whichever of this task or
+                // the main task after `serve` arrives first runs it,
+                // the other awaits its completion.
                 let _ = app_state_signal.event_manager.send_event(EventMessage::ServerLifecycle(
                     ServerLifecycleEvent::shutting_down(crate::VERSION.into(), signal_name.into()),
                 ));
                 server_cancel_token_signal.cancel();
-                cancel_all_service_tokens(&app_state_signal).await;
+                // Streaming connections can hold `serve` open; the
+                // services own those connections, so cancel them
+                // here instead of waiting for `serve` to return.
+                shutdown_services_once(&app_state_signal).await;
             }
             Err(err) => {
                 error!("Failed to listen for shutdown signal: {err}");
@@ -948,9 +996,10 @@ pub async fn start_server(app_config: Arc<AppConfig>, targets: Arc<ProcessTarget
 
     serve(listener, router, Some(server_cancel_token.clone()), &shared_data.connection_manager).await;
 
-    // Final shutdown safeguard for all background services (idempotent).
+    // Shutdown sequence of all background services. The signal
+    // task may already run it; this call then only awaits it.
     server_cancel_token.cancel();
-    cancel_all_service_tokens(&shared_data).await;
+    shutdown_services_once(&shared_data).await;
     Ok(())
 }
 
@@ -1459,6 +1508,8 @@ mod tests {
                 music_target_catalogs: Arc::new(crate::api::model::MusicTargetCatalogs::new()),
                 music_views: Arc::new(crate::api::model::MusicViewCache::new()),
                 subsonic_transcodes: Arc::new(crate::api::model::TranscodeGate::new()),
+                radio: Arc::new(crate::api::model::RadioRegistry::new(4)),
+                tv: Arc::new(crate::api::model::TvRegistry::new(4)),
                 subsonic_users,
                 auth: crate::api::model::AuthState::for_tests(),
                 jobs: tuliprox_jobs::JobRegistry::new(),
@@ -1469,6 +1520,7 @@ mod tests {
                 member_health: Arc::new(tuliprox_session::MemberHealthIndex::default()),
                 failover_switch_registry: Arc::default(),
                 plugins: crate::api::model::AppPlugins::default(),
+                shutdown_once: tokio::sync::OnceCell::new(),
             })
         }
 
@@ -1664,5 +1716,126 @@ mod tests {
         assert_eq!(store.load(JOB_LANE_PLAYLIST_UPDATE).unwrap().len(), 1, "disk queue preserved on failed startup");
 
         lanes.registry.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn cancel_all_service_tokens_shuts_down_radio_stations() {
+        use futures::StreamExt;
+        use std::{sync::Arc, time::Duration};
+
+        let dir = tempfile::tempdir().unwrap();
+        let storage_dir = dir.path().to_string_lossy().to_string();
+        let backup_dir = dir.path().join("backup").to_string_lossy().to_string();
+        let config = crate::model::Config { storage_dir, backup_dir: Some(backup_dir), ..Default::default() };
+        let state = crate::api::model::create_test_app_state(config);
+
+        let station_config = crate::model::RadioStation {
+            name: Arc::from("Jazz"),
+            logo: None,
+            filter: None,
+            order: shared::model::RadioOrder::Shuffle,
+            format: shared::model::RadioFormat::Mp3,
+            bitrate_kbps: 192,
+            idle: shared::model::RadioIdle::KeepRunning,
+        };
+        let pipeline = state.radio.register_fake_station_for_test("test-radio::Jazz", station_config).await;
+        state
+            .radio
+            .seed_catalog_for_test(vec![crate::api::model::RadioTrack {
+                candidate_id: "track-1".to_string(),
+                path: dir.path().join("song.mp3"),
+                artist: "Artist".to_string(),
+                title: "Title".to_string(),
+                album: "Album".to_string(),
+                album_artist: "Artist".to_string(),
+                genre: "Jazz".to_string(),
+                cover_url: None,
+                duration_ms: 60_000,
+                track_no: Some(1),
+            }])
+            .await;
+
+        let listener = state.radio.listen(&state, "test-radio::Jazz").await.unwrap();
+        let mut body = Box::pin(crate::api::api_utils::radio_body_stream(listener, false));
+        let first = tokio::time::timeout(Duration::from_secs(2), body.next()).await.unwrap().unwrap().unwrap();
+        assert!(!first.is_empty());
+        assert_eq!(pipeline.starts(), 1);
+        assert_eq!(pipeline.stops(), 0);
+
+        tokio::time::timeout(Duration::from_secs(2), super::cancel_all_service_tokens(&state))
+            .await
+            .expect("shutdown completes without waiting for connection timeout");
+        assert_eq!(pipeline.stops(), 1, "shutdown must stop radio station pipelines");
+        let ended = tokio::time::timeout(Duration::from_secs(1), body.next())
+            .await
+            .expect("listener body must close on shutdown");
+        assert!(ended.is_none());
+    }
+
+    #[tokio::test]
+    async fn shutdown_sequence_runs_exactly_once_for_concurrent_callers() {
+        use std::{
+            sync::{
+                atomic::{AtomicBool, AtomicUsize, Ordering},
+                Arc,
+            },
+            time::Duration,
+        };
+
+        let cell = Arc::new(tokio::sync::OnceCell::new());
+        let runs = Arc::new(AtomicUsize::new(0));
+        let finished = Arc::new(AtomicBool::new(false));
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+
+        let first_cell = Arc::clone(&cell);
+        let first_runs = Arc::clone(&runs);
+        let first_finished = Arc::clone(&finished);
+        let first_gate = Arc::clone(&gate);
+        let mut first = tokio::spawn(async move {
+            super::run_shutdown_once(&first_cell, || async move {
+                first_runs.fetch_add(1, Ordering::SeqCst);
+                let _permit = first_gate.acquire().await.expect("gate semaphore");
+                first_finished.store(true, Ordering::SeqCst);
+            })
+            .await;
+        });
+        // Wait until the first caller is inside the sequence. The
+        // bounded wait turns a regression here into a test failure
+        // instead of a hung run.
+        let entered = tokio::time::timeout(Duration::from_secs(5), async {
+            while runs.load(Ordering::SeqCst) == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+        assert!(entered.is_ok(), "first caller never entered the shutdown sequence");
+
+        let second_cell = Arc::clone(&cell);
+        let second_runs = Arc::clone(&runs);
+        let mut second = tokio::spawn(async move {
+            super::run_shutdown_once(&second_cell, || async move {
+                second_runs.fetch_add(100, Ordering::SeqCst);
+            })
+            .await;
+        });
+
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!first.is_finished(), "first caller still runs the sequence");
+        assert!(!second.is_finished(), "second caller waits for the running sequence");
+        assert!(!finished.load(Ordering::SeqCst));
+
+        gate.add_permits(1);
+        tokio::time::timeout(Duration::from_secs(5), &mut first).await.expect("first caller returns").unwrap();
+        tokio::time::timeout(Duration::from_secs(5), &mut second).await.expect("second caller returns").unwrap();
+        assert_eq!(runs.load(Ordering::SeqCst), 1, "the sequence ran exactly once");
+        assert!(finished.load(Ordering::SeqCst), "both callers returned after the sequence finished");
+
+        // A later caller returns at once and never re-runs the sequence.
+        let late_runs = Arc::clone(&runs);
+        super::run_shutdown_once(&cell, || async move {
+            late_runs.fetch_add(100, Ordering::SeqCst);
+        })
+        .await;
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
     }
 }

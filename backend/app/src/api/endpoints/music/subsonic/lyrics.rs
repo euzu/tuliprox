@@ -381,6 +381,7 @@ mod tests {
                 name: String::new(),
                 content_type: shared::model::LibraryContentType::Music,
                 recursive: true,
+                has_name_pattern: false,
             }],
             "The",
         );

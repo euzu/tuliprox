@@ -33,7 +33,19 @@ pub struct LibraryConfigDto {
     pub playlist: LibraryPlaylistConfigDto,
     #[serde(default, skip_serializing_if = "ThumbnailConfigDto::is_empty")]
     pub thumbnails: ThumbnailConfigDto,
+    #[serde(default = "default_max_radio_transcodes", skip_serializing_if = "is_default_max_radio_transcodes")]
+    pub max_radio_transcodes: u16,
+    #[serde(default = "default_max_channel_transcodes", skip_serializing_if = "is_default_max_channel_transcodes")]
+    pub max_channel_transcodes: u16,
 }
+
+pub const fn default_max_radio_transcodes() -> u16 { 4 }
+
+const fn is_default_max_radio_transcodes(value: &u16) -> bool { *value == default_max_radio_transcodes() }
+
+pub const fn default_max_channel_transcodes() -> u16 { 2 }
+
+const fn is_default_max_channel_transcodes(value: &u16) -> bool { *value == default_max_channel_transcodes() }
 
 impl LibraryConfigDto {
     pub fn is_empty(&self) -> bool {
@@ -44,6 +56,8 @@ impl LibraryConfigDto {
             && self.metadata.is_empty()
             && self.playlist.is_empty()
             && self.thumbnails.is_empty()
+            && is_default_max_radio_transcodes(&self.max_radio_transcodes)
+            && is_default_max_channel_transcodes(&self.max_channel_transcodes)
     }
 
     /// Normalizes both extension lists, drops known audio extensions from
@@ -98,6 +112,12 @@ pub struct LibraryScanDirectoryDto {
     pub recursive: bool,
     #[serde(default = "default_as_true", skip_serializing_if = "is_true")]
     pub follow_symlinks: bool,
+    /// Optional file name pattern for music tracks in this
+    /// directory, for example `{artist}/{album}/{track} - {title}`.
+    /// When set it replaces folder and file name heuristics for
+    /// this directory. Empty means no pattern.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub name_pattern: String,
 }
 /// The name and content type of one scan directory. This is the
 /// part of the library config a user with `SourceRead` needs to
@@ -119,8 +139,197 @@ impl Default for LibraryScanDirectoryDto {
             content_type: LibraryContentType::default(),
             recursive: true,
             follow_symlinks: true,
+            name_pattern: String::new(),
         }
     }
+}
+
+/// Tokens a scan directory `name_pattern` may use.
+pub const NAME_PATTERN_TOKENS: [&str; 8] =
+    ["artist", "album", "albumartist", "year", "track", "disc", "title", "ignore"];
+
+enum PatternSegment {
+    Literal(String),
+    Token(String),
+}
+
+fn pattern_error(pattern: &str, detail: &str) -> TuliproxError {
+    TuliproxError::ConfigLibrary(format!("Invalid name_pattern '{pattern}': {detail}"))
+}
+
+fn split_pattern_component(component: &str, pattern: &str) -> Result<Vec<PatternSegment>, TuliproxError> {
+    let mut segments: Vec<PatternSegment> = Vec::new();
+    let mut literal = String::new();
+    let mut chars = component.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '{' => {
+                let had_literal = !literal.is_empty();
+                if had_literal {
+                    segments.push(PatternSegment::Literal(std::mem::take(&mut literal)));
+                }
+                let mut token = String::new();
+                let mut closed = false;
+                for inner in chars.by_ref() {
+                    if inner == '}' {
+                        closed = true;
+                        break;
+                    }
+                    token.push(inner);
+                }
+                if !closed {
+                    return Err(pattern_error(pattern, "unclosed '{'"));
+                }
+                if token.is_empty() {
+                    return Err(pattern_error(pattern, "empty token"));
+                }
+                if !NAME_PATTERN_TOKENS.contains(&token.as_str()) {
+                    return Err(pattern_error(pattern, &format!("unknown token '{token}'")));
+                }
+                // Two tokens without a literal between them cannot
+                // be split at match time, so the pattern is invalid.
+                if !had_literal && matches!(segments.last(), Some(PatternSegment::Token(_))) {
+                    return Err(pattern_error(pattern, "adjacent tokens must be separated by a literal"));
+                }
+                segments.push(PatternSegment::Token(token));
+            }
+            '}' => return Err(pattern_error(pattern, "unexpected '}'")),
+            _ => literal.push(ch),
+        }
+    }
+    if !literal.is_empty() {
+        segments.push(PatternSegment::Literal(literal));
+    }
+    Ok(segments)
+}
+
+fn parse_name_pattern(pattern: &str) -> Result<Vec<Vec<PatternSegment>>, TuliproxError> {
+    let trimmed = pattern.trim();
+    if trimmed.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut components = Vec::new();
+    for component in trimmed.split('/') {
+        if component.is_empty() {
+            return Err(pattern_error(pattern, "empty path component"));
+        }
+        components.push(split_pattern_component(component, pattern)?);
+    }
+    Ok(components)
+}
+
+/// Validates one scan directory `name_pattern`. An empty pattern
+/// means unset and always passes. Errors name the pattern and the
+/// defect so config load fails with an exact message.
+pub fn validate_name_pattern(pattern: &str) -> Result<(), TuliproxError> { parse_name_pattern(pattern).map(|_| ()) }
+
+/// Values captured from one relative path by a `name_pattern`.
+/// Captured text is normalized: underscores become spaces, runs of
+/// spaces collapse, and trailing separators are stripped.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct NamePatternCaptures {
+    pub artist: Option<String>,
+    pub album: Option<String>,
+    pub album_artist: Option<String>,
+    pub year: Option<u32>,
+    pub track: Option<u32>,
+    pub disc: Option<u32>,
+    pub title: Option<String>,
+}
+
+fn normalize_capture(text: &str) -> String {
+    let replaced: String = text.chars().map(|ch| if ch == '_' { ' ' } else { ch }).collect();
+    let collapsed: Vec<&str> = replaced.split_whitespace().collect();
+    let mut joined = collapsed.join(" ");
+    while joined.ends_with('-') || joined.ends_with('\u{2013}') {
+        joined.pop();
+        joined = joined.trim_end().to_string();
+    }
+    joined
+}
+
+fn parse_capture_number(text: &str) -> Option<u32> {
+    let head = text.trim().split('/').next()?.trim();
+    let parsed = head.parse::<u32>().ok()?;
+    (parsed > 0).then_some(parsed)
+}
+
+fn parse_capture_year(text: &str) -> Option<u32> {
+    let trimmed = text.trim();
+    let digits: String = trimmed.chars().take_while(char::is_ascii_digit).collect();
+    if digits.len() != 4 {
+        return None;
+    }
+    let year = digits.parse::<u32>().ok()?;
+    (1000..=9999).contains(&year).then_some(year)
+}
+
+fn store_capture(captures: &mut NamePatternCaptures, token: &str, raw: &str) {
+    let text = normalize_capture(raw);
+    match token {
+        "artist" => captures.artist = Some(text),
+        "album" => captures.album = Some(text),
+        "albumartist" => captures.album_artist = Some(text),
+        "title" => captures.title = Some(text),
+        "year" => captures.year = parse_capture_year(raw),
+        "track" => captures.track = parse_capture_number(raw),
+        "disc" => captures.disc = parse_capture_number(raw),
+        _ => {}
+    }
+}
+
+fn match_pattern_component(segments: &[PatternSegment], text: &str, captures: &mut NamePatternCaptures) -> bool {
+    let mut pos = 0usize;
+    for (index, segment) in segments.iter().enumerate() {
+        match segment {
+            PatternSegment::Literal(literal) => {
+                if !text[pos..].starts_with(literal.as_str()) {
+                    return false;
+                }
+                pos += literal.len();
+            }
+            PatternSegment::Token(token) => {
+                let next_literal = match segments.get(index + 1) {
+                    Some(PatternSegment::Literal(literal)) => Some(literal.as_str()),
+                    _ => None,
+                };
+                if let Some(literal) = next_literal {
+                    let Some(found) = text[pos..].find(literal) else { return false };
+                    store_capture(captures, token, &text[pos..pos + found]);
+                    pos += found;
+                } else {
+                    store_capture(captures, token, &text[pos..]);
+                    pos = text.len();
+                }
+            }
+        }
+    }
+    pos == text.len()
+}
+
+/// Applies a `name_pattern` to folder names below the scan root
+/// plus the file stem. Returns `None` when the pattern is empty,
+/// invalid, or its component count differs from the path. Literal
+/// text matches exactly; a token captures up to the next literal
+/// in its component, and the last token of a component captures
+/// the rest. `{ignore}` captures are dropped.
+pub fn apply_name_pattern(pattern: &str, folders: &[String], stem: &str) -> Option<NamePatternCaptures> {
+    let components = parse_name_pattern(pattern).ok()?;
+    if components.is_empty() {
+        return None;
+    }
+    let mut parts: Vec<&str> = folders.iter().map(String::as_str).collect();
+    parts.push(stem);
+    if parts.len() != components.len() {
+        return None;
+    }
+    let mut captures = NamePatternCaptures::default();
+    for (segments, text) in components.iter().zip(parts.iter()) {
+        if !match_pattern_component(segments, text, &mut captures) {
+            return None;
+        }
+    }
+    Some(captures)
 }
 
 /// The default name of a scan directory without one: the last path
@@ -309,6 +518,8 @@ impl Default for LibraryConfigDto {
             metadata: LibraryMetadataConfigDto::default(),
             playlist: LibraryPlaylistConfigDto::default(),
             thumbnails: ThumbnailConfigDto::default(),
+            max_radio_transcodes: default_max_radio_transcodes(),
+            max_channel_transcodes: default_max_channel_transcodes(),
         }
     }
 }
@@ -336,6 +547,7 @@ impl LibraryConfigDto {
             if dir.path.is_empty() {
                 return Err(TuliproxError::ConfigLibrary("Library scan directory path cannot be empty".to_string()));
             }
+            validate_name_pattern(&dir.name_pattern)?;
         }
 
         Ok(())
@@ -398,6 +610,7 @@ mod tests {
             content_type: LibraryContentType::Movie,
             recursive: true,
             follow_symlinks: true,
+            name_pattern: String::new(),
         };
         let yaml = serde_saphyr::to_string(&dir).expect("serialize");
         assert!(!yaml.contains("follow_symlinks"));
@@ -416,6 +629,7 @@ mod tests {
             content_type: LibraryContentType::Movie,
             recursive: true,
             follow_symlinks: false,
+            name_pattern: String::new(),
         };
         let yaml = serde_saphyr::to_string(&dir).expect("serialize");
         assert!(yaml.contains("follow_symlinks: false"));

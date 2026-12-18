@@ -48,6 +48,8 @@ impl ConfigInputDto {
             }
             InputType::Library => InputType::Library,
             InputType::MusicLibrary => InputType::MusicLibrary,
+            InputType::MusicRadio => InputType::MusicRadio,
+            InputType::TvChannel => InputType::TvChannel,
             InputType::Emby => InputType::Emby,
             InputType::Jellyfin => InputType::Jellyfin,
             InputType::Plex => InputType::Plex,
@@ -153,6 +155,8 @@ impl ConfigInputDto {
             | InputType::StalkerBatch
             | InputType::Library
             | InputType::MusicLibrary
+            | InputType::MusicRadio
+            | InputType::TvChannel
             | InputType::Staged
             | InputType::Plugin => {}
         }
@@ -357,6 +361,8 @@ impl ConfigInputDto {
         self.url = self.url.trim().to_string();
         self.normalize_input_type_from_batch_url();
         self.validate_plugin_self()?;
+        self.prepare_radio_input()?;
+        self.prepare_tv_channel()?;
         self.prepare_directories()?;
         if let Some(options) = self.options.as_ref() {
             if options.disable_hls_streaming && !self.input_type.is_xtream() {
@@ -633,6 +639,7 @@ mod plugin_input_tests {
             input_type: InputType::M3u,
             url: "https://example.invalid/list.m3u".to_string(),
             directories: vec!["movies".to_string()],
+            radio: None,
             ..ConfigInputDto::default()
         };
         let err = prepare(&mut dto).unwrap_err();
@@ -647,6 +654,7 @@ mod plugin_input_tests {
                 name: "local".intern(),
                 input_type,
                 directories: vec![" movies ".to_string(), String::new(), "movies".to_string(), "music".to_string()],
+                radio: None,
                 ..ConfigInputDto::default()
             };
             prepare(&mut dto).expect("library input prepares with directories");

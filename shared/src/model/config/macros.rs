@@ -6,7 +6,7 @@ macro_rules! check_input_credentials {
         let input_name_suffix =
             if input_name.is_empty() { String::new() } else { format!(" (input: {input_name})") };
 
-        if !matches!($input_type, InputType::Library | InputType::MusicLibrary) {
+        if !matches!($input_type, InputType::Library | InputType::MusicLibrary | InputType::MusicRadio | InputType::TvChannel) {
             $this.url = $this.url.trim().to_string();
             // This generic check only applies to classic URL-backed playlist inputs. Media-server
             // inputs have provider-specific URL/discovery validation in their prepare path.
@@ -97,6 +97,8 @@ macro_rules! check_input_credentials {
             }
             InputType::Library
             | InputType::MusicLibrary
+            | InputType::MusicRadio
+            | InputType::TvChannel
             | InputType::Emby
             | InputType::Jellyfin
             | InputType::Plex
@@ -170,6 +172,8 @@ macro_rules! check_input_connections {
             }
             InputType::Library
             | InputType::MusicLibrary
+            | InputType::MusicRadio
+            | InputType::TvChannel
             | InputType::Emby
             | InputType::Jellyfin
             | InputType::Plex

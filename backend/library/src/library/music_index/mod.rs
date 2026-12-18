@@ -31,6 +31,9 @@ pub struct MusicScanDir {
     pub name: String,
     pub content_type: LibraryContentType,
     pub recursive: bool,
+    /// True when the scan directory sets a `name_pattern`. Folder
+    /// resolution never overrides pattern-derived names.
+    pub has_name_pattern: bool,
 }
 
 /// Cover art source for a track, album or artist.
@@ -40,6 +43,14 @@ pub enum MusicCover {
     Path(Arc<str>),
     /// A thumbnail hash in the metadata storage.
     Thumbnail(Arc<str>),
+    /// A Deezer artwork file name in the metadata storage
+    /// Deezer directory. Embedded and folder art always win;
+    /// this variant only fills albums and artists without art.
+    Deezer(Arc<str>),
+    /// A custom cover file name uploaded by an admin, stored in
+    /// the metadata storage override covers directory. It wins
+    /// over every other artwork source.
+    Custom(Arc<str>),
 }
 
 /// Replay gain values of one track. Gains are decibels, peaks linear.
@@ -305,7 +316,38 @@ impl MusicIndex {
         scan_dirs: &[MusicScanDir],
         ignored_articles: &str,
     ) -> Self {
-        build::build_index(entries, scan_dirs, ignored_articles)
+        build::build_index(
+            entries,
+            scan_dirs,
+            ignored_articles,
+            &crate::library::DeezerArtwork::default(),
+            &std::collections::BTreeMap::new(),
+        )
+    }
+
+    /// Builds an index with Deezer artwork filling albums,
+    /// tracks and artists that carry no embedded or folder art.
+    pub fn build_with_deezer(
+        entries: &[crate::library::MetadataCacheEntry],
+        scan_dirs: &[MusicScanDir],
+        ignored_articles: &str,
+        deezer: &crate::library::DeezerArtwork,
+    ) -> Self {
+        build::build_index(entries, scan_dirs, ignored_articles, deezer, &std::collections::BTreeMap::new())
+    }
+
+    /// Builds an index with Deezer artwork and admin metadata
+    /// overrides keyed by file path. Overrides win over the stored
+    /// tag values, and a custom cover wins over embedded, folder
+    /// and Deezer art.
+    pub fn build_with_deezer_and_overrides(
+        entries: &[crate::library::MetadataCacheEntry],
+        scan_dirs: &[MusicScanDir],
+        ignored_articles: &str,
+        deezer: &crate::library::DeezerArtwork,
+        overrides: &std::collections::BTreeMap<String, crate::library::TrackMetadataOverride>,
+    ) -> Self {
+        build::build_index(entries, scan_dirs, ignored_articles, deezer, overrides)
     }
 
     #[must_use]
@@ -876,6 +918,7 @@ pub struct MusicIndexHolder {
     listener_active_scans: AtomicU64,
     listener_scan_keys: std::sync::Mutex<HashSet<String>>,
     rebuild_state: std::sync::Mutex<RebuildFlightState>,
+    deezer_state: Arc<std::sync::Mutex<DeezerFlightState>>,
 }
 
 /// Flight slot of the single-flight rebuild: whether a worker runs,
@@ -883,6 +926,16 @@ pub struct MusicIndexHolder {
 /// the current worker publishes under.
 #[derive(Debug, Default)]
 struct RebuildFlightState {
+    active: bool,
+    dirty: bool,
+    generation: u64,
+}
+
+/// Flight slot of the single Deezer artwork job: whether a job runs,
+/// whether a trigger arrived during that run, and the generation
+/// the current job owns the slot under.
+#[derive(Debug, Default)]
+struct DeezerFlightState {
     active: bool,
     dirty: bool,
     generation: u64,
@@ -905,6 +958,7 @@ impl MusicIndexHolder {
             listener_active_scans: AtomicU64::new(0),
             listener_scan_keys: std::sync::Mutex::new(HashSet::new()),
             rebuild_state: std::sync::Mutex::new(RebuildFlightState::default()),
+            deezer_state: Arc::new(std::sync::Mutex::new(DeezerFlightState::default())),
         }
     }
 
@@ -937,6 +991,32 @@ impl MusicIndexHolder {
             generation
         };
         Some(RebuildGuard { holder: self, generation, finished: false })
+    }
+
+    /// Claims the single Deezer artwork job slot of this holder.
+    /// A trigger while a job runs marks the slot dirty instead of
+    /// starting a second job; [`DeezerJobGuard::finish`] then hands
+    /// out one more guard for the follow-up run. Claim and dirty
+    /// marking happen under one lock, so a trigger never leaves
+    /// dirty work without a job. Dropping the guard without
+    /// finishing releases the slot, so a cancelled or panicked job
+    /// never wedges later jobs. Each holder owns its slot.
+    pub fn try_begin_deezer_job(&self) -> Option<DeezerJobGuard> {
+        let mut state = self.deezer_state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.active {
+            state.dirty = true;
+            return None;
+        }
+        state.active = true;
+        state.dirty = false;
+        state.generation = state.generation.wrapping_add(1);
+        Some(DeezerJobGuard { state: Arc::clone(&self.deezer_state), generation: state.generation, finished: false })
+    }
+
+    /// Whether a Deezer artwork job currently holds this holder slot.
+    #[must_use]
+    pub fn deezer_job_running(&self) -> bool {
+        self.deezer_state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).active
     }
 
     /// Releases the flight slot after one rebuild run, but only for
@@ -1102,6 +1182,51 @@ impl Drop for RebuildGuard<'_> {
     fn drop(&mut self) {
         if !self.finished {
             self.holder.abandon_rebuild(self.generation);
+        }
+    }
+}
+
+/// Claim of the single Deezer artwork job slot. Finishing through
+/// [`Self::finish`] hands the slot to a dirty follow-up run or
+/// releases it; dropping the guard without finishing also releases
+/// it, so a cancelled or panicked job never wedges later jobs.
+pub struct DeezerJobGuard {
+    state: Arc<std::sync::Mutex<DeezerFlightState>>,
+    generation: u64,
+    finished: bool,
+}
+
+impl DeezerJobGuard {
+    /// Ends this job claim. Returns the guard of one follow-up run
+    /// when a trigger arrived while this job ran, and keeps the
+    /// slot claimed for that run. Only the guard generation that
+    /// owns the slot can finish it.
+    pub fn finish(mut self) -> Option<Self> {
+        self.finished = true;
+        let mut state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !state.active || state.generation != self.generation {
+            return None;
+        }
+        if state.dirty {
+            state.dirty = false;
+            state.generation = state.generation.wrapping_add(1);
+            Some(Self { state: Arc::clone(&self.state), generation: state.generation, finished: false })
+        } else {
+            state.active = false;
+            None
+        }
+    }
+}
+
+impl Drop for DeezerJobGuard {
+    fn drop(&mut self) {
+        if self.finished {
+            return;
+        }
+        let mut state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.active && state.generation == self.generation {
+            state.active = false;
+            state.dirty = false;
         }
     }
 }

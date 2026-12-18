@@ -39,6 +39,10 @@ library:
       content_type: movie  # Forces everything in this folder to be treated as a movie
       recursive: true
     - enabled: true
+      path: "/media/music"
+      content_type: music
+      # name_pattern: "{artist}/{album}/{track} - {title}"  # Optional; replaces name heuristics for music files
+    - enabled: true
       path: "/media/shows"
       content_type: auto   # Uses PTT to guess S01E01 structures
       recursive: true
@@ -156,6 +160,7 @@ That remains a future feature.
 | ↳ `content_type`             | Enum   | `auto`           | Classification mode. Options: `auto`, `movie`, `series`, `music`.                                                                        |
 | ↳ `recursive`                | Bool   | `true`           | If true, Tuliprox crawls all subdirectories within the specified path.                                                                   |
 | ↳ `follow_symlinks`          | Bool   | `true`           | Follows symlinked files and directories. See "Symlinks and cloud mounts".                                                                |
+| ↳ `name_pattern`             | String |                  | Optional music file name pattern, e.g. `{artist}/{album}/{track} - {title}`. Empty derives from folders and files. See Music names below.|
 | `supported_vod_extensions`   | List   | `[...]`          | Video extensions to scan (e.g. `mp4`, `mkv`). Case and dot are ignored. The old key `supported_extensions` still loads as an alias.      |
 | `supported_audio_extensions` | List   | `[...]`          | Audio extensions cataloged as music tracks (e.g. `mp3`, `flac`). Case and dot are ignored. An extension in both lists is a config error. |
 | **`metadata`**               | Object |                  | Configuration for metadata resolution and fallback logic.                                                                                |
@@ -170,6 +175,43 @@ That remains a future feature.
 | ↳ `music_category`           | String | `Music`          | Fallback group for music tracks without an album artist in generated outputs.                                                            |
 
 *Note: For TMDB enrichments to work, `metadata_update.tmdb.enabled: true` must be set!*
+
+### Music names from folders, files and patterns
+
+Embedded tags always win. For tracks without usable tags, names derive from the folder and file name.
+Underscores become spaces, space runs collapse, and trailing separators are stripped; full Unicode is kept.
+Folder names used as artist or album get CamelCase word splitting for display (`DarioMoreno` shows as
+`Dario Moreno`). With two or more folders the last folder is the album and the one before it the artist.
+With a single folder the rules run in this order:
+
+1. The file stem starts with the folder name (compared without spaces or underscores, case folded): the
+   folder is the artist, the rest of the stem is the title, and the album stays unknown.
+   Example: `NukhetDuru/Nukhet_DuruKapildim_Gitti.mp3` gives artist `Nukhet Duru`, title `Kapildim Gitti`.
+2. The stem has an artist/title separator (` - ` or ` – `, also written `_-_`): artist and title come
+   from the stem and the folder is the album.
+   Example: `Nilufer/Muzeyyen_Senar_-_NiluferDalgalandim_Da_Duruldum_.mp3` gives artist `Muzeyyen Senar`,
+   album `Nilufer`, title `NiluferDalgalandim Da Duruldum`.
+3. Otherwise the folder is the album, the title is the normalized file stem, and the artist stays unknown.
+   Example: `Guncel/Aleyna_Tilki_Sir.mp3` gives album `Guncel`, title `Aleyna Tilki Sir`.
+
+With the Deezer lookup enabled (`metadata_update.deezer`), a folder whose files land on rule 3 is resolved
+once per folder in the background job, before the artwork pass. Up to five tracks of the folder vote: when a
+strict majority matches there with the folder as artist, the folder becomes the artist for all its rule-3
+tracks and each track's album comes from its own strict hit (unknown without one). Otherwise the folder name
+is searched as an album title; a strict title match keeps the folder as the album and takes the album artist
+from the hit. Below both thresholds nothing changes. The decision is cached per folder below the metadata
+cache path and recomputed only when a file is added or renamed in the folder, or after a miss older than
+`cache_days`. Embedded tags always win over a resolution, field by field. Example: `DarioMoreno/Ah_Canim_Sevgilim.mp3`
+resolves to artist `Dario Moreno` when the sampled tracks match on Deezer.
+
+A scan directory can set `name_pattern` to replace these heuristics for its music files. The pattern matches
+the folders below the scan directory plus the file stem, one pattern component per path component. Tokens are
+`{artist}`, `{album}`, `{albumartist}`, `{year}`, `{track}`, `{disc}`, `{title}` and `{ignore}`; all other
+text matches literally. For example `{artist}/{album}/{track} - {title}` on `Someone/Collection/03 - Song.mp3`
+gives artist `Someone`, album `Collection`, track `3`, title `Song`. Invalid patterns fail config load with an
+error naming the pattern and the defect (unclosed `{`, unknown token, empty token, empty path component, or
+adjacent tokens without a literal between them, which the matcher could not split).
+A file the pattern does not match keeps unknown artist and album with the normalized stem as title.
 
 Older configs may carry known audio extensions (for example `mp3`) in the VOD list, under the old
 `supported_extensions` key or the new one. On load, prepare removes them from the VOD list with one warning that

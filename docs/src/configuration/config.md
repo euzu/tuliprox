@@ -1712,6 +1712,8 @@ See the [MCP Server Operator Reference](../operator/mcp.md) for the tool catalog
 
 Tuliprox serves a Subsonic/OpenSubsonic-compatible music API under `/rest` over the music tracks in the local
 library. The block is off by default; while `enabled` is absent or `false`, every `/rest` request answers HTTP 404.
+The switch gates `/rest` only: the Web UI music tab, `/api/v1/me/music/*` and the admin playlist explorer music
+view work without the block, and the settings below then take their defaults.
 Users also need the player feature `music` (see [api-proxy](./api-proxy.md)). Full setup, authentication and endpoint
 reference: [Music API](./music-api.md).
 
@@ -1734,7 +1736,7 @@ subsonic:
 
 | Parameter                         | Type   | Default                                | Technical Impact                                                                                                                          |
 |:----------------------------------|:-------|:---------------------------------------|:------------------------------------------------------------------------------------------------------------------------------------------|
-| `enabled`                         | Bool   | `false`                                | Serve the music API under `/rest`.                                                                                                        |
+| `enabled`                         | Bool   | `false`                                | Serve the music API under `/rest` for client apps. The Web UI music API does not depend on it.                                            |
 | `legacy_plaintext_auth`           | Bool   | `false`                                | Accept plain-text password auth (`p=`, plain or `enc:` hex). Off by default because passwords in URLs end up in logs and browser history. |
 | `ignored_articles`                | String | `The El La Los Las Le Les Die Der Das` | Space-separated articles stripped from the front of sort names for the index letter. An empty value disables stripping.                   |
 | `transcoding`                     | Bool   | `true`                                 | Transcode streams with ffmpeg when a client asks for another format or a lower bit rate. `false` always serves the stored file.           |

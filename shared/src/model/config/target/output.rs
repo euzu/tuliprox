@@ -2,7 +2,7 @@ use crate::{
     defaults::{default_as_true, is_false, is_true},
     error::TuliproxError,
     foundation::{get_filter, Filter},
-    model::{is_valid_plugin_id, PatternTemplate, Prepare, StrmExportStyle, TargetType, TraktConfigDto},
+    model::{is_valid_plugin_id, InputType, PatternTemplate, Prepare, StrmExportStyle, TargetType, TraktConfigDto},
     utils::is_blank_optional_string,
 };
 use serde_json::{Map, Value};
@@ -224,6 +224,14 @@ impl Prepare for PluginTargetOutputDto {
     }
 }
 
+/// The `type: subsonic` output. A marker with no options: the target run
+/// writes no playlist file for it, and the music APIs (Subsonic `/rest`,
+/// the Web UI music API and the radio lists) serve this target's music
+/// only when this output is present next to a music input.
+#[derive(Debug, Default, Clone, serde::Serialize, serde::Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct SubsonicTargetOutputDto {}
+
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq)]
 #[serde(deny_unknown_fields, tag = "type", rename_all = "lowercase")]
 pub enum TargetOutputDto {
@@ -232,6 +240,54 @@ pub enum TargetOutputDto {
     Strm(StrmTargetOutputDto),
     HdHomeRun(HdHomeRunTargetOutputDto),
     Plugin(PluginTargetOutputDto),
+    Subsonic(SubsonicTargetOutputDto),
+}
+
+/// Why a target's outputs do not fit its inputs. One rule for the config
+/// validation, the source editor warning and the runtime music gate:
+/// a `subsonic` output needs an input that feeds Subsonic, an IPTV output
+/// needs an input that feeds IPTV, and at most one `subsonic` output may
+/// sit on a target. Plugin outputs fit every target.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OutputMediaViolation {
+    /// A `subsonic` output without any `music_library` or `music_radio` input.
+    SubsonicWithoutMusicInput,
+    /// An IPTV output without an input that feeds IPTV: the target reads
+    /// only `music_library` inputs, or no inputs at all.
+    IptvOutputOnMusicOnly(TargetType),
+    /// More than one `subsonic` output on one target.
+    MultipleSubsonicOutputs,
+}
+
+/// The output/input media mismatch of one target, if any. IPTV outputs are
+/// `xtream`, `m3u`, `strm` and `hdhomerun`; `plugin` outputs always fit.
+/// `music_library` feeds Subsonic only, `music_radio` feeds both worlds,
+/// and every other input feeds IPTV only (see [`InputType::feeds_subsonic`]
+/// and [`InputType::feeds_iptv`]).
+#[must_use]
+pub fn output_media_violation(input_types: &[InputType], outputs: &[TargetOutputDto]) -> Option<OutputMediaViolation> {
+    let subsonic_count = outputs.iter().filter(|output| matches!(output, TargetOutputDto::Subsonic(_))).count();
+    if subsonic_count > 1 {
+        return Some(OutputMediaViolation::MultipleSubsonicOutputs);
+    }
+    if subsonic_count == 1 && !input_types.iter().any(|input_type| input_type.feeds_subsonic()) {
+        return Some(OutputMediaViolation::SubsonicWithoutMusicInput);
+    }
+    if !input_types.iter().any(|input_type| input_type.feeds_iptv()) {
+        for output in outputs {
+            let iptv_type = match output {
+                TargetOutputDto::Xtream(_) => Some(TargetType::Xtream),
+                TargetOutputDto::M3u(_) => Some(TargetType::M3u),
+                TargetOutputDto::Strm(_) => Some(TargetType::Strm),
+                TargetOutputDto::HdHomeRun(_) => Some(TargetType::HdHomeRun),
+                TargetOutputDto::Plugin(_) | TargetOutputDto::Subsonic(_) => None,
+            };
+            if let Some(iptv_type) = iptv_type {
+                return Some(OutputMediaViolation::IptvOutputOnMusicOnly(iptv_type));
+            }
+        }
+    }
+    None
 }
 
 impl Prepare for TargetOutputDto {
@@ -244,7 +300,155 @@ impl Prepare for TargetOutputDto {
             TargetOutputDto::Strm(output) => output.prepare(templates),
             TargetOutputDto::HdHomeRun(_) => Ok(()),
             TargetOutputDto::Plugin(output) => output.prepare(templates),
+            TargetOutputDto::Subsonic(_) => Ok(()),
         }
+    }
+}
+
+#[cfg(test)]
+mod subsonic_output_tests {
+    use super::*;
+    use crate::model::{ConfigTargetDto, OutputMediaViolation};
+
+    #[test]
+    fn subsonic_shape_round_trips_in_json_and_yaml() {
+        let dto: TargetOutputDto = serde_json::from_value(serde_json::json!({"type": "subsonic"})).unwrap();
+        assert_eq!(dto, TargetOutputDto::Subsonic(SubsonicTargetOutputDto {}));
+        let json = serde_json::to_value(&dto).unwrap();
+        assert_eq!(json, serde_json::json!({"type": "subsonic"}));
+        assert_eq!(serde_json::from_value::<TargetOutputDto>(json).unwrap(), dto);
+
+        let yaml: TargetOutputDto = serde_saphyr::from_str("type: subsonic\n").unwrap();
+        assert_eq!(yaml, dto);
+        let rendered = serde_saphyr::to_string(&dto).unwrap();
+        assert!(rendered.contains("type: subsonic"), "{rendered}");
+        assert_eq!(serde_saphyr::from_str::<TargetOutputDto>(&rendered).unwrap(), dto);
+    }
+
+    #[test]
+    fn subsonic_rejects_unknown_keys() {
+        assert!(
+            serde_json::from_value::<TargetOutputDto>(serde_json::json!({"type": "subsonic", "filter": "x"})).is_err()
+        );
+    }
+
+    #[test]
+    fn a_target_may_have_subsonic_alone_but_not_twice() {
+        let mut alone: ConfigTargetDto =
+            serde_json::from_value(serde_json::json!({"name": "music", "output": [{"type": "subsonic"}]})).unwrap();
+        alone.prepare(1, None, None).unwrap();
+
+        let mut twice: ConfigTargetDto = serde_json::from_value(
+            serde_json::json!({"name": "music", "output": [{"type": "subsonic"}, {"type": "subsonic"}]}),
+        )
+        .unwrap();
+        let err = twice.prepare(1, None, None).unwrap_err().to_string();
+        assert_eq!(err, "config target error: Multiple output formats with same type : music");
+    }
+
+    #[test]
+    fn media_violation_matrix() {
+        let subsonic = TargetOutputDto::Subsonic(SubsonicTargetOutputDto {});
+        let iptv_outputs: [(TargetOutputDto, TargetType); 4] = [
+            (TargetOutputDto::Xtream(XtreamTargetOutputDto::default()), TargetType::Xtream),
+            (TargetOutputDto::M3u(M3uTargetOutputDto::default()), TargetType::M3u),
+            (TargetOutputDto::Strm(StrmTargetOutputDto::default()), TargetType::Strm),
+            (TargetOutputDto::HdHomeRun(HdHomeRunTargetOutputDto::default()), TargetType::HdHomeRun),
+        ];
+        let plugin = TargetOutputDto::Plugin(PluginTargetOutputDto {
+            plugin: "p1".to_string(),
+            ..PluginTargetOutputDto::default()
+        });
+        let library_only = [InputType::MusicLibrary];
+        let radio_only = [InputType::MusicRadio];
+        let video_only = [InputType::Library];
+        let provider_only = [InputType::Xtream];
+        let mixed = [InputType::MusicLibrary, InputType::Xtream];
+        let radio_and_library = [InputType::MusicRadio, InputType::MusicLibrary];
+        let no_inputs: [InputType; 0] = [];
+
+        // music_library feeds Subsonic only: no IPTV output fits.
+        assert_eq!(output_media_violation(&library_only, std::slice::from_ref(&subsonic)), None);
+        for (output, output_type) in &iptv_outputs {
+            assert_eq!(
+                output_media_violation(&library_only, std::slice::from_ref(output)),
+                Some(OutputMediaViolation::IptvOutputOnMusicOnly(*output_type)),
+                "{output_type:?} on library-only",
+            );
+        }
+        assert_eq!(output_media_violation(&library_only, std::slice::from_ref(&plugin)), None);
+
+        // music_radio feeds both: every output fits a radio-only target.
+        assert_eq!(output_media_violation(&radio_only, std::slice::from_ref(&subsonic)), None);
+        for (output, output_type) in &iptv_outputs {
+            assert_eq!(
+                output_media_violation(&radio_only, std::slice::from_ref(output)),
+                None,
+                "{output_type:?} on radio-only",
+            );
+        }
+        assert_eq!(output_media_violation(&radio_only, std::slice::from_ref(&plugin)), None);
+        assert_eq!(
+            output_media_violation(&radio_only, &[subsonic.clone(), iptv_outputs[1].0.clone(), plugin.clone()],),
+            None,
+        );
+
+        // Every other input feeds IPTV only: no subsonic output fits.
+        for inputs in [&video_only, &provider_only] {
+            assert_eq!(
+                output_media_violation(inputs, std::slice::from_ref(&subsonic)),
+                Some(OutputMediaViolation::SubsonicWithoutMusicInput),
+                "{inputs:?} without a music input",
+            );
+            for (output, output_type) in &iptv_outputs {
+                assert_eq!(
+                    output_media_violation(inputs, std::slice::from_ref(output)),
+                    None,
+                    "{output_type:?} on {inputs:?}",
+                );
+            }
+            assert_eq!(output_media_violation(inputs, std::slice::from_ref(&plugin)), None);
+        }
+
+        // Mixed inputs feed both worlds.
+        for inputs in [&mixed, &radio_and_library] {
+            assert_eq!(output_media_violation(inputs, std::slice::from_ref(&subsonic)), None, "{inputs:?}");
+            for (output, output_type) in &iptv_outputs {
+                assert_eq!(
+                    output_media_violation(inputs, std::slice::from_ref(output)),
+                    None,
+                    "{output_type:?} on {inputs:?}",
+                );
+            }
+        }
+        assert_eq!(
+            output_media_violation(&mixed, &[iptv_outputs[1].0.clone(), subsonic.clone(), plugin.clone()],),
+            None,
+        );
+
+        // No inputs: only a plugin output fits.
+        assert_eq!(
+            output_media_violation(&no_inputs, std::slice::from_ref(&subsonic)),
+            Some(OutputMediaViolation::SubsonicWithoutMusicInput),
+        );
+        for (output, output_type) in &iptv_outputs {
+            assert_eq!(
+                output_media_violation(&no_inputs, std::slice::from_ref(output)),
+                Some(OutputMediaViolation::IptvOutputOnMusicOnly(*output_type)),
+                "{output_type:?} without inputs",
+            );
+        }
+        assert_eq!(output_media_violation(&no_inputs, std::slice::from_ref(&plugin)), None);
+
+        // At most one subsonic output per target, checked before the media fit.
+        assert_eq!(
+            output_media_violation(&library_only, &[subsonic.clone(), subsonic.clone()]),
+            Some(OutputMediaViolation::MultipleSubsonicOutputs),
+        );
+        assert_eq!(
+            output_media_violation(&provider_only, &[subsonic.clone(), subsonic]),
+            Some(OutputMediaViolation::MultipleSubsonicOutputs),
+        );
     }
 }
 

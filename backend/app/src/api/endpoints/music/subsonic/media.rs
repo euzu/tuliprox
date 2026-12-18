@@ -205,6 +205,23 @@ async fn stream_file(req: SubsonicRequest, download: bool) -> SubsonicResult<Res
 
 async fn stream_file_with(req: SubsonicRequest, download: bool, transcoding_enabled: bool) -> SubsonicResult<Response> {
     let id = req.params.get("id").ok_or_else(|| SubsonicError::missing_parameter("id"))?;
+    if !download && req.view.track_by_id(id).is_none() && shared::model::parse_radio_station_id(id).is_some() {
+        if let Some(user) = req.user.as_ref() {
+            let visible = crate::api::model::visible_radio_stations(&req.state.app_config, &user.target).await;
+            if let Some(station) = visible.into_iter().find(|station| station.id == id) {
+                return Ok(crate::api::api_utils::serve_visible_radio_station(
+                    &req.state,
+                    &user.target,
+                    &user.credentials,
+                    &station,
+                    &req.headers,
+                    &req.fingerprint,
+                    &req.method,
+                )
+                .await);
+            }
+        }
+    }
     let track = req.require_visible_track(id)?.clone();
     if req.method == Method::HEAD {
         // The size comes from the opened handle, so no second
@@ -892,6 +909,8 @@ pub async fn get_cover_art(req: SubsonicRequest) -> SubsonicResult<Response> {
     let mut source_path = match &cover {
         MusicCover::Path(path) => PathBuf::from(path.as_ref()),
         MusicCover::Thumbnail(hash) => storage.get_thumbnail_path(hash),
+        MusicCover::Deezer(file_name) => storage.deezer_file_path(file_name),
+        MusicCover::Custom(file_name) => storage.override_cover_path(file_name),
     };
     // Folder images come from the index, so they pass the same scan
     // root check as stream files and open through the checked
@@ -902,7 +921,7 @@ pub async fn get_cover_art(req: SubsonicRequest) -> SubsonicResult<Response> {
             let requested = source_path.to_string_lossy().into_owned();
             Some(checked_track_file(&req.state, &requested).await.ok_or_else(SubsonicError::not_found)?)
         }
-        MusicCover::Thumbnail(_) => None,
+        MusicCover::Thumbnail(_) | MusicCover::Deezer(_) | MusicCover::Custom(_) => None,
     };
     if let Some(checked) = &checked_file {
         source_path.clone_from(&checked.path);
@@ -1690,6 +1709,8 @@ mod tests {
                 music_category: Arc::from(""),
             },
             thumbnails: crate::model::ThumbnailConfig { enabled: false, width: 320, height: 180 },
+            max_radio_transcodes: 4,
+            max_channel_transcodes: 2,
         });
         state.app_config.config.store(Arc::new(stored));
         state

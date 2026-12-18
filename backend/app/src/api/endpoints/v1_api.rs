@@ -200,7 +200,9 @@ pub fn v1_api_register(
     let public_router = public_router.merge(subsonic_lastfm_callback_register(axum::Router::new()));
     // The Web UI music media routes carry their bound token in the
     // query and never sit behind the JWT layers.
-    let public_router = public_router.merge(super::music::me::music_media_api_register(axum::Router::new()));
+    let public_router = public_router
+        .merge(super::music::me::music_media_api_register(axum::Router::new()))
+        .merge(super::tv_channels_api::tv_channel_preview_media_register(axum::Router::new()));
 
     let system_read = axum::routing::Router::new()
         .route("/status", axum::routing::get(status))
@@ -237,6 +239,9 @@ pub fn v1_api_register(
             .merge(v1_api_playlist_register_with_permissions(axum::routing::Router::new(), app_state))
             .merge(media_server_api_register_with_permissions(axum::routing::Router::new(), app_state))
             .merge(library_api_register(axum::routing::Router::new(), Some(app_state)))
+            .merge(super::music::me::admin_music_api_register_with_permissions(app_state))
+            .merge(super::music::metadata::music_metadata_api_register_with_permissions(app_state))
+            .merge(super::tv_channels_api::tv_channels_api_register_with_permissions(app_state))
             .merge(target_bouquet_api_register_with_permissions(app_state))
             .merge(failover_api_register_with_permissions(app_state))
             .merge(super::jobs_api::jobs_api_register_with_permissions(app_state))
@@ -265,6 +270,9 @@ pub fn v1_api_register(
             .merge(v1_api_playlist_register_protected(axum::routing::Router::new()))
             .merge(media_server_api_register_protected(axum::routing::Router::new()))
             .merge(library_api_register(axum::routing::Router::new(), None))
+            .merge(super::music::me::admin_music_api_register(axum::routing::Router::new()))
+            .merge(super::music::metadata::music_metadata_api_register(axum::routing::Router::new()))
+            .merge(super::tv_channels_api::tv_channels_api_register_unprotected(axum::routing::Router::new()))
             .merge(target_bouquet_api_register_unprotected())
             .merge(failover_api_register_unprotected())
             .merge(super::jobs_api::jobs_api_register_unprotected())

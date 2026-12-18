@@ -323,7 +323,10 @@ impl AppConfig {
             for target in &source.targets {
                 for output in &target.output {
                     match output {
-                        TargetOutput::Xtream(_) | TargetOutput::M3u(_) | TargetOutput::Plugin(_) => {}
+                        TargetOutput::Xtream(_)
+                        | TargetOutput::M3u(_)
+                        | TargetOutput::Plugin(_)
+                        | TargetOutput::Subsonic(_) => {}
                         TargetOutput::Strm(strm_output) => {
                             Self::check_candidate_username(candidate, strm_output.username.as_deref(), &target.name)?;
                         }
@@ -421,6 +424,12 @@ impl AppConfig {
             None => None,
         }
     }
+
+    /// Whether the named target's music is visible through the music
+    /// APIs: the target carries a `subsonic` output and at least one of
+    /// its source inputs is a music input. The single predicate behind
+    /// the music view, the radio lists and `capabilities.music`.
+    pub fn target_has_music(&self, target_name: &str) -> bool { self.sources.load().target_has_music(target_name) }
 
     pub fn get_inputs_for_target(&self, target_name: &str) -> Option<Vec<Arc<ConfigInput>>> {
         let sources = self.sources.load();
@@ -978,6 +987,7 @@ mod tests {
                 name: "music".intern(),
                 input_type: InputType::MusicLibrary,
                 directories: vec![directory.intern()],
+                radio: None,
                 ..ConfigInput::default()
             })
         };

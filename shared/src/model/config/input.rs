@@ -182,6 +182,14 @@ pub struct ConfigInputDto {
     /// and `music_library` inputs; empty means every scan directory.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub directories: Vec<String>,
+    /// Radio stations of a `music_radio` input. Set if and only if
+    /// `input_type` is `MusicRadio` (checked in `prepare`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub radio: Option<RadioInputConfigDto>,
+    /// TV channels of a `tv_channel` input. Set if and only if
+    /// `input_type` is `TvChannel` (checked in `prepare`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channels: Option<Vec<TvChannelDto>>,
 }
 
 /// `true` when `map` has no entries; a `skip_serializing_if` helper.
@@ -222,6 +230,8 @@ impl Default for ConfigInputDto {
             plugin_config: Map::new(),
             managed_channels: Vec::new(),
             directories: Vec::new(),
+            radio: None,
+            channels: None,
         }
     }
 }
@@ -270,7 +280,47 @@ mod kind;
 mod options;
 mod prepare;
 mod provider;
+pub mod radio;
 mod stalker;
+pub mod tv;
+
+/// Percent-encodes every byte outside the unreserved set, so the
+/// result never holds a colon, a slash or a space.
+pub(super) fn encode_id_part(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
+            out.push(byte as char);
+        } else {
+            use std::fmt::Write as _;
+            out.push('%');
+            let _ = write!(out, "{byte:02X}");
+        }
+    }
+    out
+}
+
+/// Decodes one encoded id part. An escape needs two ASCII hex
+/// digits; `u8::from_str_radix` alone would accept a leading `+`.
+pub(super) fn decode_id_part(value: &str) -> Option<String> {
+    let bytes = value.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%' {
+            let hex = value.get(index + 1..index + 3)?;
+            if !hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+                return None;
+            }
+            out.push(u8::from_str_radix(hex, 16).ok()?);
+            index += 3;
+        } else {
+            out.push(bytes[index]);
+            index += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
 pub use account_slot::InputAccountSlotDto;
 pub use aliases::ConfigInputAliasDto;
 pub use kind::{
@@ -287,4 +337,15 @@ pub use provider::{
     is_default_provider_dns_refresh_secs, is_default_provider_url_selection_policy, ConfigProviderDto, DnsPrefer,
     DnsScheme, OnConnectErrorPolicy, OnResolveErrorPolicy, ProviderDnsDto, ProviderUrlSelectionPolicy,
 };
+pub use radio::{
+    default_radio_bitrate_kbps, parse_radio_station_id, radio_station_id, radio_station_id_from_url, radio_station_url,
+    RadioFormat, RadioIdle, RadioInputConfigDto, RadioOrder, RadioStationDto, RADIO_BITRATE_MAX_KBPS,
+    RADIO_BITRATE_MIN_KBPS,
+};
 use stalker::prepare_stalker_config;
+pub use tv::{
+    default_tv_audio_bitrate_kbps, default_tv_video_bitrate_kbps, is_valid_tv_time_zone, parse_tv_channel_id,
+    parse_tv_fixed_start, tv_channel_id, tv_channel_id_from_url, tv_channel_url, tv_epg_channel_id, TvChannelDto,
+    TvCollectionDto, TvFillerDto, TvHwaccel, TvIdle, TvOrder, TvProfileDto, TvResolution, TvScheduleItemDto,
+    TvScheduleModeDto, TvScheduleModeSimple, TvScheduleStartDto, TvScheduleStartSimple, TvSlate, TV_CHANNEL_NUMBER_MAX,
+};
