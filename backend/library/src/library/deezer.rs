@@ -1132,6 +1132,7 @@ pub struct DeezerRunSummary {
 /// when a stored decision appeared, disappeared, or was replaced
 /// by a different resolved role.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct FolderRunSummary {
     pub folders: usize,
     pub artist: usize,
@@ -1143,6 +1144,11 @@ pub struct FolderRunSummary {
     /// True when every folder change of this pass is persisted on
     /// disk (or none was made). Image sweeps require this.
     pub cache_persisted: bool,
+    /// True when at least one changed folder decision of this pass
+    /// reached disk, even if a later save in the same run failed.
+    /// Callers rebuild the index from this bit alone: the committed
+    /// decision is already on disk and stays unpublished otherwise.
+    pub persisted_changed: bool,
 }
 
 /// Artwork and folder outcomes of one combined job run.
@@ -1374,6 +1380,9 @@ impl DeezerService {
             }
             outcome.folders.cache_persisted = persisted;
             outcome.cache_persisted = persisted;
+            if persisted && outcome.folders.changed {
+                outcome.folders.persisted_changed = true;
+            }
             if persisted {
                 prune_unreferenced_images(&self.dir, &cache).await;
             }
@@ -1405,6 +1414,9 @@ impl DeezerService {
         outcome.artwork.cache_persisted = persisted;
         outcome.folders.cache_persisted = persisted;
         outcome.cache_persisted = persisted;
+        if persisted && outcome.folders.changed {
+            outcome.folders.persisted_changed = true;
+        }
         if persisted {
             prune_unreferenced_images(&self.dir, &cache).await;
         }
@@ -1437,6 +1449,7 @@ impl DeezerService {
     ) -> FolderRunSummary {
         let mut summary = FolderRunSummary { cache_persisted: true, ..FolderRunSummary::default() };
         let mut unsaved = 0usize;
+        let mut changed_unsaved = false;
         for cluster in clusters {
             summary.folders += 1;
             if cancelled() {
@@ -1451,9 +1464,11 @@ impl DeezerService {
             match self.resolve_one_folder(cluster, now_secs, cancelled).await {
                 Ok(decision) => {
                     let previous = cache.folders.get(&cluster.key);
-                    summary.changed |= previous != Some(&decision)
+                    let differs = previous != Some(&decision)
                         && (decision.role != FolderRole::Unresolved
                             || previous.is_some_and(|previous| previous.role != FolderRole::Unresolved));
+                    summary.changed |= differs;
+                    changed_unsaved |= differs;
                     match decision.role {
                         FolderRole::Artist => summary.artist += 1,
                         FolderRole::Album => summary.album += 1,
@@ -1465,6 +1480,10 @@ impl DeezerService {
                     if unsaved >= CACHE_SAVE_INTERVAL && save_cache(cache, &self.dir).await {
                         unsaved = 0;
                         summary.cache_persisted = true;
+                        if changed_unsaved {
+                            summary.persisted_changed = true;
+                            changed_unsaved = false;
+                        }
                     }
                 }
                 Err(FolderAbort::Failed) => {
@@ -1479,6 +1498,9 @@ impl DeezerService {
         }
         if unsaved > 0 {
             summary.cache_persisted = save_cache(cache, &self.dir).await;
+            if summary.cache_persisted && changed_unsaved {
+                summary.persisted_changed = true;
+            }
         }
         summary
     }
@@ -2671,7 +2693,8 @@ mod tests {
                 errors: 0,
                 stopped: false,
                 changed: true,
-                cache_persisted: true
+                cache_persisted: true,
+                persisted_changed: true
             }
         );
         let decision = &cache.folders[&clusters[0].key];
@@ -2749,7 +2772,8 @@ mod tests {
                 errors: 0,
                 stopped: false,
                 changed: true,
-                cache_persisted: true
+                cache_persisted: true,
+                persisted_changed: true
             }
         );
         let decision = &cache.folders[&clusters[0].key];
@@ -2794,7 +2818,8 @@ mod tests {
                 errors: 0,
                 stopped: false,
                 changed: false,
-                cache_persisted: true
+                cache_persisted: true,
+                persisted_changed: false
             }
         );
         let decision = &cache.folders[&clusters[0].key];
@@ -3683,6 +3708,56 @@ mod tests {
         assert_eq!(outcome.artwork.downloads, 1);
         assert!(!outcome.artwork.cache_persisted, "an unsaved download must not read as persisted");
         assert!(!outcome.cache_persisted, "the combined outcome must not read as persisted");
+        assert!(!outcome.folders.persisted_changed, "no folder decision reached disk before the sabotage");
+        server.stop();
+    }
+
+    #[tokio::test]
+    async fn run_with_resolution_reports_persisted_folder_change_when_the_artwork_save_fails() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let deezer_dir = dir.path().join("deezer");
+        tokio::fs::create_dir_all(&deezer_dir).await.expect("create deezer dir");
+        let sabotaged = StdArc::new(std::sync::atomic::AtomicBool::new(false));
+        let sabotage_dir = deezer_dir.clone();
+        let sabotaged_flag = StdArc::clone(&sabotaged);
+        let server = start_mock(move |path: &str, text: &str| {
+            let host = text
+                .lines()
+                .find_map(|line| {
+                    let lower = line.to_ascii_lowercase();
+                    lower.strip_prefix("host:").map(|_| line.split_once(':').map_or("127.0.0.1", |(_, v)| v.trim()).to_string())
+                })
+                .unwrap_or_else(|| "127.0.0.1".to_string());
+            if path.starts_with("/search/album") {
+                let body = format!(
+                    "{{\"data\":[{{\"id\":9,\"title\":\"First Album\",\"cover_xl\":\"http://{host}/img.jpg\",\"cover_big\":\"\",\"artist\":{{\"name\":\"Dario Moreno\",\"picture_xl\":\"\"}}}}]}}"
+                );
+                (200, "application/json", body.into_bytes())
+            } else if path.starts_with("/search") {
+                (200, "application/json", track_hit_json("Dario Moreno", "Away", "First Album", 200))
+            } else if path.starts_with("/img.jpg") {
+                // Sabotage only once the artwork download runs: by
+                // then the folder pass has already saved its decision,
+                // so only the combined save below can fail.
+                if !sabotaged_flag.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                    let cache_path = sabotage_dir.join(DEEZER_CACHE_FILE);
+                    let _ = std::fs::remove_file(&cache_path);
+                    let _ = std::fs::create_dir(&cache_path);
+                }
+                (200, "image/jpeg", REAL_JPEG.to_vec())
+            } else {
+                (404, "text/plain", b"no".to_vec())
+            }
+        })
+        .await;
+        let entries = vec![rule_c_entry("/lib/DarioMoreno/Away.mp3", "Dario Moreno", "Away")];
+        let service = DeezerService::new(test_client(&server.base), deezer_dir);
+        let outcome = service
+            .run_with_resolution(&enabled_config(), &entries, &scan_dirs(), &BTreeMap::new(), 1_700_000_000, &|| false)
+            .await;
+        assert_eq!(outcome.artwork.downloads, 1);
+        assert!(!outcome.cache_persisted, "the combined outcome must not read as persisted");
+        assert!(outcome.folders.persisted_changed, "the folder decision reached disk before the artwork save failed");
         server.stop();
     }
 

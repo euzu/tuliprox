@@ -18,6 +18,11 @@ use yew::{platform::spawn_local, prelude::*};
 /// pending home call must not hide loaded stations.
 fn home_page_ready(home_loaded: bool, has_stations: bool) -> bool { home_loaded || has_stations }
 
+/// Whether the home error and its retry action render: the home
+/// call failed and no payload replaced it. Stations may still
+/// render beside the retry.
+fn home_retry_visible(failed: bool, home_loaded: bool) -> bool { failed && !home_loaded }
+
 /// The music home page: the ranked shelves of one home call.
 /// Quick picks and forgotten favourites are song grids, listen
 /// again and recently added are album card scrollers, and the
@@ -107,8 +112,9 @@ pub fn HomePage(props: &HomePageProps) -> Html {
     };
 
     let loaded_home = (*home).clone();
+    let show_home_retry = home_retry_visible(*failed, loaded_home.is_some());
     if !home_page_ready(loaded_home.is_some(), !(*stations).is_empty()) {
-        if *failed {
+        if show_home_retry {
             return html! {
                 <NoContent
                     icon="Music"
@@ -131,6 +137,16 @@ pub fn HomePage(props: &HomePageProps) -> Html {
         return html! {
             <div class="tp__music-tab__page">
                 { stations_shelf }
+                if show_home_retry {
+                    <NoContent
+                        icon="Music"
+                        text={translate.t("LABEL.MUSIC_LOAD_FAILED")}
+                        hint={translate.t("LABEL.MUSIC_BROWSE_LOAD_FAILED_HINT")}
+                        action_label={translate.t("LABEL.RETRY")}
+                        action_icon="Refresh"
+                        onaction={on_retry.clone()}
+                    />
+                }
             </div>
         };
     };
@@ -252,5 +268,12 @@ mod tests {
         assert!(home_page_ready(true, false), "a loaded home payload renders");
         assert!(home_page_ready(false, true), "loaded stations render while home is pending or failed");
         assert!(!home_page_ready(false, false), "nothing loaded keeps the loading or failed page");
+    }
+
+    #[test]
+    fn failed_home_keeps_its_retry_beside_loaded_stations() {
+        assert!(home_retry_visible(true, false), "failed home without payload shows the retry");
+        assert!(!home_retry_visible(true, true), "a loaded payload replaces the retry");
+        assert!(!home_retry_visible(false, false), "a pending home shows loading, not the retry");
     }
 }

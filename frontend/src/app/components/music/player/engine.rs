@@ -1539,6 +1539,10 @@ impl MusicPlayerEngine {
     /// new track's identity.
     fn stop_current_audio_locked(state: &mut EngineState) {
         state.source_generation = 0;
+        // The stream marker belongs to the relinquished source: a
+        // later play must load the retained queue track instead of
+        // treating the stale radio URL as active.
+        state.current_stream_url = None;
         if let Some(audio) = state.current_audio.clone() {
             let _ = audio.pause();
             audio.set_src("");
@@ -4551,9 +4555,14 @@ impl MusicPlayerEngine {
             return false;
         }
         // A Pause pressed while the remint ran bumps the stop
-        // generation. Staying paused rejects the completion; a
-        // later resume (playing again) adopts the fresh stream.
+        // generation. Staying paused rejects the completion and
+        // clears the failed source, so the next Play remints
+        // instead of resuming the dead URL; a later resume
+        // (playing again) adopts the fresh stream.
         if state.stop_generation != stop_generation && !state.playing {
+            state.current_stream_url = None;
+            state.remint_used = false;
+            state.source_generation = 0;
             return false;
         }
         state.current_stream_url = Some(stream_url.to_string());
@@ -4615,13 +4624,16 @@ impl MusicPlayerEngine {
         Self::stop_current_audio_locked(state);
     }
 
-    fn stop_live_after_failed_remint(&self, station_id: &str, generation: u64, stop_generation: u64) {
+    fn stop_live_after_failed_remint(&self, station_id: &str, generation: u64, _stop_generation: u64) {
         {
             let mut state = self.state.borrow_mut();
-            if state.generation != generation
-                || state.live.station().is_none_or(|now| now.id != station_id)
-                || state.stop_generation != stop_generation
-            {
+            // Settlement follows the station and generation only:
+            // a pause-and-resume cycle during the fetch bumps the
+            // stop generation, but the failed source still belongs
+            // to this request and must not stay installed as
+            // playing. The pause sequence decides autoplay in the
+            // apply paths, never whether a failure settles.
+            if state.generation != generation || state.live.station().is_none_or(|now| now.id != station_id) {
                 return;
             }
             Self::exhaust_live_error_locked(&mut state);
@@ -6283,6 +6295,46 @@ mod tests {
         assert!(!applied, "a remint that finishes after Pause installs no stream");
         assert!(!state.playing);
         assert!(!state.pending_play, "the paused station stays paused");
+        assert_eq!(state.current_stream_url, None, "the failed source is cleared, not left to resume");
+        assert!(!state.remint_used, "the next Play may remint again");
+        assert!(
+            MusicPlayerEngine::begin_live_replay_locked(&mut state).is_some(),
+            "the next Play replays instead of resuming the failed URL"
+        );
+    }
+
+    #[test]
+    fn stopping_the_audio_clears_the_radio_stream_marker() {
+        let mut state = test_state();
+        state.current_stream_url = Some("https://example.invalid/radio".to_string());
+        state.source_generation = 7;
+        MusicPlayerEngine::stop_current_audio_locked(&mut state);
+        assert_eq!(state.current_stream_url, None, "no stale radio URL survives the stop");
+        assert_eq!(state.source_generation, 0);
+    }
+
+    #[test]
+    fn failed_remint_settles_after_a_pause_and_resume_cycle() {
+        let engine = MusicPlayerEngine::from_state(
+            Rc::new(RefCell::new(test_state())),
+            Rc::new(MusicService::for_test(MusicSource::Me)),
+        );
+        let (station_id, generation, stop_generation) = {
+            let mut state = engine.state.borrow_mut();
+            MusicPlayerEngine::enter_live_station_locked(&mut state, &jazz_station());
+            let (station_id, generation, _was_playing, stop_generation) =
+                MusicPlayerEngine::begin_live_remint_locked(&mut state).expect("remint allowed once");
+            assert!(MusicPlayerEngine::pause_live_locked(&mut state));
+            assert!(MusicPlayerEngine::resume_live_locked(&mut state).is_some(), "resume during the remint");
+            assert!(state.playing, "the resumed press reads as playing until the fetch settles");
+            (station_id, generation, stop_generation)
+        };
+        engine.stop_live_after_failed_remint(&station_id, generation, stop_generation);
+        let state = engine.state.borrow();
+        assert!(!state.playing, "the failed request settles instead of staying playing");
+        assert_eq!(state.current_stream_url, None, "the failed URL is cleared");
+        assert!(!state.remint_used);
+        assert_eq!(state.source_generation, 0);
     }
 
     #[test]
