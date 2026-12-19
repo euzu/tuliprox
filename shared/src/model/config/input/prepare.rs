@@ -361,8 +361,8 @@ impl ConfigInputDto {
         self.url = self.url.trim().to_string();
         self.normalize_input_type_from_batch_url();
         self.validate_plugin_self()?;
-        self.prepare_radio_input()?;
-        self.prepare_tv_channel()?;
+        self.prepare_radio_input(templates)?;
+        self.prepare_tv_channel(templates)?;
         self.prepare_directories()?;
         if let Some(options) = self.options.as_ref() {
             if options.disable_hls_streaming && !self.input_type.is_xtream() {

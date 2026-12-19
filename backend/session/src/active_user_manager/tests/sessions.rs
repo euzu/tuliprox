@@ -1,8 +1,8 @@
 use super::{
     create_provider_header_session, provider_header_test_manager, session_identity, test_adaptive_channel,
     test_channel, test_series_channel, ActiveUserConnectionParams, ActiveUserManager, CreateUserSessionParams,
-    GraceResolutionFence, PendingProviderReason, PendingProviderState, PendingProviderWakeSource, PlaybackLifecycle,
-    PlaybackSessionRegistration, UserConnectionData, UserSession,
+    GraceResolutionFence, PendingProviderReason, PendingProviderState, PendingProviderWakeSource,
+    PlaceholderCleanupGuard, PlaybackLifecycle, PlaybackSessionRegistration, UserConnectionData, UserSession,
 };
 use crate::{active_provider_manager::ConnectionKind, EventManager};
 use arc_swap::ArcSwapOption;
@@ -707,6 +707,55 @@ async fn resolve_grace_at_timeout_activates_only_one_of_two_pending_sessions() {
     }
     assert_eq!(active, 1, "exactly one pending session may take the single slot");
     assert_eq!(exhausted, 1);
+    assert_eq!(manager.user_connections(&user.username).await, 1);
+}
+
+#[tokio::test]
+async fn resolve_grace_at_timeout_pending_activation_publishes_connection_count() {
+    let config = Config::default();
+    let geoip = Arc::new(ArcSwapOption::<GeoIp>::default());
+    let event_manager = Arc::new(EventManager::new());
+    let manager = Arc::new(ActiveUserManager::new(&config, &geoip, &event_manager));
+    let mut user = ProxyUserCredentials::default();
+    user.username = "grace-timeout-publish".to_string();
+    user.max_connections = 1;
+    let (identity, version) = grace_pending_session(&manager, &user, "tok-grace-publish", ConnectionKind::Normal).await;
+    let mut events = manager.events().get_event_channel();
+    while events.try_recv().is_ok() {}
+
+    // A stale timer publishes nothing.
+    manager
+        .resolve_grace_at_timeout(
+            &user.username,
+            "tok-grace-publish",
+            identity,
+            GraceResolutionFence::PendingProvider(version + 99),
+        )
+        .await;
+    let mut stale_counts = Vec::new();
+    while let Ok(event) = events.try_recv() {
+        if let EventMessage::ActiveUser(ActiveUserConnectionChange::Connections(users, connections)) = event {
+            stale_counts.push((users, connections));
+        }
+    }
+    assert_eq!(stale_counts, Vec::<(usize, usize)>::new(), "a stale timer must not publish a count change");
+
+    // The timeout taking the previously uncounted slot publishes it once.
+    manager
+        .resolve_grace_at_timeout(
+            &user.username,
+            "tok-grace-publish",
+            identity,
+            GraceResolutionFence::PendingProvider(version),
+        )
+        .await;
+    let mut counts = Vec::new();
+    while let Ok(event) = events.try_recv() {
+        if let EventMessage::ActiveUser(ActiveUserConnectionChange::Connections(users, connections)) = event {
+            counts.push((users, connections));
+        }
+    }
+    assert_eq!(counts, vec![(1, 1)], "activating a pending session publishes the new connection count");
     assert_eq!(manager.user_connections(&user.username).await, 1);
 }
 
@@ -2222,5 +2271,45 @@ async fn terminate_session_removes_binding_without_session() {
     assert!(
         manager.get_user_session(&user.username, "tok-present-terminate").await.is_some(),
         "the present session stays untouched"
+    );
+}
+
+#[tokio::test]
+async fn placeholder_cleanup_guard_drop_ends_armed_session_only() {
+    let manager = Arc::new(provider_header_test_manager());
+    let mut user = ProxyUserCredentials::default();
+    user.username = "guard-user".to_string();
+    create_provider_header_session(&manager, &user, "http://cdn.example/a/video.m3u8").await;
+    let identity = session_identity(&manager, &user.username, "tok-host").await.expect("session identity");
+
+    let mut guard = PlaceholderCleanupGuard::new(Arc::clone(&manager), &user.username, "tok-host");
+    guard.arm(identity);
+    drop(guard);
+    for _ in 0..200 {
+        if session_identity(&manager, &user.username, "tok-host").await.is_none() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        session_identity(&manager, &user.username, "tok-host").await,
+        None,
+        "dropping an armed guard ends exactly its incarnation"
+    );
+
+    create_provider_header_session(&manager, &user, "http://cdn.example/a/video.m3u8").await;
+    let retry_identity = session_identity(&manager, &user.username, "tok-host").await.expect("retry session");
+    assert_ne!(retry_identity, identity, "the retry is a new incarnation");
+    let mut guard = PlaceholderCleanupGuard::new(Arc::clone(&manager), &user.username, "tok-host");
+    guard.arm(retry_identity);
+    guard.disarm();
+    drop(guard);
+    for _ in 0..20 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(
+        session_identity(&manager, &user.username, "tok-host").await,
+        Some(retry_identity),
+        "a disarmed guard never ends the session it handed over"
     );
 }

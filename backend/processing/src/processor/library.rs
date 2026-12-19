@@ -25,9 +25,10 @@ use tuliprox_core::model::{
     AppConfig, ConfigInput, LibraryConfig, PersistedEpgSource, PersistedEpgSourceKind, TvChannel, TvMode, TvStart,
 };
 use tuliprox_library::library::{
-    apply_override_to_entry, apply_resolutions_to_entry, resolve_metadata_storage_path, root_covers_path, Actor,
-    DeezerCache, EpisodeMetadata, MediaMetadata, MetadataAsyncIter, MetadataCacheEntry, MusicOverrideStore,
-    MusicScanDir, TechnicalMetadata, VideoClipMetadata,
+    apply_override_to_entry_with_derived, apply_resolutions_to_entry, derive_music_names_for_path,
+    load_music_overrides_best_effort, resolve_metadata_storage_path, root_covers_path, Actor, DeezerCache,
+    EpisodeMetadata, MediaMetadata, MetadataAsyncIter, MetadataCacheEntry, MusicScanDir, TechnicalMetadata,
+    VideoClipMetadata,
 };
 
 fn thumbnail_url(entry: &MetadataCacheEntry, api_base_path: &str) -> Option<String> {
@@ -320,15 +321,33 @@ pub fn tv_filtered_collection(
     entries: &[TvCatalogEntry],
     filter: Option<&str>,
 ) -> Result<Vec<Arc<TvCandidate>>, String> {
+    tv_filtered_collection_with_templates(entries, filter, None)
+}
+
+pub fn tv_filtered_collection_with_templates(
+    entries: &[TvCatalogEntry],
+    filter: Option<&str>,
+    templates: Option<&[shared::model::PatternTemplate]>,
+) -> Result<Vec<Arc<TvCandidate>>, String> {
     let Some(text) = filter else {
         return Ok(entries.iter().map(|entry| Arc::clone(&entry.candidate)).collect());
     };
-    let filter = get_filter(text, None).map_err(|err| err.to_string())?;
-    Ok(entries
+    let filter = get_filter(text, templates).map_err(|err| err.to_string())?;
+    Ok(tv_filtered_collection_by_filter(entries, Some(&filter)))
+}
+
+pub fn tv_filtered_collection_by_filter(
+    entries: &[TvCatalogEntry],
+    filter: Option<&shared::foundation::Filter>,
+) -> Vec<Arc<TvCandidate>> {
+    let Some(filter) = filter else {
+        return entries.iter().map(|entry| Arc::clone(&entry.candidate)).collect();
+    };
+    entries
         .iter()
         .filter(|entry| filter.filter(&ValueProvider { pli: &entry.item, match_as_ascii: false }))
         .map(|entry| Arc::clone(&entry.candidate))
-        .collect())
+        .collect()
 }
 
 /// Filtered tv collections shared by identical filter texts. A guide
@@ -353,11 +372,25 @@ impl TvFilterCache {
         entries: &[TvCatalogEntry],
         filter: Option<&str>,
     ) -> Result<SharedTvCollection, String> {
+        self.collection_with_compiled(entries, filter, None)
+    }
+
+    /// Resolves `filter` using a pre-compiled `compiled` filter when
+    /// available, sharing the result across repeated filter texts.
+    pub fn collection_with_compiled(
+        &mut self,
+        entries: &[TvCatalogEntry],
+        filter: Option<&str>,
+        compiled: Option<&shared::foundation::Filter>,
+    ) -> Result<SharedTvCollection, String> {
         let key = filter.map(str::to_string);
         if let Some(cached) = self.resolved.get(&key) {
             return cached.clone();
         }
-        let resolved = tv_filtered_collection(entries, filter).map(Arc::from);
+        let resolved = match compiled {
+            Some(compiled) => Ok(Arc::from(tv_filtered_collection_by_filter(entries, Some(compiled)))),
+            None => tv_filtered_collection(entries, filter).map(Arc::from),
+        };
         let stored = resolved.clone();
         self.resolved.insert(key, stored);
         resolved
@@ -699,28 +732,30 @@ async fn download_catalog_playlist(
     // Stored folder resolutions refine the names music items
     // carry in their group and description. Tags win inside the
     // overlay; other kinds never read the Deezer cache.
-    let (folder_decisions, overlay_dirs) = if kind == CatalogKind::Music {
+    let (folder_decisions, overlay_dirs, overlay_tuples) = if kind == CatalogKind::Music {
         let deezer_dir =
             resolve_metadata_storage_path(config.metadata_update.as_ref(), &config.storage_dir).join("deezer");
         let decisions = DeezerCache::load(&deezer_dir).await.folders;
-        let dirs = roots
+        let dirs: Vec<MusicScanDir> = roots
             .iter()
             .map(|root| MusicScanDir {
                 path: root.path.to_string_lossy().into_owned(),
                 name: String::new(),
                 content_type: LibraryContentType::Music,
                 recursive: root.recursive,
-                has_name_pattern: root.has_name_pattern,
+                name_pattern: root.name_pattern.clone(),
             })
             .collect();
-        (decisions, dirs)
+        let tuples: Vec<(PathBuf, bool, String)> =
+            dirs.iter().map(|dir| (PathBuf::from(&dir.path), dir.recursive, dir.name_pattern.clone())).collect();
+        (decisions, dirs, tuples)
     } else {
-        (std::collections::BTreeMap::new(), Vec::new())
+        (std::collections::BTreeMap::new(), Vec::new(), Vec::new())
     };
     // Admin metadata overrides win over tags and folder resolutions,
     // so target filters already see the edited values.
     let overrides = if kind == CatalogKind::Music {
-        MusicOverrideStore::new(storage_root).load_best_effort().await
+        load_music_overrides_best_effort(&storage_root).await
     } else {
         std::collections::BTreeMap::new()
     };
@@ -762,7 +797,10 @@ async fn download_catalog_playlist(
             },
             CatalogKind::Music => {
                 let resolved = apply_resolutions_to_entry(&entry, &overlay_dirs, &folder_decisions);
-                let resolved = apply_override_to_entry(&resolved, overrides.get(&resolved.file_path));
+                let track_override = overrides.get(&resolved.file_path);
+                let derived = track_override
+                    .map(|_| derive_music_names_for_path(Path::new(&resolved.file_path), &overlay_tuples));
+                let resolved = apply_override_to_entry_with_derived(&resolved, track_override, derived.as_ref());
                 if let Some(item) = build_music_playlist_item(
                     &resolved,
                     &input.name,
@@ -903,7 +941,7 @@ fn filter_series_to_roots(entry: &mut MetadataCacheEntry, roots: &[DirectoryRoot
 struct DirectoryRoot {
     path: PathBuf,
     recursive: bool,
-    has_name_pattern: bool,
+    name_pattern: String,
 }
 
 fn root_reaches_path(root: &DirectoryRoot, path: &Path) -> bool { root_covers_path(&root.path, root.recursive, path) }
@@ -934,7 +972,7 @@ fn directory_roots(library_config: &LibraryConfig, input: &ConfigInput) -> Vec<D
         .map(|dir| DirectoryRoot {
             path: PathBuf::from(&dir.path),
             recursive: dir.recursive,
-            has_name_pattern: !dir.name_pattern.trim().is_empty(),
+            name_pattern: dir.name_pattern.clone(),
         })
         .collect()
 }
@@ -1910,7 +1948,7 @@ mod tests {
             name: String::new(),
             content_type: LibraryContentType::Music,
             recursive: true,
-            has_name_pattern: false,
+            name_pattern: String::new(),
         }];
         let resolved = apply_folder_resolutions(&[entry], &dirs, &folders);
         let item =

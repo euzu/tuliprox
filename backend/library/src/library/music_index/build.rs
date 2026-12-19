@@ -3,8 +3,8 @@ use super::{
     MusicGenre, MusicIndex, MusicReplayGain, MusicScanDir, MusicTrack,
 };
 use crate::library::{
-    apply_folder_decision, apply_override_to_metadata, DeezerArtwork, MediaMetadata, MetadataCacheEntry, MusicMetadata,
-    TrackMetadataOverride, UNKNOWN_ALBUM, UNKNOWN_ARTIST,
+    apply_folder_decision, apply_override_to_metadata_with_derived, derive_music_names_for_path, DeezerArtwork,
+    MediaMetadata, MetadataCacheEntry, MusicMetadata, TrackMetadataOverride, UNKNOWN_ALBUM, UNKNOWN_ARTIST,
 };
 use shared::model::LibraryContentType;
 use std::{
@@ -142,6 +142,7 @@ struct Root {
     name: String,
     recursive: bool,
     has_name_pattern: bool,
+    name_pattern: String,
 }
 
 fn normalize_root(path: &str) -> PathBuf {
@@ -296,12 +297,15 @@ pub(super) fn build_index(
             path: normalize_root(&dir.path),
             name: dir.name.clone(),
             recursive: dir.recursive,
-            has_name_pattern: dir.has_name_pattern,
+            has_name_pattern: dir.has_name_pattern(),
+            name_pattern: dir.name_pattern.clone(),
         })
         .collect();
     let root_of: Vec<Option<usize>> = sorted.iter().map(|(_, entry)| assign_root(&roots, &entry.file_path)).collect();
     let (folders, folder_id_of_root) = build_folders(&roots, &root_of);
 
+    let root_tuples: Vec<(PathBuf, bool, String)> =
+        roots.iter().map(|root| (root.path.clone(), root.recursive, root.name_pattern.clone())).collect();
     let mut builders = Builders::new();
     let mut tracks: Vec<MusicTrack> = Vec::with_capacity(sorted.len());
     for (position, (metadata, entry)) in sorted.iter().enumerate() {
@@ -331,7 +335,8 @@ pub(super) fn build_index(
         let overridden_metadata;
         let effective = if let Some(override_) = track_override {
             let mut refined = owned_metadata.unwrap_or_else(|| (*metadata).clone());
-            apply_override_to_metadata(&mut refined, override_);
+            let derived = derive_music_names_for_path(Path::new(&entry.file_path), &root_tuples);
+            apply_override_to_metadata_with_derived(&mut refined, override_, Some(&derived));
             overridden_metadata = refined;
             &overridden_metadata
         } else {

@@ -31,9 +31,14 @@ pub struct MusicScanDir {
     pub name: String,
     pub content_type: LibraryContentType,
     pub recursive: bool,
-    /// True when the scan directory sets a `name_pattern`. Folder
-    /// resolution never overrides pattern-derived names.
-    pub has_name_pattern: bool,
+    /// The scan directory `name_pattern`, empty when unset.
+    /// Folder resolution never overrides pattern-derived names.
+    pub name_pattern: String,
+}
+
+impl MusicScanDir {
+    /// True when the scan directory sets a `name_pattern`.
+    pub fn has_name_pattern(&self) -> bool { !self.name_pattern.trim().is_empty() }
 }
 
 /// Cover art source for a track, album or artist.

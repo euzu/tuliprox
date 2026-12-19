@@ -13,6 +13,16 @@ use tokio::sync::broadcast::error::RecvError;
 use tokio_util::sync::CancellationToken;
 
 impl AppState {
+    /// The music override store for the resolved metadata storage
+    /// path, sharing this state's mutation lock.
+    pub(crate) fn music_override_store(&self) -> MusicOverrideStore {
+        let config = self.app_config.config.load_full();
+        MusicOverrideStore::new(
+            resolve_metadata_storage_path(config.metadata_update.as_ref(), &config.storage_dir),
+            Arc::clone(&self.music_override_lock),
+        )
+    }
+
     /// Starts a catalog reload and index rebuild in the background.
     /// The holder coalesces overlapping triggers into one follow-up run.
     pub(crate) fn spawn_music_index_rebuild(self: &Arc<Self>) {
@@ -58,7 +68,7 @@ impl AppState {
                         name: dir.name.clone(),
                         content_type: dir.content_type,
                         recursive: dir.recursive,
-                        has_name_pattern: !dir.name_pattern.trim().is_empty(),
+                        name_pattern: dir.name_pattern.clone(),
                     })
                     .collect()
             });
@@ -90,7 +100,7 @@ impl AppState {
         // Admin overrides apply before grouping and filtering. A
         // scan-driven rebuild also prunes overrides of removed
         // files that stayed missing for 30 days.
-        let overrides_store = MusicOverrideStore::new(storage_path.clone());
+        let overrides_store = self.music_override_store();
         let live_paths: std::collections::HashSet<String> =
             entries.iter().map(|entry| entry.file_path.clone()).collect();
         let now_ms = std::time::SystemTime::now()
@@ -177,7 +187,7 @@ impl AppState {
                         name: dir.name.clone(),
                         content_type: dir.content_type,
                         recursive: dir.recursive,
-                        has_name_pattern: !dir.name_pattern.trim().is_empty(),
+                        name_pattern: dir.name_pattern.clone(),
                     })
                     .collect()
             });
@@ -760,5 +770,36 @@ mod tests {
         assert!(!reloaded.entries.contains_key(&stale_hit_key), "stale hit must be pruned");
         assert!(!deezer_dir.join("stale.jpg").exists(), "stale image must be removed");
         assert!(!deezer_dir.join("orphan.jpg").exists(), "orphan image must be removed");
+    }
+
+    #[tokio::test]
+    async fn override_stores_from_one_state_share_the_mutation_lock() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let config = tuliprox_core::model::Config {
+            storage_dir: dir.path().join("storage").to_string_lossy().into_owned(),
+            backup_dir: Some(dir.path().join("backup").to_string_lossy().into_owned()),
+            ..tuliprox_core::model::Config::default()
+        };
+        let state = crate::api::model::create_test_app_state(config);
+        let first = state.music_override_store();
+        let second = state.music_override_store();
+        let title_patch = tuliprox_library::library::TrackMetadataPatch {
+            title: Some(Some("First Title".to_string())),
+            ..Default::default()
+        };
+        let genre_patch = tuliprox_library::library::TrackMetadataPatch {
+            genres: Some(Some(vec!["Jazz".to_string()])),
+            ..Default::default()
+        };
+        let (one, two) = tokio::join!(
+            first.apply("/music/one.mp3", &title_patch, 1000),
+            second.apply("/music/two.mp3", &genre_patch, 2000)
+        );
+        one.expect("first apply");
+        two.expect("second apply");
+        let loaded = first.load().await.expect("load overrides");
+        assert_eq!(loaded.len(), 2, "concurrent updates from two handles lose no update");
+        assert_eq!(loaded["/music/one.mp3"].title.as_deref(), Some("First Title"));
+        assert_eq!(loaded["/music/two.mp3"].genres, Some(vec!["Jazz".to_string()]));
     }
 }

@@ -83,6 +83,8 @@ pub struct AppState {
     pub metadata_manager: Arc<MetadataUpdateManager>,
     /// The published music index for the Subsonic API, empty while disabled.
     pub music_index: Arc<tuliprox_library::library::MusicIndexHolder>,
+    /// Serializes every music override mutation of this server.
+    pub music_override_lock: Arc<tokio::sync::Mutex<()>>,
     /// Per-target music catalogs written by target runs, read lazily.
     pub music_target_catalogs: Arc<MusicTargetCatalogs>,
     /// Cached per-target music views derived from catalog and index.

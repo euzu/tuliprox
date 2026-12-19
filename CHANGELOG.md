@@ -2,423 +2,147 @@
 
 ## Unreleased
 
-- **Hidden overlay, TV admission, and music header fixes.** A hidden-item resolve that hits a read error or a
-  missing input stream is now served once but never cached, and an override edit that lands while a resolve
-  waits or scans is resolved under its own fingerprint instead of pinning a torn snapshot. A provisional TV
-  grace session now shortcuts only requests for its own input and virtual id, a cancelled TV entry request
-  also releases a viewer session created during its activation, and the music admin permission rejections
-  (401/403) carry `Cache-Control: private, no-store` like the JSON answers behind them.
+- **24/7 TV channels with HLS and MPEG-TS delivery.** A new `tv_channel` input defines channels in
+  `source.yml`: name, optional number (1 to 99999) and logo, IANA `time_zone`, and an ordered schedule
+  over the scanned video library with filter collections, walk order (`chronological`, `season_episode`,
+  `shuffled`, or `random`), block mode (`one`, `multiple`, `duration` in minutes, or `flood`), and
+  dynamic or fixed `HH:MM` starts. Gaps fill from a filler collection or the built-in error slate, and
+  every channel carries a generated guide from its playout. `.m3u8` requests serve HLS with sealed
+  segment URLs from one shared encoder per channel; `.ts` requests (including HDHomeRun tunes) serve a
+  continuous MPEG-TS stream from one copy remuxer per channel, so HLS and TS viewers share the same
+  encode. Concurrent encoders share the library `max_channel_transcodes` limit (default 2); a saturated
+  cold start answers 503 with `Retry-After`, and each viewer counts once against `max_connections`.
+  `HEAD` requests never start the encoder or touch the viewer session. Hardware acceleration
+  (`vaapi`, `qsv`, `nvenc`, `videotoolbox`) is selectable per channel and falls back to software
+  `libx264` when it fails to start. Xtream timeshift requests for TV channels and radio stations answer
+  unavailable instead of streaming the live channel. See [TV Channels](docs/src/configuration/tv-channels.md).
 
-- **TV channel handoff and playout state fixes.** A cancelled watch or admin restart no longer releases the
-  runtime handoff gate while the detached stop of the replaced pipeline still runs in the shared channel
-  directory, and a restart whose detached handoff panics now answers unavailable instead of success. A watch
-  that fetched its catalog before a restart no longer overwrites the shared video facts, schedule facts, or
-  pending schedule edit of the newer build, a TS stream closing no longer evicts a live HLS viewer on the same
-  session token when the HLS join landed between the TS join and its holder registration, and a playout save
-  racing a replacement no longer marks the replaced playout saved when the file still holds the older snapshot.
+- **TV channels in the Web UI.** The source editor gains `TV Channel` input blocks with a channel dialog
+  (output profile and hardware acceleration, drag-reorderable schedule blocks with live filter match
+  counts, filler settings), and a **TV Channels** admin view shows live runtime states, viewer counts,
+  now-playing progress, a signed HLS and MPEG-TS preview, restart and inline edit actions, and a paged
+  guide preview. Schedule edits apply at the next item boundary. The dashboard credits dialog credits
+  ErsatzTV (zlib license) and shows its logo. See [TV Channels - Web UI](docs/src/configuration/tv-channels.md#web-ui).
 
-- **Radio station reload and boundary fixes.** An order-only station reload while the pipeline plays no longer
-  refuses new listeners until the next track boundary, a boundary rebuild whose refreshed collection holds only
-  zero-duration tracks now releases the published track maps instead of keeping them for the process lifetime,
-  and the fresh pipeline starts at the playout current track when the refresh fetch outlasted the boundary
-  track. A listener guard dropped outside a Tokio runtime now still unsubscribes through the handle captured
-  at listen time, so the idle stop still fires.
+- **Internet radio stations play the music library as live streams.** A new `music_radio` input defines
+  stations in `source.yml`, each with a name, optional logo and filter over the scanned music catalog,
+  walk order (`sequential`, `shuffle`, or `random`), format (`mp3` or `aac`), bitrate (default 192
+  kbit/s), and idle behavior (`on_demand`, `pause_on_idle`, or `keep_running`). Every station appears
+  as a live channel in M3U, Xtream Codes, and HDHomeRun outputs and plays continuously: listeners who
+  join late hear the current track, with ICY metadata for clients that send `Icy-MetaData: 1`. The
+  Subsonic `getInternetRadioStations` endpoint and `GET /api/v1/me/music/radio` list the stations of the
+  caller's target (both lists need a `subsonic` output on the target), and station encoders share the
+  library `max_radio_transcodes` limit (default 4) plus the usual per-user connection limits. `HEAD`
+  probes answer with headers only and never start a station or take a slot. Format and bitrate changes
+  apply at the next track boundary; a format change ends existing listener responses there because
+  their content type changes. The music Web UI shows a Radio shelf on Home and a Radio page; playing a
+  station uses a live player mode with a Live badge and a now-playing title that refreshes every
+  15 seconds. See [Radio Stations](docs/src/configuration/radio.md).
 
-- **TV HLS stalled-chunk and restart fencing fixes.** A TV chunk whose encoder stalls after producing some
-  segments now plays the slate for the uncovered remainder of its span instead of leaving a hole in the media
-  timeline, and a channel restart no longer reuses the channel directory while the previous encoder worker is
-  still running past its stop timeout: the worker is aborted and the restart fails so the supervisor retries it.
-
-- **Music cover upload and metadata endpoint fixes.** A bulk custom cover upload now stores one shared file for
-  every track instead of one copy per track, and a failed cover write leaves no orphaned files behind. Cover
-  uploads past the request body limit answer `413 cover_too_large` on the single-track route too, and an id
-  field past 5000 ids answers `400 too_many_ids` while it is parsed. Track metadata reads stream the catalog
-  instead of loading it whole per request, the `/me/music`, `/admin/music` and `/music/admin` JSON answers carry
-  `Cache-Control: private, no-store`, minted media URLs follow the API segment the request actually used, and a
-  Deezer artwork trigger that arrives during a running job schedules one follow-up run.
-
-- **Session grace, reload stop, and shutdown bound fixes.** A grace timeout now counts the connection
-  kind its capacity decision grants (normal when a normal slot is free, otherwise the soft slot) instead
-  of the kind stored at admission, and decides under the user's currently stored limits, so held TV
-  viewers can no longer activate past the normal-plus-soft total and a stale grace timer cannot rewrite
-  a live user's limits. Removing many radio stations or TV channels in one reload now stops them
-  concurrently instead of one full stop timeout after another, the playlist endpoint answers invalid
-  arguments for a Subsonic target that no music input feeds instead of an empty list, and shutdown
-  bounds the radio and TV stops at 30 seconds each so a stuck handoff cannot block exit.
-
-- **TV stream admission and Xtream timeshift fixes.** A TV viewer admitted over the connection limit
-  now keeps the grace mode the admission granted: an instant grace viewer stays provisionally counted
-  until the original window closes instead of every playlist poll re-arming it past the limit, and a
-  held viewer keeps serving playlist polls mid-window instead of resolving as exhausted. A viewer who
-  disconnects while the channel starts releases the counted session at once instead of holding the slot
-  until the idle timeout, and the release never ends a reconnected session under the same token. Xtream
-  timeshift requests for TV channels and radio stations now answer unavailable instead of streaming the
-  live channel, WebUI and recording TV sessions no longer share one session token, and TV segment and
-  unavailable answers carry `Cache-Control: private, no-store`.
-
-- **TV channel schedule edit and restart fixes.** A schedule edit now survives a cancelled or superseded
-  playout build, a restart landing during a reload, and a boundary task from a retired pipeline, so filter,
-  filler, and storage-directory changes apply at the next build instead of being lost or applied from stale
-  facts. Restarting a channel fences playout builds still running on the older catalog, a disconnected
-  restart request no longer leaves the old encoder running beside the new pipeline, fresh runtimes inherit
-  viewers still joining the old one, an expired TS viewer's session no longer ends a later HLS viewer on the
-  same token, and a stopped channel's playout file is no longer recreated by a save still in flight. Repeated
-  playlist polls reuse the cached catalog video map instead of rebuilding it per channel.
-
-- **Radio station boundary and idle fixes.** A filter change now takes effect at the next item boundary on a
-  track from the new collection instead of continuing on the previous filter, a second config reload during
-  that boundary rebuild retries with the latest config, and a listener joining while a rebuild is pending
-  joins the playing pipeline instead of failing or switching its tracks mid-item. Idle stations release their
-  track maps and expire the shared catalog, station filtering no longer pins catalog strings in the global
-  interner, and the radio pre-listen connection check honors disabled access control and soft-connection-only
-  limits.
-
-- **TV playout extension and encoder robustness fixes.** Extending a TV playout now finishes a `Multiple` or
-  `Duration` block that a horizon cut left unfinished instead of jumping to the next block, shuffled and
-  random draws no longer give up on playable items behind zero-duration entries, and the playout fingerprint
-  now covers candidate group and order key so retitled or renumbered items rebuild instead of resuming stale.
-  A rebuilt playout no longer resumes an edited schedule as if it were the old flood block. A second channel
-  start now stops and reaps the previous encoder worker before reusing the channel directory, a file chunk
-  that produces no segments plays the slate for its span and exits when the slate fails too (releasing the
-  transcode permit), a fontless slate no longer disables hardware encoding for the whole channel, a chunk that
-  stalls after its first segment is reaped, and a boundary restart joins the slot that just started when it is
-  nearer than the next repeat of the same candidate. Channel directories percent-encode dots, the TS remuxer
-  no longer publishes its fan-out before the ffmpeg process starts, and its feeder re-checks the origin
-  generation after opening a segment so a restarted timeline never feeds the old remuxer.
-
-- **Music, TV guide, and Explorer frontend fixes.** Pausing and resuming a live radio station now keeps
-  the station loaded instead of falling back to the track queue, pressing Play after an exhausted radio
-  stream fetches a fresh stream URL and resumes instead of doing nothing, and radio now-playing polls
-  fence concurrent requests. The TV channel guide refetches on every sources change, restart, edit save,
-  Guide menu click, and manual refresh, clears its loading flag when the selected channel disappears
-  mid-fetch, derives DST offsets per item timestamp, and closes with an error toast if a channel vanishes
-  before edit-save. Explorer target views honor a target unhide over an input hide, a failed bulk undo
-  capture clears the previous undo snapshot instead of reverting the next save, read-only players no longer
-  accumulate unsent queue edits, and bulk tools report partial input-scope saves, preserve remaining undo
-  patches on partial undo failure, reuse captured file revisions, derive provenance from override files
-  before batching item queries, clear Shift state on window blur, and abort hidden-item updates on read
-  errors. Track metadata editing preserves unsaved text edits across cover refreshes and fails bulk load
-  if any track fails, the EPG match dialog shows the generic loading label, and the cover dialogs
-  distinguish choosing a file from uploading it and show the chosen filename. Library config enforces at
-  least 1 radio transcode, clearing or mistyping radio/TV bitrates, schedule counts, or channel numbers
-  fails validation on submit while generic config number fields keep their previous value on conversion
-  error, and source-editor cloning preserves selected outputs and localizes auto-unlink toasts.
-
-- **TV playout, Deezer image, and override grouping fixes.** A saved TV playout now carries a fingerprint
-  of its schedule specs, resolved collections, filler, and time zone, and resumes only while that
-  fingerprint still matches; an edited filter, fixed start, mode, time zone, or catalog entry rebuilds
-  the queued items behind the one on air instead of playing up to a full horizon of stale entries with
-  raw file paths in the guide. Deezer image downloads validate every redirect hop before following it
-  on a dedicated no-redirect client, so a redirect to a refused host never receives a request. Overriding
-  the album artist (or the artist while no album artist is set) clears the stored MusicBrainz album ids,
-  so the track leaves the previous artist's album instead of merging into it. Testkit TV listens now
-  accept rewritten `/hls/...` segment URIs and reject `/cvs/hls/` error tails and endlist manifests.
-
-- **HEAD probes and TV grace resolution fixes.** A `HEAD` request on a radio live route now answers
-  from the station registry before any admission runs, so a probe can no longer evict a live
-  connection, consume grace, or be suppressed as a reentry. A `HEAD` on a TV entry or sealed token
-  now validates the channel, viewer session, and segment name first and answers `403`/`404` instead
-  of `200` when they are missing or invalid, without touching the session. A TV grace window that
-  closes resolves its viewer session atomically under the session write lock, fenced on the session
-  identity captured when the window opened, and counts free soft-connection slots, so a stale timer
-  cannot expire a reconnected viewer and concurrent grace viewers cannot exceed the limit. Explorer
-  playlist listings no longer retain one key per matched record during a full scan, and unhiding
-  the last hidden item evicts its stale overlay cache entry.
-
-- **Radio and TV app-state handoff fixes.** A TV schedule edit now rebuilds from the current channel
-  facts at the item boundary instead of the previous schedule, and a playout build that snapshotted
-  an older config can no longer overwrite a newer one. A connected TV viewer whose pipeline died
-  restarts it only after an in-flight boundary handoff finished, a cancelled TS subscribe no longer
-  drops another viewer's remuxer subscription, and a TS stream without a bound session identity
-  ends instead of keeping its session alive or terminating a newer session on drop. Disabling a
-  `tv_channel` input now removes its channels like disabling a radio input does. On radio, a
-  listener leaving during a boundary handoff leaves the fresh runtime too, a config reload landing
-  mid-handoff keeps connected listeners playing, an edited filter that matches no track ends the
-  listeners instead of playing the previous filter's tracks, and stopping a station or channel
-  waits for an in-flight handoff so no encoder outlives the stop. Catalog scans that finish after
-  an invalidation rescan instead of repopulating the cache with stale results.
-
-- **Scheduled channel supervision and playout fixes.** A TV or radio pipeline whose worker ends just
-  before its handle is installed no longer wedges the channel on the dead session: the supervisor
-  re-checks under the install lock and backs off, and the TV HLS worker marks itself done before it
-  reports the failure. A late shutdown of an older TV encoder session no longer resets the shared
-  origin or deletes the channel directory of the session that replaced it, and cancelling a session
-  shutdown still aborts its tasks through the handle drop. The radio feeder stays able to pick up
-  tracks after an empty playout lookup instead of streaming silence forever next to a populated
-  schedule, TV encoder chunks write their temporary playlist with the plain file name so relative
-  storage dirs no longer double-prefix the path, trailing padding of a fixed-duration TV block
-  resumes at the next block instead of re-entering the finished one, the TS remux feeder ends on an
-  origin generation change even when the new timeline already ran past its cursor, a TV boundary
-  restart at offset zero joins the upcoming slot of a repeated candidate, and restoring a random
-  TV or radio enumerator with a saved last pick jumps the stream in O(1) instead of replaying draws.
-
-- **Testkit and TV docs review fixes.** The TV channel documentation now names a valid scan directory
-  `content_type` (`auto` instead of the rejected `video`). Testkit TV listens accept a playlist by its
-  segment URIs instead of one exact segment duration, radio listens reject the error video on the accepted
-  path, TV TS reader tasks stop at scenario teardown, remux counting only counts the system under test's
-  processes, encoder and remux count steps must set `equals` or `max` and satisfy every set bound, the
-  ffprobe segment probe uses a unique temp file that is always removed, and a scenario cannot set both
-  the `radio:` and `tv:` fixture blocks.
-
-- **Frontend review fixes for the music player, playlist Explorer, and TV channel views.** The read-only
-  admin music preview no longer runs queue sync or position saves against the target queue, a live radio
-  stream whose recovery is spent now stops instead of showing as playing, and the player poll timer clears
-  on unmount. EPG match proposals are matched to items by input, kind, and id and never survive a reopened
-  dialog, bulk undo is captured only for saves that succeeded (a failed override read skips undo), hidden
-  and patched items are keyed by input, kind, and id across both override layers, and undo plus
-  select-group stay reachable with an empty selection. Select-all in track tables flips a whole page in
-  one update, the metadata editor needs the library read and write permissions and shows a load failure
-  with a close button instead of hanging, its cover preview follows the loaded metadata, and cover uploads
-  use a button-triggered file chooser. Radio and TV numeric fields accept intermediate typing again, TV
-  status and guide fetches drop stale replies, popup actions follow the channel id across polls, channel
-  edits cannot double-save and refresh the guide, an empty filler filter previews zero matches, deleting
-  several editor blocks warns only about surviving targets, duplicate Subsonic outputs warn on the output
-  blocks, and the TV preview falls back to copyable URLs where the browser cannot play HLS natively.
-
-- **Review fixes for the music library, TV guides, and playlist Explorer.** Deezer folder resolution no
-  longer resolves a folder as an album from the base score alone: album track lists must contain a sampled
-  track, a failed album track lookup writes no decision, half-sample artist matches stay unresolved, and
-  loose singles under the placeholder album are looked up per track. Deezer JSON and image downloads now
-  run under one total deadline with bounded bodies, image redirects must land on an accepted host, and
-  downloaded artwork is stored atomically. Editing a track title, artist, or album through an override now
-  drops the stale MusicBrainz ids and sort tags of that field, changing a scan directory `name_pattern`
-  re-derives its music files on the next scan, album and artist covers follow the custom, thumbnail,
-  folder, Deezer precedence across all tracks, a pattern without a track token no longer inherits the file
-  stem's leading number as the track number, and adjacent pattern tokens without a literal between them
-  fail config load. TV EPG guide rebuilds resume a playout that still covers now instead of skipping its
-  queued episodes, and the guide file is written atomically. Target Explorer listings no longer list a
-  newly hidden item twice, hidden lookups only scan the requested cluster and stop pinning stale cache
-  entries, EPG proposal batches are capped and matched off the async workers, and bulk rewrite verification
-  keys processed items by their own input and rejects patches without a verifiable current value. Shutdown
-  now cancels the background services from the signal task (exactly once, shared with the main task), and
-  a session release or termination for a missing user or session still drops its pending member binding.
-
-- **Music radio URLs and custom cover cleanup.** Internet radio stations of a user with a music-only
-  (`subsonic_password`) password now stream through the signed `/rest/stream` route instead of an Xtream or
-  M3U URL that carried the cleartext IPTV password, and direct Xtream radio URLs no longer carry the web UI
-  path prefix and percent-encode the credentials. Replacing a custom cover with the other image type and
-  clearing covers in bulk now delete the superseded cover files instead of leaving them behind, a concurrent
-  cover upload and deletion can no longer strand a cover reference without its file, and token-authenticated
-  radio responses carry `Referrer-Policy: no-referrer` with a private cache policy like the other media
-  routes. A non-music catalog entry can no longer receive a metadata override through the music metadata
-  routes, and disabling music on a target releases its cached catalog and view.
-
-- **TV viewer admission and restart fixes.** A TV viewer admitted over the user connection limit under the grace
-  period now stays provisional until the grace window closes and is then activated only while a slot is free, so
-  extra TV devices can no longer exceed `max_connections`. A connected TV viewer whose encoder crashed recovers on
-  the next playlist poll instead of looping on stale segments, and an admin restart of a failed channel with viewers
-  starts the replacement encoder. `HEAD` requests on TV and HLS token routes answer with headers only and no longer
-  start encoders or take viewer slots. Sealed HLS segment tokens are refused on inputs other than the provider
-  their session was admitted for, and a TS stream ends when its user session is evicted, kicked, or replaced; a
-  reconnected session under the same token is no longer terminated by the old stream's disconnect. Restarting the
-  server resumes the persisted TV playout items after the current one instead of skipping ahead, a schedule edit
-  applies at the next item boundary even without a new watch, and removing a TV channel also deletes its persisted
-  playout. A radio listener waiting on a boundary handoff gives up after 15 seconds instead of waiting for a
-  cancelled handoff that never finishes.
-
-- **TV channel encoder, remuxer, and schedule fixes.** A channel whose name contains a percent sequence that
-  looks like a width specifier (for example a space before a "d") again produces segments instead of failing
-  every segment open. NVENC channels decode to software frames like the other hardware paths instead of
-  failing the download filter, and slate spans no longer seek into the generated pattern. A restarting
-  encoder no longer races its own shutdown: starts and stops are serialized, late segments from a replaced
-  encoder run cannot enter the new timeline or rewrite its playlist, and a late failure report from an
-  older run cannot stop the healthy run that replaced it (the same fence the radio pipelines already had).
-  The TS remuxer ends and restarts cleanly when the encoder timeline resets, starts near the live edge on a
-  warm channel, and no longer leaves viewers hanging when its reader task is aborted. Schedule extension
-  and rebuilds resume fixed blocks, floods, and padding toward a fixed start at the right block instead of
-  padding a day of slate or skipping prime time, and very large `Multiple` and `Duration` blocks stop at
-  the playout horizon. Guide text strips characters the XMLTV format forbids.
-
-- **Radio station isolation, handoff, and reload fixes.** A station item only lists and streams when its own
-  source input is an enabled `music_radio` input of the target and names a configured station, so a forged
-  `radio://` URL in any other input can no longer reach a station of another input; M3U station items now
-  resolve through their own input like Xtream items. At a reload boundary the old encoder now stops (and
-  frees its transcode permit) before the new one starts or admits listeners, and listeners joining during
-  the handoff wait for the replacement instead of racing it. A listener that was still starting when its
-  pipeline got replaced now ends cleanly instead of hanging. Reloads and shutdown are serialized, stale
-  catalog scans and stale track resolutions can no longer overwrite fresher state, and the transcode limit
-  resizes in place so shrinking it never admits extra encoders (the same resize applies to TV channels).
-  Changing a station `order` rebuilds its schedule in the new order, changing its `filter` re-resolves its
-  tracks at the next boundary, and removing a station deletes its saved playout. `HEAD` on the M3U and
-  Xtream live routes answers from station headers without starting an encoder or taking a user slot (the
-  same holds for TV channel live routes), a user whose last connection slot was taken meanwhile is refused
-  before any station encoder starts, and authenticated station and TV stream responses now carry
-  `Cache-Control: private, no-cache`. Disabling a `music_radio` input unregisters its stations from every
-  list and stream. Now-playing polls and stopped stations no longer retain per-station track copies in
-  memory. Station names that differ only by case are rejected, since their playout files would collide on
-  Windows.
-
-- **Radio channel supervisor and playout fixes.** An encoder restart at an item boundary no longer stays running
-  without listeners when the last listener left during the restart, and a late failure report from an ended encoder
-  session can no longer stop the healthy session that replaced it or mark an idle channel as failed. An encoder that
-  exits before its handle is installed is rejected instead of installed as a dead channel. A joining listener no
-  longer overwrites the position a paused channel resumes from. Track metadata edits (title, track number, group,
-  season, episode) now re-sort chronological and season-episode playouts without a restart, and restoring a
-  shuffled or random playout at a very large position no longer replays an unbounded number of draws. Playout
-  extension no longer stops early on collections with many zero-duration tracks. The audio feeder resumes the
-  playout after a missing start item instead of streaming silence, picks the right slot when a track repeats across
-  a restart, and no longer spawns a decoder for zero-length remainders. Track files with non-UTF-8 names now open,
-  and an empty track title clears the previous ICY `StreamTitle` on clients instead of leaving it stale. A
-  transcode limit of zero now fails immediately instead of after the acquire timeout.
-
-- **TV channel handoff, shutdown, and schedule fixes.** An item boundary or a channel restart now moves every
-  connected viewer to the new encoder, so one viewer leaving no longer stops the channel for the others, and a viewer
-  that joins during the handoff lands on the new encoder. A viewer joining a channel that is still starting shares that
-  start instead of getting a 503 when the transcode limit is reached. A schedule edit now rebuilds the playout on the
-  next watch. Server shutdown stops every TV channel encoder and removes its segment directory, and the Docker image
-  starts the app under `tini` again. A single fixed-start `flood` block fills the day until its next start instead of
-  playing only the slate, and an edited `order` takes effect on the next rebuild. Channel numbers above 99999 are
-  rejected in the config and the editor. Viewers and the TS remuxer wait for new segments without polling. The guide
-  panel keeps the selected channel across status refreshes, and filter previews of several schedule rows no longer
-  overwrite each other.
-
-- **TV channel encoder, playout persistence, 24/7 horizon, and connection accounting fixes.** Fixed FFmpeg hardware
-  filtergraphs (`vaapi` drops `-hwaccel_output_format vaapi` so software scaling/padding works before `hwupload`;
-  `qsv` and `videotoolbox` drop `hwdownload` and `qsv` outputs `nv12`), omitted `-hwaccel` input args on `lavfi` slate
-  chunks, and synthesized `anullsrc` stereo audio when a source file lacks an audio stream. Unified TV EPG and live
-  streamer playouts onto one Windows-safe percent-encoded file path (`channels/tv/<encoded_id>.json`) and changed boot
-  cleanup to remove only channel segment subdirectories while keeping persisted playout JSON files. Switched the TV HLS
-  worker to pull items and extend the playout dynamically across the 48h horizon, wired unexpected worker exits to
-  supervisor failure reporting (releasing `TranscodeLimiter` permits), and allowed segment indices with six or more digits
-  (`seg-1000000.ts` and beyond). Terminated newly created HLS/TS user sessions when TV stream startup fails, and moved TS
-  user admission ahead of `watch_ts` so exhausted users cannot start cold encoders or remuxers.
-
-- **Radio horizon, supervisor boundary, persistence, and Subsonic/M3U visibility fixes.** Extended the running
-  audio pipeline playout dynamically across the 48h horizon instead of stalling on silence, preserved exact
-  listener counts across same-format boundary rebuilds and zero-subscriber format changes (with `start_lock` and
-  post-start `stopped` checks in `ChannelSupervisor::on_item_boundary`), switched radio playout filenames to
-  Windows-safe percent-encoding, pruned old session transitions and gated test-only PID tracking, skipped redundant
-  playout rewrites when unchanged, resolved `subsonic`-only radio targets from configured `music_radio` inputs with
-  playable `/rest/stream` and `/m3u-stream` URLs in `getInternetRadioStations`, and matched pipe-fed radio station
-  encoders in `tuliprox-testkit`.
-
-- **Radio playback, shutdown, ICY, frame parser, encoder recovery, and `HEAD` fixes.** Fixed Web UI live radio
-  playback (`source_generation` tracking and clearing audio `src` on stop), closed station fan-outs and shut down
-  radio stations before connection draining on server shutdown, sent `icy-metaint: 16000` only when the client
-  requests `Icy-MetaData: 1`, prevented out-of-bounds panics on split ID3v2 headers and truncation of partial ADTS
-  headers (plus suppressed ID3 tags on MP3 encoder output), wired unexpected encoder exits to supervisor failure
-  reporting using race-free `watch` stop signals, and handled `HEAD` on `/api/v1/music/radio/{id}` and
-  `/api/v1/admin-music/radio/{id}` without starting encoders or taking user admission slots.
-
-- **TV Channels admin Web UI and ErsatzTV credit.** Added first-class `TV Channel` input blocks and a full
-  channel dialog in the Source Editor (basic settings, output profile/hwaccel, drag-reorderable schedule blocks
-  with live filter match counts via `POST /api/v1/tv-channels/filter/preview`, and filler settings). Added the
-  `TV Channels` admin view showing live runtime states (`idle`, `starting`, `running`, `error`), viewers,
-  now-playing progress, signed stream preview dialog (HLS and MPEG-TS), restart and inline edit actions, and a
-  paged upcoming guide preview timeline (`GET /api/v1/tv-channels/status`,
-  `GET /api/v1/tv-channels/{id}/guide`, `GET /api/v1/tv-channels/{id}/preview-url`,
-  `POST /api/v1/tv-channels/{id}/restart`). Added ErsatzTV (zlib license) credit and logo to the dashboard
-  credits dialog across all 7 Web UI locales. See [TV Channels](docs/src/configuration/tv-channels.md#web-ui).
-
-- **Unified hardware-capable Docker image (`linuxserver/ffmpeg:version-9.0-cli`).** Replaced the separate `scratch`
-  (`mwader/static-ffmpeg:9.1`) and `alpine` runtime images with one unified image (`ghcr.io/euzu/tuliprox:latest`, with
-  `ghcr.io/euzu/tuliprox-alpine` kept as a compatibility alias tag) based on `linuxserver/ffmpeg:version-9.0-cli` so TV
-  channel hardware transcoding (`vaapi`, `qsv`, `nvenc`) works alongside `libx264`. Compressed base image size decreases
-  from 324 MB to 261 MB on `amd64` and from 257 MB to 172 MB on `arm64`. Added Docker GPU passthrough and CPU sizing
-  documentation in [TV Channels](docs/src/configuration/tv-channels.md#hardware-transcoding-in-docker) and
-  [Installation](docs/src/installation.md).
-
-- **Playlist Explorer bulk tools: numbering, rewriting, EPG matching and hiding.** The bulk edit panel gained
-  sequential channel numbering in the current sort order (start, step, skip used numbers, with a preview),
-  regex/prefix/suffix name and title rewrites with before/after preview (re-verified on the server), EPG
-  auto-match proposals from the target smart matcher, and hide/show for a selection via a new `hidden`
-  override field that leaves every output (M3U, Xtream, HDHomeRun, STRM) while staying listed in the Explorer
-  with a badge and a filter toggle. Selection gained shift-click ranges, select-all-in-group, and one-level
-  undo of the last bulk operation. All changes are ordinary per-item overrides (`playlist.write`). Hidden
-  items in the Explorer target listing are resolved with one pass per feeding input and then cached per
-  target and cluster, so paging no longer rescans an input per hidden item; an override or input change
-  invalidates the cache.
+- **Music targets take an explicit `subsonic` output.** A new `subsonic` target output marks the target
+  for the music APIs: Subsonic `/rest`, the Web UI music API, `capabilities.music`, and both radio
+  lists serve a target's music only when the target carries the output next to a `music_library` or
+  `music_radio` input. The catalog is built with the output even without a `subsonic:` block in
+  `config.yml`; the `subsonic.enabled` switch (still `false` by default) gates `/rest` for client apps
+  only, while the Web UI music tab, `/api/v1/me/music/*`, media routes, and radio keep working without
+  it. The config rejects a `subsonic` output without a music input, a second `subsonic` output on one
+  target, and IPTV outputs on targets that read only `music_library` inputs (plugin outputs stay
+  unrestricted; a `music_radio`-only target may carry IPTV outputs next to `subsonic`, because stations
+  are live channels there too), so a music-only target needs no dummy playlist output. Existing music
+  targets need a `subsonic` output added before their music shows again. The admin playlist explorer
+  shows a music target's catalog (read-only music view for music-only targets, Playlist and Music tabs
+  for mixed targets) over the admin music API under `/api/v1/admin/music/{target}/*`, and the source
+  editor offers output blocks by media kind and warns on mismatched outputs.
 
 - **Admins can edit music track metadata.** In the playlist explorer's music view, web users with the
-  `library.write` permission now correct track fields (title, artist, album artist, album, genres, year, track
-  and disc) and upload a custom cover per track or for a whole selection, including renumbering by file name.
-  Edits are stored as overrides inside Tuliprox - the files stay untouched, a rescan keeps them, and they win
-  over tags and derived names everywhere, target filters and station filters included. Reading the edit state
-  needs `library.read`; proxy users and Subsonic credentials cannot write. Overrides of removed files are
+  `library.write` permission correct track fields (title, artist, album artist, album, genres, year,
+  track and disc) and upload a custom cover per track or for a whole selection, including renumbering
+  by file name. A bulk cover upload stores one shared file for every track; oversized uploads answer
+  `413 cover_too_large`, and an id field past 5000 ids answers `400 too_many_ids`. Edits are stored as
+  overrides inside Tuliprox - the files stay untouched, a rescan keeps them, and they win over tags and
+  derived names everywhere, target filters and station filters included. Reading the edit state needs
+  `library.read`; proxy users and Subsonic credentials cannot write. Overrides of removed files are
   pruned after 30 days.
 
-- **Better music names from files, generated covers.** Music tracks without tags now derive artist, album and
-  title from single-folder layouts too: a stem starting with the folder name makes the folder the artist, a
-  `_-_` / ` - ` / en-dash separator splits artist and title, underscores read as spaces, CamelCase folder
-  names split into words for display, and full Unicode names (including Turkish letters) fold correctly for
-  matching. A scan directory can set `name_pattern` (tokens `{artist}`, `{album}`, `{albumartist}`, `{year}`,
-  `{track}`, `{disc}`, `{title}`, `{ignore}`) to replace the heuristics for its files; invalid patterns fail
-  config load with an exact error. Tags always win over every derived value. Albums, artists and tracks
-  without artwork show a generated cover in the Web UI instead of an empty tile.
+- **Music names from files, patterns, and generated covers.** Music tracks without tags derive artist,
+  album, and title from folder and file names, including single-folder layouts: a stem starting with
+  the folder name makes the folder the artist, `_-_` / ` - ` / en-dash separators split artist and
+  title, underscores read as spaces, and CamelCase folder names split into words for display. A scan
+  directory can set `name_pattern` (tokens `{artist}`, `{album}`, `{albumartist}`, `{year}`, `{track}`,
+  `{disc}`, `{title}`, `{ignore}`) to replace the heuristics for its files; invalid patterns fail
+  config load with an exact error. Tags always win over every derived value. Albums, artists, and
+  tracks without artwork show a generated cover in the Web UI instead of an empty tile.
 
-- **Optional Deezer artwork lookup.** With `metadata_update.deezer.enabled: true`, a background job fills
-  missing album and artist images from the public Deezer API after library scans: strict artist and title
-  matching only, rate-limited (default 5 per second, maximum 10), images cached below the metadata cache
-  path, misses retried after `cache_days` (default 30). Downloaded covers serve the Web UI and Subsonic
-  `getCoverArt` and artist info; embedded and folder art always wins. Only artist, title and album strings
-  are sent. The dashboard credits dialog notes the Deezer artwork lookup while it is enabled.
+- **Optional Deezer artwork lookup and folder resolution.** With `metadata_update.deezer.enabled: true`,
+  a background job fills missing album and artist images from the public Deezer API after library
+  scans: strict artist and title matching only, rate-limited (default 5 per second, clamped to 1 to
+  10), images cached below the metadata cache path (at most 2 MiB each), misses retried after
+  `cache_days` (default 30). The same job decides once per folder whether a single folder whose files
+  carry no artist hint is the artist or the album: sampled tracks vote with the same strict matching,
+  a majority folder-as-artist match sets that artist (each track's album comes from its own hit),
+  otherwise an album search can supply the album artist, and below both thresholds nothing changes.
+  Image downloads are fetched only over https from `dzcdn.net` or a subdomain of it; every other URL
+  is refused before any request is sent. Embedded and folder art always wins, decisions are cached per
+  folder and recomputed when the folder's files change or a miss expires, and scan directories with a
+  `name_pattern` are never resolved. Downloaded covers serve the Web UI and Subsonic `getCoverArt` and
+  artist info. Only artist, title, and album strings are sent. The dashboard credits dialog notes the
+  Deezer artwork lookup while it is enabled.
 
-- **Deezer resolves ambiguous single folders.** With `metadata_update.deezer.enabled: true`, the background
-  job now also decides, once per folder, whether a single folder whose files carry no artist hint is the
-  artist or the album: sampled tracks vote with the same strict matching, a majority folder-as-artist match
-  sets that artist (each track's album comes from its own hit), otherwise an album search can supply the
-  album artist, and below both thresholds nothing changes. Decisions are cached per folder in the Deezer
-  cache and recomputed when the folder's files change or a miss expires after `cache_days`; the artwork pass
-  and the next index rebuild use the resolved names, and embedded tags still win field by field. Scan
-  directories with a `name_pattern` are exempt: their files are never resolved and pattern-derived names always
-  stay unchanged. Disabled Deezer sends no requests and changes no names.
+- **Playlist Explorer bulk tools: numbering, rewriting, EPG matching, and hiding.** The bulk edit panel
+  gains sequential channel numbering in the current sort order (start, step, skip used numbers, with a
+  preview), regex/prefix/suffix name and title rewrites with before/after preview (re-verified on the
+  server), EPG auto-match proposals from the target smart matcher, and hide/show for a selection via a
+  new `hidden` override field that leaves every output (M3U, Xtream, HDHomeRun, STRM) while staying
+  listed in the Explorer with a badge and a filter toggle. Target Explorer requests (`?explorer=true`)
+  merge target-hidden items with their override identities, so hidden items stay visible and unhideable
+  from the target view. Selection gains shift-click ranges, select-all-in-group, and one-level undo of
+  the last bulk operation. All changes are ordinary per-item overrides (`playlist.write`). Hidden-item
+  resolves are cached per target and cluster and invalidated by override or input changes.
 
-- **Deezer image downloads refuse non-Deezer hosts.** Cover and artist picture URLs from Deezer API responses are fetched only over https from
-  `dzcdn.net` or a subdomain of it; every other URL (including plain http, look-alike hosts such as `evildzcdn.net`, loopback addresses, `file:` URLs,
-  and unparsable strings) is refused before any request is sent and counts as a failed download in the Deezer job summary.
+- **Unified hardware-capable Docker image (`linuxserver/ffmpeg:version-9.0-cli`).** The separate
+  `scratch` and `alpine` runtime images are replaced by one unified image
+  (`ghcr.io/euzu/tuliprox:latest`, based on `linuxserver/ffmpeg:version-9.0-cli`) so TV channel
+  hardware transcoding (`vaapi`, `qsv`, `nvenc`) works alongside `libx264`; the legacy
+  `ghcr.io/euzu/tuliprox-alpine` tag stays published as an alias of the same image. The image builds
+  for `amd64` and `arm64` (`armv7` uses the release binaries, macOS builds from source) and starts the
+  app under `tini`, which reaps orphaned `ffmpeg` processes. GPU passthrough and CPU sizing are
+  documented in [TV Channels](docs/src/configuration/tv-channels.md#hardware-transcoding-in-docker) and
+  [Installation](docs/src/installation.md).
 
-- **Music works from the `subsonic` target output alone.** The music catalog is now built whenever a target
-  carries a `subsonic` output next to a music input, even without a `subsonic:` block in `config.yml`. The
-  `subsonic.enabled` switch (still `false` by default) now only switches the external Subsonic `/rest` API for
-  client apps; the Web UI music tab, `/api/v1/me/music/*`, media routes and radio keep working without it, and
-  the music settings take their defaults when the block is missing. The admin playlist explorer also shows a
-  music target's catalog: a music-only target opens the read-only music view (playback included, no stars,
-  ratings or playlists), a mixed target shows Playlist and Music tabs, served by the new admin music API under
-  `/api/v1/admin/music/{target}/*`. Adding a music input or a `subsonic` output block in the source editor now
-  shows one hint when the `/rest` switch is still off. Existing setups that enabled the switch keep working
-  unchanged.
+- **Signed number fields in the Web UI.** Signed priority fields in the editors accept a leading minus
+  while typing, so negative values can be entered directly.
 
-- **Music targets take an explicit `subsonic` output.** A new `subsonic` target output marks the target for the
-  music APIs: Subsonic `/rest`, the Web UI music API, `capabilities.music` and both radio lists serve a target's
-  music only when the target carries the output next to a `music_library` or `music_radio` input. The config now
-  rejects a `subsonic` output without a music input, a second `subsonic` output on one target, and IPTV
-  outputs on targets that read only `music_library` inputs (plugin outputs stay unrestricted), so a music-only
-  target no longer needs a dummy playlist output. A target with only a `music_radio` input may carry IPTV
-  outputs next to its `subsonic` output, because stations are live channels in those outputs too. Existing
-  music targets need a `subsonic` output added before their music shows again. The source editor offers output
-  blocks by media kind, warns on mismatched outputs, hides IPTV-only target settings for music-only targets,
-  connects an output block only to a target whose current inputs feed it, and disconnects an output again
-  (with a note) when its last fitting input goes away.
+- **Connection grace counts the granted slot.** A grace admission now counts the connection kind its
+  capacity decision grants (normal when a normal slot is free, otherwise the soft slot) and decides
+  under the user's currently stored limits, so held viewers cannot activate past the normal-plus-soft
+  total and a stale grace timer cannot rewrite a live user's limits.
 
-- **24/7 TV channels (scheduling and guide).** A new `tv_channel` input defines channels in `source.yml`, each with a
-  name, an optional number and logo, a time zone, and an ordered schedule over the scanned video library: collections
-  by filter, walk order (chronological, season-episode, shuffled, or random), block mode (one, multiple, duration, or
-  flood), and dynamic or fixed `HH:MM` starts. Gaps fill with a filler collection or the error slate. Every channel
-  appears as a live channel in targets and carries a generated guide from its playout. Channels play over their
-  `.m3u8` URLs in M3U and Xtream Codes targets: one shared encoder per channel serves every viewer (bounded by the
-  library `max_channel_transcodes` limit, default 2), each viewer counts once against `max_connections`, and segments
-  stay behind the usual user credentials. An on-demand channel stops after its viewers leave plus an idle grace; a
-  keep-running channel stays on air. `.ts` requests (including HDHomeRun tunes) stream continuous MPEG-TS: one
-  remuxer per channel (copy, no re-encode) feeds every TS viewer from a shared ring, a TS viewer counts and is
-  released exactly like an HLS viewer, and a saturated channel start answers 503 with `Retry-After`. The channel
-  editor follows in a later release.
+- **Web UI music tab and player.** API users with `capabilities.music` get a Music tab next to the
+  Playlist tab in the playlist explorer. The music tab browses home, albums, artists, songs, and
+  playlists over the JSON API under `/api/v1/me/music/*` (paged lists) and plays through the Web
+  player: reorderable play queue persisted per user, now-playing view with synced lyrics, seek,
+  shuffle, and a previously played history on Home. A public Spotify playlist or album imports into
+  the user's playlists (`POST /api/v1/me/music/import/spotify`), creating or updating the destination
+  playlist. Web playback appears in Subsonic `getNowPlaying` for other users of the same catalog,
+  under the Web player's own client name (`tuliprox-web`).
 
-- **Radio stations play the music library as live streams.** A new `music_radio` input defines stations in
-  `source.yml`, each with a name, optional logo and filter over the scanned music catalog, walk order
-  (sequential, shuffle, or random), format (mp3 or aac), bitrate, and idle behavior. Every station appears
-  as a live channel in targets (M3U, Xtream Codes, HDHomeRun) and plays continuously: listeners who join
-  late hear the current track, with ICY metadata for clients that ask. `GET /api/v1/me/music/radio` lists
-  the stations of the user target with now playing and a browser stream URL, and the Subsonic
-  `getInternetRadioStations` endpoint lists them with their live stream URLs. Station encoders share the
-  library `max_radio_transcodes` limit (default 4). Target mappings that rewrite item URLs cannot divert a
-  station to a provider or dress a live item up as a station: routing follows the source input and the
-  original item URL. On reload, format and bitrate changes take effect at the next track boundary with
-  listeners connected; a format change ends existing listener responses at that boundary because their
-  content type changes, and new listeners join in the new format. The source editor gains a Music Radio
-  block with a station editor (table, add/edit dialog with filter preview, order, format, bitrate and idle
-  behavior), and the Library settings tab carries `max_radio_transcodes`. The music Web UI shows a Radio
-  shelf on Home and a Radio page; playing a station uses a live player mode with a Live badge and a
-  now playing title that refreshes every 15 seconds.
+- **Music user state and scrobbling.** Stars, ratings, play counts, playlists, play queues,
+  bookmarks, and play history live in one B+Tree database per account (`subsonic/users/` under the
+  storage directory), keyed by a stable generated `music_id` that survives renames and updates;
+  flushes are durable, so state survives restarts. One Subsonic `scrobble` call carries at most 500
+  track ids. Web scrobbles count only with live playback evidence, answer `{ "recorded": true }` for
+  a stored play (resubmitting the same playback id does not count or forward twice), and keep a
+  bounded history of the 1500 plays with the newest playback times. ListenBrainz and Last.fm
+  forwarding stays optional per user.
+
+- **Library scans, directories, and classification.** Scan directories carry names; `library` and
+  `music_library` inputs select directories with `directories: [...]` (empty means every enabled
+  directory, unknown names fail validation). Scans respect the per-directory `recursive` flag,
+  classify by `content_type` (`auto`, `movie`, `series`, `recording`, `music`), reclassify a
+  directory once after its `content_type` changes, and retire rows of a kind the directory excludes.
+  A failed directory listing keeps the catalog entries below it; only files a successful listing
+  shows as absent are removed. Video and audio files are cataloged through the separate
+  `supported_vod_extensions` and `supported_audio_extensions` lists, which must not overlap.
 
 - **Music Web player now-playing sharing, browser Forward, and playlist edit fixes.** The Web player now reports
   under its own fixed client name (`tuliprox-web`), separate from REST clients by report origin, even a REST
@@ -1233,8 +957,9 @@
   file like a movie item, so target filters, mapping and sorting see the usual fields, for example
   `Genre ~ "Jazz"` or `Url ~ "/music/kids/.*"`. The album name stays in the item description; filter albums by
   folder path, for example `Url ~ ".*/Kind of Blue/.*"`. Attach the input to a target to place its tracks in
-  that target's M3U, Xtream or STRM outputs; leave it out and the target gets no music. The Web UI source
-  editor offers the new type with the same form and rescan action as `library`.
+  that target's M3U, Xtream or STRM outputs, next to the target's `subsonic` output for the music APIs (a
+  target that reads only `music_library` inputs takes no IPTV outputs); leave it out and the target gets no
+  music. The Web UI source editor offers the new type with the same form and rescan action as `library`.
 
 - **Library scan directories carry names, and inputs select their directories.** Each
   `library.scan_directories` entry has an optional unique `name` (default: the last path component,
@@ -1258,7 +983,8 @@
 
 - **The music API serves each user the music of the user's target.** Browse, search and list answers (folders,
   indexes, artists, albums, genres, random and genre songs, search and the starred lists) hold only the tracks
-  of the target that carries a `music_library` input for the user, split by that target's filters (for example
+  of the target that carries a `music_library` input and a `subsonic` output for the user, split by that
+  target's filters (for example
   `Genre ~ "Jazz"` or a directory-limited input). Album song counts and durations, artist album counts and genre
   counts come from the visible tracks only, so an album with 2 of 3 tracks in the target shows `songCount` 2. A
   target without music gives empty lists. Every endpoint that takes an id (song, album, artist and directory ids in

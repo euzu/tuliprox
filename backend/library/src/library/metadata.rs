@@ -230,6 +230,7 @@ pub struct ReplayGain {
 
 // Music track metadata from embedded tags and folder or file names
 #[derive(Default, Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[allow(clippy::struct_excessive_bools)] // probe flag plus the per-field tag provenance flags
 pub struct MusicMetadata {
     pub title: String,
     pub artist: String,
@@ -313,6 +314,39 @@ pub struct MusicMetadata {
     // stored before this field existed read false and count as probed.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub probe_incomplete: bool,
+    // Tag provenance recorded at scan time: true when the stored value
+    // came from an embedded tag instead of the file name derivation.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub title_tagged: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub artist_tagged: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub album_artist_tagged: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub album_tagged: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub year_tagged: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub track_tagged: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub disc_tagged: bool,
+    /// Derivation context of the stored names: the scan root that won
+    /// discovery for the file, so a winner change re-derives the track.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub derivation_root: String,
+}
+
+/// The primary album artist credit of a track: the first list entry
+/// when a list is present, else the scalar, else the track artist.
+#[must_use]
+pub fn primary_album_artist(metadata: &MusicMetadata) -> &str {
+    metadata
+        .album_artists
+        .iter()
+        .map(|value| value.trim())
+        .find(|value| !value.is_empty())
+        .or_else(|| metadata.album_artist.as_deref().map(str::trim).filter(|value| !value.is_empty()))
+        .unwrap_or_else(|| metadata.artist.trim())
 }
 
 // Complete media metadata (movie, series, or music track). The music
@@ -569,6 +603,14 @@ mod tests {
                 lyrics_path: Some("/music/Artist/Album/01 - Song.lrc".to_string()),
                 created: 123_456,
                 probe_incomplete: false,
+                title_tagged: true,
+                artist_tagged: true,
+                album_artist_tagged: true,
+                album_tagged: true,
+                year_tagged: true,
+                track_tagged: true,
+                disc_tagged: true,
+                derivation_root: "/music".to_string(),
             }),
         );
         let json = serde_json::to_string(&entry).expect("serialize music entry");
