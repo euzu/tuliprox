@@ -2553,7 +2553,7 @@ Every output block contains at least:
 | Parameter | Type   | Required | Default | Technical Impact & Background                                                                                                                                                                        |
 |:----------|:-------|:--------:|:--------|:-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
 | `type`    | Enum   |   Yes    |         | Output format type. Supported: `xtream`, `m3u`, `strm`, `hdhomerun`, `plugin`, `subsonic`. Determines serialization and serving of the final playlist.                                               |
-| `filter`  | String |    No    |         | Optional output-level filter applied after all target transformations (not accepted for `subsonic` outputs). This allows Tuliprox to derive specialized output subsets from the same target without d|
+| `filter`  | String |    No    |         | Optional output-level filter applied after all target transformations (not accepted for `subsonic` outputs). Derives specialized output subsets from the same target without duplicating it.         |
 
 **Specific Output Properties** are defined for each type:
 
@@ -2881,8 +2881,11 @@ output:
 The `subsonic` output is a marker with no settings. It writes no playlist file; the target run still processes
 the target and persists its music catalog, which the music APIs serve per target. A target counts as having
 music only when it carries a `subsonic` output and at least one music input (`music_library` or `music_radio`):
-the Subsonic `/rest` API, the Web UI music API, `capabilities.music`, and both radio lists then serve the
-target's music, and stay empty without the output.
+the Subsonic `/rest` API, the Web UI music API, and both radio lists then serve the target's music, and stay
+empty without the output. That gate alone does not switch on music browsing: `capabilities.music` and the
+catalog endpoints additionally require catalog tracks, as provided by a `music_library` input. A
+`music_radio`-only target supplies live radio stations, not catalog tracks, so browsing stays off until a
+catalog exists.
 
 The media fit is validated when the config loads:
 

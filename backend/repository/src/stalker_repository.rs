@@ -703,6 +703,16 @@ mod tests {
         assert_eq!(path, root.join("stalker"));
     }
 
+    #[tokio::test]
+    async fn existing_generation_loader_errors_on_a_missing_file() {
+        let app_config = crate::test_config::app_config();
+        let missing = PathBuf::from("/definitely/not/a/stalker/generation.db");
+        let missing_result = load_stalker_items_at_existing(&app_config, &missing).await;
+        assert!(missing_result.is_err(), "a manifest-referenced generation must exist: {missing_result:?}");
+        let legacy = load_stalker_items_at(&app_config, &missing).await.expect("legacy loader stays empty-on-missing");
+        assert_eq!(legacy, Vec::new());
+    }
+
     #[test]
     fn file_path_per_kind_does_not_collide() {
         let root = PathBuf::from("/tmp/x");

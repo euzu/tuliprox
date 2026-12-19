@@ -85,6 +85,13 @@ pub struct AppState {
     pub music_index: Arc<tuliprox_library::library::MusicIndexHolder>,
     /// Serializes every music override mutation of this server.
     pub music_override_lock: Arc<tokio::sync::Mutex<()>>,
+    /// Stamp resets owed per metadata storage path after a failed
+    /// save: a returning track whose reset could not be saved keeps
+    /// its obligation here, scoped to the captured storage path,
+    /// until a retry clears it. Kept in memory only: a restart
+    /// re-derives live stamps from the catalog on the next rebuild.
+    pub music_pending_stamp_resets:
+        Arc<std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, std::collections::HashSet<String>>>>,
     /// Per-target music catalogs written by target runs, read lazily.
     pub music_target_catalogs: Arc<MusicTargetCatalogs>,
     /// Cached per-target music views derived from catalog and index.

@@ -59,6 +59,10 @@ use uuid::Uuid;
 /// `StorageKey` enum matched per item used to be the only thing recording which.
 /// Both keys are `#[serde(transparent)]` over `u32`, so the on-disk encoding is
 /// unchanged either way (see the codec test in `backend/btree`).
+/// Writes every collection and reports, next to the first write
+/// error, whether any lineup database was renamed into place: a
+/// cluster that committed before a later step failed (for example
+/// its sorted-index publish) still counts as written.
 pub(super) async fn write_playlists_to_file<K, F>(
     app_config: &Arc<AppConfig>,
     storage_path: &Path,
@@ -67,11 +71,13 @@ pub(super) async fn write_playlists_to_file<K, F>(
     collections: Vec<(XtreamCluster, Vec<XtreamPlaylistItem>)>,
     replace_empty_clusters: ClusterFlags,
     publication: Option<&OrdinaryPublication>,
-) -> Result<(), TuliproxError>
+) -> (bool, Result<(), TuliproxError>)
 where
     K: PlaylistKey,
     F: Fn(&XtreamPlaylistItem) -> K + Copy + Send + 'static,
 {
+    let mut committed_any = false;
+    let mut first_error: Option<TuliproxError> = None;
     for (cluster, playlist) in collections {
         if playlist.is_empty() && !replace_empty_clusters.contains(cluster_flag(cluster)) {
             continue;
@@ -80,12 +86,17 @@ where
 
         // Acquire FileLockManager lock (async, in-process coordination)
         let file_lock = app_config.file_locks.write_lock(&xtream_path).await;
-        OrdinaryPublication::begin(publication)?;
+        if let Err(err) = OrdinaryPublication::begin(publication) {
+            if first_error.is_none() {
+                first_error = Some(err);
+            }
+            continue;
+        }
 
         // Move all B+Tree building and I/O to spawn_blocking
         // We take ownership of `playlist` here (no cloning needed)
         let path_clone = xtream_path.clone();
-        tokio::task::spawn_blocking(move || -> Result<(), std::io::Error> {
+        let outcome = tokio::task::spawn_blocking(move || -> (bool, std::io::Result<()>) {
             let _guard = file_lock;
             let mut playlist = playlist;
             playlist.sort_by_key(key_of);
@@ -99,22 +110,46 @@ where
             });
             let entries = playlist.into_iter().map(|item| (key_of(&item), item));
             if with_index {
-                BPlusTree::<K, XtreamPlaylistItem>::store_sorted_with_index(
+                let (committed, result) = BPlusTree::<K, XtreamPlaylistItem>::store_sorted_with_index_published(
                     &path_clone,
                     BPlusTreeMetadata::Empty,
                     entries,
                     |pli| pli.source_ordinal,
-                )?;
+                );
+                (committed, result.map(|_| ()))
             } else {
-                BPlusTree::<K, XtreamPlaylistItem>::store_sorted(&path_clone, BPlusTreeMetadata::Empty, entries)?;
+                let (committed, result) = BPlusTree::<K, XtreamPlaylistItem>::store_sorted_published(
+                    &path_clone,
+                    BPlusTreeMetadata::Empty,
+                    entries,
+                );
+                (committed, result.map(|_| ()))
             }
-            Ok(())
         })
-        .await
-        .map_err(|e| TuliproxError::RepositoryXtream(format!("Blocking task failed: {e}")))?
-        .map_err(|err| cant_write_result!(RepositoryXtream, "xtream", &xtream_path, err))?;
+        .await;
+        match outcome {
+            Ok((committed, result)) => {
+                committed_any |= committed;
+                if let Err(err) = result {
+                    if first_error.is_none() {
+                        first_error = Some(cant_write_result!(RepositoryXtream, "xtream", &xtream_path, err));
+                    }
+                }
+            }
+            Err(join_error) => {
+                if first_error.is_none() {
+                    first_error = Some(TuliproxError::RepositoryXtream(format!("Blocking task failed: {join_error}")));
+                }
+            }
+        }
     }
-    Ok(())
+    (
+        committed_any,
+        match first_error {
+            Some(error) => Err(error),
+            None => Ok(()),
+        },
+    )
 }
 
 #[derive(Debug, Clone, Default)]
@@ -1220,7 +1255,7 @@ pub(crate) async fn xtream_write_playlist_with_mode(
             continue;
         }
         let data = items.into_iter().map(XtreamPlaylistItem::from).collect();
-        match write_playlists_to_file(
+        let (committed, result) = write_playlists_to_file(
             app_cfg,
             &path,
             true,
@@ -1229,10 +1264,10 @@ pub(crate) async fn xtream_write_playlist_with_mode(
             replace_empty_clusters,
             publication,
         )
-        .await
-        {
-            Ok(()) => lineup_written = true,
-            Err(err) => errors.push(format!("Persisting collection failed:{err}")),
+        .await;
+        lineup_written |= committed;
+        if let Err(err) = result {
+            errors.push(format!("Persisting collection failed:{err}"));
         }
     }
 

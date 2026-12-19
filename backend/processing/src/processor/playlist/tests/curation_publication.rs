@@ -277,7 +277,6 @@ impl Publication {
             }],
             processing: PipelineStats::default(),
             accepted_empty_clusters: ClusterFlags::empty(),
-            hidden_empty_clusters: ClusterFlags::empty(),
             intentional_empty: false,
             hidden_eligible_items: Vec::new(),
             library_empty: tuliprox_repository::LibraryEmptyPublication::None,

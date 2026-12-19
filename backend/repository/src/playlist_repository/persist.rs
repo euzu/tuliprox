@@ -23,7 +23,7 @@ use crate::{
     FailoverGroupBatch, FailoverGroupRecord, FailoverGroupStore, GroupMember, LineupGuideCarryOver, LineupGuideView,
     MemberArchive, PendingFailoverGroup, TargetIdMapping,
 };
-use log::{error, warn};
+use log::warn;
 use shared::{
     error::TuliproxError,
     model::{archive_info, ClusterFlags, PlaylistGroup, TargetType, UUIDType, VirtualId, XtreamCluster},
@@ -525,6 +525,12 @@ async fn persist_locked_playlist_views(
 
     // Whether the playlist db a reader loads was replaced by this run.
     let mut playlist_written = false;
+    // The radio lineup marker is written before the first lineup
+    // database this run replaces, never after: a committed lineup
+    // without its marker would hand authority back to the radio
+    // configuration fallback if the database later became
+    // unavailable, resurrecting stations this publication excluded.
+    let mut marker_pending = true;
     for (output_index, (output, prepared_output)) in target.output.iter().zip(&mut prepared_outputs).enumerate() {
         let output_publication_plan = options.publication_plan.with_output_filter(output.filter().is_some());
         let source_playlist = match output {
@@ -543,11 +549,14 @@ async fn persist_locked_playlist_views(
             || library_empty.replaces_empty_target()
             || output_publication_plan.allows_empty_base_output();
 
+        // `intentional_empty` permits writing the empty target; it
+        // does not by itself clear every Xtream cluster. Per-cluster
+        // authority arrives through the accepted, library, curation,
+        // and hide-driven flags above.
         let replace_empty_clusters = options.accepted_empty_clusters
             | library_empty.replacement_clusters()
             | curation_empty_clusters
-            | options.hidden_emptied_output_clusters.get(output_index).copied().unwrap_or_else(ClusterFlags::empty)
-            | if options.intentional_empty { ClusterFlags::all() } else { ClusterFlags::empty() };
+            | options.hidden_emptied_output_clusters.get(output_index).copied().unwrap_or_else(ClusterFlags::empty);
 
         // Guide index of the HDHomeRun lineup. It describes the playlist db of this output, so it
         // follows what the writer below does with that db:
@@ -590,6 +599,29 @@ async fn persist_locked_playlist_views(
             }
         }
 
+        // Record the publication handoff durably before the first
+        // lineup database this run is about to replace. A marker
+        // failure aborts the run before that replacement, so every
+        // reader keeps serving the previous lineup consistently.
+        if marker_pending {
+            let writes_lineup_db = match output {
+                TargetOutput::Xtream(_) => !pl.is_empty() || !replace_empty_clusters.is_empty(),
+                TargetOutput::M3u(_) => !pl.is_empty() || allows_empty_base,
+                TargetOutput::Subsonic(_) => {
+                    !(target.has_output(TargetType::M3u) || target.has_output(TargetType::Xtream))
+                        && (!pl.is_empty() || allows_empty_base)
+                }
+                TargetOutput::Strm(_) | TargetOutput::HdHomeRun(_) | TargetOutput::Plugin(_) => false,
+            };
+            if writes_lineup_db {
+                if let Err(err) = write_radio_lineup_marker(&target_path) {
+                    errors.push(err);
+                    break;
+                }
+                marker_pending = false;
+            }
+        }
+
         // The boolean reports whether this output committed a lineup
         // database. Outputs without one (STRM, plugin, HDHomeRun, and
         // Subsonic next to an IPTV output) report false, so only a
@@ -611,7 +643,7 @@ async fn persist_locked_playlist_views(
                 xtream_result.map(|()| written)
             }
             TargetOutput::M3u(m3u_output) => {
-                m3u_write_playlist_tracked(
+                let (written, result) = m3u_write_playlist_tracked(
                     app_config,
                     target,
                     m3u_output,
@@ -620,7 +652,9 @@ async fn persist_locked_playlist_views(
                     allows_empty_base,
                     publication,
                 )
-                .await
+                .await;
+                playlist_written |= written;
+                result.map(|()| written)
             }
             TargetOutput::Strm(strm_output) => {
                 write_strm_playlist_tracked(app_config, target, strm_output, pl, allows_empty_base, publication)
@@ -636,7 +670,7 @@ async fn persist_locked_playlist_views(
                 if target.has_output(TargetType::M3u) || target.has_output(TargetType::Xtream) {
                     Ok(false)
                 } else {
-                    m3u_write_playlist_tracked(
+                    let (written, result) = m3u_write_playlist_tracked(
                         app_config,
                         target,
                         &M3uTargetOutput::default(),
@@ -645,7 +679,9 @@ async fn persist_locked_playlist_views(
                         allows_empty_base,
                         publication,
                     )
-                    .await
+                    .await;
+                    playlist_written |= written;
+                    result.map(|()| written)
                 }
             }
         };
@@ -673,10 +709,19 @@ async fn persist_locked_playlist_views(
                 }
                 let allows_empty_output = match output {
                     TargetOutput::Xtream(_) => {
+                        // The guide follows the lineup: a hide that
+                        // emptied this output through its cluster
+                        // mask publishes the empty guide with it.
                         options.intentional_empty
                             || !curation_empty_clusters.is_empty()
                             || !library_empty.replacement_clusters().is_empty()
                             || !options.accepted_empty_clusters.is_empty()
+                            || !options
+                                .hidden_emptied_output_clusters
+                                .get(output_index)
+                                .copied()
+                                .unwrap_or_else(ClusterFlags::empty)
+                                .is_empty()
                     }
                     _ => allows_empty_base,
                 };
@@ -700,20 +745,6 @@ async fn persist_locked_playlist_views(
                 }
             }
             Err(err) => errors.push(err),
-        }
-    }
-
-    if playlist_written {
-        // The lineup is already on disk from here on. A marker
-        // failure must not gate the failover publish or the cache
-        // reconciliation below, or readers keep serving the previous
-        // lineup while playlists clients already see the new one.
-        // The next successful refresh rewrites the marker.
-        if let Err(err) = write_radio_lineup_marker(&target_path) {
-            error!(
-                "Radio lineup marker of target {} could not be written, cache and failover publish continue: {err}",
-                target.name
-            );
         }
     }
 

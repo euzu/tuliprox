@@ -11,7 +11,7 @@ use crate::{
 use shared::{
     model::{
         RadioFormat, RadioIdle, RadioInputConfigDto, RadioOrder, RadioStationDto, RADIO_BITRATE_MAX_KBPS,
-        RADIO_BITRATE_MIN_KBPS,
+        RADIO_BITRATE_MIN_KBPS, RADIO_MP3_BITRATES_KBPS,
     },
     utils::Internable,
 };
@@ -45,6 +45,16 @@ pub fn normalize_station(station: &RadioStationDto) -> RadioStationDto {
 /// it instead of silently keeping the previous value on screen.
 fn bitrate_kbps_from_input(value: Option<i64>) -> Option<u16> { value.and_then(|value| u16::try_from(value).ok()) }
 
+/// The apply error to show right now: a station-required error
+/// clears as soon as the station list becomes valid, without
+/// waiting for another Apply attempt.
+pub fn visible_apply_error(apply_error: Option<&'static str>, stations: &[RadioStationDto]) -> Option<&'static str> {
+    match apply_error {
+        Some(key) if key == "MESSAGES.RADIO_STATION_REQUIRED" && radio_stations_apply_error(stations).is_none() => None,
+        other => other,
+    }
+}
+
 /// The apply-time error key for a station list, if it cannot save.
 pub fn radio_stations_apply_error(stations: &[RadioStationDto]) -> Option<&'static str> {
     if stations.is_empty() {
@@ -66,6 +76,9 @@ pub fn validate_station(station: &RadioStationDto, others: &[RadioStationDto]) -
     }
     if !(RADIO_BITRATE_MIN_KBPS..=RADIO_BITRATE_MAX_KBPS).contains(&station.bitrate_kbps) {
         return Some("MESSAGES.RADIO_STATION_BITRATE_RANGE");
+    }
+    if station.format == RadioFormat::Mp3 && !RADIO_MP3_BITRATES_KBPS.contains(&station.bitrate_kbps) {
+        return Some("MESSAGES.RADIO_STATION_BITRATE_MP3");
     }
     None
 }
@@ -533,6 +546,14 @@ mod tests {
         assert_eq!(validate_station(&station("Rock", 321), &others), Some("MESSAGES.RADIO_STATION_BITRATE_RANGE"));
         assert_eq!(validate_station(&station("Rock", 64), &others), None);
         assert_eq!(validate_station(&station("Rock", 320), &others), None);
+        assert_eq!(
+            validate_station(&station("Rock", 65), &others),
+            Some("MESSAGES.RADIO_STATION_BITRATE_MP3"),
+            "an MP3 rate outside the Layer III table encodes at a different rate"
+        );
+        let mut aac_station = station("Rock", 65);
+        aac_station.format = RadioFormat::Aac;
+        assert_eq!(validate_station(&aac_station, &others), None, "AAC accepts every rate in the range");
     }
 
     #[test]
@@ -542,6 +563,20 @@ mod tests {
         assert_eq!(bitrate_kbps_from_input(Some(-5)), None);
         assert_eq!(radio_stations_apply_error(&[]), Some("MESSAGES.RADIO_STATION_REQUIRED"));
         assert_eq!(radio_stations_apply_error(&[station("Jazz", 192)]), None);
+        assert_eq!(
+            visible_apply_error(Some("MESSAGES.RADIO_STATION_REQUIRED"), &[station("Jazz", 192)]),
+            None,
+            "adding a valid station clears the toolbar error at once"
+        );
+        assert_eq!(
+            visible_apply_error(Some("MESSAGES.RADIO_STATION_REQUIRED"), &[]),
+            Some("MESSAGES.RADIO_STATION_REQUIRED")
+        );
+        assert_eq!(
+            visible_apply_error(Some("error.other"), &[station("Jazz", 192)]),
+            Some("error.other"),
+            "unrelated errors are untouched"
+        );
     }
 
     #[test]

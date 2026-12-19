@@ -60,6 +60,14 @@ pub trait Pipeline: Send + Sync {
     /// their own position report it here. `None` falls back to
     /// the last boundary position.
     fn position(&self, _handle: &Self::Handle) -> Option<(String, u64, Option<u64>)> { None }
+
+    /// The schedule position an on-demand start joins right now, as
+    /// (candidate, offset, occurrence start). The supervisor consults
+    /// it after a dead-handle cleanup that outlasted the backoff, so
+    /// the immediate retry joins the schedule as it stands after
+    /// cleanup instead of the position resolved before it. `None`
+    /// keeps the caller-passed position.
+    fn resolve_on_demand_position(&self) -> Option<(String, u64, Option<u64>)> { None }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -441,9 +449,16 @@ impl<P: Pipeline + 'static> ChannelSupervisor<P> {
                     state.subscribers += 1;
                     return Ok(());
                 } else {
+                    // Cleanup above may have crossed a schedule
+                    // boundary: an on-demand start re-resolves its
+                    // position now, while a saved paused position
+                    // still wins for PauseOnIdle.
                     let position = match (self.config.idle_policy, &state.paused_position) {
                         (IdlePolicy::PauseOnIdle, Some(paused)) => paused.clone(),
-                        _ => (candidate_id.to_string(), offset_ms, start_utc_ms),
+                        _ => self
+                            .pipeline
+                            .resolve_on_demand_position()
+                            .unwrap_or_else(|| (candidate_id.to_string(), offset_ms, start_utc_ms)),
                     };
                     Some(position)
                 };
@@ -742,6 +757,9 @@ mod tests {
         dead_checks: std::sync::atomic::AtomicU64,
         dead_from_check: std::sync::atomic::AtomicU64,
         reported_position: StdMutex<Option<(String, u64, Option<u64>)>>,
+        resolved_position: StdMutex<Option<(String, u64, Option<u64>)>>,
+        stop_advances_to: StdMutex<Option<(String, u64, Option<u64>)>>,
+        start_positions: StdMutex<Vec<(String, u64, Option<u64>)>>,
     }
 
     impl FakePipeline {
@@ -764,6 +782,10 @@ mod tests {
         fn set_reported_position(&self, position: Option<(String, u64, Option<u64>)>) {
             *self.reported_position.lock().unwrap() = position;
         }
+
+        fn last_start_position(&self) -> (String, u64, Option<u64>) {
+            self.start_positions.lock().unwrap().last().cloned().unwrap()
+        }
     }
 
     impl Pipeline for FakePipeline {
@@ -773,12 +795,13 @@ mod tests {
             &self,
             candidate_id: &str,
             offset_ms: u64,
-            _start_utc_ms: Option<u64>,
+            start_utc_ms: Option<u64>,
         ) -> Result<Self::Handle, PipelineError> {
             let active = self.active_runs.fetch_add(1, Ordering::SeqCst) + 1;
             self.max_concurrent_runs.fetch_max(active, Ordering::SeqCst);
             self.starts.fetch_add(1, Ordering::SeqCst);
             self.start_args.lock().unwrap().push((candidate_id.to_string(), offset_ms));
+            self.start_positions.lock().unwrap().push((candidate_id.to_string(), offset_ms, start_utc_ms));
             if !self.start_delay.is_zero() {
                 tokio::time::sleep(self.start_delay).await;
             }
@@ -795,6 +818,9 @@ mod tests {
             if !self.stop_delay.is_zero() {
                 tokio::time::sleep(self.stop_delay).await;
             }
+            if let Some(advanced) = self.stop_advances_to.lock().unwrap().clone() {
+                *self.resolved_position.lock().unwrap() = Some(advanced);
+            }
             self.active_runs.fetch_sub(1, Ordering::SeqCst);
         }
 
@@ -808,6 +834,10 @@ mod tests {
 
         fn position(&self, _handle: &Self::Handle) -> Option<(String, u64, Option<u64>)> {
             self.reported_position.lock().unwrap().clone()
+        }
+
+        fn resolve_on_demand_position(&self) -> Option<(String, u64, Option<u64>)> {
+            self.resolved_position.lock().unwrap().clone()
         }
     }
 
@@ -1325,6 +1355,32 @@ mod tests {
         assert_eq!(result, Ok(()));
         assert!(supervisor.is_running().await);
         assert_eq!(pipeline.starts(), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn subscribe_retry_after_dead_cleanup_resolves_fresh_on_demand_position() {
+        // Cleanup of the dead handle outlasts the backoff and crosses
+        // from track A into track B: the immediate retry must start
+        // at the position resolved after cleanup, not the A position
+        // the caller resolved before it.
+        let pipeline = Arc::new(FakePipeline { stop_delay: Duration::from_secs(2), ..FakePipeline::default() });
+        pipeline.stop_advances_to.lock().unwrap().replace(("b".to_string(), 250, Some(2222)));
+        let supervisor = ChannelSupervisor::new(pipeline.clone(), SupervisorConfig::default());
+        supervisor.subscribe_at("a", 0, Some(1111)).await.unwrap();
+        pipeline.dead_from_check.store(3, Ordering::SeqCst);
+        let sub = tokio::spawn({
+            let sup = Arc::clone(&supervisor);
+            async move { sup.subscribe_at("a", 0, Some(1111)).await }
+        });
+        run_pending().await;
+        pipeline.dead_from_check.store(u64::MAX, Ordering::SeqCst);
+        tokio::time::advance(Duration::from_secs(2)).await;
+        assert_eq!(sub.await.unwrap(), Ok(()));
+        assert_eq!(
+            pipeline.last_start_position(),
+            ("b".to_string(), 250, Some(2222)),
+            "the retry starts at the post-cleanup on-demand position"
+        );
     }
 
     #[tokio::test(start_paused = true)]

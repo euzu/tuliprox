@@ -1708,6 +1708,37 @@ async fn target_rewrite_uses_alias_scoped_base_and_clears_masking_entry() {
 }
 
 #[tokio::test]
+async fn rewrite_save_preserves_unrelated_fields_of_masking_alias_entry() {
+    let fixture = fixture();
+    fixture.install_sources(
+        vec![alias_input(1, CONFIG_INPUT, "zzz-alias")],
+        vec![ConfigSource { inputs: vec![CONFIG_INPUT.intern()], targets: vec![target(1, M3U_TARGET, m3u_output())] }],
+    );
+    fixture.write_input_playlist(CONFIG_INPUT, vec![m3u_record("p1", "Alpha [HD]", "G", PlaylistItemType::Live)]);
+    write_override_file(
+        &fixture.target_file(M3U_TARGET),
+        "schema_version: 1\ninputs:\n  m3u-input:\n    live:\n      p1:\n        name: Parent [HD]\n  zzz-alias:\n    live:\n      p1:\n        name: Alias [HD]\n        chno: 7\n        epg_channel_id: chan1\n",
+    );
+
+    let base = fixture.revision("target", M3U_TARGET).await;
+    let mut body = save_body(
+        "target",
+        M3U_TARGET,
+        &base,
+        json!([patch(Some(CONFIG_INPUT), "live", "p1", json!({ "name": set("Alias") }))]),
+    );
+    body["rewrite"] = json!({ "mode": "regex", "pattern": "^(.*) \\[HD\\]$", "replacement": "$1" });
+    let (status, body) = fixture.post("/playlist/overrides", body).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let stored = std::fs::read_to_string(fixture.target_file(M3U_TARGET)).expect("target override file");
+    assert!(!stored.contains("Alias [HD]"), "the masking name must not survive the rewrite save: {stored}");
+    assert!(stored.contains("name: Alias"), "the rewritten parent entry is stored: {stored}");
+    assert!(stored.contains("chno: 7"), "the alias numbering the rewrite did not select survives: {stored}");
+    assert!(stored.contains("epg_channel_id: chan1"), "the alias EPG assignment survives: {stored}");
+}
+
+#[tokio::test]
 async fn rewrite_save_rejects_item_without_current_value() {
     let fixture = fixture();
     fixture.write_input_playlist(CONFIG_INPUT, vec![m3u_record("p1", "Alpha", "G", PlaylistItemType::Live)]);

@@ -274,17 +274,21 @@ pub(crate) async fn radio_head_response(
     }
 }
 
-/// Resolves codec and display name for `HEAD` on one station id,
-/// checking the live registry first and falling back to `sources`.
-/// A disabled or non-radio input resolves nothing.
+/// Resolves codec and display name for `HEAD` on one station id.
+/// The current configuration gates first: a station whose input
+/// is disabled or no longer a radio input resolves nothing even
+/// while its registry entry lingers through a reload, so `HEAD`
+/// answers like `GET` (404). On an enabled radio input the live
+/// registry supplies the active codec during a format handoff,
+/// with the configured station as the fallback.
 pub(crate) async fn radio_head_info_for_id(state: &AppState, station_id: &str) -> Option<(CodecKind, String)> {
-    if let Some(info) = state.radio.station_head_info(station_id).await {
-        return Some(info);
-    }
     let (input_name, station_name) = parse_radio_station_id(station_id)?;
     let input = state.app_config.get_input_by_name(&input_name.as_str().intern())?;
     if !input.enabled || !input.input_type.is_music_radio() {
         return None;
+    }
+    if let Some(info) = state.radio.station_head_info(station_id).await {
+        return Some(info);
     }
     let radio = input.radio.as_ref()?;
     let cfg = radio.stations.iter().find(|s| s.name.as_ref() == station_name)?;

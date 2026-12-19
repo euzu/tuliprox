@@ -552,11 +552,6 @@ pub(crate) struct PreparedTarget {
     pub(crate) epg: Vec<Epg>,
     pub(crate) processing: PipelineStats,
     pub(crate) accepted_empty_clusters: ClusterFlags,
-    /// Clusters emptied by hidden overrides: no item of the cluster
-    /// survived, but a hide removed an item of it that would
-    /// otherwise have passed the filters, so an empty cluster may
-    /// replace the published one.
-    pub(crate) hidden_empty_clusters: ClusterFlags,
     /// True when the candidate is empty because hidden overrides
     /// removed items that would otherwise have passed the filters
     /// and no input contributed anything else, so the empty result
@@ -633,7 +628,7 @@ pub(crate) async fn prepare_playlist_for_target<
     let previous_error_count = errors.len();
     let mut has_empty_library = false;
     let mut all_inputs_empty = !playlists.is_empty();
-    let mut hidden_clusters_seen = ClusterFlags::empty();
+    let mut hidden_items_final: Vec<PlaylistItem> = Vec::new();
     let mut all_inputs_post_empty = !playlists.is_empty();
     let mut only_library_inputs = true;
     // The caller has already required Ready for every input. An empty foreign input
@@ -680,7 +675,7 @@ pub(crate) async fn prepare_playlist_for_target<
             format!("target '{}' input '{}' before_pipe", target.name, provider_fpl.input.name).as_str(),
         );
         step.broadcast("Executing transformations on '{}' playlist", &target.name);
-        let (mut processed_fpl, input_outcome) = execute_pipe_with_insertions(
+        let (mut processed_fpl, mut input_outcome) = execute_pipe_with_insertions(
             target,
             &pipe,
             provider_fpl,
@@ -695,7 +690,9 @@ pub(crate) async fn prepare_playlist_for_target<
         .await
         .map_err(|err| vec![err])?;
         debug!("Target '{}' input '{}' pipeline outcome: {input_outcome:?}", target.name, provider_fpl.input.name);
-        hidden_clusters_seen.insert(input_outcome.hidden_empty_clusters);
+        // The hidden groups ride the remaining per-input stages
+        // below before they count as empty-publication evidence.
+        let mut hidden_groups = std::mem::take(&mut input_outcome.hidden_eligible_groups);
         all_inputs_post_empty &= processed_fpl.source.is_empty();
         aggregate_outcome.merge(input_outcome);
         log_memory_snapshot(
@@ -769,6 +766,50 @@ pub(crate) async fn prepare_playlist_for_target<
                 reapply_to_fpl(&mut processed_fpl, &locked);
             }
         }
+        // Replay the same post-pipeline stages on the hidden items
+        // so empty-publication evidence reads the final values the
+        // output filters see for survivors. The mapping replay runs
+        // without the dedup set: a hidden item must not take a
+        // survivor's dedup slot.
+        if !hidden_groups.is_empty() {
+            let mut hidden_source = MemoryPlaylistSource::new(hidden_groups).into_source();
+            if let Some(mut groups) = map_playlist_at_stage(&mut hidden_source, target, MappingStage::AfterEpg, None) {
+                let locked = target_overrides.target_locked();
+                if !locked.is_empty() {
+                    reapply_to_groups(&mut groups, &locked);
+                }
+                hidden_groups = groups;
+            } else {
+                hidden_groups = hidden_source.take_groups();
+            }
+            let adopt_case = epg_assign_options.adopt_guide_id_case
+                && (processed_fpl.epg.is_some() || new_epg.len() > input_epg_start);
+            let clear_case = clear_invalid_epg_ids && processed_fpl.epg.is_some();
+            if adopt_case || clear_case {
+                let mut hidden_fpl = FetchedPlaylist {
+                    input: processed_fpl.input,
+                    source: MemoryPlaylistSource::new(hidden_groups).into_source(),
+                    epg: None,
+                    managed_epg: crate::fetched_playlist::ManagedEpg::default(),
+                };
+                if adopt_case {
+                    adopt_guide_live_epg_id_case(&mut hidden_fpl, &new_epg[input_epg_start..]);
+                    let locked = target_overrides.target_locked();
+                    if !locked.is_empty() {
+                        reapply_to_fpl(&mut hidden_fpl, &locked);
+                    }
+                }
+                if clear_case {
+                    clear_invalid_live_epg_ids(&mut hidden_fpl, &new_epg[input_epg_start..]);
+                    let locked = target_overrides.target_locked();
+                    if !locked.is_empty() {
+                        reapply_to_fpl(&mut hidden_fpl, &locked);
+                    }
+                }
+                hidden_groups = hidden_fpl.source.take_groups();
+            }
+            hidden_items_final.extend(hidden_groups.into_iter().flat_map(|group| group.channels));
+        }
         if let Some(stat) = stats.get_mut(&processed_fpl.input.name) {
             stat.processed_stats.group_count = processed_fpl.get_group_count();
             stat.processed_stats.channel_count = processed_fpl.get_channel_count();
@@ -791,21 +832,6 @@ pub(crate) async fn prepare_playlist_for_target<
             return Err(vec![TuliproxError::Plugin("A target processing plugin failed".to_string())]);
         }
     }
-    let hidden_empty_clusters = {
-        let mut surviving = ClusterFlags::empty();
-        for group in &new_playlist {
-            for item in &group.channels {
-                surviving.insert(match item.header.xtream_cluster {
-                    XtreamCluster::Live => ClusterFlags::Live,
-                    XtreamCluster::Video => ClusterFlags::Vod,
-                    XtreamCluster::Series => ClusterFlags::Series,
-                });
-            }
-        }
-        let mut emptied = hidden_clusters_seen;
-        emptied.remove(surviving);
-        emptied
-    };
     Ok(PreparedTarget {
         library_empty: match (has_empty_library, all_inputs_empty && only_library_inputs) {
             (true, true) => tuliprox_repository::LibraryEmptyPublication::CompleteTarget,
@@ -820,9 +846,8 @@ pub(crate) async fn prepare_playlist_for_target<
         epg: new_epg,
         processing: aggregate_outcome.to_stats(),
         accepted_empty_clusters,
-        hidden_empty_clusters,
         intentional_empty: aggregate_outcome.hidden_eligible_removed > 0 && all_inputs_post_empty,
-        hidden_eligible_items: aggregate_outcome.hidden_eligible_items,
+        hidden_eligible_items: hidden_items_final,
         analytics_input,
         overrides: target_overrides,
     })
@@ -1602,13 +1627,29 @@ async fn finalize_target_views<E: EventSink + Clone + 'static, M: MetadataUpdate
                 target_dir.to_path_buf(),
             ))
         };
+    // Only hidden candidates the persist filter would admit can
+    // authorize an empty write: a candidate the persist filter
+    // rejects could never have been published, so its hide proves
+    // nothing about emptiness at the publication boundary. The
+    // prepare-time flag below stays a reason to reach this point,
+    // not permission to publish empty.
+    let persist_admitted_hidden: Vec<&PlaylistItem> = hidden_eligible_items
+        .iter()
+        .filter(|item| {
+            target
+                .filter
+                .persist
+                .as_ref()
+                .is_none_or(|filter| filter.filter(&ValueProvider { pli: item, match_as_ascii: false }))
+        })
+        .collect();
     // A filtered output whose only admitted items were hidden away
     // publishes empty even though the target itself is not empty:
     // the hide, not a broken refresh, emptied exactly this output.
     // Test membership by reference: filtering only to ask
     // whether a survivor exists cloned every surviving item of
     // every output on every publish.
-    let hidden_emptied_outputs: Vec<bool> = if hidden_eligible_items.is_empty() {
+    let hidden_emptied_outputs: Vec<bool> = if persist_admitted_hidden.is_empty() {
         vec![false; target.output.len()]
     } else {
         target
@@ -1628,7 +1669,7 @@ async fn finalize_target_views<E: EventSink + Clone + 'static, M: MetadataUpdate
                 if filtered_has_items {
                     return false;
                 }
-                hidden_eligible_items
+                persist_admitted_hidden
                     .iter()
                     .any(|item| filter.filter(&ValueProvider { pli: item, match_as_ascii: false }))
             })
@@ -1637,7 +1678,7 @@ async fn finalize_target_views<E: EventSink + Clone + 'static, M: MetadataUpdate
     // Per-output cluster authority for Xtream: a cluster the output
     // filter admits no surviving item of, whose last admitted item a
     // hide removed, may publish empty for this output alone.
-    let hidden_emptied_output_clusters: Vec<ClusterFlags> = if hidden_eligible_items.is_empty() {
+    let hidden_emptied_output_clusters: Vec<ClusterFlags> = if persist_admitted_hidden.is_empty() {
         vec![ClusterFlags::empty(); target.output.len()]
     } else {
         target
@@ -1667,7 +1708,7 @@ async fn finalize_target_views<E: EventSink + Clone + 'static, M: MetadataUpdate
                     }
                 }
                 let mut emptied = ClusterFlags::empty();
-                for item in &hidden_eligible_items {
+                for item in persist_admitted_hidden.iter().copied() {
                     let passes = output
                         .filter()
                         .is_none_or(|filter| filter.filter(&ValueProvider { pli: item, match_as_ascii: false }));
@@ -1690,18 +1731,16 @@ async fn finalize_target_views<E: EventSink + Clone + 'static, M: MetadataUpdate
     // even when a persist-rejected sibling survived the pipeline.
     let finalized_empty = !finalized_base.iter().any(|group| !group.channels.is_empty())
         && finalized_xtream.as_deref().is_none_or(|xtream| !xtream.iter().any(|group| !group.channels.is_empty()));
-    let intentional_empty = prepared.intentional_empty
-        || (finalized_empty
-            && target.filter.persist.is_some()
-            && hidden_eligible_items.iter().any(|item| {
-                target
-                    .filter
-                    .persist
-                    .as_ref()
-                    .is_none_or(|filter| filter.filter(&ValueProvider { pli: item, match_as_ascii: false }))
-            }));
+    let intentional_empty = (prepared.intentional_empty
+        && (target.filter.persist.is_none() || !persist_admitted_hidden.is_empty()))
+        || (finalized_empty && target.filter.persist.is_some() && !persist_admitted_hidden.is_empty());
     let options = TargetPlaylistPersistOptions {
-        accepted_empty_clusters: prepared.accepted_empty_clusters | prepared.hidden_empty_clusters,
+        // Empty-publication authority for hidden items is
+        // per-output (hidden_emptied_outputs /
+        // hidden_emptied_output_clusters above): a hide in one
+        // output must not clear another output that never admitted
+        // the hidden item.
+        accepted_empty_clusters: prepared.accepted_empty_clusters,
         replace_target_contents: ctx.replace_target_contents,
         replacement_deadline: ctx.publication_deadline.clone().filter(|_| ctx.replace_target_contents),
         library_empty,

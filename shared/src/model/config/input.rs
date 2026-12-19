@@ -340,7 +340,7 @@ pub use provider::{
 pub use radio::{
     default_radio_bitrate_kbps, parse_radio_station_id, radio_station_id, radio_station_id_from_url, radio_station_url,
     RadioFormat, RadioIdle, RadioInputConfigDto, RadioOrder, RadioStationDto, RADIO_BITRATE_MAX_KBPS,
-    RADIO_BITRATE_MIN_KBPS,
+    RADIO_BITRATE_MIN_KBPS, RADIO_MP3_BITRATES_KBPS,
 };
 use stalker::prepare_stalker_config;
 pub use tv::{

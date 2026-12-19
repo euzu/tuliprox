@@ -49,6 +49,10 @@ steps:
     radio_listen: { actor: listener-c, playback_id: pb-3 }
   - command_id: check-icy
     assert_icy: { playback_id: pb-1, stream_title_contains: "Testkit Artist - Test Tone" }
+  - command_id: check-icy-2
+    assert_icy: { playback_id: pb-2, stream_title_contains: "Testkit Artist - Test Tone" }
+  - command_id: check-icy-3
+    assert_icy: { playback_id: pb-3, stream_title_contains: "Testkit Artist - Test Tone" }
   - command_id: check-one-encoder
     assert_encoder_count: { equals: 1, timeout_millis: 10000 }
   - command_id: limited-listen-1

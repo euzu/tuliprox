@@ -341,6 +341,33 @@ impl Session {
         self.item_history.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
     }
 
+    /// Clears the current item once the lead-adjusted playback
+    /// position reaches its end. The feeder runs ahead of playback
+    /// by the lead, so an exhausted schedule must keep reporting
+    /// the playing track's tail until that point: an idle stop in
+    /// the window would otherwise save the last boundary position
+    /// and restart the track instead of resuming its tail.
+    /// Returns true when the item was cleared.
+    fn clear_current_item_if_ended(&self, total_samples: u64) -> bool {
+        let ended = {
+            let current = self.current_item.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            match current.as_ref() {
+                None => true,
+                Some(item) => {
+                    let adjusted = total_samples.saturating_sub(self.lead_samples.load(Ordering::SeqCst));
+                    let end_samples = item
+                        .start_samples
+                        .saturating_add(item.duration_ms.saturating_mul(u64::from(SAMPLE_RATE / 1000)));
+                    adjusted >= end_samples
+                }
+            }
+        };
+        if ended {
+            self.clear_current_item();
+        }
+        ended
+    }
+
     fn set_fed_samples(&self, samples: u64) { self.fed_samples.store(samples, Ordering::SeqCst); }
 
     fn set_lead_samples(&self, samples: u64) { self.lead_samples.store(samples, Ordering::SeqCst); }
@@ -665,12 +692,31 @@ fn spawn_ffmpeg(
 /// tokio reaps it in the background, as the handle drop path notes).
 async fn reap(role: &str, spawned: Spawned) { reap_with_timeout(role, spawned, Duration::from_secs(2)).await; }
 
-async fn reap_with_timeout(role: &str, mut spawned: Spawned, wait_timeout: Duration) {
-    // start_kill only sends the signal; kill().await would wait without
-    // a bound and make the timeout below unreachable.
-    let _ = spawned.child.start_kill();
+/// The wait and kill halves of one child reap, behind futures so a
+/// test can control the first wait result exactly.
+trait ChildReaper: Send {
+    fn wait(
+        &mut self,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = std::io::Result<std::process::ExitStatus>> + Send + '_>>;
+    fn kill(&mut self) -> std::pin::Pin<Box<dyn std::future::Future<Output = std::io::Result<()>> + Send + '_>>;
+}
+
+impl ChildReaper for Child {
+    fn wait(
+        &mut self,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = std::io::Result<std::process::ExitStatus>> + Send + '_>>
+    {
+        Box::pin(self.wait())
+    }
+
+    fn kill(&mut self) -> std::pin::Pin<Box<dyn std::future::Future<Output = std::io::Result<()>> + Send + '_>> {
+        Box::pin(self.kill())
+    }
+}
+
+async fn reap_loop(role: &str, wait_timeout: Duration, child: &mut dyn ChildReaper) {
     loop {
-        match tokio::time::timeout(wait_timeout, spawned.child.wait()).await {
+        match tokio::time::timeout(wait_timeout, child.wait()).await {
             Ok(Ok(_)) => break,
             Ok(Err(err)) => {
                 log::warn!("audio {role} child wait failed: {err}");
@@ -678,12 +724,19 @@ async fn reap_with_timeout(role: &str, mut spawned: Spawned, wait_timeout: Durat
             }
             Err(_) => {
                 log::warn!("audio {role} child did not exit within {wait_timeout:?}; killing again and waiting");
-                if tokio::time::timeout(wait_timeout, spawned.child.kill()).await.is_ok() {
+                if tokio::time::timeout(wait_timeout, child.kill()).await.is_ok() {
                     break;
                 }
             }
         }
     }
+}
+
+async fn reap_with_timeout(role: &str, mut spawned: Spawned, wait_timeout: Duration) {
+    // start_kill only sends the signal; kill().await would wait without
+    // a bound and make the timeout below unreachable.
+    let _ = spawned.child.start_kill();
+    reap_loop(role, wait_timeout, &mut spawned.child).await;
     if tokio::time::timeout(Duration::from_secs(1), &mut spawned.stderr_task).await.is_err() {
         spawned.stderr_task.abort();
     }
@@ -814,15 +867,30 @@ async fn run_feeder(
         // and retry the playout so added items resume cleanly.
         if !cleared_title {
             session.record_transition(total_samples, "");
-            session.clear_current_item();
             cleared_title = true;
         }
+        // The last item still plays out its lead-adjusted tail
+        // after the feeder exhausts the schedule: keep reporting
+        // its position until playback reaches the item end.
+        session.clear_current_item_if_ended(total_samples);
         for _ in 0..50 {
             if !feed_silence(&mut stdin, PCM_CHUNK_SAMPLES, &pacer, &mut total_samples, &session).await {
                 break 'outer;
             }
         }
     }
+}
+
+/// The read deadline for one decoder chunk: the earlier of the
+/// stall bound (no PCM within `stall_timeout` ends the track) and
+/// the next chunk's paced delivery instant (`lead` ahead of real
+/// time plus one chunk). At the chunk deadline the feeder owes the
+/// encoder a chunk, so silence goes out instead of waiting for a
+/// stalled decoder (and its cleanup) to produce or fail.
+fn decoder_read_deadline(last_pcm_at: Instant, stall_timeout: Duration, lead: Duration) -> Instant {
+    let stall_deadline = last_pcm_at + stall_timeout;
+    let chunk_deadline = last_pcm_at + lead + crate::audio::frames::samples_duration(PCM_CHUNK_SAMPLES, SAMPLE_RATE);
+    chunk_deadline.min(stall_deadline)
 }
 
 /// Runs one decoder for one track and feeds its PCM. Returns the
@@ -839,6 +907,8 @@ async fn run_decoder(
     pacer: &Pacer,
     total_samples: &mut u64,
 ) -> u64 {
+    const SILENCE_CHUNK: [u8; SILENCE_CHUNK_SAMPLES * BYTES_PER_SAMPLE] =
+        [0u8; SILENCE_CHUNK_SAMPLES * BYTES_PER_SAMPLE];
     if target == 0 {
         return 0;
     }
@@ -854,19 +924,34 @@ async fn run_decoder(
     let mut pending: Vec<u8> = Vec::new();
     let mut buffer = vec![0u8; READ_BUF];
     let mut halted = false;
+    let mut last_pcm_at = Instant::now();
     while fed < target && !halted {
         if session.stop_requested() || session.encoder_finished() {
             break;
         }
+        let deadline = decoder_read_deadline(last_pcm_at, settings.stall_timeout, settings.lead);
         let read = tokio::select! {
             biased;
             () = session.wait_halt() => None,
-            result = tokio::time::timeout(settings.stall_timeout, stdout.read(&mut buffer)) => Some(result),
+            result = tokio::time::timeout_at(deadline, stdout.read(&mut buffer)) => Some(result),
         };
         let Some(read) = read else { break };
         match read {
-            Err(_) | Ok(Err(_) | Ok(0)) => break, // stall or EOF ends the track
+            Err(_) => {
+                // No PCM by the chunk deadline: the encoder lead is
+                // spent, so paced silence goes out now instead of
+                // after the stall bound and decoder cleanup. The
+                // stall bound still ends a decoder that never resumes.
+                if Instant::now() >= last_pcm_at + settings.stall_timeout {
+                    break;
+                }
+                if !write_paced(stdin, &SILENCE_CHUNK, pacer, total_samples, session).await {
+                    halted = true;
+                }
+            }
+            Ok(Err(_) | Ok(0)) => break, // read error or EOF ends the track
             Ok(Ok(count)) => {
+                last_pcm_at = Instant::now();
                 pending.extend_from_slice(&buffer[..count]);
                 // Emit only whole sample frames, never past the target.
                 while fed < target {
@@ -1221,6 +1306,11 @@ impl Pipeline for AudioPipeline {
     fn is_dead(&self, handle: &Self::Handle) -> bool { handle.is_dead() }
 
     fn position(&self, handle: &Self::Handle) -> Option<(String, u64, Option<u64>)> { handle.position() }
+
+    fn resolve_on_demand_position(&self) -> Option<(String, u64, Option<u64>)> {
+        let guard = self.playout.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.item_at(epoch_ms_now()).map(|(item, offset)| (item.candidate_id.clone(), offset, Some(item.start_utc_ms)))
+    }
 }
 
 #[cfg(test)]
@@ -1289,18 +1379,39 @@ mod tests {
         assert_eq!(args[4], UnixOsString::from_vec(raw));
     }
 
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn reap_with_expired_wait_still_reaps_the_child() {
-        let spawned_pids: SharedVec<u32> = shared_vec();
-        let session = Session::with_spawned_pids(spawned_pids);
-        let settings = AudioSettings { ffmpeg_path: PathBuf::from("sleep"), ..AudioSettings::default() };
-        let spawned = spawn_ffmpeg(&settings, &[OsString::from("60")], false, &session).unwrap();
-        let pid = spawned.child.id().expect("sleeping child pid");
-        // A 1 ms wait budget expires before the kill lands; reap must
-        // keep waiting instead of reporting cleanup with the child alive.
-        reap_with_timeout("sleep", spawned, Duration::from_millis(1)).await;
-        assert!(!std::path::Path::new(&format!("/proc/{pid}")).exists(), "child {pid} must be reaped");
+    #[tokio::test(start_paused = true)]
+    async fn reap_loop_retries_with_a_kill_when_the_first_wait_times_out() {
+        use std::sync::atomic::AtomicUsize;
+        struct FakeChild {
+            waits: Arc<AtomicUsize>,
+            kills: Arc<AtomicUsize>,
+        }
+        impl ChildReaper for FakeChild {
+            fn wait(
+                &mut self,
+            ) -> std::pin::Pin<
+                Box<dyn std::future::Future<Output = std::io::Result<std::process::ExitStatus>> + Send + '_>,
+            > {
+                self.waits.fetch_add(1, Ordering::SeqCst);
+                Box::pin(std::future::pending())
+            }
+
+            fn kill(
+                &mut self,
+            ) -> std::pin::Pin<Box<dyn std::future::Future<Output = std::io::Result<()>> + Send + '_>> {
+                self.kills.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async { Ok(()) })
+            }
+        }
+        let waits = Arc::new(AtomicUsize::new(0));
+        let kills = Arc::new(AtomicUsize::new(0));
+        let mut fake = FakeChild { waits: Arc::clone(&waits), kills: Arc::clone(&kills) };
+        // The first wait never completes, so only the retry-and-kill
+        // path can return; a real child could exit inside the first
+        // budget and never exercise it.
+        reap_loop("sleep", Duration::from_millis(1), &mut fake).await;
+        assert_eq!(waits.load(Ordering::SeqCst), 1);
+        assert_eq!(kills.load(Ordering::SeqCst), 1, "the retry kill runs before cleanup returns");
     }
 
     #[cfg(unix)]
@@ -2000,6 +2111,40 @@ mod tests {
         assert_eq!(session.position(), Some(("a".to_string(), 100_000, Some(1_700_000_000_000))));
         session.clear_current_item();
         assert_eq!(session.position(), None);
+    }
+
+    #[test]
+    fn clear_current_item_if_ended_keeps_the_lead_adjusted_tail() {
+        let session = Session::new();
+        session.set_lead_samples(96_000);
+        session.record_item_start(4_800, "a", 1_000, 100_000, Some(1_700_000_000_000));
+        // Feeder exhausted the track and fed 1 s past its end, but
+        // playback (fed - lead) is still inside the final second.
+        let fed_inside_tail = 4_800 + 48 * 100_000 + 48_000;
+        session.set_fed_samples(fed_inside_tail);
+        assert!(!session.clear_current_item_if_ended(fed_inside_tail), "the tail still plays");
+        assert_eq!(
+            session.position(),
+            Some(("a".to_string(), 100_000, Some(1_700_000_000_000))),
+            "position caps at the item duration through the tail"
+        );
+        // Once playback reaches the item end the item clears.
+        let fed_at_end = 4_800 + 48 * 100_000 + 96_000;
+        assert!(session.clear_current_item_if_ended(fed_at_end), "the ended item clears");
+        assert_eq!(session.position(), None);
+    }
+
+    #[test]
+    fn decoder_read_deadline_is_the_earlier_of_chunk_and_stall() {
+        let base = Instant::now();
+        let lead = Duration::from_secs(2);
+        let chunk = base + lead + crate::audio::frames::samples_duration(PCM_CHUNK_SAMPLES, SAMPLE_RATE);
+        assert_eq!(decoder_read_deadline(base, Duration::from_secs(5), lead), chunk);
+        assert_eq!(
+            decoder_read_deadline(base, Duration::from_millis(500), lead),
+            base + Duration::from_millis(500),
+            "a stall bound inside the lead wins"
+        );
     }
 
     #[test]

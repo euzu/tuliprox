@@ -386,40 +386,47 @@ pub(crate) fn publish_database(
 }
 
 /// Invalidates the sorted index whenever publication made the replacement database visible.
+/// Publishes the staged database and invalidates its previous
+/// sorted index. The boolean reports whether the database itself
+/// was renamed into place (`true` whenever the rename landed, even
+/// when a later step fails), so callers can record a committed
+/// database separately from the publication error.
 pub(in crate::v3) fn publish_database_and_invalidate_sorted_index(
     temporary: &Path,
     destination: &Path,
     sync_directory: impl FnOnce(&Path) -> io::Result<()>,
-) -> io::Result<()> {
+) -> (bool, io::Result<()>) {
     let publish_error = match publish_database(temporary, destination, sync_directory) {
         Ok(()) => None,
         Err(error) if error.database_was_published() => Some(io::Error::from(error)),
-        Err(error) => return Err(io::Error::from(error)),
+        Err(error) => return (false, Err(io::Error::from(error))),
     };
     let invalidation_error = invalidate_sorted_index(destination).err();
     match (publish_error, invalidation_error) {
-        (Some(publish_error), Some(invalidation_error)) => Err(io::Error::new(
-            publish_error.kind(),
-            format!(
-                "database {} was published with unknown directory durability: {publish_error}; its previous sorted index could not be invalidated: {invalidation_error}",
-                destination.display()
-            ),
-        )),
-        (Some(publish_error), None) => Err(io::Error::new(
+        (Some(publish_error), Some(invalidation_error)) => {
+            (true, Err(io::Error::new(
+                publish_error.kind(),
+                format!(
+                    "database {} was published with unknown directory durability: {publish_error}; its previous sorted index could not be invalidated: {invalidation_error}",
+                    destination.display()
+                ),
+            )))
+        }
+        (Some(publish_error), None) => (true, Err(io::Error::new(
             publish_error.kind(),
             format!(
                 "database {} was published and its previous sorted index was invalidated, but publication durability remains unknown: {publish_error}",
                 destination.display()
             ),
-        )),
-        (None, Some(error)) => Err(io::Error::new(
+        ))),
+        (None, Some(error)) => (true, Err(io::Error::new(
             error.kind(),
             format!(
                 "database {} was published, but its previous sorted index could not be invalidated: {error}",
                 destination.display()
             ),
-        )),
-        (None, None) => Ok(()),
+        ))),
+        (None, None) => (true, Ok(())),
     }
 }
 

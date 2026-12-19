@@ -34,7 +34,8 @@ inputs:
           idle: keep_running
 ```
 
-Station names are unique per input (compared without case) and required. The bitrate stays between 64 and 320 kbit/s. Defaults:
+Station names are unique per input (compared without case) and required. The bitrate stays between 64 and 320 kbit/s; an
+`mp3` station must use one of 64, 80, 96, 112, 128, 160, 192, 224, 256, 320 kbit/s, the rates MP3 encodes exactly. Defaults:
 `order: shuffle`, `format: mp3`, `bitrate_kbps: 192`, `idle: on_demand`. The `radio:` block is only allowed
 on a `music_radio` input, and such an input needs at least one station.
 
