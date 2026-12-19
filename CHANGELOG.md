@@ -913,6 +913,16 @@
 
 ## ⚠️ Breaking Changes
 
+- **Deprecated `vesper_sync` player sync aliases removed.** Use the generic names introduced earlier; stored sync data
+  under `<storage_dir>/sync/` is unchanged:
+  - Config key `player_features.vesper_sync` on users and plans is removed in favor of `player_features.sync`. Because
+    `player_features` rejects unknown fields, configs that still set `vesper_sync` fail to load at startup or reload
+    with ``unknown field `vesper_sync` ``.
+  - Routes under `/api/v1/me/vesper-sync/*` are removed; use `/api/v1/me/sync/*`.
+  - Capability fields `vesper_sync` and `vesper_sync_path` are removed from `GET /api/v1/me/capabilities`; use `sync`
+    and `sync_path`.
+  - Request header `X-VesperTV-App` is no longer read or logged; send `X-Player-App: <app>/<version>`.
+
 - **Duplicate input or alias names across inputs now fail config loading.** Connection counters and health are
   keyed by account name, so a repeated name would silently share state. Rename the duplicate input or alias; the
   error names both inputs.
