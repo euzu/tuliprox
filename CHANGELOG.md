@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- **Shared live streams start 10 s behind live by default.** `reverse_proxy.stream.shared_burst_secs` now
+  defaults to `10` instead of `3`. With 3 s, streams whose data arrives in bursts with gaps of several seconds
+  (for example through a VPN) ran the player buffer empty and kept buffering. Set the value explicitly to keep
+  the previous delay.
+
 - **Explorer, library scan, and hidden-item fixes.** A bulk-tool save that finishes after a
   source reload no longer leaves every Apply button disabled; the rewrite dialog waits for its
   per-item provenance before applying; toggling off the last selected item clears the shift

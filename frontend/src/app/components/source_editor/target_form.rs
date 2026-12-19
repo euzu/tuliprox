@@ -683,9 +683,7 @@ pub fn ConfigTargetView(props: &ConfigTargetViewProps) -> Html {
                 <Card class="tp__config-view__card">
                 <div class="tp__config-view__cols-2">
                 { edit_field_bool!(target_form_state, translate.t(LABEL_ENABLED), enabled,  ConfigTargetFormAction::Enabled) }
-                { html_if!(!props.music_only, {
-                    edit_field_bool!(target_form_state, translate.t(LABEL_USE_MEMORY_CACHE), use_memory_cache,  ConfigTargetFormAction::UseMemoryCache)
-                }) }
+                { edit_field_bool!(target_form_state, translate.t(LABEL_USE_MEMORY_CACHE), use_memory_cache,  ConfigTargetFormAction::UseMemoryCache) }
                 </div>
                 { edit_field_text!(target_form_state, translate.t(LABEL_NAME), name, ConfigTargetFormAction::Name) }
                 { config_field_child!(translate.t(LABEL_FILTER), "TARGET_FORM.FILTER", {
@@ -730,9 +728,7 @@ pub fn ConfigTargetView(props: &ConfigTargetViewProps) -> Html {
                 <Card class="tp__config-view__card">
                     <div class="tp__config-view__cols-2">
                         { config_field_bool!(target_form_state.form, translate.t(LABEL_ENABLED), enabled) }
-                        { html_if!(!props.music_only, {
-                            config_field_bool!(target_form_state.form, translate.t(LABEL_USE_MEMORY_CACHE), use_memory_cache)
-                        }) }
+                        { config_field_bool!(target_form_state.form, translate.t(LABEL_USE_MEMORY_CACHE), use_memory_cache) }
                     </div>
                     { config_field!(target_form_state.form, translate.t(LABEL_NAME), name) }
                     { config_field_child!(

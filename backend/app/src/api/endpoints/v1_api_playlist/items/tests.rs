@@ -338,7 +338,7 @@ fn items_response_always_carries_skipped_records_and_notes_only_incomplete_listi
         total_matched: 1,
         skipped_records,
         items: Vec::new(),
-        matched_keys: Vec::new(),
+        matched_keys: HashSet::new(),
     };
 
     let healthy = response_json(Some(page(0)));
@@ -1283,7 +1283,7 @@ fn effective_hidden_target_delta_wins_over_input() {
 fn merge_hidden_items_slices_by_global_position() {
     let window = |offset: usize, limit: usize| PageWindow { offset, limit, limit_clamped: false };
     let preset =
-        || ItemPage { total_matched: 2, skipped_records: 0, items: vec![row(1), row(2)], matched_keys: Vec::new() };
+        || ItemPage { total_matched: 2, skipped_records: 0, items: vec![row(1), row(2)], matched_keys: HashSet::new() };
     let hidden = || vec![row(101), row(102), row(103)];
 
     let mut page = preset();
@@ -1297,18 +1297,18 @@ fn merge_hidden_items_slices_by_global_position() {
     assert_eq!(page.total_matched, 5);
     assert_eq!(row_ids(&page.items), vec![2, 101, 102]);
 
-    let mut page = ItemPage { total_matched: 2, skipped_records: 0, items: Vec::new(), matched_keys: Vec::new() };
+    let mut page = ItemPage { total_matched: 2, skipped_records: 0, items: Vec::new(), matched_keys: HashSet::new() };
     merge_hidden_items(&mut page, hidden(), window(4, 10));
     assert_eq!(row_ids(&page.items), vec![103]);
 
-    let mut page = ItemPage { total_matched: 2, skipped_records: 0, items: Vec::new(), matched_keys: Vec::new() };
+    let mut page = ItemPage { total_matched: 2, skipped_records: 0, items: Vec::new(), matched_keys: HashSet::new() };
     merge_hidden_items(&mut page, hidden(), window(5, 10));
     assert_eq!(page.total_matched, 5);
     assert_eq!(row_ids(&page.items), Vec::<i64>::new());
 
     // An offset at the usize ceiling must not overflow the
     // exclusive end; the total still counts every hidden row.
-    let mut page = ItemPage { total_matched: 2, skipped_records: 0, items: Vec::new(), matched_keys: Vec::new() };
+    let mut page = ItemPage { total_matched: 2, skipped_records: 0, items: Vec::new(), matched_keys: HashSet::new() };
     merge_hidden_items(&mut page, hidden(), window(usize::MAX, 1));
     assert_eq!(page.total_matched, 5);
     assert_eq!(row_ids(&page.items), Vec::<i64>::new());
@@ -1631,6 +1631,10 @@ async fn collect_page_tracked_retains_only_hidden_intersection_keys() {
     let records = vec![
         xtream_item(1, 101, "One", "UK", None),
         xtream_item(2, 102, "Two", "UK", None),
+        // A favourite copy of the hidden row shares its key:
+        // counting and projecting still see both stored rows, but
+        // the tracked key set deduplicates the key.
+        xtream_item(4, 102, "Two copy", "UK", None),
         xtream_item(3, 103, "Three", "UK", None),
     ];
     let track: HashSet<(String, &'static str, String)> =
@@ -1639,12 +1643,60 @@ async fn collect_page_tracked_retains_only_hidden_intersection_keys() {
     let page = collect_page_tracked(stream_of(records), |_| true, &filter, &[ItemField::Name], window, Some(&track))
         .await
         .unwrap();
-    assert_eq!(page.total_matched, 3);
+    assert_eq!(page.total_matched, 4);
+    assert_eq!(page.matched_keys.len(), 1, "duplicate favourite copies share one tracked key");
     assert_eq!(
         page.matched_keys,
-        vec![("input-a".to_string(), "live", "102".to_string())],
+        [("input-a".to_string(), "live", "102".to_string())].into_iter().collect::<HashSet<_>>(),
         "only the hidden intersection key is retained"
     );
+}
+
+#[tokio::test]
+async fn production_hidden_opener_reads_enabled_m3u_alias_databases() {
+    let fixture = hidden_fixture();
+    let app_config = &fixture.app_state.app_config;
+    let storage_dir = app_config.config.load().storage_dir.clone();
+    let mut parent_input = (*app_config.sources.load().inputs[0]).clone();
+    parent_input.aliases = Some(vec![tuliprox_core::model::ConfigInputAlias {
+        id: 2,
+        name: "input-a-alias".intern(),
+        url: "http://provider.example/alias.m3u".to_string(),
+        username: None,
+        password: None,
+        priority: 0,
+        max_connections: 1,
+        exp_date: None,
+        enabled: true,
+        stalker: None,
+        account_disabled_reason: None,
+    }]);
+    let parent_arc = Arc::new(parent_input);
+    for (name, mut record) in [
+        ("input-a", m3u_item(1, "p1", "Parent One", "News", None)),
+        ("input-a-alias", m3u_item(2, "p2", "Alias Only", "News", None)),
+    ] {
+        record.input_name = name.intern();
+        let group_name = record.group.clone();
+        let group = shared::model::PlaylistGroup {
+            id: 1,
+            title: group_name,
+            xtream_cluster: XtreamCluster::Live,
+            channels: vec![PlaylistItem::from(&record)],
+        };
+        let storage_path = crate::repository::get_input_storage_path(name, &storage_dir).await.unwrap();
+        let path = crate::repository::get_input_m3u_playlist_file_path(&storage_path, &Arc::from(name));
+        crate::repository::persist_input_m3u_playlist(app_config, &path, &[group]).await.unwrap();
+    }
+
+    let mut opener = production_hidden_opener(&fixture.app_state);
+    let mut stream = opener(Arc::clone(&parent_arc), XtreamCluster::Live).await.expect("hidden opener stream");
+    let mut names = Vec::new();
+    while let Some(entry) = futures::StreamExt::next(&mut stream).await {
+        names.push(entry.unwrap().name.to_string());
+    }
+    names.sort();
+    assert_eq!(names, vec!["Alias Only".to_string(), "Parent One".to_string()]);
 }
 
 #[tokio::test]

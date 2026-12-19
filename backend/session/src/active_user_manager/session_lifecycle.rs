@@ -747,10 +747,11 @@ impl ActiveUserManager {
         let connection_data = user_connections.by_key.get_mut(username)?;
         let now = current_time_secs();
         if let Some(session) = connection_data.sessions.iter_mut().find(|session| session.token == token) {
-            let version = match session.lifecycle {
-                PlaybackLifecycle::PendingProvider { ref data } => data.version.saturating_add(1),
-                _ => 1,
-            };
+            // The pending version follows the transition version this
+            // mark bumps, so it stays monotonic across episodes: a
+            // later pending episode never reuses version 1 of an
+            // earlier one.
+            let version = session.transition_version.saturating_add(1);
             // Capture counted status BEFORE lifecycle transition to PendingProvider.
             // is_counted() returns false for PendingProvider, so we must check first.
             let kind = if session.lifecycle.is_counted() {

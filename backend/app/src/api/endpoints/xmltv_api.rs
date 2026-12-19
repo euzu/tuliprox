@@ -1299,13 +1299,19 @@ mod tests {
         assert_eq!(
             super::get_epg_path_for_target_by_type_checked(&config, &target, TargetType::Xtream)
                 .expect("present xtream"),
-            Some(xtream_epg)
+            Some(xtream_epg.clone())
         );
 
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             fs::set_permissions(&xtream_storage, fs::Permissions::from_mode(0o000)).expect("block storage dir");
+            if fs::metadata(&xtream_epg).is_ok() {
+                // Privileged runs bypass directory mode bits:
+                // nothing to prove here.
+                fs::set_permissions(&xtream_storage, fs::Permissions::from_mode(0o755)).expect("restore storage dir");
+                return;
+            }
             let result = super::get_epg_path_for_target_by_type_checked(&config, &target, TargetType::Xtream);
             fs::set_permissions(&xtream_storage, fs::Permissions::from_mode(0o755)).expect("restore storage dir");
             assert!(result.is_err(), "inaccessible guide must be an error, got {result:?}");

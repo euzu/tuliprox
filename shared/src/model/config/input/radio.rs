@@ -96,6 +96,19 @@ impl RadioIdle {
 pub const RADIO_BITRATE_MIN_KBPS: u16 = 64;
 /// Highest station bitrate in kbit/s.
 pub const RADIO_BITRATE_MAX_KBPS: u16 = 320;
+/// The MPEG-1 Layer III bitrates inside the station range. An MP3
+/// station outside this table encodes at a different rate than
+/// configured, silently. AAC accepts every value in the range.
+pub const RADIO_MP3_BITRATES_KBPS: [u16; 10] = [64, 80, 96, 112, 128, 160, 192, 224, 256, 320];
+
+/// Whether one station bitrate is encodable exactly as configured
+/// in the given format.
+pub fn radio_bitrate_valid(format: RadioFormat, bitrate_kbps: u16) -> bool {
+    if !(RADIO_BITRATE_MIN_KBPS..=RADIO_BITRATE_MAX_KBPS).contains(&bitrate_kbps) {
+        return false;
+    }
+    format == RadioFormat::Aac || RADIO_MP3_BITRATES_KBPS.contains(&bitrate_kbps)
+}
 
 pub const fn default_radio_bitrate_kbps() -> u16 { 192 }
 
@@ -217,6 +230,17 @@ impl super::ConfigInputDto {
                     self.name
                 )));
             }
+            // The name rides in the icy-name response header, which
+            // cannot carry a line break: a trimmed interior break
+            // would only skip the header at stream time.
+            if station.name.contains(['\n', '\r']) {
+                let shown: String =
+                    station.name.chars().map(|c| if matches!(c, '\n' | '\r') { ' ' } else { c }).collect();
+                return Err(TuliproxError::ConfigInput(format!(
+                    "radio station '{shown}' name must not contain line breaks (input: {})",
+                    self.name
+                )));
+            }
             if !seen.insert(station.name.to_lowercase()) {
                 return Err(TuliproxError::ConfigInput(format!(
                     "duplicate radio station name '{}' (input: {})",
@@ -228,6 +252,15 @@ impl super::ConfigInputDto {
                     "radio station '{}' bitrate_kbps must be between {RADIO_BITRATE_MIN_KBPS} and \
                      {RADIO_BITRATE_MAX_KBPS} (input: {})",
                     station.name, self.name
+                )));
+            }
+            if station.format == RadioFormat::Mp3 && !RADIO_MP3_BITRATES_KBPS.contains(&station.bitrate_kbps) {
+                let allowed: Vec<String> = RADIO_MP3_BITRATES_KBPS.iter().map(u16::to_string).collect();
+                return Err(TuliproxError::ConfigInput(format!(
+                    "radio station '{}' bitrate_kbps for format mp3 must be one of {} (input: {})",
+                    station.name,
+                    allowed.join(", "),
+                    self.name
                 )));
             }
             station.logo = get_trimmed_string(station.logo.as_deref());
@@ -310,6 +343,28 @@ mod tests {
     }
 
     #[test]
+    fn mp3_bitrate_outside_the_layer_three_table_is_rejected() {
+        let err = radio_input(
+            "name: radio\ntype: music_radio\nradio:\n  stations:\n    - name: Jazz\n      bitrate_kbps: 65\n",
+        )
+        .unwrap_err();
+        assert_eq!(
+            err,
+            "config input error: radio station 'Jazz' bitrate_kbps for format mp3 must be one of \
+             64, 80, 96, 112, 128, 160, 192, 224, 256, 320 (input: radio)"
+        );
+        for bitrate in RADIO_MP3_BITRATES_KBPS {
+            assert!(radio_bitrate_valid(RadioFormat::Mp3, bitrate), "mp3 {bitrate} is a table rate");
+        }
+        assert!(!radio_bitrate_valid(RadioFormat::Mp3, 65));
+        assert!(radio_bitrate_valid(RadioFormat::Aac, 65), "aac accepts every rate in the range");
+        assert!(!radio_bitrate_valid(RadioFormat::Aac, 63));
+        let yaml = "name: radio\ntype: music_radio\nradio:\n  stations:\n    - name: Jazz\n      format: aac\n      bitrate_kbps: 65\n";
+        let input = radio_input(yaml).expect("aac at 65 kbit/s prepares");
+        assert_eq!(input.radio.as_ref().expect("radio block").stations[0].bitrate_kbps, 65);
+    }
+
+    #[test]
     fn bitrate_outside_the_encoder_range_is_rejected_with_exact_error() {
         for bitrate in [63, 321] {
             let yaml = format!(
@@ -363,6 +418,17 @@ mod tests {
         .unwrap_err();
         assert!(err.contains("radio station 'Jazz' has an invalid filter"), "{err}");
         assert!(err.contains("(input: radio)"), "{err}");
+    }
+
+    #[test]
+    fn station_name_with_a_line_break_is_rejected() {
+        let err = radio_input("name: radio\ntype: music_radio\nradio:\n  stations:\n    - name: \"Jazz\\nNight\"\n")
+            .unwrap_err();
+        assert!(err.contains("radio station"), "{err}");
+        assert!(err.contains("(input: radio)"), "{err}");
+        let err = radio_input("name: radio\ntype: music_radio\nradio:\n  stations:\n    - name: \"Jazz\\rNight\"\n")
+            .unwrap_err();
+        assert!(err.contains("radio station"), "{err}");
     }
 
     #[test]

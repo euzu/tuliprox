@@ -520,7 +520,8 @@ async fn disabled_failover_ends_stream_with_its_member() {
 #[tokio::test]
 async fn default_burst_trims_first_member_to_target() {
     let mut burst = Vec::new();
-    for i in 0..=5 {
+    // Newest keyframe at 12 s, default target 10 s behind it: GOP 2.
+    for i in 0..=12 {
         burst.extend(member_pcr_gop(SOLIS_PID, i, 2));
     }
     let env = GroupPlaybackEnv::builder(&["solis", "korath"])

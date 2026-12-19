@@ -461,7 +461,7 @@ async fn mark_pending_provider_tracks_metadata_on_session() {
     assert!(matches!(pending.reason_code, PendingProviderReason::GraceHold));
     assert_eq!(pending.deadline, 12_345);
     assert!(pending.created_at > 0);
-    assert_eq!(pending.version, 1);
+    assert_eq!(pending.version, session.transition_version, "pending version follows the transition version");
     assert!(pending.wake_source.is_none());
 }
 
@@ -602,6 +602,78 @@ async fn activate_pending_provider_ignores_stale_version_after_replacement() {
     assert_eq!(pending_data.version, second_version);
     assert!(pending_data.wake_source.is_none());
     assert_eq!(session.permission, UserConnectionPermission::GracePeriod);
+}
+
+#[tokio::test]
+async fn pending_version_stays_monotonic_across_activation() {
+    let config = Config::default();
+    let geoip = Arc::new(ArcSwapOption::<GeoIp>::default());
+    let event_manager = Arc::new(EventManager::new());
+    let manager = ActiveUserManager::new(&config, &geoip, &event_manager);
+    let addr: SocketAddr = "127.0.0.1:55025".parse().unwrap_or_else(|_| unreachable!());
+    let mut user = ProxyUserCredentials::default();
+    user.username = "pending-monotonic".to_string();
+    let _ = manager
+        .create_user_session(CreateUserSessionParams {
+            user: &user,
+            session_token: "tok-pending-monotonic",
+            virtual_id: 1005,
+            provider: "provider-a",
+            stream_url: "http://provider/live/1005.m3u8",
+            addr: &addr,
+            connection_permission: UserConnectionPermission::Allowed,
+            connection_kind: Some(ConnectionKind::Normal),
+            socket_bound: false,
+        })
+        .await;
+    let (first_version, first_transition) = manager
+        .mark_pending_provider_with_transition_version(
+            &user.username,
+            "tok-pending-monotonic",
+            PendingProviderReason::GraceHold,
+            5_000,
+        )
+        .await
+        .expect("first mark");
+    assert_eq!(first_version, first_transition, "pending version follows the transition version");
+    manager
+        .activate_pending_provider(
+            &user.username,
+            "tok-pending-monotonic",
+            first_version,
+            first_transition,
+            PendingProviderWakeSource::CapacityNotify,
+        )
+        .await;
+    let (second_version, second_transition) = manager
+        .mark_pending_provider_with_transition_version(
+            &user.username,
+            "tok-pending-monotonic",
+            PendingProviderReason::GraceHold,
+            6_000,
+        )
+        .await
+        .expect("second mark");
+    assert_eq!(second_version, second_transition, "the second episode does not restart the pending version at 1");
+    assert!(second_version > first_version, "pending versions increase across episodes");
+    // A stale activation fenced by the first episode leaves the second pending.
+    manager
+        .activate_pending_provider(
+            &user.username,
+            "tok-pending-monotonic",
+            first_version,
+            second_transition,
+            PendingProviderWakeSource::Timeout,
+        )
+        .await;
+    let session = manager
+        .get_and_update_user_session(&user.username, "tok-pending-monotonic")
+        .await
+        .expect("session should still exist");
+    assert!(
+        matches!(&session.lifecycle, PlaybackLifecycle::PendingProvider { data } if data.version == second_version),
+        "stale first-episode fence must not activate the second episode"
+    );
 }
 
 #[tokio::test]

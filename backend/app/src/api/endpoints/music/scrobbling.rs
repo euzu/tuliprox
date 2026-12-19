@@ -197,16 +197,25 @@ async fn put_listenbrainz(
 /// address a browser can reach. The path of a server entry is the
 /// reverse proxy subdirectory tuliprox is hosted under, so it stays;
 /// the caller appends the web UI prefix exactly once.
-fn configured_public_base(state: &AppState, username: &str) -> Option<String> {
+/// The explicit public server entry for one user, without the
+/// bind address fallback: only an entry written for publication
+/// counts as configured here.
+fn configured_server_base(state: &AppState, username: &str) -> Option<String> {
     let app_config = &state.app_config;
     let server_info = app_config
         .get_user_credentials(username)
         .and_then(|user| app_config.get_user_server_info(&user))
         .or_else(|| app_config.get_server_info("default"));
-    if let Some(info) = server_info {
-        if !info.host.trim().is_empty() && !info.protocol.trim().is_empty() {
-            return Some(info.get_base_url());
-        }
+    let info = server_info?;
+    if info.host.trim().is_empty() || info.protocol.trim().is_empty() {
+        return None;
+    }
+    Some(info.get_base_url())
+}
+
+fn configured_public_base(state: &AppState, username: &str) -> Option<String> {
+    if let Some(base) = configured_server_base(state, username) {
+        return Some(base);
     }
     let loaded = state.app_config.config.load();
     let host = loaded.api.host.trim().trim_matches(['[', ']']);
@@ -231,10 +240,11 @@ fn configured_public_base(state: &AppState, username: &str) -> Option<String> {
 /// The public callback URL `Last.fm` redirects the browser to. The
 /// route is mounted under the web UI path, so the URL is the public
 /// base (configured first, reverse proxy subdirectory included) plus
-/// that prefix exactly once. A configured public address wins over the request headers,
-/// because forwarded headers are only as trustworthy as the proxy
-/// that set them. The headers apply only when nothing is configured,
-/// and the listener address of this server is the last resort.
+/// that prefix exactly once. A configured public address wins over
+/// the request headers, because forwarded headers are only as
+/// trustworthy as the proxy that set them. The headers apply only
+/// when nothing is configured, and the listener address of this
+/// server is the last resort.
 /// First entry of a forwarded header value. Multi-hop proxies
 /// append their values with commas, so only the first entry names
 /// the client-facing host or scheme.
@@ -242,35 +252,61 @@ fn first_header_value(value: &str) -> Option<&str> {
     value.split(',').next().map(str::trim).filter(|segment| !segment.is_empty())
 }
 
-/// The public origin of this server for one user: the configured
-/// server entry first, then the forwarded host and scheme, then
-/// the Host header, then the local listener. A configured entry
-/// keeps its reverse proxy subdirectory; callers that mount at
-/// the server root keep that behavior from the configured URLs
-/// they already built. No trailing slash.
-pub(crate) fn public_origin(state: &AppState, username: &str, headers: &HeaderMap) -> String {
-    if let Some(base) = configured_public_base(state, username) {
-        return base.trim_end_matches('/').to_string();
-    }
+/// The origin a request's own headers name: forwarded host and
+/// scheme first, then the Host header.
+fn header_origin(headers: &HeaderMap) -> Option<String> {
     let host = headers
         .get("x-forwarded-host")
         .and_then(|value| value.to_str().ok())
         .and_then(first_header_value)
-        .or_else(|| headers.get(header::HOST).and_then(|value| value.to_str().ok()).and_then(first_header_value));
-    if let Some(host) = host {
-        let forwarded_proto = headers.get("x-forwarded-proto").and_then(|value| value.to_str().ok());
-        let scheme = if forwarded_proto
-            .and_then(|value| value.split(',').next())
-            .is_some_and(|value| value.trim().eq_ignore_ascii_case("https"))
-        {
-            "https"
-        } else {
-            "http"
-        };
-        format!("{scheme}://{host}")
+        .or_else(|| headers.get(header::HOST).and_then(|value| value.to_str().ok()).and_then(first_header_value))?;
+    let forwarded_proto = headers.get("x-forwarded-proto").and_then(|value| value.to_str().ok());
+    let scheme = if forwarded_proto
+        .and_then(|value| value.split(',').next())
+        .is_some_and(|value| value.trim().eq_ignore_ascii_case("https"))
+    {
+        "https"
     } else {
-        state.app_config.config.load().api.local_server_info().get_base_url().trim_end_matches('/').to_string()
+        "http"
+    };
+    Some(format!("{scheme}://{host}"))
+}
+
+fn listener_origin(state: &AppState) -> String {
+    state.app_config.config.load().api.local_server_info().get_base_url().trim_end_matches('/').to_string()
+}
+
+/// The public origin of this server for one user: the configured
+/// base (server entry or bind address) first, then the forwarded
+/// host and scheme, then the Host header, then the local
+/// listener. A configured entry keeps its reverse proxy
+/// subdirectory; callers that mount at the server root keep that
+/// behavior from the configured URLs they already built. No
+/// trailing slash. The callback URL uses this ordering so a
+/// forwarded header cannot redirect it to an attacker host.
+pub(crate) fn public_origin(state: &AppState, username: &str, headers: &HeaderMap) -> String {
+    if let Some(base) = configured_public_base(state, username) {
+        return base.trim_end_matches('/').to_string();
     }
+    header_origin(headers).unwrap_or_else(|| listener_origin(state))
+}
+
+/// The public origin for station URLs handed to external
+/// players: the explicit server entry first, then the request
+/// headers, then the bind address, then the local listener. The
+/// bind address names only this machine, so behind a public
+/// reverse proxy it must not win over the arriving host.
+pub(crate) fn station_public_origin(state: &AppState, username: &str, headers: &HeaderMap) -> String {
+    if let Some(base) = configured_server_base(state, username) {
+        return base.trim_end_matches('/').to_string();
+    }
+    if let Some(origin) = header_origin(headers) {
+        return origin;
+    }
+    if let Some(base) = configured_public_base(state, username) {
+        return base.trim_end_matches('/').to_string();
+    }
+    listener_origin(state)
 }
 
 fn callback_url(state: &AppState, username: &str, headers: &HeaderMap) -> String {
@@ -1154,6 +1190,26 @@ mod tests {
             super::callback_url(&state, "alice", &headers),
             "https://music.example/api/v1/subsonic/lastfm/callback"
         );
+    }
+
+    #[tokio::test]
+    async fn station_public_origin_prefers_request_host_over_the_bind_address() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let state = test_state(dir.path(), "https://api.listenbrainz.org", false);
+        {
+            let mut cfg = (**state.app_config.config.load()).clone();
+            cfg.api.host = "127.0.0.1".to_string();
+            cfg.api.port = 18080;
+            state.app_config.config.store(Arc::new(cfg));
+        }
+        let mut headers = HeaderMap::new();
+        headers.insert("host", "music.example".parse().expect("host"));
+        assert_eq!(super::station_public_origin(&state, "alice", &headers), "http://music.example");
+
+        let mut headers = HeaderMap::new();
+        headers.insert("x-forwarded-host", "music.example".parse().expect("forwarded host"));
+        headers.insert("x-forwarded-proto", "https".parse().expect("forwarded proto"));
+        assert_eq!(super::station_public_origin(&state, "alice", &headers), "https://music.example");
     }
 
     #[tokio::test]

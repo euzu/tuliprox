@@ -1557,18 +1557,52 @@ async fn masking_discard_items(
             if aliases.parent_of(section_name) != Some(parent.as_str()) {
                 continue;
             }
-            if let Some(existing) = section(sections, item.kind).get(&item.id) {
+            if section(sections, item.kind).contains_key(&item.id) {
+                // Reset only the fields the rewrite owns on the
+                // parent: the masking entry keeps its remaining
+                // fields (numbering, EPG assignment, ...) instead of
+                // losing the whole entry to a name or title rewrite.
                 discards.push(OverridePatchItem {
                     kind: item.kind,
                     input: Some(section_name.clone()),
                     id: item.id.clone(),
-                    patch: discard_patch(Some(existing)),
+                    patch: scoped_discard_patch(&item.patch),
                     hint: String::new(),
                 });
             }
         }
     }
     Ok(discards)
+}
+
+/// Resets exactly the fields `patch` touches, for the masking
+/// alias entries a rewrite must unmask without erasing their
+/// unrelated fields.
+fn scoped_discard_patch(patch: &ItemOverridePatch) -> ItemOverridePatch {
+    fn scoped<T>(op: Option<&OverrideFieldOp<T>>) -> Option<OverrideFieldOp<T>> { op.map(|_| OverrideFieldOp::Reset) }
+    ItemOverridePatch {
+        audio_track: scoped(patch.audio_track.as_ref()),
+        cast: scoped(patch.cast.as_ref()),
+        catchup: scoped(patch.catchup.as_ref()),
+        chno: scoped(patch.chno.as_ref()),
+        director: scoped(patch.director.as_ref()),
+        epg_channel_id: scoped(patch.epg_channel_id.as_ref()),
+        genre: scoped(patch.genre.as_ref()),
+        group: scoped(patch.group.as_ref()),
+        logo: scoped(patch.logo.as_ref()),
+        logo_small: scoped(patch.logo_small.as_ref()),
+        name: scoped(patch.name.as_ref()),
+        parent_code: scoped(patch.parent_code.as_ref()),
+        plot: scoped(patch.plot.as_ref()),
+        rating: scoped(patch.rating.as_ref()),
+        rec: scoped(patch.rec.as_ref()),
+        release_date: scoped(patch.release_date.as_ref()),
+        time_shift: scoped(patch.time_shift.as_ref()),
+        title: scoped(patch.title.as_ref()),
+        tmdb: scoped(patch.tmdb.as_ref()),
+        hidden: scoped(patch.hidden.as_ref()),
+        remove_unknown: Vec::new(),
+    }
 }
 
 fn discard_patch(existing: Option<&ItemOverride>) -> ItemOverridePatch {

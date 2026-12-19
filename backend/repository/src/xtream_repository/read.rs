@@ -565,7 +565,7 @@ pub async fn persist_input_xtream_playlist_with_empty_replacements(
         let col = processed_scratch.take(cluster);
 
         // persist playlist
-        if let Err(err) = write_playlists_to_file(
+        let (_committed, result) = write_playlists_to_file(
             app_config,
             storage_path,
             false,
@@ -574,8 +574,8 @@ pub async fn persist_input_xtream_playlist_with_empty_replacements(
             replace_empty_clusters,
             None,
         )
-        .await
-        {
+        .await;
+        if let Err(err) = result {
             errors.push(format!("Persisting collection failed:{err}"));
         }
 

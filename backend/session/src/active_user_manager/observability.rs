@@ -393,7 +393,11 @@ impl ActiveUserManager {
         connection_data: &UserConnectionData,
         username: &str,
     ) -> Option<DivergenceSnapshot> {
-        log_enabled!(log::Level::Debug).then(|| Self::build_divergence_snapshot(connection_data, username))
+        // Tests always build the snapshot so lock-ordering fixtures
+        // exercise the cache lock even with Debug logging compiled
+        // or filtered out; the debug! output stays level-gated.
+        (log_enabled!(log::Level::Debug) || cfg!(test))
+            .then(|| Self::build_divergence_snapshot(connection_data, username))
     }
 
     pub(super) fn build_divergence_snapshot(

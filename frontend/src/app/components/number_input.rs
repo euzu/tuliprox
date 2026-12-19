@@ -94,7 +94,13 @@ pub(crate) fn decide_float_input(raw: &str) -> FloatInputDecision {
     if !body.chars().all(|c| c.is_ascii_digit() || matches!(c, ',' | '.' | '_')) {
         return FloatInputDecision::Restore;
     }
-    FloatInputDecision::Emit(parse_localized_float(raw))
+    // Nonempty text that parses to nothing (for example a pasted
+    // grouping underscore) restores the saved value: emitting None
+    // would clear the setting as if the user had emptied the field.
+    match parse_localized_float(raw) {
+        Some(value) => FloatInputDecision::Emit(Some(value)),
+        None => FloatInputDecision::Restore,
+    }
 }
 
 /// Whether a keydown may reach the number field. Modified keys
@@ -446,6 +452,10 @@ mod tests {
         assert_eq!(decide_float_input("abc"), FloatInputDecision::Restore);
         assert_eq!(decide_float_input("1.5x"), FloatInputDecision::Restore);
         assert_eq!(decide_float_input("--1"), FloatInputDecision::Restore);
+        // Grouping-only text passes the character check but parses to
+        // nothing: it must restore, never emit an intentional clear.
+        assert_eq!(decide_float_input("_"), FloatInputDecision::Restore);
+        assert_eq!(decide_float_input("-_"), FloatInputDecision::Restore);
         // Localized values and a lone sign keep their behavior.
         assert_eq!(decide_float_input("1_000,23"), FloatInputDecision::Emit(Some(1000.23)));
         assert_eq!(decide_float_input("-5,5"), FloatInputDecision::Emit(Some(-5.5)));

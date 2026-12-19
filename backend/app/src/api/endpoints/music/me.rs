@@ -278,8 +278,10 @@ fn admin_music_subject(target_name: &str, issuer: &str) -> String { format!("adm
 
 /// The issuing web username of one admin request, or the local
 /// sentinel when the request carries no verified claims.
+/// Authenticated issuers carry the `user:` kind prefix so an
+/// account named `local` can never read as the local-mode issuer.
 fn admin_issuer_name(claims: Option<&Extension<crate::api::auth_middleware::VerifiedClaims>>) -> String {
-    claims.map_or_else(|| ADMIN_LOCAL_ISSUER.to_string(), |extension| extension.0 .0.username.clone())
+    claims.map_or_else(|| ADMIN_LOCAL_ISSUER.to_string(), |extension| format!("user:{}", extension.0 .0.username))
 }
 
 /// One resolved read access for the shared browse handlers: the
@@ -3945,16 +3947,21 @@ fn admin_issuer_still_allowed(state: &AppState, issuer: &str) -> bool {
     if issuer == ADMIN_LOCAL_ISSUER {
         return true;
     }
+    // Only the authenticated issuer kind follows the live account
+    // checks; any other bare issuer string fails closed.
+    let Some(username) = issuer.strip_prefix("user:") else {
+        return false;
+    };
     let loaded = state.app_config.config.load();
     if let Some(live) = loaded
         .web_ui
         .as_ref()
         .and_then(|ui| ui.auth.as_ref())
-        .and_then(|auth| auth.resolve_permissions_if_known(issuer))
+        .and_then(|auth| auth.resolve_permissions_if_known(username))
     {
         return live.contains(Permission::PlaylistRead);
     }
-    match state.app_config.get_user_credentials(issuer) {
+    match state.app_config.get_user_credentials(username) {
         Some(credentials) => {
             !credentials.permission_denied(&state.app_config)
                 && tuliprox_core::model::api_user_permissions(&credentials.player_features)
@@ -11476,12 +11483,12 @@ mod tests {
     async fn admin_media_token_of_a_deleted_issuer_no_longer_resolves() {
         let env = setup_env().await;
         let secret = &env.state.app_config.access_token_secret;
-        let ghost_subject = admin_music_subject("musiconly", "ghost-user");
+        let ghost_subject = admin_music_subject("musiconly", "user:ghost-user");
         let ghost_token = create_bound_access_token(secret, 3600, scope::ADMIN_MUSIC_COVER, &ghost_subject, "cover-1");
         let denied = resolve_admin_media_user(
             &env.state,
             "musiconly",
-            "ghost-user",
+            "user:ghost-user",
             &ghost_token,
             scope::ADMIN_MUSIC_COVER,
             "cover-1",
@@ -11505,7 +11512,7 @@ mod tests {
         let wrong_issuer = resolve_admin_media_user(
             &env.state,
             "musiconly",
-            "ghost-user",
+            "user:ghost-user",
             &local_token,
             scope::ADMIN_MUSIC_COVER,
             "cover-1",
@@ -11515,6 +11522,49 @@ mod tests {
             wrong_issuer.err().map(|response| response.status()),
             Some(StatusCode::UNAUTHORIZED),
             "a token minted for another issuer must not verify"
+        );
+    }
+
+    #[test]
+    fn authenticated_local_username_is_not_the_local_mode_issuer() {
+        let claims = Extension(crate::api::auth_middleware::VerifiedClaims(shared::model::Claims {
+            username: "local".to_string(),
+            iss: "test".to_string(),
+            iat: 0,
+            exp: 0,
+            roles: shared::model::RoleSet::default(),
+            permissions: shared::model::PermissionSet::default(),
+            pwd_version: 0,
+            subject_id: None,
+            permission_schema_version: 0,
+        }));
+        assert_eq!(
+            admin_issuer_name(Some(&claims)),
+            "user:local",
+            "an authenticated account named local carries the user issuer kind"
+        );
+        assert_eq!(admin_issuer_name(None), ADMIN_LOCAL_ISSUER, "no-auth setup keeps the local issuer kind");
+    }
+
+    #[tokio::test]
+    async fn admin_media_token_of_an_authenticated_local_user_needs_the_live_grant() {
+        let env = setup_env().await;
+        let secret = &env.state.app_config.access_token_secret;
+        let subject = admin_music_subject("musiconly", "user:local");
+        let token = create_bound_access_token(secret, 3600, scope::ADMIN_MUSIC_COVER, &subject, "cover-1");
+        let denied = resolve_admin_media_user(
+            &env.state,
+            "musiconly",
+            "user:local",
+            &token,
+            scope::ADMIN_MUSIC_COVER,
+            "cover-1",
+        )
+        .await;
+        assert_eq!(
+            denied.err().map(|response| response.status()),
+            Some(StatusCode::FORBIDDEN),
+            "no live account named local holds PlaylistRead, so the token must not resolve"
         );
     }
 

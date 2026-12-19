@@ -49,7 +49,6 @@ async fn curation_tmdb_client_construction_reports_safe_phases_and_continues_pub
                     epg: Vec::new(),
                     processing: PipelineStats::default(),
                     accepted_empty_clusters: ClusterFlags::empty(),
-                    hidden_empty_clusters: ClusterFlags::empty(),
                     intentional_empty: false,
                     hidden_eligible_items: Vec::new(),
                     library_empty: tuliprox_repository::LibraryEmptyPublication::None,

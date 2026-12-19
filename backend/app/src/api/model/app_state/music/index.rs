@@ -19,11 +19,45 @@ use tokio_util::sync::CancellationToken;
 const MUSIC_INDEX_REBUILD_RETRY_DELAY: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Whether a Deezer job outcome changed the published index
-/// inputs. Only persisted changes count: an unsaved download or
-/// folder decision would reload unchanged on the next job and
+/// inputs. A folder decision that reached disk counts even when a
+/// later artwork cache write failed, so the committed decision
+/// publishes now instead of waiting for an unrelated trigger.
+/// Downloads count only when the combined write persisted them:
+/// an unsaved download would reload unchanged on the next job and
 /// rebuild forever.
 fn deezer_outcome_needs_rebuild(outcome: &crate::library::ResolutionRunOutcome) -> bool {
-    outcome.cache_persisted && (outcome.artwork.downloads > 0 || outcome.folders.changed)
+    outcome.folders.persisted_changed || (outcome.artwork.downloads > 0 && outcome.cache_persisted)
+}
+
+/// Whether applying the overrides can turn any entry into a
+/// Deezer candidate. An override that names a known artist and
+/// album makes a tagless track searchable even though its raw
+/// tags yield no candidate.
+fn override_candidates_exist(
+    entries: &[crate::library::MetadataCacheEntry],
+    scan_dirs: &[MusicScanDir],
+    overrides: &std::collections::BTreeMap<String, crate::library::TrackMetadataOverride>,
+) -> bool {
+    if overrides.is_empty() {
+        return false;
+    }
+    let roots: Vec<(std::path::PathBuf, bool, String)> = scan_dirs
+        .iter()
+        .map(|dir| (std::path::PathBuf::from(&dir.path), dir.recursive, dir.name_pattern.clone()))
+        .collect();
+    let effective: Vec<crate::library::MetadataCacheEntry> = entries
+        .iter()
+        .map(|entry| match overrides.get(&entry.file_path) {
+            Some(override_entry) => {
+                let derived =
+                    crate::library::derive_music_names_for_path(std::path::Path::new(&entry.file_path), &roots);
+                crate::library::apply_override_to_entry_with_derived(entry, Some(override_entry), Some(&derived))
+                    .into_owned()
+            }
+            None => entry.clone(),
+        })
+        .collect();
+    !candidates_from_scan_dirs(&effective, scan_dirs).is_empty()
 }
 
 impl AppState {
@@ -63,6 +97,63 @@ impl AppState {
                 app_state.spawn_music_index_rebuild();
             }
         });
+    }
+
+    /// Stamp resets still owed for one metadata storage path.
+    fn pending_stamp_resets_for(&self, storage_path: &std::path::Path) -> std::collections::HashSet<String> {
+        self.music_pending_stamp_resets
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(storage_path)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    fn remember_pending_stamp_resets(&self, storage_path: &std::path::Path, owed: std::collections::HashSet<String>) {
+        if owed.is_empty() {
+            return;
+        }
+        self.music_pending_stamp_resets
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entry(storage_path.to_path_buf())
+            .or_default()
+            .extend(owed);
+    }
+
+    /// Clears the missing stamps of every live path plus any reset
+    /// still owed from an earlier failed save, scoped to the
+    /// captured storage path. Returns false when the save failed:
+    /// the obligation is retained for the retry rebuild, whose
+    /// prune must not count an absence from the old stamp.
+    async fn reset_live_override_stamps(
+        &self,
+        storage_path: &std::path::Path,
+        live_paths: &std::collections::HashSet<String>,
+    ) -> bool {
+        let overrides_store =
+            MusicOverrideStore::new(storage_path.to_path_buf(), Arc::clone(&self.music_override_lock));
+        let mut clear_paths = live_paths.clone();
+        clear_paths.extend(self.pending_stamp_resets_for(storage_path));
+        if let Err(err) = overrides_store.clear_live_stamps(&clear_paths).await {
+            error!("Music override stamp reset failed: {err}");
+            let owed: std::collections::HashSet<String> = match overrides_store.load().await {
+                Ok(map) => clear_paths
+                    .iter()
+                    .filter(|path| map.get(*path).is_some_and(|entry| entry.missing_since_ms.is_some()))
+                    .cloned()
+                    .collect(),
+                Err(_) => clear_paths,
+            };
+            self.remember_pending_stamp_resets(storage_path, owed);
+            return false;
+        }
+        self.forget_pending_stamp_resets(storage_path);
+        true
+    }
+
+    fn forget_pending_stamp_resets(&self, storage_path: &std::path::Path) {
+        self.music_pending_stamp_resets.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(storage_path);
     }
 
     async fn rebuild_music_index(self: &Arc<Self>) {
@@ -170,13 +261,7 @@ impl AppState {
         let overrides_store = MusicOverrideStore::new(storage_path.clone(), Arc::clone(&self.music_override_lock));
         let live_paths: std::collections::HashSet<String> =
             entries.iter().map(|entry| entry.file_path.clone()).collect();
-        if let Err(err) = overrides_store.clear_live_stamps(&live_paths).await {
-            // A failed reset leaves the old durable stamp in place.
-            // Publishing anyway would let a later complete prune
-            // count a short absence from that old stamp, so fail
-            // the rebuild and let the retry reset it once storage
-            // recovers. Pruning stays gated on catalog_complete.
-            error!("Music override stamp reset failed: {err}");
+        if !self.reset_live_override_stamps(&storage_path, &live_paths).await {
             return false;
         }
         if catalog_complete {
@@ -318,6 +403,7 @@ impl AppState {
         if !has_deezer_dir
             && folder_clusters_from_entries(&entries, &scan_dirs).is_empty()
             && candidates_from_scan_dirs(&entries, &scan_dirs).is_empty()
+            && !override_candidates_exist(&entries, &scan_dirs, &overrides)
         {
             return;
         }
@@ -419,7 +505,7 @@ fn library_rescan_action(message: &EventMessage) -> LibraryRescanAction {
 
 #[cfg(test)]
 mod tests {
-    use super::{library_rescan_action, LibraryRescanAction};
+    use super::{deezer_outcome_needs_rebuild, library_rescan_action, override_candidates_exist, LibraryRescanAction};
     use shared::model::{
         EventMessage, LibraryScanResult, PlaylistUpdateProgressDetail, PlaylistUpdateProgressEvent,
         PlaylistUpdateRunId, PlaylistUpdateRunOrder,
@@ -436,6 +522,79 @@ mod tests {
             files_skipped: 0,
             errors,
         }
+    }
+
+    #[test]
+    fn deezer_rebuild_follows_committed_folder_changes_past_a_failed_artwork_save() {
+        let mut outcome = crate::library::ResolutionRunOutcome {
+            artwork: crate::library::DeezerRunSummary { downloads: 1, ..Default::default() },
+            folders: crate::library::FolderRunSummary {
+                changed: true,
+                cache_persisted: false,
+                persisted_changed: true,
+                ..Default::default()
+            },
+            cache_persisted: false,
+        };
+        assert!(
+            deezer_outcome_needs_rebuild(&outcome),
+            "a folder decision that reached disk rebuilds even when the later artwork save failed"
+        );
+        outcome.folders.persisted_changed = false;
+        assert!(
+            !deezer_outcome_needs_rebuild(&outcome),
+            "an unsaved download alone must not rebuild: the next job would repeat it forever"
+        );
+        outcome.cache_persisted = true;
+        assert!(deezer_outcome_needs_rebuild(&outcome), "a fully persisted download rebuilds");
+        outcome.artwork.downloads = 0;
+        outcome.cache_persisted = false;
+        assert!(!deezer_outcome_needs_rebuild(&outcome), "no committed change needs no rebuild");
+    }
+
+    #[test]
+    fn override_supplied_names_can_create_deezer_candidates() {
+        let entry = crate::library::MetadataCacheEntry::new(
+            "/music/Song.mp3".to_string(),
+            10,
+            1,
+            crate::library::MediaMetadata::Music(crate::library::MusicMetadata {
+                title: "Song".to_string(),
+                ..crate::library::MusicMetadata::default()
+            }),
+        );
+        let scan_dirs = vec![crate::library::MusicScanDir {
+            path: "/music".to_string(),
+            name: String::new(),
+            content_type: shared::model::LibraryContentType::Music,
+            recursive: true,
+            name_pattern: String::new(),
+        }];
+        let entries = vec![entry];
+        assert!(
+            !override_candidates_exist(&entries, &scan_dirs, &std::collections::BTreeMap::new()),
+            "a tagless track without an override stays unsearchable"
+        );
+        let overrides = std::collections::BTreeMap::from([(
+            "/music/Song.mp3".to_string(),
+            crate::library::TrackMetadataOverride {
+                artist: Some("Known Artist".to_string()),
+                album: Some("Known Album".to_string()),
+                ..Default::default()
+            },
+        )]);
+        assert!(
+            override_candidates_exist(&entries, &scan_dirs, &overrides),
+            "an override that names artist and album makes the track a candidate"
+        );
+        let title_only = std::collections::BTreeMap::from([(
+            "/music/Song.mp3".to_string(),
+            crate::library::TrackMetadataOverride { title: Some("Other Title".to_string()), ..Default::default() },
+        )]);
+        assert!(
+            !override_candidates_exist(&entries, &scan_dirs, &title_only),
+            "an override without a known artist leaves the track unsearchable"
+        );
     }
 
     fn progress(detail: PlaylistUpdateProgressDetail, result: Option<LibraryScanResult>) -> EventMessage {
@@ -649,6 +808,16 @@ mod tests {
         let stamped = store.get(&track_path).await.expect("live override loads").expect("live override kept");
         let stamp = stamped.missing_since_ms.expect("complete rebuild stamps a missing override");
         let published_before = state.music_index.built_at_ms();
+        // Age the stamp past the retention window: if a later retry
+        // prunes from this old stamp instead of the reset obligation
+        // the failed save left behind, the override is lost at once.
+        let overrides_file = store.overrides_file();
+        let mut overrides_json: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&overrides_file).expect("overrides file reads"))
+                .expect("overrides file parses");
+        overrides_json[&track_path]["missing_since_ms"] = serde_json::json!(1000);
+        std::fs::write(&overrides_file, serde_json::to_string_pretty(&overrides_json).expect("overrides serialize"))
+            .expect("aged stamp writes");
 
         // The track row returns while another row is unreadable, so
         // pruning is skipped and only the stamp reset can clear the
@@ -671,6 +840,16 @@ mod tests {
             .expect("broken catalog writes");
         std::fs::set_permissions(&storage_path, std::fs::Permissions::from_mode(0o500))
             .expect("override directory locked");
+        // A privileged test process bypasses directory mode bits:
+        // probe whether writes are actually blocked and skip when
+        // they are not, so the case asserts only what it can prove.
+        let probe = storage_path.join(".write-probe");
+        if std::fs::write(&probe, b"probe").is_ok() {
+            let _ = std::fs::remove_file(&probe);
+            std::fs::set_permissions(&storage_path, std::fs::Permissions::from_mode(0o700))
+                .expect("override directory restored");
+            return;
+        }
         let locked_rebuild = state.rebuild_music_index_once(state.music_index.begin_rebuild()).await;
         std::fs::set_permissions(&storage_path, std::fs::Permissions::from_mode(0o700))
             .expect("override directory restored");
@@ -683,12 +862,26 @@ mod tests {
         );
         assert_eq!(state.music_index.track_count(), 0, "the previous empty index stays live");
 
-        // After storage recovers, the retry clears the stamp.
+        // The track disappears again before storage recovers. The
+        // retry must still owe the reset: clearing the aged stamp
+        // first makes the absence start a fresh retention period
+        // instead of pruning the override from the old stamp.
+        let library_dir = storage_path.join("library");
+        for entry in std::fs::read_dir(&library_dir).expect("library dir lists") {
+            let entry_path = entry.expect("library entry").path();
+            if entry_path.extension().is_some_and(|ext| ext == "json")
+                && entry_path.file_name().is_some_and(|name| name != "broken.json")
+            {
+                std::fs::remove_file(&entry_path).expect("catalog entry removed");
+            }
+        }
         tokio::fs::remove_file(storage_path.join("library").join("broken.json")).await.expect("broken row removed");
         state.rebuild_music_index().await;
-        assert_eq!(state.music_index.track_count(), 1);
-        let cleared = store.get(&track_path).await.expect("live override loads").expect("live override kept");
-        assert_eq!(cleared.missing_since_ms, None, "the retried rebuild clears the stamp");
+        assert_eq!(state.music_index.track_count(), 0);
+        let kept = store.get(&track_path).await.expect("live override loads").expect("live override kept");
+        assert_eq!(kept.title.as_deref(), Some("Edited Song"));
+        let fresh_stamp = kept.missing_since_ms.expect("the new absence starts a fresh retention period");
+        assert!(fresh_stamp > 1000, "the retry must not prune from the aged stamp, got {fresh_stamp}");
         let _ = stamp;
     }
 
@@ -1243,7 +1436,12 @@ mod tests {
 
         let folder_changed = ResolutionRunOutcome {
             artwork: DeezerRunSummary::default(),
-            folders: FolderRunSummary { changed: true, cache_persisted: true, ..Default::default() },
+            folders: FolderRunSummary {
+                changed: true,
+                cache_persisted: true,
+                persisted_changed: true,
+                ..Default::default()
+            },
             cache_persisted: true,
         };
         assert!(deezer_outcome_needs_rebuild(&folder_changed), "a persisted folder change rebuilds");

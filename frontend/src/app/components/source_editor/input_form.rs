@@ -1542,7 +1542,10 @@ pub fn ConfigInputView(props: &ConfigInputViewProps) -> Html {
     html! {
         <div class="tp__source-editor-form tp__config-view-page">
           <div class="tp__source-editor-form__toolbar tp__form-page__toolbar">
-             if let Some(error_key) = *apply_error {
+             if let Some(error_key) = radio::visible_apply_error(
+                 *apply_error,
+                 input_form_state.data().radio.as_ref().map_or(&[][..], |radio| radio.stations.as_slice()),
+             ) {
                  <p class="tp__radio-station-dialog__error">{ translate.t(error_key) }</p>
              }
              <TextButton class={concat_string!("secondary", if button_disabled {" disabled"} else {""} )} name="cancel_input"

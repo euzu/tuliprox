@@ -192,7 +192,14 @@ impl Playout {
 
         if self.needs_extension(cursor_ms) || self.horizon_end_ms().is_none_or(|end| end <= cursor_ms) {
             let start = self.horizon_end_ms().or(tail_end_ms).unwrap_or(cursor_ms);
-            let base = start.max(cursor_ms);
+            // A paused resume passes the wall clock as the cursor and
+            // the paused occurrence as the prune cutoff: bounding the
+            // refill by the cutoff (the playback cursor) keeps the
+            // retained continuation contiguous without materializing
+            // every slot that elapsed while the station sat idle. The
+            // feeder extends again from its own cursor as it plays.
+            let playback_cursor = if prune_before_ms < cursor_ms { prune_before_ms } else { cursor_ms };
+            let base = start.max(playback_cursor);
             let target = base.saturating_add(self.data.horizon_ms);
             let len_before = self.data.items.len();
             // When the whole horizon expired before this call (an
@@ -345,9 +352,11 @@ mod tests {
         // Paused at the first occurrence (start 0), reconnected at
         // 5000: the retained schedule (0..300) must stay contiguous
         // with the refill, with no jump from 300 to the live cursor.
+        // The refill extends one horizon past the retained tail, not
+        // up to wall-clock now: idle time must not materialize slots.
         playout.ensure_horizon_pruned_before(&tracks(), 5_000, 0);
         let items = playout.items();
-        assert!(items.len() > 10, "refill must extend past the retained schedule: {}", items.len());
+        assert_eq!(items.len(), 6, "one retained horizon plus one refill horizon");
         for pair in items.windows(2) {
             assert_eq!(
                 pair[1].start_utc_ms,
@@ -357,6 +366,9 @@ mod tests {
             );
         }
         assert_eq!(items[3].start_utc_ms, 300);
+        assert_eq!(playout.horizon_end_ms(), Some(600));
+        let (item, offset) = playout.item_at(0).unwrap();
+        assert_eq!((item.candidate_id.as_str(), offset), ("a", 0), "the paused occurrence stays resolvable");
     }
 
     #[test]

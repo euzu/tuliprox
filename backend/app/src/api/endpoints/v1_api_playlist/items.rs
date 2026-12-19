@@ -501,7 +501,7 @@ struct ItemPage {
     /// records that are also hidden overlay rows; collected only
     /// for target listings, bounded by the hidden key set, so a
     /// full scan keeps no per-record keys.
-    matched_keys: Vec<(String, &'static str, String)>,
+    matched_keys: std::collections::HashSet<(String, &'static str, String)>,
 }
 
 /// The override kind of one listing cluster.
@@ -611,7 +611,7 @@ where
 {
     let mut total_matched = 0_usize;
     let mut items = Vec::with_capacity(window.limit.min(DEFAULT_PAGE_LIMIT as usize));
-    let mut matched_keys: Vec<(String, &'static str, String)> = Vec::new();
+    let mut matched_keys: std::collections::HashSet<(String, &'static str, String)> = std::collections::HashSet::new();
     let skipped_records = drain_records(records, |record| {
         if !visible(&record) || !filter.matches(&record) {
             return ControlFlow::Continue(());
@@ -620,7 +620,7 @@ where
             if let Some(aliases) = filter.aliases {
                 if let Some(key) = stored_item_key(&record, aliases) {
                     if track.contains(&key) {
-                        matched_keys.push(key);
+                        matched_keys.insert(key);
                     }
                 }
             }
@@ -794,7 +794,7 @@ impl<'a> ItemsResponse<'a> {
             total_matched: 0,
             skipped_records: 0,
             items: Vec::new(),
-            matched_keys: Vec::new(),
+            matched_keys: std::collections::HashSet::new(),
         });
         let returned = page.items.len();
         Self {
@@ -859,19 +859,19 @@ fn merge_hidden_items(page: &mut ItemPage, hidden: Vec<ItemRow>, window: PageWin
 /// rows a later cache entry must not claim to cover.
 pub struct HiddenHeaderStream {
     inner: futures::stream::BoxStream<'static, Result<PlaylistItemHeader, TuliproxError>>,
-    skipped: Option<Arc<std::sync::atomic::AtomicUsize>>,
+    skipped: Vec<Arc<std::sync::atomic::AtomicUsize>>,
 }
 
 impl HiddenHeaderStream {
     fn new(
         inner: futures::stream::BoxStream<'static, Result<PlaylistItemHeader, TuliproxError>>,
-        skipped: Option<Arc<std::sync::atomic::AtomicUsize>>,
+        skipped: impl IntoIterator<Item = Arc<std::sync::atomic::AtomicUsize>>,
     ) -> Self {
-        Self { inner, skipped }
+        Self { inner, skipped: skipped.into_iter().collect() }
     }
 
     fn skipped_records(&self) -> usize {
-        self.skipped.as_ref().map_or(0, |counter| counter.load(std::sync::atomic::Ordering::Acquire))
+        self.skipped.iter().map(|counter| counter.load(std::sync::atomic::Ordering::Acquire)).sum()
     }
 }
 
@@ -991,20 +991,34 @@ async fn hidden_input_db_stamp(app_state: &AppState, input: &ConfigInput, cluste
     } else {
         0
     };
-    let Some(path) = path else {
-        return (0, 0, catalog_identity);
+    let mut stamp = match path {
+        Some(path) => match tokio::fs::metadata(&path).await {
+            Ok(meta) => {
+                let nanos = meta
+                    .modified()
+                    .ok()
+                    .and_then(|modified| modified.duration_since(UNIX_EPOCH).ok())
+                    .map_or(0, |duration| duration.as_nanos());
+                (meta.len(), nanos, catalog_identity)
+            }
+            Err(_) => (0, 0, catalog_identity),
+        },
+        None => (0, 0, catalog_identity),
     };
-    match tokio::fs::metadata(&path).await {
-        Ok(meta) => {
-            let nanos = meta
-                .modified()
-                .ok()
-                .and_then(|modified| modified.duration_since(UNIX_EPOCH).ok())
-                .map_or(0, |duration| duration.as_nanos());
-            (meta.len(), nanos, catalog_identity)
+    // Enabled M3U aliases feed the same hidden resolution through
+    // their own databases, so their stamps fold into the parent
+    // stamp: an alias-only catalog change must miss the cache.
+    if input.input_type.is_m3u() {
+        if let Some(aliases) = input.get_enabled_aliases() {
+            for alias in aliases {
+                let alias_stamp = Box::pin(hidden_input_db_stamp(app_state, &input.as_input(alias), cluster)).await;
+                stamp.0 = stamp.0.saturating_add(alias_stamp.0);
+                stamp.1 = stamp.1.saturating_add(alias_stamp.1);
+                stamp.2 = stamp.2.wrapping_add(alias_stamp.2);
+            }
         }
-        Err(_) => (0, 0, catalog_identity),
     }
+    stamp
 }
 
 /// The fingerprint hidden rows depend on: override content revisions (read without parsing)
@@ -1366,12 +1380,30 @@ fn production_hidden_opener(
             // the mapped stream so the resolver can refuse to
             // cache a pass that silently skipped records.
             if input.input_type.is_m3u() {
-                let records = iter_raw_m3u_input_playlist(app_config, &input, Some(cluster)).await?;
-                let skipped = records.skip_counter();
+                // Enabled aliases persist their own databases under
+                // their runtime names: a hidden row that only exists
+                // in an alias catalog must still resolve, so the
+                // parent pass chains every enabled alias pass. Any
+                // missing database leaves the group unresolved
+                // instead of silently caching a partial overlay.
+                let mut runtime_inputs: Vec<Arc<ConfigInput>> = vec![Arc::clone(&input)];
+                if let Some(aliases) = input.get_enabled_aliases() {
+                    runtime_inputs.extend(aliases.iter().map(|alias| Arc::new(input.as_input(alias))));
+                }
+                let mut streams = Vec::with_capacity(runtime_inputs.len());
+                let mut skipped = Vec::with_capacity(runtime_inputs.len());
+                for runtime_input in &runtime_inputs {
+                    let records = iter_raw_m3u_input_playlist(app_config, runtime_input, Some(cluster)).await?;
+                    if let Some(counter) = records.skip_counter() {
+                        skipped.push(counter);
+                    }
+                    streams.push(records);
+                }
                 Some(HiddenHeaderStream::new(
-                    <_ as futures::StreamExt>::boxed(<_ as futures::StreamExt>::map(records, |entry| {
-                        entry.map(|record| PlaylistItem::from(&record).header)
-                    })),
+                    <_ as futures::StreamExt>::boxed(<_ as futures::StreamExt>::map(
+                        <_ as futures::StreamExt>::flatten(futures::stream::iter(streams)),
+                        |entry| entry.map(|record| PlaylistItem::from(&record).header),
+                    )),
                     skipped,
                 ))
             } else if input.input_type.is_xtream() {

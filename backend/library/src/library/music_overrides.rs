@@ -22,6 +22,10 @@ use tuliprox_core::utils::atomic_json_store::{write_file_atomic, write_file_atom
 
 /// Override store file below the metadata storage directory.
 pub const OVERRIDES_FILE: &str = "music_overrides.json";
+/// Marker written beside the override store on its first save. A
+/// missing store file with the marker present means a populated
+/// store was lost, not that overrides were never used.
+pub const OVERRIDES_MARKER_FILE: &str = "music_overrides.present";
 /// Custom cover directory below the metadata storage directory,
 /// next to the Deezer artwork cache.
 pub const OVERRIDE_COVERS_PATH: &str = "music_covers";
@@ -579,12 +583,31 @@ pub fn music_override_cover_path(storage_dir: &Path, file_name: &str) -> PathBuf
     storage_dir.join(OVERRIDE_COVERS_PATH).join(name)
 }
 
+/// Path of the populated-store marker beside one override store file.
+fn overrides_marker_path(path: &Path) -> Option<PathBuf> { path.parent().map(|dir| dir.join(OVERRIDES_MARKER_FILE)) }
+
 async fn load_overrides_file(path: &Path) -> std::io::Result<BTreeMap<String, TrackMetadataOverride>> {
     match tokio::fs::read_to_string(path).await {
         Ok(content) => {
             serde_json::from_str(&content).map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))
         }
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(BTreeMap::new()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            // A missing store file reads as empty only before the
+            // first save. With the marker present the store was
+            // populated and lost, so strict readers must fail
+            // instead of publishing without the edits.
+            let marker_present = match overrides_marker_path(path) {
+                Some(marker) => tokio::fs::try_exists(&marker).await.unwrap_or(false),
+                None => false,
+            };
+            if marker_present {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    "music overrides file is missing although the store was populated",
+                ));
+            }
+            Ok(BTreeMap::new())
+        }
         Err(err) => Err(err),
     }
 }
@@ -593,7 +616,9 @@ async fn load_overrides_file(path: &Path) -> std::io::Result<BTreeMap<String, Tr
 /// directory for consumers whose result depends on the edits
 /// (target filters, the index build): a torn or unreadable store
 /// is an error, never an empty override set. A missing store
-/// reads as empty. Needs no mutation lock.
+/// reads as empty only before its first save; with the marker
+/// present it was populated and lost, so the load fails instead.
+/// Needs no mutation lock.
 pub async fn load_music_overrides(storage_dir: &Path) -> std::io::Result<BTreeMap<String, TrackMetadataOverride>> {
     load_overrides_file(&storage_dir.join(OVERRIDES_FILE)).await
 }
@@ -658,7 +683,13 @@ impl MusicOverrideStore {
         tokio::fs::create_dir_all(&self.storage_dir).await?;
         let json = serde_json::to_string_pretty(map)
             .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
-        write_file_atomic_owner_only(&self.overrides_file(), json.as_bytes()).await
+        write_file_atomic_owner_only(&self.overrides_file(), json.as_bytes()).await?;
+        // Record that the store exists so a later loss of the store
+        // file fails strict readers instead of reading as empty.
+        if let Some(marker) = overrides_marker_path(&self.overrides_file()) {
+            write_file_atomic_owner_only(&marker, b"").await?;
+        }
+        Ok(())
     }
 
     /// The override of one file path, when it carries one.
@@ -774,9 +805,17 @@ impl MusicOverrideStore {
         let mut map = self.load_unlocked().await?;
         // Files a live entry already references stay even when
         // this commit fails; only files written solely for this
-        // attempt retire with it.
+        // attempt retire with it. A file that already existed
+        // before this attempt stays too: the published snapshot
+        // may reference it even when the override map does not.
         let previously_referenced: HashSet<String> =
             map.values().filter_map(|entry| entry.cover_file.clone()).collect();
+        let mut preexisting: HashSet<String> = HashSet::new();
+        for (_, file_name) in assignments {
+            if tokio::fs::try_exists(self.cover_path(file_name)).await.unwrap_or(true) {
+                preexisting.insert(file_name.clone());
+            }
+        }
         tokio::fs::create_dir_all(self.covers_dir()).await?;
         let mut written: HashSet<&str> = HashSet::new();
         for (_, file_name) in assignments {
@@ -793,7 +832,7 @@ impl MusicOverrideStore {
         }
         if let Err(err) = self.save_unlocked(&map).await {
             for file_name in written {
-                if !previously_referenced.contains(file_name) {
+                if !previously_referenced.contains(file_name) && !preexisting.contains(file_name) {
                     let _ = tokio::fs::remove_file(self.cover_path(file_name)).await;
                 }
             }
@@ -1868,5 +1907,54 @@ mod tests {
         std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o755)).expect("restore root");
         assert!(result.is_err(), "the commit must fail on a read-only store dir");
         assert!(!store.cover_path("new.jpg").exists(), "the uncommitted cover file is removed");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn set_cover_files_preserves_preexisting_file_when_the_commit_fails() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().expect("temp dir");
+        let store = MusicOverrideStore::new(dir.path().to_path_buf(), Arc::new(Mutex::new(())));
+        store
+            .set_cover_files(&[("/music/a.mp3".to_string(), "a.png".to_string())], b"png-bytes", 1000)
+            .await
+            .expect("set png");
+        store.clear_cover_files(&["/music/a.mp3".to_string()], 2000).await.expect("clear png");
+        assert!(store.cover_path("a.png").exists(), "the cleared cover file waits for the sweep");
+
+        let root = dir.path().to_path_buf();
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o555)).expect("read-only root");
+        let result =
+            store.set_cover_files(&[("/music/a.mp3".to_string(), "a.png".to_string())], b"png-bytes", 3000).await;
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o755)).expect("restore root");
+        assert!(result.is_err(), "the commit must fail on a read-only store dir");
+        assert!(
+            store.cover_path("a.png").exists(),
+            "a cover file that existed before the attempt survives a failed commit"
+        );
+    }
+
+    #[tokio::test]
+    async fn strict_load_fails_when_the_overrides_file_is_lost_after_the_store_was_populated() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        assert!(
+            load_music_overrides(dir.path()).await.expect("first use reads as empty").is_empty(),
+            "a store that never existed reads as empty"
+        );
+        let store = MusicOverrideStore::new(dir.path().to_path_buf(), Arc::new(Mutex::new(())));
+        let patch = TrackMetadataPatch { title: Some(Some("New Title".to_string())), ..Default::default() };
+        store.apply("/music/a.mp3", &patch, 1000).await.expect("apply");
+        assert_eq!(load_music_overrides(dir.path()).await.expect("load").len(), 1);
+
+        tokio::fs::remove_file(store.overrides_file()).await.expect("remove overrides file");
+        assert!(
+            load_music_overrides(dir.path()).await.is_err(),
+            "a populated store whose file is gone must fail strict loads instead of reading as empty"
+        );
+        assert!(store.load().await.is_err(), "the store load fails closed as well");
+        assert!(
+            load_music_overrides_best_effort(dir.path()).await.is_empty(),
+            "the best-effort display load still reads as no overrides"
+        );
     }
 }

@@ -810,6 +810,16 @@ async fn replace_placeholder_cancel_after_return_removes_placeholder_via_caller_
         data.increment_kind(ConnectionKind::Normal);
     }
 
+    // The fixture must produce a nonempty snapshot, or the held
+    // cache lock proves nothing about the replacement ordering.
+    {
+        let connections = manager.connections.read().await;
+        let data = connections.by_key.get(&user.username).expect("fixture user");
+        let snapshot = ActiveUserManager::collect_divergence_snapshot(data, &user.username)
+            .expect("fixture produces a divergence snapshot");
+        assert!(!snapshot.kinds.is_empty(), "fixture snapshot carries {} kinds", snapshot.kinds.len());
+    }
+
     let cache_guard = manager.divergence_cache.lock().await;
     let task_manager = Arc::clone(&manager);
     let mut task_user = ProxyUserCredentials::default();
@@ -930,6 +940,16 @@ async fn replace_returns_effect_before_divergence_log_awaits() {
         let session = data.sessions.iter_mut().find(|s| s.token == other_token).unwrap();
         session.lifecycle = PlaybackLifecycle::Active;
         data.increment_kind(ConnectionKind::Normal);
+    }
+
+    // The fixture must produce a nonempty snapshot, or the held
+    // cache lock proves nothing about the replacement ordering.
+    {
+        let connections = manager.connections.read().await;
+        let data = connections.by_key.get(&user.username).expect("fixture user");
+        let snapshot = ActiveUserManager::collect_divergence_snapshot(data, &user.username)
+            .expect("fixture produces a divergence snapshot");
+        assert!(!snapshot.kinds.is_empty(), "fixture snapshot carries {} kinds", snapshot.kinds.len());
     }
 
     let cache_guard = manager.divergence_cache.lock().await;

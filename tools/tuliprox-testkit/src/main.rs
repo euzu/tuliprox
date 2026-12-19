@@ -4558,8 +4558,8 @@ async fn execute_scenario_steps<'a>(
                     .ok_or_else(|| TestkitError::Configuration(format!("unknown actor {}", listen.actor)))?;
                 let username = actor.username.as_deref().unwrap_or(&listen.actor).to_owned();
                 // Distinct actors need distinct session fingerprints:
-                // the raw client sends one User-Agent for all listens.
-                let user_agent = actor.user_agent.clone().unwrap_or_else(|| listen.actor.clone());
+                // the raw client sends one User-Agent for all listens,
+                // so the actor id is the fallback below.
                 let rejected_expected = step.expect.is_rejected();
                 // The boot playlist update publishes the target
                 // asynchronously; poll the discovery until the
@@ -4581,20 +4581,22 @@ async fn execute_scenario_steps<'a>(
                 match resolved {
                     Ok(url) => {
                         let mut listen_request = http_client.get(&url);
-                        match actor_request_headers(actor, false) {
-                            Ok(identity_headers) => {
-                                for (name, value) in identity_headers {
-                                    listen_request = listen_request.header(name, value);
-                                }
-                            }
+                        let identity_headers = match actor_identity_headers(actor) {
+                            Ok(headers) => headers,
                             Err(error) => {
                                 eprintln!("radio_listen step {} failed: {error}", step.command_id);
                                 any_failed = true;
                                 events.push((step.command_id.as_str(), "radio_listen_failed"));
                                 continue;
                             }
+                        };
+                        for (name, value) in &identity_headers {
+                            listen_request = listen_request.header(name, value);
                         }
-                        match listen_request.header("Icy-MetaData", "1").header("User-Agent", &user_agent).send().await {
+                        if let Some(fallback_agent) = radio_listen_user_agent(&identity_headers, &listen.actor) {
+                            listen_request = listen_request.header("User-Agent", fallback_agent);
+                        }
+                        match listen_request.header("Icy-MetaData", "1").send().await {
                             // Admission failures stream the error video
                             // with HTTP 200; only a non-video success
                             // counts as accepted audio here. A rejection
@@ -5375,10 +5377,12 @@ fn provider_slot_count(status: &serde_json::Value) -> Result<usize, TestkitError
     })
 }
 
-fn actor_request_headers(
-    actor: &tuliprox_testkit::config::Actor,
-    allow_controller_secrets: bool,
-) -> Result<BTreeMap<String, String>, TestkitError> {
+/// Identity headers only (User-Agent and client IP), built
+/// without touching credentials: fixture media requests ride a URL
+/// taken from the playlist, so controller secrets must never be
+/// consulted for them, and a credentialed local actor still
+/// resolves its identity.
+fn actor_identity_headers(actor: &tuliprox_testkit::config::Actor) -> Result<BTreeMap<String, String>, TestkitError> {
     let mut headers = BTreeMap::new();
     if let Some(user_agent) = &actor.user_agent {
         headers.insert("user-agent".to_owned(), user_agent.clone());
@@ -5402,6 +5406,21 @@ fn actor_request_headers(
             }
         }
     }
+    Ok(headers)
+}
+
+/// The fallback User-Agent for a radio listen: the actor id, but
+/// only when the identity headers carry no User-Agent yet, so the
+/// request never sends the header twice.
+fn radio_listen_user_agent(headers: &BTreeMap<String, String>, actor_id: &str) -> Option<String> {
+    (!headers.contains_key("user-agent")).then(|| actor_id.to_owned())
+}
+
+fn actor_request_headers(
+    actor: &tuliprox_testkit::config::Actor,
+    allow_controller_secrets: bool,
+) -> Result<BTreeMap<String, String>, TestkitError> {
+    let mut headers = actor_identity_headers(actor)?;
     match (&actor.username, &actor.password_env) {
         (Some(username), Some(password_env)) if allow_controller_secrets => {
             let credentials = format!("{username}:{}", environment(password_env)?);
@@ -6616,6 +6635,32 @@ mod tests {
         let headers = actor_request_headers(&actor, true).unwrap();
         assert_eq!(headers.get("x-real-ip"), Some(&"198.51.100.42".to_owned()));
         assert_eq!(headers.get("user-agent"), Some(&"test-receiver/1".to_owned()));
+    }
+
+    #[test]
+    fn radio_identity_headers_skip_the_credential_check() {
+        let actor = tuliprox_testkit::config::Actor {
+            id: "viewer".to_owned(),
+            agent: "local".to_owned(),
+            username: Some("alice".to_owned()),
+            password_env: Some("TESTKIT_PASSWORD_THAT_IS_NOT_SET".to_owned()),
+            user_agent: Some("test-receiver/1".to_owned()),
+            client_ip: Some(tuliprox_testkit::config::ClientIp {
+                mode: "x-real-ip".to_owned(),
+                value: Some("198.51.100.42".to_owned()),
+            }),
+        };
+        let headers = actor_identity_headers(&actor).expect("identity headers need no secret");
+        assert_eq!(headers.get("user-agent"), Some(&"test-receiver/1".to_owned()));
+        assert_eq!(headers.get("x-real-ip"), Some(&"198.51.100.42".to_owned()));
+        assert!(!headers.contains_key("authorization"), "no secret reaches the fixture media request");
+        assert_eq!(radio_listen_user_agent(&headers, &actor.id), None, "configured User-Agent is sent once");
+        let bare = tuliprox_testkit::config::Actor { user_agent: None, ..actor.clone() };
+        assert_eq!(
+            radio_listen_user_agent(&actor_identity_headers(&bare).unwrap(), &bare.id),
+            Some("viewer".to_owned()),
+            "the actor id fills in only when no User-Agent is configured"
+        );
     }
 
     #[test]

@@ -5,12 +5,12 @@ use crate::{
         playlist::explorer::{
             bulk_tools::{
                 capture_undo_state, input_identity_classes, override_file_dto_error, patch_items_with_provenance,
-                resolve_save_revision, translate_bulk_error, undo_after_save, BulkTools, BulkUndoEmission,
-                CachedOverrideEntries, UndoCapturePayload,
+                resolve_save_revision, resolved_parent_input, translate_bulk_error, undo_after_save, BulkTools,
+                BulkUndoEmission, CachedOverrideEntries, UndoCapturePayload,
             },
             edit_panel::explorer_rating_source,
             epg_picker::EpgPicker,
-            identity::{item_override_id, CatalogGeneration, GroupOrderUpdate, Id},
+            identity::{item_override_id, BulkSavedRows, CatalogGeneration, GroupOrderUpdate, Id},
             image_preview::ImagePreview,
             sidebar::{
                 handle_group_order_save_result, placement_group_order, target_group_cluster, GroupOrderSaveOutcome,
@@ -64,7 +64,11 @@ pub fn is_bulk_field_allowed(field: &str, kind: OverrideItemKind) -> bool {
 pub fn group_patches_by_parent_input(
     items: &[Rc<UiPlaylistItem>],
     patch: &ItemOverridePatch,
+    classes: &HashMap<String, Vec<String>>,
 ) -> BTreeMap<String, Vec<ItemPatchDto>> {
+    // Patches keep the runtime input name on the row, but parent
+    // and alias rows save to one file: group by the resolved
+    // parent so one request carries both names' patches.
     let mut map: BTreeMap<String, Vec<ItemPatchDto>> = BTreeMap::new();
     for item in items {
         let input_name = item.input_name.to_string();
@@ -75,7 +79,7 @@ pub fn group_patches_by_parent_input(
             patch: patch.clone(),
             hint: Some(format!("{} / {}", item.group, item.title)),
         };
-        map.entry(input_name).or_default().push(dto);
+        map.entry(resolved_parent_input(classes, &input_name)).or_default().push(dto);
     }
     map
 }
@@ -84,8 +88,9 @@ pub fn prepare_bulk_input_save_requests(
     base_revisions: &HashMap<String, String>,
     items: &[Rc<UiPlaylistItem>],
     patch: &ItemOverridePatch,
+    classes: &HashMap<String, Vec<String>>,
 ) -> Vec<OverrideSaveRequest> {
-    let grouped = group_patches_by_parent_input(items, patch);
+    let grouped = group_patches_by_parent_input(items, patch, classes);
     grouped
         .into_iter()
         .map(|(input_name, patches)| {
@@ -510,7 +515,7 @@ pub struct BulkEditPanelProps {
     #[prop_or_default]
     pub on_capture_undo: Option<Callback<BulkUndoEmission>>,
     pub on_close: Callback<()>,
-    pub on_saved: Callback<(CatalogGeneration, Vec<UiPlaylistItem>)>,
+    pub on_saved: Callback<BulkSavedRows>,
 }
 
 #[component]
@@ -524,6 +529,10 @@ pub fn BulkEditPanel(props: &BulkEditPanelProps) -> Html {
 
     let form_data = use_state(BulkFormData::default);
     let is_saving = use_state(|| false);
+    // Save-start sequence shared with the bulk tools below: an
+    // older save finishing last must not replace the newer
+    // save's undo snapshot.
+    let undo_save_seq = use_mut_ref(|| 0u64);
     let confirm_open = use_state(|| false);
     let results_summary = use_state(|| None::<BulkResultsSummary>);
     let placement_state = use_state(BulkPlacementState::default);
@@ -601,11 +610,17 @@ pub fn BulkEditPanel(props: &BulkEditPanelProps) -> Html {
         let is_mounted = is_mounted.clone();
         let latest_generation = latest_generation.clone();
         let identity_classes = identity_classes.clone();
+        let undo_save_seq = undo_save_seq.clone();
 
         Callback::from(move |_: String| {
             if *is_saving {
                 return;
             }
+            let emission_seq = {
+                let mut value = undo_save_seq.borrow_mut();
+                *value = value.wrapping_add(1).max(1);
+                *value
+            };
             confirm_open.set(false);
             is_saving.set(true);
             placement_state.set(BulkPlacementState::Idle);
@@ -637,7 +652,10 @@ pub fn BulkEditPanel(props: &BulkEditPanelProps) -> Html {
                 let captured_state = match &on_capture_undo {
                     Some(_) => {
                         let capture_patches: Vec<ItemPatchDto> = if scope == OverrideScopeDto::Input {
-                            group_patches_by_parent_input(&items[..], &patch).into_values().flatten().collect()
+                            group_patches_by_parent_input(&items[..], &patch, &identity_classes)
+                                .into_values()
+                                .flatten()
+                                .collect()
                         } else {
                             prepare_bulk_target_save_request(&target_name, "", &items[..], &patch).patches
                         };
@@ -654,7 +672,7 @@ pub fn BulkEditPanel(props: &BulkEditPanelProps) -> Html {
                     || is_bulk_request_active(*is_mounted.borrow(), &expected_gen, &latest_generation.borrow());
 
                 if scope == OverrideScopeDto::Input {
-                    let grouped = group_patches_by_parent_input(&items[..], &patch);
+                    let grouped = group_patches_by_parent_input(&items[..], &patch, &identity_classes);
                     let mut base_revisions = HashMap::new();
                     let mut input_results = Vec::new();
 
@@ -690,7 +708,8 @@ pub fn BulkEditPanel(props: &BulkEditPanelProps) -> Html {
                         }
                     }
 
-                    let requests = prepare_bulk_input_save_requests(&base_revisions, &items[..], &patch);
+                    let requests =
+                        prepare_bulk_input_save_requests(&base_revisions, &items[..], &patch, &identity_classes);
                     for req in requests {
                         if !base_revisions.contains_key(&req.name) {
                             continue;
@@ -722,7 +741,10 @@ pub fn BulkEditPanel(props: &BulkEditPanelProps) -> Html {
                                     let saved_undo: Vec<ItemPatchDto> = undo
                                         .iter()
                                         .filter(|patch| {
-                                            patch.input.as_ref().is_some_and(|input| successful_inputs.contains(input))
+                                            patch.input.as_ref().is_some_and(|input| {
+                                                successful_inputs
+                                                    .contains(&resolved_parent_input(&identity_classes, input))
+                                            })
                                         })
                                         .cloned()
                                         .collect();
@@ -739,6 +761,7 @@ pub fn BulkEditPanel(props: &BulkEditPanelProps) -> Html {
                                             generation: expected_gen.clone(),
                                             scope,
                                             target_name: (!target_name.is_empty()).then(|| target_name.clone()),
+                                            seq: emission_seq,
                                             payload: Some(UndoCapturePayload {
                                                 patches: saved_undo,
                                                 revisions: saved_revisions,
@@ -750,6 +773,7 @@ pub fn BulkEditPanel(props: &BulkEditPanelProps) -> Html {
                                     generation: expected_gen.clone(),
                                     scope,
                                     target_name: (!target_name.is_empty()).then(|| target_name.clone()),
+                                    seq: emission_seq,
                                     payload: None,
                                 }),
                                 None => {}
@@ -759,7 +783,10 @@ pub fn BulkEditPanel(props: &BulkEditPanelProps) -> Html {
                         // Locally patch items from successful inputs
                         let (patched_items, prov_warning) = patch_saved_items(
                             &services,
-                            items.iter().filter(|it| successful_inputs.contains(it.input_name.as_ref())),
+                            items.iter().filter(|it| {
+                                successful_inputs
+                                    .contains(&resolved_parent_input(&identity_classes, it.input_name.as_ref()))
+                            }),
                             &patch,
                             scope,
                             target_id,
@@ -774,7 +801,7 @@ pub fn BulkEditPanel(props: &BulkEditPanelProps) -> Html {
                         }
 
                         if !patched_items.is_empty() {
-                            on_saved.emit((expected_gen.clone(), patched_items));
+                            on_saved.emit((expected_gen.clone(), None, patched_items));
                         }
 
                         results_summary.set(Some(summary));
@@ -853,6 +880,7 @@ pub fn BulkEditPanel(props: &BulkEditPanelProps) -> Html {
                                     generation: expected_gen.clone(),
                                     scope,
                                     target_name: (!target_name.is_empty()).then(|| target_name.clone()),
+                                    seq: emission_seq,
                                     payload,
                                 });
                             }
@@ -872,7 +900,7 @@ pub fn BulkEditPanel(props: &BulkEditPanelProps) -> Html {
                         if let Some(warning) = prov_warning {
                             services.toastr.warning(translate_bulk_error(&translate, &warning));
                         }
-                        on_saved.emit((expected_gen.clone(), patched_items));
+                        on_saved.emit((expected_gen.clone(), None, patched_items));
                     }
 
                     if plan.place_group {
@@ -1420,6 +1448,8 @@ pub fn BulkEditPanel(props: &BulkEditPanelProps) -> Html {
                 explorer_sort_desc={props.explorer_sort_desc}
                 all_items={props.all_items.clone()}
                 on_capture_undo={props.on_capture_undo.clone()}
+                external_saving={*is_saving}
+                save_seq={Some(undo_save_seq.clone())}
                 on_saved={props.on_saved.clone()}
             />
 

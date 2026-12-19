@@ -47,7 +47,7 @@ use bulk_tools::{
     UndoSnapshot,
 };
 pub use detail_panel::*;
-use identity::{use_identity_revision, CatalogGeneration, GroupOrderUpdate, Id};
+use identity::{use_identity_revision, BulkSavedRows, CatalogGeneration, GroupOrderUpdate, Id};
 pub use live_view::*;
 pub use orphans_view::ExplorerOrphansView;
 pub use poster_grid::*;
@@ -421,10 +421,19 @@ fn accept_captured_undo(
     latest_gen: &CatalogGeneration,
     next_id: &mut u64,
     active_undo_id: &mut Option<u64>,
+    last_seq: &mut u64,
 ) -> Option<Option<UndoSnapshot>> {
-    if !emission.generation.matches_source(latest_gen) {
+    // Save-start order decides: a save that started earlier but
+    // finished after a newer save must not replace the newer
+    // save's undo snapshot.
+    if emission.seq <= *last_seq {
         return None;
     }
+    if !emission.generation.matches_source(latest_gen) || emission.generation.cluster_visit != latest_gen.cluster_visit
+    {
+        return None;
+    }
+    *last_seq = emission.seq;
     if let Some(payload) = emission.payload {
         *next_id = next_id.wrapping_add(1).max(1);
         let id = *next_id;
@@ -449,7 +458,10 @@ fn finish_undo_snapshot(
     latest_gen: &CatalogGeneration,
     active_undo_id: &mut Option<u64>,
 ) -> Option<Option<UndoSnapshot>> {
-    if !dispatch_gen.matches_source(latest_gen) || *active_undo_id != Some(snapshot.id) {
+    if !dispatch_gen.matches_source(latest_gen)
+        || dispatch_gen.cluster_visit != latest_gen.cluster_visit
+        || *active_undo_id != Some(snapshot.id)
+    {
         return None;
     }
     if remaining_patches.is_empty() {
@@ -480,9 +492,12 @@ fn source_catalog_items(source: &shared::model::UiPlaylistCategories) -> Vec<Rc<
 /// Whether an undo completion may still publish its rows: the
 /// dispatch generation still matches the live source and no newer
 /// bulk save took over the active undo snapshot meanwhile.
-fn undo_rows_still_current(active_undo_id: Option<u64>, snapshot_id: u64, matches_source: bool) -> bool {
-    matches_source && active_undo_id == Some(snapshot_id)
-}
+/// Whether committed undo rows may reconcile onto the live
+/// catalog. The snapshot guard stays with the undo snapshot
+/// itself (`finish_undo_snapshot`): a newer snapshot installed
+/// while this undo ran must not drop rows the server already
+/// committed, it only supersedes the snapshot bookkeeping.
+fn undo_rows_still_current(matches_source: bool) -> bool { matches_source }
 
 fn merge_hidden_layer(
     keys: &mut HashSet<(String, shared::model::OverrideItemKind, String)>,
@@ -646,6 +661,7 @@ pub fn PlaylistExplorer(props: &PlaylistExplorerProps) -> Html {
     let seen_source =
         use_mut_ref(|| (incoming_playlist.clone(), (*context.playlist_request).clone(), target_name.clone()));
     let source_revision_ref = use_mut_ref(|| 0u32);
+    let cluster_visit_ref = use_mut_ref(|| 0u64);
     let latest_incoming_playlist = use_mut_ref(|| incoming_playlist.clone());
     *latest_incoming_playlist.borrow_mut() = incoming_playlist.clone();
     {
@@ -680,6 +696,7 @@ pub fn PlaylistExplorer(props: &PlaylistExplorerProps) -> Html {
         catalog_revision: context_playlist_revision,
         target_name: target_name.clone(),
         cluster: *active_cluster,
+        cluster_visit: *cluster_visit_ref.borrow(),
     };
     let latest_generation = use_mut_ref(|| current_generation.clone());
     *latest_generation.borrow_mut() = current_generation.clone();
@@ -697,6 +714,7 @@ pub fn PlaylistExplorer(props: &PlaylistExplorerProps) -> Html {
     let shift_pressed = use_mut_ref(|| false);
     let bulk_undo = use_state(|| None::<UndoSnapshot>);
     let next_undo_id = use_mut_ref(|| 0u64);
+    let last_undo_seq = use_mut_ref(|| 0u64);
     let active_undo_id = use_mut_ref(|| None::<u64>);
     let show_hidden = use_state(|| true);
     let hidden_override_ids = use_state(HiddenOverrideState::default);
@@ -895,8 +913,10 @@ pub fn PlaylistExplorer(props: &PlaylistExplorerProps) -> Html {
         let set_active_undo_id = active_undo_id.clone();
         let set_selection_anchor = selection_anchor.clone();
         let set_bulk_edit_open = is_bulk_edit_open.clone();
+        let cluster_visit_ref = cluster_visit_ref.clone();
 
         Callback::from(move |cluster: XtreamCluster| {
+            *cluster_visit_ref.borrow_mut() = cluster_visit_ref.borrow().wrapping_add(1);
             active_cluster.set(cluster);
             let (def_sort, def_desc) = default_sort_for_kind(cluster);
             active_sort.set(def_sort);
@@ -1636,11 +1656,13 @@ pub fn PlaylistExplorer(props: &PlaylistExplorerProps) -> Html {
         let latest_generation = latest_generation.clone();
         let next_undo_id = next_undo_id.clone();
         let active_undo_id = active_undo_id.clone();
+        let last_undo_seq = last_undo_seq.clone();
         Callback::from(move |emission: BulkUndoEmission| {
             let mut next_id = next_undo_id.borrow_mut();
             let mut active_id = active_undo_id.borrow_mut();
+            let mut last_seq = last_undo_seq.borrow_mut();
             if let Some(snapshot) =
-                accept_captured_undo(emission, &latest_generation.borrow(), &mut next_id, &mut active_id)
+                accept_captured_undo(emission, &latest_generation.borrow(), &mut next_id, &mut active_id, &mut last_seq)
             {
                 bulk_undo.set(snapshot);
             }
@@ -1654,12 +1676,26 @@ pub fn PlaylistExplorer(props: &PlaylistExplorerProps) -> Html {
         let current_visible_catalog = current_visible_catalog.clone();
         let saved_group_orders = saved_group_orders.clone();
         let commit_catalogs = commit_catalogs.clone();
-        Callback::from(move |(expected_gen, patched_items): (CatalogGeneration, Vec<UiPlaylistItem>)| {
+        Callback::from(move |(expected_gen, captured_items, patched_items): BulkSavedRows| {
             // The catalog revision may have moved on (a group order saved after dispatch); that is
             // fine as long as the panel still belongs to the same source, target, and cluster.
             if !expected_gen.matches_source(&latest_generation.borrow()) || patched_items.is_empty() {
                 return;
             }
+            // With the save-start snapshot attached, only the fields
+            // this save committed land on the current rows: a newer
+            // edit to the same row made while the save ran survives.
+            let patched_items = match captured_items {
+                Some(captured) => {
+                    let current = current_source_catalog
+                        .borrow()
+                        .clone()
+                        .map(|source| source_catalog_items(&source))
+                        .unwrap_or_default();
+                    bulk_tools::merge_undo_patched_onto_current(&captured, &patched_items, &current)
+                }
+                None => patched_items,
+            };
             let patch_map = edit_panel::bulk_patch_map(patched_items);
 
             if let Some(ref sel) = *selected_item {
@@ -1729,11 +1765,7 @@ pub fn PlaylistExplorer(props: &PlaylistExplorerProps) -> Html {
                 .await;
                 *undo_in_flight.borrow_mut() = false;
                 if !outcome.patched.is_empty() {
-                    let still_current = undo_rows_still_current(
-                        *active_undo_id.borrow(),
-                        snapshot.id,
-                        generation.matches_source(&latest_generation.borrow()),
-                    );
+                    let still_current = undo_rows_still_current(generation.matches_source(&latest_generation.borrow()));
                     if still_current {
                         // The merge base is the live catalog at completion, not the
                         // dispatch snapshot: edits that landed while the undo ran win.
@@ -1743,7 +1775,7 @@ pub fn PlaylistExplorer(props: &PlaylistExplorerProps) -> Html {
                             .map(|source| source_catalog_items(source))
                             .unwrap_or_else(|| captured_items.clone());
                         let merged = merge_undo_patched_onto_current(&captured_items, &outcome.patched, &current_items);
-                        on_bulk_updated.emit((generation.clone(), merged));
+                        on_bulk_updated.emit((generation.clone(), None, merged));
                     }
                 }
                 let mut active_id = active_undo_id.borrow_mut();
@@ -3547,17 +3579,20 @@ mod tests {
             catalog_revision: 1,
             target_name: Some("target-a".to_string()),
             cluster: XtreamCluster::Live,
+            cluster_visit: 0,
         };
         let gen_b = CatalogGeneration {
             source_revision: 2,
             catalog_revision: 2,
             target_name: Some("target-b".to_string()),
             cluster: XtreamCluster::Live,
+            cluster_visit: 0,
         };
         let emission = BulkUndoEmission {
             generation: gen_a,
             scope: OverrideScopeDto::Target,
             target_name: Some("target-a".to_string()),
+            seq: 1,
             payload: Some(UndoCapturePayload {
                 patches: vec![ItemPatchDto {
                     input: Some("src".to_string()),
@@ -3571,7 +3606,40 @@ mod tests {
         };
         let mut next_id = 0;
         let mut active_id = None;
-        assert_eq!(accept_captured_undo(emission, &gen_b, &mut next_id, &mut active_id), None);
+        let mut last_seq = 0;
+        assert_eq!(accept_captured_undo(emission, &gen_b, &mut next_id, &mut active_id, &mut last_seq), None);
+        assert_eq!(active_id, None);
+    }
+
+    #[test]
+    fn undo_capture_from_a_previous_visit_to_the_same_cluster_is_rejected() {
+        use bulk_tools::UndoCapturePayload;
+        let dispatched = CatalogGeneration {
+            source_revision: 1,
+            catalog_revision: 4,
+            target_name: Some("target-a".to_string()),
+            cluster: XtreamCluster::Live,
+            cluster_visit: 1,
+        };
+        // The user left Live for Video and returned: source, target,
+        // and cluster all match again, only the visit moved on.
+        let returned = CatalogGeneration { cluster_visit: 3, ..dispatched.clone() };
+        assert!(dispatched.matches_source(&returned));
+        let emission = BulkUndoEmission {
+            generation: dispatched.clone(),
+            scope: OverrideScopeDto::Target,
+            target_name: Some("target-a".to_string()),
+            seq: 1,
+            payload: Some(UndoCapturePayload { patches: Vec::new(), revisions: HashMap::new() }),
+        };
+        let mut next_id = 0;
+        let mut active_id = None;
+        let mut last_seq = 0;
+        assert_eq!(
+            accept_captured_undo(emission, &returned, &mut next_id, &mut active_id, &mut last_seq),
+            None,
+            "a save that finishes after a cluster round-trip must not resurrect Undo"
+        );
         assert_eq!(active_id, None);
     }
 
@@ -3583,6 +3651,7 @@ mod tests {
             catalog_revision: 1,
             target_name: Some("target-a".to_string()),
             cluster: XtreamCluster::Live,
+            cluster_visit: 0,
         };
         let patch = |id: &str| ItemPatchDto {
             input: Some("src".to_string()),
@@ -3593,16 +3662,19 @@ mod tests {
         };
         let mut next_id = 0;
         let mut active_id = None;
+        let mut last_seq = 0;
         let snap1 = accept_captured_undo(
             BulkUndoEmission {
                 generation: gen.clone(),
                 scope: OverrideScopeDto::Input,
                 target_name: None,
+                seq: 1,
                 payload: Some(UndoCapturePayload { patches: vec![patch("1")], revisions: HashMap::new() }),
             },
             &gen,
             &mut next_id,
             &mut active_id,
+            &mut last_seq,
         )
         .unwrap()
         .unwrap();
@@ -3611,11 +3683,13 @@ mod tests {
                 generation: gen.clone(),
                 scope: OverrideScopeDto::Input,
                 target_name: None,
+                seq: 2,
                 payload: Some(UndoCapturePayload { patches: vec![patch("2")], revisions: HashMap::new() }),
             },
             &gen,
             &mut next_id,
             &mut active_id,
+            &mut last_seq,
         )
         .unwrap()
         .unwrap();
@@ -3724,10 +3798,50 @@ mod tests {
     }
 
     #[test]
-    fn undo_rows_publish_only_while_the_snapshot_stays_active() {
-        assert!(undo_rows_still_current(Some(7), 7, true));
-        assert!(!undo_rows_still_current(Some(8), 7, true), "a newer undo snapshot supersedes the rows");
-        assert!(!undo_rows_still_current(None, 7, true));
-        assert!(!undo_rows_still_current(Some(7), 7, false), "a source switch supersedes the rows");
+    fn undo_rows_publish_while_the_source_still_matches() {
+        assert!(undo_rows_still_current(true), "committed rows reconcile on a source match alone");
+        assert!(!undo_rows_still_current(false), "a source switch supersedes the rows");
+    }
+
+    #[test]
+    fn older_save_sequence_does_not_replace_the_newer_undo_snapshot() {
+        use bulk_tools::UndoCapturePayload;
+        let gen = CatalogGeneration {
+            source_revision: 1,
+            catalog_revision: 1,
+            target_name: Some("target-a".to_string()),
+            cluster: XtreamCluster::Live,
+            cluster_visit: 0,
+        };
+        let emission = |seq: u64, id: &str| BulkUndoEmission {
+            generation: gen.clone(),
+            scope: OverrideScopeDto::Input,
+            target_name: None,
+            seq,
+            payload: Some(UndoCapturePayload {
+                patches: vec![ItemPatchDto {
+                    input: Some("src".to_string()),
+                    kind: shared::model::OverrideItemKind::Live,
+                    id: id.to_string(),
+                    patch: Default::default(),
+                    hint: None,
+                }],
+                revisions: HashMap::new(),
+            }),
+        };
+        let mut next_id = 0;
+        let mut active_id = None;
+        let mut last_seq = 0;
+        let newer = accept_captured_undo(emission(2, "newer"), &gen, &mut next_id, &mut active_id, &mut last_seq)
+            .expect("newer save accepted")
+            .expect("payload snapshot");
+        assert_eq!(active_id, Some(newer.id));
+        assert_eq!(
+            accept_captured_undo(emission(1, "older"), &gen, &mut next_id, &mut active_id, &mut last_seq),
+            None,
+            "an older-started save finishing last must not replace the newer snapshot"
+        );
+        assert_eq!(active_id, Some(newer.id), "the newer snapshot stays active");
+        assert_eq!(last_seq, 2);
     }
 }
