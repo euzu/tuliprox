@@ -210,36 +210,43 @@ pub(super) struct UserSessionParams<'a> {
 
 /// Ends one placeholder session on drop unless ownership passed
 /// to the caller with [`PlaceholderCleanupGuard::disarm`]. Arm it
-/// synchronously with the identity a creation call returned,
-/// before the next await: a cancelled caller then removes exactly
-/// that incarnation and never a later session under the same
-/// token.
+/// synchronously with the identity and transition version a
+/// creation call returned, before the next await: a cancelled
+/// caller then removes exactly the placeholder it created. The
+/// version fence scopes the cleanup to that call: a same-token
+/// retry that adopts the placeholder advances only the
+/// transition version (identity unchanged), and the retry's
+/// session must survive this call's late cleanup.
 pub struct PlaceholderCleanupGuard {
     users: Arc<ActiveUserManager>,
     username: String,
     session_token: String,
-    identity: Option<SessionIdentity>,
+    armed: Option<(SessionIdentity, u64)>,
 }
 
 impl PlaceholderCleanupGuard {
     pub fn new(users: Arc<ActiveUserManager>, username: &str, session_token: &str) -> Self {
-        Self { users, username: username.to_string(), session_token: session_token.to_string(), identity: None }
+        Self { users, username: username.to_string(), session_token: session_token.to_string(), armed: None }
     }
 
-    pub fn arm(&mut self, identity: SessionIdentity) { self.identity = Some(identity); }
+    pub fn arm(&mut self, identity: SessionIdentity, transition_version: u64) {
+        self.armed = Some((identity, transition_version));
+    }
 
-    pub fn disarm(&mut self) { self.identity = None; }
+    pub fn disarm(&mut self) { self.armed = None; }
 }
 
 impl Drop for PlaceholderCleanupGuard {
     fn drop(&mut self) {
-        let Some(identity) = self.identity else { return };
+        let Some((identity, transition_version)) = self.armed else { return };
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             let users = Arc::clone(&self.users);
             let username = self.username.clone();
             let session_token = self.session_token.clone();
             handle.spawn(async move {
-                users.terminate_session_if_identity(&username, &session_token, identity).await;
+                users
+                    .terminate_session_if_identity_and_version(&username, &session_token, identity, transition_version)
+                    .await;
             });
         }
     }
@@ -809,14 +816,29 @@ impl ActiveUserManager {
         session_token: &str,
         identity: SessionIdentity,
     ) -> bool {
-        self.terminate_session_inner(username, session_token, Some(identity)).await
+        self.terminate_session_inner(username, session_token, Some((identity, None))).await
+    }
+
+    /// Like [`Self::terminate_session_if_identity`], additionally
+    /// requiring the captured transition version. A same-token
+    /// retry that adopted the session advances only the version,
+    /// so a stale cleanup fenced by the old version leaves the
+    /// retry's session untouched.
+    pub async fn terminate_session_if_identity_and_version(
+        &self,
+        username: &str,
+        session_token: &str,
+        identity: SessionIdentity,
+        transition_version: u64,
+    ) -> bool {
+        self.terminate_session_inner(username, session_token, Some((identity, Some(transition_version)))).await
     }
 
     async fn terminate_session_inner(
         &self,
         username: &str,
         session_token: &str,
-        expected_identity: Option<SessionIdentity>,
+        expected_identity: Option<(SessionIdentity, Option<u64>)>,
     ) -> bool {
         let (connection_changed, removed_streams, promotions) = {
             let mut user_connections = self.write_connections().await;
@@ -840,8 +862,10 @@ impl ActiveUserManager {
             else {
                 return false;
             };
-            if expected_identity.is_some_and(|identity| connection_data.sessions[session_index].identity() != identity)
-            {
+            if expected_identity.is_some_and(|(identity, version)| {
+                let session = &connection_data.sessions[session_index];
+                session.identity() != identity || version.is_some_and(|version| session.transition_version != version)
+            }) {
                 return false;
             }
 

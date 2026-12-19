@@ -2281,9 +2281,11 @@ async fn placeholder_cleanup_guard_drop_ends_armed_session_only() {
     user.username = "guard-user".to_string();
     create_provider_header_session(&manager, &user, "http://cdn.example/a/video.m3u8").await;
     let identity = session_identity(&manager, &user.username, "tok-host").await.expect("session identity");
+    let version =
+        manager.get_user_session(&user.username, "tok-host").await.expect("session present").transition_version;
 
     let mut guard = PlaceholderCleanupGuard::new(Arc::clone(&manager), &user.username, "tok-host");
-    guard.arm(identity);
+    guard.arm(identity, version);
     drop(guard);
     for _ in 0..200 {
         if session_identity(&manager, &user.username, "tok-host").await.is_none() {
@@ -2300,8 +2302,10 @@ async fn placeholder_cleanup_guard_drop_ends_armed_session_only() {
     create_provider_header_session(&manager, &user, "http://cdn.example/a/video.m3u8").await;
     let retry_identity = session_identity(&manager, &user.username, "tok-host").await.expect("retry session");
     assert_ne!(retry_identity, identity, "the retry is a new incarnation");
+    let retry_version =
+        manager.get_user_session(&user.username, "tok-host").await.expect("retry session present").transition_version;
     let mut guard = PlaceholderCleanupGuard::new(Arc::clone(&manager), &user.username, "tok-host");
-    guard.arm(retry_identity);
+    guard.arm(retry_identity, retry_version);
     guard.disarm();
     drop(guard);
     for _ in 0..20 {
@@ -2312,4 +2316,52 @@ async fn placeholder_cleanup_guard_drop_ends_armed_session_only() {
         Some(retry_identity),
         "a disarmed guard never ends the session it handed over"
     );
+}
+
+#[tokio::test]
+async fn placeholder_guard_cleanup_spares_session_adopted_by_a_retry() {
+    let manager = Arc::new(provider_header_test_manager());
+    let mut user = ProxyUserCredentials::default();
+    user.username = "guard-retry-user".to_string();
+    create_provider_header_session(&manager, &user, "http://cdn.example/a/video.m3u8").await;
+    let identity = session_identity(&manager, &user.username, "tok-host").await.expect("session identity");
+    let version =
+        manager.get_user_session(&user.username, "tok-host").await.expect("session present").transition_version;
+
+    let mut guard = PlaceholderCleanupGuard::new(Arc::clone(&manager), &user.username, "tok-host");
+    guard.arm(identity, version);
+    // A same-token retry adopts the placeholder before the
+    // dropped guard's cleanup task runs: adoption preserves the
+    // identity and advances only the transition version.
+    let addr: std::net::SocketAddr = "127.0.0.1:55421".parse().unwrap_or_else(|_| unreachable!());
+    manager.update_session_addr(&user.username, "tok-host", &addr).await;
+    assert_eq!(
+        session_identity(&manager, &user.username, "tok-host").await,
+        Some(identity),
+        "adoption keeps the incarnation"
+    );
+    drop(guard);
+    for _ in 0..50 {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        session_identity(&manager, &user.username, "tok-host").await,
+        Some(identity),
+        "the stale cleanup must not terminate the adopted retry session"
+    );
+
+    // The fence itself: the stale version is refused, the
+    // current version terminates exactly this incarnation.
+    assert!(
+        !manager.terminate_session_if_identity_and_version(&user.username, "tok-host", identity, version).await,
+        "a stale transition version must not terminate"
+    );
+    let current_version =
+        manager.get_user_session(&user.username, "tok-host").await.expect("session still present").transition_version;
+    assert!(current_version > version, "adoption advanced the version: {current_version} <= {version}");
+    assert!(
+        manager.terminate_session_if_identity_and_version(&user.username, "tok-host", identity, current_version).await,
+        "the current version terminates the incarnation"
+    );
+    assert_eq!(session_identity(&manager, &user.username, "tok-host").await, None);
 }

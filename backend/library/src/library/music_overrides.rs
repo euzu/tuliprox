@@ -292,6 +292,12 @@ fn is_inferred_album_artist(metadata: &MusicMetadata, derived: Option<&DerivedMu
     if !has_album_artist {
         return true;
     }
+    // Explicit album-artist provenance wins over a text match with
+    // the path-derived names: a tagged credit that happens to equal
+    // the folder artist is still a tag, not an inference.
+    if metadata.album_artist_tagged {
+        return false;
+    }
     let primary_matches = metadata
         .album_artist
         .as_deref()
@@ -646,12 +652,6 @@ impl MusicOverrideStore {
         let _guard = self.mutation_lock.lock().await;
         let mut map = self.load_unlocked().await?;
         let mut entry = map.get(file_path).cloned().unwrap_or_default();
-        let previous_cover = field_edits
-            .cover_file
-            .is_some()
-            .then(|| entry.cover_file.clone())
-            .flatten()
-            .filter(|name| !name.is_empty());
         field_edits.apply_to(&mut entry);
         entry.updated_at_ms = now_ms;
         entry.missing_since_ms = None;
@@ -663,9 +663,6 @@ impl MusicOverrideStore {
             Some(entry)
         };
         self.save_unlocked(&map).await?;
-        if let Some(previous) = previous_cover {
-            self.delete_unreferenced_cover_files(&[previous], &map).await;
-        }
         Ok(stored)
     }
 
@@ -683,14 +680,8 @@ impl MusicOverrideStore {
         let mut map = self.load_unlocked().await?;
         let numbers: std::collections::HashMap<String, u32> =
             if renumber { renumber_by_filename(paths).into_iter().collect() } else { std::collections::HashMap::new() };
-        let mut previous_covers: Vec<String> = Vec::new();
         for path in paths {
             let mut entry = map.get(path).cloned().unwrap_or_default();
-            if field_edits.cover_file.is_some() {
-                if let Some(name) = entry.cover_file.clone().filter(|name| !name.is_empty()) {
-                    previous_covers.push(name);
-                }
-            }
             field_edits.apply_to(&mut entry);
             if let Some(number) = numbers.get(path) {
                 entry.track = Some(*number);
@@ -704,44 +695,50 @@ impl MusicOverrideStore {
             }
         }
         self.save_unlocked(&map).await?;
-        self.delete_unreferenced_cover_files(&previous_covers, &map).await;
         Ok(paths.len())
     }
 
-    /// Removes superseded cover files that no entry references any
-    /// more. The caller holds the mutation lock, so a concurrent
-    /// commit cannot re-reference a file while it is removed.
-    async fn delete_unreferenced_cover_files(
-        &self,
-        candidates: &[String],
-        map: &BTreeMap<String, TrackMetadataOverride>,
-    ) {
-        let referenced: HashSet<&str> =
+    /// Retires cover files that neither the override map nor a
+    /// published snapshot references. Writers never delete a
+    /// superseded file themselves: the published snapshot may
+    /// still point at it until the next index publication adopts
+    /// the new state, so retirement runs after publication with
+    /// the snapshot references passed in. The mutation lock makes
+    /// the reference reading and the removals one step against
+    /// concurrent commits. Returns the removed count.
+    pub async fn sweep_unreferenced_cover_files(&self, published_refs: &HashSet<String>) -> std::io::Result<usize> {
+        let _guard = self.mutation_lock.lock().await;
+        let map = self.load_unlocked().await?;
+        let mut referenced: HashSet<&str> =
             map.values().filter_map(|entry| entry.cover_file.as_deref()).filter(|name| !name.is_empty()).collect();
-        let mut seen: HashSet<&str> = HashSet::new();
-        for candidate in candidates {
-            if !referenced.contains(candidate.as_str()) && seen.insert(candidate.as_str()) {
-                self.delete_cover_file(candidate).await;
+        referenced.extend(published_refs.iter().map(String::as_str).filter(|name| !name.is_empty()));
+        let mut dir = match tokio::fs::read_dir(self.covers_dir()).await {
+            Ok(dir) => dir,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+            Err(err) => return Err(err),
+        };
+        let mut removed = 0_usize;
+        while let Some(entry) = dir.next_entry().await? {
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let Some(file_name) = path.file_name().and_then(|name| name.to_str()) else { continue };
+            if !referenced.contains(file_name) && self.delete_cover_file(file_name).await {
+                removed += 1;
             }
         }
-    }
-
-    /// Removes stored cover files after a failed transaction. The
-    /// caller holds the mutation lock, outside the committed map.
-    async fn remove_cover_files(&self, file_names: &[String]) {
-        for file_name in file_names {
-            self.delete_cover_file(file_name).await;
-        }
+        Ok(removed)
     }
 
     /// Stores one cover image and points every assignment at it in
-    /// one locked transaction: the file writes, the override commit
-    /// and the removal of superseded files share the mutation lock,
-    /// so a concurrent clear cannot delete a live cover file or
-    /// leave a reference to a removed one. Assignments carry
-    /// `(file path, cover file name)` pairs for the same bytes. A
-    /// failed write or commit removes the files this transaction
-    /// wrote, so no unreferenced cover stays behind.
+    /// one locked transaction: the file writes and the override
+    /// commit share the mutation lock, so a concurrent clear
+    /// cannot interleave between them. Assignments carry
+    /// `(file path, cover file name)` pairs for the same bytes.
+    /// Superseded files stay until the post-publication sweep
+    /// retires them; a failed write or commit leaves its files
+    /// for that sweep instead of deleting under a live snapshot.
     pub async fn set_cover_files(
         &self,
         assignments: &[(String, String)],
@@ -750,28 +747,11 @@ impl MusicOverrideStore {
     ) -> std::io::Result<()> {
         let _guard = self.mutation_lock.lock().await;
         let mut map = self.load_unlocked().await?;
-        let mut previous_covers: Vec<String> = Vec::new();
-        for (file_path, _) in assignments {
-            if let Some(name) =
-                map.get(file_path).and_then(|entry| entry.cover_file.clone()).filter(|name| !name.is_empty())
-            {
-                previous_covers.push(name);
-            }
-        }
-        let referenced_before: HashSet<String> =
-            map.values().filter_map(|entry| entry.cover_file.clone()).filter(|name| !name.is_empty()).collect();
         tokio::fs::create_dir_all(self.covers_dir()).await?;
         let mut written: HashSet<&str> = HashSet::new();
-        let mut written_new: Vec<String> = Vec::new();
         for (_, file_name) in assignments {
             if written.insert(file_name.as_str()) {
-                if let Err(err) = write_file_atomic(&self.cover_path(file_name), bytes).await {
-                    self.remove_cover_files(&written_new).await;
-                    return Err(err);
-                }
-                if !referenced_before.contains(file_name.as_str()) {
-                    written_new.push(file_name.clone());
-                }
+                write_file_atomic(&self.cover_path(file_name), bytes).await?;
             }
         }
         for (file_path, file_name) in assignments {
@@ -781,26 +761,18 @@ impl MusicOverrideStore {
             entry.missing_since_ms = None;
             map.insert(file_path.clone(), entry);
         }
-        if let Err(err) = self.save_unlocked(&map).await {
-            self.remove_cover_files(&written_new).await;
-            return Err(err);
-        }
-        self.delete_unreferenced_cover_files(&previous_covers, &map).await;
+        self.save_unlocked(&map).await?;
         Ok(())
     }
 
     /// Clears the custom cover of every given file in one locked
-    /// transaction and removes the superseded cover files that no
-    /// entry references any more. Returns the path count.
+    /// transaction. The superseded cover files stay until the
+    /// post-publication sweep retires them. Returns the path count.
     pub async fn clear_cover_files(&self, file_paths: &[String], now_ms: i64) -> std::io::Result<usize> {
         let _guard = self.mutation_lock.lock().await;
         let mut map = self.load_unlocked().await?;
-        let mut previous_covers: Vec<String> = Vec::new();
         for file_path in file_paths {
             let mut entry = map.get(file_path).cloned().unwrap_or_default();
-            if let Some(name) = entry.cover_file.clone().filter(|name| !name.is_empty()) {
-                previous_covers.push(name);
-            }
             entry.cover_file = None;
             entry.updated_at_ms = now_ms;
             entry.missing_since_ms = None;
@@ -811,19 +783,18 @@ impl MusicOverrideStore {
             }
         }
         self.save_unlocked(&map).await?;
-        self.delete_unreferenced_cover_files(&previous_covers, &map).await;
         Ok(file_paths.len())
     }
 
     /// Prunes overrides of files that are gone: the first scan that
     /// misses a file stamps it, and a file missing for 30 days or
-    /// longer loses its override (and its custom cover file). A file
-    /// that is back clears its stamp. Returns the pruned count.
+    /// longer loses its override. Its custom cover file stays
+    /// until the post-publication sweep retires it. A file that
+    /// is back clears its stamp. Returns the pruned count.
     pub async fn prune_orphans(&self, live_paths: &HashSet<String>, now_ms: i64) -> std::io::Result<usize> {
         let _guard = self.mutation_lock.lock().await;
         let mut map = self.load_unlocked().await?;
         let mut changed = false;
-        let mut pruned_covers: Vec<String> = Vec::new();
         let mut pruned = 0_usize;
         let paths: Vec<String> = map.keys().cloned().collect();
         for path in paths {
@@ -840,9 +811,6 @@ impl MusicOverrideStore {
                     changed = true;
                 }
                 Some(since) if now_ms.saturating_sub(since) >= ORPHAN_PRUNE_AGE_MS => {
-                    if let Some(cover) = entry.cover_file.clone() {
-                        pruned_covers.push(cover);
-                    }
                     map.remove(&path);
                     pruned += 1;
                     changed = true;
@@ -853,7 +821,6 @@ impl MusicOverrideStore {
         if changed {
             self.save_unlocked(&map).await?;
         }
-        self.delete_unreferenced_cover_files(&pruned_covers, &map).await;
         Ok(pruned)
     }
 
@@ -1213,11 +1180,13 @@ mod tests {
         let entry = store.get("/music/a.mp3").await.expect("load").expect("entry stored");
         assert_eq!(entry.cover_file.as_deref(), Some("a.jpg"));
         assert_eq!(tokio::fs::read(store.cover_path("a.jpg")).await.expect("jpg bytes"), b"jpg-bytes");
-        assert!(!store.cover_path("a.png").exists(), "superseded png removed");
+        assert!(store.cover_path("a.png").exists(), "superseded png stays until the sweep");
+        assert_eq!(store.sweep_unreferenced_cover_files(&HashSet::new()).await.expect("sweep"), 1);
+        assert!(!store.cover_path("a.png").exists(), "superseded png removed by the sweep");
     }
 
     #[tokio::test]
-    async fn set_cover_files_removes_written_files_when_a_later_write_fails() {
+    async fn set_cover_files_failure_leaves_written_files_for_the_sweep() {
         let dir = tempfile::tempdir().expect("temp dir");
         let store = MusicOverrideStore::new(dir.path().to_path_buf(), Arc::new(Mutex::new(())));
         tokio::fs::create_dir_all(store.covers_dir()).await.expect("covers dir");
@@ -1230,7 +1199,9 @@ mod tests {
         ];
         let result = store.set_cover_files(&assignments, b"cover-bytes", 1000).await;
         assert!(result.is_err(), "the blocked second write fails the call");
-        assert!(!store.cover_path("ok.png").exists(), "the written first file leaves no orphan");
+        assert!(store.cover_path("ok.png").exists(), "the written first file waits for the sweep");
+        assert_eq!(store.sweep_unreferenced_cover_files(&HashSet::new()).await.expect("sweep"), 1);
+        assert!(!store.cover_path("ok.png").exists(), "the sweep removes the orphaned first file");
         assert!(store.get("/music/a.mp3").await.expect("load").is_none(), "nothing commits");
         assert!(store.get("/music/b.mp3").await.expect("load").is_none(), "nothing commits");
     }
@@ -1254,11 +1225,13 @@ mod tests {
 
         let updated = store.clear_cover_files(&["/music/b.mp3".to_string()], 3000).await.expect("clear b");
         assert_eq!(updated, 1);
-        assert!(!store.cover_path("shared.png").exists(), "last reference gone removes the file");
+        assert!(store.cover_path("shared.png").exists(), "last reference gone waits for the sweep");
+        assert_eq!(store.sweep_unreferenced_cover_files(&HashSet::new()).await.expect("sweep"), 1);
+        assert!(!store.cover_path("shared.png").exists(), "the sweep removes the file");
     }
 
     #[tokio::test]
-    async fn apply_clearing_the_cover_deletes_its_file() {
+    async fn apply_clearing_the_cover_defers_its_file_until_the_sweep() {
         let dir = tempfile::tempdir().expect("temp dir");
         let store = MusicOverrideStore::new(dir.path().to_path_buf(), Arc::new(Mutex::new(())));
         store
@@ -1269,7 +1242,31 @@ mod tests {
         let clear = TrackMetadataPatch { cover_file: Some(None), ..Default::default() };
         let stored = store.apply("/music/a.mp3", &clear, 2000).await.expect("clear via apply");
         assert!(stored.is_none_or(|entry| entry.cover_file.is_none()));
-        assert!(!store.cover_path("a.png").exists(), "apply removed the superseded cover file");
+        assert!(store.cover_path("a.png").exists(), "apply keeps the superseded file for the sweep");
+        assert_eq!(store.sweep_unreferenced_cover_files(&HashSet::new()).await.expect("sweep"), 1);
+        assert!(!store.cover_path("a.png").exists(), "the sweep removed the superseded cover file");
+    }
+
+    #[tokio::test]
+    async fn cover_file_survives_until_the_sweep_after_publication() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let store = MusicOverrideStore::new(dir.path().to_path_buf(), Arc::new(Mutex::new(())));
+        store
+            .set_cover_files(&[("/music/a.mp3".to_string(), "a.png".to_string())], b"png-bytes", 1000)
+            .await
+            .expect("set png");
+        // A published snapshot still references the file: clearing
+        // the override must not delete it underneath that snapshot.
+        store.clear_cover_files(&["/music/a.mp3".to_string()], 2000).await.expect("clear png");
+        assert!(store.cover_path("a.png").exists(), "the file stays while a snapshot may reference it");
+
+        let published: HashSet<String> = ["a.png".to_string()].into_iter().collect();
+        assert_eq!(store.sweep_unreferenced_cover_files(&published).await.expect("sweep keeps"), 0);
+        assert!(store.cover_path("a.png").exists(), "the sweep keeps a published reference");
+
+        let published: HashSet<String> = HashSet::new();
+        assert_eq!(store.sweep_unreferenced_cover_files(&published).await.expect("sweep removes"), 1);
+        assert!(!store.cover_path("a.png").exists(), "the sweep removes an unreferenced file");
     }
 
     #[tokio::test]
@@ -1292,11 +1289,14 @@ mod tests {
             clear_result.expect("clear commits");
             let entry = store.get(&path).await.expect("load");
             let referenced = entry.as_ref().and_then(|entry| entry.cover_file.as_deref()) == Some("a.png");
-            let file_exists = store.cover_path("a.png").exists();
-            assert_eq!(referenced, file_exists, "round {round}: override reference and cover file agree");
             if referenced {
                 assert_eq!(tokio::fs::read(store.cover_path("a.png")).await.expect("bytes"), b"round-bytes");
             }
+            store.sweep_unreferenced_cover_files(&HashSet::new()).await.expect("sweep");
+            let entry = store.get(&path).await.expect("load");
+            let referenced = entry.as_ref().and_then(|entry| entry.cover_file.as_deref()) == Some("a.png");
+            let file_exists = store.cover_path("a.png").exists();
+            assert_eq!(referenced, file_exists, "round {round}: override reference and cover file agree");
         }
     }
 
@@ -1481,6 +1481,51 @@ mod tests {
         assert_eq!(metadata.artist, "Dario Moreno Orchestra");
         assert_eq!(metadata.album_artist.as_deref(), Some("Dario Moreno Orchestra"));
         assert_eq!(metadata.album_artists, vec!["Dario Moreno Orchestra".to_string()]);
+    }
+
+    #[test]
+    fn explicit_album_artist_tag_matching_the_path_stays_when_artist_is_overridden() {
+        // Explicit artist and album-artist tags happen to equal the
+        // path-derived names. Provenance, not the text match, decides:
+        // an artist-only override keeps the explicit album credit.
+        let metadata = MusicMetadata {
+            title: "Tag Title".to_string(),
+            artist: "Folder Artist".to_string(),
+            album_artist: Some("Folder Artist".to_string()),
+            album: "Folder Album".to_string(),
+            source: crate::library::metadata::MetadataSource::EmbeddedTags,
+            artists: vec!["Folder Artist".to_string()],
+            album_artists: vec!["Folder Artist".to_string()],
+            artist_tagged: true,
+            album_artist_tagged: true,
+            album_artist_sort: Some("Folder Sort".to_string()),
+            mb_album_id: Some("mb-album-1".to_string()),
+            mb_release_group_id: Some("mb-release-group-1".to_string()),
+            ..MusicMetadata::default()
+        };
+        let derived = DerivedMusicNames {
+            artist: "Folder Artist".to_string(),
+            album_artist: None,
+            album: "Folder Album".to_string(),
+            title: "Folder Title".to_string(),
+            track: None,
+            disc: None,
+            year: None,
+        };
+        let override_ = TrackMetadataOverride { artist: Some("New Artist".to_string()), ..Default::default() };
+
+        let effective = effective_metadata(&metadata, &derived, Some(&override_));
+        assert_eq!(effective.artist.as_deref(), Some("New Artist"));
+        assert_eq!(effective.album_artist.as_deref(), Some("Folder Artist"));
+        assert_eq!(effective.album_artist_source, "tag");
+
+        let mut applied = metadata.clone();
+        apply_override_to_metadata_with_derived(&mut applied, &override_, Some(&derived));
+        assert_eq!(applied.artist, "New Artist");
+        assert_eq!(applied.album_artist.as_deref(), Some("Folder Artist"));
+        assert_eq!(applied.album_artists, vec!["Folder Artist".to_string()]);
+        assert_eq!(applied.mb_album_id.as_deref(), Some("mb-album-1"));
+        assert_eq!(applied.mb_release_group_id.as_deref(), Some("mb-release-group-1"));
     }
 
     #[test]

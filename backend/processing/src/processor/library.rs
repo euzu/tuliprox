@@ -26,7 +26,7 @@ use tuliprox_core::model::{
 };
 use tuliprox_library::library::{
     apply_override_to_entry_with_derived, apply_resolutions_to_entry, derive_music_names_for_path,
-    load_music_overrides_best_effort, resolve_metadata_storage_path, root_covers_path, Actor, DeezerCache,
+    load_folder_decisions, load_music_overrides_best_effort, resolve_metadata_storage_path, root_covers_path, Actor,
     EpisodeMetadata, MediaMetadata, MetadataAsyncIter, MetadataCacheEntry, MusicScanDir, TechnicalMetadata,
     VideoClipMetadata,
 };
@@ -546,7 +546,7 @@ pub async fn build_tv_epg_guide(
     for channel in &tv.channels {
         let mut collections = Vec::with_capacity(channel.schedule.len());
         for item in &channel.schedule {
-            match filter_cache.collection(&entries, item.filter.as_deref()) {
+            match filter_cache.collection_with_compiled(&entries, item.filter.as_deref(), item.t_filter.as_ref()) {
                 Ok(collection) => collections.push(collection),
                 Err(err) => {
                     errors.push(TuliproxError::RepositoryLibrary(format!(
@@ -559,7 +559,11 @@ pub async fn build_tv_epg_guide(
         }
         let filler_collection = match channel.filler.as_ref() {
             None => empty_tv_collection(),
-            Some(filler) => match filter_cache.collection(&entries, filler.filter.as_deref()) {
+            Some(filler) => match filter_cache.collection_with_compiled(
+                &entries,
+                filler.filter.as_deref(),
+                filler.t_filter.as_ref(),
+            ) {
                 Ok(collection) => collection,
                 Err(err) => {
                     errors.push(TuliproxError::RepositoryLibrary(format!(
@@ -731,11 +735,13 @@ async fn download_catalog_playlist(
     let derived_identity = !input.directories.is_empty();
     // Stored folder resolutions refine the names music items
     // carry in their group and description. Tags win inside the
-    // overlay; other kinds never read the Deezer cache.
+    // overlay; other kinds never read the Deezer cache. A
+    // disabled Deezer config adopts no cached decision.
     let (folder_decisions, overlay_dirs, overlay_tuples) = if kind == CatalogKind::Music {
         let deezer_dir =
             resolve_metadata_storage_path(config.metadata_update.as_ref(), &config.storage_dir).join("deezer");
-        let decisions = DeezerCache::load(&deezer_dir).await.folders;
+        let deezer_enabled = config.metadata_update.as_ref().is_some_and(|update| update.deezer.enabled);
+        let decisions = load_folder_decisions(&deezer_dir, deezer_enabled).await;
         let dirs: Vec<MusicScanDir> = roots
             .iter()
             .map(|root| MusicScanDir {
@@ -1964,6 +1970,81 @@ mod tests {
         assert_eq!(details.description.as_deref(), Some("First Album"));
     }
 
+    #[tokio::test]
+    async fn disabled_deezer_ignores_cached_folder_decisions_in_music_items() {
+        use std::collections::BTreeMap;
+        use tuliprox_library::library::{folder_cache_key, DeezerCache, FolderDecision, FolderRole};
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let storage_dir = temp.path().to_string_lossy().into_owned();
+        let storage_root = resolve_metadata_storage_path(None, &storage_dir);
+        let catalog_dir = storage_root.join("library");
+        std::fs::create_dir_all(&catalog_dir).expect("catalog dir");
+        let entry = music_entry(
+            "/music/DarioMoreno/Away.mp3",
+            "44444444-4444-4444-4444-444444444444",
+            MusicMetadata {
+                title: "Away".to_string(),
+                artist: "Unknown Artist".to_string(),
+                album_artist: Some("Unknown Artist".to_string()),
+                album: "DarioMoreno".to_string(),
+                artists: vec!["Unknown Artist".to_string()],
+                album_artists: vec!["Unknown Artist".to_string()],
+                suffix: "mp3".to_string(),
+                ..MusicMetadata::default()
+            },
+        );
+        std::fs::write(catalog_dir.join("entry-0.json"), serde_json::to_string(&entry).expect("entry serializes"))
+            .expect("entry writes");
+        let deezer_dir = storage_root.join("deezer");
+        std::fs::create_dir_all(&deezer_dir).expect("deezer dir");
+        let cache = DeezerCache {
+            entries: BTreeMap::new(),
+            folders: BTreeMap::from([(
+                folder_cache_key(Path::new("/music"), Path::new("DarioMoreno")),
+                FolderDecision {
+                    role: FolderRole::Artist,
+                    artist: Some("Resolved Artist".to_string()),
+                    track_albums: BTreeMap::from([("Away.mp3".to_string(), "First Album".to_string())]),
+                    fingerprint: "fp".to_string(),
+                    updated_at: 1,
+                },
+            )]),
+        };
+        cache.save(&deezer_dir).await.expect("deezer cache stores");
+
+        let app_config = catalog_app_config(temp.path(), Some(enabled_library_config()));
+        let client = reqwest::Client::new();
+        let music_input =
+            ConfigInput { name: Arc::from("music"), input_type: InputType::MusicLibrary, ..ConfigInput::default() };
+
+        let (groups, errors) = download_music_library_playlist(&client, &app_config, &music_input).await;
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].title.as_ref(), "Unknown Artist");
+        assert_eq!(groups[0].channels[0].header.name.as_ref(), "Unknown Artist - Away");
+        let Some(StreamProperties::Video(video)) = &groups[0].channels[0].header.additional_properties else {
+            panic!("expected video stream properties");
+        };
+        assert_eq!(video.details.as_ref().expect("details").description.as_deref(), Some("DarioMoreno"));
+
+        let mut enabled_config: Config = app_config.config.load_full().as_ref().clone();
+        enabled_config.metadata_update = Some(tuliprox_core::model::MetadataUpdateConfig {
+            deezer: tuliprox_core::model::DeezerConfig { enabled: true, ..Default::default() },
+            ..Default::default()
+        });
+        app_config.config.store(Arc::new(enabled_config));
+        let (groups, errors) = download_music_library_playlist(&client, &app_config, &music_input).await;
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].title.as_ref(), "Resolved Artist");
+        assert_eq!(groups[0].channels[0].header.name.as_ref(), "Resolved Artist - Away");
+        let Some(StreamProperties::Video(video)) = &groups[0].channels[0].header.additional_properties else {
+            panic!("expected video stream properties");
+        };
+        assert_eq!(video.details.as_ref().expect("details").description.as_deref(), Some("First Album"));
+    }
+
     #[test]
     fn music_builder_ignores_video_entries() {
         let entry = MetadataCacheEntry::new(
@@ -2424,6 +2505,56 @@ mod tests {
         assert!(guide_later.is_some());
         let saved_later = TvPlayout::load(&playout_dir, &file_name).await.unwrap().expect("playout saved again");
         assert_eq!(saved_later.items[0], saved.items[0]);
+    }
+
+    #[tokio::test]
+    async fn tv_epg_guide_uses_compiled_template_filters_for_schedule_and_filler() {
+        use tuliprox_channels::TvPlayout;
+        use tuliprox_core::model::{TvChannel, TvFiller, TvInputConfig, TvMode, TvScheduleItem};
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let storage_dir = temp.path().to_string_lossy().into_owned();
+        let catalog_dir = resolve_metadata_storage_path(None, &storage_dir).join("library");
+        std::fs::create_dir_all(&catalog_dir).expect("catalog dir");
+        let mut movie = tv_movie_entry();
+        movie.file_path = "/movies/film.mkv".to_string();
+        std::fs::write(catalog_dir.join("entry-0.json"), serde_json::to_string(&movie).expect("entry serializes"))
+            .expect("entry writes");
+
+        let app_config = catalog_app_config(temp.path(), Some(enabled_library_config()));
+        let compiled = shared::foundation::get_filter("Genre = \"Drama\"", None).expect("compiled filter parses");
+        let input = ConfigInput {
+            name: Arc::from("tv"),
+            input_type: InputType::TvChannel,
+            channels: Some(TvInputConfig {
+                channels: vec![TvChannel {
+                    name: Arc::from("Movies"),
+                    schedule: vec![TvScheduleItem {
+                        filter: Some("Genre = \"${genre}\"".to_string()),
+                        t_filter: Some(compiled.clone()),
+                        mode: TvMode::Flood,
+                        ..TvScheduleItem::default()
+                    }],
+                    filler: Some(TvFiller {
+                        filter: Some("Genre = \"${filler_genre}\"".to_string()),
+                        t_filter: Some(compiled),
+                        ..TvFiller::default()
+                    }),
+                    ..TvChannel::default()
+                }],
+            }),
+            ..ConfigInput::default()
+        };
+        let now_ms = 1_700_000_000_000u64;
+        let (guide, errors) = build_tv_epg_guide(&app_config, &input, &storage_dir, now_ms).await;
+        assert!(errors.is_empty(), "{errors:?}");
+        let playout_dir = tuliprox_channels::tv_playout_dir(temp.path());
+        let file_name = tuliprox_channels::tv_playout_file_name("tv::Movies");
+        let saved = TvPlayout::load(&playout_dir, &file_name).await.unwrap().expect("playout saved");
+        assert_eq!(saved.items[0].candidate_id, "movie-uuid");
+        let guide = guide.expect("guide built");
+        let xml = std::fs::read_to_string(&guide.get_epg_sources()[0].file_path).expect("guide reads");
+        assert!(xml.contains("<title>The Film</title>"), "{xml}");
     }
 
     #[tokio::test]
