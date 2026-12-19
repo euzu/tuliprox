@@ -208,6 +208,23 @@ pub(super) struct UserSessionParams<'a> {
     pub(super) socket_bound: bool,
 }
 
+/// How a terminate may remove a pending member binding when
+/// the session it names is already gone.
+#[derive(Clone, Copy)]
+enum PendingBindingFence {
+    /// An unfenced terminate owns the token: the binding goes.
+    Unconditional,
+    /// A fenced terminate without a captured generation
+    /// preserves the standing binding: it may belong to a
+    /// newer same-token request and expires on its own.
+    Preserve,
+    /// Only the captured pending generation may go.
+    Generation(u64),
+    /// No binding stood at capture: only an absent binding
+    /// may go (a newer staging is preserved).
+    GenerationNone,
+}
+
 /// Ends one placeholder session on drop unless ownership passed
 /// to the caller with [`PlaceholderCleanupGuard::disarm`]. Arm it
 /// synchronously with the identity and transition version a
@@ -221,7 +238,10 @@ pub struct PlaceholderCleanupGuard {
     users: Arc<ActiveUserManager>,
     username: String,
     session_token: String,
-    armed: Option<(SessionIdentity, u64)>,
+    // The pending binding fence is captured under the same
+    // write lock that inserted the placeholder; an uncaptured
+    // guard preserves whatever binding stands at cleanup time.
+    armed: Option<(SessionIdentity, u64, PendingBindingFence)>,
     handle: Option<tokio::runtime::Handle>,
 }
 
@@ -237,7 +257,29 @@ impl PlaceholderCleanupGuard {
     }
 
     pub fn arm(&mut self, identity: SessionIdentity, transition_version: u64) {
-        self.armed = Some((identity, transition_version));
+        self.armed = Some((identity, transition_version, PendingBindingFence::Preserve));
+    }
+
+    /// Arms with the pending binding generation captured at
+    /// insertion, so the missing-session cleanup removes only
+    /// that binding and preserves a newer same-token staging.
+    pub fn arm_with_pending_generation(
+        &mut self,
+        identity: SessionIdentity,
+        transition_version: u64,
+        pending_generation: Option<u64>,
+    ) {
+        let fence = pending_generation.map_or(PendingBindingFence::GenerationNone, PendingBindingFence::Generation);
+        self.armed = Some((identity, transition_version, fence));
+    }
+
+    /// Follows a transition this guard's own activation made:
+    /// updates the fenced version while armed, so a later cancel
+    /// still ends the placeholder. A disarmed guard stays disarmed.
+    pub fn rearm_version(&mut self, transition_version: u64) {
+        if let Some((_, version, _)) = &mut self.armed {
+            *version = transition_version;
+        }
     }
 
     pub fn disarm(&mut self) { self.armed = None; }
@@ -245,7 +287,7 @@ impl PlaceholderCleanupGuard {
 
 impl Drop for PlaceholderCleanupGuard {
     fn drop(&mut self) {
-        let Some((identity, transition_version)) = self.armed else { return };
+        let Some((identity, transition_version, pending_fence)) = self.armed else { return };
         // The handle captured at creation covers a drop on a thread
         // without a runtime context; without any runtime the armed
         // placeholder stays until expiry, so say so instead of
@@ -257,14 +299,40 @@ impl Drop for PlaceholderCleanupGuard {
                 let username = self.username.clone();
                 let session_token = self.session_token.clone();
                 handle.spawn(async move {
-                    users
-                        .terminate_session_if_identity_and_version(
-                            &username,
-                            &session_token,
-                            identity,
-                            transition_version,
-                        )
-                        .await;
+                    match pending_fence {
+                        PendingBindingFence::Generation(generation) => {
+                            users
+                                .terminate_session_if_identity_and_version_with_pending_generation(
+                                    &username,
+                                    &session_token,
+                                    identity,
+                                    transition_version,
+                                    Some(generation),
+                                )
+                                .await;
+                        }
+                        PendingBindingFence::GenerationNone => {
+                            users
+                                .terminate_session_if_identity_and_version_with_pending_generation(
+                                    &username,
+                                    &session_token,
+                                    identity,
+                                    transition_version,
+                                    None,
+                                )
+                                .await;
+                        }
+                        PendingBindingFence::Unconditional | PendingBindingFence::Preserve => {
+                            users
+                                .terminate_session_if_identity_and_version(
+                                    &username,
+                                    &session_token,
+                                    identity,
+                                    transition_version,
+                                )
+                                .await;
+                        }
+                    }
                 });
             }
             None => {
@@ -385,7 +453,7 @@ impl ActiveUserManager {
         self.gc();
 
         let mut user_connections = self.write_connections().await;
-        let (version, identity, divergence_snapshot, created) =
+        let (version, identity, divergence_snapshot, created, pending_generation) =
             self.ensure_user_session_placeholder_in_data(&mut user_connections, request, playback_id, clear_ended);
         drop(user_connections);
         // Guard the committed placeholder across the log await: a
@@ -396,7 +464,7 @@ impl ActiveUserManager {
             owner.map(|users| PlaceholderCleanupGuard::new(users, &request.user.username, request.session_token));
         if created {
             if let Some(guard) = cleanup_guard.as_mut() {
-                guard.arm(identity, version);
+                guard.arm_with_pending_generation(identity, version, pending_generation);
             }
         }
         self.log_divergence_snapshot(divergence_snapshot).await;
@@ -412,7 +480,7 @@ impl ActiveUserManager {
         request: &CreateUserSessionParams<'_>,
         playback_id: Option<&str>,
         clear_ended: bool,
-    ) -> (u64, SessionIdentity, Option<DivergenceSnapshot>, bool) {
+    ) -> (u64, SessionIdentity, Option<DivergenceSnapshot>, bool, Option<u64>) {
         let CreateUserSessionParams {
             user,
             session_token,
@@ -449,7 +517,9 @@ impl ActiveUserManager {
             let version = Self::bump_session_transition_version(session);
             let identity = session.identity();
             let divergence_snapshot = Self::collect_divergence_snapshot(connection_data, username);
-            return (version, identity, divergence_snapshot, false);
+            let pending_generation =
+                user_connections.pending_member_bindings.get(session_token).map(|(_, _, generation)| *generation);
+            return (version, identity, divergence_snapshot, false, pending_generation);
         }
 
         let session = Self::new_user_session(&UserSessionParams {
@@ -468,7 +538,9 @@ impl ActiveUserManager {
         let identity = session.identity();
         connection_data.add_session(session);
         let divergence_snapshot = Self::collect_divergence_snapshot(connection_data, username);
-        (version, identity, divergence_snapshot, true)
+        let pending_generation =
+            user_connections.pending_member_bindings.get(session_token).map(|(_, _, generation)| *generation);
+        (version, identity, divergence_snapshot, true, pending_generation)
     }
 
     pub async fn clear_ended_session_for_activation(&self, token: &str) {
@@ -645,6 +717,32 @@ impl ActiveUserManager {
         reason_code: PendingProviderReason,
         deadline: u64,
     ) -> Option<u64> {
+        self.mark_pending_provider_inner(username, token, reason_code, deadline)
+            .await
+            .map(|(pending_version, _)| pending_version)
+    }
+
+    /// Like [`Self::mark_pending_provider`], additionally
+    /// returning the session transition version the mark
+    /// committed, so a cleanup guard armed before the mark can
+    /// follow its own transition.
+    pub async fn mark_pending_provider_with_transition_version(
+        &self,
+        username: &str,
+        token: &str,
+        reason_code: PendingProviderReason,
+        deadline: u64,
+    ) -> Option<(u64, u64)> {
+        self.mark_pending_provider_inner(username, token, reason_code, deadline).await
+    }
+
+    async fn mark_pending_provider_inner(
+        &self,
+        username: &str,
+        token: &str,
+        reason_code: PendingProviderReason,
+        deadline: u64,
+    ) -> Option<(u64, u64)> {
         let mut user_connections = self.write_connections().await;
         let connection_data = user_connections.by_key.get_mut(username)?;
         let now = current_time_secs();
@@ -661,7 +759,7 @@ impl ActiveUserManager {
                 None
             };
             session.ts = now;
-            Self::bump_session_transition_version(session);
+            let transition_version = Self::bump_session_transition_version(session);
             Self::update_session_admission(session, UserConnectionPermission::GracePeriod, None);
             session.lifecycle = PlaybackLifecycle::PendingProvider {
                 data: PendingProviderState { reason_code, created_at: now, deadline, version, wake_source: None },
@@ -669,7 +767,7 @@ impl ActiveUserManager {
             if let Some(kind) = kind {
                 connection_data.decrement_kind(kind);
             }
-            return Some(version);
+            return Some((version, transition_version));
         }
         None
     }
@@ -739,15 +837,25 @@ impl ActiveUserManager {
     /// - `activate_grace_active` confirms it (grace window succeeded -> `GraceActive -> Active`)
     /// - `expire_grace_active` expires it (grace window failed -> `GraceActive -> Expired`)
     pub async fn mark_grace_active(&self, username: &str, token: &str) {
+        let _ = self.mark_grace_active_inner(username, token).await;
+    }
+
+    /// Like [`Self::mark_grace_active`], additionally returning
+    /// the session transition version after the mark (the
+    /// current version when already grace active), so a cleanup
+    /// guard armed before the mark can follow its own transition.
+    /// Returns None when the session does not exist.
+    pub async fn mark_grace_active_with_transition_version(&self, username: &str, token: &str) -> Option<u64> {
+        self.mark_grace_active_inner(username, token).await
+    }
+
+    async fn mark_grace_active_inner(&self, username: &str, token: &str) -> Option<u64> {
         let mut user_connections = self.write_connections().await;
-        let Some(connection_data) = user_connections.by_key.get_mut(username) else {
-            return;
-        };
-        let Some(session_index) = connection_data.sessions.iter().position(|session| session.token == token) else {
-            return;
-        };
+        let connection_data = user_connections.by_key.get_mut(username)?;
+        let session_index = connection_data.sessions.iter().position(|session| session.token == token)?;
         if connection_data.sessions[session_index].lifecycle == PlaybackLifecycle::GraceActive {
-            return; // already grace active
+            return Some(connection_data.sessions[session_index].transition_version);
+            // already grace active
         }
         // Collect fields while only borrowing sessions.
         let kind = connection_data.sessions[session_index].connection_kind.unwrap_or(ConnectionKind::Normal);
@@ -755,7 +863,7 @@ impl ActiveUserManager {
         let now = current_time_secs();
         // Now mutate. Use index access to avoid nested &mut borrows.
         connection_data.sessions[session_index].ts = now;
-        Self::bump_session_transition_version(&mut connection_data.sessions[session_index]);
+        let transition_version = Self::bump_session_transition_version(&mut connection_data.sessions[session_index]);
         if needs_count {
             connection_data.increment_kind(kind);
         }
@@ -764,6 +872,7 @@ impl ActiveUserManager {
         // session to `Exhausted` while the evicted playback still counted; a grace-active session
         // carries the grace permission, so it stays live for its stream registration.
         connection_data.sessions[session_index].set_permission(UserConnectionPermission::GracePeriod);
+        Some(transition_version)
     }
 
     /// Activates a `GraceActive` session when the grace window resolves successfully.
@@ -858,7 +967,7 @@ impl ActiveUserManager {
     /// whether streams are currently active, and always removes associated streams.
     /// Returns `true` only when the session existed and was removed by this call.
     pub async fn terminate_session(&self, username: &str, session_token: &str) -> bool {
-        self.terminate_session_inner(username, session_token, None).await
+        self.terminate_session_inner(username, session_token, None, PendingBindingFence::Unconditional).await
     }
 
     /// Terminates a session only while it still is the incarnation the
@@ -870,7 +979,8 @@ impl ActiveUserManager {
         session_token: &str,
         identity: SessionIdentity,
     ) -> bool {
-        self.terminate_session_inner(username, session_token, Some((identity, None))).await
+        self.terminate_session_inner(username, session_token, Some((identity, None)), PendingBindingFence::Preserve)
+            .await
     }
 
     /// Like [`Self::terminate_session_if_identity`], additionally
@@ -885,7 +995,32 @@ impl ActiveUserManager {
         identity: SessionIdentity,
         transition_version: u64,
     ) -> bool {
-        self.terminate_session_inner(username, session_token, Some((identity, Some(transition_version)))).await
+        self.terminate_session_inner(
+            username,
+            session_token,
+            Some((identity, Some(transition_version))),
+            PendingBindingFence::Preserve,
+        )
+        .await
+    }
+
+    /// Like [`Self::terminate_session_if_identity_and_version`],
+    /// additionally fencing the missing-session binding cleanup
+    /// by the pending binding generation captured when the
+    /// placeholder was inserted: without a session only that
+    /// captured binding goes, a newer same-token staging stays.
+    pub async fn terminate_session_if_identity_and_version_with_pending_generation(
+        &self,
+        username: &str,
+        session_token: &str,
+        identity: SessionIdentity,
+        transition_version: u64,
+        pending_generation: Option<u64>,
+    ) -> bool {
+        let pending_fence =
+            pending_generation.map_or(PendingBindingFence::GenerationNone, PendingBindingFence::Generation);
+        self.terminate_session_inner(username, session_token, Some((identity, Some(transition_version))), pending_fence)
+            .await
     }
 
     async fn terminate_session_inner(
@@ -893,18 +1028,31 @@ impl ActiveUserManager {
         username: &str,
         session_token: &str,
         expected_identity: Option<(SessionIdentity, Option<u64>)>,
+        pending_fence: PendingBindingFence,
     ) -> bool {
         let (connection_changed, removed_streams, promotions) = {
             let mut user_connections = self.write_connections().await;
-            // Without the user or the session the binding has no
-            // owner left: it goes now. A stale identity below keeps
-            // it, behind the fence.
+            // Without the user or the session a fenced cleanup
+            // cannot prove the standing binding is its own: only
+            // the captured generation (or an unfenced call, which
+            // owns the token) may remove it. A stale identity
+            // below keeps it, behind the fence.
             let session_missing = user_connections
                 .by_key
                 .get(username)
                 .is_none_or(|data| !data.sessions.iter().any(|session| session.token == session_token));
             if session_missing {
-                user_connections.pending_member_bindings.remove(session_token);
+                let standing_generation =
+                    user_connections.pending_member_bindings.get(session_token).map(|(_, _, generation)| *generation);
+                let remove_binding = match pending_fence {
+                    PendingBindingFence::Unconditional => true,
+                    PendingBindingFence::Preserve => false,
+                    PendingBindingFence::Generation(captured) => standing_generation == Some(captured),
+                    PendingBindingFence::GenerationNone => standing_generation.is_none(),
+                };
+                if remove_binding {
+                    user_connections.pending_member_bindings.remove(session_token);
+                }
                 return false;
             }
             let Some(connection_data) = user_connections.by_key.get_mut(username) else {

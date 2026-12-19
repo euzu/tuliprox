@@ -924,7 +924,10 @@ folder and Deezer artwork everywhere it is served. When a track file is removed,
 30 days and then pruned on the next index rebuild whose catalog read completely - any complete rebuild can
 prune it, including one triggered by an unrelated metadata edit, so postponing scans does not retain the
 override. An unreadable catalog row starts no missing timer, and a file that still exists on disk keeps its
-override even while its scan directory is out of the catalog.
+override even while its scan directory is out of the catalog. The same applies to a file behind a directory
+that cannot be searched: an inaccessible file is never stamped missing or pruned. Pruning itself can still
+fail after a complete catalog read - for example when the updated override file cannot be written. The
+failure is logged, the override stays, and a later rebuild retries the pruning.
 
 ## Web UI music tab and player
 

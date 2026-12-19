@@ -1049,6 +1049,36 @@ mod tests {
     }
 
     #[test]
+    fn prepare_rejects_tv_channel_inputs_while_tv_channels_are_disabled() {
+        use shared::model::InputType;
+
+        const { assert!(!TV_CHANNELS_ENABLED) }
+        let mut app_config = test_app_config_with_target(target_with_mapping_id("map1"));
+        let tv_input = Arc::new(ConfigInput {
+            id: 1,
+            name: "tv".intern(),
+            input_type: InputType::TvChannel,
+            channels: Some(crate::model::TvInputConfig {
+                channels: vec![crate::model::TvChannel {
+                    name: "Prime".intern(),
+                    schedule: vec![crate::model::TvScheduleItem::default()],
+                    ..crate::model::TvChannel::default()
+                }],
+            }),
+            ..ConfigInput::default()
+        });
+        // Store the candidate directly, bypassing set_sources: the
+        // initial load path (used by the one-shot CLI) reaches
+        // validate_sources through prepare instead.
+        app_config.sources.store(Arc::new(SourcesConfig { inputs: vec![tv_input], ..SourcesConfig::default() }));
+        let err = app_config.prepare(false).expect_err("prepare must fail while tv channels are disabled");
+        assert_eq!(
+            err.to_string(),
+            "config input error: tv_channel inputs are not available in this release (input: tv)"
+        );
+    }
+
+    #[test]
     fn set_sources_rejects_target_names_that_collide_in_storage() {
         let named = |name: &str, id: u16| {
             let mut target = (*target_with_mapping_id("map1")).clone();
