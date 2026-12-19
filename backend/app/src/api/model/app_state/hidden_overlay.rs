@@ -43,7 +43,7 @@ pub struct HiddenOverlayFingerprint {
     /// Alias resolution the hidden rows were collected under: removing
     /// an alias changes which override sections map to a parent, so a
     /// standing fingerprint must not serve rows resolved with it.
-    pub aliases: Vec<(String, String)>,
+    pub aliases: Vec<(String, String, String)>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -140,19 +140,13 @@ impl AppState {
         }
     }
 
-    /// The per-key gate that coalesces concurrent hidden resolves: the
-    /// caller that holds the gate resolves and stores the rows, waiters
-    /// then recheck the cache instead of scanning the inputs again.
-    pub(crate) fn hidden_overlay_gate(&self, key: &HiddenOverlayKey) -> Arc<tokio::sync::Mutex<()>> {
+    /// The per-key gate registration that coalesces concurrent
+    /// hidden resolves: the caller that holds the gate resolves and
+    /// stores the rows, waiters then recheck the cache instead of
+    /// scanning the inputs again. The registration keeps the key
+    /// mapped to this gate until its last holder drops.
+    pub(crate) fn hidden_overlay_gate(&self, key: &HiddenOverlayKey) -> super::override_state::HiddenGateRegistration {
         self.overrides.hidden_gate(key.clone())
-    }
-
-    /// Drops the per-key gate from the map when it is still the mapped
-    /// one. Callers release the gate after storing their result, while
-    /// still holding it, so the next caller either hits the cache or
-    /// registers a fresh gate.
-    pub(crate) fn hidden_overlay_release_gate(&self, key: &HiddenOverlayKey, gate: &Arc<tokio::sync::Mutex<()>>) {
-        self.overrides.release_hidden_gate(key, gate);
     }
 
     /// Number of cached hidden overlays; used by tests.

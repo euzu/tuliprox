@@ -1163,15 +1163,21 @@ impl LibraryProcessor {
                 let mut all_applied = true;
                 for index in indexes {
                     let directory = &self.config.scan_directories[*index];
-                    let complete = !incomplete_roots.contains(index)
-                        && !failed_root_indexes.contains(index)
-                        && self.fingerprint_root_complete(*index, &existing_entries);
+                    let listing_complete = !incomplete_roots.contains(index) && !failed_root_indexes.contains(index);
+                    let (video_kind_complete, music_kind_complete, video_involved) =
+                        self.fingerprint_root_kinds_complete(*index, &existing_entries);
+                    let complete = listing_complete && video_kind_complete && music_kind_complete;
                     let applied = if complete {
                         Some(current_by_index[*index].clone())
                     } else {
                         applied_by_index[*index].clone()
                     };
-                    let applied_video = if complete {
+                    // The video fingerprint advances on video-side
+                    // completion alone: a directory no music input
+                    // consumes must not hold it back on every scan.
+                    // A directory whose type never involves video
+                    // keeps its stored value untouched.
+                    let applied_video = if listing_complete && video_kind_complete && video_involved {
                         Some(current_video_by_index[*index].clone())
                     } else {
                         applied_video_by_index[*index].clone()
@@ -1322,10 +1328,18 @@ impl LibraryProcessor {
     /// directory consumes nothing. Frozen roots and roots with a
     /// processing or storage error stay incomplete through the
     /// caller's own checks.
-    fn fingerprint_root_complete(&self, index: usize, existing_entries: &[MetadataCacheEntry]) -> bool {
+    /// Per-kind completion of one root: `(video complete, music
+    /// complete, video involved)`. A kind is complete when this
+    /// scan consumed it or the directory type and stored rows
+    /// never involve it.
+    fn fingerprint_root_kinds_complete(
+        &self,
+        index: usize,
+        existing_entries: &[MetadataCacheEntry],
+    ) -> (bool, bool, bool) {
         let directory = &self.config.scan_directories[index];
         if !directory.enabled {
-            return false;
+            return (false, false, false);
         }
         let (mut video, mut music) = match directory.content_type {
             LibraryContentType::Auto => (true, true),
@@ -1347,7 +1361,7 @@ impl LibraryProcessor {
             }
         }
         let consumption = self.scanner.consumption_for(index);
-        (!video || consumption.video) && (!music || consumption.music)
+        (!video || consumption.video, !music || consumption.music, video)
     }
 
     /// The owner uuids of every protected series component in this
@@ -1887,8 +1901,8 @@ impl LibraryProcessor {
             .unwrap_or_else(|| derived.artist.clone());
         let album_artist = use_derived_album_artist
             .cloned()
-            .or_else(|| album_scalar_explicit.then(|| tag_album_artist.clone()).flatten())
             .or_else(|| album_list_explicit.then(|| tag_album_artists.first().cloned()).flatten())
+            .or_else(|| album_scalar_explicit.then(|| tag_album_artist.clone()).flatten())
             .or_else(|| tag_artist.clone())
             .unwrap_or_else(|| display_artist.clone());
         let artist_tagged = tag_artist.is_some()
@@ -5468,6 +5482,32 @@ mod tests {
         );
     }
 
+    #[test]
+    fn explicit_album_artist_list_wins_over_scalar_for_the_primary_credit() {
+        let tags = MusicTags {
+            artist: Some("Track Artist".to_string()),
+            album_artist: Some("Scalar Album Artist".to_string()),
+            album_artists: vec!["List Album Artist".to_string(), "Second Album Artist".to_string()],
+            album_artist_explicit: true,
+            album_artists_explicit: true,
+            ..MusicTags::default()
+        };
+        let derived = DerivedMusicNames {
+            artist: "Derived Artist".to_string(),
+            album_artist: Some("Derived Album Artist".to_string()),
+            album: "Derived Album".to_string(),
+            title: "Derived Title".to_string(),
+            track: None,
+            disc: None,
+            year: None,
+        };
+        let (_display_artist, album_artist, _artists, album_artists, _used_derived, _artist_tagged, _album_tagged) =
+            LibraryProcessor::resolve_music_artists(Some(&tags), &derived);
+        assert_eq!(album_artists, vec!["List Album Artist".to_string(), "Second Album Artist".to_string()]);
+        assert_eq!(album_artist, "List Album Artist");
+        assert_eq!(album_artist, album_artists[0]);
+    }
+
     #[tokio::test]
     async fn failed_new_movie_lets_unrelated_root_advance() {
         let storage = tempfile::tempdir().unwrap();
@@ -5643,7 +5683,15 @@ mod tests {
             .uuid
             .clone();
         assert_ne!(movie_uuid, music_uuid);
-        assert_eq!(video_only.storage.load_scan_fingerprints().await, old_fingerprints);
+        // The combined fingerprint stays pending for the unconsumed
+        // music side; the video fingerprint advances with the
+        // completed video side.
+        let after_video_only = video_only.storage.load_scan_fingerprints().await;
+        assert_eq!(after_video_only.get(&root_key), old_fingerprints.get(&root_key));
+        assert_eq!(
+            after_video_only.get(&fingerprint_video_key(&root_key, "media")),
+            Some(&video_classification_fingerprint(&video_only.config, &video_only.config.scan_directories[0]))
+        );
 
         // With both kinds consumed the stale music row leaves, the
         // movie row continues under its uuid, and the new
@@ -5657,6 +5705,51 @@ mod tests {
         assert_eq!(
             both.storage.load_scan_fingerprints().await.get(&root_key),
             Some(&classification_fingerprint(&both.config, &both.config.scan_directories[0]))
+        );
+    }
+
+    #[tokio::test]
+    async fn video_fingerprint_advances_when_only_video_is_consumed() {
+        use super::super::scanner::DirectoryConsumption;
+
+        let storage = tempfile::tempdir().unwrap();
+        let media_root = tempfile::tempdir().unwrap();
+        tokio::fs::write(media_root.path().join("Clip.mkv"), b"fake clip").await.unwrap();
+        let root_key = media_root.path().to_string_lossy().into_owned();
+        let video_key = fingerprint_video_key(&root_key, "media");
+        let make = |vod: &[&str], consumption: Option<DirectoryConsumption>| {
+            let processor = LibraryProcessor::new(
+                extension_config(media_root.path(), vod, &["mp3"]),
+                None,
+                reqwest::Client::new(),
+                storage.path().to_str().unwrap(),
+            );
+            match consumption {
+                Some(plan) => processor.with_directory_consumption(vec![plan]),
+                None => processor,
+            }
+        };
+
+        let first = make(&["mkv"], None);
+        let result = first.scan(false).await.expect("initial scan");
+        assert_eq!(result.errors, 0);
+        assert_eq!(catalog_kinds_of(&first.get_all_entries().await.unwrap()), vec!["movie"]);
+        let old_video = video_classification_fingerprint(&first.config, &first.config.scan_directories[0]);
+        assert_eq!(first.storage.load_scan_fingerprints().await.get(&video_key), Some(&old_video));
+
+        // A video-affecting change reclassifies once under video-only
+        // consumption. The video fingerprint must advance with that
+        // scan even though no music input consumes the directory.
+        let video_only = make(&["mkv", "avi"], Some(DirectoryConsumption { video: true, music: false }));
+        let new_video = video_classification_fingerprint(&video_only.config, &video_only.config.scan_directories[0]);
+        assert_ne!(new_video, old_video);
+        let result = video_only.scan(false).await.expect("video-only scan");
+        assert_eq!(result.errors, 0);
+        assert_eq!(catalog_kinds_of(&video_only.get_all_entries().await.unwrap()), vec!["movie"]);
+        assert_eq!(
+            video_only.storage.load_scan_fingerprints().await.get(&video_key),
+            Some(&new_video),
+            "the video fingerprint advances on video completion without music consumption"
         );
     }
 
@@ -6451,7 +6544,21 @@ mod tests {
         let series =
             entries.iter().find(|entry| matches!(entry.metadata, MediaMetadata::Series(_))).expect("series row");
         assert_eq!(series.uuid, series_uuid);
-        assert_eq!(parent_video.storage.load_scan_fingerprints().await, old_fingerprints);
+        // The shows fingerprints stay pending for the unconsumed
+        // video side there; the parent video fingerprint advances
+        // with its own completed video side.
+        let after_parent_video = parent_video.storage.load_scan_fingerprints().await;
+        assert_eq!(after_parent_video.get(&shows_key), old_fingerprints.get(&shows_key));
+        assert_eq!(
+            after_parent_video.get(&fingerprint_video_key(&shows_key, "shows")),
+            old_fingerprints.get(&fingerprint_video_key(&shows_key, "shows"))
+        );
+        let media_key = media_root.path().to_string_lossy().into_owned();
+        assert_eq!(after_parent_video.get(&media_key), old_fingerprints.get(&media_key));
+        assert_eq!(
+            after_parent_video.get(&fingerprint_video_key(&media_key, "media")),
+            Some(&video_classification_fingerprint(&parent_video.config, &parent_video.config.scan_directories[0]))
+        );
     }
 
     #[tokio::test]

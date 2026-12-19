@@ -68,6 +68,21 @@ struct ParentInfo {
     credentials: Arc<[Arc<str>]>,
 }
 
+/// Fingerprint identity of one parent input: its type plus a
+/// deterministic hash of its credentials. Raw credentials never
+/// enter a cache key.
+fn parent_identity(input_type: InputType, credentials: &[Arc<str>]) -> String {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for credential in credentials {
+        for byte in credential.as_bytes() {
+            hash ^= u64::from(*byte);
+            hash = hash.wrapping_mul(0x100_0000_01b3);
+        }
+        hash = hash.wrapping_mul(0x100_0000_01b3);
+    }
+    format!("{}:{hash:016x}", input_type.as_ref())
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct InputAliasMap {
     runtime_to_parent: HashMap<Arc<str>, Arc<ParentInfo>>,
@@ -157,13 +172,23 @@ impl InputAliasMap {
         Self { runtime_to_parent }
     }
 
-    /// Every (runtime name, parent name) pair in sorted order: the
-    /// shape of the map as a cache fingerprint component.
-    pub fn parent_pairs(&self) -> Vec<(String, String)> {
-        let mut pairs: Vec<(String, String)> = self
+    /// Every (runtime name, parent name, identity) triple in sorted
+    /// order: the shape of the map as a cache fingerprint component.
+    /// The identity covers the parent input type and a hash of its
+    /// credentials, because override ids are derived from both; a
+    /// change to either must miss cached hidden rows. Credentials
+    /// themselves never enter the fingerprint.
+    pub fn parent_pairs(&self) -> Vec<(String, String, String)> {
+        let mut pairs: Vec<(String, String, String)> = self
             .runtime_to_parent
             .iter()
-            .map(|(runtime, info)| (runtime.to_string(), info.parent_name.to_string()))
+            .map(|(runtime, info)| {
+                (
+                    runtime.to_string(),
+                    info.parent_name.to_string(),
+                    parent_identity(info.input_type, &info.credentials[..]),
+                )
+            })
             .collect();
         pairs.sort();
         pairs

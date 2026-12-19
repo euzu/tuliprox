@@ -1025,3 +1025,95 @@ fn retry_reuses_first_attempt_undo_baseline_for_failed_items() {
     }];
     assert_eq!(retry.undo_patches_for_patches(&failed), Some(vec![original]));
 }
+
+#[test]
+fn save_completion_releases_saving_only_for_the_current_operation() {
+    assert!(save_completion_releases_saving(true));
+    assert!(!save_completion_releases_saving(false));
+}
+
+#[test]
+fn rewrite_apply_stays_disabled_while_provenance_loads() {
+    assert!(!rewrite_apply_disabled(true, false, false));
+    assert!(rewrite_apply_disabled(true, false, true));
+    assert!(rewrite_apply_disabled(true, true, false));
+    assert!(rewrite_apply_disabled(false, false, false));
+    assert!(rewrite_apply_disabled(false, true, true));
+}
+
+#[test]
+fn stale_rewrite_fetch_is_not_stored_after_reset() {
+    let fetched: Vec<Option<OverrideProvenanceDto>> = vec![None, None];
+    assert_eq!(rewrite_fetch_to_store(fetched.clone(), false), None);
+    assert_eq!(rewrite_fetch_to_store(fetched.clone(), true), Some(fetched));
+}
+
+#[test]
+fn retry_restore_keeps_first_values_unless_another_editor_intervened() {
+    let patch = |chno: u32| ItemPatchDto {
+        input: Some("src".to_string()),
+        kind: OverrideItemKind::Live,
+        id: "1".to_string(),
+        patch: ItemOverridePatch { chno: Some(OverrideFieldOp::Set(chno)), ..Default::default() },
+        hint: None,
+    };
+    let intended = vec![patch(5)];
+    let first_restore = vec![patch(3)];
+
+    // Silent commit of the first attempt: fresh reads the intended
+    // value, so the restore point stays the pre-attempt value.
+    let merged = retry_restore_patches(&first_restore, &[patch(5)], &intended);
+    assert_eq!(
+        merged[0].patch.chno,
+        Some(OverrideFieldOp::Set(3)),
+        "own unacknowledged commit keeps the first restore"
+    );
+
+    // No commit yet: fresh still reads the restore value.
+    let merged = retry_restore_patches(&first_restore, &[patch(3)], &intended);
+    assert_eq!(merged[0].patch.chno, Some(OverrideFieldOp::Set(3)));
+
+    // Another editor changed the number in between: Undo must
+    // restore the value the retry displaced, not the first one.
+    let merged = retry_restore_patches(&first_restore, &[patch(99)], &intended);
+    assert_eq!(merged[0].patch.chno, Some(OverrideFieldOp::Set(99)), "the intervening edit is the restore point");
+}
+
+#[test]
+fn epg_proposal_batches_combine_in_request_order_by_identity() {
+    let request = |id: &str| shared::model::EpgProposalRequestItemDto {
+        input: "src".to_string(),
+        kind: OverrideItemKind::Live,
+        id: id.to_string(),
+        name: format!("name-{id}"),
+    };
+    let proposal = |id: &str, channel: &str| EpgProposalDto {
+        input: "src".to_string(),
+        kind: OverrideItemKind::Live,
+        id: id.to_string(),
+        name: format!("name-{id}"),
+        epg_channel_id: Some(channel.to_string()),
+        score: Some(90),
+        exact: true,
+        threshold: 80,
+    };
+    // Batch two answers out of order and truncates the guide.
+    let batches = vec![
+        EpgProposalsResponseDto { threshold: 80, proposals: vec![proposal("1", "ch-1")], guide_truncated: false },
+        EpgProposalsResponseDto {
+            threshold: 80,
+            proposals: vec![proposal("3", "ch-3"), proposal("2", "ch-2")],
+            guide_truncated: true,
+        },
+    ];
+
+    let combined = combine_epg_proposal_batches(&[request("1"), request("2"), request("3")], batches);
+    assert!(combined.guide_truncated, "the truncation warning survives across batches");
+    assert_eq!(combined.threshold, 80);
+    assert_eq!(
+        combined.proposals.iter().map(|proposal| proposal.epg_channel_id.as_deref()).collect::<Vec<_>>(),
+        vec![Some("ch-1"), Some("ch-2"), Some("ch-3")],
+        "proposals land in request order regardless of batch order"
+    );
+    assert_eq!(epg_preselected(&combined.proposals), vec![true, true, true]);
+}

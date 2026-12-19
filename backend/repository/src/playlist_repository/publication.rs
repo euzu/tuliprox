@@ -180,6 +180,11 @@ pub struct TargetPlaylistPersistOptions {
     /// Every input emptied intentionally (all items hidden), so the
     /// empty result replaces the published playlist on every output.
     pub intentional_empty: bool,
+    /// Per-output authority, aligned with `target.output`: the
+    /// output filter admits nothing because a hide removed its last
+    /// eligible item, so this output publishes empty while the
+    /// target itself stays non-empty.
+    pub hidden_emptied_outputs: Vec<bool>,
     pub publication_plan: PlaylistPublicationPlan,
     /// The target music catalog to publish with the outputs. `None`
     /// leaves the stored catalog untouched; `Some` replaces it in the
@@ -196,6 +201,7 @@ impl Default for TargetPlaylistPersistOptions {
             replacement_deadline: None,
             library_empty: LibraryEmptyPublication::None,
             intentional_empty: false,
+            hidden_emptied_outputs: Vec::new(),
             publication_plan: PlaylistPublicationPlan::Ordinary,
             music_track_ids: None,
         }
@@ -260,7 +266,10 @@ pub(super) fn validate_force_empty_output_filters(
     }
 
     debug_assert_eq!(target.output.len(), prepared_outputs.len());
-    for (output, prepared_output) in target.output.iter().zip(prepared_outputs) {
+    for (index, (output, prepared_output)) in target.output.iter().zip(prepared_outputs).enumerate() {
+        if options.hidden_emptied_outputs.get(index).copied().unwrap_or(false) {
+            continue;
+        }
         let output_name = match output {
             TargetOutput::M3u(_) => "M3U",
             TargetOutput::Strm(_) => "STRM",
@@ -292,7 +301,7 @@ pub(super) async fn persist_xtream_target_playlist(
     accepted_empty_clusters: ClusterFlags,
     mode: TargetPersistenceMode,
     publication: Option<&OrdinaryPublication>,
-) -> Result<(), TuliproxError> {
+) -> Result<bool, TuliproxError> {
     #[cfg(test)]
     if let TargetPersistenceMode::FailEmptyReplacementAt(failure) = mode {
         return crate::xtream_write_playlist_with_injected_empty_replacement_failure(
@@ -302,7 +311,8 @@ pub(super) async fn persist_xtream_target_playlist(
             accepted_empty_clusters,
             failure,
         )
-        .await;
+        .await
+        .map(|()| true);
     }
     #[cfg(not(test))]
     let _ = mode;

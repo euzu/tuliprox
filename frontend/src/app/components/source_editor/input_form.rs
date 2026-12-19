@@ -981,9 +981,10 @@ pub fn ConfigInputView(props: &ConfigInputViewProps) -> Html {
         shared::model::InputType::Library | shared::model::InputType::MusicLibrary => html! {
             <LibraryInputForm state={input_form_state.clone()} allow_write={props.allow_write} />
         },
-        shared::model::InputType::TvChannel => html! {
+        shared::model::InputType::TvChannel if crate::app::components::sidebar::TV_CHANNELS_ENABLED => html! {
             <TvChannelInputForm state={input_form_state.clone()} allow_write={props.allow_write} />
         },
+        shared::model::InputType::TvChannel => html! {},
         shared::model::InputType::MusicRadio => html! {
             <RadioInputForm state={input_form_state.clone()} allow_write={props.allow_write} />
         },

@@ -332,6 +332,39 @@ impl<P: Pipeline + 'static> ChannelSupervisor<P> {
         }
     }
 
+    /// The position saved when the pipeline paused on idle, if any.
+    pub async fn paused_position(&self) -> Option<(String, u64, Option<u64>)> {
+        self.state.lock().await.paused_position.clone()
+    }
+
+    /// The live playback position of the installed session: the
+    /// pipeline feeder position while running, else the last
+    /// boundary position. A resumed pause reports the resumed
+    /// occurrence, not the wall-clock schedule item.
+    pub async fn current_position(&self) -> Option<(String, u64, Option<u64>)> {
+        if self.is_running().await {
+            let state = self.state.lock().await;
+            if let Some(handle) = state.handle.as_ref() {
+                if let Some(position) = self.pipeline.position(handle) {
+                    return Some(position);
+                }
+            }
+            return state.current_position.clone();
+        }
+        self.state.lock().await.current_position.clone()
+    }
+
+    /// The session id of the installed pipeline session, or 0 when
+    /// no session is installed. Boundary callbacks carry the id of
+    /// the session that emitted them so the radio host can reject
+    /// callbacks from a replaced runtime.
+    pub async fn handle_session_id(&self) -> u64 {
+        match self.state.lock().await.handle.as_ref() {
+            Some(handle) => self.pipeline.session_id(handle),
+            None => 0,
+        }
+    }
+
     /// Registers a subscriber, starting the pipeline when needed. When the
     /// policy pauses on idle, a saved position wins over the passed one.
     pub async fn subscribe(&self, candidate_id: &str, offset_ms: u64) -> Result<(), SupervisorError> {
@@ -762,6 +795,35 @@ mod tests {
             ]
         );
         assert_eq!(backoff_delay(Duration::from_secs(5), Duration::from_secs(3), 1), Duration::from_secs(3));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn current_position_reports_live_then_paused_position() {
+        let pipeline = FakePipeline::new();
+        pipeline.set_reported_position(Some(("track-b".to_string(), 500, Some(123_456))));
+        let supervisor =
+            ChannelSupervisor::new(pipeline.clone(), config(IdlePolicy::PauseOnIdle, Duration::from_secs(10)));
+        supervisor.subscribe("track-b", 500).await.unwrap();
+
+        assert_eq!(
+            supervisor.current_position().await,
+            Some(("track-b".to_string(), 500, Some(123_456))),
+            "a running session reports its live pipeline position"
+        );
+        assert_eq!(supervisor.paused_position().await, None);
+        assert_eq!(supervisor.handle_session_id().await, pipeline.starts() as u64);
+
+        supervisor.unsubscribe().await;
+        run_pending().await;
+        tokio::time::advance(Duration::from_secs(10)).await;
+        run_pending().await;
+        assert_eq!(pipeline.stops(), 1);
+        assert_eq!(
+            supervisor.paused_position().await,
+            Some(("track-b".to_string(), 500, Some(123_456))),
+            "the idle stop saves the live position as the paused one"
+        );
+        assert_eq!(supervisor.handle_session_id().await, 0, "no session is installed after the idle stop");
     }
 
     #[tokio::test(start_paused = true)]

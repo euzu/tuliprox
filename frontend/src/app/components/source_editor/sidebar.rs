@@ -10,6 +10,18 @@ use crate::{
 };
 use yew::prelude::*;
 
+/// Input bricks the editor offers. The TV channel brick stays
+/// hidden while the TV gate is off.
+pub fn visible_input_block_types() -> Vec<BlockType> {
+    BLOCK_TYPES_INPUT
+        .iter()
+        .copied()
+        .filter(|block_type| {
+            *block_type != BlockType::InputTvChannel || crate::app::components::sidebar::TV_CHANNELS_ENABLED
+        })
+        .collect()
+}
+
 pub const BLOCK_TYPES_INPUT: [BlockType; 10] = [
     BlockType::InputXtream,
     BlockType::InputM3u,
@@ -38,6 +50,15 @@ mod tests {
         assert!(BLOCK_TYPES_INPUT.contains(&BlockType::InputStaged));
         assert!(BLOCK_TYPES_INPUT.contains(&BlockType::InputMediaServer));
         assert!(BLOCK_TYPES_INPUT.contains(&BlockType::InputPlugin));
+    }
+
+    #[test]
+    fn visible_input_blocks_hide_tv_channel_while_the_gate_is_off() {
+        const { assert!(!crate::app::components::sidebar::TV_CHANNELS_ENABLED) }
+        let visible = visible_input_block_types();
+        assert!(!visible.contains(&BlockType::InputTvChannel));
+        assert!(visible.contains(&BlockType::InputMusicRadio));
+        assert_eq!(visible.len(), BLOCK_TYPES_INPUT.len() - 1);
     }
 
     #[test]
@@ -221,6 +242,7 @@ pub fn SourceEditorSidebar(props: &SourceEditorSidebarProps) -> Html {
     };
     let output_types: Vec<BlockType> =
         BLOCK_TYPES_OUTPUT.iter().copied().filter(|bt| output_block_allowed(props.media_kind, *bt)).collect();
+    let input_types = visible_input_block_types();
 
     html! {
         // Sidebar
@@ -254,7 +276,7 @@ pub fn SourceEditorSidebar(props: &SourceEditorSidebarProps) -> Html {
                         <div class="tp__source-editor__sidebar-bricks">
                             <CollapsePanel title={translate.t("LABEL.INPUTS")}>
                                 <div class="tp__source-editor__sidebar-bricks-group">
-                                    { group(&BLOCK_TYPES_INPUT) }
+                                    { group(&input_types) }
                                 </div>
                             </CollapsePanel>
                             <CollapsePanel title={translate.t("LABEL.TARGETS")}>

@@ -1366,6 +1366,20 @@ fn rebuild_flight_coalesces_triggers_into_one_follow_up() {
 }
 
 #[test]
+fn rebuild_retry_claim_coalesces_to_one_pending_timer() {
+    let holder = MusicIndexHolder::new();
+    let first = holder.claim_rebuild_retry().expect("first failure claims the retry");
+    assert_eq!(holder.claim_rebuild_retry(), None, "a second failure must not claim a second timer");
+    assert!(!holder.release_rebuild_retry(first + 999), "a foreign retry id cannot release the claim");
+    assert!(holder.release_rebuild_retry(first), "the owning timer releases its claim when it fires");
+    let second = holder.claim_rebuild_retry().expect("a later failure claims the retry again");
+    assert!(second > first);
+    holder.invalidate_rebuild_retry();
+    assert!(!holder.release_rebuild_retry(second), "a successful rebuild invalidates the pending timer");
+    assert!(holder.claim_rebuild_retry().is_some(), "invalidation frees the claim for the next failure");
+}
+
+#[test]
 fn finish_rebuild_cannot_release_a_held_flight() {
     let holder = MusicIndexHolder::new();
     let guard = holder.try_begin_rebuild().expect("first flight claims the slot");

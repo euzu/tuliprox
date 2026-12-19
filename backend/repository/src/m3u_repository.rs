@@ -502,8 +502,13 @@ pub async fn m3u_write_playlist(
 ) -> Result<(), TuliproxError> {
     m3u_write_playlist_tracked(cfg, target, target_output, target_path, new_playlist, allow_empty_publication, None)
         .await
+        .map(|_| ())
 }
 
+/// Writes the playlist and reports whether the database was
+/// committed. An empty playlist the caller may not publish keeps
+/// the old database and reports `false`, so publication markers
+/// never claim a lineup that was never written.
 pub(crate) async fn m3u_write_playlist_tracked(
     cfg: &AppConfig,
     target: &ConfigTarget,
@@ -512,9 +517,9 @@ pub(crate) async fn m3u_write_playlist_tracked(
     new_playlist: &[PlaylistGroup],
     allow_empty_publication: bool,
     publication: Option<&crate::playlist_repository::OrdinaryPublication>,
-) -> Result<(), TuliproxError> {
+) -> Result<bool, TuliproxError> {
     if new_playlist.is_empty() && !allow_empty_publication {
-        return Ok(());
+        return Ok(false);
     }
 
     let config = cfg.config.load();
@@ -545,7 +550,7 @@ pub(crate) async fn m3u_write_playlist_tracked(
         TuliproxError::RepositoryM3u(format!("failed to write m3u playlist: {} - {err}", m3u_path.display()))
     })??;
 
-    Ok(())
+    Ok(true)
 }
 
 async fn stage_m3u_text_exports(

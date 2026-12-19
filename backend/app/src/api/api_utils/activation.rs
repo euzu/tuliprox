@@ -105,10 +105,10 @@ pub(super) async fn activate_session_before_stream_open_with_playback_id(
         });
         (classified, Some(existing_session))
     };
-    // Only a placeholder this activation observed as missing is
-    // safe to end on cancel: an identity an ensure returns for a
-    // session that already stood belongs to its owner.
-    let created_placeholder_armed = matches!(loaded_session, Some(None));
+    // Only a placeholder this activation inserted may be armed
+    // for cancel cleanup: the created bit from the write lock
+    // decides, never the session state observed earlier, which a
+    // concurrent request for the same token may have changed.
     let limits_enabled = app_state.app_config.config.load().user_access_control
         && (user.max_connections > 0 || user.soft_connections > 0);
     // Prepare: session setup without admission cost. The caller handles the actual activation.
@@ -134,11 +134,11 @@ pub(super) async fn activate_session_before_stream_open_with_playback_id(
         let mut placeholder_identity =
             loaded_session.as_ref().and_then(|s| s.as_ref().map(tuliprox_session::UserSession::identity));
         if loaded_session.as_ref().is_none_or(Option::is_none) {
-            let (version, identity) = app_state
+            let (version, identity, created) = app_state
                 .active_users
                 .ensure_user_session_placeholder_with_identity(placeholder_params, playback_id, true)
                 .await;
-            if created_placeholder_armed {
+            if created {
                 cleanup_guard.arm(identity, version);
             }
             placeholder_identity = Some(identity);
@@ -250,7 +250,7 @@ pub(super) async fn activate_session_before_stream_open_with_playback_id(
             )
             .await;
             let (placeholder_transition_version, placeholder_identity) = match placeholder_info {
-                Some((version, identity)) => (Some(version), Some(identity)),
+                Some((version, identity, _created)) => (Some(version), Some(identity)),
                 None => (None, None),
             };
             return PlaybackActivationResult {
@@ -301,11 +301,11 @@ pub(super) async fn activate_session_before_stream_open_with_playback_id(
             Some(placeholder_params),
         )
         .await;
-        let (version, identity) = match placeholder_info {
-            Some((version, identity)) => (Some(version), Some(identity)),
-            None => (None, None),
+        let (version, identity, created) = match placeholder_info {
+            Some((version, identity, created)) => (Some(version), Some(identity), created),
+            None => (None, None, false),
         };
-        if created_placeholder_armed {
+        if created {
             if let Some(identity) = identity {
                 if let Some(version) = version {
                     cleanup_guard.arm(identity, version);
@@ -314,9 +314,9 @@ pub(super) async fn activate_session_before_stream_open_with_playback_id(
         }
         (result, version, identity)
     } else {
-        let (version, identity) =
+        let (version, identity, created) =
             app_state.active_users.ensure_user_session_placeholder_with_identity(placeholder_params, None, true).await;
-        if created_placeholder_armed {
+        if created {
             cleanup_guard.arm(identity, version);
         }
         let (result, _) = resolve_admission_with_strategies_with_placeholder(

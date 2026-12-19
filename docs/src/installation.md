@@ -96,8 +96,8 @@ Tuliprox ships a single unified Docker image (`ghcr.io/euzu/tuliprox:latest`) bu
   plus CA certificates, timezone data, `bash`, and `curl`.
 - The legacy tag `ghcr.io/euzu/tuliprox-alpine:latest` remains published as an alias pointing to the
   same image for existing Compose files.
-- For GPU passthrough (`VAAPI`, `Intel QSV`, `NVIDIA NVENC`) and `max_channel_transcodes` sizing, see
-  [TV Channels — Hardware transcoding in Docker](configuration/tv-channels.md#hardware-transcoding-in-docker).
+- For GPU passthrough (`VAAPI`, `Intel QSV`, `NVIDIA NVENC`) and `max_radio_transcodes` sizing, see
+  [Radio Stations](configuration/radio.md).
 
 ---
 

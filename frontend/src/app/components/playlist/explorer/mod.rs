@@ -297,14 +297,38 @@ pub fn apply_bulk_update(
     patches: &edit_panel::BulkPatchMap,
     saved_orders: &SavedGroupOrders,
 ) -> (UiPlaylistCategories, Option<UiPlaylistCategories>) {
-    let apply = |categories: &UiPlaylistCategories| {
+    let apply = |categories: &UiPlaylistCategories, patches: &edit_panel::BulkPatchMap| {
         saved_orders
             .iter()
             .fold(edit_panel::apply_bulk_patches_to_categories(categories, patches), |current, (cluster, order)| {
                 reorder_categories_groups(&current, *cluster, order)
             })
     };
-    (apply(source), visible.map(apply))
+    // The visible catalog is the search-filtered view: a patch for a
+    // row outside the active search must not insert that row into
+    // the view. The source catalog still receives every patch.
+    let visible_patches = visible.map(|visible| {
+        let visible_ids: std::collections::HashSet<(XtreamCluster, u32)> = [
+            (XtreamCluster::Live, visible.live.as_ref()),
+            (XtreamCluster::Video, visible.vod.as_ref()),
+            (XtreamCluster::Series, visible.series.as_ref()),
+        ]
+        .into_iter()
+        .flat_map(|(cluster, groups)| {
+            groups.into_iter().flat_map(move |groups| {
+                groups.iter().flat_map(move |group| group.channels.iter().map(move |item| (cluster, item.virtual_id)))
+            })
+        })
+        .collect();
+        patches.iter().filter(|(key, _)| visible_ids.contains(key)).map(|(key, item)| (*key, item.clone())).collect()
+    });
+    (
+        apply(source, patches),
+        match (visible, &visible_patches) {
+            (Some(visible), Some(visible_patches)) => Some(apply(visible, visible_patches)),
+            _ => None,
+        },
+    )
 }
 
 /// Computes the bulk-edit scope after a potential playlist source or revision change.
@@ -362,6 +386,21 @@ fn active_hidden_keys<'a>(
         &state.keys
     } else {
         EMPTY.get_or_init(HashSet::new)
+    }
+}
+
+/// Toggles one id and keeps the shift anchor inside the
+/// selection: an empty selection carries no anchor.
+fn toggle_select_state(set: &mut HashSet<u32>, anchor: &mut Option<u32>, vid: u32) {
+    if set.contains(&vid) {
+        set.remove(&vid);
+    } else {
+        set.insert(vid);
+    }
+    if set.is_empty() {
+        *anchor = None;
+    } else {
+        *anchor = Some(vid);
     }
 }
 
@@ -1451,12 +1490,10 @@ pub fn PlaylistExplorer(props: &PlaylistExplorerProps) -> Html {
                     }
                 }
             }
-            if set.contains(&vid) {
-                set.remove(&vid);
-            } else {
-                set.insert(vid);
+            {
+                let mut anchor = selection_anchor.borrow_mut();
+                toggle_select_state(&mut set, &mut anchor, vid);
             }
-            *selection_anchor.borrow_mut() = Some(vid);
             selected_ids.set(set);
         })
     };
@@ -3198,6 +3235,34 @@ mod tests {
     }
 
     #[test]
+    fn bulk_update_does_not_insert_patched_rows_outside_the_active_search() {
+        let source = live_categories(vec![
+            test_group("A", vec![test_item(1, "A", "a1", "logo-a1")]),
+            test_group("B", vec![test_item(3, "B", "b1", "logo-b1")]),
+        ]);
+        // Searching for B: a1 is outside the visible catalog.
+        let visible = live_categories(vec![test_group("B", vec![test_item(3, "B", "b1", "logo-b1")])]);
+        let patches = edit_panel::bulk_patch_map(vec![
+            (*test_item(1, "A", "a1", "logo-a1-new")).clone(),
+            (*test_item(3, "B", "b1", "logo-b1-new")).clone(),
+        ]);
+
+        let (new_source, new_visible) = apply_bulk_update(&source, Some(&visible), &patches, &SavedGroupOrders::new());
+        assert_eq!(
+            group_channel_titles(&new_source, "A"),
+            vec!["a1".to_string()],
+            "the source catalog keeps both rows"
+        );
+        let new_visible = new_visible.expect("visible catalog kept");
+        assert_eq!(
+            live_titles(&new_visible),
+            vec!["B".to_string()],
+            "the search view must not gain the patched-out row"
+        );
+        assert_eq!(group_channel_titles(&new_visible, "B"), vec!["b1".to_string()]);
+    }
+
+    #[test]
     fn shift_selection_state_clears_on_window_blur() {
         assert!(next_shift_pressed(false, ShiftEvent::KeyDown));
         assert!(!next_shift_pressed(true, ShiftEvent::KeyUp));
@@ -3523,5 +3588,26 @@ mod tests {
         let used = bulk_tools::used_numbers(&unfiltered, &HashSet::from([1]));
         let plan = shared::model::plan_channel_numbers(10, 1, 1, &used, true).expect("plan");
         assert_eq!(plan, vec![11], "numbering collision check must skip channel 10 from unfiltered catalog");
+    }
+
+    #[test]
+    fn toggling_off_the_last_item_clears_the_shift_anchor() {
+        let mut selected = HashSet::new();
+        let mut anchor = None;
+        toggle_select_state(&mut selected, &mut anchor, 10);
+        assert_eq!(selected, HashSet::from([10]));
+        assert_eq!(anchor, Some(10));
+        toggle_select_state(&mut selected, &mut anchor, 10);
+        assert!(selected.is_empty());
+        assert_eq!(anchor, None);
+    }
+
+    #[test]
+    fn toggling_off_one_of_many_items_keeps_the_new_anchor() {
+        let mut selected = HashSet::from([10, 20]);
+        let mut anchor = Some(10);
+        toggle_select_state(&mut selected, &mut anchor, 20);
+        assert_eq!(selected, HashSet::from([10]));
+        assert_eq!(anchor, Some(20));
     }
 }

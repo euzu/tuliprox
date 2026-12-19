@@ -57,6 +57,17 @@ pub(crate) fn decide_i64_input(
     }
 }
 
+/// Whether a keydown may reach the number field. Modified keys
+/// pass through so browser shortcuts (select all, paste, copy)
+/// keep working; pasted text still runs the input validation.
+fn number_key_allowed(key: &str, ctrl: bool, meta: bool) -> bool {
+    if ctrl || meta {
+        return true;
+    }
+    key.chars().all(|c| c.is_ascii_digit())
+        || matches!(key, "Backspace" | "Delete" | "ArrowLeft" | "ArrowRight" | "Tab" | "Enter" | "." | "," | "-")
+}
+
 pub(crate) fn parse_unsigned_input(
     raw: &str,
     allow_empty: bool,
@@ -214,16 +225,7 @@ pub fn NumberInput(props: &NumberInputProps) -> Html {
                 return;
             }
             let key = e.key();
-            let allowed = key.chars().all(|c| c.is_ascii_digit())
-                || key == "Backspace"
-                || key == "Delete"
-                || key == "ArrowLeft"
-                || key == "ArrowRight"
-                || key == "Tab"
-                || key == "Enter"
-                || key == "."
-                || key == ","
-                || key == "-";
+            let allowed = number_key_allowed(&key, e.ctrl_key(), e.meta_key());
 
             if !allowed {
                 e.prevent_default();
@@ -256,6 +258,18 @@ mod tests {
     fn parse_unsigned_input_handles_empty_values() {
         assert_eq!(parse_unsigned_input("", true, None, None), Ok(None));
         assert_eq!(parse_unsigned_input("", false, None, None), Err(UnsignedInputError::SyntaxOrOverflow));
+    }
+
+    #[test]
+    fn modified_shortcut_keys_pass_the_number_filter() {
+        assert!(number_key_allowed("a", true, false), "ctrl+a selects all");
+        assert!(number_key_allowed("v", true, false), "ctrl+v pastes");
+        assert!(number_key_allowed("v", false, true), "cmd+v pastes");
+        assert!(number_key_allowed("c", false, true), "cmd+c copies");
+        assert!(!number_key_allowed("a", false, false), "a bare letter stays blocked");
+        assert!(!number_key_allowed("v", false, false), "a bare v stays blocked");
+        assert!(number_key_allowed("5", false, false));
+        assert!(number_key_allowed("Backspace", false, false));
     }
 
     #[test]

@@ -26,7 +26,7 @@ use tuliprox_core::model::{
 };
 use tuliprox_library::library::{
     apply_override_to_entry_with_derived, apply_resolutions_to_entry, derive_music_names_for_path,
-    load_folder_decisions, load_music_overrides_best_effort, resolve_metadata_storage_path, root_covers_path, Actor,
+    load_folder_decisions, load_music_overrides, resolve_metadata_storage_path, root_covers_path, Actor,
     EpisodeMetadata, MediaMetadata, MetadataAsyncIter, MetadataCacheEntry, MusicScanDir, TechnicalMetadata,
     VideoClipMetadata,
 };
@@ -759,9 +759,14 @@ async fn download_catalog_playlist(
         (std::collections::BTreeMap::new(), Vec::new(), Vec::new())
     };
     // Admin metadata overrides win over tags and folder resolutions,
-    // so target filters already see the edited values.
+    // so target filters already see the edited values. An
+    // unreadable store fails the run instead of publishing a
+    // tag-based catalog that ignores the edits.
     let overrides = if kind == CatalogKind::Music {
-        load_music_overrides_best_effort(&storage_root).await
+        match load_music_overrides(&storage_root).await {
+            Ok(overrides) => overrides,
+            Err(err) => return failure(format!("Failed to load music overrides: {err}")),
+        }
     } else {
         std::collections::BTreeMap::new()
     };
@@ -2043,6 +2048,47 @@ mod tests {
             panic!("expected video stream properties");
         };
         assert_eq!(video.details.as_ref().expect("details").description.as_deref(), Some("First Album"));
+    }
+
+    #[tokio::test]
+    async fn music_catalog_fails_when_the_override_store_is_unreadable() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let storage_dir = temp.path().to_string_lossy().into_owned();
+        let storage_root = resolve_metadata_storage_path(None, &storage_dir);
+        let catalog_dir = storage_root.join("library");
+        std::fs::create_dir_all(&catalog_dir).expect("catalog dir");
+        let entry = music_entry(
+            "/music/Artist/Album/01 - Song.mp3",
+            "55555555-5555-5555-5555-555555555555",
+            MusicMetadata {
+                title: "Song".to_string(),
+                artist: "Artist".to_string(),
+                album_artist: Some("Artist".to_string()),
+                album: "Album".to_string(),
+                artists: vec!["Artist".to_string()],
+                album_artists: vec!["Artist".to_string()],
+                suffix: "mp3".to_string(),
+                content_type: "audio/mpeg".to_string(),
+                ..MusicMetadata::default()
+            },
+        );
+        std::fs::write(catalog_dir.join("entry-0.json"), serde_json::to_string(&entry).expect("entry serializes"))
+            .expect("entry writes");
+        let app_config = catalog_app_config(temp.path(), Some(enabled_library_config()));
+        let client = reqwest::Client::new();
+        let music_input =
+            ConfigInput { name: Arc::from("music"), input_type: InputType::MusicLibrary, ..ConfigInput::default() };
+
+        // No override store at all is a readable empty store.
+        let (groups, errors) = download_music_library_playlist(&client, &app_config, &music_input).await;
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(groups.len(), 1);
+
+        std::fs::write(storage_root.join(tuliprox_library::library::OVERRIDES_FILE), "not json")
+            .expect("corrupt store writes");
+        let (groups, errors) = download_music_library_playlist(&client, &app_config, &music_input).await;
+        assert_eq!(groups.len(), 0, "an unreadable override store must not publish a tag-based catalog");
+        assert_eq!(errors.len(), 1);
     }
 
     #[test]

@@ -444,6 +444,21 @@ mod tests {
     }
 
     fn router_for(app_state: &Arc<AppState>, auth_enabled: bool) -> Router {
+        // Mount the TV handlers directly: the production mount in
+        // `v1_api_register` stays gated off while the handlers keep
+        // their direct tests.
+        let tv_router = if auth_enabled {
+            tv_channels_api_register_with_permissions(app_state)
+        } else {
+            tv_channels_api_register_unprotected(Router::new())
+        };
+        Router::new()
+            .nest("/api/v1", tv_router.merge(tv_channel_preview_media_register(Router::new())))
+            .with_state(Arc::clone(app_state))
+            .layer(axum::extract::connect_info::MockConnectInfo(SocketAddr::from(([127, 0, 0, 1], 12345))))
+    }
+
+    fn production_router_for(app_state: &Arc<AppState>, auth_enabled: bool) -> Router {
         v1_api_register(auth_enabled, app_state, "")
             .with_state(Arc::clone(app_state))
             .layer(axum::extract::connect_info::MockConnectInfo(SocketAddr::from(([127, 0, 0, 1], 12345))))
@@ -824,5 +839,24 @@ mod tests {
         let preview: TvFilterPreviewResponseDto = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(preview.matched, 1);
         assert_eq!(preview.sample_titles, vec!["The Drama".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn production_router_returns_404_for_tv_routes_while_disabled() {
+        const { assert!(!tuliprox_core::model::TV_CHANNELS_ENABLED) }
+        let temp = tempfile::tempdir().unwrap();
+        let (app_state, _instances, _channel) = setup_tv_state(temp.path()).await;
+        for uri in [
+            "/api/v1/tv-channels/status",
+            "/api/v1/tv-channels/tv%3A%3APrime/guide",
+            "/api/v1/tv-channels/preview/tv%3A%3APrime/stream.m3u8",
+            "/api/v1/tv-channels/preview/tv%3A%3APrime/stream.ts",
+        ] {
+            let res = production_router_for(&app_state, true)
+                .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(res.status(), StatusCode::NOT_FOUND, "{uri}");
+        }
     }
 }

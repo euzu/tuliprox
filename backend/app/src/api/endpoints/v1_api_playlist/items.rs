@@ -832,6 +832,9 @@ fn override_section(sections: &InputOverrideSections, kind: OverrideItemKind) ->
 
 /// Appends hidden overlay rows after the preset rows: their global positions start at the preset
 /// match count, so only the slice inside the requested window is kept.
+/// Only tests call this with pre-projected rows; the production
+/// path projects inside the window directly in `finish_target_page`.
+#[cfg(test)]
 fn merge_hidden_items(page: &mut ItemPage, hidden: Vec<ItemRow>, window: PageWindow) {
     let preset_total = page.total_matched;
     page.total_matched += hidden.len();
@@ -962,6 +965,14 @@ async fn hidden_input_db_stamp(app_state: &AppState, input: &ConfigInput, cluste
         }
         Some(storage_path) if input.is_media_server_with_plugins(&app_state.plugins) => {
             Some(get_input_media_server_playlist_file_path(&storage_path, &input.name))
+        }
+        Some(storage_path) if input.input_type.is_stalker() => {
+            // The active manifest is rewritten on every publish, so
+            // its stamp covers the generation files the opener reads.
+            Some(
+                tuliprox_repository::get_stalker_storage_path(&storage_path)
+                    .join(tuliprox_repository::stalker_generation_repository::ACTIVE_MANIFEST),
+            )
         }
         _ => None,
     };
@@ -1281,6 +1292,44 @@ async fn resolve_hidden_from_target(
 }
 
 /// The production opener: one header stream over the raw input records of one parent.
+/// Hidden rows of a Stalker input from its persisted generation
+/// files. The portal is never contacted: an operator must still be
+/// able to show a channel after a rebuild removed it from the
+/// published playlist, and the stored records are the only copy
+/// that survives that removal.
+async fn stalker_hidden_stream(
+    app_config: &Arc<AppConfig>,
+    input: &ConfigInput,
+    cluster: XtreamCluster,
+) -> Option<HiddenHeaderStream> {
+    let stalker = input.stalker.as_ref()?;
+    let portal_url = input.resolve_url(&input.url).ok()?;
+    let identity = stalker.identity_fingerprint(&portal_url);
+    let storage_dir = app_config.config.load().storage_dir.clone();
+    let input_root = get_input_storage_path(&input.name, &storage_dir).await.ok()?;
+    let storage_path = tuliprox_repository::get_stalker_storage_path(&input_root);
+    let (manifest, found) =
+        tuliprox_repository::stalker_generation_repository::readable_active_manifest(&storage_path, identity)
+            .await
+            .ok()?;
+    if !found {
+        return None;
+    }
+    let file = match cluster {
+        XtreamCluster::Live => manifest.live.as_ref().map(|files| files.data.clone()),
+        XtreamCluster::Video => manifest.vod.as_ref().map(|files| files.data.clone()),
+        XtreamCluster::Series => manifest.series.as_ref().map(|files| files.roots.clone()),
+    }?;
+    let items = tuliprox_repository::load_stalker_items_at(app_config, &file).await.ok()?;
+    let input_name = Arc::clone(&input.name);
+    Some(HiddenHeaderStream::new(
+        <_ as futures::StreamExt>::boxed(futures::stream::iter(
+            items.into_iter().map(move |item| Ok(PlaylistItem::from_stalker(&item, &input_name).header)),
+        )),
+        None,
+    ))
+}
+
 fn production_hidden_opener(
     app_state: &Arc<AppState>,
 ) -> impl FnMut(Arc<ConfigInput>, XtreamCluster) -> Pin<Box<dyn Future<Output = Option<HiddenHeaderStream>> + Send>> {
@@ -1319,6 +1368,8 @@ fn production_hidden_opener(
                     })),
                     skipped,
                 ))
+            } else if input.input_type.is_stalker() {
+                stalker_hidden_stream(app_config, &input, cluster).await
             } else {
                 None
             }
@@ -1349,6 +1400,13 @@ pub(in crate::api::endpoints) async fn hidden_overlay_rows_for_explorer(
 /// that hit a read error or a missing input stream is served once but never cached, and
 /// parents and fingerprint are recomputed after the gate wait, so an edit that lands
 /// during the wait is resolved under its own fingerprint instead of the pre-edit one.
+#[cfg(test)]
+static PRE_GATE_ARMED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+#[cfg(test)]
+static PRE_GATE_REACHED: tokio::sync::Notify = tokio::sync::Notify::const_new();
+#[cfg(test)]
+static PRE_GATE_RELEASE: tokio::sync::Notify = tokio::sync::Notify::const_new();
+
 async fn hidden_overlay_rows_with_opener<O, Fut>(
     app_state: &Arc<AppState>,
     target: &ConfigTarget,
@@ -1365,8 +1423,16 @@ where
     let rows = if let Some(rows) = app_state.hidden_overlay_cached(&key, &fingerprint) {
         rows
     } else {
-        let gate = app_state.hidden_overlay_gate(&key);
-        let guard = gate.lock().await;
+        // Test checkpoint: after the pre-gate fingerprint read and
+        // before gate acquisition, so a test can edit overrides in
+        // exactly the window the post-gate recheck must cover.
+        #[cfg(test)]
+        if PRE_GATE_ARMED.load(std::sync::atomic::Ordering::SeqCst) {
+            PRE_GATE_REACHED.notify_one();
+            PRE_GATE_RELEASE.notified().await;
+        }
+        let registration = app_state.hidden_overlay_gate(&key);
+        let guard = registration.gate().lock().await;
         // Overrides and inputs can change while waiting on the gate, and the
         // override files are only read after the wait: parents and fingerprint
         // must describe the files this resolve is about to read.
@@ -1418,8 +1484,8 @@ where
                 Arc::new(resolved)
             }
         };
-        app_state.hidden_overlay_release_gate(&key, &gate);
         drop(guard);
+        drop(registration);
         rows
     };
     (rows, aliases)
@@ -1487,12 +1553,17 @@ where
 }
 
 /// Stored target pass plus hidden overlay merge. The hidden rows
-/// resolve before the pass: their key set bounds the matched-key
-/// tracking, so a full scan retains no per-record keys. Without a
-/// stored target database there is no page to merge into.
+/// resolve before the stored pass opens its stream: the fallback
+/// may reopen the target database, and a second read lock on the
+/// same path would deadlock behind a queued writer while the
+/// stored stream holds the first. Their key set also bounds the
+/// matched-key tracking, so a full scan retains no per-record
+/// keys. Without a stored target database there is no page to
+/// merge into.
 #[allow(clippy::too_many_arguments)]
-async fn finish_target_page<R>(
-    records: Option<LockedReceiverStream<Result<R, TuliproxError>>>,
+async fn finish_target_page<R, F, Fut>(
+    open_records: F,
+    records_exist: bool,
     visible: impl Fn(&R) -> bool,
     app_state: &Arc<AppState>,
     target: &ConfigTarget,
@@ -1503,8 +1574,10 @@ async fn finish_target_page<R>(
 ) -> Result<SourcePage, InspectError>
 where
     R: StoredPlaylistRecord,
+    F: FnOnce() -> Fut,
+    Fut: Future<Output = Option<LockedReceiverStream<Result<R, TuliproxError>>>>,
 {
-    let (hidden_rows, hidden_aliases) = if records.is_some() {
+    let (hidden_rows, hidden_aliases) = if records_exist {
         let mut opener = production_hidden_opener(app_state);
         hidden_overlay_rows_with_opener(app_state, target, cluster, &mut opener).await
     } else {
@@ -1515,6 +1588,7 @@ where
     } else {
         Some(hidden_rows.iter().filter_map(|header| stored_item_key(header, &hidden_aliases)).collect())
     };
+    let records = open_records().await;
     let mut page = collect_stored_page_tracked(records, visible, filter, fields, window, track_intersection.as_ref())
         .await
         .map_err(|err| read_failure(&format!("target '{}'", target.name), &err))?;
@@ -1523,13 +1597,22 @@ where
         // An item the stored page already lists (hidden since the
         // last rebuild) must not appear a second time from the
         // overlay: the preset row stays the one listing entry.
-        let hidden: Vec<ItemRow> = hidden_rows
+        // Every hidden match counts toward the total, but only
+        // matches inside the page window are projected.
+        let preset_total = page.total_matched;
+        let mut hidden_count = 0usize;
+        for header in hidden_rows
             .iter()
             .filter(|header| !stored_item_key(*header, &hidden_aliases).is_some_and(|key| exclude.contains(&key)))
             .filter(|header| filter.matches(*header))
-            .map(|header| project(header, fields, filter.epg, filter.aliases))
-            .collect();
-        merge_hidden_items(page, hidden, window);
+        {
+            let position = preset_total + hidden_count;
+            hidden_count += 1;
+            if window.contains(position) {
+                page.items.push(project(header, fields, filter.epg, filter.aliases));
+            }
+        }
+        page.total_matched += hidden_count;
     }
     Ok(page)
 }
@@ -1573,9 +1656,25 @@ async fn read_target_page(
     };
     let cluster = query.cluster;
     if output == TargetType::Xtream {
-        let records = iter_raw_xtream_target_playlist(app_config, target, cluster).await;
+        // Existence is checked without opening the stream, so the
+        // hidden fallback can finish before the stored pass locks
+        // the target database for reading.
+        let records_exist = match tuliprox_repository::xtream_get_storage_path(&app_config.config.load(), &target.name)
+        {
+            Some(storage) => tokio::fs::try_exists(tuliprox_repository::xtream_get_file_path(&storage, cluster))
+                .await
+                .unwrap_or(false),
+            None => false,
+        };
+        let app_config_for_open = Arc::clone(app_config);
+        let target_for_open = target.clone();
         finish_target_page(
-            records,
+            move || {
+                let app_config = Arc::clone(&app_config_for_open);
+                let target = target_for_open.clone();
+                async move { iter_raw_xtream_target_playlist(&app_config, &target, cluster).await }
+            },
+            records_exist,
             |record: &XtreamPlaylistItem| visible_in_target_listing(cluster, record),
             app_state,
             target,
@@ -1586,9 +1685,22 @@ async fn read_target_page(
         )
         .await
     } else {
-        let records = iter_raw_m3u_target_playlist(app_config, target, Some(cluster)).await;
+        let records_exist = match tuliprox_repository::get_target_storage_path(&app_config.config.load(), &target.name)
+        {
+            Some(target_path) => tokio::fs::try_exists(tuliprox_repository::m3u_get_file_path_for_db(&target_path))
+                .await
+                .unwrap_or(false),
+            None => false,
+        };
+        let app_config_for_open = Arc::clone(app_config);
+        let target_for_open = target.clone();
         finish_target_page(
-            records,
+            move || {
+                let app_config = Arc::clone(&app_config_for_open);
+                let target = target_for_open.clone();
+                async move { iter_raw_m3u_target_playlist(&app_config, &target, Some(cluster)).await }
+            },
+            records_exist,
             |record: &M3uPlaylistItem| visible_in_target_listing(cluster, record),
             app_state,
             target,

@@ -64,6 +64,41 @@ fn quiet_suppression_outcome(status: u16) -> Option<PlaybackOutcome> {
     (status == 204).then_some(PlaybackOutcome::AdmissionRejected { reason: RejectionReason::HttpStatus(status) })
 }
 
+/// Whether the status line and headers alone prove an admission
+/// rejection. A plain non-success status (for example a bare 500)
+/// does not: only the rejection statuses tuliprox answers with,
+/// and the quiet 204 suppression, count as evidence.
+fn response_http_admission_evidence(status: u16, headers: &reqwest::header::HeaderMap) -> bool {
+    quiet_suppression_outcome(status).is_some() || is_rejection_http_status(status, headers)
+}
+
+/// Whether the body of a successful response is the admission
+/// error stream: the wire marker must name an admission kind.
+async fn response_body_shows_admission_rejection(response: reqwest::Response) -> bool {
+    let mut scanner = WireMarkerScanner::default();
+    let mut stream = response.bytes_stream();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while tokio::time::Instant::now() < deadline {
+        let Ok(Some(Ok(chunk))) = tokio::time::timeout(Duration::from_secs(2), stream.next()).await else {
+            return false;
+        };
+        match scanner.push(&chunk) {
+            Ok(Some(kind)) => {
+                return matches!(
+                    kind,
+                    tuliprox_testkit::custom_video::CustomVideoKind::UserConnectionsExhausted
+                        | tuliprox_testkit::custom_video::CustomVideoKind::ProviderConnectionsExhausted
+                        | tuliprox_testkit::custom_video::CustomVideoKind::LowPriorityPreempted
+                        | tuliprox_testkit::custom_video::CustomVideoKind::UserAccountExpired
+                );
+            }
+            Ok(None) => {}
+            Err(_) => return false,
+        }
+    }
+    false
+}
+
 /// Build the final playback URL for a live channel, dispatching between M3U-discovered URLs and
 /// Xtream live endpoint URLs constructed from the virtual ID embedded in the M3U playlist entry.
 fn resolve_playback_url(
@@ -4273,13 +4308,25 @@ async fn execute_scenario_steps<'a>(
                                         .get("content-type")
                                         .and_then(|value| value.to_str().ok())
                                         .is_some_and(|content_type| content_type.contains("video/mp2t"));
-                                    if rejected_expected && !(status.is_success() && is_ts) {
+                                    // A rejection needs evidence: a
+                                    // rejection status, the quiet 204,
+                                    // or the admission marker in the
+                                    // body. Anything else fails.
+                                    let http_evidence =
+                                        response_http_admission_evidence(status.as_u16(), response.headers());
+                                    let (response, body_evidence) =
+                                        if rejected_expected && !http_evidence && status.is_success() {
+                                            (None, response_body_shows_admission_rejection(response).await)
+                                        } else {
+                                            (Some(response), false)
+                                        };
+                                    if rejected_expected && (http_evidence || body_evidence) {
                                         events.push((step.command_id.as_str(), "tv_ts_listen_rejected"));
                                     } else if !rejected_expected && status.is_success() && is_ts {
                                         let buffer = Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
                                         let total_bytes = Arc::new(std::sync::atomic::AtomicU64::new(0));
                                         let task = spawn_playback_reader(
-                                            response,
+                                            response.expect("accepted path keeps the response"),
                                             Arc::clone(&buffer),
                                             Some(Arc::clone(&total_bytes)),
                                         );
@@ -4323,13 +4370,9 @@ async fn execute_scenario_steps<'a>(
                                     }
                                 }
                                 Err(error) => {
-                                    if rejected_expected {
-                                        events.push((step.command_id.as_str(), "tv_ts_listen_rejected"));
-                                    } else {
-                                        eprintln!("tv_ts_listen step {} failed: {error}", step.command_id);
-                                        any_failed = true;
-                                        events.push((step.command_id.as_str(), "tv_ts_listen_failed"));
-                                    }
+                                    eprintln!("tv_ts_listen step {} failed: {error}", step.command_id);
+                                    any_failed = true;
+                                    events.push((step.command_id.as_str(), "tv_ts_listen_failed"));
                                 }
                             }
                         }
@@ -4360,13 +4403,19 @@ async fn execute_scenario_steps<'a>(
                         match http_client.get(&url).header("User-Agent", &user_agent).send().await {
                             Ok(response) => {
                                 let status = response.status();
+                                let http_evidence = response_http_admission_evidence(status.as_u16(), response.headers());
                                 // Admission failures answer a manifest
                                 // without channel segments; only a
                                 // playlist with `#EXTINF` segment lines
                                 // counts as accepted TV playback here.
+                                // A rejection needs evidence: a
+                                // rejection status, the quiet 204, or
+                                // such a segment-less success manifest.
+                                // A bare server error never passes.
                                 let body = response.text().await.unwrap_or_default();
                                 let has_segments = playlist_has_tv_segments(&body);
-                                if rejected_expected && !has_segments {
+                                let manifest_evidence = status.is_success() && !has_segments;
+                                if rejected_expected && (http_evidence || manifest_evidence) {
                                     events.push((step.command_id.as_str(), "tv_listen_rejected"));
                                 } else if !rejected_expected && status.is_success() && has_segments {
                                     let base = scenario.tuliprox.base_url.trim_end_matches('/').to_owned();
@@ -4397,13 +4446,9 @@ async fn execute_scenario_steps<'a>(
                                 }
                             }
                             Err(error) => {
-                                if rejected_expected {
-                                    events.push((step.command_id.as_str(), "tv_listen_rejected"));
-                                } else {
-                                    eprintln!("tv_listen step {} failed: {error}", step.command_id);
-                                    any_failed = true;
-                                    events.push((step.command_id.as_str(), "tv_listen_failed"));
-                                }
+                                eprintln!("tv_listen step {} failed: {error}", step.command_id);
+                                any_failed = true;
+                                events.push((step.command_id.as_str(), "tv_listen_failed"));
                             }
                         }
                     }
@@ -4524,18 +4569,28 @@ async fn execute_scenario_steps<'a>(
                         match http_client.get(&url).header("Icy-MetaData", "1").header("User-Agent", &user_agent).send().await {
                             // Admission failures stream the error video
                             // with HTTP 200; only a non-video success
-                            // counts as accepted audio here.
-                            Ok(response)
-                                if rejected_expected
-                                    && (!response.status().is_success()
-                                        || content_type_is_video(
-                                            response
-                                                .headers()
-                                                .get(reqwest::header::CONTENT_TYPE)
-                                                .and_then(|value| value.to_str().ok()),
-                                        )) =>
-                            {
-                                events.push((step.command_id.as_str(), "radio_listen_rejected"));
+                            // counts as accepted audio here. A rejection
+                            // needs evidence: a rejection status, the
+                            // quiet 204, or the admission wire marker in
+                            // the body. A bare server error or a
+                            // transport failure is a failed step, never
+                            // a passed rejection.
+                            Ok(response) if rejected_expected => {
+                                let status = response.status().as_u16();
+                                let http_evidence = response_http_admission_evidence(status, response.headers());
+                                let body_evidence = !http_evidence
+                                    && response.status().is_success()
+                                    && response_body_shows_admission_rejection(response).await;
+                                if http_evidence || body_evidence {
+                                    events.push((step.command_id.as_str(), "radio_listen_rejected"));
+                                } else {
+                                    eprintln!(
+                                        "radio_listen step {} expected an admission rejection but got no rejection evidence (HTTP {status})",
+                                        step.command_id
+                                    );
+                                    any_failed = true;
+                                    events.push((step.command_id.as_str(), "radio_listen_failed"));
+                                }
                             }
                             Ok(response)
                                 if response.status().is_success()
@@ -4567,13 +4622,9 @@ async fn execute_scenario_steps<'a>(
                                 events.push((step.command_id.as_str(), "radio_listen_failed"));
                             }
                             Err(error) => {
-                                if rejected_expected {
-                                    events.push((step.command_id.as_str(), "radio_listen_rejected"));
-                                } else {
-                                    eprintln!("radio_listen step {} failed: {error}", step.command_id);
-                                    any_failed = true;
-                                    events.push((step.command_id.as_str(), "radio_listen_failed"));
-                                }
+                                eprintln!("radio_listen step {} failed: {error}", step.command_id);
+                                any_failed = true;
+                                events.push((step.command_id.as_str(), "radio_listen_failed"));
                             }
                         }
                     }
@@ -5568,6 +5619,23 @@ mod tests {
         assert!(!playlist_has_tv_segments(endlist_error));
         let endlist_with_segment = "#EXTM3U\n#EXTINF:4.000,\nseg-000000.ts\n#EXT-X-ENDLIST\n";
         assert!(!playlist_has_tv_segments(endlist_with_segment));
+    }
+
+    #[test]
+    fn http_admission_evidence_requires_a_rejection_signal() {
+        let headers = reqwest::header::HeaderMap::new();
+        assert!(!response_http_admission_evidence(200, &headers), "a plain success carries no HTTP evidence");
+        assert!(!response_http_admission_evidence(500, &headers), "a bare server error is not a rejection");
+        assert!(!response_http_admission_evidence(503, &headers), "503 without the rejection header is not evidence");
+        assert!(response_http_admission_evidence(204, &headers), "the quiet suppression answers 204");
+        assert!(response_http_admission_evidence(403, &headers));
+        assert!(response_http_admission_evidence(429, &headers));
+
+        let mut marked = reqwest::header::HeaderMap::new();
+        marked.insert("x-tuliprox-rejection", reqwest::header::HeaderValue::from_static("admission"));
+        assert!(response_http_admission_evidence(503, &marked));
+        assert!(response_http_admission_evidence(502, &marked));
+        assert!(!response_http_admission_evidence(500, &marked), "the header only counts on 502/503");
     }
 
     #[test]

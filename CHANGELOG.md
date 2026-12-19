@@ -2,27 +2,14 @@
 
 ## Unreleased
 
-- **24/7 TV channels with HLS and MPEG-TS delivery.** A new `tv_channel` input defines channels in
-  `source.yml`: name, optional number (1 to 99999) and logo, IANA `time_zone`, and an ordered schedule
-  over the scanned video library with filter collections, walk order (`chronological`, `season_episode`,
-  `shuffled`, or `random`), block mode (`one`, `multiple`, `duration` in minutes, or `flood`), and
-  dynamic or fixed `HH:MM` starts. Gaps fill from a filler collection or the built-in error slate, and
-  every channel carries a generated guide from its playout. `.m3u8` requests serve HLS with sealed
-  segment URLs from one shared encoder per channel; `.ts` requests (including HDHomeRun tunes) serve a
-  continuous MPEG-TS stream from one copy remuxer per channel, so HLS and TS viewers share the same
-  encode. Concurrent encoders share the library `max_channel_transcodes` limit (default 2); a saturated
-  cold start answers 503 with `Retry-After`, and each viewer counts once against `max_connections`.
-  `HEAD` requests never start the encoder or touch the viewer session. Hardware acceleration
-  (`vaapi`, `qsv`, `nvenc`, `videotoolbox`) is selectable per channel and falls back to software
-  `libx264` when it fails to start. Xtream timeshift requests for TV channels and radio stations answer
-  unavailable instead of streaming the live channel. See [TV Channels](docs/src/configuration/tv-channels.md).
-
-- **TV channels in the Web UI.** The source editor gains `TV Channel` input blocks with a channel dialog
-  (output profile and hardware acceleration, drag-reorderable schedule blocks with live filter match
-  counts, filler settings), and a **TV Channels** admin view shows live runtime states, viewer counts,
-  now-playing progress, a signed HLS and MPEG-TS preview, restart and inline edit actions, and a paged
-  guide preview. Schedule edits apply at the next item boundary. The dashboard credits dialog credits
-  ErsatzTV (zlib license) and shows its logo. See [TV Channels - Web UI](docs/src/configuration/tv-channels.md#web-ui).
+- **Explorer, library scan, and hidden-item fixes.** A bulk-tool save that finishes after a
+  source reload no longer leaves every Apply button disabled; the rewrite dialog waits for its
+  per-item provenance before applying; toggling off the last selected item clears the shift
+  anchor; discarding orphan overrides no longer toasts success when a file was skipped; a
+  playlist whose source and managed items are all hidden publishes as intentionally empty
+  (duplicate lines sharing one id count per line); the video classification fingerprint
+  advances after a video-only scan of an auto directory; and an explicit album-artists list
+  wins over the scalar album-artist tag for the primary album credit.
 
 - **Internet radio stations play the music library as live streams.** A new `music_radio` input defines
   stations in `source.yml`, each with a name, optional logo and filter over the scanned music catalog,
@@ -101,13 +88,12 @@
 
 - **Unified hardware-capable Docker image (`linuxserver/ffmpeg:version-9.0-cli`).** The separate
   `scratch` and `alpine` runtime images are replaced by one unified image
-  (`ghcr.io/euzu/tuliprox:latest`, based on `linuxserver/ffmpeg:version-9.0-cli`) so TV channel
-  hardware transcoding (`vaapi`, `qsv`, `nvenc`) works alongside `libx264`; the legacy
+  (`ghcr.io/euzu/tuliprox:latest`, based on `linuxserver/ffmpeg:version-9.0-cli`) so hardware
+  transcoding (`vaapi`, `qsv`, `nvenc`) works alongside `libx264`; the legacy
   `ghcr.io/euzu/tuliprox-alpine` tag stays published as an alias of the same image. The image builds
   for `amd64` and `arm64` (`armv7` uses the release binaries, macOS builds from source) and starts the
   app under `tini`, which reaps orphaned `ffmpeg` processes. GPU passthrough and CPU sizing are
-  documented in [TV Channels](docs/src/configuration/tv-channels.md#hardware-transcoding-in-docker) and
-  [Installation](docs/src/installation.md).
+  documented in [Installation](docs/src/installation.md).
 
 - **Signed number fields in the Web UI.** Signed priority fields in the editors accept a leading minus
   while typing, so negative values can be entered directly.
@@ -1061,6 +1047,11 @@
   reported per account, and Stalker alias presets are inherited from the input unless set on the alias. Batch CSV
   values with separators are now quoted (marker line `#!quoted-fields`), and `${env:...}` placeholders expand
   per field after the split.
+
+- **Cancelled channel and stream starts clean up exactly once.** A cancelled radio start no longer leaks
+  its remuxer subscription, encoder viewer, placeholder session, or retired runtime: the inserting call owns
+  the cleanup, retired runtimes leave the radio handoff chain once their last listener ends, and the README
+  hardware-encoding line no longer claims VideoToolbox for the Docker image (it is macOS only).
 
 ## ⚠️ Breaking Changes
 

@@ -1160,7 +1160,7 @@ async fn shared_cleanup_registration_with_stale_identity_is_rejected() {
     let stream_url = "http://provider-1.example/live/shared_stale.ts";
 
     app_state.active_users.add_connection(&addr).await;
-    let (_, stale_identity) = app_state
+    let (_, stale_identity, _) = app_state
         .active_users
         .ensure_user_session_placeholder_with_identity(
             CreateUserSessionParams {

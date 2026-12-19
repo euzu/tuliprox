@@ -39,14 +39,21 @@ impl AppState {
     }
 
     /// Schedules one delayed rebuild after a failed run. The
-    /// retry claims a fresh generation when it fires, so a newer
-    /// trigger that already published makes it a harmless extra
-    /// rebuild, and a retry that fails schedules the next one.
+    /// holder coalesces failures into at most one pending timer,
+    /// and a successful rebuild invalidates that timer, so retry
+    /// work stays bounded while storage is unavailable. The
+    /// retry claims a fresh generation when it fires, and a
+    /// retry that fails schedules the next one.
     fn schedule_music_index_rebuild_retry(self: &Arc<Self>) {
+        let Some(retry_id) = self.music_index.claim_rebuild_retry() else {
+            return;
+        };
         let app_state = Arc::clone(self);
         tokio::spawn(async move {
             tokio::time::sleep(MUSIC_INDEX_REBUILD_RETRY_DELAY).await;
-            app_state.spawn_music_index_rebuild();
+            if app_state.music_index.release_rebuild_retry(retry_id) {
+                app_state.spawn_music_index_rebuild();
+            }
         });
     }
 
@@ -62,7 +69,9 @@ impl AppState {
             if let Some(next) = guard.finish() {
                 guard = next;
             } else {
-                if !completed {
+                if completed {
+                    self.music_index.invalidate_rebuild_retry();
+                } else {
                     self.schedule_music_index_rebuild_retry();
                 }
                 break;
@@ -140,16 +149,22 @@ impl AppState {
             }
         };
         // Admin overrides apply before grouping and filtering. A
-        // scan-driven rebuild also prunes overrides of removed
-        // files that stayed missing for 30 days, but only on a
-        // complete catalog reading: an unreadable row is unknown
-        // state, not evidence that its file was removed. The
-        // store rides the storage path captured above, so one
-        // rebuild never mixes two storage snapshots.
+        // complete rebuild also prunes overrides of removed files
+        // that stayed missing for 30 days, but only on a complete
+        // catalog reading: an unreadable row is unknown state,
+        // not evidence that its file was removed. Clearing the
+        // stamp of every readable path runs on every rebuild, so
+        // a returning track restarts its retention clock even
+        // while another row stays unreadable. The store rides
+        // the storage path captured above, so one rebuild never
+        // mixes two storage snapshots.
         let overrides_store = MusicOverrideStore::new(storage_path.clone(), Arc::clone(&self.music_override_lock));
+        let live_paths: std::collections::HashSet<String> =
+            entries.iter().map(|entry| entry.file_path.clone()).collect();
+        if let Err(err) = overrides_store.clear_live_stamps(&live_paths).await {
+            error!("Music override stamp reset failed: {err}");
+        }
         if catalog_complete {
-            let live_paths: std::collections::HashSet<String> =
-                entries.iter().map(|entry| entry.file_path.clone()).collect();
             let now_ms = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_or(0, |duration| i64::try_from(duration.as_millis()).unwrap_or(i64::MAX));
@@ -159,7 +174,16 @@ impl AppState {
         } else {
             debug!("Music index rebuild skips override pruning on an unreadable catalog row");
         }
-        let overrides = overrides_store.load_best_effort().await;
+        // An unreadable override store fails the rebuild instead
+        // of publishing an index without the edits: the previous
+        // index stays live and the caller schedules a retry.
+        let overrides = match overrides_store.load().await {
+            Ok(overrides) => overrides,
+            Err(err) => {
+                error!("Music index rebuild failed to load the override store: {err}");
+                return false;
+            }
+        };
         let mut deezer = load_deezer_artwork(&storage.deezer_dir()).await;
         if !config.metadata_update.as_ref().is_some_and(|update| update.deezer.enabled) {
             deezer.folders.clear();
@@ -509,6 +533,82 @@ mod tests {
         assert!(gone.missing_since_ms.is_some(), "a complete catalog stamps a genuinely missing override");
         let live = store.get(&track_path).await.expect("live override loads").expect("live override kept");
         assert_eq!(live.missing_since_ms, None);
+    }
+
+    #[tokio::test]
+    async fn incomplete_rebuild_clears_the_missing_stamp_of_a_track_that_is_readable_again() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let music_root = dir.path().join("music");
+        tokio::fs::create_dir_all(&music_root).await.expect("music root creates");
+        let config = music_test_config(dir.path(), &music_root);
+        let state = crate::api::model::create_test_app_state(config);
+        state.app_config.sources.store(Arc::new(music_target_sources(true)));
+        let storage_path =
+            crate::library::resolve_metadata_storage_path(None, dir.path().to_str().expect("utf8 temp path"));
+        let storage = crate::library::MetadataStorage::new(storage_path.clone());
+        storage.initialize().await.expect("storage initializes");
+        let track_path = music_root.join("Artist").join("Album").join("01 - Song.mp3");
+        let track_path = track_path.to_string_lossy().into_owned();
+        let store = state.music_override_store();
+        let patch =
+            crate::library::TrackMetadataPatch { title: Some(Some("Edited Song".to_string())), ..Default::default() };
+        store.apply(&track_path, &patch, 1000).await.expect("live override applies");
+        store.apply("/music/Gone.mp3", &patch, 1000).await.expect("gone override applies");
+
+        // A complete rebuild over an empty catalog stamps both overrides.
+        state.rebuild_music_index().await;
+        let stamped = store.get(&track_path).await.expect("live override loads").expect("live override kept");
+        assert!(stamped.missing_since_ms.is_some(), "a complete catalog stamps a missing override");
+
+        // The track catalog row returns while another row is unreadable.
+        // The incomplete rebuild clears the readable track stamp and
+        // leaves the still-unknown path untouched.
+        let entry = crate::library::MetadataCacheEntry::new(
+            track_path.clone(),
+            10,
+            1,
+            crate::library::MediaMetadata::Music(crate::library::MusicMetadata {
+                title: "Song".to_string(),
+                artist: "Artist".to_string(),
+                album: "Album".to_string(),
+                ..crate::library::MusicMetadata::default()
+            }),
+        );
+        storage.store(&entry).await.expect("valid entry stores");
+        tokio::fs::write(storage_path.join("library").join("broken.json"), "not json")
+            .await
+            .expect("broken catalog writes");
+
+        state.rebuild_music_index().await;
+        assert_eq!(state.music_index.track_count(), 1);
+        let live = store.get(&track_path).await.expect("live override loads").expect("live override kept");
+        assert_eq!(live.missing_since_ms, None, "a readable track clears its stamp on every rebuild");
+        let gone = store.get("/music/Gone.mp3").await.expect("gone override loads").expect("gone override kept");
+        assert_eq!(gone.missing_since_ms, stamped.missing_since_ms, "an unknown path keeps its stamp untouched");
+    }
+
+    #[tokio::test]
+    async fn rebuild_with_an_unreadable_override_store_keeps_the_previous_index() {
+        let (dir, state) = state_with_one_stored_track(None).await;
+        state.app_config.sources.store(Arc::new(music_target_sources(true)));
+        let track_path = dir.path().join("music").join("Artist").join("Album").join("01 - Song.mp3");
+        let track_path = track_path.to_string_lossy().into_owned();
+        let store = state.music_override_store();
+        let patch =
+            crate::library::TrackMetadataPatch { title: Some(Some("Edited Song".to_string())), ..Default::default() };
+        store.apply(&track_path, &patch, 1000).await.expect("override applies");
+        state.rebuild_music_index().await;
+        assert_eq!(state.music_index.load().tracks()[0].title.as_ref(), "Edited Song");
+        let published_before = state.music_index.built_at_ms();
+
+        tokio::fs::write(store.overrides_file(), "not json").await.expect("corrupt override store writes");
+        state.rebuild_music_index().await;
+        assert_eq!(
+            state.music_index.built_at_ms(),
+            published_before,
+            "an unreadable override store must not publish a rebuild without overrides"
+        );
+        assert_eq!(state.music_index.load().tracks()[0].title.as_ref(), "Edited Song");
     }
 
     #[tokio::test]

@@ -1285,6 +1285,56 @@ fn revalidate_retry_patches(
 
 /// Preselects each proposal against its own input's threshold, so
 /// selection order across inputs never changes the preselection.
+/// Mirrors the server proposal batch bound (`EPG_PROPOSAL_MAX_ITEMS`
+/// in the overrides endpoint): one request never carries more
+/// items than this, so a whole-group selection still proposes.
+pub const EPG_PROPOSAL_BATCH_LIMIT: usize = 1000;
+
+/// Combines the per-batch proposal responses back into one
+/// response in request order. Proposals are matched by item
+/// identity (input, kind, id), the threshold comes from the first
+/// batch (every batch reads the same guide), and the truncation
+/// warning survives when any batch was truncated.
+#[must_use]
+pub fn combine_epg_proposal_batches(
+    request_items: &[shared::model::EpgProposalRequestItemDto],
+    batches: Vec<EpgProposalsResponseDto>,
+) -> EpgProposalsResponseDto {
+    let mut by_key: HashMap<(String, OverrideItemKind, String), std::collections::VecDeque<EpgProposalDto>> =
+        HashMap::new();
+    for batch in &batches {
+        for proposal in &batch.proposals {
+            by_key
+                .entry((proposal.input.clone(), proposal.kind, proposal.id.clone()))
+                .or_default()
+                .push_back(proposal.clone());
+        }
+    }
+    let proposals = request_items
+        .iter()
+        .map(|item| {
+            by_key
+                .get_mut(&(item.input.clone(), item.kind, item.id.clone()))
+                .and_then(std::collections::VecDeque::pop_front)
+                .unwrap_or(EpgProposalDto {
+                    input: item.input.clone(),
+                    kind: item.kind,
+                    id: item.id.clone(),
+                    name: item.name.clone(),
+                    epg_channel_id: None,
+                    score: None,
+                    exact: false,
+                    threshold: 0,
+                })
+        })
+        .collect();
+    EpgProposalsResponseDto {
+        threshold: batches.first().map_or(0, |batch| batch.threshold),
+        proposals,
+        guide_truncated: batches.iter().any(|batch| batch.guide_truncated),
+    }
+}
+
 pub fn epg_preselected(proposals: &[EpgProposalDto]) -> Vec<bool> {
     proposals
         .iter()
@@ -1292,6 +1342,27 @@ pub fn epg_preselected(proposals: &[EpgProposalDto]) -> Vec<bool> {
             proposal.epg_channel_id.is_some() && proposal.score.is_some_and(|score| score >= proposal.threshold.max(1))
         })
         .collect()
+}
+
+/// Whether a finishing bulk save may release the saving flag: only
+/// the latest started operation owns it, so a superseded completion
+/// leaves the flag to the operation that replaced it.
+pub fn save_completion_releases_saving(dialog_current: bool) -> bool { dialog_current }
+
+/// Whether the rewrite dialog may apply: patches computed before
+/// the scope provenance fetch settles can carry the wrong base.
+pub fn rewrite_apply_disabled(patches_ready: bool, is_saving: bool, provenance_loading: bool) -> bool {
+    !patches_ready || is_saving || provenance_loading
+}
+
+/// The provenances a finished fetch may store: only the current
+/// generation, so a fetch from a closed dialog or an older source
+/// never repopulates the state.
+pub fn rewrite_fetch_to_store(
+    fetched: Vec<Option<OverrideProvenanceDto>>,
+    generation_current: bool,
+) -> Option<Vec<Option<OverrideProvenanceDto>>> {
+    generation_current.then_some(fetched)
 }
 
 fn epg_apply_disabled(
@@ -1310,6 +1381,47 @@ fn epg_apply_disabled(
 }
 
 #[allow(clippy::too_many_arguments)]
+/// Restore patches of a retry: per patch field, the first
+/// attempt's restore value wins when the fresh capture reads the
+/// first attempt's intended value (its unacknowledged commit) or
+/// still the restore value itself. A fresh value from another
+/// editor wins, so Undo restores what the retry displaced instead
+/// of the state from before the first attempt.
+#[must_use]
+pub fn retry_restore_patches(
+    first_restore: &[ItemPatchDto],
+    fresh_restore: &[ItemPatchDto],
+    intended: &[ItemPatchDto],
+) -> Vec<ItemPatchDto> {
+    fn fields_of(patch: &ItemPatchDto) -> serde_json::Map<String, serde_json::Value> {
+        serde_json::to_value(&patch.patch).ok().and_then(|value| value.as_object().cloned()).unwrap_or_default()
+    }
+    fn find_patch<'a>(patches: &'a [ItemPatchDto], patch: &ItemPatchDto) -> Option<&'a ItemPatchDto> {
+        patches.iter().find(|candidate| {
+            candidate.input == patch.input && candidate.kind == patch.kind && candidate.id == patch.id
+        })
+    }
+    first_restore
+        .iter()
+        .map(|first| {
+            let fresh_fields = find_patch(fresh_restore, first).map_or_else(|| fields_of(first), fields_of);
+            let intended_fields = find_patch(intended, first).map_or_else(serde_json::Map::new, fields_of);
+            let mut merged = serde_json::Map::new();
+            for (field, first_value) in fields_of(first) {
+                let fresh_value = fresh_fields.get(&field);
+                let keep_first = fresh_value == intended_fields.get(&field) || fresh_value == Some(&first_value);
+                let value = if keep_first { first_value } else { fresh_value.cloned().unwrap_or(first_value) };
+                merged.insert(field, value);
+            }
+            ItemPatchDto {
+                patch: serde_json::from_value(serde_json::Value::Object(merged)).unwrap_or_default(),
+                ..first.clone()
+            }
+        })
+        .collect()
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn apply_and_patch(
     services: &Services,
     scope: OverrideScopeDto,
@@ -1325,9 +1437,11 @@ async fn apply_and_patch(
     // The undo snapshot reads the pre-save state, but it only
     // becomes visible once at least one save succeeded; a failed capture
     // clears the previous snapshot instead of letting it revert this save.
-    // A retry reuses the first attempt's restore patches instead: the
-    // fresh capture would read values an unacknowledged first write
-    // already committed.
+    // A retry merges the first attempt's restore patches with its
+    // fresh capture: a field the fresh capture already reads at the
+    // first attempt's intended value (or still at the restore value)
+    // keeps the first restore point, while a field another editor
+    // changed in between restores to the fresh value.
     let captured = if capture_undo {
         capture_undo_state(services, scope, target_name.as_deref(), &patches).await.ok()
     } else {
@@ -1335,7 +1449,12 @@ async fn apply_and_patch(
     };
     let known_revisions = captured.as_ref().map(|c| c.revisions.clone()).unwrap_or_default();
     let cached_entries = captured.as_ref().map(|c| c.entries_by_file.clone());
-    let captured_patches = reuse_undo_patches.or_else(|| captured.as_ref().map(|c| c.patches.clone()));
+    let captured_patches = match (&reuse_undo_patches, &captured) {
+        (Some(reused), Some(fresh)) => Some(retry_restore_patches(reused, &fresh.patches, &patches)),
+        (Some(reused), None) => Some(reused.clone()),
+        (None, Some(fresh)) => Some(fresh.patches.clone()),
+        (None, None) => None,
+    };
 
     let save_outcome =
         save_patch_sets(services, scope, target_name.as_deref(), patches.clone(), rewrite, &known_revisions).await;
@@ -1449,6 +1568,7 @@ pub fn BulkTools(props: &BulkToolsProps) -> Html {
     // Scope-effective bases of the rewrite preview: provenance
     // per selected item, fetched when the dialog opens.
     let rewrite_provenances = use_state(Vec::<Option<OverrideProvenanceDto>>::new);
+    let rewrite_loading = use_state(|| false);
     let rewrite_generation = use_mut_ref(|| 0u64);
     let latest_generation = use_mut_ref(|| props.generation.clone());
     *latest_generation.borrow_mut() = props.generation.clone();
@@ -1460,6 +1580,11 @@ pub fn BulkTools(props: &BulkToolsProps) -> Html {
         pending_retry.set(BulkToolRetryState::default());
         error_message.set(None);
         tool.set(None);
+        save_operation.set(*save_operation + 1);
+        is_saving.set(false);
+        rewrite_provenances.set(Vec::new());
+        rewrite_loading.set(false);
+        *rewrite_generation.borrow_mut() += 1;
         *epg_generation.borrow_mut() += 1;
         epg_loading.set(false);
     }
@@ -1469,16 +1594,22 @@ pub fn BulkTools(props: &BulkToolsProps) -> Html {
         let error_message = error_message.clone();
         let pending_retry = pending_retry.clone();
         let save_operation = save_operation.clone();
+        let is_saving = is_saving.clone();
         let epg_generation = epg_generation.clone();
         let rewrite_generation = rewrite_generation.clone();
+        let rewrite_provenances = rewrite_provenances.clone();
+        let rewrite_loading = rewrite_loading.clone();
         let epg_loading = epg_loading.clone();
         Callback::from(move |_: String| {
             save_operation.set(*save_operation + 1);
+            is_saving.set(false);
             tool.set(None);
             error_message.set(None);
             pending_retry.set(BulkToolRetryState::default());
             *epg_generation.borrow_mut() += 1;
             *rewrite_generation.borrow_mut() += 1;
+            rewrite_provenances.set(Vec::new());
+            rewrite_loading.set(false);
             epg_loading.set(false);
         })
     };
@@ -1611,6 +1742,9 @@ pub fn BulkTools(props: &BulkToolsProps) -> Html {
                     )
                     .await;
                     if !generation.matches_source(&latest_generation.borrow()) {
+                        if save_completion_releases_saving(dialog_current()) {
+                            is_saving.set(false);
+                        }
                         return;
                     }
                     if let Some(warning) = result.warning.clone() {
@@ -1673,6 +1807,7 @@ pub fn BulkTools(props: &BulkToolsProps) -> Html {
         let epg_generation = epg_generation.clone();
         let items_for_epg = items.clone();
         let rewrite_provenances = rewrite_provenances.clone();
+        let rewrite_loading = rewrite_loading.clone();
         let rewrite_generation = rewrite_generation.clone();
         let items_for_rewrite = items.clone();
         Callback::from(move |kind: BulkTool| {
@@ -1686,6 +1821,7 @@ pub fn BulkTools(props: &BulkToolsProps) -> Html {
                 // preview fall back to the displayed value until
                 // (or unless) an item's provenance arrives.
                 rewrite_provenances.set(Vec::new());
+                rewrite_loading.set(true);
                 let generation = {
                     let mut gen = rewrite_generation.borrow_mut();
                     *gen += 1;
@@ -1693,6 +1829,7 @@ pub fn BulkTools(props: &BulkToolsProps) -> Html {
                 };
                 let services = services.clone();
                 let rewrite_provenances = rewrite_provenances.clone();
+                let rewrite_loading = rewrite_loading.clone();
                 let rewrite_generation = rewrite_generation.clone();
                 let items_for_rewrite = items_for_rewrite.clone();
                 spawn_local(async move {
@@ -1709,8 +1846,9 @@ pub fn BulkTools(props: &BulkToolsProps) -> Html {
                         12,
                     )
                     .await;
-                    if *rewrite_generation.borrow() == generation {
+                    if let Some(fetched) = rewrite_fetch_to_store(fetched, *rewrite_generation.borrow() == generation) {
                         rewrite_provenances.set(fetched);
+                        rewrite_loading.set(false);
                     }
                 });
             }
@@ -1742,20 +1880,38 @@ pub fn BulkTools(props: &BulkToolsProps) -> Html {
                     let epg_generation = epg_generation.clone();
                     epg_loading.set(true);
                     spawn_local(async move {
-                        let result = services
-                            .playlist
-                            .propose_epg(&EpgProposalRequestDto { target_id, items: request_items })
-                            .await;
+                        // The server bounds one request, so a
+                        // selection past the bound goes out in
+                        // batches whose proposals combine by item
+                        // identity afterwards.
+                        let mut batches = Vec::new();
+                        let mut failure = None;
+                        for chunk in request_items.chunks(EPG_PROPOSAL_BATCH_LIMIT) {
+                            match services
+                                .playlist
+                                .propose_epg(&EpgProposalRequestDto { target_id, items: chunk.to_vec() })
+                                .await
+                            {
+                                Ok(response) => batches.push(response),
+                                Err(err) => failure = Some(err),
+                            }
+                            if *epg_generation.borrow() != generation {
+                                return;
+                            }
+                            if failure.is_some() {
+                                break;
+                            }
+                        }
                         if *epg_generation.borrow() != generation {
                             return;
                         }
-                        match result {
-                            Ok(response) => {
-                                let accepted = epg_preselected(&response.proposals);
-                                epg_accepted.set(accepted);
-                                epg_response.set(Some(response));
-                            }
-                            Err(err) => services.toastr.error(err.to_string()),
+                        if let Some(err) = failure {
+                            services.toastr.error(err.to_string());
+                        } else {
+                            let response = combine_epg_proposal_batches(&request_items, batches);
+                            let accepted = epg_preselected(&response.proposals);
+                            epg_accepted.set(accepted);
+                            epg_response.set(Some(response));
                         }
                         epg_loading.set(false);
                     });
@@ -1966,8 +2122,13 @@ pub fn BulkTools(props: &BulkToolsProps) -> Html {
                 } else {
                     html! { <p class="tp__bulk-tool-skipped">{ format!("{}: {}", translate.t("LABEL.EXPLORER_REWRITE_SKIPPED"), skipped.join(", ")) }</p> }
                 };
+                let loading_html = if *rewrite_loading {
+                    html! { <p class="tp__bulk-tool-skipped">{ translate.t("LABEL.LOADING") }</p> }
+                } else {
+                    html! {}
+                };
                 (
-                    html! { <>{ error_html.clone() }<div class="tp__bulk-tool-preview">{ for rows }</div>{ skipped_html }</> },
+                    html! { <>{ error_html.clone() }{ loading_html }<div class="tp__bulk-tool-preview">{ for rows }</div>{ skipped_html }</> },
                     !applied.is_empty(),
                 )
             }
@@ -2008,7 +2169,7 @@ pub fn BulkTools(props: &BulkToolsProps) -> Html {
             "LABEL.EXPLORER_BULK_REWRITE",
             "tp__bulk-rewrite-dialog",
             html! { <>{ form }{ preview_body }</> },
-            !apply_patches_ready || *is_saving,
+            rewrite_apply_disabled(apply_patches_ready, *is_saving, *rewrite_loading),
             close.clone(),
             apply,
         )

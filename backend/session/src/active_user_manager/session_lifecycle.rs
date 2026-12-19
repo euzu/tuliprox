@@ -5,7 +5,7 @@ use super::{
     UserConnectionData, UserConnections, UserSession, NEXT_SESSION_INCARNATION,
 };
 use crate::active_provider_manager::ConnectionKind;
-use log::debug;
+use log::{debug, warn};
 use shared::{
     defaults::{default_hls_session_ttl_secs, DASH_EXT, HLS_EXT},
     model::{
@@ -222,11 +222,18 @@ pub struct PlaceholderCleanupGuard {
     username: String,
     session_token: String,
     armed: Option<(SessionIdentity, u64)>,
+    handle: Option<tokio::runtime::Handle>,
 }
 
 impl PlaceholderCleanupGuard {
     pub fn new(users: Arc<ActiveUserManager>, username: &str, session_token: &str) -> Self {
-        Self { users, username: username.to_string(), session_token: session_token.to_string(), armed: None }
+        Self {
+            users,
+            username: username.to_string(),
+            session_token: session_token.to_string(),
+            armed: None,
+            handle: tokio::runtime::Handle::try_current().ok(),
+        }
     }
 
     pub fn arm(&mut self, identity: SessionIdentity, transition_version: u64) {
@@ -239,15 +246,33 @@ impl PlaceholderCleanupGuard {
 impl Drop for PlaceholderCleanupGuard {
     fn drop(&mut self) {
         let Some((identity, transition_version)) = self.armed else { return };
-        if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            let users = Arc::clone(&self.users);
-            let username = self.username.clone();
-            let session_token = self.session_token.clone();
-            handle.spawn(async move {
-                users
-                    .terminate_session_if_identity_and_version(&username, &session_token, identity, transition_version)
-                    .await;
-            });
+        // The handle captured at creation covers a drop on a thread
+        // without a runtime context; without any runtime the armed
+        // placeholder stays until expiry, so say so instead of
+        // dropping the cleanup silently.
+        let handle = self.handle.clone().or_else(|| tokio::runtime::Handle::try_current().ok());
+        match handle {
+            Some(handle) => {
+                let users = Arc::clone(&self.users);
+                let username = self.username.clone();
+                let session_token = self.session_token.clone();
+                handle.spawn(async move {
+                    users
+                        .terminate_session_if_identity_and_version(
+                            &username,
+                            &session_token,
+                            identity,
+                            transition_version,
+                        )
+                        .await;
+                });
+            }
+            None => {
+                warn!(
+                    "placeholder cleanup guard for user {} dropped without a runtime: placeholder stays until expiry",
+                    self.username
+                );
+            }
         }
     }
 }
@@ -333,23 +358,52 @@ impl ActiveUserManager {
         request: CreateUserSessionParams<'_>,
         playback_id: Option<&str>,
     ) -> u64 {
-        self.ensure_user_session_placeholder_with_identity(request, playback_id, false).await.0
+        self.ensure_user_session_placeholder_impl(None, &request, playback_id, false).await.0
     }
 
+    /// Returns the transition version, the session identity, and
+    /// whether this call inserted the session. The insertion bit is
+    /// decided under the write lock, so only the inserting call may
+    /// arm cleanup for the placeholder; an adopter that found the
+    /// session already standing must not end another call's work.
     pub async fn ensure_user_session_placeholder_with_identity(
-        &self,
+        self: &Arc<Self>,
         request: CreateUserSessionParams<'_>,
         playback_id: Option<&str>,
         clear_ended: bool,
-    ) -> (u64, SessionIdentity) {
+    ) -> (u64, SessionIdentity, bool) {
+        self.ensure_user_session_placeholder_impl(Some(Arc::clone(self)), &request, playback_id, clear_ended).await
+    }
+
+    async fn ensure_user_session_placeholder_impl(
+        &self,
+        owner: Option<Arc<ActiveUserManager>>,
+        request: &CreateUserSessionParams<'_>,
+        playback_id: Option<&str>,
+        clear_ended: bool,
+    ) -> (u64, SessionIdentity, bool) {
         self.gc();
 
         let mut user_connections = self.write_connections().await;
-        let (version, identity, divergence_snapshot) =
-            self.ensure_user_session_placeholder_in_data(&mut user_connections, &request, playback_id, clear_ended);
+        let (version, identity, divergence_snapshot, created) =
+            self.ensure_user_session_placeholder_in_data(&mut user_connections, request, playback_id, clear_ended);
         drop(user_connections);
+        // Guard the committed placeholder across the log await: a
+        // cancel there must not strand a session whose identity the
+        // caller never received. The plain &self entries above pass
+        // no owner and cannot spawn that cleanup.
+        let mut cleanup_guard =
+            owner.map(|users| PlaceholderCleanupGuard::new(users, &request.user.username, request.session_token));
+        if created {
+            if let Some(guard) = cleanup_guard.as_mut() {
+                guard.arm(identity, version);
+            }
+        }
         self.log_divergence_snapshot(divergence_snapshot).await;
-        (version, identity)
+        if let Some(guard) = cleanup_guard.as_mut() {
+            guard.disarm();
+        }
+        (version, identity, created)
     }
 
     pub(super) fn ensure_user_session_placeholder_in_data(
@@ -358,7 +412,7 @@ impl ActiveUserManager {
         request: &CreateUserSessionParams<'_>,
         playback_id: Option<&str>,
         clear_ended: bool,
-    ) -> (u64, SessionIdentity, Option<DivergenceSnapshot>) {
+    ) -> (u64, SessionIdentity, Option<DivergenceSnapshot>, bool) {
         let CreateUserSessionParams {
             user,
             session_token,
@@ -395,7 +449,7 @@ impl ActiveUserManager {
             let version = Self::bump_session_transition_version(session);
             let identity = session.identity();
             let divergence_snapshot = Self::collect_divergence_snapshot(connection_data, username);
-            return (version, identity, divergence_snapshot);
+            return (version, identity, divergence_snapshot, false);
         }
 
         let session = Self::new_user_session(&UserSessionParams {
@@ -414,7 +468,7 @@ impl ActiveUserManager {
         let identity = session.identity();
         connection_data.add_session(session);
         let divergence_snapshot = Self::collect_divergence_snapshot(connection_data, username);
-        (version, identity, divergence_snapshot)
+        (version, identity, divergence_snapshot, true)
     }
 
     pub async fn clear_ended_session_for_activation(&self, token: &str) {

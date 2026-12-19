@@ -1850,13 +1850,13 @@ async fn bind_member_sessionless_stream_reaches_stream_info() {
 
 #[tokio::test]
 async fn bind_member_and_provider_with_identity_rejects_stale_binding_generation_and_preserves_state() {
-    let manager = provider_header_test_manager();
+    let manager = Arc::new(provider_header_test_manager());
     let user = super::test_user_credentials("alice", 2, 0);
     let addr: SocketAddr = "127.0.0.1:55423".parse().unwrap();
     let token = "tok-group-bind-stale";
     let initial_url = "http://provider-rep.example/live/1.ts";
 
-    let (_, snapshot_identity) = manager
+    let (_, snapshot_identity, _) = manager
         .ensure_user_session_placeholder_with_identity(
             CreateUserSessionParams {
                 user: &user,
@@ -1927,12 +1927,12 @@ async fn bind_member_and_provider_with_identity_rejects_stale_binding_generation
 
 #[tokio::test]
 async fn bind_member_and_provider_with_identity_updates_both_fields_and_advances_binding_generation() {
-    let manager = provider_header_test_manager();
+    let manager = Arc::new(provider_header_test_manager());
     let user = super::test_user_credentials("bob", 2, 0);
     let addr: SocketAddr = "127.0.0.1:55424".parse().unwrap();
     let token = "tok-group-bind-ok";
 
-    let (_, snapshot_identity) = manager
+    let (_, snapshot_identity, _) = manager
         .ensure_user_session_placeholder_with_identity(
             CreateUserSessionParams {
                 user: &user,
@@ -1985,7 +1985,7 @@ async fn bind_member_and_provider_with_identity_updates_both_fields_and_advances
 #[tokio::test]
 async fn instant_grace_session_stays_registrable_after_refresh_at_the_limit() -> Result<(), Box<dyn std::error::Error>>
 {
-    let manager = provider_header_test_manager();
+    let manager = Arc::new(provider_header_test_manager());
     let mut user = ProxyUserCredentials::default();
     user.username = "instant-grace-registration".to_string();
     user.max_connections = 1;
@@ -2014,7 +2014,7 @@ async fn instant_grace_session_stays_registrable_after_refresh_at_the_limit() ->
 
     // The switch is admitted through an instant grace grant.
     assert!(manager.grant_grace(&user.username).await);
-    let (_, identity) = manager
+    let (_, identity, _) = manager
         .ensure_user_session_placeholder_with_identity(
             session_params("tok-switch", UserConnectionPermission::GracePeriod),
             None,
@@ -2364,4 +2364,70 @@ async fn placeholder_guard_cleanup_spares_session_adopted_by_a_retry() {
         "the current version terminates the incarnation"
     );
     assert_eq!(session_identity(&manager, &user.username, "tok-host").await, None);
+}
+
+#[tokio::test]
+async fn placeholder_guard_dropped_without_runtime_context_still_cleans_up() {
+    let manager = Arc::new(provider_header_test_manager());
+    let mut user = ProxyUserCredentials::default();
+    user.username = "guard-off-runtime-user".to_string();
+    create_provider_header_session(&manager, &user, "http://cdn.example/a/video.m3u8").await;
+    let identity = session_identity(&manager, &user.username, "tok-host").await.expect("session identity");
+    let version =
+        manager.get_user_session(&user.username, "tok-host").await.expect("session present").transition_version;
+
+    let mut guard = PlaceholderCleanupGuard::new(Arc::clone(&manager), &user.username, "tok-host");
+    guard.arm(identity, version);
+    // Drop on a plain thread with no Tokio runtime context: the
+    // guard must fall back to the handle captured at creation.
+    std::thread::spawn(move || drop(guard)).join().expect("drop thread");
+    for _ in 0..200 {
+        if session_identity(&manager, &user.username, "tok-host").await.is_none() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        session_identity(&manager, &user.username, "tok-host").await,
+        None,
+        "an armed guard dropped off-runtime still ends its placeholder"
+    );
+}
+
+#[tokio::test]
+async fn ensure_placeholder_reports_created_only_for_the_inserting_call() {
+    let manager = Arc::new(provider_header_test_manager());
+    let user = super::test_user_credentials("alice", 2, 0);
+    let addr: SocketAddr = "127.0.0.1:55425".parse().unwrap();
+    let params = CreateUserSessionParams {
+        user: &user,
+        session_token: "tok-created-flag",
+        virtual_id: 102,
+        provider: "provider-rep",
+        stream_url: "http://provider-rep.example/live/1.ts",
+        addr: &addr,
+        connection_permission: UserConnectionPermission::Allowed,
+        connection_kind: Some(ConnectionKind::Normal),
+        socket_bound: false,
+    };
+
+    let (first_version, first_identity, first_created) =
+        manager.ensure_user_session_placeholder_with_identity(params, None, false).await;
+    assert_eq!((first_version, first_created), (1, true), "the inserting call reports created");
+
+    let params = CreateUserSessionParams {
+        user: &user,
+        session_token: "tok-created-flag",
+        virtual_id: 102,
+        provider: "provider-rep",
+        stream_url: "http://provider-rep.example/live/1.ts",
+        addr: &addr,
+        connection_permission: UserConnectionPermission::Allowed,
+        connection_kind: Some(ConnectionKind::Normal),
+        socket_bound: false,
+    };
+    let (second_version, second_identity, second_created) =
+        manager.ensure_user_session_placeholder_with_identity(params, None, false).await;
+    assert_eq!((second_version, second_created), (2, false), "the adopting call reports not created");
+    assert_eq!(second_identity, first_identity, "adoption keeps the same incarnation");
 }

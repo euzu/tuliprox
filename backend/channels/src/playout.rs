@@ -136,6 +136,20 @@ impl Playout {
         self.ensure_horizon_with(&collection, now_ms, Some(now_ms), now_ms)
     }
 
+    /// Like [`Self::ensure_horizon`], but pruning keeps items ending
+    /// after `prune_before_ms`. A resume after a pause passes the
+    /// paused occurrence start here, so the schedule segment that
+    /// followed it survives until the feeder continues there.
+    pub fn ensure_horizon_pruned_before(
+        &mut self,
+        resolver: &dyn CollectionResolver,
+        now_ms: u64,
+        prune_before_ms: u64,
+    ) -> bool {
+        let collection = resolver.resolve();
+        self.ensure_horizon_with(&collection, prune_before_ms.min(now_ms), Some(now_ms), now_ms)
+    }
+
     /// Extends and prunes the playout for an active feeder cursor.
     /// `prune_before_ms` keeps the currently playing item alive for wall-clock
     /// `now_playing` queries while `cursor_ms` drives horizon extension and

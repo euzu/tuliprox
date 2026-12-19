@@ -1932,6 +1932,26 @@ impl TvChannel {
         Ok(rewrite_playlist(&text, run_id, app_state, target, &self.id))
     }
 
+    /// Ends a failed TS join exactly once. The guard record is
+    /// cleared and the guard disarmed in the same synchronous step
+    /// that hands the release to a detached task, so a cancel
+    /// while the release runs neither drops it (the task owns it)
+    /// nor repeats it (the disarmed guard stays out).
+    async fn release_failed_ts_join(self: &Arc<Self>, guard: &mut TsJoinGuard, session_token: &str) {
+        let runtime = guard.runtime.take().filter(|_| guard.subscribed);
+        guard.subscribed = false;
+        guard.armed = false;
+        let channel = Arc::clone(self);
+        let token = session_token.to_string();
+        let handle = tokio::spawn(async move {
+            if let Some(runtime) = runtime {
+                runtime.ts_unsubscribe().await;
+            }
+            channel.release_ts_holder(&token, true).await;
+        });
+        let _ = handle.await;
+    }
+
     /// Subscribes the remuxer on the joined runtime, retrying on
     /// the replacement when a boundary handoff retired it. The
     /// subscribe runs without the handoff gate: holding the gate
@@ -1946,7 +1966,7 @@ impl TvChannel {
     /// the next await, so a cancel after it drops the remuxer
     /// subscription with the holder.
     async fn ts_subscribe_joined(
-        &self,
+        self: &Arc<Self>,
         guard: &mut TsJoinGuard,
         joined: Arc<dyn TvRuntime>,
         candidate_id: &str,
@@ -1977,9 +1997,7 @@ impl TvChannel {
                         (inner.runtime.clone(), inner.stopped)
                     };
                     if stopped_now {
-                        target.ts_unsubscribe().await;
-                        guard.armed = false;
-                        self.release_ts_holder(session_token, true).await;
+                        self.release_failed_ts_join(guard, session_token).await;
                         return Err(TvWatchError::UnknownChannel);
                     }
                     match current {
@@ -1989,21 +2007,24 @@ impl TvChannel {
                             return Ok(target);
                         }
                         Some(current) => {
-                            target.ts_unsubscribe().await;
                             if attempts >= 3 {
-                                guard.armed = false;
-                                self.release_ts_holder(session_token, true).await;
+                                self.release_failed_ts_join(guard, session_token).await;
                                 return Err(TvWatchError::Unavailable(
                                     "tv pipeline boundary handoff in progress".to_string(),
                                 ));
                             }
+                            target.ts_unsubscribe().await;
+                            // The retired subscription is dropped;
+                            // clear its record before the next await
+                            // so a cancel during the retry cannot
+                            // unsubscribe the old runtime again.
+                            guard.subscribed = false;
+                            guard.runtime = None;
                             attempts += 1;
                             target = current;
                         }
                         None => {
-                            target.ts_unsubscribe().await;
-                            guard.armed = false;
-                            self.release_ts_holder(session_token, true).await;
+                            self.release_failed_ts_join(guard, session_token).await;
                             return Err(TvWatchError::UnknownChannel);
                         }
                     }
@@ -2015,8 +2036,7 @@ impl TvChannel {
                         (inner.runtime.clone(), inner.stopped)
                     };
                     if stopped_now {
-                        guard.armed = false;
-                        self.release_ts_holder(session_token, true).await;
+                        self.release_failed_ts_join(guard, session_token).await;
                         return Err(TvWatchError::UnknownChannel);
                     }
                     match current {
@@ -2024,16 +2044,14 @@ impl TvChannel {
                             target = current;
                         }
                         _ => {
-                            guard.armed = false;
-                            self.release_ts_holder(session_token, true).await;
+                            self.release_failed_ts_join(guard, session_token).await;
                             return Err(TvWatchError::UnknownChannel);
                         }
                     }
                 }
                 Err(error) => {
                     let error = watch_error(error);
-                    guard.armed = false;
-                    self.release_ts_holder(session_token, true).await;
+                    self.release_failed_ts_join(guard, session_token).await;
                     return Err(error);
                 }
             }
@@ -2094,7 +2112,15 @@ impl TvChannel {
             }
         };
         if stopped {
-            self.release_ts_holder(facts.session_token, true).await;
+            // Detached like the failed-join release: a cancel
+            // during the holder release must not strand the count
+            // this registration just added.
+            let channel = Arc::clone(self);
+            let token = facts.session_token.to_string();
+            let handle = tokio::spawn(async move {
+                channel.release_ts_holder(&token, true).await;
+            });
+            let _ = handle.await;
             return Err(TvWatchError::UnknownChannel);
         }
         let mut guard = TsJoinGuard {
@@ -2143,17 +2169,19 @@ impl TvChannel {
             if let Some(reader) = attached {
                 break reader;
             }
-            target.ts_unsubscribe().await;
             let Some(current) = current else {
-                guard.armed = false;
-                self.release_ts_holder(facts.session_token, true).await;
+                self.release_failed_ts_join(&mut guard, facts.session_token).await;
                 return Err(TvWatchError::UnknownChannel);
             };
             if attach_attempts >= 3 {
-                guard.armed = false;
-                self.release_ts_holder(facts.session_token, true).await;
+                self.release_failed_ts_join(&mut guard, facts.session_token).await;
                 return Err(TvWatchError::Unavailable("tv pipeline boundary handoff in progress".to_string()));
             }
+            target.ts_unsubscribe().await;
+            // Clear the retired record before the retry subscribe:
+            // a cancel there must not unsubscribe it a second time.
+            guard.subscribed = false;
+            guard.runtime = None;
             attach_attempts += 1;
             target =
                 self.ts_subscribe_joined(&mut guard, current, &candidate_id, offset_ms, facts.session_token).await?;
@@ -5027,6 +5055,113 @@ mod tests {
         );
         assert_eq!(channel.viewer_count().await, 0, "a cancelled TS watch leaves no viewer entry");
         assert_eq!(instances.supervisor(0).subscriber_count().await, 0);
+    }
+
+    #[tokio::test]
+    async fn cancelled_ts_watch_at_release_gate_in_terminal_branch_releases_holder() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let (_state, _registry, channel, instances) = fake_channel(temp.path(), 2).await;
+        let validation_gate = TestGate::new();
+        channel.inner.lock().await.ts_validation_gate = Some(Arc::clone(&validation_gate));
+        let release_gate = TestGate::new();
+        channel.inner.lock().await.ts_release_gate = Some(Arc::clone(&release_gate));
+        let storage = temp.path().to_string_lossy().into_owned();
+
+        let watch = {
+            let channel = Arc::clone(&channel);
+            let storage = storage.clone();
+            tokio::spawn(async move {
+                let entries = vec![fake_entry("movie-1", "/media/movie.mp4", 3_600_000)];
+                channel
+                    .watch_ts_on_entries(&facts(
+                        &entries,
+                        &storage,
+                        "viewer-term",
+                        Duration::from_secs(60),
+                        Duration::ZERO,
+                    ))
+                    .await
+            })
+        };
+        validation_gate.wait_entered().await;
+        // Retire the runtime slot so the validation branch ends the
+        // join as a terminal failure and releases the TS holder.
+        channel.inner.lock().await.runtime = None;
+        validation_gate.open();
+        release_gate.wait_entered().await;
+        watch.abort();
+        release_gate.open();
+        for _ in 0..200 {
+            if channel.inner.lock().await.ts_holders.is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            channel.inner.lock().await.ts_holders.len(),
+            0,
+            "a cancel during the terminal holder release must still release the holder"
+        );
+        assert_eq!(channel.viewer_count().await, 0, "a cancelled TS watch leaves no viewer entry");
+        assert_eq!(instances.ts_supervisor(0).subscriber_count().await, 0);
+    }
+
+    #[tokio::test]
+    async fn cancelled_ts_watch_retry_after_retiring_old_runtime_keeps_other_subscriber() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let (_state, _registry, channel, instances) = fake_channel(temp.path(), 2).await;
+        let validation_gate = TestGate::new();
+        channel.inner.lock().await.ts_validation_gate = Some(Arc::clone(&validation_gate));
+        let storage = temp.path().to_string_lossy().into_owned();
+
+        let watch = {
+            let channel = Arc::clone(&channel);
+            let storage = storage.clone();
+            tokio::spawn(async move {
+                let entries = vec![fake_entry("movie-1", "/media/movie.mp4", 3_600_000)];
+                channel
+                    .watch_ts_on_entries(&facts(
+                        &entries,
+                        &storage,
+                        "viewer-retry",
+                        Duration::from_secs(60),
+                        Duration::ZERO,
+                    ))
+                    .await
+            })
+        };
+        validation_gate.wait_entered().await;
+        // Another subscriber shares the old remuxer: the watch
+        // joins (count 2), then a direct subscribe adds one more.
+        let _ = instances.ts_supervisor(0).subscribe("movie-1", 0).await;
+        assert_eq!(instances.ts_supervisor(0).subscriber_count().await, 2, "watch plus direct subscriber");
+        let ts_sub_gate = TestGate::new();
+        instances.set_ts_subscribe_gate(Arc::clone(&ts_sub_gate));
+        channel.apply_config(channel_1080()).await;
+        bounded(boundary(&channel, "movie-1", 0)).await.unwrap();
+        validation_gate.open();
+        // The mismatch retires the old subscription and retries on
+        // the replacement; park inside that retry subscribe.
+        ts_sub_gate.wait_entered().await;
+        assert_eq!(
+            instances.ts_supervisor(0).subscriber_count().await,
+            1,
+            "retiring the old runtime drops only the watch subscription"
+        );
+        watch.abort();
+        for _ in 0..200 {
+            if channel.viewer_count().await == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(channel.viewer_count().await, 0, "a cancelled TS watch leaves no viewer entry");
+        assert_eq!(
+            instances.ts_supervisor(0).subscriber_count().await,
+            1,
+            "a cancel during the retry subscribe must not unsubscribe the retired runtime again"
+        );
+        assert_eq!(instances.ts_supervisor(1).subscriber_count().await, 0);
     }
 
     #[tokio::test]
