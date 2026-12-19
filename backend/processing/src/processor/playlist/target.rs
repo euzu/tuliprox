@@ -629,7 +629,7 @@ pub(crate) async fn prepare_playlist_for_target<
     let mut duplicates: HashSet<UUIDType> = HashSet::new();
     let mut new_epg = vec![];
     let mut new_playlist: Vec<PlaylistGroup> = vec![];
-    let mut aggregate_outcome = PipelineOutcome::default();
+    let mut aggregate_outcome = PipelineOutcome::hidden_aggregate();
     let previous_error_count = errors.len();
     let mut has_empty_library = false;
     let mut all_inputs_empty = !playlists.is_empty();
@@ -1605,65 +1605,85 @@ async fn finalize_target_views<E: EventSink + Clone + 'static, M: MetadataUpdate
     // A filtered output whose only admitted items were hidden away
     // publishes empty even though the target itself is not empty:
     // the hide, not a broken refresh, emptied exactly this output.
-    let hidden_emptied_outputs: Vec<bool> = target
-        .output
-        .iter()
-        .map(|output| {
-            let Some(filter) = output.filter() else { return false };
-            let source: &[PlaylistGroup] = if matches!(output, tuliprox_core::model::TargetOutput::Xtream(_)) {
-                finalized_xtream.as_deref().unwrap_or(&finalized_base)
-            } else {
-                &finalized_base
-            };
-            let filtered_has_items = tuliprox_core::model::apply_filter_to_playlist(source, filter)
-                .iter()
-                .any(|group| !group.channels.is_empty());
-            if filtered_has_items {
-                return false;
-            }
-            hidden_eligible_items.iter().any(|item| filter.filter(&ValueProvider { pli: item, match_as_ascii: false }))
-        })
-        .collect();
+    // Test membership by reference: filtering only to ask
+    // whether a survivor exists cloned every surviving item of
+    // every output on every publish.
+    let hidden_emptied_outputs: Vec<bool> = if hidden_eligible_items.is_empty() {
+        vec![false; target.output.len()]
+    } else {
+        target
+            .output
+            .iter()
+            .map(|output| {
+                let Some(filter) = output.filter() else { return false };
+                let source: &[PlaylistGroup] = if matches!(output, tuliprox_core::model::TargetOutput::Xtream(_)) {
+                    finalized_xtream.as_deref().unwrap_or(&finalized_base)
+                } else {
+                    &finalized_base
+                };
+                let filtered_has_items = source
+                    .iter()
+                    .flat_map(|group| &group.channels)
+                    .any(|item| filter.filter(&ValueProvider { pli: item, match_as_ascii: false }));
+                if filtered_has_items {
+                    return false;
+                }
+                hidden_eligible_items
+                    .iter()
+                    .any(|item| filter.filter(&ValueProvider { pli: item, match_as_ascii: false }))
+            })
+            .collect()
+    };
     // Per-output cluster authority for Xtream: a cluster the output
     // filter admits no surviving item of, whose last admitted item a
     // hide removed, may publish empty for this output alone.
-    let hidden_emptied_output_clusters: Vec<ClusterFlags> = target
-        .output
-        .iter()
-        .map(|output| {
-            if !matches!(output, tuliprox_core::model::TargetOutput::Xtream(_)) {
-                return ClusterFlags::empty();
-            }
-            let source: &[PlaylistGroup] = finalized_xtream.as_deref().unwrap_or(&finalized_base);
-            let filtered = output.filter().map(|filter| tuliprox_core::model::apply_filter_to_playlist(source, filter));
-            let surviving: &[PlaylistGroup] = filtered.as_deref().unwrap_or(source);
-            let mut surviving_clusters = ClusterFlags::empty();
-            for group in surviving {
-                if !group.channels.is_empty() {
-                    surviving_clusters.insert(match group.xtream_cluster {
+    let hidden_emptied_output_clusters: Vec<ClusterFlags> = if hidden_eligible_items.is_empty() {
+        vec![ClusterFlags::empty(); target.output.len()]
+    } else {
+        target
+            .output
+            .iter()
+            .map(|output| {
+                if !matches!(output, tuliprox_core::model::TargetOutput::Xtream(_)) {
+                    return ClusterFlags::empty();
+                }
+                let source: &[PlaylistGroup] = finalized_xtream.as_deref().unwrap_or(&finalized_base);
+                // Surviving clusters by reference, for the same
+                // reason as the membership test above.
+                let mut surviving_clusters = ClusterFlags::empty();
+                for group in source {
+                    let cluster = match group.xtream_cluster {
                         XtreamCluster::Live => ClusterFlags::Live,
                         XtreamCluster::Video => ClusterFlags::Vod,
                         XtreamCluster::Series => ClusterFlags::Series,
+                    };
+                    let survives = group.channels.iter().any(|item| {
+                        output
+                            .filter()
+                            .is_none_or(|filter| filter.filter(&ValueProvider { pli: item, match_as_ascii: false }))
                     });
+                    if survives {
+                        surviving_clusters.insert(cluster);
+                    }
                 }
-            }
-            let mut emptied = ClusterFlags::empty();
-            for item in &hidden_eligible_items {
-                let passes = output
-                    .filter()
-                    .is_none_or(|filter| filter.filter(&ValueProvider { pli: item, match_as_ascii: false }));
-                if passes {
-                    emptied.insert(match item.header.xtream_cluster {
-                        XtreamCluster::Live => ClusterFlags::Live,
-                        XtreamCluster::Video => ClusterFlags::Vod,
-                        XtreamCluster::Series => ClusterFlags::Series,
-                    });
+                let mut emptied = ClusterFlags::empty();
+                for item in &hidden_eligible_items {
+                    let passes = output
+                        .filter()
+                        .is_none_or(|filter| filter.filter(&ValueProvider { pli: item, match_as_ascii: false }));
+                    if passes {
+                        emptied.insert(match item.header.xtream_cluster {
+                            XtreamCluster::Live => ClusterFlags::Live,
+                            XtreamCluster::Video => ClusterFlags::Vod,
+                            XtreamCluster::Series => ClusterFlags::Series,
+                        });
+                    }
                 }
-            }
-            emptied.remove(surviving_clusters);
-            emptied
-        })
-        .collect();
+                emptied.remove(surviving_clusters);
+                emptied
+            })
+            .collect()
+    };
     // The persist filter runs during finalization, after the
     // prepare-time empty decision. A hide whose last
     // persist-admitted item is gone authorizes the empty result

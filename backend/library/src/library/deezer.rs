@@ -146,17 +146,26 @@ fn normalize_path_key(path: &Path) -> String {
     // Lossless component identity: folders that differ only in case
     // or punctuation are distinct folders on a case-sensitive file
     // system and must not share a decision. Text folding stays for
-    // Deezer matching only, never for directory identity.
-    path.components()
-        .filter_map(|component| match component {
+    // Deezer matching only, never for directory identity. Every
+    // component kind keeps a token, length-prefixed so a separator
+    // inside one component cannot alias two different paths.
+    let mut key = String::new();
+    for component in path.components() {
+        let token = match component {
             // The drive or share prefix belongs to the key, so the
             // same folder name below two drives stays distinct.
-            Component::Prefix(prefix) => Some(format!("{}:", prefix.as_os_str().to_string_lossy())),
-            Component::Normal(part) => Some(part.to_string_lossy().into_owned()),
-            _ => None,
-        })
-        .collect::<Vec<_>>()
-        .join("/")
+            Component::Prefix(prefix) => format!("prefix:{}", prefix.as_os_str().to_string_lossy()),
+            Component::RootDir => "root".to_string(),
+            Component::CurDir => ".".to_string(),
+            Component::ParentDir => "..".to_string(),
+            Component::Normal(part) => part.to_string_lossy().into_owned(),
+        };
+        key.push_str(&token.len().to_string());
+        key.push(':');
+        key.push_str(&token);
+        key.push('/');
+    }
+    key
 }
 
 /// Cache key for one folder below a scan directory, from the
@@ -164,7 +173,9 @@ fn normalize_path_key(path: &Path) -> String {
 /// relative to that root.
 #[must_use]
 pub fn folder_cache_key(root: &Path, relative: &Path) -> String {
-    format!("folder:{}|{}", normalize_path_key(root), normalize_path_key(relative))
+    let root_key = normalize_path_key(root);
+    let relative_key = normalize_path_key(relative);
+    format!("folder:{}:{}|{}:{}", root_key.len(), root_key, relative_key.len(), relative_key)
 }
 
 fn effective_relative_folders(relative_parent: &Path) -> Vec<String> {
@@ -396,8 +407,8 @@ pub struct AlbumCandidate {
 /// album. An album with embedded or folder art on any track
 /// never becomes a candidate, so existing art is never replaced.
 #[must_use]
-pub fn candidates_from_entries(entries: &[MetadataCacheEntry]) -> Vec<AlbumCandidate> {
-    let mut sorted: Vec<&MetadataCacheEntry> = entries.iter().collect();
+pub fn candidates_from_entries<'a>(entries: impl IntoIterator<Item = &'a MetadataCacheEntry>) -> Vec<AlbumCandidate> {
+    let mut sorted: Vec<&MetadataCacheEntry> = entries.into_iter().collect();
     sorted.sort_by(|left, right| left.file_path.cmp(&right.file_path));
     let mut by_album: BTreeMap<(String, String), AlbumCandidate> = BTreeMap::new();
     let mut covered: HashSet<(String, String)> = HashSet::new();
@@ -580,7 +591,11 @@ impl DeezerClient {
     }
 
     async fn reserve_slot(&self) {
-        let interval = Duration::from_millis(u64::from(1000 / self.rate_limit_per_sec.max(1)).max(1));
+        // Round the interval up: flooring 1000 / rate lets one
+        // extra request into the first second at rates that do
+        // not divide 1000.
+        let rate = u64::from(self.rate_limit_per_sec.max(1));
+        let interval = Duration::from_millis(1_000_u64.div_ceil(rate).max(1));
         let scheduled_at = {
             let mut next_slot = self.next_slot.lock().await;
             let now = Instant::now();
@@ -937,7 +952,10 @@ pub struct FolderCluster {
 /// rule (c) exactly, so tagged values never change membership.
 /// Tracks sort by file name, then path; clusters sort by key.
 #[must_use]
-pub fn folder_clusters_from_entries(entries: &[MetadataCacheEntry], scan_dirs: &[MusicScanDir]) -> Vec<FolderCluster> {
+pub fn folder_clusters_from_entries<'a>(
+    entries: impl IntoIterator<Item = &'a MetadataCacheEntry>,
+    scan_dirs: &[MusicScanDir],
+) -> Vec<FolderCluster> {
     let roots = scan_roots(scan_dirs);
     let mut by_key: BTreeMap<String, FolderCluster> = BTreeMap::new();
     for entry in entries {
@@ -1030,42 +1048,66 @@ pub fn apply_folder_decision(
     }
 }
 
-/// One entry with its folder decision applied, or an unchanged
-/// clone when no decision covers its folder.
+/// One entry with its folder decision applied, borrowing the
+/// entry unchanged when no decision covers its folder. The
+/// decision is resolved before cloning, so uncovered entries
+/// never pay for a copy.
 #[must_use]
-pub fn apply_resolutions_to_entry(
-    entry: &MetadataCacheEntry,
+pub fn apply_resolutions_to_entry<'a>(
+    entry: &'a MetadataCacheEntry,
     scan_dirs: &[MusicScanDir],
     folders: &BTreeMap<String, FolderDecision>,
-) -> MetadataCacheEntry {
-    let mut resolved = entry.clone();
+) -> std::borrow::Cow<'a, MetadataCacheEntry> {
     if folders.is_empty() {
-        return resolved;
+        return std::borrow::Cow::Borrowed(entry);
     }
     let roots = scan_roots(scan_dirs);
-    let MediaMetadata::Music(metadata) = &mut resolved.metadata else { return resolved };
+    if !matches!(entry.metadata, MediaMetadata::Music(_)) {
+        return std::borrow::Cow::Borrowed(entry);
+    }
     let path = Path::new(&entry.file_path);
-    let Some(root_index) = assign_scan_root(&roots, path) else { return resolved };
+    let Some(root_index) = assign_scan_root(&roots, path) else {
+        return std::borrow::Cow::Borrowed(entry);
+    };
     let root = &roots[root_index];
     if root.has_name_pattern {
-        return resolved;
+        return std::borrow::Cow::Borrowed(entry);
     }
-    let Some((relative, file_name)) = relative_folders_and_name(&root.path, path) else { return resolved };
-    let Some(key) = folder_key_for_path(&root.path, path) else { return resolved };
-    if let Some(decision) = folders.get(&key) {
+    let Some((relative, file_name)) = relative_folders_and_name(&root.path, path) else {
+        return std::borrow::Cow::Borrowed(entry);
+    };
+    let Some(key) = folder_key_for_path(&root.path, path) else {
+        return std::borrow::Cow::Borrowed(entry);
+    };
+    let Some(decision) = folders.get(&key) else {
+        return std::borrow::Cow::Borrowed(entry);
+    };
+    let mut resolved = entry.clone();
+    if let MediaMetadata::Music(metadata) = &mut resolved.metadata {
         apply_folder_decision(metadata, &relative, &file_name, decision);
     }
-    resolved
+    std::borrow::Cow::Owned(resolved)
 }
 
 /// Entries with every covered folder decision applied. Tags win
 /// over resolutions, field by field.
 #[must_use]
-pub fn apply_folder_resolutions(
-    entries: &[MetadataCacheEntry],
+pub fn apply_folder_resolutions<'a>(
+    entries: &'a [MetadataCacheEntry],
     scan_dirs: &[MusicScanDir],
     folders: &BTreeMap<String, FolderDecision>,
-) -> Vec<MetadataCacheEntry> {
+) -> Vec<std::borrow::Cow<'a, MetadataCacheEntry>> {
+    entries.iter().map(|entry| apply_resolutions_to_entry(entry, scan_dirs, folders)).collect()
+}
+
+/// [`apply_folder_resolutions`] over entry references, so a
+/// caller holding references clones nothing to filter first.
+#[must_use]
+pub fn apply_folder_resolutions_from_refs<'a>(
+    entries: &[&'a MetadataCacheEntry],
+    scan_dirs: &[MusicScanDir],
+    folders: &BTreeMap<String, FolderDecision>,
+) -> Vec<std::borrow::Cow<'a, MetadataCacheEntry>> {
     entries.iter().map(|entry| apply_resolutions_to_entry(entry, scan_dirs, folders)).collect()
 }
 
@@ -1079,6 +1121,11 @@ pub struct DeezerRunSummary {
     pub downloads: usize,
     pub stopped: bool,
     pub skipped_running: bool,
+    /// True when every artwork change of this pass reached the
+    /// disk cache. Callers must not rebuild the index from an
+    /// unpersisted download: the next job would reload the old
+    /// cache and repeat the same download forever.
+    pub cache_persisted: bool,
 }
 
 /// Per-folder outcome of one resolution pass. `changed` is true
@@ -1103,6 +1150,8 @@ pub struct FolderRunSummary {
 pub struct ResolutionRunOutcome {
     pub artwork: DeezerRunSummary,
     pub folders: FolderRunSummary,
+    /// True when both passes persisted every change on disk.
+    pub cache_persisted: bool,
 }
 
 /// Sampled tracks per folder cluster, sorted by file name.
@@ -1126,7 +1175,7 @@ enum FolderAbort {
     Failed,
 }
 
-fn active_cache_keys_from_entries(entries: &[MetadataCacheEntry]) -> HashSet<String> {
+fn active_cache_keys_from_entries<'a>(entries: impl IntoIterator<Item = &'a MetadataCacheEntry>) -> HashSet<String> {
     let mut keys = HashSet::new();
     for entry in entries {
         let MediaMetadata::Music(metadata) = &entry.metadata else { continue };
@@ -1264,19 +1313,24 @@ impl DeezerService {
         if persisted {
             prune_unreferenced_images(&self.dir, &cache).await;
         }
+        summary.cache_persisted = persisted;
         summary
     }
 
     /// Resolves ambiguous single folders, then runs the artwork
     /// pass over the resolved entries, so artwork lookups use the
-    /// resolved artist and album. One lock and one cache file
-    /// cover both passes. A stopped resolution (rate limit,
-    /// server error, or cancel) skips the artwork pass.
+    /// resolved artist and album. Admin overrides apply after the
+    /// folder decisions, like the index build, so candidates and
+    /// cache keys name the same albums the index publishes. One
+    /// lock and one cache file cover both passes. A stopped
+    /// resolution (rate limit, server error, or cancel) skips the
+    /// artwork pass.
     pub async fn run_with_resolution(
         &self,
         config: &DeezerConfig,
         entries: &[MetadataCacheEntry],
         scan_dirs: &[MusicScanDir],
+        overrides: &BTreeMap<String, crate::library::TrackMetadataOverride>,
         now_secs: i64,
         cancelled: &(dyn Fn() -> bool + Send + Sync),
     ) -> ResolutionRunOutcome {
@@ -1304,12 +1358,9 @@ impl DeezerService {
             }
         };
         let roots = scan_roots(scan_dirs);
-        let active_entries: Vec<MetadataCacheEntry> = entries
-            .iter()
-            .filter(|entry| assign_scan_root(&roots, Path::new(&entry.file_path)).is_some())
-            .cloned()
-            .collect();
-        let clusters = folder_clusters_from_entries(&active_entries, scan_dirs);
+        let active_entries: Vec<&MetadataCacheEntry> =
+            entries.iter().filter(|entry| assign_scan_root(&roots, Path::new(&entry.file_path)).is_some()).collect();
+        let clusters = folder_clusters_from_entries(active_entries.iter().copied(), scan_dirs);
         let active_folder_keys: HashSet<&str> = clusters.iter().map(|cluster| cluster.key.as_str()).collect();
         let mut dirty = cache.prune_absent_folders(&active_folder_keys);
         dirty |= cache.prune_expired_misses(now_secs, config.cache_days);
@@ -1321,15 +1372,29 @@ impl DeezerService {
             if dirty || !persisted {
                 persisted = save_cache(&cache, &self.dir).await;
             }
+            outcome.folders.cache_persisted = persisted;
+            outcome.cache_persisted = persisted;
             if persisted {
                 prune_unreferenced_images(&self.dir, &cache).await;
             }
             return outcome;
         }
-        let resolved = apply_folder_resolutions(&active_entries, scan_dirs, &cache.folders);
-        let active_entry_keys = active_cache_keys_from_entries(&resolved);
+        let resolved = apply_folder_resolutions_from_refs(&active_entries, scan_dirs, &cache.folders);
+        let root_tuples: Vec<(PathBuf, bool, String)> =
+            scan_dirs.iter().map(|dir| (PathBuf::from(&dir.path), dir.recursive, dir.name_pattern.clone())).collect();
+        let effective: Vec<std::borrow::Cow<'_, MetadataCacheEntry>> = resolved
+            .iter()
+            .map(|entry| {
+                let track_override = overrides.get(&entry.file_path);
+                let derived = track_override
+                    .map(|_| crate::library::derive_music_names_for_path(Path::new(&entry.file_path), &root_tuples));
+                crate::library::apply_override_to_entry_with_derived(entry, track_override, derived.as_ref())
+            })
+            .collect();
+        let effective_refs: Vec<&MetadataCacheEntry> = effective.iter().map(|entry| &**entry).collect();
+        let active_entry_keys = active_cache_keys_from_entries(effective_refs.iter().copied());
         dirty |= cache.prune_stale_entries(&active_entry_keys);
-        let candidates = candidates_from_entries(&resolved);
+        let candidates = candidates_from_entries(effective_refs.iter().copied());
         let persisted_artwork =
             self.run_artwork(config, &candidates, now_secs, cancelled, &mut cache, &mut outcome.artwork).await;
         let capped = cache.enforce_caps();
@@ -1337,6 +1402,9 @@ impl DeezerService {
         if capped || dirty || !persisted {
             persisted = save_cache(&cache, &self.dir).await;
         }
+        outcome.artwork.cache_persisted = persisted;
+        outcome.folders.cache_persisted = persisted;
+        outcome.cache_persisted = persisted;
         if persisted {
             prune_unreferenced_images(&self.dir, &cache).await;
         }
@@ -1624,7 +1692,10 @@ impl DeezerService {
             // The artist picture rides along with a hit. A failed
             // picture download never discards the album cover.
             let artist_key = artist_cache_key(&candidate.artist);
-            if !artist_picture.trim().is_empty() && cache.hit_file(&artist_key, &self.dir).await.is_none() {
+            if !artist_picture.trim().is_empty()
+                && cache.hit_file(&artist_key, &self.dir).await.is_none()
+                && !cache.miss_is_fresh(&artist_key, now_secs, config.cache_days)
+            {
                 match self.store_image(&artist_key, &artist_picture, &mut *summary).await {
                     Ok(Some(file_name)) => {
                         cache
@@ -1643,6 +1714,12 @@ impl DeezerService {
                             break;
                         }
                         debug!("Deezer artist picture for {} failed: {err}", candidate.artist);
+                        if err.caches_miss() {
+                            cache
+                                .entries
+                                .insert(artist_key.clone(), DeezerCacheEntry { file: None, updated_at: now_secs });
+                            unsaved += 1;
+                        }
                     }
                 }
             }
@@ -2835,7 +2912,9 @@ mod tests {
         let service = DeezerService::new(test_client(&server.base), dir.path().join("deezer"));
         let mut config = enabled_config();
         config.enabled = false;
-        let outcome = service.run_with_resolution(&config, &entries, &scan_dirs(), 1_700_000_000, &|| false).await;
+        let outcome = service
+            .run_with_resolution(&config, &entries, &scan_dirs(), &BTreeMap::new(), 1_700_000_000, &|| false)
+            .await;
         assert_eq!(outcome, ResolutionRunOutcome::default());
         assert_eq!(server.requests.lock().await.len(), 0);
         server.stop();
@@ -2865,7 +2944,8 @@ mod tests {
             metadata.album_tagged = true;
         }
         let plain = rule_c_entry("/lib/DarioMoreno/Sevgilim.mp3", "Dario Moreno", "Sevgilim");
-        let resolved = apply_folder_resolutions(&[tagged, plain], &scan_dirs(), &folders);
+        let entries = vec![tagged, plain];
+        let resolved = apply_folder_resolutions(&entries, &scan_dirs(), &folders);
         let tagged_music = music_of(&resolved[0]);
         assert_eq!(tagged_music.artist, "Tag Artist");
         assert_eq!(tagged_music.album, "Tag Album");
@@ -2990,7 +3070,7 @@ mod tests {
         .await;
         let entries = vec![rule_c_entry("/lib/DarioMoreno/Away.mp3", "Dario Moreno", "Away")];
         let service = DeezerService::new(test_client(&server.base), deezer_dir.clone());
-        service.run_with_resolution(&enabled_config(), &entries, &scan_dirs(), now, &|| false).await;
+        service.run_with_resolution(&enabled_config(), &entries, &scan_dirs(), &BTreeMap::new(), now, &|| false).await;
         assert!(
             deezer_dir.join("stale123.jpg").exists(),
             "an image the on-disk cache still references must survive a failed cache save"
@@ -3110,8 +3190,9 @@ mod tests {
             rule_c_entry("/lib/DarioMoreno/Canim.mp3", "Dario Moreno", "Canim"),
         ];
         let service = DeezerService::new(test_client(&server.base), dir.path().join("deezer"));
-        let outcome =
-            service.run_with_resolution(&enabled_config(), &entries, &scan_dirs(), 1_700_000_000, &|| false).await;
+        let outcome = service
+            .run_with_resolution(&enabled_config(), &entries, &scan_dirs(), &BTreeMap::new(), 1_700_000_000, &|| false)
+            .await;
         assert_eq!(outcome.folders.artist, 1);
         assert!(outcome.folders.changed);
         assert_eq!(outcome.artwork.hits, 1);
@@ -3160,8 +3241,9 @@ mod tests {
         assert_eq!(tokio::fs::read(deezer_dir.join(DEEZER_CACHE_FILE)).await.expect("read"), raw_corrupt);
 
         let entries = vec![rule_c_entry("/lib/DarioMoreno/Away.mp3", "Dario Moreno", "Away")];
-        let outcome =
-            service.run_with_resolution(&enabled_config(), &entries, &scan_dirs(), 1_700_000_000, &|| false).await;
+        let outcome = service
+            .run_with_resolution(&enabled_config(), &entries, &scan_dirs(), &BTreeMap::new(), 1_700_000_000, &|| false)
+            .await;
         assert!(outcome.artwork.stopped, "corrupt cache must stop run_with_resolution");
         assert!(outcome.folders.stopped);
         assert_eq!(tokio::fs::read(deezer_dir.join(DEEZER_CACHE_FILE)).await.expect("read"), raw_corrupt);
@@ -3215,8 +3297,9 @@ mod tests {
             thumbnail_mtime: None,
         };
         let service = DeezerService::new(test_client(&server.base), deezer_dir.clone());
-        let outcome =
-            service.run_with_resolution(&enabled_config(), &[disabled_entry], &scan_dirs(), now, &|| false).await;
+        let outcome = service
+            .run_with_resolution(&enabled_config(), &[disabled_entry], &scan_dirs(), &BTreeMap::new(), now, &|| false)
+            .await;
         assert_eq!(outcome.artwork.looked_up, 0);
         assert_eq!(server.requests.lock().await.len(), 0, "disabled dir entry must not trigger Deezer lookups");
 
@@ -3255,8 +3338,9 @@ mod tests {
             start_mock(|_path: &str, _text: &str| (429, "application/json", b"{\"error\":\"rate\"}".to_vec())).await;
         let entries = vec![rule_c_entry("/lib/DarioMoreno/Away.mp3", "Dario Moreno", "Away")];
         let service = DeezerService::new(test_client(&server.base), deezer_dir.clone());
-        let outcome =
-            service.run_with_resolution(&enabled_config(), &entries, &scan_dirs(), now + 200_000, &|| false).await;
+        let outcome = service
+            .run_with_resolution(&enabled_config(), &entries, &scan_dirs(), &BTreeMap::new(), now + 200_000, &|| false)
+            .await;
         assert!(outcome.folders.stopped, "rate limit must stop folder resolution");
         assert!(!deezer_dir.join("evicted0.jpg").exists(), "cap-evicted image file must be pruned on stopped path");
         assert!(deezer_dir.join("kept_extra.jpg").exists(), "retained image file must stay on disk");
@@ -3435,5 +3519,191 @@ mod tests {
             "404 image response caches permanent miss"
         );
         server.stop();
+    }
+
+    #[test]
+    fn folder_cache_keys_do_not_alias_separator_or_parent_components() {
+        assert_ne!(
+            folder_cache_key(Path::new("/a|b"), Path::new("c")),
+            folder_cache_key(Path::new("/a"), Path::new("b|c")),
+            "a separator inside one component must not alias another split"
+        );
+        assert_ne!(
+            folder_cache_key(Path::new("/a/../x"), Path::new("y")),
+            folder_cache_key(Path::new("/a/x"), Path::new("y")),
+            "a parent component is part of the folder identity"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn rate_limit_never_exceeds_configured_requests_in_the_first_second() {
+        let client = DeezerClient::with_base_url(reqwest::Client::new(), reqwest::Client::new(), 3, "http://127.0.0.1");
+        let start = Instant::now();
+        let mut slots = Vec::new();
+        for _ in 0..4 {
+            client.reserve_slot().await;
+            slots.push(start.elapsed());
+        }
+        assert_eq!(slots[0], Duration::ZERO);
+        assert!(
+            slots[3] >= Duration::from_millis(1_000),
+            "the fourth request at rate 3 starts at {:?}, inside the first second",
+            slots[3]
+        );
+    }
+
+    #[tokio::test]
+    async fn artist_picture_miss_from_a_hit_is_cached_and_not_retried_per_album() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let server = start_mock(move |path: &str, text: &str| {
+            let host = text
+                .lines()
+                .find_map(|line| {
+                    let lower = line.to_ascii_lowercase();
+                    lower.strip_prefix("host:").map(|_| line.split_once(':').map_or("127.0.0.1", |(_, v)| v.trim()).to_string())
+                })
+                .unwrap_or_else(|| "127.0.0.1".to_string());
+            if path.starts_with("/search/album") {
+                let album = if text.contains("Two") { "Two" } else { "One" };
+                let body = format!(
+                    "{{\"data\":[{{\"title\":\"{album}\",\"cover_xl\":\"http://{host}/{album}.jpg\",\"cover_big\":\"\",\"artist\":{{\"name\":\"Nilufer\",\"picture_xl\":\"http://{host}/artist.jpg\"}}}}]}}"
+                );
+                (200, "application/json", body.into_bytes())
+            } else if path.starts_with("/artist.jpg") {
+                (404, "text/plain", b"no".to_vec())
+            } else if path.starts_with("/search/artist") {
+                (200, "application/json", b"{\"data\":[]}".to_vec())
+            } else if path.contains(".jpg") {
+                (200, "image/jpeg", REAL_JPEG.to_vec())
+            } else {
+                (404, "text/plain", b"no".to_vec())
+            }
+        })
+        .await;
+        let service = DeezerService::new(test_client(&server.base), dir.path().join("deezer"));
+        let candidates = vec![
+            AlbumCandidate { artist: "Nilufer".to_string(), album: Some("One".to_string()), title: "Song".to_string() },
+            AlbumCandidate { artist: "Nilufer".to_string(), album: Some("Two".to_string()), title: "Song".to_string() },
+        ];
+        let summary = service.run(&enabled_config(), &candidates, 1_700_000_000, &|| false).await;
+        assert_eq!(summary.downloads, 2);
+        assert_eq!(server.count("/artist.jpg"), 1, "a cached artist miss stops the per-album retries");
+        let cache = DeezerCache::load(&dir.path().join("deezer")).await;
+        assert_eq!(cache.entries.get(&artist_cache_key("Nilufer")).and_then(|entry| entry.file.as_deref()), None);
+        assert!(cache.entries.contains_key(&artist_cache_key("Nilufer")), "the artist miss is stored");
+        server.stop();
+    }
+
+    #[tokio::test]
+    async fn run_with_resolution_keys_artwork_by_the_override_album() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let server = start_mock(move |path: &str, text: &str| {
+            let host = text
+                .lines()
+                .find_map(|line| {
+                    let lower = line.to_ascii_lowercase();
+                    lower.strip_prefix("host:").map(|_| line.split_once(':').map_or("127.0.0.1", |(_, v)| v.trim()).to_string())
+                })
+                .unwrap_or_else(|| "127.0.0.1".to_string());
+            if path.starts_with("/search/album") && text.contains("Bar") {
+                let body = format!(
+                    "{{\"data\":[{{\"title\":\"Bar\",\"cover_xl\":\"http://{host}/img.jpg\",\"cover_big\":\"\",\"artist\":{{\"name\":\"Singer\",\"picture_xl\":\"\"}}}}]}}"
+                );
+                (200, "application/json", body.into_bytes())
+            } else if path.starts_with("/search") {
+                (200, "application/json", b"{\"data\":[]}".to_vec())
+            } else if path.starts_with("/img.jpg") {
+                (200, "image/jpeg", REAL_JPEG.to_vec())
+            } else {
+                (404, "text/plain", b"no".to_vec())
+            }
+        })
+        .await;
+        let service = DeezerService::new(test_client(&server.base), dir.path().join("deezer"));
+        let entries = vec![entry("/lib/x/song.mp3", "Singer", "Foo", "Song", None)];
+        let overrides = BTreeMap::from([(
+            "/lib/x/song.mp3".to_string(),
+            crate::library::TrackMetadataOverride { album: Some("Bar".to_string()), ..Default::default() },
+        )]);
+        let outcome = service
+            .run_with_resolution(&enabled_config(), &entries, &scan_dirs(), &overrides, 1_700_000_000, &|| false)
+            .await;
+        assert_eq!(outcome.artwork.downloads, 1);
+        assert!(outcome.cache_persisted);
+        let cache = DeezerCache::load(&dir.path().join("deezer")).await;
+        let bar_key = album_cache_key("Singer", "Bar");
+        assert!(
+            cache.entries.get(&bar_key).and_then(|entry| entry.file.as_deref()).is_some(),
+            "the cover lands under the override album key"
+        );
+        assert!(!cache.entries.contains_key(&album_cache_key("Singer", "Foo")), "no entry under the raw album");
+        server.stop();
+    }
+
+    #[tokio::test]
+    async fn run_with_resolution_reports_unpersisted_changes_when_the_cache_save_fails() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let deezer_dir = dir.path().join("deezer");
+        tokio::fs::create_dir_all(&deezer_dir).await.expect("create deezer dir");
+        let sabotaged = StdArc::new(std::sync::atomic::AtomicBool::new(false));
+        let sabotage_dir = deezer_dir.clone();
+        let sabotaged_flag = StdArc::clone(&sabotaged);
+        let server = start_mock(move |path: &str, text: &str| {
+            let host = text
+                .lines()
+                .find_map(|line| {
+                    let lower = line.to_ascii_lowercase();
+                    lower.strip_prefix("host:").map(|_| line.split_once(':').map_or("127.0.0.1", |(_, v)| v.trim()).to_string())
+                })
+                .unwrap_or_else(|| "127.0.0.1".to_string());
+            if path.starts_with("/search/album") {
+                let body = format!(
+                    "{{\"data\":[{{\"id\":9,\"title\":\"First Album\",\"cover_xl\":\"http://{host}/img.jpg\",\"cover_big\":\"\",\"artist\":{{\"name\":\"Dario Moreno\",\"picture_xl\":\"\"}}}}]}}"
+                );
+                (200, "application/json", body.into_bytes())
+            } else if path.starts_with("/search") {
+                if !sabotaged_flag.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                    let cache_path = sabotage_dir.join(DEEZER_CACHE_FILE);
+                    let _ = std::fs::remove_file(&cache_path);
+                    let _ = std::fs::create_dir(&cache_path);
+                }
+                (200, "application/json", track_hit_json("Dario Moreno", "Away", "First Album", 200))
+            } else if path.starts_with("/img.jpg") {
+                (200, "image/jpeg", REAL_JPEG.to_vec())
+            } else {
+                (404, "text/plain", b"no".to_vec())
+            }
+        })
+        .await;
+        let entries = vec![rule_c_entry("/lib/DarioMoreno/Away.mp3", "Dario Moreno", "Away")];
+        let service = DeezerService::new(test_client(&server.base), deezer_dir);
+        let outcome = service
+            .run_with_resolution(&enabled_config(), &entries, &scan_dirs(), &BTreeMap::new(), 1_700_000_000, &|| false)
+            .await;
+        assert_eq!(outcome.artwork.downloads, 1);
+        assert!(!outcome.artwork.cache_persisted, "an unsaved download must not read as persisted");
+        assert!(!outcome.cache_persisted, "the combined outcome must not read as persisted");
+        server.stop();
+    }
+
+    #[test]
+    fn apply_resolutions_borrows_entries_without_a_covering_decision() {
+        let entry = rule_c_entry("/lib/DarioMoreno/Away.mp3", "Dario Moreno", "Away");
+        let resolved = apply_resolutions_to_entry(&entry, &scan_dirs(), &BTreeMap::new());
+        assert!(matches!(resolved, std::borrow::Cow::Borrowed(_)), "uncovered entries borrow without cloning");
+        let key = folder_cache_key(Path::new("/lib"), Path::new("DarioMoreno"));
+        let folders = BTreeMap::from([(
+            key,
+            FolderDecision {
+                role: FolderRole::Artist,
+                artist: Some("Dario Moreno".to_string()),
+                track_albums: BTreeMap::from([("Away.mp3".to_string(), "First Album".to_string())]),
+                fingerprint: "fp".to_string(),
+                updated_at: 1,
+            },
+        )]);
+        let resolved = apply_resolutions_to_entry(&entry, &scan_dirs(), &folders);
+        assert!(matches!(resolved, std::borrow::Cow::Owned(_)), "covered entries clone to apply the decision");
+        assert_eq!(music_of(&resolved).album, "First Album");
     }
 }

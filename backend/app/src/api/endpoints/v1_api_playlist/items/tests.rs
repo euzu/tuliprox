@@ -1051,6 +1051,27 @@ fn override_id_of_target_records_after_url_mapping_matches_input_record() {
 }
 
 #[test]
+fn override_id_of_a_header_from_an_m3u_sourced_target_record_uses_input_stream_id() {
+    let url = "http://host:5004/auto/v5.1";
+    let hash = extract_id_from_url(url);
+    let aliases = aliases_for("input-a", InputType::M3u);
+
+    let mut m3u = m3u_item(1, "", "WRAL HD", "Live", None);
+    m3u.url = url.intern();
+    m3u.provider_id = hash.clone().intern();
+    m3u.input_stream_id = hash.clone().intern();
+    let expected = m3u.override_id(&aliases).expect("m3u override id");
+    assert!(expected.starts_with("urlhash-v1:"), "{expected}");
+
+    let mut xtream_target = xtream_item(1, 0, "WRAL HD", "Live", None);
+    xtream_target.url = url.intern();
+    xtream_target.input_stream_id = hash.intern();
+    let header: PlaylistItemHeader = PlaylistItem::from(&xtream_target).header;
+    assert_eq!(header.id.as_ref(), "0", "the rewritten provider id is not the override identity");
+    assert_eq!(header.override_id(&aliases).as_deref(), Some(&*expected));
+}
+
+#[test]
 fn override_id_of_an_xtream_item_with_empty_input_stream_id_falls_back_to_provider_id() {
     let mut item = xtream_item(1, 4321, "n", "g", None);
     item.input_stream_id = "".intern();

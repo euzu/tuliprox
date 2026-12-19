@@ -333,6 +333,12 @@ pub(in crate::api) async fn m3u_api_stream_loaded_dedicated(
                 radio_head_response(app_state, &station_id, req_headers).await.into_response(),
             );
         }
+        if !crate::api::api_utils::radio_station_request_valid(app_state, &input, &station_id).await {
+            return StreamPlaybackOutcome::failure(
+                axum::http::StatusCode::NOT_FOUND.into_response(),
+                FailureClass::Stream,
+            );
+        }
         let guarded = crate::api::api_utils::resolve_guarded_admission(
             app_state,
             &user,
@@ -358,6 +364,7 @@ pub(in crate::api) async fn m3u_api_stream_loaded_dedicated(
                 guarded.admission.kind().unwrap_or(crate::api::model::ConnectionKind::Normal),
                 Some(guarded.playback_session_token.as_str()),
                 Some(guarded.request_class),
+                guarded.grace_mode,
                 Some(guarded.transition_guard),
                 is_head,
             )

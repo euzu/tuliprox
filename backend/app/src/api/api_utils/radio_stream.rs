@@ -67,7 +67,12 @@ pub(crate) fn apply_radio_headers(
     );
     headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("private, no-cache"));
     headers.insert(header::REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
-    if let Ok(value) = HeaderValue::from_str(station_name) {
+    // Station names are user input and may carry non-ASCII text,
+    // which header readers decode as latin-1 at best. Keep the
+    // header present with a printable-ASCII fallback per character,
+    // matching the attachment filename fallback elsewhere.
+    let icy_name: String = station_name.chars().map(|c| if (' '..='~').contains(&c) { c } else { '_' }).collect();
+    if let Ok(value) = HeaderValue::from_str(&icy_name) {
         headers.insert("icy-name", value);
     }
     if wants_icy {
@@ -100,7 +105,7 @@ pub(crate) fn radio_body_stream(listener: crate::api::model::RadioListener, want
             Ok(Some(chunk)) => {
                 let bytes = match body.icy.as_mut() {
                     Some(icy) => icy.push(&chunk.data, chunk.tag.as_deref()),
-                    None => chunk.data.clone(),
+                    None => chunk.data,
                 };
                 Some((Ok(Bytes::from(bytes)), body))
             }
@@ -109,6 +114,24 @@ pub(crate) fn radio_body_stream(listener: crate::api::model::RadioListener, want
         }
     })
     .boxed()
+}
+
+/// Whether a radio request may touch admission at all: the input
+/// must be an enabled music-radio source and the station must
+/// resolve in the live registry or the input's configured stations.
+/// Callers run this before resolving admission, whose eviction
+/// strategies can kick a live connection for a request that then
+/// only answers 404.
+pub(crate) async fn radio_station_request_valid(app_state: &AppState, input: &ConfigInput, station_id: &str) -> bool {
+    if !input.enabled || !input.input_type.is_music_radio() {
+        return false;
+    }
+    if app_state.radio.station(station_id).await.is_some() {
+        return true;
+    }
+    let Some(radio) = input.radio.as_ref() else { return false };
+    let Some((_, station_name)) = parse_radio_station_id(station_id) else { return false };
+    radio.stations.iter().any(|station| station.name.as_ref() == station_name)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -125,14 +148,32 @@ pub(crate) async fn radio_stream_response_guarded(
     connection_kind: crate::api::model::ConnectionKind,
     playback_session_token: Option<&str>,
     request_class: Option<super::PlaybackRequestClass>,
+    granted_grace_mode: Option<crate::api::model::GraceMode>,
     transition_guard: Option<tokio::sync::OwnedMutexGuard<()>>,
     is_head: bool,
 ) -> impl IntoResponse + Send {
-    let _transition_guard = transition_guard;
     // A HEAD probe answers from the registry or the input config
     // only: it must not start the pipeline or take a user slot.
     if is_head {
         return radio_head_response(app_state, station_id, req_headers).await;
+    }
+    // Mirror the local-file path: a token request whose caller did
+    // not take the playback transition guard takes it here, so two
+    // concurrent starts of one session cannot interleave inside
+    // activation and reject each other.
+    let _transition_guard = match transition_guard {
+        Some(guard) => Some(guard),
+        None => match playback_session_token {
+            Some(token) => Some(app_state.active_users.acquire_playback_transition(&user.username, token).await),
+            None => None,
+        },
+    };
+    // The caller resolved the station from data a mapping cannot
+    // change; never re-derive it from the mappable channel URL.
+    // Validate before admission helpers run, so a disabled input
+    // answers 404 without touching user slots.
+    if !input.input_type.is_music_radio() || !input.enabled {
+        return StatusCode::NOT_FOUND.into_response();
     }
     let connection_permission = match admit_local_file_connection(
         fingerprint,
@@ -150,11 +191,6 @@ pub(crate) async fn radio_stream_response_guarded(
         Err(response) => return *response,
     };
 
-    // The caller resolved the station from data a mapping cannot
-    // change; never re-derive it from the mappable channel URL.
-    if !input.input_type.is_music_radio() || !input.enabled {
-        return StatusCode::NOT_FOUND.into_response();
-    }
     // Validate the user slot before listening, so a request that
     // loses the last slot meanwhile never starts the pipeline.
     // The check follows the same gate as admission itself:
@@ -206,6 +242,7 @@ pub(crate) async fn radio_stream_response_guarded(
         connection_kind,
         playback_session_token,
         request_class,
+        granted_grace_mode,
         stream,
     )
     .await
@@ -330,7 +367,10 @@ pub(crate) async fn serve_visible_radio_station(
     let session_token = station_session_token(fingerprint, &credentials.username, station);
     let transition_guard = state.active_users.acquire_playback_transition(&credentials.username, &session_token).await;
     let user_session = state.active_users.get_and_update_user_session(&credentials.username, &session_token).await;
-    let (admission, _grace_mode, request_class) = resolve_playback_request_admission(
+    if !radio_station_request_valid(state, &input, &station.id).await {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let (admission, grace_mode, request_class) = resolve_playback_request_admission(
         &state.admission_ctx(),
         credentials,
         fingerprint,
@@ -358,6 +398,7 @@ pub(crate) async fn serve_visible_radio_station(
         admission.kind().unwrap_or(crate::api::model::ConnectionKind::Normal),
         Some(session_token.as_str()),
         Some(request_class),
+        grace_mode,
         Some(transition_guard),
         false,
     )
@@ -594,6 +635,336 @@ mod tests {
         assert_eq!(state.active_users.user_connections(&user.username).await, 1);
     }
 
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn radio_grace_instant_stream_plays_without_hold() {
+        use crate::model::{Config, RadioInputConfig, RadioStation, ReverseProxyConfig, StreamConfig};
+        use futures::StreamExt as _;
+        use shared::model::{
+            AdmissionStrategy, M3uPlaylistItem, RadioFormat as SharedRadioFormat, RadioIdle, RadioOrder,
+        };
+        let temp = tempfile::tempdir().expect("tempdir");
+        let config = Config {
+            storage_dir: temp.path().to_string_lossy().into_owned(),
+            backup_dir: Some(temp.path().join("backup").to_string_lossy().into_owned()),
+            user_access_control: true,
+            reverse_proxy: Some(ReverseProxyConfig {
+                resource_rewrite_disabled: false,
+                rewrite_secret: [0; 16],
+                resource_retry: crate::model::ResourceRetryConfig::default(),
+                disabled_header: None,
+                stream: Some(StreamConfig {
+                    grace_period_millis: 60_000,
+                    admission_strategies: Some(vec![AdmissionStrategy::GraceInstantStream]),
+                    ..StreamConfig::default()
+                }),
+                cache: None,
+                rate_limit: None,
+                geoip: None,
+                stream_history: None,
+                qos_aggregation: None,
+                hls_cache: None,
+                hls_origin_telemetry: None,
+            }),
+            ..Config::default()
+        };
+        let state = crate::api::model::create_test_app_state(config);
+        let station_cfg = crate::model::RadioStation {
+            name: Arc::from("Jazz"),
+            logo: None,
+            filter: None,
+            order: RadioOrder::Shuffle,
+            format: SharedRadioFormat::Mp3,
+            bitrate_kbps: 192,
+            idle: RadioIdle::KeepRunning,
+            ..Default::default()
+        };
+        state.radio.register_fake_station_for_test("test-radio::Jazz", station_cfg).await;
+        state
+            .radio
+            .seed_catalog_for_test(vec![crate::api::model::RadioTrack {
+                candidate_id: "track-1".to_string(),
+                path: temp.path().join("song.mp3"),
+                artist: "Artist".to_string(),
+                title: "Title".to_string(),
+                album: "Album".to_string(),
+                album_artist: "Artist".to_string(),
+                genre: "Jazz".to_string(),
+                cover_url: None,
+                duration_ms: 60_000,
+                track_no: Some(1),
+            }])
+            .await;
+        let mut user = ProxyUserCredentials::default();
+        user.username = "radio-alice".to_string();
+        user.max_connections = 1;
+
+        let victim_addr: std::net::SocketAddr = "127.0.0.1:55741".parse().expect("addr");
+        let victim_fp = Fingerprint::new("victim".into(), "127.0.0.1".into(), victim_addr);
+        state.active_users.add_connection(&victim_addr).await;
+        state
+            .active_users
+            .create_user_session(crate::api::model::CreateUserSessionParams {
+                user: &user,
+                session_token: "victim-token",
+                virtual_id: 9001,
+                provider: "provider-a",
+                stream_url: "http://provider-1.example/live/9001.ts",
+                addr: &victim_addr,
+                connection_permission: UserConnectionPermission::Allowed,
+                connection_kind: Some(crate::api::model::ConnectionKind::Normal),
+                socket_bound: false,
+            })
+            .await;
+        state.active_users.mark_grace_active(&user.username, "victim-token").await;
+        if let Some(version) = state.active_users.grace_active_version(&user.username, "victim-token").await {
+            state.active_users.activate_grace_active(&user.username, "victim-token", version).await;
+        }
+        let victim_channel = StreamChannel {
+            virtual_id: 9001,
+            url: "http://provider-1.example/live/9001.ts".into(),
+            ..StreamChannel::default()
+        };
+        state
+            .connection_manager
+            .update_connection(crate::api::model::ConnectionParams {
+                meter_uid: 1,
+                username: &user.username,
+                max_connections: 1,
+                soft_connections: 0,
+                connection_kind: crate::api::model::ConnectionKind::Normal,
+                priority: 0,
+                soft_priority: 0,
+                fingerprint: &victim_fp,
+                provider: "provider-a".intern(),
+                stream_channel: &victim_channel,
+                user_agent: std::borrow::Cow::Borrowed("player/1.0"),
+                session_token: Some("victim-token"),
+            })
+            .await;
+        assert_eq!(state.active_users.user_connections(&user.username).await, 1);
+
+        let input = Arc::new(ConfigInput {
+            id: 5,
+            name: Arc::from("test-radio"),
+            input_type: InputType::MusicRadio,
+            enabled: true,
+            radio: Some(RadioInputConfig {
+                stations: vec![RadioStation {
+                    name: Arc::from("Jazz"),
+                    format: SharedRadioFormat::Mp3,
+                    ..RadioStation::default()
+                }],
+            }),
+            ..ConfigInput::default()
+        });
+        state.app_config.sources.store(Arc::new(tuliprox_core::model::SourcesConfig {
+            inputs: vec![Arc::clone(&input)],
+            ..tuliprox_core::model::SourcesConfig::default()
+        }));
+        let target = Arc::new(ConfigTarget::from(&shared::model::ConfigTargetDto {
+            id: 1,
+            name: "test".to_string(),
+            enabled: true,
+            output: vec![shared::model::TargetOutputDto::M3u(shared::model::M3uTargetOutputDto::default())],
+            ..shared::model::ConfigTargetDto::default()
+        }));
+        let pli = M3uPlaylistItem::from(&PlaylistItem {
+            header: PlaylistItemHeader {
+                url: "radio://test-radio::Jazz".intern(),
+                input_url: "radio://test-radio::Jazz".intern(),
+                virtual_id: shared::model::VirtualId::new(777),
+                name: "Jazz".intern(),
+                title: "Jazz".intern(),
+                input_name: "test-radio".intern(),
+                item_type: PlaylistItemType::Live,
+                ..Default::default()
+            },
+        });
+        let probe_addr: std::net::SocketAddr = "127.0.0.1:55742".parse().expect("addr");
+        let probe_fp = Fingerprint::new("probe".into(), "127.0.0.1".into(), probe_addr);
+        let outcome = crate::api::endpoints::m3u_api::m3u_api_stream_loaded(
+            Arc::new(user.clone()),
+            target,
+            &probe_fp,
+            &HeaderMap::new(),
+            &state,
+            pli,
+            input,
+            None,
+            None,
+            None,
+            None,
+            Some(tuliprox_repository::target_stream_item::ResolvedStreamTarget::Item),
+            false,
+            false,
+        )
+        .await;
+        assert_eq!(outcome.response.status(), StatusCode::OK);
+        assert_eq!(outcome.response.headers().get("icy-name").expect("icy-name"), "Jazz");
+        assert!(
+            state.active_users.get_user_session(&user.username, "victim-token").await.is_some(),
+            "grace-instant admission must not evict the live connection"
+        );
+        assert_eq!(
+            state.active_users.user_connections(&user.username).await,
+            2,
+            "an instant-grace listener counts provisionally instead of parking uncounted as pending-provider"
+        );
+        let mut body = Box::pin(outcome.response.into_body().into_data_stream());
+        let first = tokio::time::timeout(std::time::Duration::from_secs(2), body.next())
+            .await
+            .expect("instant grace must not park the body behind the grace window")
+            .expect("listener body yields a chunk")
+            .expect("listener chunk reads");
+        assert!(!first.is_empty(), "listener receives audio bytes immediately");
+        drop(body);
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn radio_get_for_disabled_input_does_not_evict_live_connection() {
+        use crate::model::{Config, RadioInputConfig, RadioStation, ReverseProxyConfig, StreamConfig};
+        use shared::model::{AdmissionStrategy, M3uPlaylistItem, RadioFormat as SharedRadioFormat};
+        let temp = tempfile::tempdir().expect("tempdir");
+        let config = Config {
+            storage_dir: temp.path().to_string_lossy().into_owned(),
+            backup_dir: Some(temp.path().join("backup").to_string_lossy().into_owned()),
+            user_access_control: true,
+            reverse_proxy: Some(ReverseProxyConfig {
+                resource_rewrite_disabled: false,
+                rewrite_secret: [0; 16],
+                resource_retry: crate::model::ResourceRetryConfig::default(),
+                disabled_header: None,
+                stream: Some(StreamConfig {
+                    grace_period_millis: 0,
+                    admission_strategies: Some(vec![AdmissionStrategy::EvictUserOldest]),
+                    ..StreamConfig::default()
+                }),
+                cache: None,
+                rate_limit: None,
+                geoip: None,
+                stream_history: None,
+                qos_aggregation: None,
+                hls_cache: None,
+                hls_origin_telemetry: None,
+            }),
+            ..Config::default()
+        };
+        let state = crate::api::model::create_test_app_state(config);
+        let mut user = ProxyUserCredentials::default();
+        user.username = "radio-alice".to_string();
+        user.max_connections = 1;
+
+        let victim_addr: std::net::SocketAddr = "127.0.0.1:55731".parse().expect("addr");
+        let victim_fp = Fingerprint::new("victim".into(), "127.0.0.1".into(), victim_addr);
+        state.active_users.add_connection(&victim_addr).await;
+        state
+            .active_users
+            .create_user_session(crate::api::model::CreateUserSessionParams {
+                user: &user,
+                session_token: "victim-token",
+                virtual_id: 9001,
+                provider: "provider-a",
+                stream_url: "http://provider-1.example/live/9001.ts",
+                addr: &victim_addr,
+                connection_permission: UserConnectionPermission::Allowed,
+                connection_kind: Some(crate::api::model::ConnectionKind::Normal),
+                socket_bound: false,
+            })
+            .await;
+        state.active_users.mark_grace_active(&user.username, "victim-token").await;
+        if let Some(version) = state.active_users.grace_active_version(&user.username, "victim-token").await {
+            state.active_users.activate_grace_active(&user.username, "victim-token", version).await;
+        }
+        let victim_channel = StreamChannel {
+            virtual_id: 9001,
+            url: "http://provider-1.example/live/9001.ts".into(),
+            ..StreamChannel::default()
+        };
+        state
+            .connection_manager
+            .update_connection(crate::api::model::ConnectionParams {
+                meter_uid: 1,
+                username: &user.username,
+                max_connections: 1,
+                soft_connections: 0,
+                connection_kind: crate::api::model::ConnectionKind::Normal,
+                priority: 0,
+                soft_priority: 0,
+                fingerprint: &victim_fp,
+                provider: "provider-a".intern(),
+                stream_channel: &victim_channel,
+                user_agent: std::borrow::Cow::Borrowed("player/1.0"),
+                session_token: Some("victim-token"),
+            })
+            .await;
+        assert_eq!(state.active_users.user_connections(&user.username).await, 1);
+
+        let input = Arc::new(ConfigInput {
+            id: 5,
+            name: Arc::from("test-radio"),
+            input_type: InputType::MusicRadio,
+            enabled: false,
+            radio: Some(RadioInputConfig {
+                stations: vec![RadioStation {
+                    name: Arc::from("Jazz"),
+                    format: SharedRadioFormat::Mp3,
+                    ..RadioStation::default()
+                }],
+            }),
+            ..ConfigInput::default()
+        });
+        state.app_config.sources.store(Arc::new(tuliprox_core::model::SourcesConfig {
+            inputs: vec![Arc::clone(&input)],
+            ..tuliprox_core::model::SourcesConfig::default()
+        }));
+        let target = Arc::new(ConfigTarget::from(&shared::model::ConfigTargetDto {
+            id: 1,
+            name: "test".to_string(),
+            enabled: true,
+            output: vec![shared::model::TargetOutputDto::M3u(shared::model::M3uTargetOutputDto::default())],
+            ..shared::model::ConfigTargetDto::default()
+        }));
+        let pli = M3uPlaylistItem::from(&PlaylistItem {
+            header: PlaylistItemHeader {
+                url: "radio://test-radio::Jazz".intern(),
+                input_url: "radio://test-radio::Jazz".intern(),
+                virtual_id: shared::model::VirtualId::new(777),
+                name: "Jazz".intern(),
+                title: "Jazz".intern(),
+                input_name: "test-radio".intern(),
+                item_type: PlaylistItemType::Live,
+                ..Default::default()
+            },
+        });
+        let probe_addr: std::net::SocketAddr = "127.0.0.1:55732".parse().expect("addr");
+        let probe_fp = Fingerprint::new("probe".into(), "127.0.0.1".into(), probe_addr);
+        let outcome = crate::api::endpoints::m3u_api::m3u_api_stream_loaded(
+            Arc::new(user.clone()),
+            target,
+            &probe_fp,
+            &HeaderMap::new(),
+            &state,
+            pli,
+            input,
+            None,
+            None,
+            None,
+            None,
+            Some(tuliprox_repository::target_stream_item::ResolvedStreamTarget::Item),
+            false,
+            false,
+        )
+        .await;
+        assert_eq!(outcome.response.status(), StatusCode::NOT_FOUND, "a disabled radio input answers 404");
+        assert!(
+            state.active_users.get_user_session(&user.username, "victim-token").await.is_some(),
+            "a validation failure must not evict the live connection"
+        );
+        assert_eq!(state.active_users.user_connections(&user.username).await, 1);
+    }
+
     async fn precheck_state(
         temp: &std::path::Path,
         user_access_control: bool,
@@ -675,6 +1046,7 @@ mod tests {
             Some("second-token"),
             None,
             None,
+            None,
             false,
         )
         .await
@@ -718,6 +1090,7 @@ mod tests {
             Some("second-token"),
             None,
             None,
+            None,
             false,
         )
         .await
@@ -727,5 +1100,90 @@ mod tests {
             response.headers().get(shared::model::HEADER_TULIPROX_REJECTION).expect("rejection header"),
             "admission_rejected"
         );
+    }
+
+    #[test]
+    fn icy_name_header_survives_non_ascii_station_names() {
+        let mut response = Response::new(Body::empty());
+        apply_radio_headers(&mut response, CodecKind::Mp3, "Klassik Caf\u{e9}", false);
+        assert_eq!(response.headers().get("icy-name").expect("icy-name present for a non-ASCII name"), "Klassik Caf_");
+    }
+
+    #[tokio::test]
+    async fn radio_stream_acquires_transition_guard_when_caller_passes_none() {
+        use axum::response::IntoResponse;
+        use std::time::Duration;
+        let temp = tempfile::tempdir().expect("tempdir");
+        let (state, user) = precheck_state(temp.path(), false, 1, 0).await;
+        let input = ConfigInput {
+            name: Arc::from("test-radio"),
+            input_type: InputType::MusicRadio,
+            enabled: true,
+            ..ConfigInput::default()
+        };
+        let target = Arc::new(ConfigTarget::from(&shared::model::ConfigTargetDto {
+            id: 1,
+            name: "test".to_string(),
+            enabled: true,
+            output: vec![shared::model::TargetOutputDto::M3u(shared::model::M3uTargetOutputDto::default())],
+            ..shared::model::ConfigTargetDto::default()
+        }));
+        let pli = StreamChannel { url: "radio://test-radio::Jazz".into(), ..StreamChannel::default() };
+        let probe_addr: std::net::SocketAddr = "127.0.0.1:55721".parse().expect("addr");
+        let fingerprint = Fingerprint::new("probe".into(), "127.0.0.1".to_string(), probe_addr);
+
+        let held_guard = state.active_users.acquire_playback_transition(&user.username, "guard-token").await;
+        let task_state = Arc::clone(&state);
+        let task_user = user.clone();
+        let task_input = input.clone();
+        let task_target = Arc::clone(&target);
+        let task = tokio::spawn(async move {
+            let fingerprint = Fingerprint::new("probe".into(), "127.0.0.1".to_string(), probe_addr);
+            radio_stream_response_guarded(
+                &fingerprint,
+                &task_state,
+                pli,
+                "test-radio::Jazz",
+                &HeaderMap::new(),
+                &task_input,
+                &task_target,
+                &task_user,
+                UserConnectionPermission::Allowed,
+                crate::api::model::ConnectionKind::Normal,
+                Some("guard-token"),
+                None,
+                None,
+                None,
+                false,
+            )
+            .await
+            .into_response()
+            .status()
+        });
+        let parked = tokio::time::timeout(Duration::from_millis(300), task).await;
+        assert!(parked.is_err(), "the call must wait for the held transition guard instead of proceeding");
+        drop(held_guard);
+        // The spawned task was cancelled by the timeout drop; a fresh
+        // call after releasing the guard reaches the station lookup.
+        let response = radio_stream_response_guarded(
+            &fingerprint,
+            &state,
+            StreamChannel { url: "radio://test-radio::Jazz".into(), ..StreamChannel::default() },
+            "test-radio::Jazz",
+            &HeaderMap::new(),
+            &input,
+            &target,
+            &user,
+            UserConnectionPermission::Allowed,
+            crate::api::model::ConnectionKind::Normal,
+            Some("guard-token"),
+            None,
+            None,
+            None,
+            false,
+        )
+        .await
+        .into_response();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND, "unknown station still answers 404 after the guard");
     }
 }

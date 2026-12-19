@@ -9,7 +9,10 @@
 //! chunks with the track title at the first frame carrying that track.
 
 use crate::{
-    audio::frames::{pop_frame, title_for_range, FrameKind, Pacer},
+    audio::{
+        frames::{pop_frame, title_for_range, FrameKind, Pacer},
+        icy::{cap_title, MAX_TITLE_BYTES},
+    },
     collection::CollectionResolver,
     fanout::RingFanout,
     limits::{TranscodeLimiter, TranscodePermit},
@@ -149,15 +152,18 @@ impl TrackSource for StaticTrackSource {
 }
 
 /// Joins artist and title into the `Artist - Title` display form,
-/// trimming whitespace and dropping an empty side.
+/// trimming whitespace and dropping an empty side. The result is
+/// capped at the ICY title bound, so an oversized tag cannot make
+/// every fan-out ring chunk carry a copy of it.
 pub fn format_track_title(artist: &str, title: &str) -> String {
     let artist = artist.trim();
     let title = title.trim();
-    match (artist.is_empty(), title.is_empty()) {
+    let joined = match (artist.is_empty(), title.is_empty()) {
         (false, false) => format!("{artist} - {title}"),
         (false, true) => artist.to_string(),
         (true, _) => title.to_string(),
-    }
+    };
+    cap_title(&joined, MAX_TITLE_BYTES).to_string()
 }
 
 /// Decoder arguments for one track: fast seek to the offset, then raw
@@ -231,6 +237,11 @@ struct Session {
     item_history: std::sync::Mutex<Vec<CurrentItem>>,
     fed_samples: AtomicU64,
     lead_samples: AtomicU64,
+    /// The transcode permit of this session. It lives here, not on
+    /// the handle, so it frees only when both tasks and the handle
+    /// are gone: an aborted task still owns its ffmpeg children
+    /// until the runtime polls and drops it.
+    _permit: Option<TranscodePermit>,
     #[cfg(test)]
     spawned_pids: SharedVec<u32>,
 }
@@ -262,10 +273,13 @@ impl Session {
             item_history: std::sync::Mutex::new(Vec::new()),
             fed_samples: AtomicU64::new(0),
             lead_samples: AtomicU64::new(0),
+            _permit: None,
             #[cfg(test)]
             spawned_pids: shared_vec(),
         }
     }
+
+    fn new_with_permit(permit: Option<TranscodePermit>) -> Self { Self { _permit: permit, ..Self::new() } }
 
     #[cfg(test)]
     fn with_spawned_pids(spawned_pids: SharedVec<u32>) -> Self {
@@ -289,7 +303,7 @@ impl Session {
 
     fn record_transition(&self, samples: u64, title: &str) {
         let mut transitions = self.transitions.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        transitions.push((samples, title.to_string()));
+        transitions.push((samples, cap_title(title, MAX_TITLE_BYTES).to_string()));
     }
 
     fn record_item_start(
@@ -953,11 +967,13 @@ async fn run_reader(
     }
 }
 
-/// Running audio session handle. Owns the feeder and reader tasks and
-/// the transcode permit. Stop signals both tasks and joins them, so
-/// every child is reaped before `shutdown` returns. Dropping the
-/// handle signals stop and aborts the tasks; their children carry
-/// `kill_on_drop`, and tokio reaps dropped children in the background.
+/// Running audio session handle. Owns the feeder and reader tasks.
+/// The transcode permit lives on the session both tasks share, so
+/// it frees only when the tasks and this handle are all gone.
+/// Stop signals both tasks and joins them, so every child is
+/// reaped before `shutdown` returns. Dropping the handle signals
+/// stop and aborts the tasks; their children carry `kill_on_drop`,
+/// and tokio reaps dropped children in the background.
 pub struct AudioHandle {
     session: Arc<Session>,
     session_id: u64,
@@ -966,7 +982,6 @@ pub struct AudioHandle {
     encoder_pid: Option<u32>,
     fanout: RingFanout<Vec<u8>>,
     stop_timeout: Duration,
-    _permit: Option<TranscodePermit>,
 }
 
 impl AudioHandle {
@@ -1143,9 +1158,13 @@ impl Pipeline for AudioPipeline {
             None => None,
         };
         #[cfg(test)]
-        let session = Arc::new(Session::with_spawned_pids(Arc::clone(&self.spawned_pids)));
+        let session = {
+            let mut session = Session::new_with_permit(permit);
+            session.spawned_pids = Arc::clone(&self.spawned_pids);
+            Arc::new(session)
+        };
         #[cfg(not(test))]
-        let session = Arc::new(Session::new());
+        let session = Arc::new(Session::new_with_permit(permit));
         let args = encoder_args(&self.settings);
         let mut spawned = spawn_ffmpeg(&self.settings, &args, true, &session)?;
         let encoder_pid = spawned.child.id();
@@ -1192,7 +1211,6 @@ impl Pipeline for AudioPipeline {
             encoder_pid,
             fanout: reader_fanout,
             stop_timeout: self.settings.stop_timeout,
-            _permit: permit,
         })
     }
 
@@ -1501,14 +1519,13 @@ mod tests {
             }
         });
         let mut handle = AudioHandle {
-            session: Arc::new(Session::new()),
+            session: Arc::new(Session::new_with_permit(Some(permit))),
             session_id: 7,
             feeder: Some(feeder),
             reader: None,
             encoder_pid: None,
             fanout: RingFanout::new(4),
             stop_timeout: Duration::from_secs(3_600),
-            _permit: Some(permit),
         };
         let task = tokio::spawn(async move {
             handle.join_tasks().await;
@@ -1523,6 +1540,39 @@ mod tests {
             tokio::task::yield_now().await;
         }
         assert!(feeder_ended.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn permit_outlives_handle_until_session_tasks_exit() {
+        let limiter = TranscodeLimiter::new(1);
+        let permit = limiter.acquire(Duration::from_secs(1)).await.unwrap();
+        let session = Arc::new(Session::new_with_permit(Some(permit)));
+        let task_session = Arc::clone(&session);
+        let task = tokio::spawn(async move {
+            let _session = task_session;
+            tokio::time::sleep(Duration::from_secs(3_600)).await;
+        });
+        let handle = AudioHandle {
+            session: Arc::clone(&session),
+            session_id: 9,
+            feeder: None,
+            reader: None,
+            encoder_pid: None,
+            fanout: RingFanout::new(4),
+            stop_timeout: Duration::from_secs(1),
+        };
+        drop(handle);
+        assert_eq!(limiter.available(), 0, "permit stays held while a session task still owns the session");
+        task.abort();
+        let _ = task.await;
+        drop(session);
+        for _ in 0..32 {
+            if limiter.available() == 1 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(limiter.available(), 1, "permit frees once handle and tasks are gone");
     }
 
     #[cfg(unix)]
@@ -1999,6 +2049,22 @@ mod tests {
         assert_eq!(session.transitions_len(), 2, "obsolete transitions before active item must be pruned");
         assert_eq!(session.title_at(3_500, 4_500).as_deref(), Some("T4000"));
         assert_eq!(session.transitions_len(), 1);
+    }
+
+    #[test]
+    fn oversized_titles_are_capped_before_they_reach_the_fanout_ring() {
+        use crate::audio::icy::MAX_TITLE_BYTES;
+        let session = Session::new();
+        let huge = "x".repeat(200_000);
+        session.record_transition(0, &huge);
+        let stored = session.title_at(0, 1_152).expect("transition title");
+        assert_eq!(stored.len(), MAX_TITLE_BYTES, "recorded transition title is capped at the ICY bound");
+        assert_eq!(
+            format_track_title("artist", &huge).len(),
+            MAX_TITLE_BYTES,
+            "formatted display title is capped at the ICY bound"
+        );
+        assert_eq!(format_track_title(&huge, "title").len(), MAX_TITLE_BYTES, "an oversized artist side is capped too");
     }
 
     #[tokio::test]

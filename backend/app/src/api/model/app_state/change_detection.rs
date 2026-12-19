@@ -125,7 +125,9 @@ impl AppState {
                 || old_config.library != config.library
                 || old_config.subsonic != config.subsonic
                 || changed_storage_dir
-                || changed_music_storage,
+                || changed_music_storage
+                || old_config.metadata_update.as_ref().map(|update| &update.deezer)
+                    != config.metadata_update.as_ref().map(|update| &update.deezer),
             UpdateChangesFlags::MusicIndex,
         );
         changes
@@ -339,6 +341,16 @@ mod tests {
         });
         assert!(has(metadata_changed.flags, UpdateChangesFlags::MusicIndex), "metadata path change rebuilds the index");
         assert!(!has(metadata_changed.flags, UpdateChangesFlags::Metadata), "metadata path alone skips metadata flag");
+
+        let deezer_toggled = state.detect_changes_for_config(&Config {
+            storage_dir: "/tmp/tuliprox-change-test".to_string(),
+            metadata_update: Some(MetadataUpdateConfig {
+                deezer: tuliprox_core::model::DeezerConfig { enabled: true, rate_limit_per_sec: 10, cache_days: 30 },
+                ..MetadataUpdateConfig::default()
+            }),
+            ..Config::default()
+        });
+        assert!(has(deezer_toggled.flags, UpdateChangesFlags::MusicIndex), "deezer toggle rebuilds the index");
     }
 
     fn sources_with_music_target(with_subsonic_output: bool) -> crate::model::SourcesConfig {

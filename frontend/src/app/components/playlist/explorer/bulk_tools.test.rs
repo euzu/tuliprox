@@ -473,11 +473,13 @@ fn captured_revisions_are_reused_for_save_and_provenance_skips_non_visible_and_s
         }],
         "target",
     );
-    let prov = provenance_from_override_files(OverrideScopeDto::Input, Some(&target_entries), None, &item);
+    let prov =
+        provenance_from_override_files(OverrideScopeDto::Input, Some(&target_entries), None, &item, &HashMap::new());
     assert!(!item_needs_provider_provenance(&reset_name, OverrideScopeDto::Input, Some(1), prov.as_ref()));
     assert!(item_needs_provider_provenance(&reset_name, OverrideScopeDto::Input, Some(1), None));
 
-    let input_prov = provenance_from_override_files(OverrideScopeDto::Target, None, Some(&target_entries), &item);
+    let input_prov =
+        provenance_from_override_files(OverrideScopeDto::Target, None, Some(&target_entries), &item, &HashMap::new());
     assert!(!item_needs_provider_provenance(&reset_name, OverrideScopeDto::Target, Some(1), input_prov.as_ref()));
     assert!(item_needs_provider_provenance(&reset_name, OverrideScopeDto::Target, Some(1), None));
 }
@@ -509,6 +511,7 @@ fn cached_entries_are_isolated_by_scope_even_when_input_and_target_share_a_name(
         Some("main"),
         Some(&input_cached),
         ImdbRatingSource::Provider,
+        &HashMap::new(),
         |_, _| async { Ok(None) },
         |_, _, _, _| async { Ok(None) },
     ));
@@ -534,6 +537,7 @@ fn cached_entries_are_isolated_by_scope_even_when_input_and_target_share_a_name(
         Some("main"),
         Some(&target_cached),
         ImdbRatingSource::Provider,
+        &HashMap::new(),
         |scope, name| async move {
             assert_eq!(scope, OverrideScopeDto::Input);
             assert_eq!(name, "main");
@@ -586,6 +590,7 @@ fn bulk_provenance_fetches_bound_in_flight_requests() {
         Some("target"),
         None,
         ImdbRatingSource::Provider,
+        &HashMap::new(),
         |_, _| async { Ok(None) },
         |_input, _kind, id, _tgt| {
             let in_flight = Rc::clone(&in_flight);
@@ -625,6 +630,7 @@ fn input_scope_save_preserves_target_row_when_target_provenance_cannot_be_read()
         Some("main"),
         None,
         ImdbRatingSource::Provider,
+        &HashMap::new(),
         |_, _| async { Err("target read failed".to_string()) },
         |_, _, _, _| async { Err("item provenance failed".to_string()) },
     ));
@@ -640,6 +646,7 @@ fn input_scope_save_preserves_target_row_when_target_provenance_cannot_be_read()
         Some("main"),
         None,
         ImdbRatingSource::Provider,
+        &HashMap::new(),
         |_, _| async {
             Ok(Some(OverrideFileDto {
                 revision: "1".to_string(),
@@ -671,6 +678,7 @@ fn input_scope_save_preserves_target_row_when_target_provenance_cannot_be_read()
         Some("main"),
         None,
         ImdbRatingSource::Provider,
+        &HashMap::new(),
         |_, _| async {
             Ok(Some(OverrideFileDto {
                 revision: "1".to_string(),
@@ -694,6 +702,7 @@ fn input_scope_save_preserves_target_row_when_target_provenance_cannot_be_read()
         Some("main"),
         None,
         ImdbRatingSource::Provider,
+        &HashMap::new(),
         |_, _| async { Err("target read failed".to_string()) },
         |_, _, _, _| async {
             Ok(Some(OverrideProvenanceDto {
@@ -720,6 +729,7 @@ fn input_scope_save_preserves_target_row_when_target_provenance_cannot_be_read()
         Some("main"),
         None,
         ImdbRatingSource::Provider,
+        &HashMap::new(),
         |_, _| async { Ok(None) },
         |_, _, _, _| async { panic!("verified absent target file needs no per-item lookup") },
     ));
@@ -915,6 +925,7 @@ fn undo_uses_committed_revisions_and_keeps_conflicts_without_rebasing() {
         None,
         None,
         ImdbRatingSource::Provider,
+        &HashMap::new(),
         |_, _| async { panic!("undo with committed revisions must not fetch latest revision") },
         {
             let seen_requests = Rc::clone(&seen_requests);
@@ -1155,4 +1166,72 @@ fn hidden_overlay_under_parent_clears_alias_scoped_keys() {
     // Target layer scoped to the parent clears every member key.
     apply_hidden_overlay(&mut keys, &[entry("parent-src", serde_json::Value::Bool(false))], "parent-src", &classes);
     assert!(keys.is_empty(), "parent-scoped clear must remove the alias-scoped key: {keys:?}");
+}
+
+#[test]
+fn provenance_matches_alias_item_under_parent_target_entry() {
+    let mut aliased = (*live(1, "42", "Alpha")).clone();
+    aliased.input_name = Arc::from("alias-src");
+    let item = Rc::new(aliased);
+    let target_entries = entry_fields_map(
+        &[OverrideEntryDto {
+            input: Some("parent-src".to_string()),
+            kind: OverrideItemKind::Live,
+            id: "42".to_string(),
+            hint: None,
+            fields: BTreeMap::from([("name".to_string(), serde_json::Value::String("TargetName".to_string()))]),
+        }],
+        "target",
+    );
+    let classes = HashMap::from([
+        ("parent-src".to_string(), vec!["parent-src".to_string(), "alias-src".to_string()]),
+        ("alias-src".to_string(), vec!["parent-src".to_string(), "alias-src".to_string()]),
+    ]);
+    let prov = provenance_from_override_files(OverrideScopeDto::Input, Some(&target_entries), None, &item, &classes);
+    let prov = prov.expect("target entry stored under the parent input must match the alias item");
+    assert_eq!(
+        prov.target_override.and_then(|fields| fields.get("name").cloned()),
+        Some(serde_json::Value::String("TargetName".to_string()))
+    );
+}
+
+#[test]
+fn undo_stored_fields_find_parent_entry_for_alias_patch() {
+    let classes = HashMap::from([
+        ("parent-src".to_string(), vec!["parent-src".to_string(), "alias-src".to_string()]),
+        ("alias-src".to_string(), vec!["parent-src".to_string(), "alias-src".to_string()]),
+    ]);
+    let entries: HashMap<(String, &'static str, String), BTreeMap<String, serde_json::Value>> = HashMap::from([(
+        ("parent-src".to_string(), "live", "42".to_string()),
+        BTreeMap::from([("name".to_string(), serde_json::Value::String("StoredName".to_string()))]),
+    )]);
+    let patch = ItemPatchDto {
+        input: Some("alias-src".to_string()),
+        kind: OverrideItemKind::Live,
+        id: "42".to_string(),
+        patch: ItemOverridePatch { name: Some(OverrideFieldOp::Set("NewName".to_string())), ..Default::default() },
+        hint: None,
+    };
+    let fields =
+        undo_stored_fields(&entries, &patch, &classes).expect("parent entry must be found for the alias patch");
+    let restore = previous_patch_from_entry(fields, &patch.patch);
+    assert_eq!(restore.name, Some(OverrideFieldOp::Set("StoredName".to_string())));
+}
+
+#[test]
+fn filter_wanted_entries_keeps_only_wanted_identities() {
+    let entry = |input: &str, id: &str| OverrideEntryDto {
+        input: Some(input.to_string()),
+        kind: OverrideItemKind::Live,
+        id: id.to_string(),
+        hint: None,
+        fields: BTreeMap::from([("name".to_string(), serde_json::Value::String(format!("{input}/{id}")))]),
+    };
+    let entries = vec![entry("parent-src", "1"), entry("parent-src", "2"), entry("other-src", "1")];
+    let wanted: HashSet<(String, &'static str, String)> =
+        HashSet::from([("parent-src".to_string(), "live", "1".to_string())]);
+    let kept = filter_wanted_entries(&entries, "alias-src", &wanted);
+    assert_eq!(kept.len(), 1, "only the wanted parent entry is kept: {kept:?}");
+    assert_eq!(kept[0].id, "1");
+    assert_eq!(kept[0].input.as_deref(), Some("parent-src"));
 }

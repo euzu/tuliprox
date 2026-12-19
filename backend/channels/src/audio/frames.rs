@@ -25,10 +25,14 @@ pub fn samples_duration(samples: u64, rate: u32) -> Duration {
 }
 
 /// Builds `samples` of silent s16le PCM for `channels` channels.
-/// The byte length is exactly `samples * channels * 2`.
+/// The byte length is exactly `samples * channels * 2`. A sample
+/// count whose byte length overflows `usize` yields an empty buffer
+/// instead of wrapping into a huge allocation.
 pub fn silence_pcm(samples: u64, channels: u16) -> Vec<u8> {
-    let bytes = usize::try_from(samples).unwrap_or(usize::MAX) * usize::from(channels) * 2;
-    vec![0u8; bytes]
+    let bytes = usize::try_from(samples)
+        .ok()
+        .and_then(|samples| samples.checked_mul(usize::from(channels)).and_then(|bytes| bytes.checked_mul(2)));
+    bytes.map_or_else(Vec::new, |bytes| vec![0u8; bytes])
 }
 
 /// Pacing by absolute deadlines. The deadline for a sample total is
@@ -421,5 +425,12 @@ mod tests {
         assert_eq!(title_for_range(&[], 0, 1152), None);
         assert_eq!(MP3_SAMPLES_PER_FRAME, 1152);
         assert_eq!(AAC_SAMPLES_PER_FRAME, 1024);
+    }
+
+    #[test]
+    fn silence_pcm_overflow_yields_empty_buffer_instead_of_panicking() {
+        assert_eq!(silence_pcm(3, 2), vec![0u8; 12]);
+        assert!(silence_pcm(u64::MAX, 2).is_empty(), "overflow must not wrap into a huge allocation");
+        assert!(silence_pcm(u64::MAX / 2, 2).is_empty(), "byte count past usize must not wrap");
     }
 }

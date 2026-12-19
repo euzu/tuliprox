@@ -6,7 +6,7 @@
 use crate::api::model::MusicView;
 use serde::Serialize;
 use std::path::Path;
-use tuliprox_library::library::music_index::{MusicAlbum, MusicArtist, MusicDir, MusicIndex, MusicTrack};
+use tuliprox_library::library::music_index::{MusicAlbum, MusicArtist, MusicCover, MusicDir, MusicIndex, MusicTrack};
 
 fn is_empty_vec<T>(values: &[T]) -> bool { values.is_empty() }
 
@@ -515,6 +515,17 @@ fn artist_name(index: &MusicIndex, artist_ids: &[usize]) -> Option<String> {
 
 fn album_cover(album: &MusicAlbum) -> Option<String> { album.cover.as_ref().map(|_| album.id.to_string()) }
 
+/// Cover id a track advertises: its own id when it carries a
+/// custom cover, so clients fetch that cover instead of the
+/// album cover another track won, else the album cover id.
+fn track_cover_id(track: &MusicTrack, album_cover_id: Option<String>) -> Option<String> {
+    if matches!(track.cover, Some(MusicCover::Custom(_))) {
+        Some(track.id.to_string())
+    } else {
+        album_cover_id
+    }
+}
+
 fn disc_titles(album: &MusicAlbum) -> Vec<DiscTitle> {
     album
         .disc_subtitles
@@ -524,7 +535,8 @@ fn disc_titles(album: &MusicAlbum) -> Vec<DiscTitle> {
 }
 
 /// Song entry for one track. `coverArt` is the album id when the album
-/// has a cover, and `path` stays relative to the music folder root.
+/// has a cover, or the track id itself when the track carries a
+/// custom cover, and `path` stays relative to the music folder root.
 pub fn track_child(index: &MusicIndex, track: &MusicTrack, ann: Option<&Annotations>) -> Child {
     let album = &index.albums()[track.album_id];
     let mut child = Child::base(track.id.to_string(), false, track.title.to_string());
@@ -534,7 +546,7 @@ pub fn track_child(index: &MusicIndex, track: &MusicTrack, ann: Option<&Annotati
     child.track = track.track_number;
     child.year = track.year;
     child.genre = first_genre(index, &track.genre_ids);
-    child.cover_art = album_cover(album);
+    child.cover_art = track_cover_id(track, album_cover(album));
     child.size = Some(track.size_bytes);
     if !track.content_type.is_empty() {
         child.content_type = Some(track.content_type.to_string());
@@ -575,10 +587,11 @@ pub fn track_child(index: &MusicIndex, track: &MusicTrack, ann: Option<&Annotati
 
 /// Song entry for one visible track. The cover art id follows the
 /// view album, so a track never claims a cover that only invisible
-/// album tracks carry.
+/// album tracks carry, except a visible track custom cover, which
+/// the track id itself names.
 pub fn track_child_view(view: &MusicView, track: &MusicTrack, ann: Option<&Annotations>) -> Child {
     let mut child = track_child(view.index(), track, ann);
-    child.cover_art = view.album_cover_id(track.album_id);
+    child.cover_art = track_cover_id(track, view.album_cover_id(track.album_id));
     // The album label follows the view album, so a hidden track
     // never names the album of a visible one.
     if let Some(album) = view.album_by_index(track.album_id) {
