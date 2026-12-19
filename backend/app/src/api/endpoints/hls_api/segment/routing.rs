@@ -223,6 +223,7 @@ pub(in crate::api::endpoints::hls_api) fn hls_entry_user_session_token(
 #[allow(clippy::too_many_lines)]
 pub(in crate::api::endpoints::hls_api) async fn hls_api_stream(
     fingerprint: Fingerprint,
+    method: axum::http::Method,
     req_headers: HeaderMap,
     axum::extract::RawQuery(raw_query): axum::extract::RawQuery,
     axum::extract::Path(params): axum::extract::Path<HlsApiPathParams>,
@@ -318,6 +319,7 @@ pub(in crate::api::endpoints::hls_api) async fn hls_api_stream(
         params.input_id,
         params.stream_id,
         params.token,
+        method == axum::http::Method::HEAD,
     )
     .await
 }
@@ -332,6 +334,7 @@ pub(in crate::api::endpoints::hls_api) async fn hls_api_stream_resolved(
     input_id: u16,
     stream_id: u32,
     token: String,
+    is_head: bool,
 ) -> axum::response::Response {
     // Network access check only - permission check is done later with full stream info
     if let Err(e) = app_state.check_network_access(&user, &fingerprint) {
@@ -365,6 +368,26 @@ pub(in crate::api::endpoints::hls_api) async fn hls_api_stream_resolved(
     let Some(decoded_hls_token) = get_hls_session_token_and_url_from_token(&encrypt_secret, &token) else {
         return axum::http::StatusCode::BAD_REQUEST.into_response();
     };
+    // Local TV channel resources ride the same sealed token route:
+    // the payload names the channel (and one segment), and the
+    // sealed session token binds the viewer session the playlist
+    // admitted. Provider session machinery never sees these.
+    if crate::api::api_utils::tv_channel_from_sealed_url(&decoded_hls_token.url).is_some() {
+        // A HEAD probe on a TV token runs the token checks in
+        // read-only form inside tv_token_response: it must not touch
+        // the viewer, start the encoder, or serve segment bytes.
+        return crate::api::api_utils::tv_token_response(
+            &fingerprint,
+            &app_state,
+            &user,
+            &target,
+            &input,
+            virtual_id,
+            &decoded_hls_token,
+            is_head,
+        )
+        .await;
+    }
     // Manifest vs. media is decided once from the token kind; legacy tokens use the URL heuristic.
     let is_manifest = decoded_hls_token.is_manifest();
     let lookup_session_token = decoded_hls_token

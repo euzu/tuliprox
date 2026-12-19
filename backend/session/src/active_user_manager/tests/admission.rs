@@ -1,6 +1,6 @@
 use super::{
-    test_adaptive_channel, test_channel, test_user_credentials, ActiveUserConnectionParams, ActiveUserManager,
-    CreateUserSessionParams, PendingProviderReason, PendingProviderWakeSource, PlaybackLifecycle,
+    session_identity, test_adaptive_channel, test_channel, test_user_credentials, ActiveUserConnectionParams,
+    ActiveUserManager, CreateUserSessionParams, PendingProviderReason, PendingProviderWakeSource, PlaybackLifecycle,
 };
 use crate::{active_provider_manager::ConnectionKind, EventManager};
 use arc_swap::ArcSwapOption;
@@ -8,7 +8,7 @@ use shared::{
     model::UserConnectionPermission,
     utils::{current_time_secs, Internable},
 };
-use std::{borrow::Cow, net::SocketAddr, sync::Arc};
+use std::{borrow::Cow, net::SocketAddr, sync::Arc, time::Duration};
 use tuliprox_core::model::{Config, Fingerprint, ProxyUserCredentials};
 use tuliprox_repository::GeoIp;
 
@@ -759,5 +759,112 @@ async fn connection_admission_for_session_evaluates_admission_for_uncounted_sess
         UserConnectionPermission::Exhausted,
         "uncounted session should not bypass admission when user is at limit; \
              bug: session exists -> Allowed -> strategy evaluation skipped"
+    );
+}
+
+struct DebugTestLogger;
+
+impl log::Log for DebugTestLogger {
+    fn enabled(&self, metadata: &log::Metadata<'_>) -> bool { metadata.level() <= log::Level::Debug }
+    fn log(&self, _record: &log::Record<'_>) {}
+    fn flush(&self) {}
+}
+
+/// A cancel during the post-commit divergence log of a playback-id
+/// replacement must remove the placeholder that call created: the
+/// placeholder is committed under the write lock before those
+/// awaits, so a cleanup guard armed only after them never runs.
+#[tokio::test]
+async fn replace_placeholder_cancel_during_divergence_log_removes_placeholder() {
+    static LOGGER: DebugTestLogger = DebugTestLogger;
+    let _ = log::set_logger(&LOGGER);
+    log::set_max_level(log::LevelFilter::Debug);
+
+    let config = Config::default();
+    let geoip = Arc::new(ArcSwapOption::<GeoIp>::default());
+    let event_manager = Arc::new(EventManager::new());
+    let manager = Arc::new(ActiveUserManager::new(&config, &geoip, &event_manager));
+
+    let mut user = ProxyUserCredentials::default();
+    user.username = "user-replace-cancel".to_string();
+    user.max_connections = 2;
+
+    let addr: SocketAddr = "127.0.0.1:55201".parse().unwrap();
+    // A counted session without a stream makes the divergence
+    // snapshot carry a kind, so the log call locks the cache.
+    let counted_token = manager
+        .create_user_session(CreateUserSessionParams {
+            user: &user,
+            session_token: "tok-counted-nostream",
+            virtual_id: 9301,
+            provider: "provider-a",
+            stream_url: "http://localhost/counted.m3u8",
+            addr: &addr,
+            connection_permission: UserConnectionPermission::Allowed,
+            connection_kind: Some(ConnectionKind::Normal),
+            socket_bound: false,
+        })
+        .await;
+    {
+        let mut connections = manager.connections.write().await;
+        let data = connections.by_key.get_mut(&user.username).unwrap();
+        let session = data.sessions.iter_mut().find(|s| s.token == counted_token).unwrap();
+        session.lifecycle = PlaybackLifecycle::Active;
+        data.increment_kind(ConnectionKind::Normal);
+    }
+
+    let cache_guard = manager.divergence_cache.lock().await;
+    let task_manager = Arc::clone(&manager);
+    let mut task_user = ProxyUserCredentials::default();
+    task_user.username = user.username.clone();
+    task_user.max_connections = 2;
+    let task = tokio::spawn(async move {
+        let addr: SocketAddr = "127.0.0.1:55202".parse().unwrap();
+        task_manager
+            .replace_playback_id_and_connection_admission_with_placeholder(
+                &task_user.username,
+                2,
+                0,
+                &addr,
+                "pb-replace-cancel",
+                true,
+                Some("tok-new"),
+                true,
+                Some(CreateUserSessionParams {
+                    user: &task_user,
+                    session_token: "tok-new",
+                    virtual_id: 9302,
+                    provider: "provider-a",
+                    stream_url: "http://localhost/new.m3u8",
+                    addr: &addr,
+                    connection_permission: UserConnectionPermission::Allowed,
+                    connection_kind: Some(ConnectionKind::Normal),
+                    socket_bound: false,
+                }),
+            )
+            .await
+    });
+    for _ in 0..200 {
+        if manager.get_user_session(&user.username, "tok-new").await.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(
+        manager.get_user_session(&user.username, "tok-new").await.is_some(),
+        "the placeholder is committed before the divergence log parks"
+    );
+    task.abort();
+    drop(cache_guard);
+    for _ in 0..200 {
+        if session_identity(&manager, &user.username, "tok-new").await.is_none() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        session_identity(&manager, &user.username, "tok-new").await,
+        None,
+        "a cancel during the post-commit awaits removes the placeholder this call created"
     );
 }

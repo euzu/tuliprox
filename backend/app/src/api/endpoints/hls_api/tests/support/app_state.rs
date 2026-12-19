@@ -368,9 +368,12 @@ pub(in crate::api::endpoints::hls_api::tests) fn test_app_state_with_config_and_
         geoip,
         metadata_manager,
         music_index: Arc::new(tuliprox_library::library::MusicIndexHolder::new()),
+        music_override_lock: Arc::new(tokio::sync::Mutex::new(())),
         music_target_catalogs: Arc::new(crate::api::model::MusicTargetCatalogs::new()),
         music_views: Arc::new(crate::api::model::MusicViewCache::new()),
         subsonic_transcodes: Arc::new(crate::api::model::TranscodeGate::new()),
+        radio: Arc::new(crate::api::model::RadioRegistry::new(4)),
+        tv: Arc::new(crate::api::model::TvRegistry::new(4)),
         subsonic_users,
         auth: crate::api::model::AuthState::for_tests(),
         jobs: tuliprox_jobs::JobRegistry::new(),
@@ -381,6 +384,7 @@ pub(in crate::api::endpoints::hls_api::tests) fn test_app_state_with_config_and_
         member_health: Arc::new(tuliprox_session::MemberHealthIndex::default()),
         failover_switch_registry: Arc::default(),
         plugins: crate::api::model::AppPlugins::default(),
+        shutdown_once: tokio::sync::OnceCell::new(),
     })
 }
 

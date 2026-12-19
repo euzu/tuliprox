@@ -12,7 +12,7 @@
 //! and connection managers next door.
 
 use crate::{
-    active_user_manager::{ActiveUserManager, UserSession},
+    active_user_manager::{ActiveUserManager, PlaceholderCleanupGuard, UserSession},
     admission_strategy::GraceResolutionContext,
     connection_manager::ConnectionManager,
 };
@@ -185,8 +185,12 @@ pub async fn resolve_playback_request_admission_with_placeholder(
     terminate: bool,
     playback_id: Option<&str>,
     placeholder: Option<crate::CreateUserSessionParams<'_>>,
-) -> (crate::ConnectionAdmission, Option<crate::GraceMode>, PlaybackRequestClass, Option<(u64, crate::SessionIdentity)>)
-{
+) -> (
+    crate::ConnectionAdmission,
+    Option<crate::GraceMode>,
+    PlaybackRequestClass,
+    Option<(u64, crate::SessionIdentity, bool)>,
+) {
     let request_class =
         classify_playback_request(PlaybackRequestFacts { existing_session: user_session, prepare_only, terminate });
     let limits_enabled =
@@ -569,12 +573,31 @@ pub async fn resolve_admission_with_strategies_with_playback_id(
     resolve_admission_with_strategies_with_placeholder(adm, request, playback_id, None).await.0
 }
 
+/// Guards a placeholder until ownership passes on with
+/// [`PlaceholderCleanupGuard::disarm`]. The created bit in the
+/// placeholder info, decided under the write lock when the
+/// session was inserted, decides the arming: only the inserting
+/// call may end the placeholder, never an adopter.
+fn placeholder_cleanup_guard(
+    adm: &AdmissionCtx,
+    username: &str,
+    session_token: Option<&str>,
+    placeholder_info: Option<(u64, crate::SessionIdentity, bool)>,
+) -> PlaceholderCleanupGuard {
+    let mut guard =
+        PlaceholderCleanupGuard::new(Arc::clone(&adm.active_users), username, session_token.unwrap_or_default());
+    if let Some((version, identity, true)) = placeholder_info {
+        guard.arm(identity, version);
+    }
+    guard
+}
+
 pub async fn resolve_admission_with_strategies_with_placeholder(
     adm: &AdmissionCtx,
     request: AdmissionRequest<'_>,
     playback_id: Option<&str>,
     placeholder: Option<crate::CreateUserSessionParams<'_>>,
-) -> (AdmissionStrategyResolution, Option<(u64, crate::SessionIdentity)>) {
+) -> (AdmissionStrategyResolution, Option<(u64, crate::SessionIdentity, bool)>) {
     use shared::model::UserConnectionPermission;
 
     let username = request.username;
@@ -640,15 +663,20 @@ pub async fn resolve_admission_with_strategies_with_placeholder(
         // free.
         (get_admission_for_request(adm, &request).await, None)
     };
+    // The strategy walk below suspends before the placeholder info
+    // reaches the caller, so guard it until ownership passes on.
+    let mut cleanup_guard = placeholder_cleanup_guard(adm, username, request.session_token, placeholder_info);
 
     if admission.permission() != UserConnectionPermission::Exhausted {
         debug!("Admission became available while waiting on the admission gate for user {username}");
+        cleanup_guard.disarm();
         return (AdmissionStrategyResolution { admission, grace_mode: None, grace_context: None }, placeholder_info);
     }
 
     let strategies = get_effective_admission_strategies(adm);
     if strategies.is_empty() {
         debug!("No admission strategies configured, denying request for user {username}");
+        cleanup_guard.disarm();
         return (
             AdmissionStrategyResolution {
                 admission: crate::ConnectionAdmission::exhausted(
@@ -680,6 +708,7 @@ pub async fn resolve_admission_with_strategies_with_placeholder(
                 }
             }
         };
+    cleanup_guard.disarm();
     (resolution, placeholder_info)
 }
 

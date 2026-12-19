@@ -103,7 +103,7 @@ pub(in crate::api) fn get_epg_path_for_target_by_type(
     let epg_path = match output_type {
         TargetType::Xtream => xtream_get_epg_file_path_for_target(&xtream_get_storage_path(config, &target.name)?),
         TargetType::M3u => m3u_get_epg_file_path_for_target(&get_target_storage_path(config, &target.name)?),
-        TargetType::Strm | TargetType::HdHomeRun | TargetType::Plugin => return None,
+        TargetType::Strm | TargetType::HdHomeRun | TargetType::Plugin | TargetType::Subsonic => return None,
     };
     if utils::path_exists(&epg_path) {
         return Some(epg_path);

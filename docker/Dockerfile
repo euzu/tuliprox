@@ -4,12 +4,6 @@
 #
 # =================================================================
 
-# -----------------------------------------------------------------
-# Stage 0: Fetch static FFmpeg binaries
-# -----------------------------------------------------------------
-# We use a static build to ensure it works in the scratch image without libraries
-FROM mwader/static-ffmpeg:9.1@sha256:dd09509d8c2152bfa601c8c20e3dd166bde906d37951b9f7e8bbd922267f5ac9 AS ffmpeg-static
-
 # Workspace skeleton shared by the backend and frontend dependency builds.
 FROM rust:1.100.1-trixie@sha256:df62ac7989cb1de3fe91497ed50fdb5148534baafcb75bdabef0a5f7b965f7a2 AS workspace-skeleton
 
@@ -24,6 +18,7 @@ COPY frontend/Cargo.toml frontend/Trunk.toml ./frontend/
 COPY backend/app/Cargo.toml backend/app/build.rs ./backend/app/
 COPY backend/auth/Cargo.toml ./backend/auth/
 COPY backend/btree/Cargo.toml ./backend/btree/
+COPY backend/channels/Cargo.toml ./backend/channels/
 COPY backend/config-loader/Cargo.toml ./backend/config-loader/
 COPY backend/core/Cargo.toml ./backend/core/
 COPY backend/curation/Cargo.toml ./backend/curation/
@@ -50,7 +45,7 @@ RUN mkdir -p frontend/src backend/app/src/tools tools/tuliprox-testkit/src && \
     printf 'fn main() {}\n' > backend/app/src/tools/flags_builder.rs && \
     printf '\n' > tools/tuliprox-testkit/src/lib.rs && \
     printf 'fn main() {}\n' > tools/tuliprox-testkit/src/main.rs && \
-    for crate in auth btree config-loader core curation dvr hls iptv jobs library media-server metadata messaging mpegts parser plugins processing repository scripting session; do \
+    for crate in auth btree channels config-loader core curation dvr hls iptv jobs library media-server metadata messaging mpegts parser plugins processing repository scripting session; do \
       mkdir -p "backend/${crate}/src"; \
       printf '\n' > "backend/${crate}/src/lib.rs"; \
     done && \
@@ -111,9 +106,9 @@ WORKDIR /src/frontend
 RUN find src -type f -name '*.rs' -exec touch {} + && trunk build --release
 
 # -----------------------------------------------------------------
-# Stage 3: Build video resources with ffmpeg (from linuxserver used for build time only)
+# Stage 3: Build video resources with ffmpeg
 # -----------------------------------------------------------------
-FROM linuxserver/ffmpeg:version-9.0-cli@sha256:a7182d4fe498feea393622b43513cfaecb3fd073dcd3c7f38e9d74a10a4e8702 AS resource-build
+FROM docker.io/linuxserver/ffmpeg:version-9.0-cli@sha256:a7182d4fe498feea393622b43513cfaecb3fd073dcd3c7f38e9d74a10a4e8702 AS resource-build
 
 WORKDIR /src
 COPY resources ./resources
@@ -156,22 +151,7 @@ RUN set -eu; \
     done
 
 # -----------------------------------------------------------------
-# Stage 4: Prepare timezone data
-# -----------------------------------------------------------------
-FROM alpine:3.25.0@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc AS tz-prep
-
-ARG TZ=UTC
-ENV TZ=${TZ}
-
-RUN apk add --no-cache tzdata \
-  && mkdir -p /output/etc \
-  && mkdir -p /output/usr/share \
-  && cp -r /usr/share/zoneinfo /output/usr/share/zoneinfo \
-  && ln -sf /usr/share/zoneinfo/${TZ} /output/etc/localtime
-
-
-# -----------------------------------------------------------------
-# Stage 5: Build official plugins
+# Stage 4: Build official plugins
 # -----------------------------------------------------------------
 FROM rust:1.100.1-trixie@sha256:df62ac7989cb1de3fe91497ed50fdb5148534baafcb75bdabef0a5f7b965f7a2 AS plugin-build
 
@@ -231,22 +211,19 @@ ENTRYPOINT ["/usr/local/bin/entrypoint.sh"]
 CMD ["tail", "-f", "/dev/null"]
 
 # -----------------------------------------------------------------
-# Final Image #2: Production image based on scratch
+# Final Image #2: Production image (Ubuntu + hardware-capable FFmpeg)
 # -----------------------------------------------------------------
-FROM scratch AS scratch-final
+FROM docker.io/linuxserver/ffmpeg:version-9.0-cli@sha256:a7182d4fe498feea393622b43513cfaecb3fd073dcd3c7f38e9d74a10a4e8702 AS final
 
 ARG RUST_TARGET=x86_64-unknown-linux-musl
+ARG TZ=UTC
+ENV TZ=${TZ}
 
-# Copy timezone data and localtime from tz-prep
-COPY --from=tz-prep /output/usr/share/zoneinfo /usr/share/zoneinfo
-COPY --from=tz-prep /output/etc/localtime /etc/localtime
+RUN ln -sf "/usr/share/zoneinfo/${TZ}" /etc/localtime
 
-# Copy SSL certificates from a builder stage that has them
-COPY --from=rust-build /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/
-
-# Copy static ffmpeg/ffprobe binaries
-COPY --from=ffmpeg-static /ffmpeg /usr/local/bin/
-COPY --from=ffmpeg-static /ffprobe /usr/local/bin/
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends tini \
+    && rm -rf /var/lib/apt/lists/*
 
 # App
 WORKDIR /app
@@ -255,36 +232,6 @@ COPY --from=trunk-build /src/frontend/dist ./web
 COPY --from=resource-build /src/resources ./resources
 COPY --from=plugin-build /src/target/staged-plugins ./plugins
 
-ENTRYPOINT ["/app/tuliprox"]
-CMD ["-s", "-p", "/app/config"]
-
-# -----------------------------------------------------------------
-# Final Image #3: Production image based on Alpine
-# -----------------------------------------------------------------
-FROM alpine:3.25.0@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc AS alpine-final
-
-ARG RUST_TARGET=x86_64-unknown-linux-musl
-ARG TZ=UTC
-ENV TZ=${TZ}
-
-# Install dependencies including ffmpeg
-RUN apk add --no-cache bash curl ca-certificates tini ffmpeg
-
-# Copy timezone data and localtime from tz-prep
-COPY --from=tz-prep /output/usr/share/zoneinfo /usr/share/zoneinfo
-COPY --from=tz-prep /output/etc/localtime /etc/localtime
-
-# Copy SSL certificates `ca-certificates` from Alpine-based Stage (tz-prep ist Alpine)
-COPY --from=tz-prep /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/
-
-# Default timezone fallback
-RUN ln -sf /usr/share/zoneinfo/${TZ} /etc/localtime
-
-WORKDIR /app
-COPY --from=rust-build /src/target/${RUST_TARGET}/release/tuliprox ./tuliprox
-COPY --from=trunk-build /src/frontend/dist ./web
-COPY --from=resource-build /src/resources ./resources
-COPY --from=plugin-build /src/target/staged-plugins ./plugins
-
-ENTRYPOINT ["/sbin/tini", "--", "/app/tuliprox"]
+# tini reaps orphaned ffmpeg children, the app would otherwise run as PID 1
+ENTRYPOINT ["/usr/bin/tini", "--", "/app/tuliprox"]
 CMD ["-s", "-p", "/app/config"]
