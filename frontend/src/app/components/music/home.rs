@@ -13,6 +13,11 @@ use shared::model::{MusicHomeDto, MusicRadioStationDto};
 use std::{cell::RefCell, rc::Rc};
 use yew::{platform::spawn_local, prelude::*};
 
+/// Whether the home page can render: the home payload loaded, or
+/// the radio stations arrived on their own call. A failed or
+/// pending home call must not hide loaded stations.
+fn home_page_ready(home_loaded: bool, has_stations: bool) -> bool { home_loaded || has_stations }
+
 /// The music home page: the ranked shelves of one home call.
 /// Quick picks and forgotten favourites are song grids, listen
 /// again and recently added are album card scrollers, and the
@@ -86,7 +91,23 @@ pub fn HomePage(props: &HomePageProps) -> Html {
         Callback::from(move |()| retry.set(*retry + 1))
     };
 
-    let Some(home) = (*home).clone() else {
+    let stations_shelf: Html = if (*stations).is_empty() {
+        html! {}
+    } else {
+        html! {
+            <section class="tp__music-tab__shelf">
+                <ShelfHeading title={translate.t("LABEL.MUSIC_RADIO")} />
+                <div class="tp__music-tab__card-scroller">
+                    { for (*stations).iter().map(|station| html! {
+                        <StationCard station={station.clone()} />
+                    }) }
+                </div>
+            </section>
+        }
+    };
+
+    let loaded_home = (*home).clone();
+    if !home_page_ready(loaded_home.is_some(), !(*stations).is_empty()) {
         if *failed {
             return html! {
                 <NoContent
@@ -103,6 +124,13 @@ pub fn HomePage(props: &HomePageProps) -> Html {
             <div class="tp__music-tab__page">
                 <p class="tp__music-tab__loading-hint">{ translate.t("LABEL.MUSIC_LOADING") }</p>
                 <SkeletonRows count={8} />
+            </div>
+        };
+    }
+    let Some(home) = loaded_home else {
+        return html! {
+            <div class="tp__music-tab__page">
+                { stations_shelf }
             </div>
         };
     };
@@ -126,16 +154,7 @@ pub fn HomePage(props: &HomePageProps) -> Html {
 
     html! {
         <div class="tp__music-tab__page">
-            if !(*stations).is_empty() {
-                <section class="tp__music-tab__shelf">
-                    <ShelfHeading title={translate.t("LABEL.MUSIC_RADIO")} />
-                    <div class="tp__music-tab__card-scroller">
-                        { for (*stations).iter().map(|station| html! {
-                            <StationCard station={station.clone()} />
-                        }) }
-                    </div>
-                </section>
-            }
+            { stations_shelf }
             if !home_has_history(&home) {
                 <p class="tp__music-tab__hint">{ translate.t("LABEL.MUSIC_BROWSE_NO_HISTORY") }</p>
             }
@@ -221,5 +240,17 @@ pub fn HomePage(props: &HomePageProps) -> Html {
                 </section>
             }
         </div>
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn home_page_renders_stations_without_home_payload() {
+        assert!(home_page_ready(true, false), "a loaded home payload renders");
+        assert!(home_page_ready(false, true), "loaded stations render while home is pending or failed");
+        assert!(!home_page_ready(false, false), "nothing loaded keeps the loading or failed page");
     }
 }

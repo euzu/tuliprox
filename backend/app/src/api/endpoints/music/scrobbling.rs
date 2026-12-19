@@ -242,14 +242,16 @@ fn first_header_value(value: &str) -> Option<&str> {
     value.split(',').next().map(str::trim).filter(|segment| !segment.is_empty())
 }
 
-fn callback_url(state: &AppState, username: &str, headers: &HeaderMap) -> String {
-    let loaded = state.app_config.config.load();
-    let web_ui_path = loaded.web_ui.as_ref().and_then(|ui| ui.path.as_deref()).unwrap_or_default();
+/// The public origin of this server for one user: the configured
+/// server entry first, then the forwarded host and scheme, then
+/// the Host header, then the local listener. A configured entry
+/// keeps its reverse proxy subdirectory; callers that mount at
+/// the server root keep that behavior from the configured URLs
+/// they already built. No trailing slash.
+pub(crate) fn public_origin(state: &AppState, username: &str, headers: &HeaderMap) -> String {
     if let Some(base) = configured_public_base(state, username) {
-        let path = concat_path_leading_slash(web_ui_path, "/api/v1/subsonic/lastfm/callback");
-        return format!("{}{path}", base.trim_end_matches('/'));
+        return base.trim_end_matches('/').to_string();
     }
-    let path = concat_path_leading_slash(web_ui_path, "/api/v1/subsonic/lastfm/callback");
     let host = headers
         .get("x-forwarded-host")
         .and_then(|value| value.to_str().ok())
@@ -265,11 +267,17 @@ fn callback_url(state: &AppState, username: &str, headers: &HeaderMap) -> String
         } else {
             "http"
         };
-        format!("{scheme}://{host}{path}")
+        format!("{scheme}://{host}")
     } else {
-        let base = loaded.api.local_server_info().get_base_url();
-        format!("{}{path}", base.trim_end_matches('/'))
+        state.app_config.config.load().api.local_server_info().get_base_url().trim_end_matches('/').to_string()
     }
+}
+
+fn callback_url(state: &AppState, username: &str, headers: &HeaderMap) -> String {
+    let loaded = state.app_config.config.load();
+    let web_ui_path = loaded.web_ui.as_ref().and_then(|ui| ui.path.as_deref()).unwrap_or_default();
+    let path = concat_path_leading_slash(web_ui_path, "/api/v1/subsonic/lastfm/callback");
+    format!("{}{path}", public_origin(state, username, headers))
 }
 
 #[derive(Debug)]
@@ -1146,6 +1154,17 @@ mod tests {
             super::callback_url(&state, "alice", &headers),
             "https://music.example/api/v1/subsonic/lastfm/callback"
         );
+    }
+
+    #[tokio::test]
+    async fn public_origin_falls_back_to_the_local_listener_without_headers() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let state = test_state(dir.path(), "https://api.listenbrainz.org", false);
+        let headers = HeaderMap::new();
+        let origin = super::public_origin(&state, "alice", &headers);
+        let expected = state.app_config.config.load().api.local_server_info().get_base_url();
+        assert_eq!(origin, expected.trim_end_matches('/'));
+        assert!(!origin.is_empty() && origin != "http://", "origin must name the local listener: {origin}");
     }
 
     #[tokio::test]

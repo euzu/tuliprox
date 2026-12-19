@@ -316,6 +316,16 @@ fn is_inferred_album_artist(metadata: &MusicMetadata, derived: Option<&DerivedMu
     if metadata.source == MetadataSource::FilenameParsed || artist.eq_ignore_ascii_case(UNKNOWN_ARTIST) {
         return true;
     }
+    // A folder resolution replaced an untagged artist on a
+    // rule-(c) path, where the path itself derives no artist:
+    // the stored artist then comes from the folder decision,
+    // and the untagged album artist copied from it is inferred
+    // even when another tag marks the file embedded-sourced.
+    if !metadata.artist_tagged
+        && derived.is_some_and(|derived| derived.artist.trim().eq_ignore_ascii_case(UNKNOWN_ARTIST))
+    {
+        return true;
+    }
     // A file with any tag stores EmbeddedTags even when the artist
     // names came from the path. The derived names tell those apart
     // from explicit tags: the stored artist and album artist both
@@ -418,29 +428,35 @@ pub fn apply_override_to_metadata_with_derived(
     }
 }
 
-/// One catalog entry with its override applied, or an unchanged
-/// clone when the entry is not music or carries no override.
+/// One catalog entry with its override applied, borrowing the
+/// entry unchanged when it is not music or carries no override.
 #[must_use]
-pub fn apply_override_to_entry(
-    entry: &MetadataCacheEntry,
+pub fn apply_override_to_entry<'a>(
+    entry: &'a MetadataCacheEntry,
     override_: Option<&TrackMetadataOverride>,
-) -> MetadataCacheEntry {
+) -> std::borrow::Cow<'a, MetadataCacheEntry> {
     apply_override_to_entry_with_derived(entry, override_, None)
 }
 
 /// Like [`apply_override_to_entry`], with the path-derived names of
 /// the file when the caller can compute them.
 #[must_use]
-pub fn apply_override_to_entry_with_derived(
-    entry: &MetadataCacheEntry,
+pub fn apply_override_to_entry_with_derived<'a>(
+    entry: &'a MetadataCacheEntry,
     override_: Option<&TrackMetadataOverride>,
     derived: Option<&DerivedMusicNames>,
-) -> MetadataCacheEntry {
+) -> std::borrow::Cow<'a, MetadataCacheEntry> {
+    let Some(override_) = override_ else {
+        return std::borrow::Cow::Borrowed(entry);
+    };
+    if !matches!(entry.metadata, MediaMetadata::Music(_)) {
+        return std::borrow::Cow::Borrowed(entry);
+    }
     let mut resolved = entry.clone();
-    if let (Some(override_), MediaMetadata::Music(metadata)) = (override_, &mut resolved.metadata) {
+    if let MediaMetadata::Music(metadata) = &mut resolved.metadata {
         apply_override_to_metadata_with_derived(metadata, override_, derived);
     }
-    resolved
+    std::borrow::Cow::Owned(resolved)
 }
 
 /// Effective values of one track with the layer each field came
@@ -729,7 +745,7 @@ impl MusicOverrideStore {
         let mut removed = 0_usize;
         while let Some(entry) = dir.next_entry().await? {
             let path = entry.path();
-            if !path.is_file() {
+            if !entry.file_type().await.is_ok_and(|kind| kind.is_file()) {
                 continue;
             }
             let Some(file_name) = path.file_name().and_then(|name| name.to_str()) else { continue };
@@ -756,6 +772,11 @@ impl MusicOverrideStore {
     ) -> std::io::Result<()> {
         let _guard = self.mutation_lock.lock().await;
         let mut map = self.load_unlocked().await?;
+        // Files a live entry already references stay even when
+        // this commit fails; only files written solely for this
+        // attempt retire with it.
+        let previously_referenced: HashSet<String> =
+            map.values().filter_map(|entry| entry.cover_file.clone()).collect();
         tokio::fs::create_dir_all(self.covers_dir()).await?;
         let mut written: HashSet<&str> = HashSet::new();
         for (_, file_name) in assignments {
@@ -770,7 +791,14 @@ impl MusicOverrideStore {
             entry.missing_since_ms = None;
             map.insert(file_path.clone(), entry);
         }
-        self.save_unlocked(&map).await?;
+        if let Err(err) = self.save_unlocked(&map).await {
+            for file_name in written {
+                if !previously_referenced.contains(file_name) {
+                    let _ = tokio::fs::remove_file(self.cover_path(file_name)).await;
+                }
+            }
+            return Err(err);
+        }
         Ok(())
     }
 
@@ -827,6 +855,26 @@ impl MusicOverrideStore {
     /// a removed scan directory) never stamps or prunes it.
     /// Returns the pruned count.
     pub async fn prune_orphans(&self, live_paths: &HashSet<String>, now_ms: i64) -> std::io::Result<usize> {
+        // Probe file existence before taking the mutation lock:
+        // a slow or network filesystem must not stall metadata
+        // writes behind one blocking stat per override. A probe
+        // races a file that appears or vanishes in between; the
+        // next rebuild rechecks, and a stamp set from a stale
+        // probe clears when the file shows as live or existing.
+        let probe_map = self.load_unlocked().await?;
+        let mut probed: std::collections::HashMap<String, bool> = std::collections::HashMap::new();
+        for path in probe_map.keys() {
+            if live_paths.contains(path) {
+                continue;
+            }
+            // A lookup error (for example a directory without
+            // search permission) proves nothing about the file:
+            // keep the override and its stamp untouched. Only a
+            // confirmed missing file starts or advances retention.
+            if let Ok(exists) = tokio::fs::try_exists(Path::new(path)).await {
+                probed.insert(path.clone(), exists);
+            }
+        }
         let _guard = self.mutation_lock.lock().await;
         let mut map = self.load_unlocked().await?;
         let mut changed = false;
@@ -840,19 +888,15 @@ impl MusicOverrideStore {
                 }
                 continue;
             }
-            // A lookup error (for example a directory without
-            // search permission) proves nothing about the file:
-            // keep the override and its stamp untouched. Only a
-            // confirmed missing file starts or advances retention.
-            match Path::new(&path).try_exists() {
-                Ok(true) => {
+            match probed.get(&path) {
+                Some(true) => {
                     if entry.missing_since_ms.take().is_some() {
                         changed = true;
                     }
                     continue;
                 }
-                Err(_) => continue,
-                Ok(false) => {}
+                Some(false) => {}
+                None => continue,
             }
             match entry.missing_since_ms {
                 None => {
@@ -1758,5 +1802,71 @@ mod tests {
             music_override_cover_path(dir.path(), "../evil.png"),
             dir.path().join("music_covers").join("evil.png")
         );
+    }
+
+    #[test]
+    fn folder_resolved_artist_override_also_moves_the_untagged_album_artist() {
+        // The folder resolution set both credits without tags and
+        // another tag (the title) marks the source embedded, so
+        // the stored artist matches no path-derived artist.
+        let mut metadata = stored();
+        metadata.title = "Song".to_string();
+        metadata.artist = "Dario Moreno".to_string();
+        metadata.artists = vec!["Dario Moreno".to_string()];
+        metadata.album_artist = Some("Dario Moreno".to_string());
+        metadata.album_artists = vec!["Dario Moreno".to_string()];
+        metadata.artist_tagged = false;
+        metadata.album_artist_tagged = false;
+        metadata.mb_artist_id = None;
+        metadata.mb_album_artist_id = None;
+        metadata.source = MetadataSource::EmbeddedTags;
+        let derived = DerivedMusicNames {
+            artist: UNKNOWN_ARTIST.to_string(),
+            album_artist: None,
+            album: "DarioMoreno".to_string(),
+            title: "Song".to_string(),
+            track: None,
+            disc: None,
+            year: None,
+        };
+        let override_ = TrackMetadataOverride { artist: Some("X".to_string()), ..Default::default() };
+        apply_override_to_metadata_with_derived(&mut metadata, &override_, Some(&derived));
+        assert_eq!(metadata.artist, "X");
+        assert_eq!(metadata.album_artist.as_deref(), Some("X"));
+        assert_eq!(metadata.album_artists, vec!["X".to_string()]);
+    }
+
+    #[test]
+    fn apply_override_to_entry_borrows_without_an_override() {
+        let entry = MetadataCacheEntry {
+            uuid: "uuid-1".to_string(),
+            file_path: "/music/a.mp3".to_string(),
+            file_size: 1,
+            file_modified: 1,
+            metadata: MediaMetadata::Music(stored()),
+            thumbnail_hash: None,
+            thumbnail_mtime: None,
+        };
+        let resolved = apply_override_to_entry(&entry, None);
+        assert!(matches!(resolved, std::borrow::Cow::Borrowed(_)), "no override means no clone");
+        let override_ = TrackMetadataOverride { artist: Some("New".to_string()), ..Default::default() };
+        let resolved = apply_override_to_entry(&entry, Some(&override_));
+        assert!(matches!(resolved, std::borrow::Cow::Owned(_)), "an override clones to apply");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn set_cover_files_removes_new_files_when_the_commit_fails() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().expect("temp dir");
+        let store = MusicOverrideStore::new(dir.path().to_path_buf(), Arc::new(Mutex::new(())));
+        tokio::fs::create_dir_all(store.covers_dir()).await.expect("covers dir");
+        let root = dir.path().to_path_buf();
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o555)).expect("read-only root");
+        let result =
+            store.set_cover_files(&[("/music/a.mp3".to_string(), "new.jpg".to_string())], b"jpg-bytes", 1000).await;
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o755)).expect("restore root");
+        assert!(result.is_err(), "the commit must fail on a read-only store dir");
+        assert!(!store.cover_path("new.jpg").exists(), "the uncommitted cover file is removed");
     }
 }

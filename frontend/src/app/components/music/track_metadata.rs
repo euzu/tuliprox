@@ -866,12 +866,25 @@ pub fn BulkMetadataDialog(props: &BulkMetadataDialogProps) -> Html {
                     .filter(|part| !part.is_empty())
                     .collect::<Vec<String>>()
             });
+            // A field edited down to empty clears its override instead
+            // of staying untouched: edited-to-empty must not read as
+            // "leave the stored value alone".
+            let mut clear_fields: Vec<String> = Vec::new();
+            for name in ["artist", "album_artist", "album"] {
+                if was_edited(name) && text(name).trim().is_empty() {
+                    clear_fields.push(name.to_string());
+                }
+            }
+            if was_edited("year") && matches!(parse_number_field(&text("year")), Ok(None)) {
+                clear_fields.push("year".to_string());
+            }
             let edits = BulkMetadataEdits {
                 artist: edited_text("artist"),
                 album_artist: edited_text("album_artist"),
                 album: edited_text("album"),
                 genres,
                 year,
+                clear_fields,
                 renumber_by_filename: renumber_now,
             };
             let request = build_bulk_request(&selected, &edits);

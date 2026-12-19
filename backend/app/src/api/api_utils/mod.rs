@@ -363,7 +363,8 @@ pub(crate) use self::{
     },
     provider_urls::{lookup_account_m3u_stream_url, select_provider_stream_url},
     radio_stream::{
-        radio_head_response, radio_station_id_for, radio_stream_response_guarded, serve_visible_radio_station,
+        radio_head_response, radio_station_id_for, radio_station_request_valid, radio_stream_response_guarded,
+        serve_visible_radio_station,
     },
     recording_vod::{
         recording_vod_applies, recording_vod_documents, recording_vod_info, serve_recording_vod,

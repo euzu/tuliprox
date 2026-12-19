@@ -742,16 +742,7 @@ async fn download_catalog_playlist(
             resolve_metadata_storage_path(config.metadata_update.as_ref(), &config.storage_dir).join("deezer");
         let deezer_enabled = config.metadata_update.as_ref().is_some_and(|update| update.deezer.enabled);
         let decisions = load_folder_decisions(&deezer_dir, deezer_enabled).await;
-        let dirs: Vec<MusicScanDir> = roots
-            .iter()
-            .map(|root| MusicScanDir {
-                path: root.path.to_string_lossy().into_owned(),
-                name: String::new(),
-                content_type: LibraryContentType::Music,
-                recursive: root.recursive,
-                name_pattern: root.name_pattern.clone(),
-            })
-            .collect();
+        let dirs = overlay_scan_dirs(library_config);
         let tuples: Vec<(PathBuf, bool, String)> =
             dirs.iter().map(|dir| (PathBuf::from(&dir.path), dir.recursive, dir.name_pattern.clone())).collect();
         (decisions, dirs, tuples)
@@ -965,6 +956,26 @@ fn root_reaches_path(root: &DirectoryRoot, path: &Path) -> bool { root_covers_pa
 /// The root content type gates the input kind like the music index:
 /// `music_library` reads Music and Auto roots only, the video input
 /// never reads Music-only or Recording roots.
+/// Scan roots for the folder and override overlay of one music
+/// catalog download. Overlay identity follows the scan roots,
+/// not the input selection: the scan and the index derive names
+/// and folder keys below the longest covering enabled root, so
+/// a narrower input must resolve the same way.
+fn overlay_scan_dirs(library_config: &LibraryConfig) -> Vec<MusicScanDir> {
+    library_config
+        .scan_directories
+        .iter()
+        .filter(|dir| dir.enabled && matches!(dir.content_type, LibraryContentType::Music | LibraryContentType::Auto))
+        .map(|dir| MusicScanDir {
+            path: dir.path.clone(),
+            name: String::new(),
+            content_type: LibraryContentType::Music,
+            recursive: dir.recursive,
+            name_pattern: dir.name_pattern.clone(),
+        })
+        .collect()
+}
+
 fn directory_roots(library_config: &LibraryConfig, input: &ConfigInput) -> Vec<DirectoryRoot> {
     let selected = &input.directories;
     let music_input = input.input_type == InputType::MusicLibrary;
@@ -1923,6 +1934,52 @@ mod tests {
     }
 
     #[test]
+    fn overlay_scan_dirs_include_every_enabled_music_root_not_only_the_input_selection() {
+        use super::overlay_scan_dirs;
+        use shared::model::LibraryContentType;
+        let mut config = enabled_library_config();
+        config.scan_directories = vec![
+            tuliprox_core::model::LibraryScanDirectory {
+                enabled: true,
+                path: "/music".to_string(),
+                name: "music".to_string(),
+                content_type: LibraryContentType::Music,
+                recursive: true,
+                ..Default::default()
+            },
+            tuliprox_core::model::LibraryScanDirectory {
+                enabled: true,
+                path: "/music/pat".to_string(),
+                name: "pat".to_string(),
+                content_type: LibraryContentType::Auto,
+                recursive: true,
+                name_pattern: "{artist}/{album}/{title}".to_string(),
+                ..Default::default()
+            },
+            tuliprox_core::model::LibraryScanDirectory {
+                enabled: true,
+                path: "/movies".to_string(),
+                name: "movies".to_string(),
+                content_type: LibraryContentType::Movie,
+                recursive: true,
+                ..Default::default()
+            },
+            tuliprox_core::model::LibraryScanDirectory {
+                enabled: false,
+                path: "/off".to_string(),
+                name: "off".to_string(),
+                content_type: LibraryContentType::Music,
+                recursive: true,
+                ..Default::default()
+            },
+        ];
+        let dirs = overlay_scan_dirs(&config);
+        let paths: Vec<&str> = dirs.iter().map(|dir| dir.path.as_str()).collect();
+        assert_eq!(paths, vec!["/music", "/music/pat"]);
+        assert_eq!(dirs[1].name_pattern, "{artist}/{album}/{title}");
+    }
+
+    #[test]
     fn resolved_folder_decision_refines_group_and_album_of_the_music_item() {
         use shared::model::LibraryContentType;
         use std::collections::BTreeMap;
@@ -1961,7 +2018,8 @@ mod tests {
             recursive: true,
             name_pattern: String::new(),
         }];
-        let resolved = apply_folder_resolutions(&[entry], &dirs, &folders);
+        let entries = vec![entry];
+        let resolved = apply_folder_resolutions(&entries, &dirs, &folders);
         let item =
             build_music_playlist_item(&resolved[0], &Arc::from("music"), "Music", "/api/v1").expect("music item");
         assert_eq!(item.header.group.as_ref(), "Dario Moreno");

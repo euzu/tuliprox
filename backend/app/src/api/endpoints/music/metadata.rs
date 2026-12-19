@@ -527,7 +527,12 @@ async fn put_track_cover(
             state.spawn_music_index_rebuild();
             Json(MusicBulkMetadataResultDto { updated }).into_response()
         }
-        Err(response) => response,
+        Err(response) => {
+            // Cover files written before a failed commit stay
+            // unreferenced; the rebuild sweep retires them.
+            state.spawn_music_index_rebuild();
+            response
+        }
     }
 }
 
@@ -564,7 +569,10 @@ async fn put_bulk_cover(
             state.spawn_music_index_rebuild();
             Json(MusicBulkMetadataResultDto { updated }).into_response()
         }
-        Err(response) => response,
+        Err(response) => {
+            state.spawn_music_index_rebuild();
+            response
+        }
     }
 }
 

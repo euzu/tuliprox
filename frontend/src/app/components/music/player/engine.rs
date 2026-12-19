@@ -580,6 +580,24 @@ fn tick_wanted(playing: bool, pending_play: bool, position_preview: bool) -> boo
     playing || pending_play || position_preview
 }
 
+/// Whether the periodic position save is due. Live playback never
+/// qualifies: the tick reads the radio stream position, which must
+/// not overwrite the queue track resume position.
+fn periodic_position_due(
+    playing: bool,
+    position_preview: bool,
+    live: bool,
+    has_current: bool,
+    position_secs: f64,
+    last_save_secs: f64,
+) -> bool {
+    playing
+        && !position_preview
+        && !live
+        && has_current
+        && position_secs - last_save_secs >= POSITION_SAVE_INTERVAL_SECS
+}
+
 /// The deferred read state of one engine state, for the refresh
 /// decision after the ops sender drains.
 fn deferred_read(state: &EngineState) -> Option<DeferredQueueRead> {
@@ -1309,7 +1327,6 @@ impl MusicPlayerEngine {
         }));
         let engine = Self { state: state.clone(), service: service.clone() };
         engine.attach_audio_events();
-        engine.start_tick_interval();
         engine.start_poll_interval();
         engine.register_media_session_handlers();
         engine
@@ -1565,8 +1582,25 @@ impl MusicPlayerEngine {
     /// still the latest play intent.
     pub fn play_source(&self, source: MusicQueueSourceDto) {
         let intent = self.begin_play_intent();
-        self.state.borrow_mut().queue.push_edit(PendingEdit::PlaySource { source, intent });
+        {
+            let mut state = self.state.borrow_mut();
+            Self::leave_live_for_queue_edit_locked(&mut state);
+            state.queue.push_edit(PendingEdit::PlaySource { source, intent });
+        }
         self.kick_ops();
+    }
+
+    /// Leaves live mode for a queue edit that syncs immediately.
+    /// Queue sync stays off while a station plays, so a source edit
+    /// made then would strand in the pending edits and land late;
+    /// the edit takes ownership and the station stops.
+    fn leave_live_for_queue_edit_locked(state: &mut EngineState) {
+        if state.live.is_live() {
+            state.live.leave();
+            state.playing = false;
+            state.pending_play = false;
+            Self::stop_current_audio_locked(state);
+        }
     }
 
     /// Appends one server-side source at the queue end. The
@@ -1579,6 +1613,7 @@ impl MusicPlayerEngine {
             if state.queue.total() >= MAX_QUEUE_ENTRIES {
                 false
             } else {
+                Self::leave_live_for_queue_edit_locked(&mut state);
                 state.queue.push_edit(PendingEdit::AppendSource { source });
                 true
             }
@@ -1641,7 +1676,7 @@ impl MusicPlayerEngine {
     /// burst of seeks writes only the newest position. Deadlines
     /// run on the monotonic clock the browser timers use.
     fn schedule_position_save(&self) {
-        if self.is_disposed() || self.read_only() {
+        if self.is_disposed() || self.read_only() || !self.state.borrow().live.allows_scrobble() {
             return;
         }
         let save = {
@@ -3193,6 +3228,14 @@ impl MusicPlayerEngine {
     fn enter_live_station_locked(state: &mut EngineState, station: &MusicRadioStationDto) {
         state.generation += 1;
         state.source_generation = state.generation;
+        // Starting a station is a fresh selection: retire queued
+        // source edits and older play intents so a source play
+        // queued before the station cannot autoplay over it.
+        state.play_intents.begin();
+        state.queue.retire_source_edits();
+        state
+            .ops_pending
+            .retain(|edit| !matches!(edit, PendingEdit::PlaySource { .. } | PendingEdit::AppendSource { .. }));
         state.live.enter(LiveStation::from(station));
         state.remint_used = false;
         state.position_secs = 0.0;
@@ -3492,23 +3535,29 @@ impl MusicPlayerEngine {
             let _ = Self::clear_position_preview_locked(&mut state);
             Self::begin_live_replay_locked(&mut state)
         };
-        if let Some((station_id, generation)) = replay {
+        if let Some((station_id, generation, stop_generation)) = replay {
             let service = self.service.clone();
             let engine = self.clone();
             spawn_local(async move {
                 let stations = if let Ok(Some(stations)) = service.get_radio().await {
                     stations
                 } else {
-                    engine.stop_live_after_failed_remint(&station_id, generation);
+                    engine.stop_live_after_failed_remint(&station_id, generation, stop_generation);
                     return;
                 };
                 let Some(station) = stations.into_iter().find(|station| station.id == station_id) else {
-                    engine.stop_live_after_failed_remint(&station_id, generation);
+                    engine.stop_live_after_failed_remint(&station_id, generation, stop_generation);
                     return;
                 };
                 {
                     let mut state = engine.state.borrow_mut();
-                    if !Self::apply_live_replay_locked(&mut state, &station_id, generation, &station.stream_url) {
+                    if !Self::apply_live_replay_locked(
+                        &mut state,
+                        &station_id,
+                        generation,
+                        &station.stream_url,
+                        stop_generation,
+                    ) {
                         return;
                     }
                     if let Some(audio) = state.current_audio.clone() {
@@ -4101,7 +4150,7 @@ impl MusicPlayerEngine {
         }
         let (newly_qualifying, emit_position) = {
             let mut state = self.state.borrow_mut();
-            if Self::source_is_current(&state) {
+            if Self::source_is_current(&state) && !state.live.is_live() {
                 if let Some(audio) = state.current_audio.clone() {
                     let position =
                         tick_reading_position(audio.current_time(), state.transcode_offset_secs, state.pending_seek);
@@ -4148,10 +4197,14 @@ impl MusicPlayerEngine {
         }
         let periodic_due = {
             let state = self.state.borrow();
-            state.playing
-                && !state.position_preview
-                && state.queue.current_track().is_some()
-                && state.position_secs - state.last_position_save_secs >= POSITION_SAVE_INTERVAL_SECS
+            periodic_position_due(
+                state.playing,
+                state.position_preview,
+                state.live.is_live(),
+                state.queue.current_track().is_some(),
+                state.position_secs,
+                state.last_position_save_secs,
+            )
         };
         if periodic_due {
             let position = self.state.borrow().position_secs;
@@ -4474,7 +4527,7 @@ impl MusicPlayerEngine {
         });
     }
 
-    fn begin_live_remint_locked(state: &mut EngineState) -> Option<(String, u64, bool)> {
+    fn begin_live_remint_locked(state: &mut EngineState) -> Option<(String, u64, bool, u64)> {
         if state.remint_used {
             return None;
         }
@@ -4483,7 +4536,7 @@ impl MusicPlayerEngine {
         state.generation += 1;
         state.source_generation = 0;
         state.pending_play = state.playing;
-        Some((station.id, state.generation, state.playing))
+        Some((station.id, state.generation, state.playing, state.stop_generation))
     }
 
     fn apply_live_remint_locked(
@@ -4492,13 +4545,20 @@ impl MusicPlayerEngine {
         generation: u64,
         stream_url: &str,
         was_playing: bool,
+        stop_generation: u64,
     ) -> bool {
         if state.generation != generation || state.live.station().is_none_or(|now| now.id != station_id) {
             return false;
         }
+        // A Pause pressed while the remint ran bumps the stop
+        // generation. Staying paused rejects the completion; a
+        // later resume (playing again) adopts the fresh stream.
+        if state.stop_generation != stop_generation && !state.playing {
+            return false;
+        }
         state.current_stream_url = Some(stream_url.to_string());
         state.source_generation = generation;
-        state.pending_play = was_playing;
+        state.pending_play = if state.stop_generation == stop_generation { was_playing } else { state.playing };
         true
     }
 
@@ -4506,7 +4566,7 @@ impl MusicPlayerEngine {
     /// explicit Play press. The station stays loaded while the
     /// fetch runs; a spent remint budget no longer applies
     /// because the press is a new user intent.
-    fn begin_live_replay_locked(state: &mut EngineState) -> Option<(String, u64)> {
+    fn begin_live_replay_locked(state: &mut EngineState) -> Option<(String, u64, u64)> {
         if state.current_stream_url.is_some() {
             return None;
         }
@@ -4515,15 +4575,24 @@ impl MusicPlayerEngine {
         state.generation += 1;
         state.source_generation = 0;
         state.pending_play = true;
-        Some((station.id, state.generation))
+        Some((station.id, state.generation, state.stop_generation))
     }
 
     /// Installs the freshly fetched station stream of a replay
     /// started by [`Self::begin_live_replay_locked`]. A stale
     /// generation or a station that left in the meantime
     /// applies nothing.
-    fn apply_live_replay_locked(state: &mut EngineState, station_id: &str, generation: u64, stream_url: &str) -> bool {
-        if state.generation != generation || state.live.station().is_none_or(|now| now.id != station_id) {
+    fn apply_live_replay_locked(
+        state: &mut EngineState,
+        station_id: &str,
+        generation: u64,
+        stream_url: &str,
+        stop_generation: u64,
+    ) -> bool {
+        if state.generation != generation
+            || state.live.station().is_none_or(|now| now.id != station_id)
+            || state.stop_generation != stop_generation
+        {
             return false;
         }
         state.current_stream_url = Some(stream_url.to_string());
@@ -4546,10 +4615,13 @@ impl MusicPlayerEngine {
         Self::stop_current_audio_locked(state);
     }
 
-    fn stop_live_after_failed_remint(&self, station_id: &str, generation: u64) {
+    fn stop_live_after_failed_remint(&self, station_id: &str, generation: u64, stop_generation: u64) {
         {
             let mut state = self.state.borrow_mut();
-            if state.generation != generation || state.live.station().is_none_or(|now| now.id != station_id) {
+            if state.generation != generation
+                || state.live.station().is_none_or(|now| now.id != station_id)
+                || state.stop_generation != stop_generation
+            {
                 return;
             }
             Self::exhaust_live_error_locked(&mut state);
@@ -4567,7 +4639,7 @@ impl MusicPlayerEngine {
     /// showing a dead stream as playing.
     fn on_live_error(&self, fired: &HtmlAudioElement) {
         enum LiveErrorStart {
-            Remint(String, u64, bool),
+            Remint(String, u64, bool, u64),
             Stop,
             Ignore,
         }
@@ -4578,8 +4650,8 @@ impl MusicPlayerEngine {
                     LiveRemintDecision::Ignore => LiveErrorStart::Ignore,
                     LiveRemintDecision::Stop => LiveErrorStart::Stop,
                     LiveRemintDecision::Remint => match Self::begin_live_remint_locked(&mut state) {
-                        Some((station_id, generation, was_playing)) => {
-                            LiveErrorStart::Remint(station_id, generation, was_playing)
+                        Some((station_id, generation, was_playing, stop_generation)) => {
+                            LiveErrorStart::Remint(station_id, generation, was_playing, stop_generation)
                         }
                         None => LiveErrorStart::Ignore,
                     },
@@ -4588,7 +4660,7 @@ impl MusicPlayerEngine {
                 LiveErrorStart::Ignore
             }
         };
-        let (station_id, generation, was_playing) = match start {
+        let (station_id, generation, was_playing, stop_generation) = match start {
             LiveErrorStart::Ignore => return,
             LiveErrorStart::Stop => {
                 let stopped = {
@@ -4608,7 +4680,9 @@ impl MusicPlayerEngine {
                 }
                 return;
             }
-            LiveErrorStart::Remint(station_id, generation, was_playing) => (station_id, generation, was_playing),
+            LiveErrorStart::Remint(station_id, generation, was_playing, stop_generation) => {
+                (station_id, generation, was_playing, stop_generation)
+            }
         };
         let service = self.service.clone();
         let engine = self.clone();
@@ -4616,11 +4690,11 @@ impl MusicPlayerEngine {
             let stations = if let Ok(Some(stations)) = service.get_radio().await {
                 stations
             } else {
-                engine.stop_live_after_failed_remint(&station_id, generation);
+                engine.stop_live_after_failed_remint(&station_id, generation, stop_generation);
                 return;
             };
             let Some(station) = stations.into_iter().find(|station| station.id == station_id) else {
-                engine.stop_live_after_failed_remint(&station_id, generation);
+                engine.stop_live_after_failed_remint(&station_id, generation, stop_generation);
                 return;
             };
             {
@@ -4631,6 +4705,7 @@ impl MusicPlayerEngine {
                     generation,
                     &station.stream_url,
                     was_playing,
+                    stop_generation,
                 ) {
                     return;
                 }
@@ -5305,7 +5380,7 @@ mod tests {
         MusicPlayerEngine::exhaust_live_error_locked(&mut state);
         assert!(state.live.is_live());
         assert_eq!(state.current_stream_url, None);
-        let (station_id, generation) =
+        let (station_id, generation, stop_generation) =
             MusicPlayerEngine::begin_live_replay_locked(&mut state).expect("exhausted station replays on play");
         assert_eq!(station_id, "radio::jazz");
         assert!(
@@ -5313,7 +5388,8 @@ mod tests {
                 &mut state,
                 &station_id,
                 generation - 1,
-                "/api/v1/music/radio/radio%3A%3Ajazz?s=a&token=2"
+                "/api/v1/music/radio/radio%3A%3Ajazz?s=a&token=2",
+                stop_generation
             ),
             "a stale replay generation applies nothing"
         );
@@ -5321,7 +5397,8 @@ mod tests {
             &mut state,
             &station_id,
             generation,
-            "/api/v1/music/radio/radio%3A%3Ajazz?s=a&token=2"
+            "/api/v1/music/radio/radio%3A%3Ajazz?s=a&token=2",
+            stop_generation
         ));
         assert!(state.playing);
         assert_eq!(state.current_stream_url.as_deref(), Some("/api/v1/music/radio/radio%3A%3Ajazz?s=a&token=2"));
@@ -5461,7 +5538,7 @@ mod tests {
         assert_eq!(state.source_generation, 1);
         assert!(MusicPlayerEngine::source_is_current(&state));
 
-        let (id, remint_gen, was_playing) =
+        let (id, remint_gen, was_playing, stop_generation) =
             MusicPlayerEngine::begin_live_remint_locked(&mut state).expect("remint allowed once");
         assert_eq!((id.as_str(), remint_gen, was_playing), ("radio::jazz", 2, true));
         assert_eq!(state.source_generation, 0);
@@ -5473,6 +5550,7 @@ mod tests {
             remint_gen,
             "/api/v1/music/radio/radio%3A%3Ajazz?s=a&token=2",
             was_playing,
+            stop_generation,
         ));
         assert_eq!(state.source_generation, 2);
         assert!(MusicPlayerEngine::source_is_current(&state));
@@ -6151,5 +6229,106 @@ mod tests {
             RefreshAfterOps::None,
             "a busy sender keeps the deferred scroll pending"
         );
+    }
+
+    fn jazz_station() -> MusicRadioStationDto {
+        MusicRadioStationDto {
+            id: "radio::jazz".to_string(),
+            name: "Jazz".to_string(),
+            logo: None,
+            now_playing: None,
+            stream_url: "/api/v1/music/radio/radio%3A%3Ajazz?s=a&token=1".to_string(),
+        }
+    }
+
+    #[test]
+    fn live_replay_completion_after_pause_does_not_restart_playback() {
+        let mut state = test_state();
+        MusicPlayerEngine::enter_live_station_locked(&mut state, &jazz_station());
+        MusicPlayerEngine::exhaust_live_error_locked(&mut state);
+        let (station_id, generation, stop_generation) =
+            MusicPlayerEngine::begin_live_replay_locked(&mut state).expect("exhausted station replays on play");
+        assert!(MusicPlayerEngine::pause_live_locked(&mut state));
+        assert!(
+            !MusicPlayerEngine::apply_live_replay_locked(
+                &mut state,
+                &station_id,
+                generation,
+                "/api/v1/music/radio/radio%3A%3Ajazz?s=a&token=2",
+                stop_generation
+            ),
+            "a replay that finishes after Pause applies nothing"
+        );
+        assert!(!state.playing);
+        assert!(!state.pending_play);
+        assert_eq!(state.current_stream_url, None);
+    }
+
+    #[test]
+    fn live_remint_completion_after_pause_stays_paused() {
+        let mut state = test_state();
+        MusicPlayerEngine::enter_live_station_locked(&mut state, &jazz_station());
+        let (station_id, generation, was_playing, stop_generation) =
+            MusicPlayerEngine::begin_live_remint_locked(&mut state).expect("remint allowed once");
+        assert!(was_playing);
+        assert!(MusicPlayerEngine::pause_live_locked(&mut state));
+        let applied = MusicPlayerEngine::apply_live_remint_locked(
+            &mut state,
+            &station_id,
+            generation,
+            "/api/v1/music/radio/radio%3A%3Ajazz?s=a&token=2",
+            was_playing,
+            stop_generation,
+        );
+        assert!(!applied, "a remint that finishes after Pause installs no stream");
+        assert!(!state.playing);
+        assert!(!state.pending_play, "the paused station stays paused");
+    }
+
+    #[test]
+    fn live_remint_completion_after_pause_and_resume_adopts_the_stream() {
+        let mut state = test_state();
+        MusicPlayerEngine::enter_live_station_locked(&mut state, &jazz_station());
+        let (station_id, generation, was_playing, stop_generation) =
+            MusicPlayerEngine::begin_live_remint_locked(&mut state).expect("remint allowed once");
+        assert!(MusicPlayerEngine::pause_live_locked(&mut state));
+        assert!(MusicPlayerEngine::resume_live_locked(&mut state).is_some(), "resume restarts the loaded station");
+        assert!(MusicPlayerEngine::apply_live_remint_locked(
+            &mut state,
+            &station_id,
+            generation,
+            "/api/v1/music/radio/radio%3A%3Ajazz?s=a&token=2",
+            was_playing,
+            stop_generation,
+        ));
+        assert!(state.pending_play, "the resumed station plays the fresh stream");
+    }
+
+    #[test]
+    fn entering_live_station_retires_pending_source_edits() {
+        let mut state = test_state();
+        let source = MusicQueueSourceDto {
+            source: "album".to_string(),
+            id: "alb-1".to_string(),
+            start_index: None,
+            shuffle_seed: None,
+        };
+        state.queue.push_edit(PendingEdit::PlaySource { source: source.clone(), intent: 1 });
+        state.queue.push_edit(PendingEdit::AppendSource { source });
+        state.queue.push_edit(PendingEdit::Append { local_keys: vec![7], track_ids: vec!["t1".to_string()] });
+        MusicPlayerEngine::enter_live_station_locked(&mut state, &jazz_station());
+        let remaining = state.queue.drain_pending_edits();
+        assert_eq!(remaining.len(), 1, "only the plain append edit survives live entry: {remaining:?}");
+        assert!(matches!(remaining[0], PendingEdit::Append { .. }), "source edits retire on live entry");
+    }
+
+    #[test]
+    fn periodic_position_save_never_fires_while_live() {
+        let due = POSITION_SAVE_INTERVAL_SECS + 5.0;
+        assert!(periodic_position_due(true, false, false, true, due, 0.0), "a playing track saves on the interval");
+        assert!(!periodic_position_due(true, false, true, true, due, 0.0), "the radio stream position never saves");
+        assert!(!periodic_position_due(false, false, false, true, due, 0.0));
+        assert!(!periodic_position_due(true, false, false, false, due, 0.0));
+        assert!(!periodic_position_due(true, false, false, true, 1.0, 0.0));
     }
 }

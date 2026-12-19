@@ -265,10 +265,22 @@ async fn read_projection<T>(
     }
 }
 
-/// The token subject of the admin music API for one target. The
-/// media routes rebuild the same subject from the `s` parameter,
-/// which carries the target name.
-fn admin_music_subject(target_name: &str) -> String { format!("admin-music:{target_name}") }
+/// Issuer name of admin media tokens minted without web auth
+/// (local setup mode), where no account exists to recheck.
+const ADMIN_LOCAL_ISSUER: &str = "local";
+
+/// The token subject of the admin music API for one target and
+/// issuing web user. The media routes rebuild the same subject
+/// from the `s` and `u` parameters, which carry the target name
+/// and the issuer, then recheck that the issuer still holds the
+/// admin read permission.
+fn admin_music_subject(target_name: &str, issuer: &str) -> String { format!("admin-music:{target_name}:{issuer}") }
+
+/// The issuing web username of one admin request, or the local
+/// sentinel when the request carries no verified claims.
+fn admin_issuer_name(claims: Option<&Extension<crate::api::auth_middleware::VerifiedClaims>>) -> String {
+    claims.map_or_else(|| ADMIN_LOCAL_ISSUER.to_string(), |extension| extension.0 .0.username.clone())
+}
 
 /// One resolved read access for the shared browse handlers: the
 /// target view, the epoch access of a user request (absent for the
@@ -303,14 +315,26 @@ async fn user_read_access(state: &AppState, api_user: &ApiUserContext, uri: &Uri
 /// routes build, without any user state. A target without visible
 /// music answers 404; an empty catalog still serves empty lists.
 #[allow(clippy::result_large_err)]
-async fn admin_read_access(state: &AppState, target_name: &str, uri: &Uri) -> Result<MusicReadAccess, Response> {
+async fn admin_read_access(
+    state: &AppState,
+    target_name: &str,
+    issuer: &str,
+    uri: &Uri,
+) -> Result<MusicReadAccess, Response> {
     if !state.app_config.target_has_music(target_name) {
         return Err(music_not_available());
     }
     let index = state.music_index.load();
     let view = state.music_view(target_name, index).await;
-    let subject = admin_music_subject(target_name);
-    let cover = CoverCtx::from_subject(state, &subject, target_name.to_string(), scope::ADMIN_MUSIC_COVER, uri);
+    let subject = admin_music_subject(target_name, issuer);
+    let cover = CoverCtx::from_subject(
+        state,
+        &subject,
+        target_name.to_string(),
+        Some(issuer.to_string()),
+        scope::ADMIN_MUSIC_COVER,
+        uri,
+    );
     Ok(MusicReadAccess {
         view,
         access: None,
@@ -382,6 +406,9 @@ struct CoverCtx {
     secret: [u8; 32],
     subject: String,
     subject_handle: String,
+    /// Issuing username for admin cover URLs (`u` parameter);
+    /// `None` on user URLs, which bind the music key instead.
+    issuer_param: Option<String>,
     cover_scope: &'static str,
     media_base: String,
     minted: std::sync::Mutex<HashMap<String, String>>,
@@ -393,6 +420,7 @@ impl CoverCtx {
             state,
             &access.key,
             tuliprox_core::model::music_state_subject_handle(&access.key),
+            None,
             scope::MUSIC_COVER,
             uri,
         )
@@ -402,6 +430,7 @@ impl CoverCtx {
         state: &AppState,
         subject: &str,
         subject_param: String,
+        issuer_param: Option<String>,
         cover_scope: &'static str,
         uri: &Uri,
     ) -> Self {
@@ -409,6 +438,7 @@ impl CoverCtx {
             secret: state.app_config.access_token_secret,
             subject: subject.to_string(),
             subject_handle: subject_param,
+            issuer_param,
             cover_scope,
             media_base: media_base_from_path(uri.path()),
             minted: std::sync::Mutex::new(HashMap::new()),
@@ -424,12 +454,17 @@ impl CoverCtx {
             return url.clone();
         }
         let token = create_cover_access_token_with_scope(&self.secret, self.cover_scope, &self.subject, cover_id);
+        let issuer = self
+            .issuer_param
+            .as_deref()
+            .map_or_else(String::new, |issuer| format!("&u={}", encode_query_value(issuer)));
         let url = format!(
-            "{}/cover/{}?s={}&size=300&token={}",
+            "{}/cover/{}?s={}&size=300&token={}{}",
             self.media_base,
             encode_path_segment(cover_id),
             encode_query_value(&self.subject_handle),
-            token
+            token,
+            issuer
         );
         minted.insert(cover_id.to_string(), url.clone());
         url
@@ -831,11 +866,12 @@ async fn get_home(
 
 async fn admin_get_home(
     State(state): State<Arc<AppState>>,
+    claims: Option<Extension<crate::api::auth_middleware::VerifiedClaims>>,
     Path(target_name): Path<String>,
     OriginalUri(uri): OriginalUri,
     ExtractAcceptHeader(accept): ExtractAcceptHeader,
 ) -> Response {
-    match admin_read_access(&state, &target_name, &uri).await {
+    match admin_read_access(&state, &target_name, &admin_issuer_name(claims.as_ref()), &uri).await {
         Ok(access) => home_response(&state, &access, accept).await,
         Err(response) => response,
     }
@@ -925,12 +961,13 @@ async fn get_albums(
 
 async fn admin_get_albums(
     State(state): State<Arc<AppState>>,
+    claims: Option<Extension<crate::api::auth_middleware::VerifiedClaims>>,
     Path(target_name): Path<String>,
     OriginalUri(uri): OriginalUri,
     Query(params): Query<Params>,
     ExtractAcceptHeader(accept): ExtractAcceptHeader,
 ) -> Response {
-    match admin_read_access(&state, &target_name, &uri).await {
+    match admin_read_access(&state, &target_name, &admin_issuer_name(claims.as_ref()), &uri).await {
         Ok(access) => albums_response(&state, &access, &params, accept).await,
         Err(response) => response,
     }
@@ -1001,12 +1038,13 @@ async fn get_album(
 
 async fn admin_get_album(
     State(state): State<Arc<AppState>>,
+    claims: Option<Extension<crate::api::auth_middleware::VerifiedClaims>>,
     Path((target_name, id)): Path<(String, String)>,
     OriginalUri(uri): OriginalUri,
     Query(params): Query<Params>,
     ExtractAcceptHeader(accept): ExtractAcceptHeader,
 ) -> Response {
-    match admin_read_access(&state, &target_name, &uri).await {
+    match admin_read_access(&state, &target_name, &admin_issuer_name(claims.as_ref()), &uri).await {
         Ok(access) => album_response(&state, &access, &id, &params, accept).await,
         Err(response) => response,
     }
@@ -1148,12 +1186,13 @@ async fn get_artists(
 
 async fn admin_get_artists(
     State(state): State<Arc<AppState>>,
+    claims: Option<Extension<crate::api::auth_middleware::VerifiedClaims>>,
     Path(target_name): Path<String>,
     OriginalUri(uri): OriginalUri,
     Query(params): Query<Params>,
     ExtractAcceptHeader(accept): ExtractAcceptHeader,
 ) -> Response {
-    match admin_read_access(&state, &target_name, &uri).await {
+    match admin_read_access(&state, &target_name, &admin_issuer_name(claims.as_ref()), &uri).await {
         Ok(access) => artists_response(&state, &access, &params, accept).await,
         Err(response) => response,
     }
@@ -1253,12 +1292,13 @@ async fn get_artist(
 
 async fn admin_get_artist(
     State(state): State<Arc<AppState>>,
+    claims: Option<Extension<crate::api::auth_middleware::VerifiedClaims>>,
     Path((target_name, id)): Path<(String, String)>,
     OriginalUri(uri): OriginalUri,
     Query(params): Query<Params>,
     ExtractAcceptHeader(accept): ExtractAcceptHeader,
 ) -> Response {
-    match admin_read_access(&state, &target_name, &uri).await {
+    match admin_read_access(&state, &target_name, &admin_issuer_name(claims.as_ref()), &uri).await {
         Ok(access) => artist_response(&state, &access, &id, &params, accept).await,
         Err(response) => response,
     }
@@ -1373,12 +1413,13 @@ async fn get_songs(
 
 async fn admin_get_songs(
     State(state): State<Arc<AppState>>,
+    claims: Option<Extension<crate::api::auth_middleware::VerifiedClaims>>,
     Path(target_name): Path<String>,
     OriginalUri(uri): OriginalUri,
     Query(params): Query<Params>,
     ExtractAcceptHeader(accept): ExtractAcceptHeader,
 ) -> Response {
-    match admin_read_access(&state, &target_name, &uri).await {
+    match admin_read_access(&state, &target_name, &admin_issuer_name(claims.as_ref()), &uri).await {
         Ok(access) => songs_response(&state, &access, &params, accept).await,
         Err(response) => response,
     }
@@ -1417,12 +1458,13 @@ async fn get_genres(
 
 async fn admin_get_genres(
     State(state): State<Arc<AppState>>,
+    claims: Option<Extension<crate::api::auth_middleware::VerifiedClaims>>,
     Path(target_name): Path<String>,
     OriginalUri(uri): OriginalUri,
     Query(params): Query<Params>,
     ExtractAcceptHeader(accept): ExtractAcceptHeader,
 ) -> Response {
-    match admin_read_access(&state, &target_name, &uri).await {
+    match admin_read_access(&state, &target_name, &admin_issuer_name(claims.as_ref()), &uri).await {
         Ok(access) => genres_response(&access, &params, accept.as_deref()),
         Err(response) => response,
     }
@@ -1502,12 +1544,13 @@ async fn get_genre(
 
 async fn admin_get_genre(
     State(state): State<Arc<AppState>>,
+    claims: Option<Extension<crate::api::auth_middleware::VerifiedClaims>>,
     Path((target_name, name)): Path<(String, String)>,
     OriginalUri(uri): OriginalUri,
     Query(params): Query<Params>,
     ExtractAcceptHeader(accept): ExtractAcceptHeader,
 ) -> Response {
-    match admin_read_access(&state, &target_name, &uri).await {
+    match admin_read_access(&state, &target_name, &admin_issuer_name(claims.as_ref()), &uri).await {
         Ok(access) => genre_response(&state, &access, &name, &params, accept).await,
         Err(response) => response,
     }
@@ -1518,11 +1561,12 @@ async fn admin_get_genre(
 /// gains shared ones.
 async fn admin_get_playlists(
     State(state): State<Arc<AppState>>,
+    claims: Option<Extension<crate::api::auth_middleware::VerifiedClaims>>,
     Path(target_name): Path<String>,
     OriginalUri(uri): OriginalUri,
     Query(params): Query<Params>,
 ) -> Response {
-    let access = match admin_read_access(&state, &target_name, &uri).await {
+    let access = match admin_read_access(&state, &target_name, &admin_issuer_name(claims.as_ref()), &uri).await {
         Ok(access) => access,
         Err(response) => return response,
     };
@@ -1544,10 +1588,11 @@ async fn admin_get_playlists(
 
 async fn admin_get_playlist(
     State(state): State<Arc<AppState>>,
+    claims: Option<Extension<crate::api::auth_middleware::VerifiedClaims>>,
     Path((target_name, _id)): Path<(String, String)>,
     OriginalUri(uri): OriginalUri,
 ) -> Response {
-    match admin_read_access(&state, &target_name, &uri).await {
+    match admin_read_access(&state, &target_name, &admin_issuer_name(claims.as_ref()), &uri).await {
         Ok(_) => not_found(),
         Err(response) => response,
     }
@@ -2068,12 +2113,13 @@ async fn get_search(
 
 async fn admin_get_search(
     State(state): State<Arc<AppState>>,
+    claims: Option<Extension<crate::api::auth_middleware::VerifiedClaims>>,
     Path(target_name): Path<String>,
     OriginalUri(uri): OriginalUri,
     Query(params): Query<Params>,
     ExtractAcceptHeader(accept): ExtractAcceptHeader,
 ) -> Response {
-    match admin_read_access(&state, &target_name, &uri).await {
+    match admin_read_access(&state, &target_name, &admin_issuer_name(claims.as_ref()), &uri).await {
         Ok(access) => search_response(&state, &access, &params, accept).await,
         Err(response) => response,
     }
@@ -2116,10 +2162,11 @@ async fn get_lyrics(
 
 async fn admin_get_lyrics(
     State(state): State<Arc<AppState>>,
+    claims: Option<Extension<crate::api::auth_middleware::VerifiedClaims>>,
     Path((target_name, track_id)): Path<(String, String)>,
     OriginalUri(uri): OriginalUri,
 ) -> Response {
-    match admin_read_access(&state, &target_name, &uri).await {
+    match admin_read_access(&state, &target_name, &admin_issuer_name(claims.as_ref()), &uri).await {
         Ok(access) => lyrics_response(&state, &access, &track_id).await,
         Err(response) => response,
     }
@@ -2147,6 +2194,10 @@ fn stream_url_response(state: &AppState, access: &MusicReadAccess, id: &str, par
         encode_query_value(&access.cover.subject_handle),
         token
     );
+    if let Some(issuer) = access.cover.issuer_param.as_deref() {
+        use std::fmt::Write as _;
+        let _ = write!(url, "&u={}", encode_query_value(issuer));
+    }
     for name in ["format", "max_bitrate"] {
         if let Some(value) = params.get(name).filter(|value| !value.is_empty()) {
             use std::fmt::Write as _;
@@ -2171,11 +2222,12 @@ async fn get_stream_url(
 
 async fn admin_get_stream_url(
     State(state): State<Arc<AppState>>,
+    claims: Option<Extension<crate::api::auth_middleware::VerifiedClaims>>,
     Path((target_name, id)): Path<(String, String)>,
     OriginalUri(uri): OriginalUri,
     Query(params): Query<Params>,
 ) -> Response {
-    match admin_read_access(&state, &target_name, &uri).await {
+    match admin_read_access(&state, &target_name, &admin_issuer_name(claims.as_ref()), &uri).await {
         Ok(access) => stream_url_response(&state, &access, &id, &params),
         Err(response) => response,
     }
@@ -3870,32 +3922,70 @@ async fn resolve_media_user(
 /// configured account, so it never collides with a user session.
 const ADMIN_MUSIC_USERNAME: &str = "tuliprox-admin-music";
 
-/// The `s` and `token` values of one admin media request: the
-/// target name and the bound token. A target name over the length
-/// the config accepts never reaches the lookup.
-fn admin_media_params(query: &SubsonicParams) -> Option<(String, String)> {
-    let target_name = query.get("s").filter(|value| !value.is_empty() && value.len() <= 256)?.to_string();
+/// The `s`, `u` and `token` values of one admin media request:
+/// the target name, the issuing username (local sentinel when
+/// absent) and the bound token. Target names carry no length
+/// cap here; the config accepts what it accepts and the lookup
+/// below answers for unknown names.
+fn admin_media_params(query: &SubsonicParams) -> Option<(String, String, String)> {
+    let target_name = query.get("s").filter(|value| !value.is_empty())?.to_string();
+    let issuer = query
+        .get("u")
+        .filter(|value| !value.is_empty())
+        .map_or_else(|| ADMIN_LOCAL_ISSUER.to_string(), ToString::to_string);
     let token = query.get("token").filter(|token| !token.is_empty())?.to_string();
-    Some((target_name, token))
+    Some((target_name, issuer, token))
+}
+
+/// Whether the issuing web user still exists and still holds the
+/// playlist read permission the admin routes required at mint
+/// time. Local-mode tokens (no account) skip the recheck.
+fn admin_issuer_still_allowed(state: &AppState, issuer: &str) -> bool {
+    use shared::model::permission::Permission;
+    if issuer == ADMIN_LOCAL_ISSUER {
+        return true;
+    }
+    let loaded = state.app_config.config.load();
+    if let Some(live) = loaded
+        .web_ui
+        .as_ref()
+        .and_then(|ui| ui.auth.as_ref())
+        .and_then(|auth| auth.resolve_permissions_if_known(issuer))
+    {
+        return live.contains(Permission::PlaylistRead);
+    }
+    match state.app_config.get_user_credentials(issuer) {
+        Some(credentials) => {
+            !credentials.permission_denied(&state.app_config)
+                && tuliprox_core::model::api_user_permissions(&credentials.player_features)
+                    .contains(Permission::PlaylistRead)
+        }
+        None => false,
+    }
 }
 
 /// Resolves one admin media token to the synthetic admin user of
-/// its target. The token binds the admin subject of the target and
-/// the resource under an admin scope, so a user token never
-/// verifies here and an admin token never verifies on the user
-/// media routes.
+/// its target. The token binds the admin subject of the target
+/// and issuer plus the resource under an admin scope, so a user
+/// token never verifies here and an admin token never verifies
+/// on the user media routes. A revoked or deleted issuer fails
+/// the live permission recheck.
 #[allow(clippy::result_large_err)]
 async fn resolve_admin_media_user(
     state: &Arc<AppState>,
     target_name: &str,
+    issuer: &str,
     token: &str,
     token_scope: &str,
     resource: &str,
 ) -> Result<MediaUser, Response> {
-    let subject = admin_music_subject(target_name);
+    let subject = admin_music_subject(target_name, issuer);
     let secret = &state.app_config.access_token_secret;
     if !verify_bound_access_token(token, secret, token_scope, &subject, resource) {
         return Err(media_error(StatusCode::UNAUTHORIZED, "unauthorized"));
+    }
+    if !admin_issuer_still_allowed(state, issuer) {
+        return Err(media_error(StatusCode::FORBIDDEN, "forbidden"));
     }
     let Some(target) = state.app_config.sources.load().get_target_by_name(target_name).cloned() else {
         return Err(media_error(StatusCode::FORBIDDEN, "forbidden"));
@@ -3953,6 +4043,7 @@ async fn radio_response(
     target: &tuliprox_core::model::ConfigTarget,
     subject: &str,
     subject_param: &str,
+    issuer_param: Option<&str>,
     token_scope: &str,
     uri: &Uri,
 ) -> Response {
@@ -3961,12 +4052,14 @@ async fn radio_response(
     for visible in crate::api::model::visible_radio_stations(&state.app_config, target).await {
         let token =
             create_bound_access_token(&state.app_config.access_token_secret, ttl, token_scope, subject, &visible.id);
+        let issuer = issuer_param.map_or_else(String::new, |issuer| format!("&u={}", encode_query_value(issuer)));
         let stream_url = format!(
-            "{}/radio/{}?s={}&token={}",
+            "{}/radio/{}?s={}&token={}{}",
             media_base_from_path(uri.path()),
             encode_path_segment(&visible.id),
             encode_query_value(subject_param),
-            token
+            token,
+            issuer
         );
         let now_playing = state.radio.now_playing(state, &visible.id).await;
         stations.push(MusicRadioStationDto {
@@ -3990,11 +4083,12 @@ async fn get_radio(
         Err(response) => return response,
     };
     let subject_handle = tuliprox_core::model::music_state_subject_handle(&key);
-    radio_response(&state, &target, &key, &subject_handle, scope::RADIO_STREAM, &uri).await
+    radio_response(&state, &target, &key, &subject_handle, None, scope::RADIO_STREAM, &uri).await
 }
 
 async fn admin_get_radio(
     State(state): State<Arc<AppState>>,
+    claims: Option<Extension<crate::api::auth_middleware::VerifiedClaims>>,
     Path(target_name): Path<String>,
     OriginalUri(uri): OriginalUri,
 ) -> Response {
@@ -4004,8 +4098,9 @@ async fn admin_get_radio(
     let Some(target) = state.app_config.sources.load().get_target_by_name(&target_name).cloned() else {
         return music_not_available();
     };
-    let subject = admin_music_subject(&target_name);
-    radio_response(&state, &target, &subject, &target_name, scope::ADMIN_RADIO_STREAM, &uri).await
+    let issuer = admin_issuer_name(claims.as_ref());
+    let subject = admin_music_subject(&target_name, &issuer);
+    radio_response(&state, &target, &subject, &target_name, Some(&issuer), scope::ADMIN_RADIO_STREAM, &uri).await
 }
 
 /// Serves one station through the local radio path for a bound
@@ -4032,13 +4127,14 @@ async fn media_radio(state: Arc<AppState>, req: Request<Body>) -> Response {
 async fn admin_media_radio(state: Arc<AppState>, req: Request<Body>) -> Response {
     let (parts, _body) = req.into_parts();
     let (id, query, headers, fingerprint, method) = media_parts(&parts);
-    let Some((target_name, token)) = admin_media_params(&query) else {
+    let Some((target_name, issuer, token)) = admin_media_params(&query) else {
         return media_error(StatusCode::UNAUTHORIZED, "unauthorized");
     };
-    let resolved = match resolve_admin_media_user(&state, &target_name, &token, scope::ADMIN_RADIO_STREAM, &id).await {
-        Ok(resolved) => resolved,
-        Err(response) => return response,
-    };
+    let resolved =
+        match resolve_admin_media_user(&state, &target_name, &issuer, &token, scope::ADMIN_RADIO_STREAM, &id).await {
+            Ok(resolved) => resolved,
+            Err(response) => return response,
+        };
     serve_media_radio(state, resolved, &id, headers, fingerprint, method).await
 }
 
@@ -4118,13 +4214,14 @@ async fn media_stream(state: Arc<AppState>, req: Request<Body>) -> Response {
 async fn admin_media_stream(state: Arc<AppState>, req: Request<Body>) -> Response {
     let (parts, _body) = req.into_parts();
     let (id, query, headers, fingerprint, method) = media_parts(&parts);
-    let Some((target_name, token)) = admin_media_params(&query) else {
+    let Some((target_name, issuer, token)) = admin_media_params(&query) else {
         return media_error(StatusCode::UNAUTHORIZED, "unauthorized");
     };
-    let resolved = match resolve_admin_media_user(&state, &target_name, &token, scope::ADMIN_MUSIC_STREAM, &id).await {
-        Ok(resolved) => resolved,
-        Err(response) => return response,
-    };
+    let resolved =
+        match resolve_admin_media_user(&state, &target_name, &issuer, &token, scope::ADMIN_MUSIC_STREAM, &id).await {
+            Ok(resolved) => resolved,
+            Err(response) => return response,
+        };
     serve_media_stream(state, resolved, &id, &query, headers, fingerprint, method).await
 }
 
@@ -4199,13 +4296,14 @@ async fn media_cover(state: Arc<AppState>, req: Request<Body>) -> Response {
 async fn admin_media_cover(state: Arc<AppState>, req: Request<Body>) -> Response {
     let (parts, _body) = req.into_parts();
     let (id, query, headers, fingerprint, method) = media_parts(&parts);
-    let Some((target_name, token)) = admin_media_params(&query) else {
+    let Some((target_name, issuer, token)) = admin_media_params(&query) else {
         return media_error(StatusCode::UNAUTHORIZED, "unauthorized");
     };
-    let resolved = match resolve_admin_media_user(&state, &target_name, &token, scope::ADMIN_MUSIC_COVER, &id).await {
-        Ok(resolved) => resolved,
-        Err(response) => return response,
-    };
+    let resolved =
+        match resolve_admin_media_user(&state, &target_name, &issuer, &token, scope::ADMIN_MUSIC_COVER, &id).await {
+            Ok(resolved) => resolved,
+            Err(response) => return response,
+        };
     serve_media_cover(state, resolved, &id, &query, headers, fingerprint, method).await
 }
 
@@ -4817,6 +4915,20 @@ mod tests {
         };
         config.backup_dir = Some(dir.path().join("backup").to_string_lossy().into_owned());
         let state = create_test_app_state(config);
+        // The admin-reader JWT below names a configured web user,
+        // like a real deployment: admin media tokens redeem only
+        // while that account keeps its permission.
+        {
+            let mut loaded = (*state.app_config.config.load_full()).clone();
+            if let Some(auth) = loaded.web_ui.as_mut().and_then(|ui| ui.auth.as_mut()) {
+                auth.t_users = Some(vec![crate::model::WebUiUser {
+                    username: "admin-reader".to_string(),
+                    password_hash: "reader-secret".to_string(),
+                    groups: vec!["admin".to_string()],
+                }]);
+            }
+            state.app_config.config.store(Arc::new(loaded));
+        }
         state.app_config.sources.store(Arc::new(SourcesConfig {
             inputs: vec![
                 Arc::new(ConfigInput {
@@ -5633,6 +5745,7 @@ mod tests {
             secret: [7; 32],
             subject: "music:alice-id".to_string(),
             subject_handle: "0".repeat(32),
+            issuer_param: None,
             cover_scope: scope::MUSIC_COVER,
             media_base: "/api/v1/music".to_string(),
             minted: std::sync::Mutex::new(HashMap::new()),
@@ -11324,8 +11437,15 @@ mod tests {
             .as_ref()
             .expect("web auth")
             .clone();
-        crate::auth::create_jwt_web_user(&web_auth, "admin-reader", permission.into(), 0, UserId::from("web:reader"))
-            .expect("jwt")
+        let pwd_version = web_auth.pwd_version_for("admin-reader").unwrap_or(0);
+        crate::auth::create_jwt_web_user(
+            &web_auth,
+            "admin-reader",
+            permission.into(),
+            pwd_version,
+            UserId::from("web:reader"),
+        )
+        .expect("jwt")
     }
 
     async fn get_admin(state: &Arc<AppState>, token: Option<&str>, uri: &str) -> (StatusCode, serde_json::Value) {
@@ -11339,6 +11459,63 @@ mod tests {
         let bytes = to_bytes(response.into_body(), 10_000_000).await.expect("body reads");
         let value = serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null);
         (status, value)
+    }
+
+    #[test]
+    fn admin_media_params_accept_long_target_names_and_default_the_local_issuer() {
+        let long_target = "t".repeat(300);
+        let params = subsonic_params(&[("s", &long_target), ("token", "tok")]);
+        assert_eq!(admin_media_params(&params), Some((long_target.clone(), "local".to_string(), "tok".to_string())));
+        let params = subsonic_params(&[("s", &long_target), ("u", "alice"), ("token", "tok")]);
+        assert_eq!(admin_media_params(&params), Some((long_target, "alice".to_string(), "tok".to_string())));
+        let params = subsonic_params(&[("token", "tok")]);
+        assert_eq!(admin_media_params(&params), None);
+    }
+
+    #[tokio::test]
+    async fn admin_media_token_of_a_deleted_issuer_no_longer_resolves() {
+        let env = setup_env().await;
+        let secret = &env.state.app_config.access_token_secret;
+        let ghost_subject = admin_music_subject("musiconly", "ghost-user");
+        let ghost_token = create_bound_access_token(secret, 3600, scope::ADMIN_MUSIC_COVER, &ghost_subject, "cover-1");
+        let denied = resolve_admin_media_user(
+            &env.state,
+            "musiconly",
+            "ghost-user",
+            &ghost_token,
+            scope::ADMIN_MUSIC_COVER,
+            "cover-1",
+        )
+        .await;
+        assert_eq!(denied.err().map(|response| response.status()), Some(StatusCode::FORBIDDEN));
+
+        let local_subject = admin_music_subject("musiconly", ADMIN_LOCAL_ISSUER);
+        let local_token = create_bound_access_token(secret, 3600, scope::ADMIN_MUSIC_COVER, &local_subject, "cover-1");
+        let resolved = resolve_admin_media_user(
+            &env.state,
+            "musiconly",
+            ADMIN_LOCAL_ISSUER,
+            &local_token,
+            scope::ADMIN_MUSIC_COVER,
+            "cover-1",
+        )
+        .await;
+        assert!(resolved.is_ok(), "local-mode tokens keep resolving without an account");
+
+        let wrong_issuer = resolve_admin_media_user(
+            &env.state,
+            "musiconly",
+            "ghost-user",
+            &local_token,
+            scope::ADMIN_MUSIC_COVER,
+            "cover-1",
+        )
+        .await;
+        assert_eq!(
+            wrong_issuer.err().map(|response| response.status()),
+            Some(StatusCode::UNAUTHORIZED),
+            "a token minted for another issuer must not verify"
+        );
     }
 
     #[tokio::test]
