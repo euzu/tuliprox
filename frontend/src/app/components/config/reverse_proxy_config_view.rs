@@ -1727,7 +1727,7 @@ pub fn ReverseProxyConfigView() -> Html {
                 { edit_field_number_usize!(stream_buffer_state, translate.t(LABEL_BUFFER_SIZE), size, StreamBufferConfigFormAction::Size) }
                 { config_field_child!(translate.t(LABEL_BUFFER_CLUSTERS), "STREAM_BUFFER_CONFIG.CLUSTERS", {
                     html! { <ClusterFlagsInput name="buffer_clusters" value={stream_buffer_state.form.clusters}
-                        mode={ClusterFlagsInputMode::NoneIsAll}
+                        mode={ClusterFlagsInputMode::PreserveEmpty}
                         on_change={Callback::from(move |(_name, flags): (String, Option<ClusterFlags>)| {
                             buffer_clusters_state.dispatch(StreamBufferConfigFormAction::Clusters(flags));
                         })} /> }

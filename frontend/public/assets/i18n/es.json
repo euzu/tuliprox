@@ -875,7 +875,7 @@
     "STREAM_BUFFER_CONFIG": {
       "ENABLED": "Almacena el stream en memoria en búfer. Útil si el proveedor es más rápido que el reproductor consumidor.",
       "SIZE": "Tamaño del búfer de stream en bloques de 8192 bytes. Un valor de 1024 significa aproximadamente 8MB.",
-      "CLUSTERS": "Clústeres a los que se aplica el búfer de stream. Todos los clústeres están seleccionados cuando está vacío. Los streams fuera de la selección se pasan directamente sin búfer circular. El catch-up cuenta como VOD."
+      "CLUSTERS": "Clústeres a los que se aplica el búfer de stream. Si el ajuste se omite, se seleccionan todos los clústeres; una selección explícitamente vacía no almacena ningún clúster en búfer. Los streams fuera de la selección se pasan directamente sin búfer circular. El catch-up cuenta como VOD."
     },
     "STREAM_CONFIG": {
       "CATCHUP_SESSION_TTL_SECS": "Cuánto tiempo mantener activa una reserva de cuenta de proveedor de catchup tras la última solicitud, de modo que reanudar/buscar pueda permanecer en la misma cuenta de proveedor.",

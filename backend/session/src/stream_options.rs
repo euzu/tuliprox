@@ -4,7 +4,7 @@
 //! lives here.
 
 use crate::streams::buffered_stream::MAX_BUFFER_BYTES;
-use shared::model::{ClusterFlags, PlaylistItemType};
+use shared::model::{ClusterFlags, PlaylistItemType, XtreamCluster};
 use tuliprox_core::model::AppConfig;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -29,12 +29,24 @@ pub struct StreamOptions {
 impl StreamOptions {
     /// Whether the ring buffer applies to an item type. Catch-up counts as VOD.
     pub fn buffer_enabled_for(&self, item_type: PlaylistItemType) -> bool {
-        self.buffer_enabled && self.buffer_clusters.is_none_or(|clusters| clusters.has_cluster(item_type))
+        self.buffer_enabled_for_cluster(item_type.cluster())
+    }
+
+    /// Whether the ring buffer applies to a playback cluster. Callers pass the
+    /// source item cluster when the resource item type only describes the
+    /// transport, for example a movie served as an HLS resource.
+    pub fn buffer_enabled_for_cluster(&self, cluster: XtreamCluster) -> bool {
+        self.buffer_enabled && self.buffer_clusters.is_none_or(|clusters| clusters.has_xtream_cluster(cluster))
     }
 
     /// The ring buffer size for an item type, or `0` when the buffer skips its cluster.
     pub fn buffer_size_for(&self, item_type: PlaylistItemType) -> usize {
-        if self.buffer_enabled_for(item_type) {
+        self.buffer_size_for_cluster(item_type.cluster())
+    }
+
+    /// The ring buffer size for a playback cluster, or `0` when the buffer skips its cluster.
+    pub fn buffer_size_for_cluster(&self, cluster: XtreamCluster) -> usize {
+        if self.buffer_enabled_for_cluster(cluster) {
             self.buffer_size
         } else {
             0
@@ -43,7 +55,12 @@ impl StreamOptions {
 
     /// Whether a stream of this item type pipes directly when retry is off.
     pub fn pipe_provider_stream_for(&self, item_type: PlaylistItemType) -> bool {
-        !self.stream_retry && !self.buffer_enabled_for(item_type)
+        self.pipe_provider_stream_for_cluster(item_type.cluster())
+    }
+
+    /// Whether a stream of this playback cluster pipes directly when retry is off.
+    pub fn pipe_provider_stream_for_cluster(&self, cluster: XtreamCluster) -> bool {
+        !self.stream_retry && !self.buffer_enabled_for_cluster(cluster)
     }
 }
 
@@ -94,7 +111,7 @@ pub fn get_stream_options(app_config: &AppConfig, response_mode: StreamResponseM
 #[cfg(test)]
 mod tests {
     use super::{StreamOptions, StreamResponseMode};
-    use shared::model::{ClusterFlags, PlaylistItemType};
+    use shared::model::{ClusterFlags, PlaylistItemType, XtreamCluster};
 
     fn options(retry: bool, clusters: Option<ClusterFlags>) -> StreamOptions {
         StreamOptions {
@@ -145,6 +162,18 @@ mod tests {
         assert_eq!(options.buffer_size_for(PlaylistItemType::Catchup), 2048);
         assert!(!options.buffer_enabled_for(PlaylistItemType::Series));
         assert_eq!(options.buffer_size_for(PlaylistItemType::Series), 0);
+    }
+
+    #[test]
+    fn channel_cluster_selects_buffer_independently_of_item_type() {
+        let vod_only = options(false, Some(ClusterFlags::Vod));
+        assert!(vod_only.buffer_enabled_for_cluster(XtreamCluster::Video));
+        assert_eq!(vod_only.buffer_size_for_cluster(XtreamCluster::Video), 2048);
+        assert!(!vod_only.pipe_provider_stream_for_cluster(XtreamCluster::Video));
+        assert!(!vod_only.buffer_enabled_for_cluster(XtreamCluster::Live));
+        assert_eq!(vod_only.buffer_size_for_cluster(XtreamCluster::Live), 0);
+        assert!(vod_only.pipe_provider_stream_for_cluster(XtreamCluster::Live));
+        assert!(!vod_only.buffer_enabled_for_cluster(XtreamCluster::Series));
     }
 
     #[test]

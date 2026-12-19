@@ -506,6 +506,7 @@ pub(crate) async fn stream_response_with_provider_handle(
 
     let virtual_id = stream_channel.client_virtual_id();
     let item_type = stream_channel.item_type;
+    let buffer_cluster = stream_channel.cluster;
     let playback_extension = extract_extension_from_url(&initial_stream_url);
     let socket_bound = is_socket_bound_playback_session(item_type, playback_extension);
     let playback_id = super::effective_playback_id_for_user(&app_state.app_config.config.load(), user, req_headers);
@@ -1313,7 +1314,7 @@ pub(crate) async fn stream_response_with_provider_handle(
                     &fingerprint.addr,
                     shared_subscriber_id,
                     shared_headers,
-                    stream_options.buffer_size_for(item_type),
+                    stream_options.buffer_size_for_cluster(buffer_cluster),
                     provider_handle,
                     pending_shared_cleanup,
                     connection_priority_for_kind(user, connection_kind),

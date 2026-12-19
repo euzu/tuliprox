@@ -1,7 +1,7 @@
 use crate::model::macros;
 use shared::{
     defaults::DEFAULT_RECENT_EVICTION_REENTRY_TTL_MS,
-    model::{AdmissionStrategy, ClusterFlags, PlaylistItemType, StreamBufferConfigDto, StreamConfigDto},
+    model::{AdmissionStrategy, ClusterFlags, PlaylistItemType, StreamBufferConfigDto, StreamConfigDto, XtreamCluster},
     utils::parse_to_kbps,
 };
 use std::time::Duration;
@@ -19,7 +19,12 @@ pub struct StreamBufferConfig {
 impl StreamBufferConfig {
     /// Whether the ring buffer applies to an item type. Catch-up counts as VOD.
     pub fn is_enabled_for(&self, item_type: PlaylistItemType) -> bool {
-        self.enabled && self.clusters.is_none_or(|clusters| clusters.has_cluster(item_type))
+        self.is_enabled_for_cluster(item_type.cluster())
+    }
+
+    /// Whether the ring buffer applies to a playback cluster.
+    pub fn is_enabled_for_cluster(&self, cluster: XtreamCluster) -> bool {
+        self.enabled && self.clusters.is_none_or(|clusters| clusters.has_xtream_cluster(cluster))
     }
 }
 

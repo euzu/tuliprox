@@ -76,8 +76,10 @@ impl ClusterFlags {
         }
     }
 
-    pub fn has_cluster(&self, item_type: PlaylistItemType) -> bool {
-        self.0.contains(match item_type.cluster() {
+    pub fn has_cluster(&self, item_type: PlaylistItemType) -> bool { self.has_xtream_cluster(item_type.cluster()) }
+
+    pub fn has_xtream_cluster(&self, cluster: XtreamCluster) -> bool {
+        self.0.contains(match cluster {
             XtreamCluster::Live => ClusterFlag::Live,
             XtreamCluster::Video => ClusterFlag::Vod,
             XtreamCluster::Series => ClusterFlag::Series,
@@ -252,6 +254,15 @@ mod tests {
         let flags = ClusterFlags::Vod;
         assert!(flags.has_cluster(PlaylistItemType::Video));
         assert!(!flags.has_cluster(PlaylistItemType::Live));
+    }
+
+    #[test]
+    fn has_xtream_cluster_maps_clusters() {
+        let flags = ClusterFlags::Vod;
+        assert!(flags.has_xtream_cluster(crate::model::XtreamCluster::Video));
+        assert!(!flags.has_xtream_cluster(crate::model::XtreamCluster::Live));
+        assert!(!flags.has_xtream_cluster(crate::model::XtreamCluster::Series));
+        assert!(!ClusterFlags::empty().has_xtream_cluster(crate::model::XtreamCluster::Video));
     }
 
     #[test]

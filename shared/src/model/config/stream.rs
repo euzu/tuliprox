@@ -82,7 +82,12 @@ impl StreamBufferConfigDto {
 
     /// Whether the ring buffer applies to an item type. Catch-up maps to the VOD cluster.
     pub fn is_enabled_for(&self, item_type: PlaylistItemType) -> bool {
-        self.enabled && self.clusters.is_none_or(|clusters| clusters.has_cluster(item_type))
+        self.is_enabled_for_cluster(item_type.cluster())
+    }
+
+    /// Whether the ring buffer applies to a playback cluster.
+    pub fn is_enabled_for_cluster(&self, cluster: crate::model::XtreamCluster) -> bool {
+        self.enabled && self.clusters.is_none_or(|clusters| clusters.has_xtream_cluster(cluster))
     }
     fn prepare(&mut self) -> Result<(), TuliproxError> {
         if self.enabled && self.size == 0 {

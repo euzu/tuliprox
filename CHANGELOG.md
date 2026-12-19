@@ -7,12 +7,16 @@
   RAM ring buffer; VOD, series, and catch-up streams are piped directly with no ring buffer, which saves RAM
   because clients buffer and seek those themselves. Shared live streams use the configured buffer size only
   when live is selected. When `clusters` is absent, every cluster is buffered exactly as before.
+  Movie and series HLS resources follow their source cluster, timeshift archive playback counts as VOD
+  on every route, and the Web UI stores an explicitly empty `clusters: []` selection instead of
+  resetting it to all clusters.
 
 - **Emby and Jellyfin movie and series backdrops and season covers in Xtream output.** Movies now publish their
   server backdrops in `info.backdrop_path` in server order through the resource proxy, and a matched catalogue
   airing in `xmltv.php` lists the same images as `<image type="backdrop">`; a movie without backdrops publishes
   an empty list and no backdrop element. Series publish the show backdrops in both `get_series` and
-  `get_series_info` (an empty list when the show has none, never the poster), and each season carries its own
+  `get_series_info` (an empty list when the show has none, never the poster, also for shows without a
+  year or seasons), and each season carries its own
   primary image as `cover` and `cover_big`, left unset when the season has none. Episode artwork is unchanged.
   All image URLs stay on the Tuliprox resource proxy, so no media server credentials reach clients.
 

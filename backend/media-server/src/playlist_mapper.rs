@@ -272,7 +272,7 @@ fn media_server_series_to_playlist_item(series: &MediaServerSeries, seasons: &[&
                 release_date,
                 youtube_trailer: "".intern(),
                 tmdb: provider_tmdb_id(&series.provider_hints),
-                details: series_details(series, seasons),
+                details: Some(series_details(series, seasons)),
             }))),
             ..PlaylistItemHeader::default()
         },
@@ -384,10 +384,10 @@ fn movie_details(
     has_movie_details(&details).then_some(details)
 }
 
-fn series_details(series: &MediaServerSeries, seasons: &[&MediaServerSeason]) -> Option<SeriesStreamDetailProperties> {
-    if series.year.is_none() && seasons.is_empty() {
-        return None;
-    }
+fn series_details(series: &MediaServerSeries, seasons: &[&MediaServerSeason]) -> SeriesStreamDetailProperties {
+    // Imported series always carry a details object: without it the Xtream
+    // info document falls back to publishing the poster as the backdrop
+    // instead of the stored backdrop list (which may be empty).
 
     let season_details = seasons
         .iter()
@@ -409,11 +409,11 @@ fn series_details(series: &MediaServerSeries, seasons: &[&MediaServerSeason]) ->
         })
         .collect::<Vec<_>>();
 
-    Some(SeriesStreamDetailProperties {
+    SeriesStreamDetailProperties {
         year: series.year,
         seasons: (!season_details.is_empty()).then_some(season_details),
         episodes: None,
-    })
+    }
 }
 
 fn has_movie_details(details: &VideoStreamDetailProperties) -> bool {
@@ -890,6 +890,65 @@ mod tests {
         let Some(StreamProperties::Series(series)) = &groups[0].channels[0].header.additional_properties else {
             panic!("expected series properties");
         };
+        assert_eq!(series.backdrop_path, Some(Vec::new()));
+    }
+
+    #[test]
+    fn media_server_series_without_year_or_seasons_keeps_details_and_backdrops() {
+        let mut show = series();
+        show.year = None;
+        show.release_date = None;
+        show.image_ref = Some(MediaServerImageRef::Emby {
+            input_name: "media_server".into(),
+            server_id: "server".into(),
+            item_id: "series".into(),
+            image_kind: "Primary".into(),
+            tag: Some("poster-tag".into()),
+            image_index: None,
+        });
+        show.backdrop_refs = vec![MediaServerImageRef::Emby {
+            input_name: "media_server".into(),
+            server_id: "server".into(),
+            item_id: "series".into(),
+            image_kind: "Backdrop".into(),
+            tag: Some("backdrop-0".into()),
+            image_index: Some(0),
+        }];
+
+        let groups = media_server_catalog_snapshot_to_playlist(&MediaServerCatalogSnapshot {
+            series: vec![show],
+            ..MediaServerCatalogSnapshot::default()
+        });
+
+        assert!(groups[0].channels[0].header.additional_properties.as_ref().expect("series properties").has_details());
+        let Some(StreamProperties::Series(series)) = &groups[0].channels[0].header.additional_properties else {
+            panic!("expected series properties");
+        };
+        assert_eq!(series.details, Some(SeriesStreamDetailProperties { year: None, seasons: None, episodes: None }));
+        assert_eq!(
+            series.backdrop_path,
+            Some(vec![Arc::<str>::from(
+                "media-server://image/emby/media_server/server/series?image_kind=Backdrop&tag=backdrop-0&image_index=0"
+            )])
+        );
+    }
+
+    #[test]
+    fn media_server_series_without_year_or_seasons_declares_empty_backdrops() {
+        let mut show = series();
+        show.year = None;
+        show.release_date = None;
+        show.backdrop_refs = Vec::new();
+
+        let groups = media_server_catalog_snapshot_to_playlist(&MediaServerCatalogSnapshot {
+            series: vec![show],
+            ..MediaServerCatalogSnapshot::default()
+        });
+
+        let Some(StreamProperties::Series(series)) = &groups[0].channels[0].header.additional_properties else {
+            panic!("expected series properties");
+        };
+        assert_eq!(series.details, Some(SeriesStreamDetailProperties { year: None, seasons: None, episodes: None }));
         assert_eq!(series.backdrop_path, Some(Vec::new()));
     }
 
