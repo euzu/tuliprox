@@ -39,6 +39,7 @@ pub trait Pipeline: Send + Sync {
         &self,
         candidate_id: &str,
         offset_ms: u64,
+        start_utc_ms: Option<u64>,
     ) -> impl Future<Output = Result<Self::Handle, PipelineError>> + Send;
 
     fn stop(&self, handle: Self::Handle) -> impl Future<Output = ()> + Send;
@@ -51,6 +52,14 @@ pub trait Pipeline: Send + Sync {
     /// True when the session already ended on its own (for example its
     /// encoder exited) before the supervisor could install the handle.
     fn is_dead(&self, _handle: &Self::Handle) -> bool { false }
+
+    /// Current playback position of the session as (candidate,
+    /// offset, occurrence start), captured when an idle stop under
+    /// `PauseOnIdle` pauses the channel. The boundary position
+    /// alone replays the track head, so pipelines that track
+    /// their own position report it here. `None` falls back to
+    /// the last boundary position.
+    fn position(&self, _handle: &Self::Handle) -> Option<(String, u64, Option<u64>)> { None }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -119,7 +128,7 @@ pub struct SupervisorStatus {
     pub subscribers: usize,
     pub restart_requested: bool,
     pub last_error: Option<String>,
-    pub current_position: Option<(String, u64)>,
+    pub current_position: Option<(String, u64, Option<u64>)>,
 }
 
 /// How [`ChannelSupervisor::start_and_install`] treats the new handle:
@@ -146,8 +155,8 @@ struct State<H> {
     failures: u32,
     last_error: Option<String>,
     next_attempt_at: Option<Instant>,
-    current_position: Option<(String, u64)>,
-    paused_position: Option<(String, u64)>,
+    current_position: Option<(String, u64, Option<u64>)>,
+    paused_position: Option<(String, u64, Option<u64>)>,
     idle_generation: u64,
     run_generation: u64,
     handle_session_id: u64,
@@ -234,11 +243,12 @@ impl<P: Pipeline + 'static> ChannelSupervisor<P> {
         &self,
         candidate_id: &str,
         offset_ms: u64,
+        start_utc_ms: Option<u64>,
         mode: StartInstall,
     ) -> Result<(), SupervisorError> {
         self.starting.store(true, Ordering::SeqCst);
         let _starting_guard = StartingGuard(&self.starting);
-        let result = self.pipeline.start(candidate_id, offset_ms).await;
+        let result = self.pipeline.start(candidate_id, offset_ms, start_utc_ms).await;
         let result = self.reap_if_dead(result).await;
         match result {
             Ok(handle) => {
@@ -254,7 +264,7 @@ impl<P: Pipeline + 'static> ChannelSupervisor<P> {
                     && state.subscribers == 0
                     && self.config.idle_policy != IdlePolicy::KeepRunning
                 {
-                    self.pause_at_if_needed(&mut state, candidate_id, offset_ms);
+                    self.pause_at_if_needed(&mut state, candidate_id, offset_ms, start_utc_ms);
                     self.starting.store(false, Ordering::SeqCst);
                     drop(state);
                     self.pipeline.stop(handle).await;
@@ -282,7 +292,7 @@ impl<P: Pipeline + 'static> ChannelSupervisor<P> {
                 state.next_attempt_at = None;
                 if mode != StartInstall::Restart {
                     state.paused_position = None;
-                    state.current_position = Some((candidate_id.to_string(), offset_ms));
+                    state.current_position = Some((candidate_id.to_string(), offset_ms, start_utc_ms));
                 }
                 self.starting.store(false, Ordering::SeqCst);
                 Ok(())
@@ -325,6 +335,19 @@ impl<P: Pipeline + 'static> ChannelSupervisor<P> {
     /// Registers a subscriber, starting the pipeline when needed. When the
     /// policy pauses on idle, a saved position wins over the passed one.
     pub async fn subscribe(&self, candidate_id: &str, offset_ms: u64) -> Result<(), SupervisorError> {
+        self.subscribe_at(candidate_id, offset_ms, None).await
+    }
+
+    /// Like [`Self::subscribe`], plus the scheduled occurrence
+    /// (slot start timestamp) the position was resolved from, so
+    /// the pipeline joins that exact slot instead of guessing
+    /// among repeated candidates.
+    pub async fn subscribe_at(
+        &self,
+        candidate_id: &str,
+        offset_ms: u64,
+        start_utc_ms: Option<u64>,
+    ) -> Result<(), SupervisorError> {
         let _start_guard = self.start_lock.lock().await;
         let (start_at, already_running) = {
             let mut state = self.state.lock().await;
@@ -344,7 +367,7 @@ impl<P: Pipeline + 'static> ChannelSupervisor<P> {
                 }
                 let position = match (self.config.idle_policy, &state.paused_position) {
                     (IdlePolicy::PauseOnIdle, Some(paused)) => paused.clone(),
-                    _ => (candidate_id.to_string(), offset_ms),
+                    _ => (candidate_id.to_string(), offset_ms, start_utc_ms),
                 };
                 (Some(position), false)
             }
@@ -352,8 +375,8 @@ impl<P: Pipeline + 'static> ChannelSupervisor<P> {
         if already_running {
             return Ok(());
         }
-        let Some((start_id, start_offset)) = start_at else { return Ok(()) };
-        self.start_and_install(&start_id, start_offset, StartInstall::Subscribe).await
+        let Some((start_id, start_offset, start_utc)) = start_at else { return Ok(()) };
+        self.start_and_install(&start_id, start_offset, start_utc, StartInstall::Subscribe).await
     }
 
     /// Drops one subscriber. When the last one leaves under `OnDemand` or
@@ -389,16 +412,27 @@ impl<P: Pipeline + 'static> ChannelSupervisor<P> {
             }
             let Some(handle) = state.handle.take() else { return };
             if self.config.idle_policy == IdlePolicy::PauseOnIdle {
-                state.paused_position = state.current_position.take();
+                // Prefer the live session position: the boundary
+                // position alone is the item head and would replay
+                // the part of a long track that already played.
+                let live = self.pipeline.position(&handle);
+                state.paused_position = live.or_else(|| state.current_position.clone());
+                state.current_position = None;
             }
             handle
         };
         self.pipeline.stop(handle).await;
     }
 
-    fn pause_at_if_needed(&self, state: &mut State<P::Handle>, candidate_id: &str, offset_ms: u64) {
+    fn pause_at_if_needed(
+        &self,
+        state: &mut State<P::Handle>,
+        candidate_id: &str,
+        offset_ms: u64,
+        start_utc_ms: Option<u64>,
+    ) {
         if self.config.idle_policy == IdlePolicy::PauseOnIdle {
-            state.paused_position = Some((candidate_id.to_string(), offset_ms));
+            state.paused_position = Some((candidate_id.to_string(), offset_ms, start_utc_ms));
             state.current_position = None;
         }
     }
@@ -406,7 +440,11 @@ impl<P: Pipeline + 'static> ChannelSupervisor<P> {
     /// Records the live position so `PauseOnIdle` resumes where playback was.
     pub async fn update_position(&self, candidate_id: &str, offset_ms: u64) {
         let mut state = self.state.lock().await;
-        state.current_position = Some((candidate_id.to_string(), offset_ms));
+        let start_utc_ms = match &state.current_position {
+            Some((current_id, _, current_start)) if current_id == candidate_id => *current_start,
+            _ => None,
+        };
+        state.current_position = Some((candidate_id.to_string(), offset_ms, start_utc_ms));
     }
 
     /// Asks for a restart at the next item boundary. Nothing restarts now.
@@ -423,6 +461,17 @@ impl<P: Pipeline + 'static> ChannelSupervisor<P> {
     /// any subscriber count seeded at the handoff. Skips starting when all
     /// listeners already left before start completed (unless `KeepRunning`).
     pub async fn start_boundary(&self, candidate_id: &str, offset_ms: u64) -> Result<(), SupervisorError> {
+        self.start_boundary_at(candidate_id, offset_ms, None).await
+    }
+
+    /// Like [`Self::start_boundary`], plus the scheduled
+    /// occurrence start timestamp.
+    pub async fn start_boundary_at(
+        &self,
+        candidate_id: &str,
+        offset_ms: u64,
+        start_utc_ms: Option<u64>,
+    ) -> Result<(), SupervisorError> {
         let _start_guard = self.start_lock.lock().await;
         {
             let mut state = self.state.lock().await;
@@ -439,18 +488,29 @@ impl<P: Pipeline + 'static> ChannelSupervisor<P> {
                 }
             }
             if state.subscribers == 0 && self.config.idle_policy != IdlePolicy::KeepRunning {
-                self.pause_at_if_needed(&mut state, candidate_id, offset_ms);
+                self.pause_at_if_needed(&mut state, candidate_id, offset_ms, start_utc_ms);
                 return Ok(());
             }
         }
-        self.start_and_install(candidate_id, offset_ms, StartInstall::Boundary).await
+        self.start_and_install(candidate_id, offset_ms, start_utc_ms, StartInstall::Boundary).await
     }
 
     /// Item boundary hook: applies a pending restart here and only here.
     pub async fn on_item_boundary(&self, candidate_id: &str, offset_ms: u64) -> Result<(), SupervisorError> {
+        self.on_item_boundary_at(candidate_id, offset_ms, None).await
+    }
+
+    /// Like [`Self::on_item_boundary`], plus the scheduled
+    /// occurrence start timestamp of the boundary item.
+    pub async fn on_item_boundary_at(
+        &self,
+        candidate_id: &str,
+        offset_ms: u64,
+        start_utc_ms: Option<u64>,
+    ) -> Result<(), SupervisorError> {
         {
             let mut state = self.state.lock().await;
-            state.current_position = Some((candidate_id.to_string(), offset_ms));
+            state.current_position = Some((candidate_id.to_string(), offset_ms, start_utc_ms));
             if state.stopped {
                 return Err(SupervisorError::Stopped);
             }
@@ -478,11 +538,11 @@ impl<P: Pipeline + 'static> ChannelSupervisor<P> {
                 return Err(SupervisorError::Stopped);
             }
             if state.subscribers == 0 && self.config.idle_policy != IdlePolicy::KeepRunning {
-                self.pause_at_if_needed(&mut state, candidate_id, offset_ms);
+                self.pause_at_if_needed(&mut state, candidate_id, offset_ms, start_utc_ms);
                 return Ok(());
             }
         }
-        self.start_and_install(candidate_id, offset_ms, StartInstall::Restart).await
+        self.start_and_install(candidate_id, offset_ms, start_utc_ms, StartInstall::Restart).await
     }
 
     /// Reports that the running pipeline died. The handle is stopped, the
@@ -544,13 +604,20 @@ impl<P: Pipeline + 'static> ChannelSupervisor<P> {
     }
 
     /// Stops the pipeline for good. Later subscribes fail and late failure
-    /// reports cannot restart anything.
+    /// reports cannot restart anything. Waits for an in-flight start
+    /// (which owns the start lock) to settle, so no encoder process
+    /// starts after this returns; the stopped flag set first keeps
+    /// that start from installing its late handle.
     pub async fn stop(&self) {
-        let handle = {
+        {
             let mut state = self.state.lock().await;
             state.stopped = true;
             state.last_error = None;
             state.idle_generation += 1;
+        }
+        let _start_guard = self.start_lock.lock().await;
+        let handle = {
+            let mut state = self.state.lock().await;
             state.handle.take()
         };
         if let Some(handle) = handle {
@@ -580,6 +647,7 @@ mod tests {
         dead_first_handle: AtomicBool,
         dead_checks: std::sync::atomic::AtomicU64,
         dead_from_check: std::sync::atomic::AtomicU64,
+        reported_position: StdMutex<Option<(String, u64, Option<u64>)>>,
     }
 
     impl FakePipeline {
@@ -598,12 +666,21 @@ mod tests {
         fn max_concurrent_runs(&self) -> usize { self.max_concurrent_runs.load(Ordering::SeqCst) }
 
         fn last_start(&self) -> (String, u64) { self.start_args.lock().unwrap().last().cloned().unwrap() }
+
+        fn set_reported_position(&self, position: Option<(String, u64, Option<u64>)>) {
+            *self.reported_position.lock().unwrap() = position;
+        }
     }
 
     impl Pipeline for FakePipeline {
         type Handle = u64;
 
-        async fn start(&self, candidate_id: &str, offset_ms: u64) -> Result<Self::Handle, PipelineError> {
+        async fn start(
+            &self,
+            candidate_id: &str,
+            offset_ms: u64,
+            _start_utc_ms: Option<u64>,
+        ) -> Result<Self::Handle, PipelineError> {
             let active = self.active_runs.fetch_add(1, Ordering::SeqCst) + 1;
             self.max_concurrent_runs.fetch_max(active, Ordering::SeqCst);
             self.starts.fetch_add(1, Ordering::SeqCst);
@@ -633,6 +710,10 @@ mod tests {
             let check = self.dead_checks.fetch_add(1, Ordering::SeqCst) + 1;
             let from = self.dead_from_check.load(Ordering::SeqCst);
             (self.dead_first_handle.load(Ordering::SeqCst) && *handle == 1) || (from > 0 && check >= from)
+        }
+
+        fn position(&self, _handle: &Self::Handle) -> Option<(String, u64, Option<u64>)> {
+            self.reported_position.lock().unwrap().clone()
         }
     }
 
@@ -916,7 +997,7 @@ mod tests {
         supervisor.subscribe("track-a", 100).await.unwrap();
         supervisor.update_position("track-a", 150).await;
         supervisor.subscribe("track-b", 9_999).await.unwrap();
-        assert_eq!(supervisor.status().await.current_position, Some(("track-a".to_string(), 150)));
+        assert_eq!(supervisor.status().await.current_position, Some(("track-a".to_string(), 150, None)));
     }
 
     #[tokio::test(start_paused = true)]
@@ -1041,8 +1122,14 @@ mod tests {
         assert_eq!(pipeline.stops(), 1);
         assert_eq!(pipeline.starts(), 2);
 
-        supervisor.stop().await;
+        let stop_task = tokio::spawn({
+            let sup = Arc::clone(&supervisor);
+            async move { sup.stop().await }
+        });
+        run_pending().await;
+        assert!(!stop_task.is_finished(), "stop waits for the boundary start to settle");
         tokio::time::advance(Duration::from_secs(5)).await;
+        stop_task.await.unwrap();
         let result = boundary.await.unwrap();
         assert_eq!(result, Err(SupervisorError::Stopped));
         assert!(!supervisor.is_running().await);
@@ -1227,5 +1314,47 @@ mod tests {
         tokio::time::advance(Duration::from_secs(5)).await;
         assert!(task.await.unwrap().is_err());
         assert_eq!(supervisor.status().await.state, SupervisorRuntimeState::Error);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn pause_on_idle_captures_the_active_playback_position() {
+        let pipeline = FakePipeline::new();
+        let supervisor =
+            ChannelSupervisor::new(pipeline.clone(), config(IdlePolicy::PauseOnIdle, Duration::from_secs(10)));
+        supervisor.subscribe("track-a", 0).await.unwrap();
+        // The feeder only reported the item start (offset 0); the
+        // session itself stands at 42 s into the track when the
+        // idle grace expires.
+        pipeline.set_reported_position(Some(("track-a".to_string(), 42_000, None)));
+        supervisor.unsubscribe().await;
+        run_pending().await;
+        tokio::time::advance(Duration::from_secs(10)).await;
+        run_pending().await;
+        assert_eq!(pipeline.stops(), 1);
+        supervisor.subscribe("track-b", 9_999).await.unwrap();
+        assert_eq!(pipeline.last_start(), ("track-a".to_string(), 42_000));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stop_waits_for_an_inflight_start_before_returning() {
+        let pipeline = FakePipeline::with_start_delay(Duration::from_secs(5));
+        let supervisor = ChannelSupervisor::new(pipeline.clone(), SupervisorConfig::default());
+        let subscribe_task = tokio::spawn({
+            let sup = Arc::clone(&supervisor);
+            async move { sup.subscribe("a", 0).await }
+        });
+        run_pending().await;
+        assert_eq!(pipeline.starts(), 1);
+        let stop_task = tokio::spawn({
+            let sup = Arc::clone(&supervisor);
+            async move { sup.stop().await }
+        });
+        run_pending().await;
+        assert!(!stop_task.is_finished(), "stop must wait for the in-flight start");
+        tokio::time::advance(Duration::from_secs(5)).await;
+        assert_eq!(subscribe_task.await.unwrap(), Err(SupervisorError::Stopped));
+        stop_task.await.unwrap();
+        assert_eq!(pipeline.stops(), 1, "the late handle must be stopped before stop returns");
+        assert!(!supervisor.is_running().await);
     }
 }

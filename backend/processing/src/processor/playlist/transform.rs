@@ -69,10 +69,15 @@ pub struct PipelineOutcome {
     pub rename: Option<RenameOutcome>,
     pub mapping: Option<MappingStageOutcome>,
     pub plugins: PluginRunReport,
+    /// True when the input carried items and hidden overrides hid
+    /// every one of them (managed insertions included), so an empty
+    /// result is intentional and may replace the published playlist.
+    pub hidden_all: bool,
 }
 
 impl PipelineOutcome {
     pub(crate) fn merge(&mut self, other: Self) {
+        self.hidden_all = self.hidden_all && other.hidden_all;
         self.plugins.merge(other.plugins);
         if let Some(value) = other.filter {
             let outcome = self.filter.get_or_insert_with(FilterOutcome::default);
@@ -742,6 +747,55 @@ pub(crate) async fn execute_pipe<'a, P: PluginHost>(
     .await
 }
 
+/// Applies the input override set to the source items and to the
+/// target-managed before/after vectors (they enter the buffer after
+/// the source pass). Returns applied and ambiguous counts, the
+/// hidden uuids of both vectors, and the source-only hidden count.
+/// Hidden managed items are dropped here as well.
+fn apply_input_overrides(
+    items: &mut [PlaylistItem],
+    managed: &mut ManagedStageItems,
+    overrides: Option<&TargetOverrideSet>,
+    input_name: &str,
+) -> (usize, usize, std::collections::HashSet<UUIDType>, usize) {
+    let Some(set) = overrides.filter(|set| set.has_overrides_for(input_name)) else {
+        return (0, 0, std::collections::HashSet::new(), 0);
+    };
+    let outcome = apply_overrides(items, set);
+    set.target_locked.lock().extend(outcome.target_locked);
+    set.record_ambiguous_keys(outcome.ambiguous.len());
+    let source_hidden = outcome.hidden_uuids.len();
+    let mut hidden = outcome.hidden_uuids;
+    let (managed_applied, managed_ambiguous) = apply_managed_overrides(managed, set, &mut hidden);
+    if !hidden.is_empty() {
+        let drop_hidden = |item: &PlaylistItem| resolve_item_uuid(item).is_some_and(|uuid| hidden.contains(&uuid));
+        managed.before.retain(|item| !drop_hidden(item));
+        managed.after.retain(|item| !drop_hidden(item));
+    }
+    (outcome.applied + managed_applied, outcome.ambiguous.len() + managed_ambiguous, hidden, source_hidden)
+}
+
+/// Applies the override set to the target-managed before/after
+/// vectors and collects their hidden uuids. Returns the applied
+/// and ambiguous counts for the caller's totals.
+fn apply_managed_overrides(
+    managed: &mut ManagedStageItems,
+    set: &TargetOverrideSet,
+    hidden: &mut std::collections::HashSet<UUIDType>,
+) -> (usize, usize) {
+    let mut applied = 0usize;
+    let mut ambiguous = 0usize;
+    for managed_items in [&mut managed.before, &mut managed.after] {
+        let outcome = apply_overrides(managed_items, set);
+        set.target_locked.lock().extend(outcome.target_locked);
+        set.record_ambiguous_keys(outcome.ambiguous.len());
+        applied += outcome.applied;
+        ambiguous += outcome.ambiguous.len();
+        hidden.extend(outcome.hidden_uuids);
+    }
+    (applied, ambiguous)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn execute_pipe_with_insertions<'a, P: PluginHost>(
     target: &ConfigTarget,
@@ -785,16 +839,10 @@ pub(crate) async fn execute_pipe_with_insertions<'a, P: PluginHost>(
     let mut items: Vec<PlaylistItem> = source.into_items().collect();
     let total_items = items.len();
 
-    let (applied_count, ambiguous_count, hidden_uuids) =
-        if let Some(set) = overrides.filter(|set| set.has_overrides_for(fpl.input.name.as_ref())) {
-            let outcome = apply_overrides(&mut items, set);
-            set.target_locked.lock().extend(outcome.target_locked);
-            set.record_ambiguous_keys(outcome.ambiguous.len());
-            (outcome.applied, outcome.ambiguous.len(), outcome.hidden_uuids)
-        } else {
-            (0, 0, std::collections::HashSet::new())
-        };
+    let (applied_count, ambiguous_count, hidden_uuids, source_hidden_count) =
+        apply_input_overrides(&mut items, &mut managed, overrides, fpl.input.name.as_ref());
     let hidden_count = hidden_uuids.len();
+    let managed_empty_after_hidden = managed.is_empty();
 
     items.retain_mut(|item| {
         // Hidden overrides drop the item here, before grouping, so no output type can carry it.
@@ -857,7 +905,8 @@ pub(crate) async fn execute_pipe_with_insertions<'a, P: PluginHost>(
         buffer.managed = managed;
         run_stages(buffer, target, pipe, plugins, &HookCtx::new(&target.name).with_input(&fpl.input.name), true).await
     };
-    let (groups, outcome) = result.map_err(|abort| TuliproxError::Plugin(abort.to_string()))?;
+    let (groups, mut outcome) = result.map_err(|abort| TuliproxError::Plugin(abort.to_string()))?;
+    outcome.hidden_all = total_items > 0 && source_hidden_count == total_items && managed_empty_after_hidden;
     let new_fpl = FetchedPlaylist {
         input: fpl.input,
         source: MemoryPlaylistSource::new(groups).into_source(),

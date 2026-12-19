@@ -1122,11 +1122,22 @@ async fn save_overrides(
     drop(sources);
     let rewrite = request.rewrite.clone();
     let patches = normalize_patches(&scope, &aliases, request.patches)?;
+    // A stale base revision is a conflict, checked before the
+    // rewrite verification: verification would only report the
+    // same intervening edit as a 422 mismatch. The repository
+    // apply below rechecks the revision atomically at write time.
+    let base = OverrideRevision(request.base_revision.clone());
+    let current = current_revision(app_state, &scope).await;
+    if current != base.to_string() {
+        return Err(OverrideApiError::Conflict {
+            current_revision: current,
+            message: Some("The override file changed since it was loaded; reload and repeat the change".to_string()),
+        });
+    }
     if let Some(spec) = &rewrite {
         verify_rewrite_patches(app_state, &scope, &patches, spec).await?;
     }
     let patch_items = build_patch_items(app_state, &aliases, &scope, patches).await;
-    let base = OverrideRevision(request.base_revision);
     match app_state.override_repository().apply_patches(&scope, &base, patch_items).await {
         Ok(revision) => Ok(OverrideRevisionDto { revision: revision.to_string() }),
         Err(err) => Err(write_error(app_state, &scope, err).await),
@@ -1788,61 +1799,77 @@ const EPG_PROPOSAL_MAX_GUIDE_CHANNELS: usize = 10_000;
 /// matcher.
 const EPG_PROPOSAL_MAX_ITEMS: usize = 1_000;
 
-/// Every channel of a target's EPG database as `(id, display name)` pairs, for the smart matcher.
+/// Every channel of a target's EPG database as `(id, display name)` pairs, for the smart matcher,
+/// plus whether the database held more channels than the work
+/// limit offers to the matcher.
 async fn target_guide_channels(
     app_state: &Arc<AppState>,
     target: &ConfigTarget,
-) -> Result<Vec<(String, String)>, OverrideApiError> {
+) -> Result<(Vec<(String, String)>, bool), OverrideApiError> {
     let config = app_state.app_config.config.load();
     let epg_path = get_epg_path_for_target_by_type(&config, target, TargetType::Xtream)
         .or_else(|| get_epg_path_for_target_by_type(&config, target, TargetType::M3u));
     drop(config);
     let Some(epg_path) = epg_path else {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), false));
     };
     if !tokio::fs::try_exists(&epg_path).await.unwrap_or(false) {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), false));
     }
-    with_epg_query(&app_state.epg_scans, &app_state.app_config.file_locks, &epg_path, move |query, epg_path, cancel| {
-        let mut channels = Vec::new();
-        for entry in query.iter() {
-            check_scan_cancelled(cancel)?;
-            let (_key, channel) = entry.map_err(|err| {
-                TuliproxError::RepositoryEpg(format!("Cannot read EPG database {}: {err}", epg_path.display()))
-            })?;
-            let display_name =
-                channel.title.as_deref().map(str::trim).filter(|title| !title.is_empty()).unwrap_or(&channel.id);
-            channels.push((channel.id.to_string(), display_name.to_string()));
-            if channels.len() >= EPG_PROPOSAL_MAX_GUIDE_CHANNELS {
-                break;
-            }
-        }
-        Ok(channels)
-    })
-    .await
-    .map_err(|err| OverrideApiError::internal(format!("Failed to read the EPG database: {err}")))
-}
-
-/// The smart-match configuration of the first input of the target's source block, else an enabled default.
-fn smart_match_for_target(
-    app_state: &Arc<AppState>,
-    target: &ConfigTarget,
-) -> tuliprox_core::model::EpgSmartMatchConfig {
-    let sources = app_state.app_config.sources.load();
-    if let Some(block) =
-        sources.sources.iter().find(|block| block.targets.iter().any(|candidate| candidate.name == target.name))
-    {
-        for input_name in &block.inputs {
-            if let Some(input) = sources.inputs.iter().find(|input| &input.name == input_name) {
-                if let Some(config) = input.epg.as_ref().and_then(|epg| epg.smart_match.clone()) {
-                    return config;
+    let channels = with_epg_query(
+        &app_state.epg_scans,
+        &app_state.app_config.file_locks,
+        &epg_path,
+        move |query, epg_path, cancel| {
+            let mut channels = Vec::new();
+            for entry in query.iter() {
+                check_scan_cancelled(cancel)?;
+                let (_key, channel) = entry.map_err(|err| {
+                    TuliproxError::RepositoryEpg(format!("Cannot read EPG database {}: {err}", epg_path.display()))
+                })?;
+                let display_name =
+                    channel.title.as_deref().map(str::trim).filter(|title| !title.is_empty()).unwrap_or(&channel.id);
+                channels.push((channel.id.to_string(), display_name.to_string()));
+                // One past the limit proves truncation without
+                // reading the rest of the database.
+                if channels.len() > EPG_PROPOSAL_MAX_GUIDE_CHANNELS {
+                    break;
                 }
             }
-        }
-    }
+            Ok(channels)
+        },
+    )
+    .await
+    .map_err(|err| OverrideApiError::internal(format!("Failed to read the EPG database: {err}")))?;
+    let truncated = channels.len() > EPG_PROPOSAL_MAX_GUIDE_CHANNELS;
+    let mut channels = channels;
+    channels.truncate(EPG_PROPOSAL_MAX_GUIDE_CHANNELS);
+    Ok((channels, truncated))
+}
+
+fn default_smart_match() -> tuliprox_core::model::EpgSmartMatchConfig {
     let mut dto = shared::model::EpgSmartMatchConfigDto { enabled: true, fuzzy_matching: true, ..Default::default() };
     let _ = dto.prepare();
     tuliprox_core::model::EpgSmartMatchConfig::from(dto)
+}
+
+/// The smart-match configuration of one parent input (aliases
+/// resolve to their parent), else an enabled default. Each
+/// requested item is matched under its own input's configuration,
+/// as processing would match it.
+fn smart_match_for_input(
+    app_state: &Arc<AppState>,
+    aliases: &InputAliasMap,
+    input_name: &str,
+) -> tuliprox_core::model::EpgSmartMatchConfig {
+    let parent = aliases.parent_of(input_name).unwrap_or(input_name);
+    let sources = app_state.app_config.sources.load();
+    sources
+        .inputs
+        .iter()
+        .find(|input| input.name.as_ref() == parent)
+        .and_then(|input| input.epg.as_ref().and_then(|epg| epg.smart_match.clone()))
+        .unwrap_or_else(default_smart_match)
 }
 
 async fn epg_proposals(
@@ -1859,16 +1886,40 @@ async fn epg_proposals(
         .app_config
         .get_target_by_id(request.target_id)
         .ok_or_else(|| OverrideApiError::not_found(format!("Unknown target id {}", request.target_id)))?;
-    let guide = target_guide_channels(app_state, &target).await?;
-    let smart_match = smart_match_for_target(app_state, &target);
-    let names: Vec<String> = request.items.iter().map(|item| item.name.clone()).collect();
-    // Matching is CPU-bound over the whole guide: keep it off the
-    // async workers so a large batch cannot stall streams.
-    let (threshold, proposals) = tokio::task::spawn_blocking(move || {
-        tuliprox_processing::processor::EpgIdCache::proposals_for(&names, &guide, &smart_match)
-    })
-    .await
-    .map_err(|err| OverrideApiError::internal(format!("EPG proposal matching failed: {err}")))?;
+    let (guide, guide_truncated) = target_guide_channels(app_state, &target).await?;
+    // Group by each item's own parent input: a target combining
+    // inputs matches every item under its input's smart-match
+    // configuration, including an input that disables it.
+    let aliases = InputAliasMap::from_inputs(&app_state.app_config.sources.load().inputs);
+    let mut groups: Vec<(String, Vec<usize>)> = Vec::new();
+    for (index, item) in request.items.iter().enumerate() {
+        let parent = aliases.parent_of(&item.input).unwrap_or(item.input.as_str()).to_string();
+        match groups.iter_mut().find(|(name, _)| *name == parent) {
+            Some((_, indices)) => indices.push(index),
+            None => groups.push((parent, vec![index])),
+        }
+    }
+    let mut proposals: Vec<Option<(String, u16, bool)>> = vec![None; request.items.len()];
+    let mut threshold: Option<u16> = None;
+    for (parent, indices) in &groups {
+        let smart_match = smart_match_for_input(app_state, &aliases, parent);
+        let names: Vec<String> = indices.iter().map(|&index| request.items[index].name.clone()).collect();
+        let guide = guide.clone();
+        // Matching is CPU-bound over the whole guide: keep it off
+        // the async workers so a large batch cannot stall streams.
+        let (group_threshold, group_proposals) = tokio::task::spawn_blocking(move || {
+            tuliprox_processing::processor::EpgIdCache::proposals_for(&names, &guide, &smart_match)
+        })
+        .await
+        .map_err(|err| OverrideApiError::internal(format!("EPG proposal matching failed: {err}")))?;
+        if indices.first() == Some(&0) {
+            threshold = Some(group_threshold);
+        }
+        for (index, proposal) in indices.iter().zip(group_proposals) {
+            proposals[*index] = proposal;
+        }
+    }
+    let threshold = threshold.unwrap_or_else(|| default_smart_match().match_threshold);
     let proposals = request
         .items
         .into_iter()
@@ -1889,7 +1940,7 @@ async fn epg_proposals(
             }
         })
         .collect();
-    Ok(EpgProposalsResponseDto { threshold, proposals })
+    Ok(EpgProposalsResponseDto { threshold, proposals, guide_truncated })
 }
 
 pub(super) async fn playlist_epg_proposals(

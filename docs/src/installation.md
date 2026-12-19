@@ -1,7 +1,7 @@
 # 🚀 Installation (Docker & Binaries)
 
-Tuliprox is designed to run flawlessly in modern DevOps infrastructures (Docker/Kubernetes) but can also be executed as a standalone binary on Linux,
-Windows, or macOS for lightweight setups.
+Tuliprox is designed to run flawlessly in modern DevOps infrastructures (Docker/Kubernetes) but can also be executed as a standalone binary on Linux
+and Windows (on macOS, build it from source) for lightweight setups.
 
 This guide covers the installation using precompiled artifacts. If you want to compile Tuliprox from source, create custom Docker images, or build
 the documentation yourself, please refer to the [Build & Deploy (For Professionals)](build-and-deploy.md) chapter.
@@ -103,8 +103,8 @@ Tuliprox ships a single unified Docker image (`ghcr.io/euzu/tuliprox:latest`) bu
 
 ## 2. Precompiled Standalone Binaries
 
-If you prefer running Tuliprox bare-metal without Docker, you can download the precompiled binaries for your operating system (Linux, Windows,
-macOS, ARM).
+If you prefer running Tuliprox bare-metal without Docker, you can download the precompiled binaries for your operating system (Linux,
+Windows, ARM; macOS builds from source - see [Build & Deploy](build-and-deploy.md)).
 
 1. Go to the [Releases page on GitHub](https://github.com/euzu/tuliprox/releases).
 2. Download the archive matching your OS and Architecture.

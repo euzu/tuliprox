@@ -66,6 +66,12 @@ pub struct AdminMusicViewProps {
     pub target_name: String,
 }
 
+/// Key for `AdminMusicView` bound to both the target name and the completed-load generation so
+/// reloading the same target refreshes the music view while switching targets still replaces it.
+pub fn admin_music_view_key(target_name: &str, load_generation: u32) -> String {
+    format!("{target_name}:{load_generation}")
+}
+
 /// The read-only music catalog of one target inside the admin
 /// playlist explorer. A swapped service context feeds every music
 /// component the admin target source; playback runs through the
@@ -115,6 +121,7 @@ pub fn PlaylistExplorerView() -> Html {
         _ => (ExplorerTabMode::PlaylistOnly, None),
     };
     let target_name = use_state(|| None::<String>);
+    let load_generation = use_state(|| 0u32);
     let stale_target = match playlist_req.as_ref() {
         Some(PlaylistRequest::Target(id)) => {
             let current = config.as_ref().and_then(|cfg| target_name_for_id(&cfg.sources, *id, None));
@@ -122,16 +129,20 @@ pub fn PlaylistExplorerView() -> Html {
         }
         _ => false,
     };
-    let context = PlaylistExplorerContext { playlist, playlist_request: playlist_req, error, target_name };
+    let current_load_generation = *load_generation;
+    let context =
+        PlaylistExplorerContext { playlist, playlist_request: playlist_req, error, target_name, load_generation };
 
     let playlist_body = html! { <PlaylistExplorer {stale_target} /> };
     let content = match tab_mode {
         ExplorerTabMode::MusicOnly => {
             let target = music_target.clone().unwrap_or_default();
-            html! { <AdminMusicView key={target.clone()} target_name={target.clone()} /> }
+            let music_key = admin_music_view_key(&target, current_load_generation);
+            html! { <AdminMusicView key={music_key} target_name={target} /> }
         }
         ExplorerTabMode::PlaylistAndMusic => {
             let target = music_target.clone().unwrap_or_default();
+            let music_key = admin_music_view_key(&target, current_load_generation);
             let tabs = Rc::new(vec![
                 TabItem {
                     id: "playlist".to_string(),
@@ -148,7 +159,7 @@ pub fn PlaylistExplorerView() -> Html {
                     icon: "Music".to_string(),
                     children: html! {
                         <ErrorBoundary name={translate.t("LABEL.MUSIC")}>
-                            <AdminMusicView key={target.clone()} target_name={target.clone()} />
+                            <AdminMusicView key={music_key} target_name={target} />
                         </ErrorBoundary>
                     },
                     active_class: None,
@@ -254,5 +265,15 @@ mod tests {
             explorer_tab_mode(Some(&PlaylistRequest::Target(99)), &sources),
             (ExplorerTabMode::PlaylistOnly, None)
         );
+    }
+
+    #[test]
+    fn admin_music_view_key_changes_on_reload_and_target_switch() {
+        let initial = super::admin_music_view_key("music-target", 1);
+        let reloaded_same = super::admin_music_view_key("music-target", 2);
+        let other_target = super::admin_music_view_key("other-target", 2);
+
+        assert_ne!(initial, reloaded_same, "reloading the same target must produce a fresh key");
+        assert_ne!(reloaded_same, other_target, "switching targets must produce a distinct key");
     }
 }

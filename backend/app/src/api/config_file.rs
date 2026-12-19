@@ -283,7 +283,10 @@ impl ConfigFile {
         let mut loaded_revisions = crate::config_loader::capture_batch_revisions(&sources_dto).await;
         loaded_revisions.push((PathBuf::from(&sources_file), source_revision));
         prepare_sources_batch(&mut sources_dto, true).await?;
-        let sources: SourcesConfig = SourcesConfig::try_from(sources_dto)?;
+        let mut sources: SourcesConfig = SourcesConfig::try_from(sources_dto)?;
+        if sources.templates.is_none() {
+            sources.templates.clone_from(&prepared_templates);
+        }
         let prepared_mapping =
             Self::prepare_mapping_reload(paths.mapping_file_path.as_deref(), prepared_templates.as_deref())?;
         Ok(PreparedSourcesReload {

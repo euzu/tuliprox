@@ -4495,7 +4495,7 @@ mod tests {
                 name: String::new(),
                 content_type: LibraryContentType::Music,
                 recursive: true,
-                has_name_pattern: false,
+                name_pattern: String::new(),
             }],
             "The",
         )
@@ -5436,7 +5436,7 @@ mod tests {
                 name: String::new(),
                 content_type: LibraryContentType::Music,
                 recursive: true,
-                has_name_pattern: false,
+                name_pattern: String::new(),
             }],
             "The",
         ));
@@ -5489,7 +5489,7 @@ mod tests {
                 name: String::new(),
                 content_type: LibraryContentType::Music,
                 recursive: true,
-                has_name_pattern: false,
+                name_pattern: String::new(),
             }],
             "The",
         ));
@@ -5668,7 +5668,7 @@ mod tests {
                 name: String::new(),
                 content_type: LibraryContentType::Music,
                 recursive: true,
-                has_name_pattern: false,
+                name_pattern: String::new(),
             }],
             "The",
         ));
@@ -5732,7 +5732,7 @@ mod tests {
                 name: String::new(),
                 content_type: LibraryContentType::Music,
                 recursive: true,
-                has_name_pattern: false,
+                name_pattern: String::new(),
             }],
             "The",
         ));
@@ -11097,6 +11097,7 @@ mod tests {
             format: shared::model::RadioFormat::Mp3,
             bitrate_kbps: 192,
             idle: shared::model::RadioIdle::KeepRunning,
+            ..Default::default()
         };
         let pipeline = env.state.radio.register_fake_station_for_test(&jazz_id, station_config).await;
         env.state
@@ -11240,6 +11241,7 @@ mod tests {
             format: shared::model::RadioFormat::Aac,
             bitrate_kbps: 192,
             idle: shared::model::RadioIdle::KeepRunning,
+            ..Default::default()
         };
         let pipeline = env.state.radio.register_fake_station_for_test(&jazz_id, station_config).await;
         env.state

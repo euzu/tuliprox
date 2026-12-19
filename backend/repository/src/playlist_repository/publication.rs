@@ -177,6 +177,9 @@ pub struct TargetPlaylistPersistOptions {
     pub replace_target_contents: bool,
     pub replacement_deadline: Option<Arc<TargetReplacementDeadline>>,
     pub library_empty: LibraryEmptyPublication,
+    /// Every input emptied intentionally (all items hidden), so the
+    /// empty result replaces the published playlist on every output.
+    pub intentional_empty: bool,
     pub publication_plan: PlaylistPublicationPlan,
     /// The target music catalog to publish with the outputs. `None`
     /// leaves the stored catalog untouched; `Some` replaces it in the
@@ -192,6 +195,7 @@ impl Default for TargetPlaylistPersistOptions {
             replace_target_contents: false,
             replacement_deadline: None,
             library_empty: LibraryEmptyPublication::None,
+            intentional_empty: false,
             publication_plan: PlaylistPublicationPlan::Ordinary,
             music_track_ids: None,
         }
@@ -207,6 +211,7 @@ pub(super) fn validate_target_playlist_persistence(
         return Ok(());
     }
     if !playlist_is_empty
+        || options.intentional_empty
         || options.library_empty.replaces_empty_target()
         || options.publication_plan.allows_any_empty_output()
     {
@@ -250,7 +255,7 @@ pub(super) fn validate_force_empty_output_filters(
     prepared_outputs: &[Option<Vec<PlaylistGroup>>],
     options: &TargetPlaylistPersistOptions,
 ) -> Result<(), TuliproxError> {
-    if options.replace_target_contents || options.accepted_empty_clusters.is_empty() {
+    if options.replace_target_contents || options.intentional_empty || options.accepted_empty_clusters.is_empty() {
         return Ok(());
     }
 

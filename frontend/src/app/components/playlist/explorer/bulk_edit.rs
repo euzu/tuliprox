@@ -4,8 +4,9 @@ use crate::{
         input::Input,
         playlist::explorer::{
             bulk_tools::{
-                capture_undo_state, patch_items_with_provenance, resolve_save_revision, undo_after_save, BulkTools,
-                CachedOverrideEntries,
+                capture_undo_state, override_file_dto_error, patch_items_with_provenance, resolve_save_revision,
+                translate_bulk_error, undo_after_save, BulkTools, BulkUndoEmission, CachedOverrideEntries,
+                UndoCapturePayload,
             },
             edit_panel::explorer_rating_source,
             epg_picker::EpgPicker,
@@ -505,7 +506,7 @@ pub struct BulkEditPanelProps {
     #[prop_or_default]
     pub all_items: Option<Id<Vec<Rc<UiPlaylistItem>>>>,
     #[prop_or_default]
-    pub on_capture_undo: Option<Callback<Option<Vec<ItemPatchDto>>>>,
+    pub on_capture_undo: Option<Callback<BulkUndoEmission>>,
     pub on_close: Callback<()>,
     pub on_saved: Callback<(CatalogGeneration, Vec<UiPlaylistItem>)>,
 }
@@ -656,7 +657,15 @@ pub fn BulkEditPanel(props: &BulkEditPanelProps) -> Html {
                         } else {
                             match services.playlist.get_overrides(OverrideScopeDto::Input, input_name).await {
                                 Ok(Some(f)) => {
-                                    base_revisions.insert(input_name.clone(), f.revision);
+                                    if let Some(err) = override_file_dto_error(&f) {
+                                        input_results.push(BulkInputResult {
+                                            input: input_name.clone(),
+                                            count: patches.len(),
+                                            status: BulkInputStatus::Error(err),
+                                        });
+                                    } else {
+                                        base_revisions.insert(input_name.clone(), f.revision);
+                                    }
                                 }
                                 Ok(None) => {
                                     base_revisions.insert(input_name.clone(), String::new());
@@ -709,10 +718,31 @@ pub fn BulkEditPanel(props: &BulkEditPanelProps) -> Html {
                                         .cloned()
                                         .collect();
                                     if !saved_undo.is_empty() {
-                                        callback.emit(Some(saved_undo));
+                                        let saved_revisions: HashMap<String, String> = summary
+                                            .results
+                                            .iter()
+                                            .filter_map(|res| match &res.status {
+                                                BulkInputStatus::Saved(rev) => Some((res.input.clone(), rev.clone())),
+                                                _ => None,
+                                            })
+                                            .collect();
+                                        callback.emit(BulkUndoEmission {
+                                            generation: expected_gen.clone(),
+                                            scope,
+                                            target_name: (!target_name.is_empty()).then(|| target_name.clone()),
+                                            payload: Some(UndoCapturePayload {
+                                                patches: saved_undo,
+                                                revisions: saved_revisions,
+                                            }),
+                                        });
                                     }
                                 }
-                                Some(None) => callback.emit(None),
+                                Some(None) => callback.emit(BulkUndoEmission {
+                                    generation: expected_gen.clone(),
+                                    scope,
+                                    target_name: (!target_name.is_empty()).then(|| target_name.clone()),
+                                    payload: None,
+                                }),
                                 None => {}
                             }
                         }
@@ -730,7 +760,7 @@ pub fn BulkEditPanel(props: &BulkEditPanelProps) -> Html {
                         )
                         .await;
                         if let Some(warning) = prov_warning {
-                            services.toastr.warning(warning);
+                            services.toastr.warning(translate_bulk_error(&translate, &warning));
                         }
 
                         if !patched_items.is_empty() {
@@ -745,7 +775,20 @@ pub fn BulkEditPanel(props: &BulkEditPanelProps) -> Html {
                         rev.to_string()
                     } else {
                         match services.playlist.get_overrides(OverrideScopeDto::Target, &target_name).await {
-                            Ok(Some(f)) => f.revision,
+                            Ok(Some(f)) => {
+                                if let Some(err) = override_file_dto_error(&f) {
+                                    if BulkSaveProgress::after_await(is_still_active()).reconciles_ui() {
+                                        results_summary.set(Some(summarize_bulk_results(vec![BulkInputResult {
+                                            input: target_name.clone(),
+                                            count: items.len(),
+                                            status: BulkInputStatus::Error(err),
+                                        }])));
+                                    }
+                                    is_saving.set(false);
+                                    return;
+                                }
+                                f.revision
+                            }
                             Ok(None) => String::new(),
                             Err(err) => {
                                 if BulkSaveProgress::after_await(is_still_active()).reconciles_ui() {
@@ -785,7 +828,23 @@ pub fn BulkEditPanel(props: &BulkEditPanelProps) -> Html {
                     if plan.patch_items {
                         if let Some(callback) = &on_capture_undo {
                             if let Some(emission) = undo_after_save(captured_undo.clone(), true) {
-                                callback.emit(emission);
+                                let payload = emission.map(|patches| {
+                                    let revisions = summary
+                                        .results
+                                        .iter()
+                                        .filter_map(|res| match &res.status {
+                                            BulkInputStatus::Saved(rev) => Some((res.input.clone(), rev.clone())),
+                                            _ => None,
+                                        })
+                                        .collect();
+                                    UndoCapturePayload { patches, revisions }
+                                });
+                                callback.emit(BulkUndoEmission {
+                                    generation: expected_gen.clone(),
+                                    scope,
+                                    target_name: (!target_name.is_empty()).then(|| target_name.clone()),
+                                    payload,
+                                });
                             }
                         }
                         let (patched_items, prov_warning) = patch_saved_items(
@@ -800,7 +859,7 @@ pub fn BulkEditPanel(props: &BulkEditPanelProps) -> Html {
                         )
                         .await;
                         if let Some(warning) = prov_warning {
-                            services.toastr.warning(warning);
+                            services.toastr.warning(translate_bulk_error(&translate, &warning));
                         }
                         on_saved.emit((expected_gen.clone(), patched_items));
                     }

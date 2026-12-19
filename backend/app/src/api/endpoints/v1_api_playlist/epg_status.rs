@@ -397,7 +397,10 @@ fn targets_for_input(app_config: &crate::model::AppConfig, aliases: &InputAliasM
 }
 
 /// Computes the override key for a UI playlist item without allocating dummy headers or cloning fields.
-fn override_key_of_ui_item(item: &UiPlaylistItem, aliases: &InputAliasMap) -> Option<OverrideKey> {
+pub(in crate::api::endpoints) fn override_key_of_ui_item(
+    item: &UiPlaylistItem,
+    aliases: &InputAliasMap,
+) -> Option<OverrideKey> {
     let id = item.explorer_meta.as_ref().and_then(|m| m.override_source_id.as_ref()).unwrap_or(&item.provider_id);
     let url = item.explorer_meta.as_ref().and_then(|m| m.override_source_url.as_deref()).unwrap_or(&item.url);
     override_key_for(id, url, &item.input_name, item.item_type, aliases)

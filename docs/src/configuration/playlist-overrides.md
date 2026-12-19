@@ -687,14 +687,19 @@ cluster changes. **Shift-click** a checkbox to select the range from the last cl
 - **Rewrite names**: find and replace on the per-item values. Live items rewrite `name`; VOD and series items
   rewrite `title` and `name`. Modes are a regex with capture groups (`$1`, `$2`, ...) or a simple prefix or
   suffix. The dialog previews before and after per item; items whose result would be empty are skipped and
-  listed, and an invalid regex is reported inline. The backend re-runs the same rewrite on apply and rejects
-  a value that no longer matches (`error.bulk_rewrite_mismatch`).
+  listed, and an invalid regex is reported inline. The preview starts from the values of the selected scope
+  (the same values the backend resolves on apply), and the backend re-runs the same rewrite on apply and
+  rejects a value that no longer matches (`error.bulk_rewrite_mismatch`); if the file changed since the
+  preview, the save answers `409` with the current revision instead.
 - **Match EPG** (live items, target view): proposes an `epg_channel_id` per item from the target's EPG database
-  with the same smart matcher target processing uses. The dialog lists the proposal and its score per item
-  (items without a match read *No match*); proposals at or above the configured smart-match threshold are
-  pre-selected. Applying writes `epg_channel_id` overrides for the checked rows. Proposals come from
-  `POST /api/v1/playlist/epg/proposals` (`playlist.read`); it answers `404` for an unknown target and never
-  contacts a provider.
+  with the same smart matcher target processing uses. Each item is matched under its own input's smart-match
+  configuration, so an input with smart matching disabled proposes nothing. The dialog lists the proposal
+  and its score per item (items without a match read *No match*); proposals at or above the configured
+  smart-match threshold are pre-selected. Applying writes `epg_channel_id` overrides for the checked rows.
+  Proposals come from `POST /api/v1/playlist/epg/proposals` (`playlist.read`); it answers `404` for an unknown
+  target and never contacts a provider. The search offers at most 10,000 guide channels; when the database
+  holds more, the response flags the guide as truncated (`guide_truncated`) and the dialog says so instead
+  of an unqualified *No match*.
 - **Hide / show selection**: writes the `hidden` override for the selection. Hidden items stay visible in the
   Explorer with a *Hidden* badge; the *Show hidden* toggle filters them out of the list on request. After the
   next playlist update they leave every output (M3U, Xtream, HDHomeRun, STRM) until shown again; the Explorer

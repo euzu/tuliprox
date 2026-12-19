@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, HashSet},
     path::{Path, PathBuf},
-    sync::OnceLock,
+    sync::Arc,
 };
 use tokio::sync::Mutex;
 use tuliprox_core::utils::atomic_json_store::{write_file_atomic, write_file_atomic_owner_only};
@@ -251,16 +251,38 @@ pub fn cover_image_extension(bytes: &[u8]) -> Option<&'static str> {
     }
 }
 
-/// Checks one cover upload: at most 5 MiB and JPEG or PNG bytes by
-/// magic number. The error is the stable API error code.
+/// True when the bytes form a structurally complete image of the
+/// given extension: a JPEG with SOI and EOI markers, or a PNG with
+/// signature, IHDR and the IEND trailer. Truncated uploads fail here
+/// instead of replacing a valid cover with unrenderable bytes.
+#[must_use]
+pub fn image_bytes_valid(bytes: &[u8], extension: &str) -> bool {
+    match extension {
+        "jpg" => bytes.len() >= 4 && bytes.starts_with(&[0xFF, 0xD8, 0xFF]) && bytes.ends_with(&[0xFF, 0xD9]),
+        "png" => {
+            bytes.len() >= 16
+                && bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A])
+                && bytes.get(12..16) == Some(b"IHDR")
+                && bytes.ends_with(&[0x00, 0x00, 0x00, 0x00, b'I', b'E', b'N', b'D', 0xAE, 0x42, 0x60, 0x82])
+        }
+        _ => false,
+    }
+}
+
+/// Checks one cover upload: at most 5 MiB and structurally complete
+/// JPEG or PNG bytes. The error is the stable API error code.
 pub fn validate_cover_bytes(bytes: &[u8]) -> Result<&'static str, &'static str> {
     if bytes.len() > MAX_COVER_BYTES {
         return Err("cover_too_large");
     }
-    cover_image_extension(bytes).ok_or("invalid_cover_type")
+    let extension = cover_image_extension(bytes).ok_or("invalid_cover_type")?;
+    if !image_bytes_valid(bytes, extension) {
+        return Err("invalid_cover_type");
+    }
+    Ok(extension)
 }
 
-fn is_inferred_album_artist(metadata: &MusicMetadata) -> bool {
+fn is_inferred_album_artist(metadata: &MusicMetadata, derived: Option<&DerivedMusicNames>) -> bool {
     if metadata.mb_album_artist_id.as_deref().is_some_and(|id| !id.trim().is_empty()) {
         return false;
     }
@@ -269,11 +291,6 @@ fn is_inferred_album_artist(metadata: &MusicMetadata) -> bool {
         || metadata.album_artists.iter().any(|value| !value.trim().is_empty());
     if !has_album_artist {
         return true;
-    }
-    let derived_artist =
-        metadata.source == MetadataSource::FilenameParsed || artist.eq_ignore_ascii_case(UNKNOWN_ARTIST);
-    if !derived_artist {
-        return false;
     }
     let primary_matches = metadata
         .album_artist
@@ -287,7 +304,24 @@ fn is_inferred_album_artist(metadata: &MusicMetadata) -> bool {
         .map(|value| value.trim())
         .filter(|value| !value.is_empty())
         .all(|value| value.eq_ignore_ascii_case(artist));
-    primary_matches && list_matches
+    if !(primary_matches && list_matches) {
+        return false;
+    }
+    if metadata.source == MetadataSource::FilenameParsed || artist.eq_ignore_ascii_case(UNKNOWN_ARTIST) {
+        return true;
+    }
+    // A file with any tag stores EmbeddedTags even when the artist
+    // names came from the path. The derived names tell those apart
+    // from explicit tags: the stored artist and album artist both
+    // count as inferred only when they equal the derived ones.
+    derived.is_some_and(|derived| {
+        let derived_artist = derived.artist.trim();
+        let derived_album_artist =
+            derived.album_artist.as_deref().map(str::trim).filter(|value| !value.is_empty()).unwrap_or(derived_artist);
+        let stored_album_artist =
+            metadata.album_artist.as_deref().map(str::trim).filter(|value| !value.is_empty()).unwrap_or(artist);
+        artist.eq_ignore_ascii_case(derived_artist) && stored_album_artist.eq_ignore_ascii_case(derived_album_artist)
+    })
 }
 
 fn single_value_changed(primary: &str, list: &[String], replacement: &str) -> bool {
@@ -305,13 +339,25 @@ fn single_value_changed(primary: &str, list: &[String], replacement: &str) -> bo
 /// actually changes, so grouping and ordering follow the override
 /// instead of the tag the admin replaced.
 pub fn apply_override_to_metadata(metadata: &mut MusicMetadata, override_: &TrackMetadataOverride) {
+    apply_override_to_metadata_with_derived(metadata, override_, None);
+}
+
+/// Like [`apply_override_to_metadata`], with the path-derived names
+/// of the file when the caller can compute them. The derived names
+/// decide whether the album artist was inferred from the path even
+/// when another tag marks the file as embedded-tags sourced.
+pub fn apply_override_to_metadata_with_derived(
+    metadata: &mut MusicMetadata,
+    override_: &TrackMetadataOverride,
+    derived: Option<&DerivedMusicNames>,
+) {
     if let Some(title) = &override_.title {
         if metadata.title.trim() != title.trim() {
             metadata.title_sort = None;
         }
         metadata.title.clone_from(title);
     }
-    let inferred_album_artist = is_inferred_album_artist(metadata);
+    let inferred_album_artist = is_inferred_album_artist(metadata, derived);
     if let Some(artist) = &override_.artist {
         let artist_changed = single_value_changed(&metadata.artist, &metadata.artists, artist);
         metadata.artist.clone_from(artist);
@@ -373,9 +419,20 @@ pub fn apply_override_to_entry(
     entry: &MetadataCacheEntry,
     override_: Option<&TrackMetadataOverride>,
 ) -> MetadataCacheEntry {
+    apply_override_to_entry_with_derived(entry, override_, None)
+}
+
+/// Like [`apply_override_to_entry`], with the path-derived names of
+/// the file when the caller can compute them.
+#[must_use]
+pub fn apply_override_to_entry_with_derived(
+    entry: &MetadataCacheEntry,
+    override_: Option<&TrackMetadataOverride>,
+    derived: Option<&DerivedMusicNames>,
+) -> MetadataCacheEntry {
     let mut resolved = entry.clone();
     if let (Some(override_), MediaMetadata::Music(metadata)) = (override_, &mut resolved.metadata) {
-        apply_override_to_metadata(metadata, override_);
+        apply_override_to_metadata_with_derived(metadata, override_, derived);
     }
     resolved
 }
@@ -404,30 +461,31 @@ pub struct EffectiveTrackMetadata {
     pub disc_source: &'static str,
 }
 
-fn text_layer(stored: &str, derived: &str, overridden: bool) -> &'static str {
+fn text_layer(tagged: bool, overridden: bool) -> &'static str {
     if overridden {
         "override"
-    } else if stored.trim() == derived.trim() {
-        "derived"
-    } else {
+    } else if tagged {
         "tag"
+    } else {
+        "derived"
     }
 }
 
-fn number_layer(stored: Option<u32>, derived: Option<u32>, overridden: bool) -> &'static str {
+fn number_layer(tagged: bool, overridden: bool) -> &'static str {
     if overridden {
         "override"
-    } else if stored == derived {
-        "derived"
-    } else {
+    } else if tagged {
         "tag"
+    } else {
+        "derived"
     }
 }
 
-/// Computes the effective metadata of one stored track. `derived`
-/// holds the names the file name derivation produces for the path;
-/// when it has no album artist or genre, the album artist compares
-/// against the derived artist and a stored genre counts as a tag.
+/// Computes the effective metadata of one stored track. Field
+/// layers come from the provenance the scanner recorded on the
+/// stored entry, not from value equality with the derived names;
+/// `derived` only informs the inferred album artist check. A stored
+/// genre counts as a tag because derivation produces none.
 #[must_use]
 pub fn effective_metadata(
     stored: &MusicMetadata,
@@ -439,26 +497,23 @@ pub fn effective_metadata(
     } else {
         stored.genres.clone()
     };
-    let stored_album_artist =
-        stored.album_artist.as_deref().map(str::trim).filter(|value| !value.is_empty()).unwrap_or(stored.artist.trim());
-    let inferred_album_artist = is_inferred_album_artist(stored);
+    let stored_album_artist = crate::library::primary_album_artist(stored);
+    let inferred_album_artist = is_inferred_album_artist(stored, Some(derived));
     let effective_album_artist = override_
         .and_then(|o| o.album_artist.clone())
         .or_else(|| if inferred_album_artist { override_.and_then(|o| o.artist.clone()) } else { None })
         .unwrap_or_else(|| stored_album_artist.to_string());
     let album_artist_overridden =
         override_.is_some_and(|o| o.album_artist.is_some() || (inferred_album_artist && o.artist.is_some()));
-    let derived_album_artist =
-        derived.album_artist.as_deref().map(str::trim).filter(|value| !value.is_empty()).unwrap_or(&derived.artist);
     EffectiveTrackMetadata {
         title: override_.and_then(|o| o.title.clone()).or_else(|| Some(stored.title.clone())),
-        title_source: text_layer(&stored.title, &derived.title, override_.is_some_and(|o| o.title.is_some())),
+        title_source: text_layer(stored.title_tagged, override_.is_some_and(|o| o.title.is_some())),
         artist: override_.and_then(|o| o.artist.clone()).or_else(|| Some(stored.artist.clone())),
-        artist_source: text_layer(&stored.artist, &derived.artist, override_.is_some_and(|o| o.artist.is_some())),
+        artist_source: text_layer(stored.artist_tagged, override_.is_some_and(|o| o.artist.is_some())),
         album_artist: Some(effective_album_artist),
-        album_artist_source: text_layer(stored_album_artist, derived_album_artist, album_artist_overridden),
+        album_artist_source: text_layer(stored.album_artist_tagged, album_artist_overridden),
         album: override_.and_then(|o| o.album.clone()).or_else(|| Some(stored.album.clone())),
-        album_source: text_layer(&stored.album, &derived.album, override_.is_some_and(|o| o.album.is_some())),
+        album_source: text_layer(stored.album_tagged, override_.is_some_and(|o| o.album.is_some())),
         genres: override_.and_then(|o| o.genres.clone()).unwrap_or(stored_genres.clone()),
         genre_source: if override_.is_some_and(|o| o.genres.is_some()) {
             "override"
@@ -468,11 +523,11 @@ pub fn effective_metadata(
             "tag"
         },
         year: override_.and_then(|o| o.year).or(stored.year),
-        year_source: number_layer(stored.year, derived.year, override_.is_some_and(|o| o.year.is_some())),
+        year_source: number_layer(stored.year_tagged, override_.is_some_and(|o| o.year.is_some())),
         track: override_.and_then(|o| o.track).or(stored.track),
-        track_source: number_layer(stored.track, derived.track, override_.is_some_and(|o| o.track.is_some())),
+        track_source: number_layer(stored.track_tagged, override_.is_some_and(|o| o.track.is_some())),
         disc: override_.and_then(|o| o.disc).or(stored.disc),
-        disc_source: number_layer(stored.disc, derived.disc, override_.is_some_and(|o| o.disc.is_some())),
+        disc_source: number_layer(stored.disc_tagged, override_.is_some_and(|o| o.disc.is_some())),
     }
 }
 
@@ -494,22 +549,51 @@ pub fn renumber_by_filename(paths: &[String]) -> Vec<(String, u32)> {
         .collect()
 }
 
-fn mutation_lock() -> &'static Mutex<()> {
-    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-    LOCK.get_or_init(|| Mutex::new(()))
+/// Path of one custom cover file below a metadata storage
+/// directory. Only the file name counts.
+#[must_use]
+pub fn music_override_cover_path(storage_dir: &Path, file_name: &str) -> PathBuf {
+    let name = PathBuf::from(file_name).file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
+    storage_dir.join(OVERRIDE_COVERS_PATH).join(name)
+}
+
+async fn load_overrides_file(path: &Path) -> std::io::Result<BTreeMap<String, TrackMetadataOverride>> {
+    match tokio::fs::read_to_string(path).await {
+        Ok(content) => {
+            serde_json::from_str(&content).map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(BTreeMap::new()),
+        Err(err) => Err(err),
+    }
+}
+
+/// Best-effort load of the overrides below a metadata storage
+/// directory for derived consumers (the index build): a torn or
+/// unreadable store reads as no overrides. Needs no mutation lock.
+pub async fn load_music_overrides_best_effort(storage_dir: &Path) -> BTreeMap<String, TrackMetadataOverride> {
+    let path = storage_dir.join(OVERRIDES_FILE);
+    match load_overrides_file(&path).await {
+        Ok(map) => map,
+        Err(err) => {
+            warn!("Failed to load music overrides {}: {err}; continuing without them", path.display());
+            BTreeMap::new()
+        }
+    }
 }
 
 /// The override store below one metadata storage directory. One
-/// JSON file written atomically (owner-only) under one process-wide
-/// mutation lock, so concurrent edits never lose an update.
+/// JSON file written atomically (owner-only) under the mutation
+/// lock the caller supplies, so concurrent edits never lose an
+/// update. One lock serves every store of one storage directory.
 #[derive(Clone)]
 pub struct MusicOverrideStore {
     storage_dir: PathBuf,
+    mutation_lock: Arc<Mutex<()>>,
 }
 
 impl MusicOverrideStore {
     #[must_use]
-    pub fn new(storage_dir: PathBuf) -> Self { Self { storage_dir } }
+    pub fn new(storage_dir: PathBuf, mutation_lock: Arc<Mutex<()>>) -> Self { Self { storage_dir, mutation_lock } }
 
     #[must_use]
     pub fn storage_dir(&self) -> &Path { &self.storage_dir }
@@ -524,36 +608,16 @@ impl MusicOverrideStore {
 
     /// Path of one custom cover file. Only the file name counts.
     #[must_use]
-    pub fn cover_path(&self, file_name: &str) -> PathBuf {
-        let name =
-            PathBuf::from(file_name).file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
-        self.covers_dir().join(name)
-    }
+    pub fn cover_path(&self, file_name: &str) -> PathBuf { music_override_cover_path(&self.storage_dir, file_name) }
 
     async fn load_unlocked(&self) -> std::io::Result<BTreeMap<String, TrackMetadataOverride>> {
-        let path = self.overrides_file();
-        match tokio::fs::read_to_string(&path).await {
-            Ok(content) => {
-                serde_json::from_str(&content).map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(BTreeMap::new()),
-            Err(err) => Err(err),
-        }
+        load_overrides_file(&self.overrides_file()).await
     }
 
     /// Best-effort load for derived consumers (the index build): a
     /// torn or unreadable store reads as no overrides.
     pub async fn load_best_effort(&self) -> BTreeMap<String, TrackMetadataOverride> {
-        match self.load_unlocked().await {
-            Ok(map) => map,
-            Err(err) => {
-                warn!(
-                    "Failed to load music overrides {}: {err}; continuing without them",
-                    self.overrides_file().display()
-                );
-                BTreeMap::new()
-            }
-        }
+        load_music_overrides_best_effort(&self.storage_dir).await
     }
 
     /// Loads every override by file path.
@@ -579,7 +643,7 @@ impl MusicOverrideStore {
         field_edits: &TrackMetadataPatch,
         now_ms: i64,
     ) -> std::io::Result<Option<TrackMetadataOverride>> {
-        let _guard = mutation_lock().lock().await;
+        let _guard = self.mutation_lock.lock().await;
         let mut map = self.load_unlocked().await?;
         let mut entry = map.get(file_path).cloned().unwrap_or_default();
         let previous_cover = field_edits
@@ -615,7 +679,7 @@ impl MusicOverrideStore {
         renumber: bool,
         now_ms: i64,
     ) -> std::io::Result<usize> {
-        let _guard = mutation_lock().lock().await;
+        let _guard = self.mutation_lock.lock().await;
         let mut map = self.load_unlocked().await?;
         let numbers: std::collections::HashMap<String, u32> =
             if renumber { renumber_by_filename(paths).into_iter().collect() } else { std::collections::HashMap::new() };
@@ -684,7 +748,7 @@ impl MusicOverrideStore {
         bytes: &[u8],
         now_ms: i64,
     ) -> std::io::Result<()> {
-        let _guard = mutation_lock().lock().await;
+        let _guard = self.mutation_lock.lock().await;
         let mut map = self.load_unlocked().await?;
         let mut previous_covers: Vec<String> = Vec::new();
         for (file_path, _) in assignments {
@@ -729,7 +793,7 @@ impl MusicOverrideStore {
     /// transaction and removes the superseded cover files that no
     /// entry references any more. Returns the path count.
     pub async fn clear_cover_files(&self, file_paths: &[String], now_ms: i64) -> std::io::Result<usize> {
-        let _guard = mutation_lock().lock().await;
+        let _guard = self.mutation_lock.lock().await;
         let mut map = self.load_unlocked().await?;
         let mut previous_covers: Vec<String> = Vec::new();
         for file_path in file_paths {
@@ -756,7 +820,7 @@ impl MusicOverrideStore {
     /// longer loses its override (and its custom cover file). A file
     /// that is back clears its stamp. Returns the pruned count.
     pub async fn prune_orphans(&self, live_paths: &HashSet<String>, now_ms: i64) -> std::io::Result<usize> {
-        let _guard = mutation_lock().lock().await;
+        let _guard = self.mutation_lock.lock().await;
         let mut map = self.load_unlocked().await?;
         let mut changed = false;
         let mut pruned_covers: Vec<String> = Vec::new();
@@ -827,6 +891,13 @@ mod tests {
             year: Some(1999),
             track: Some(3),
             disc: Some(1),
+            title_tagged: true,
+            artist_tagged: true,
+            album_artist_tagged: true,
+            album_tagged: true,
+            year_tagged: true,
+            track_tagged: true,
+            disc_tagged: true,
             ..MusicMetadata::default()
         }
     }
@@ -843,10 +914,28 @@ mod tests {
         }
     }
 
+    #[test]
+    fn validate_cover_bytes_rejects_a_signature_only_jpeg_and_accepts_a_real_jpeg() {
+        assert_eq!(validate_cover_bytes(&[0xFF, 0xD8, 0xFF]), Err("invalid_cover_type"));
+        assert_eq!(validate_cover_bytes(&[]), Err("invalid_cover_type"));
+        let real_jpeg: &[u8] = include_bytes!("../../../../resources/maintenance.jpg");
+        assert_eq!(validate_cover_bytes(real_jpeg), Ok("jpg"));
+    }
+
+    #[test]
+    fn effective_album_artist_prefers_the_list_primary_over_the_scalar_fallback() {
+        let mut stored = stored();
+        stored.artist = "Singer".to_string();
+        stored.album_artist = Some("Singer".to_string());
+        stored.album_artists = vec!["Band A".to_string(), "Band B".to_string()];
+        let effective = effective_metadata(&stored, &derived(), None);
+        assert_eq!(effective.album_artist.as_deref(), Some("Band A"));
+    }
+
     #[tokio::test]
     async fn store_round_trip_keeps_exact_values_and_clears_fields() {
         let dir = tempfile::tempdir().expect("temp dir");
-        let store = MusicOverrideStore::new(dir.path().to_path_buf());
+        let store = MusicOverrideStore::new(dir.path().to_path_buf(), Arc::new(Mutex::new(())));
         let patch = TrackMetadataPatch {
             title: Some(Some("New Title".to_string())),
             genres: Some(Some(vec!["Jazz".to_string(), "Live".to_string()])),
@@ -949,7 +1038,7 @@ mod tests {
     #[tokio::test]
     async fn prune_stamps_missing_files_and_removes_them_after_30_days() {
         let dir = tempfile::tempdir().expect("temp dir");
-        let store = MusicOverrideStore::new(dir.path().to_path_buf());
+        let store = MusicOverrideStore::new(dir.path().to_path_buf(), Arc::new(Mutex::new(())));
         let patch = TrackMetadataPatch { title: Some(Some("Gone".to_string())), ..TrackMetadataPatch::default() };
         store.apply("/music/gone.mp3", &patch, 0).await.expect("apply gone");
         store.apply("/music/live.mp3", &patch, 0).await.expect("apply live");
@@ -971,7 +1060,7 @@ mod tests {
     #[tokio::test]
     async fn prune_clears_the_stamp_when_the_file_returns() {
         let dir = tempfile::tempdir().expect("temp dir");
-        let store = MusicOverrideStore::new(dir.path().to_path_buf());
+        let store = MusicOverrideStore::new(dir.path().to_path_buf(), Arc::new(Mutex::new(())));
         let patch = TrackMetadataPatch { title: Some(Some("Back".to_string())), ..TrackMetadataPatch::default() };
         store.apply("/music/back.mp3", &patch, 0).await.expect("apply");
         let empty: HashSet<String> = HashSet::new();
@@ -986,7 +1075,7 @@ mod tests {
     #[tokio::test]
     async fn bulk_renumber_assigns_track_numbers_by_file_name() {
         let dir = tempfile::tempdir().expect("temp dir");
-        let store = MusicOverrideStore::new(dir.path().to_path_buf());
+        let store = MusicOverrideStore::new(dir.path().to_path_buf(), Arc::new(Mutex::new(())));
         let paths = vec![
             "/music/album/03 - Third.mp3".to_string(),
             "/music/album/01 - First.mp3".to_string(),
@@ -1025,7 +1114,10 @@ mod tests {
             Ok(vec!["Jazz".to_string(), "Live".to_string()])
         );
         assert_eq!(validate_cover_bytes(b"not an image"), Err("invalid_cover_type"));
-        assert_eq!(validate_cover_bytes(&[0xFF, 0xD8, 0xFF, 0x00]), Ok("jpg"));
+        assert_eq!(
+            validate_cover_bytes(&[0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, b'J', b'F', b'I', b'F', 0x00, 0xFF, 0xD9]),
+            Ok("jpg")
+        );
         let oversized = vec![0_u8; MAX_COVER_BYTES + 1];
         assert_eq!(validate_cover_bytes(&oversized), Err("cover_too_large"));
     }
@@ -1108,7 +1200,7 @@ mod tests {
     #[tokio::test]
     async fn set_cover_files_replaces_extension_and_removes_superseded_file() {
         let dir = tempfile::tempdir().expect("temp dir");
-        let store = MusicOverrideStore::new(dir.path().to_path_buf());
+        let store = MusicOverrideStore::new(dir.path().to_path_buf(), Arc::new(Mutex::new(())));
         store
             .set_cover_files(&[("/music/a.mp3".to_string(), "a.png".to_string())], b"png-bytes", 1000)
             .await
@@ -1127,7 +1219,7 @@ mod tests {
     #[tokio::test]
     async fn set_cover_files_removes_written_files_when_a_later_write_fails() {
         let dir = tempfile::tempdir().expect("temp dir");
-        let store = MusicOverrideStore::new(dir.path().to_path_buf());
+        let store = MusicOverrideStore::new(dir.path().to_path_buf(), Arc::new(Mutex::new(())));
         tokio::fs::create_dir_all(store.covers_dir()).await.expect("covers dir");
         // A directory at the second cover path makes its atomic
         // rename fail after the first cover file already landed.
@@ -1146,7 +1238,7 @@ mod tests {
     #[tokio::test]
     async fn clear_cover_files_keeps_file_referenced_by_another_entry() {
         let dir = tempfile::tempdir().expect("temp dir");
-        let store = MusicOverrideStore::new(dir.path().to_path_buf());
+        let store = MusicOverrideStore::new(dir.path().to_path_buf(), Arc::new(Mutex::new(())));
         let assignments = vec![
             ("/music/a.mp3".to_string(), "shared.png".to_string()),
             ("/music/b.mp3".to_string(), "shared.png".to_string()),
@@ -1168,7 +1260,7 @@ mod tests {
     #[tokio::test]
     async fn apply_clearing_the_cover_deletes_its_file() {
         let dir = tempfile::tempdir().expect("temp dir");
-        let store = MusicOverrideStore::new(dir.path().to_path_buf());
+        let store = MusicOverrideStore::new(dir.path().to_path_buf(), Arc::new(Mutex::new(())));
         store
             .set_cover_files(&[("/music/a.mp3".to_string(), "a.png".to_string())], b"png-bytes", 1000)
             .await
@@ -1183,7 +1275,7 @@ mod tests {
     #[tokio::test]
     async fn concurrent_set_and_clear_cover_keep_reference_and_file_in_agreement() {
         let dir = tempfile::tempdir().expect("temp dir");
-        let store = MusicOverrideStore::new(dir.path().to_path_buf());
+        let store = MusicOverrideStore::new(dir.path().to_path_buf(), Arc::new(Mutex::new(())));
         let path = "/music/a.mp3".to_string();
         for round in 0..10_i64 {
             let setter = store.clone();
@@ -1307,6 +1399,8 @@ mod tests {
             album_artist_sort: Some("Davis, Miles".to_string()),
             mb_album_id: Some("mb-album-1".to_string()),
             mb_release_group_id: Some("mb-rg-1".to_string()),
+            artist_tagged: true,
+            album_artist_tagged: true,
             ..MusicMetadata::default()
         };
         let derived = DerivedMusicNames {
@@ -1387,5 +1481,71 @@ mod tests {
         assert_eq!(metadata.artist, "Dario Moreno Orchestra");
         assert_eq!(metadata.album_artist.as_deref(), Some("Dario Moreno Orchestra"));
         assert_eq!(metadata.album_artists, vec!["Dario Moreno Orchestra".to_string()]);
+    }
+
+    #[test]
+    fn artist_override_follows_path_derived_album_artist_when_only_another_tag_exists() {
+        // Title-only tag: the scan stores the folder artist and
+        // album artist but marks the file EmbeddedTags. The stored
+        // artist equals the path-derived artist, so the album
+        // artist counts as inferred from the path.
+        let metadata = MusicMetadata {
+            title: "Tag Title".to_string(),
+            artist: "Folder Artist".to_string(),
+            album_artist: Some("Folder Artist".to_string()),
+            album: "Folder Album".to_string(),
+            source: crate::library::metadata::MetadataSource::EmbeddedTags,
+            artists: vec!["Folder Artist".to_string()],
+            album_artists: vec!["Folder Artist".to_string()],
+            mb_album_id: Some("mb-album-1".to_string()),
+            mb_release_group_id: Some("mb-rg-1".to_string()),
+            ..MusicMetadata::default()
+        };
+        let derived = DerivedMusicNames {
+            artist: "Folder Artist".to_string(),
+            album_artist: None,
+            album: "Folder Album".to_string(),
+            title: "Folder Title".to_string(),
+            track: None,
+            disc: None,
+            year: None,
+        };
+        let override_ = TrackMetadataOverride { artist: Some("New Artist".to_string()), ..Default::default() };
+
+        let effective = effective_metadata(&metadata, &derived, Some(&override_));
+        assert_eq!(effective.artist.as_deref(), Some("New Artist"));
+        assert_eq!(effective.album_artist.as_deref(), Some("New Artist"));
+        assert_eq!(effective.album_artist_source, "override");
+
+        let mut applied = metadata.clone();
+        apply_override_to_metadata_with_derived(&mut applied, &override_, Some(&derived));
+        assert_eq!(applied.artist, "New Artist");
+        assert_eq!(applied.album_artist.as_deref(), Some("New Artist"));
+        assert_eq!(applied.album_artists, vec!["New Artist".to_string()]);
+        assert_eq!(applied.mb_album_id, None);
+        assert_eq!(applied.mb_release_group_id, None);
+
+        // Explicit artist tags differ from the derived names, so
+        // the album credit stays with the tag value.
+        let mut explicit = metadata.clone();
+        explicit.artist = "Tag Artist".to_string();
+        explicit.artists = vec!["Tag Artist".to_string()];
+        explicit.album_artist = Some("Tag Artist".to_string());
+        explicit.album_artists = vec!["Tag Artist".to_string()];
+        let explicit_effective = effective_metadata(&explicit, &derived, Some(&override_));
+        assert_eq!(explicit_effective.album_artist.as_deref(), Some("Tag Artist"));
+        apply_override_to_metadata_with_derived(&mut explicit, &override_, Some(&derived));
+        assert_eq!(explicit.artist, "New Artist");
+        assert_eq!(explicit.album_artist.as_deref(), Some("Tag Artist"));
+    }
+
+    #[tokio::test]
+    async fn read_only_helpers_need_no_lock_and_sanitize_cover_names() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        assert!(load_music_overrides_best_effort(dir.path()).await.is_empty());
+        assert_eq!(
+            music_override_cover_path(dir.path(), "../evil.png"),
+            dir.path().join("music_covers").join("evil.png")
+        );
     }
 }

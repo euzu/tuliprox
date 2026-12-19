@@ -6,7 +6,8 @@
 
 use crate::{
     error::TuliproxError,
-    foundation::get_filter,
+    foundation::{get_filter, Filter},
+    model::PatternTemplate,
     utils::{get_trimmed_string, Internable},
 };
 use std::{collections::HashSet, sync::Arc};
@@ -101,7 +102,7 @@ pub const fn default_radio_bitrate_kbps() -> u16 { 192 }
 const fn is_default_radio_bitrate_kbps(value: &u16) -> bool { *value == default_radio_bitrate_kbps() }
 
 /// One radio station of a `music_radio` input.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RadioStationDto {
     #[serde(with = "crate::utils::arc_str_serde")]
@@ -110,6 +111,8 @@ pub struct RadioStationDto {
     pub logo: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub filter: Option<String>,
+    #[serde(skip)]
+    pub t_filter: Option<Filter>,
     #[serde(default, skip_serializing_if = "RadioOrder::is_default")]
     pub order: RadioOrder,
     #[serde(default, skip_serializing_if = "RadioFormat::is_default")]
@@ -120,12 +123,25 @@ pub struct RadioStationDto {
     pub idle: RadioIdle,
 }
 
+impl PartialEq for RadioStationDto {
+    fn eq(&self, other: &Self) -> bool {
+        self.name == other.name
+            && self.logo == other.logo
+            && self.filter == other.filter
+            && self.order == other.order
+            && self.format == other.format
+            && self.bitrate_kbps == other.bitrate_kbps
+            && self.idle == other.idle
+    }
+}
+
 impl Default for RadioStationDto {
     fn default() -> Self {
         Self {
             name: "".intern(),
             logo: None,
             filter: None,
+            t_filter: None,
             order: RadioOrder::default(),
             format: RadioFormat::default(),
             bitrate_kbps: default_radio_bitrate_kbps(),
@@ -169,7 +185,7 @@ impl super::ConfigInputDto {
     /// `music_radio` input carries one, station names are unique per
     /// input, bitrates stay inside the encoder range and the filter
     /// text parses with the shared filter DSL.
-    pub(crate) fn prepare_radio_input(&mut self) -> Result<(), TuliproxError> {
+    pub(crate) fn prepare_radio_input(&mut self, templates: Option<&[PatternTemplate]>) -> Result<(), TuliproxError> {
         use super::InputType;
         if self.input_type != InputType::MusicRadio {
             if self.radio.is_some() {
@@ -216,14 +232,18 @@ impl super::ConfigInputDto {
             }
             station.logo = get_trimmed_string(station.logo.as_deref());
             station.filter = get_trimmed_string(station.filter.as_deref());
-            if let Some(filter) = station.filter.as_deref() {
-                get_filter(filter, None).map_err(|err| {
-                    TuliproxError::ConfigInput(format!(
-                        "radio station '{}' has an invalid filter: {err} (input: {})",
-                        station.name, self.name
-                    ))
-                })?;
-            }
+            station.t_filter = station
+                .filter
+                .as_deref()
+                .map(|filter| {
+                    get_filter(filter, templates).map_err(|err| {
+                        TuliproxError::ConfigInput(format!(
+                            "radio station '{}' has an invalid filter: {err} (input: {})",
+                            station.name, self.name
+                        ))
+                    })
+                })
+                .transpose()?;
         }
         Ok(())
     }
@@ -361,5 +381,20 @@ mod tests {
     fn decode_id_part_rejects_a_plus_sign_in_an_escape() {
         assert_eq!(parse_radio_station_id("%+1::Jazz"), None);
         assert_eq!(parse_radio_station_id("%41::Jazz"), Some(("A".to_string(), "Jazz".to_string())));
+    }
+
+    #[test]
+    fn station_filter_uses_config_templates() {
+        let mut templates = vec![crate::model::PatternTemplate {
+            name: "JAZZ".to_string(),
+            value: crate::model::TemplateValue::Single(r#"Genre = "Jazz""#.to_string()),
+            placeholder: String::new(),
+        }];
+        let prepared = crate::foundation::prepare_templates(&mut templates).expect("templates prepare");
+        let mut dto: super::super::ConfigInputDto = serde_saphyr::from_str(
+            "name: radio\ntype: music_radio\nradio:\n  stations:\n    - name: Jazz\n      filter: \"!JAZZ!\"\n",
+        )
+        .expect("yaml parses");
+        dto.prepare(0, false, &HashSet::new(), Some(&prepared)).expect("templated filter prepares");
     }
 }

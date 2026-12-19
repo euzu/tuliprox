@@ -102,7 +102,8 @@ pub fn rewrite_value(
         NameRewriteSpecDto::Prefix { prefix } => format!("{prefix}{current}"),
         NameRewriteSpecDto::Suffix { suffix } => format!("{current}{suffix}"),
     };
-    if result.trim().is_empty() {
+    let result = result.trim().to_string();
+    if result.is_empty() {
         return Err(BulkOpError::new("error.bulk_empty_result"));
     }
     Ok(result)
@@ -174,5 +175,13 @@ mod tests {
         assert_eq!(rewrite_value_auto("Alpha", &wipe).map_err(|e| e.message_key), Err("error.bulk_empty_result"));
         let blank = NameRewriteSpecDto::Regex { pattern: "Alpha".to_string(), replacement: "  ".to_string() };
         assert_eq!(rewrite_value_auto("Alpha", &blank).map_err(|e| e.message_key), Err("error.bulk_empty_result"));
+    }
+
+    #[test]
+    fn rewrite_trims_surrounding_whitespace_so_the_result_passes_name_validation() {
+        let strip = NameRewriteSpecDto::Regex { pattern: r"^\[UK\]".to_string(), replacement: String::new() };
+        assert_eq!(rewrite_value_auto("[UK] News", &strip), Ok("News".to_string()));
+        let suffix_space = NameRewriteSpecDto::Regex { pattern: r"(\S+)$".to_string(), replacement: "$1 ".to_string() };
+        assert_eq!(rewrite_value_auto("News", &suffix_space), Ok("News".to_string()));
     }
 }

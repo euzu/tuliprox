@@ -277,6 +277,7 @@ impl Publication {
             }],
             processing: PipelineStats::default(),
             accepted_empty_clusters: ClusterFlags::empty(),
+            intentional_empty: false,
             library_empty: tuliprox_repository::LibraryEmptyPublication::None,
             analytics_input: TargetAnalyticsInput::default(),
             overrides: Arc::clone(&self.overrides),

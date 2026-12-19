@@ -215,6 +215,12 @@ struct Session {
     core: SessionCore,
     encoder_done: AtomicBool,
     transitions: SharedVec<(u64, String)>,
+    /// Item the feeder is currently feeding. The supervisor reads
+    /// the live position from it when an idle stop pauses the
+    /// channel mid-track.
+    current_item: std::sync::Mutex<Option<CurrentItem>>,
+    fed_samples: AtomicU64,
+    lead_samples: AtomicU64,
     #[cfg(test)]
     spawned_pids: SharedVec<u32>,
 }
@@ -225,12 +231,25 @@ impl std::ops::Deref for Session {
     fn deref(&self) -> &Self::Target { &self.core }
 }
 
+/// The item the feeder is currently feeding.
+#[derive(Debug, Clone)]
+struct CurrentItem {
+    candidate_id: String,
+    offset_ms: u64,
+    start_samples: u64,
+    duration_ms: u64,
+    start_utc_ms: Option<u64>,
+}
+
 impl Session {
     fn new() -> Self {
         Self {
             core: SessionCore::new(),
             encoder_done: AtomicBool::new(false),
             transitions: shared_vec(),
+            current_item: std::sync::Mutex::new(None),
+            fed_samples: AtomicU64::new(0),
+            lead_samples: AtomicU64::new(0),
             #[cfg(test)]
             spawned_pids: shared_vec(),
         }
@@ -255,6 +274,46 @@ impl Session {
     fn record_transition(&self, samples: u64, title: &str) {
         let mut transitions = self.transitions.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         transitions.push((samples, title.to_string()));
+    }
+
+    fn record_item_start(
+        &self,
+        samples: u64,
+        candidate_id: &str,
+        offset_ms: u64,
+        duration_ms: u64,
+        start_utc_ms: Option<u64>,
+    ) {
+        let mut current = self.current_item.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        *current = Some(CurrentItem {
+            candidate_id: candidate_id.to_string(),
+            offset_ms,
+            start_samples: samples,
+            duration_ms,
+            start_utc_ms,
+        });
+    }
+
+    fn clear_current_item(&self) {
+        let mut current = self.current_item.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        *current = None;
+    }
+
+    fn set_fed_samples(&self, samples: u64) { self.fed_samples.store(samples, Ordering::SeqCst); }
+
+    fn set_lead_samples(&self, samples: u64) { self.lead_samples.store(samples, Ordering::SeqCst); }
+
+    /// Live playback position inside the item being fed, derived
+    /// from the paced fed-sample count minus the pacer lead (the
+    /// feeder writes that far ahead of real time). Capped at the
+    /// item end; `None` outside an item (silence spans).
+    fn position(&self) -> Option<(String, u64, Option<u64>)> {
+        let current = self.current_item.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()?;
+        let fed = self.fed_samples.load(Ordering::SeqCst);
+        let lead = self.lead_samples.load(Ordering::SeqCst);
+        let elapsed_ms = fed.saturating_sub(current.start_samples).saturating_sub(lead) / u64::from(SAMPLE_RATE / 1000);
+        let position_ms = current.offset_ms.saturating_add(elapsed_ms).min(current.duration_ms);
+        Some((current.candidate_id, position_ms, current.start_utc_ms))
     }
 
     fn title_at(&self, start: u64, end: u64) -> Option<String> {
@@ -287,12 +346,13 @@ struct SeqItem {
     path: Option<PathBuf>,
     duration_ms: u64,
     offset_ms: u64,
+    start_utc_ms: Option<u64>,
 }
 
 /// Called from the feeder task at the start of every scheduled item
 /// with the item candidate id and its start offset. The hook must
 /// not block the feeder; hosts spawn their boundary handling.
-type TransitionHook = Arc<dyn Fn(String, u64) + Send + Sync>;
+type TransitionHook = Arc<dyn Fn(String, u64, Option<u64>) + Send + Sync>;
 
 /// Called from the reader task when the encoder exits without a stop
 /// signal, with the id of the session that ended. Hosts report the
@@ -303,17 +363,62 @@ pub type FailureHook = Arc<dyn Fn(u64) + Send + Sync>;
 static NEXT_SESSION_ID: AtomicU64 = AtomicU64::new(1);
 
 enum FeederCursor {
-    Start { candidate_id: String, offset_ms: u64 },
+    Start { candidate_id: String, offset_ms: u64, start_utc_ms: Option<u64> },
     AtUtcMs(u64),
     Exhausted,
 }
 
-fn seq_item(source: &dyn TrackSource, candidate_id: String, duration_ms: u64, offset_ms: u64) -> SeqItem {
+fn seq_item(
+    source: &dyn TrackSource,
+    candidate_id: String,
+    duration_ms: u64,
+    offset_ms: u64,
+    start_utc_ms: Option<u64>,
+) -> SeqItem {
     let (path, title) = match source.track(&candidate_id) {
         Some(info) => (Some(info.path), info.title),
         None => (None, candidate_id.clone()),
     };
-    SeqItem { candidate_id, title, path, duration_ms, offset_ms }
+    SeqItem { candidate_id, title, path, duration_ms, offset_ms, start_utc_ms }
+}
+
+/// Index of the slot a feeder start joins. An explicit
+/// occurrence wins outright: the heuristic cannot tell a cold
+/// start at a slot boundary from a boundary restart joining the
+/// next slot when both carry offset 0. Without one, a boundary
+/// restart fires one lead ahead of the new item, so at offset 0
+/// a future slot inside the lead window wins over the covering
+/// slot.
+fn feeder_start_index(
+    items: &[crate::playout::PlayoutItem],
+    candidate_id: &str,
+    offset_ms: u64,
+    start_utc_ms: Option<u64>,
+    now_ms: u64,
+    lead_ms: u64,
+) -> Option<usize> {
+    let matches: Vec<usize> =
+        items.iter().enumerate().filter(|(_, item)| item.candidate_id == candidate_id).map(|(i, _)| i).collect();
+    let exact = start_utc_ms.and_then(|start| {
+        items.iter().position(|item| item.candidate_id == candidate_id && item.start_utc_ms == start)
+    });
+    let covering = matches.iter().copied().find(|&i| items[i].start_utc_ms <= now_ms && now_ms < items[i].end_utc_ms());
+    exact.or_else(|| {
+        if offset_ms == 0 {
+            let lead_end = now_ms.saturating_add(lead_ms);
+            matches
+                .iter()
+                .copied()
+                .find(|&i| items[i].start_utc_ms >= now_ms && items[i].start_utc_ms <= lead_end)
+                .or(covering)
+                .or_else(|| matches.iter().copied().find(|&i| items[i].start_utc_ms >= now_ms))
+                .or_else(|| matches.first().copied())
+        } else {
+            covering
+                .or_else(|| matches.iter().copied().find(|&i| items[i].end_utc_ms() > now_ms))
+                .or_else(|| matches.first().copied())
+        }
+    })
 }
 
 /// Fetches the next scheduled track for the feeder from the shared playout,
@@ -327,46 +432,19 @@ fn next_feeder_item(
 ) -> Option<SeqItem> {
     loop {
         match std::mem::replace(cursor, FeederCursor::Exhausted) {
-            FeederCursor::Start { candidate_id, offset_ms } => {
+            FeederCursor::Start { candidate_id, offset_ms, start_utc_ms } => {
                 let now_ms = epoch_ms_now();
                 let found = {
                     let guard = playout.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                     let items = guard.items();
-                    let matches: Vec<usize> = items
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, item)| item.candidate_id == candidate_id)
-                        .map(|(i, _)| i)
-                        .collect();
-                    // A boundary restart fires one lead ahead of the new
-                    // item, so at offset 0 prefer a future slot inside the
-                    // lead window before falling back to the covering slot.
-                    let covering = matches
-                        .iter()
-                        .copied()
-                        .find(|&i| items[i].start_utc_ms <= now_ms && now_ms < items[i].end_utc_ms());
-                    let start_index = if offset_ms == 0 {
-                        let lead_end = now_ms.saturating_add(lead_ms);
-                        matches
-                            .iter()
-                            .copied()
-                            .find(|&i| items[i].start_utc_ms >= now_ms && items[i].start_utc_ms <= lead_end)
-                            .or(covering)
-                            .or_else(|| matches.iter().copied().find(|&i| items[i].start_utc_ms >= now_ms))
-                            .or_else(|| matches.first().copied())
-                    } else {
-                        covering
-                            .or_else(|| matches.iter().copied().find(|&i| items[i].end_utc_ms() > now_ms))
-                            .or_else(|| matches.first().copied())
-                    };
-                    start_index.map(|index| {
+                    feeder_start_index(items, &candidate_id, offset_ms, start_utc_ms, now_ms, lead_ms).map(|index| {
                         let item = &items[index];
-                        (item.candidate_id.clone(), item.duration_ms, item.end_utc_ms())
+                        (item.candidate_id.clone(), item.duration_ms, item.end_utc_ms(), Some(item.start_utc_ms))
                     })
                 };
-                if let Some((id, duration_ms, end_utc_ms)) = found {
+                if let Some((id, duration_ms, end_utc_ms, item_start_utc_ms)) = found {
                     *cursor = FeederCursor::AtUtcMs(end_utc_ms);
-                    return Some(seq_item(source, id, duration_ms, offset_ms));
+                    return Some(seq_item(source, id, duration_ms, offset_ms, item_start_utc_ms));
                 }
                 if let Some(info) = source.track(&candidate_id) {
                     // Resume the playout right after this track instead
@@ -379,6 +457,7 @@ fn next_feeder_item(
                         path: Some(info.path),
                         duration_ms: info.duration_ms,
                         offset_ms,
+                        start_utc_ms: None,
                     });
                 }
                 *cursor = FeederCursor::AtUtcMs(now_ms);
@@ -393,22 +472,34 @@ fn next_feeder_item(
                     guard
                         .item_at(cursor_ms)
                         .map(|(item, offset_ms)| {
-                            (item.candidate_id.clone(), item.duration_ms, offset_ms, item.end_utc_ms())
+                            (
+                                item.candidate_id.clone(),
+                                item.duration_ms,
+                                offset_ms,
+                                item.end_utc_ms(),
+                                Some(item.start_utc_ms),
+                            )
                         })
                         .or_else(|| {
                             guard.items().iter().find(|item| item.end_utc_ms() > cursor_ms).map(|item| {
                                 let offset_ms = cursor_ms.saturating_sub(item.start_utc_ms);
-                                (item.candidate_id.clone(), item.duration_ms, offset_ms, item.end_utc_ms())
+                                (
+                                    item.candidate_id.clone(),
+                                    item.duration_ms,
+                                    offset_ms,
+                                    item.end_utc_ms(),
+                                    Some(item.start_utc_ms),
+                                )
                             })
                         })
                 };
-                if let Some((id, duration_ms, offset_ms, end_utc_ms)) = next {
+                if let Some((id, duration_ms, offset_ms, end_utc_ms, item_start_utc_ms)) = next {
                     if end_utc_ms > cursor_ms {
                         *cursor = FeederCursor::AtUtcMs(end_utc_ms);
                     } else {
                         *cursor = FeederCursor::AtUtcMs(cursor_ms.max(wall_now));
                     }
-                    return Some(seq_item(source, id, duration_ms, offset_ms));
+                    return Some(seq_item(source, id, duration_ms, offset_ms, item_start_utc_ms));
                 }
                 // Stay retryable: the feeder loop streams silence and
                 // queries the playout again, so an empty or pruned
@@ -509,6 +600,7 @@ async fn write_paced(
         }
     }
     *total_samples = total_samples.saturating_add((bytes.len() / BYTES_PER_SAMPLE) as u64);
+    session.set_fed_samples(*total_samples);
     let deadline = pacer.deadline(*total_samples);
     tokio::select! {
         biased;
@@ -550,14 +642,18 @@ async fn run_feeder(
     resolver: Arc<dyn CollectionResolver>,
     start_id: String,
     start_offset_ms: u64,
+    start_utc_ms: Option<u64>,
     settings: AudioSettings,
     session: Arc<Session>,
     transition_hook: Option<TransitionHook>,
 ) {
     let pacer = Pacer::new(Instant::now(), settings.lead, SAMPLE_RATE);
+    let lead_samples =
+        u64::try_from(settings.lead.as_millis()).unwrap_or(u64::MAX).saturating_mul(u64::from(SAMPLE_RATE / 1000));
+    session.set_lead_samples(lead_samples);
     let lead_ms = u64::try_from(settings.lead.as_millis()).unwrap_or(u64::MAX);
     let mut total_samples: u64 = 0;
-    let mut cursor = FeederCursor::Start { candidate_id: start_id, offset_ms: start_offset_ms };
+    let mut cursor = FeederCursor::Start { candidate_id: start_id, offset_ms: start_offset_ms, start_utc_ms };
     let mut cleared_title = false;
     'outer: loop {
         while let Some(item) = next_feeder_item(&playout, source.as_ref(), resolver.as_ref(), &mut cursor, lead_ms) {
@@ -566,8 +662,15 @@ async fn run_feeder(
             }
             cleared_title = false;
             session.record_transition(total_samples, &item.title);
+            session.record_item_start(
+                total_samples,
+                &item.candidate_id,
+                item.offset_ms,
+                item.duration_ms,
+                item.start_utc_ms,
+            );
             if let Some(hook) = &transition_hook {
-                hook(item.candidate_id.clone(), item.offset_ms);
+                hook(item.candidate_id.clone(), item.offset_ms, item.start_utc_ms);
             }
             let offset_samples = item.offset_ms.saturating_mul(u64::from(SAMPLE_RATE) / 1000);
             let target = item.duration_ms.saturating_mul(u64::from(SAMPLE_RATE) / 1000).saturating_sub(offset_samples);
@@ -597,6 +700,7 @@ async fn run_feeder(
         // and retry the playout so added items resume cleanly.
         if !cleared_title {
             session.record_transition(total_samples, "");
+            session.clear_current_item();
             cleared_title = true;
         }
         for _ in 0..50 {
@@ -769,6 +873,9 @@ impl AudioHandle {
     /// so installing this handle would only wedge listeners on EOF.
     pub fn is_dead(&self) -> bool { self.fanout.is_closed() || self.session.encoder_finished() }
 
+    /// Live playback position inside the item being fed.
+    pub fn position(&self) -> Option<(String, u64, Option<u64>)> { self.session.position() }
+
     /// Signals stop and joins both tasks. Consumes the handle so a
     /// session cannot be shut down twice.
     pub async fn shutdown(mut self) {
@@ -897,7 +1004,12 @@ impl AudioPipeline {
 impl Pipeline for AudioPipeline {
     type Handle = AudioHandle;
 
-    async fn start(&self, candidate_id: &str, offset_ms: u64) -> Result<Self::Handle, PipelineError> {
+    async fn start(
+        &self,
+        candidate_id: &str,
+        offset_ms: u64,
+        start_utc_ms: Option<u64>,
+    ) -> Result<Self::Handle, PipelineError> {
         let permit = match &self.limiter {
             Some(limiter) => Some(
                 limiter
@@ -943,6 +1055,7 @@ impl Pipeline for AudioPipeline {
             Arc::clone(&self.resolver),
             candidate_id.to_string(),
             offset_ms,
+            start_utc_ms,
             feeder_settings,
             feeder_session,
             transition_hook,
@@ -964,6 +1077,8 @@ impl Pipeline for AudioPipeline {
     fn session_id(&self, handle: &Self::Handle) -> u64 { handle.session_id() }
 
     fn is_dead(&self, handle: &Self::Handle) -> bool { handle.is_dead() }
+
+    fn position(&self, handle: &Self::Handle) -> Option<(String, u64, Option<u64>)> { handle.position() }
 }
 
 #[cfg(test)]
@@ -1116,7 +1231,7 @@ mod tests {
             ("a".to_string(), TrackInfo::new("/a.wav", "Artist A - Title A", 2_000)),
             ("b".to_string(), TrackInfo::new("/b.wav", "Artist B - Title B", 2_000)),
         ]);
-        let mut cursor = FeederCursor::Start { candidate_id: "a".to_string(), offset_ms: 500 };
+        let mut cursor = FeederCursor::Start { candidate_id: "a".to_string(), offset_ms: 500, start_utc_ms: None };
         let first = next_feeder_item(&playout, &source, &resolver, &mut cursor, 2_000).unwrap();
         let second = next_feeder_item(&playout, &source, &resolver, &mut cursor, 2_000).unwrap();
         assert_eq!((first.candidate_id.as_str(), second.candidate_id.as_str()), ("a", "b"));
@@ -1131,12 +1246,13 @@ mod tests {
         let resolver = StaticResolver::default();
         let playout = Mutex::new(Playout::build_with_horizon(&resolver, AnyEnumerator::chronological(), 0, 1_000));
         let source = StaticTrackSource::new(vec![("x".to_string(), TrackInfo::new("/x.wav", "X - Y", 3_000))]);
-        let mut cursor = FeederCursor::Start { candidate_id: "x".to_string(), offset_ms: 250 };
+        let mut cursor = FeederCursor::Start { candidate_id: "x".to_string(), offset_ms: 250, start_utc_ms: None };
         let item = next_feeder_item(&playout, &source, &resolver, &mut cursor, 2_000).unwrap();
         assert_eq!(item.candidate_id, "x");
         assert_eq!((item.title.as_str(), item.duration_ms, item.offset_ms), ("X - Y", 3_000, 250));
         assert!(next_feeder_item(&playout, &source, &resolver, &mut cursor, 2_000).is_none());
-        let mut missing_cursor = FeederCursor::Start { candidate_id: "missing".to_string(), offset_ms: 0 };
+        let mut missing_cursor =
+            FeederCursor::Start { candidate_id: "missing".to_string(), offset_ms: 0, start_utc_ms: None };
         assert!(next_feeder_item(&playout, &source, &resolver, &mut missing_cursor, 2_000).is_none());
     }
 
@@ -1157,7 +1273,7 @@ mod tests {
         let playout = Mutex::new(Playout::from_data(data, &collection));
         let source = StaticTrackSource::new(vec![("x".to_string(), TrackInfo::new("/x.wav", "X", 10_000))]);
         let resolver = StaticResolver::new(collection);
-        let mut cursor = FeederCursor::Start { candidate_id: "x".to_string(), offset_ms: 0 };
+        let mut cursor = FeederCursor::Start { candidate_id: "x".to_string(), offset_ms: 0, start_utc_ms: None };
         let item = next_feeder_item(&playout, &source, &resolver, &mut cursor, 2_000).unwrap();
         assert_eq!(item.duration_ms, 20_000);
     }
@@ -1179,7 +1295,7 @@ mod tests {
             ("x".to_string(), TrackInfo::new("/x.wav", "X", 3_000)),
         ]);
         let resolver = StaticResolver::new(collection);
-        let mut cursor = FeederCursor::Start { candidate_id: "x".to_string(), offset_ms: 250 };
+        let mut cursor = FeederCursor::Start { candidate_id: "x".to_string(), offset_ms: 250, start_utc_ms: None };
         let first = next_feeder_item(&playout, &source, &resolver, &mut cursor, 2_000).unwrap();
         assert_eq!(first.candidate_id, "x");
         let second = next_feeder_item(&playout, &source, &resolver, &mut cursor, 2_000).unwrap();
@@ -1446,7 +1562,7 @@ mod tests {
         assert_eq!(expected_tags.len(), 2);
         let pipeline = AudioPipeline::new(test_settings(), source, resolver, playout, None);
         let mut reader = pipeline.fanout().subscribe_live();
-        let handle = pipeline.start(&first_id, 0).await.unwrap();
+        let handle = pipeline.start(&first_id, 0, None).await.unwrap();
         assert!(handle.encoder_pid().is_some());
         let chunks = collect_until(&mut reader, Duration::from_secs(20), |chunks| {
             distinct_tags(chunks) == expected_tags
@@ -1506,10 +1622,10 @@ mod tests {
         let pipeline = AudioPipeline::new(test_settings(), source, resolver, playout, None);
         let events = Arc::new(std::sync::Mutex::new(Vec::<(String, u64)>::new()));
         let recorded = Arc::clone(&events);
-        pipeline.set_transition_hook(Arc::new(move |candidate_id, offset_ms| {
+        pipeline.set_transition_hook(Arc::new(move |candidate_id, offset_ms, _start_utc_ms| {
             recorded.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push((candidate_id, offset_ms));
         }));
-        let handle = pipeline.start(&first_id, 0).await.unwrap();
+        let handle = pipeline.start(&first_id, 0, None).await.unwrap();
         let started = StdInstant::now();
         while started.elapsed() < Duration::from_secs(15) {
             if events.lock().unwrap_or_else(std::sync::PoisonError::into_inner).len() >= 2 {
@@ -1520,10 +1636,13 @@ mod tests {
         pipeline.stop(handle).await;
         tokio::time::sleep(Duration::from_millis(300)).await;
         let events = events.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+        // The feeder extends the schedule past the initial horizon,
+        // so a third start can land before the poll notices the
+        // second; assert the exact expected prefix.
         assert_eq!(
-            events,
+            events.into_iter().take(2).collect::<Vec<_>>(),
             vec![(first_id, 0), (second_id, 0)],
-            "feeder reports each item start once, in order, at offset zero"
+            "feeder reports each item start in order at offset zero"
         );
     }
 
@@ -1606,6 +1725,34 @@ mod tests {
     }
 
     #[test]
+    fn session_position_tracks_the_fed_offset_and_caps_at_the_item_end() {
+        let session = Session::new();
+        assert_eq!(session.position(), None);
+        session.record_item_start(4_800, "a", 1_000, 100_000, Some(1_700_000_000_000));
+        session.set_fed_samples(4_800 + 48 * 2_000);
+        assert_eq!(session.position(), Some(("a".to_string(), 3_000, Some(1_700_000_000_000))));
+        session.set_fed_samples(4_800 + 48 * 200_000);
+        assert_eq!(session.position(), Some(("a".to_string(), 100_000, Some(1_700_000_000_000))));
+        session.clear_current_item();
+        assert_eq!(session.position(), None);
+    }
+
+    #[test]
+    fn session_position_subtracts_the_pacer_lead() {
+        // The feeder runs 2 s ahead of real time, so samples inside
+        // the lead window must not count as played yet.
+        let session = Session::new();
+        session.set_lead_samples(96_000);
+        session.record_item_start(4_800, "a", 1_000, 100_000, Some(1_700_000_000_000));
+        session.set_fed_samples(4_800 + 48 * 1_000);
+        assert_eq!(session.position(), Some(("a".to_string(), 1_000, Some(1_700_000_000_000))));
+        session.set_fed_samples(4_800 + 96_000 + 48 * 2_000);
+        assert_eq!(session.position(), Some(("a".to_string(), 3_000, Some(1_700_000_000_000))));
+        session.set_fed_samples(4_800 + 96_000 + 48 * 200_000);
+        assert_eq!(session.position(), Some(("a".to_string(), 100_000, Some(1_700_000_000_000))));
+    }
+
+    #[test]
     fn session_title_at_prunes_obsolete_transitions() {
         let session = Session::new();
         session.record_transition(0, "T0");
@@ -1647,10 +1794,10 @@ mod tests {
         let pipeline = AudioPipeline::new(test_settings(), source, resolver, playout, None);
         let events = Arc::new(std::sync::Mutex::new(Vec::<(String, u64)>::new()));
         let recorded = Arc::clone(&events);
-        pipeline.set_transition_hook(Arc::new(move |candidate_id, offset_ms| {
+        pipeline.set_transition_hook(Arc::new(move |candidate_id, offset_ms, _start_utc_ms| {
             recorded.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push((candidate_id, offset_ms));
         }));
-        let handle = pipeline.start(&first_id, 0).await.unwrap();
+        let handle = pipeline.start(&first_id, 0, None).await.unwrap();
         let started = StdInstant::now();
         while started.elapsed() < Duration::from_secs(6) {
             if events.lock().unwrap_or_else(std::sync::PoisonError::into_inner).len() >= 4 {
@@ -1715,11 +1862,51 @@ mod tests {
             ("y".to_string(), TrackInfo::new("/y.wav", "Y", 10_000)),
         ]);
         let resolver = StaticResolver::new(collection);
-        let mut cursor = FeederCursor::Start { candidate_id: "x".to_string(), offset_ms: 0 };
+        let mut cursor = FeederCursor::Start { candidate_id: "x".to_string(), offset_ms: 0, start_utc_ms: None };
         let first = next_feeder_item(&playout, &source, &resolver, &mut cursor, 2_000).unwrap();
         assert_eq!(first.duration_ms, 10_000);
         let second = next_feeder_item(&playout, &source, &resolver, &mut cursor, 2_000).unwrap();
         assert_eq!(second.candidate_id, "y");
+    }
+
+    #[test]
+    fn feeder_start_at_zero_with_a_repeat_inside_the_lead() {
+        use crate::playout::{PlayoutData, PlayoutItem};
+        // Cold start just past X1's start (spawn latency): X1 is
+        // the requested occurrence, Y and a second X follow inside
+        // the lead window. The feeder must still play X1, then Y.
+        let now = epoch_ms_now();
+        let data = PlayoutData {
+            anchor_utc_ms: now - 100,
+            horizon_ms: 60_000,
+            items: vec![
+                PlayoutItem { candidate_id: "x".to_string(), start_utc_ms: now - 100, duration_ms: 1_000 },
+                PlayoutItem { candidate_id: "y".to_string(), start_utc_ms: now + 900, duration_ms: 500 },
+                PlayoutItem { candidate_id: "x".to_string(), start_utc_ms: now + 1_400, duration_ms: 20_000 },
+            ],
+            enumerator: crate::enumerator::EnumeratorState::Chronological { position: 0 },
+        };
+        let collection = vec![PlayoutCandidate::new("x", 1_000, "X"), PlayoutCandidate::new("y", 500, "Y")];
+        let playout = Mutex::new(Playout::from_data(data, &collection));
+        let source = StaticTrackSource::new(vec![
+            ("x".to_string(), TrackInfo::new("/x.wav", "X", 20_000)),
+            ("y".to_string(), TrackInfo::new("/y.wav", "Y", 500)),
+        ]);
+        let resolver = StaticResolver::new(collection);
+        let mut cursor =
+            FeederCursor::Start { candidate_id: "x".to_string(), offset_ms: 0, start_utc_ms: Some(now - 100) };
+        let first = next_feeder_item(&playout, &source, &resolver, &mut cursor, 2_000).unwrap();
+        assert_eq!(first.candidate_id, "x");
+        assert_eq!(first.duration_ms, 1_000, "the requested first x must play, not the repeat inside the lead");
+        assert_eq!(first.start_utc_ms, Some(now - 100));
+        let second = next_feeder_item(&playout, &source, &resolver, &mut cursor, 2_000).unwrap();
+        assert_eq!(second.candidate_id, "y", "y after the first x must not be skipped");
+        // The boundary direction: an explicit occurrence for the
+        // second x joins that slot directly.
+        let mut boundary =
+            FeederCursor::Start { candidate_id: "x".to_string(), offset_ms: 0, start_utc_ms: Some(now + 1_400) };
+        let joined = next_feeder_item(&playout, &source, &resolver, &mut boundary, 2_000).unwrap();
+        assert_eq!(joined.duration_ms, 20_000, "the boundary occurrence must join the second x");
     }
 
     #[test]
@@ -1736,7 +1923,7 @@ mod tests {
         let playout = Mutex::new(Playout::from_data(data, &collection));
         let source = StaticTrackSource::new(vec![("a".to_string(), TrackInfo::new("/a.wav", "A", 100_000))]);
         let resolver = StaticResolver::new(collection);
-        let mut cursor = FeederCursor::Start { candidate_id: "deleted".to_string(), offset_ms: 0 };
+        let mut cursor = FeederCursor::Start { candidate_id: "deleted".to_string(), offset_ms: 0, start_utc_ms: None };
         let item = next_feeder_item(&playout, &source, &resolver, &mut cursor, 2_000).unwrap();
         assert_eq!(item.candidate_id, "a");
         assert!(item.offset_ms >= 500);
@@ -1814,6 +2001,7 @@ mod tests {
             resolver,
             "a".to_string(),
             0,
+            None,
             settings,
             Arc::clone(&session),
             None,

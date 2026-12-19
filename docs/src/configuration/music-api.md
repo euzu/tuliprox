@@ -110,7 +110,8 @@ A user may use the `/rest` music API only when all of these hold:
   plan value; off only when neither the user nor the plan sets it.
 * The account passes the normal proxy-user checks (active, not expired, plan resolvable, filter valid) and has a
   target.
-* The user's target contains a `music_library` input and has run at least once. Without one, the user gets an
+* The user's target contains a `music_library` input (for the catalog; a `music_radio`-only target
+  serves stations only) and has run at least once. Without a `music_library` input, the user gets an
   empty catalog in every list answer.
 * The user's `network_access` rules allow the client address (see Authentication).
 

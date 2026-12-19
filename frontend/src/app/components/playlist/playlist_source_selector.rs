@@ -107,6 +107,8 @@ pub fn PlaylistSourceSelector(props: &PlaylistSourceSelectorProps) -> Html {
                             Ok(playlist) => {
                                 playlist_explorer_ctx_clone.playlist.set(playlist);
                                 playlist_explorer_ctx_clone.error.set(None);
+                                let next_gen = (*playlist_explorer_ctx_clone.load_generation).wrapping_add(1);
+                                playlist_explorer_ctx_clone.load_generation.set(next_gen);
                             }
                             Err(err) => {
                                 playlist_explorer_ctx_clone.playlist.set(None);

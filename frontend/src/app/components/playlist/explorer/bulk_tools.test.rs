@@ -155,7 +155,8 @@ fn undo_patch_restores_exact_previous_overrides() {
 fn rewrite_preview_skips_empty_results_and_writes_both_vod_fields() {
     let live_items = vec![live(1, "a", "News [HD]"), live(2, "b", "Sport")];
     let spec = NameRewriteSpecDto::Regex { pattern: r"^(.*) \[HD\]$".to_string(), replacement: "$1".to_string() };
-    let (applied, skipped) = build_rewrite_patches(&live_items, &spec).expect("valid regex");
+    let (applied, skipped) =
+        build_rewrite_patches_scoped(&live_items, &spec, OverrideScopeDto::Target, &[]).expect("valid regex");
     assert_eq!(applied.len(), 2);
     assert_eq!(applied[0].index, 0);
     assert_eq!(applied[0].patch.name, Some(OverrideFieldOp::Set("News".to_string())));
@@ -168,20 +169,83 @@ fn rewrite_preview_skips_empty_results_and_writes_both_vod_fields() {
     assert_eq!(skipped, Vec::<String>::new());
 
     let wipe = NameRewriteSpecDto::Regex { pattern: r"^.*$".to_string(), replacement: String::new() };
-    let (applied, skipped) = build_rewrite_patches(&live_items, &wipe).expect("valid regex");
+    let (applied, skipped) =
+        build_rewrite_patches_scoped(&live_items, &wipe, OverrideScopeDto::Target, &[]).expect("valid regex");
     assert_eq!(applied.len(), 0);
     assert_eq!(skipped, vec!["News [HD]".to_string(), "Sport".to_string()]);
 
     let vod_items = vec![make_item(5, "v", "Movie Name", "Movie Title", "Films", PlaylistItemType::Video)];
     let prefix = NameRewriteSpecDto::Prefix { prefix: "DE: ".to_string() };
-    let (applied, skipped) = build_rewrite_patches(&vod_items, &prefix).expect("prefix spec");
+    let (applied, skipped) =
+        build_rewrite_patches_scoped(&vod_items, &prefix, OverrideScopeDto::Target, &[]).expect("prefix spec");
     assert_eq!(skipped, Vec::<String>::new());
     assert_eq!(applied[0].patch.title, Some(OverrideFieldOp::Set("DE: Movie Title".to_string())));
     assert_eq!(applied[0].patch.name, Some(OverrideFieldOp::Set("DE: Movie Name".to_string())));
 
     let bad = NameRewriteSpecDto::Regex { pattern: "(".to_string(), replacement: "x".to_string() };
-    let err = build_rewrite_patches(&live_items, &bad).expect_err("invalid regex must fail");
+    let err = build_rewrite_patches_scoped(&live_items, &bad, OverrideScopeDto::Target, &[])
+        .expect_err("invalid regex must fail");
     assert_eq!(err.message_key, "error.bulk_invalid_regex");
+}
+
+#[test]
+fn rewrite_preview_starts_from_scope_effective_values() {
+    let fields = |name: &str| shared::model::ItemFieldsDto {
+        name: name.to_string(),
+        title: name.to_string(),
+        group: "News".to_string(),
+        logo: None,
+        logo_small: None,
+        epg_channel_id: None,
+        chno: 0,
+        parent_code: String::new(),
+        audio_track: String::new(),
+        time_shift: String::new(),
+        rec: String::new(),
+        rating: None,
+    };
+    // Displayed catalog name is the processed "Target Alpha"; the
+    // provider name underneath the input scope is "Alpha".
+    let items = vec![live(1, "a", "Target Alpha")];
+    let provenance = OverrideProvenanceDto {
+        provider: Some(fields("Alpha")),
+        input_override: None,
+        target_override: None,
+        processed: Some(fields("Target Alpha")),
+        pending_per_target: Vec::new(),
+        ambiguous: false,
+    };
+    let spec = NameRewriteSpecDto::Prefix { prefix: "New ".to_string() };
+
+    let (applied, _) =
+        build_rewrite_patches_scoped(&items, &spec, OverrideScopeDto::Input, &[Some(provenance.clone())])
+            .expect("prefix spec");
+    assert_eq!(
+        applied[0].patch.name,
+        Some(OverrideFieldOp::Set("New Alpha".to_string())),
+        "input scope rewrites the provider value verification resolves"
+    );
+
+    let (applied, _) =
+        build_rewrite_patches_scoped(&items, &spec, OverrideScopeDto::Target, &[Some(provenance.clone())])
+            .expect("prefix spec");
+    assert_eq!(
+        applied[0].patch.name,
+        Some(OverrideFieldOp::Set("New Target Alpha".to_string())),
+        "target scope rewrites the processed value"
+    );
+
+    let saved = OverrideProvenanceDto {
+        target_override: Some(BTreeMap::from([("name".to_string(), serde_json::Value::String("Saved".to_string()))])),
+        ..provenance
+    };
+    let (applied, _) =
+        build_rewrite_patches_scoped(&items, &spec, OverrideScopeDto::Target, &[Some(saved)]).expect("prefix spec");
+    assert_eq!(
+        applied[0].patch.name,
+        Some(OverrideFieldOp::Set("New Saved".to_string())),
+        "target scope rewrites the saved target layer over the processed value"
+    );
 }
 
 #[test]
@@ -267,7 +331,13 @@ fn bulk_error_keys_never_pass_raw_text_to_the_translator() {
     assert_eq!(bulk_error_translation_key("conflict").as_deref(), Some("MESSAGES.PLAYLIST_EXPLORER.STALE_REVISION"));
     assert_eq!(bulk_error_translation_key("validation").as_deref(), Some("LABEL.VALIDATION"));
     assert_eq!(bulk_error_translation_key("LABEL.EXPLORER_BULK_HIDE").as_deref(), Some("LABEL.EXPLORER_BULK_HIDE"));
+    assert_eq!(
+        bulk_error_translation_key("error.bulk_rewrite_mismatch").as_deref(),
+        Some("error.bulk_rewrite_mismatch")
+    );
     assert_eq!(bulk_error_translation_key("server exploded"), None);
+    assert_eq!(bulk_error_translation_key("error."), None);
+    assert_eq!(bulk_error_translation_key("error.Bad Key"), None);
     assert_eq!(bulk_error_translation_key(""), None);
 }
 
@@ -349,6 +419,7 @@ fn partial_input_save_reconciles_succeeded_inputs_and_filters_undo() {
     let outcome = SavePatchSetsOutcome {
         succeeded_inputs: HashSet::from(["input-a".to_string()]),
         target_saved: false,
+        saved_revisions: HashMap::from([("input-a".to_string(), "rev-a-new".to_string())]),
         errors: vec!["MESSAGES.PLAYLIST_EXPLORER.STALE_REVISION".to_string()],
     };
     let (saved, undo, err) = reconcile_bulk_apply_outcome(
@@ -358,7 +429,13 @@ fn partial_input_save_reconciles_succeeded_inputs_and_filters_undo() {
         &outcome,
     );
     assert_eq!(saved, vec![p_a]);
-    assert_eq!(undo, Some(Some(vec![u_a])));
+    assert_eq!(
+        undo,
+        Some(Some(UndoCapturePayload {
+            patches: vec![u_a],
+            revisions: HashMap::from([("input-a".to_string(), "rev-a-new".to_string())]),
+        }))
+    );
     assert_eq!(err.as_deref(), Some("MESSAGES.PLAYLIST_EXPLORER.STALE_REVISION"));
     assert_eq!(outcome.remaining_patches(OverrideScopeDto::Input, std::slice::from_ref(&u_b)), vec![u_b]);
 }
@@ -528,4 +605,331 @@ fn bulk_provenance_fetches_bound_in_flight_requests() {
     assert_eq!(patched.len(), 25);
     assert_eq!(patched[24].name.as_ref(), "Prov-id-25");
     assert!(peak.load(Ordering::SeqCst) <= 12, "peak concurrency {} exceeded limit 12", peak.load(Ordering::SeqCst));
+}
+
+#[test]
+fn input_scope_save_preserves_target_row_when_target_provenance_cannot_be_read() {
+    let item = make_item(1, "42", "Target Masked Name", "Target Masked Name", "News", PlaylistItemType::Live);
+    let patch = ItemOverridePatch { name: Some(OverrideFieldOp::Set("Input Name".to_string())), ..Default::default() };
+
+    // 1. Target override read fails and per-item provenance fails: row must stay unchanged and warn.
+    let (patched, warning) = futures::executor::block_on(patch_items_with_provenance_using(
+        vec![(&item, &patch)],
+        OverrideScopeDto::Input,
+        Some(1),
+        Some("main"),
+        None,
+        ImdbRatingSource::Provider,
+        |_, _| async { Err("target read failed".to_string()) },
+        |_, _, _, _| async { Err("item provenance failed".to_string()) },
+    ));
+    assert_eq!(patched.len(), 1);
+    assert_eq!(patched[0].name.as_ref(), "Target Masked Name");
+    assert_eq!(warning.as_deref(), Some("MESSAGES.PLAYLIST_EXPLORER.SAVED_REFRESH_FAILED"));
+
+    // 2. Target override DTO reports parse_error: treated as read failure; row stays unchanged.
+    let (patched_parse, warning_parse) = futures::executor::block_on(patch_items_with_provenance_using(
+        vec![(&item, &patch)],
+        OverrideScopeDto::Input,
+        Some(1),
+        Some("main"),
+        None,
+        ImdbRatingSource::Provider,
+        |_, _| async {
+            Ok(Some(OverrideFileDto {
+                revision: "1".to_string(),
+                entries: Vec::new(),
+                field_errors: Vec::new(),
+                parse_error: Some("invalid yaml".to_string()),
+                schema_error: None,
+            }))
+        },
+        |_, _, _, _| async {
+            Ok(Some(OverrideProvenanceDto {
+                provider: None,
+                input_override: None,
+                target_override: None,
+                processed: None,
+                pending_per_target: Vec::new(),
+                ambiguous: false,
+            }))
+        },
+    ));
+    assert_eq!(patched_parse[0].name.as_ref(), "Target Masked Name");
+    assert_eq!(warning_parse.as_deref(), Some("MESSAGES.PLAYLIST_EXPLORER.SAVED_REFRESH_FAILED"));
+
+    // 3. Target override DTO reports schema_error: treated as read failure; row stays unchanged.
+    let (patched_schema, warning_schema) = futures::executor::block_on(patch_items_with_provenance_using(
+        vec![(&item, &patch)],
+        OverrideScopeDto::Input,
+        Some(1),
+        Some("main"),
+        None,
+        ImdbRatingSource::Provider,
+        |_, _| async {
+            Ok(Some(OverrideFileDto {
+                revision: "1".to_string(),
+                entries: Vec::new(),
+                field_errors: Vec::new(),
+                parse_error: None,
+                schema_error: Some(99),
+            }))
+        },
+        |_, _, _, _| async { Ok(None) },
+    ));
+    assert_eq!(patched_schema[0].name.as_ref(), "Target Masked Name");
+    assert_eq!(warning_schema.as_deref(), Some("MESSAGES.PLAYLIST_EXPLORER.SAVED_REFRESH_FAILED"));
+
+    // 4. Target override read fails with network error, but per-item lookup recovers target_override:
+    //    target value stays protected and row refreshes without warning.
+    let (patched_recovered, warning_recovered) = futures::executor::block_on(patch_items_with_provenance_using(
+        vec![(&item, &patch)],
+        OverrideScopeDto::Input,
+        Some(1),
+        Some("main"),
+        None,
+        ImdbRatingSource::Provider,
+        |_, _| async { Err("target read failed".to_string()) },
+        |_, _, _, _| async {
+            Ok(Some(OverrideProvenanceDto {
+                provider: None,
+                input_override: None,
+                target_override: Some(BTreeMap::from([(
+                    "name".to_string(),
+                    serde_json::Value::String("Target Masked Name".to_string()),
+                )])),
+                processed: None,
+                pending_per_target: Vec::new(),
+                ambiguous: false,
+            }))
+        },
+    ));
+    assert_eq!(patched_recovered[0].name.as_ref(), "Target Masked Name");
+    assert_eq!(warning_recovered, None);
+
+    // 5. Verified absent target file (Ok(None)) updates the row normally.
+    let (patched_absent, warning_absent) = futures::executor::block_on(patch_items_with_provenance_using(
+        vec![(&item, &patch)],
+        OverrideScopeDto::Input,
+        Some(1),
+        Some("main"),
+        None,
+        ImdbRatingSource::Provider,
+        |_, _| async { Ok(None) },
+        |_, _, _, _| async { panic!("verified absent target file needs no per-item lookup") },
+    ));
+    assert_eq!(patched_absent[0].name.as_ref(), "Input Name");
+    assert_eq!(warning_absent, None);
+}
+
+#[test]
+fn retry_keeps_completed_inputs_separate_revalidates_failed_items_and_retains_undo() {
+    let mut item_a = (*make_item(1, "1", "Alpha", "Alpha", "News", PlaylistItemType::Live)).clone();
+    item_a.input_name = Arc::from("input-a");
+    let item_a = Rc::new(item_a);
+    let mut item_b = (*make_item(2, "2", "Beta", "Beta", "News", PlaylistItemType::Live)).clone();
+    item_b.input_name = Arc::from("input-b");
+    let item_b = Rc::new(item_b);
+
+    let spec = NameRewriteSpecDto::Prefix { prefix: "DE: ".to_string() };
+    let (applied, _) =
+        build_rewrite_patches_scoped(&[item_a.clone(), item_b.clone()], &spec, OverrideScopeDto::Input, &[])
+            .expect("valid");
+    let p_a = make_patch_dto(&item_a, applied[0].patch.clone());
+    let p_b = make_patch_dto(&item_b, applied[1].patch.clone());
+    let u_a = ItemPatchDto {
+        patch: ItemOverridePatch { name: Some(OverrideFieldOp::Reset), ..Default::default() },
+        ..p_a.clone()
+    };
+    let u_b = ItemPatchDto {
+        patch: ItemOverridePatch { name: Some(OverrideFieldOp::Reset), ..Default::default() },
+        ..p_b.clone()
+    };
+
+    let outcome_1 = SavePatchSetsOutcome {
+        succeeded_inputs: HashSet::from(["input-a".to_string()]),
+        target_saved: false,
+        saved_revisions: HashMap::from([("input-a".to_string(), "rev-a1".to_string())]),
+        errors: vec!["MESSAGES.PLAYLIST_EXPLORER.STALE_REVISION".to_string()],
+    };
+    let (saved_1, undo_1, _) = reconcile_bulk_apply_outcome(
+        OverrideScopeDto::Input,
+        &[p_a.clone(), p_b.clone()],
+        Some(vec![u_a.clone(), u_b.clone()]),
+        &outcome_1,
+    );
+    let remaining_1 = outcome_1.remaining_patches(OverrideScopeDto::Input, &[p_a.clone(), p_b.clone()]);
+    assert_eq!(remaining_1, vec![p_b.clone()]);
+
+    let mut retry = BulkToolRetryState::default();
+    retry.record_attempt(BulkTool::Rewrite, &saved_1, remaining_1, undo_1, RetryParamSnapshot::Other);
+
+    // After input-a saved locally, item_a now carries "DE: Alpha" in the catalog.
+    let mut item_a_updated = (*item_a).clone();
+    item_a_updated.name = Arc::from("DE: Alpha");
+    let catalog = vec![Rc::new(item_a_updated), item_b.clone()];
+    let remaining_items = retry.remaining_items(BulkTool::Rewrite, &catalog);
+    assert_eq!(remaining_items.len(), 1);
+    assert_eq!(remaining_items[0].input_name.as_ref(), "input-b");
+
+    // Revalidate failed items: empty rewrite result on failed item is rejected before sending.
+    let bad_spec = NameRewriteSpecDto::Regex { pattern: "^.*$".to_string(), replacement: String::new() };
+    assert_eq!(
+        revalidate_retry_patches(
+            &retry.failed_patches,
+            &remaining_items,
+            Some(&bad_spec),
+            OverrideScopeDto::Input,
+            &[]
+        ),
+        Err("error.bulk_empty_result".to_string())
+    );
+
+    // Valid spec revalidates only input-b, never touching input-a again.
+    let (retry_patches, retry_items) =
+        revalidate_retry_patches(&retry.failed_patches, &remaining_items, Some(&spec), OverrideScopeDto::Input, &[])
+            .expect("valid retry");
+    assert_eq!(retry_patches.len(), 1);
+    assert_eq!(retry_patches[0].input.as_deref(), Some("input-b"));
+    assert_eq!(retry_items.len(), 1);
+
+    // A second failed attempt preserves the original undo entries for input-a.
+    assert_eq!(merge_undo_payloads(retry.retained_undo.clone(), None), retry.retained_undo);
+
+    // When input-b finally saves, retained undo keeps input-a's original patch+revision and merges input-b's.
+    let outcome_2 = SavePatchSetsOutcome {
+        succeeded_inputs: HashSet::from(["input-b".to_string()]),
+        target_saved: false,
+        saved_revisions: HashMap::from([("input-b".to_string(), "rev-b1".to_string())]),
+        errors: Vec::new(),
+    };
+    let (_, undo_2, _) =
+        reconcile_bulk_apply_outcome(OverrideScopeDto::Input, &retry_patches, Some(vec![u_b.clone()]), &outcome_2);
+    let combined =
+        merge_undo_payloads(retry.retained_undo.clone(), undo_2).expect("combined emission").expect("payload");
+    assert_eq!(combined.patches, vec![u_a, u_b]);
+    assert_eq!(
+        combined.revisions,
+        HashMap::from([("input-a".to_string(), "rev-a1".to_string()), ("input-b".to_string(), "rev-b1".to_string())])
+    );
+}
+
+#[test]
+fn epg_confirm_is_disabled_unless_at_least_one_accepted_proposal_matches_selection() {
+    let items = vec![live(1, "a", "Alpha"), live(2, "b", "Beta")];
+    let unmatched = EpgProposalsResponseDto {
+        threshold: 80,
+        proposals: vec![EpgProposalDto {
+            input: "src".to_string(),
+            kind: OverrideItemKind::Live,
+            id: "a".to_string(),
+            name: "Alpha".to_string(),
+            epg_channel_id: None,
+            score: None,
+            exact: false,
+        }],
+        guide_truncated: false,
+    };
+    assert!(epg_apply_disabled(Some(&unmatched), &items, &[true], false));
+
+    let matched = EpgProposalsResponseDto {
+        threshold: 80,
+        proposals: vec![EpgProposalDto {
+            input: "src".to_string(),
+            kind: OverrideItemKind::Live,
+            id: "a".to_string(),
+            name: "Alpha".to_string(),
+            epg_channel_id: Some("alpha.tv".to_string()),
+            score: Some(95),
+            exact: true,
+        }],
+        guide_truncated: false,
+    };
+    assert!(!epg_apply_disabled(Some(&matched), &items, &[true], false));
+    assert!(epg_apply_disabled(Some(&matched), &items, &[false], false), "deselected proposals disable Confirm");
+    assert!(epg_apply_disabled(Some(&matched), &items, &[true], true), "saving disables Confirm");
+
+    let foreign = EpgProposalsResponseDto {
+        threshold: 80,
+        proposals: vec![EpgProposalDto {
+            input: "other-src".to_string(),
+            kind: OverrideItemKind::Live,
+            id: "a".to_string(),
+            name: "Alpha".to_string(),
+            epg_channel_id: Some("alpha.tv".to_string()),
+            score: Some(95),
+            exact: true,
+        }],
+        guide_truncated: false,
+    };
+    assert!(epg_apply_disabled(Some(&foreign), &items, &[true], false), "non-matching selection disables Confirm");
+}
+
+#[test]
+fn undo_uses_committed_revisions_and_keeps_conflicts_without_rebasing() {
+    let mut item_a = (*make_item(1, "1", "NewA", "NewA", "News", PlaylistItemType::Live)).clone();
+    item_a.input_name = Arc::from("input-a");
+    let item_a = Rc::new(item_a);
+    let mut item_b = (*make_item(2, "2", "NewB", "NewB", "News", PlaylistItemType::Live)).clone();
+    item_b.input_name = Arc::from("input-b");
+    let item_b = Rc::new(item_b);
+
+    let u_a = ItemPatchDto {
+        input: Some("input-a".to_string()),
+        kind: OverrideItemKind::Live,
+        id: "1".to_string(),
+        patch: ItemOverridePatch { name: Some(OverrideFieldOp::Set("OldA".to_string())), ..Default::default() },
+        hint: None,
+    };
+    let u_b = ItemPatchDto {
+        input: Some("input-b".to_string()),
+        kind: OverrideItemKind::Live,
+        id: "2".to_string(),
+        patch: ItemOverridePatch { name: Some(OverrideFieldOp::Set("OldB".to_string())), ..Default::default() },
+        hint: None,
+    };
+
+    let snapshot = UndoSnapshot {
+        id: 7,
+        scope: OverrideScopeDto::Input,
+        target_name: None,
+        patches: vec![u_a.clone(), u_b.clone()],
+        revisions: HashMap::from([
+            ("input-a".to_string(), "rev-a-post".to_string()),
+            ("input-b".to_string(), "rev-b-post".to_string()),
+        ]),
+    };
+
+    let seen_requests = Rc::new(std::cell::RefCell::new(Vec::<(String, String)>::new()));
+    let outcome = futures::executor::block_on(apply_undo_snapshot_with(
+        &snapshot,
+        &[item_a, item_b],
+        None,
+        None,
+        ImdbRatingSource::Provider,
+        |_, _| async { panic!("undo with committed revisions must not fetch latest revision") },
+        {
+            let seen_requests = Rc::clone(&seen_requests);
+            move |req| {
+                seen_requests.borrow_mut().push((req.name.clone(), req.base_revision.clone()));
+                async move {
+                    if req.name == "input-a" {
+                        Ok("rev-a-undone".to_string())
+                    } else {
+                        Err("MESSAGES.PLAYLIST_EXPLORER.STALE_REVISION".to_string())
+                    }
+                }
+            }
+        },
+        |_, _, _, _| async { Ok(None) },
+    ));
+
+    assert_eq!(
+        *seen_requests.borrow(),
+        vec![("input-a".to_string(), "rev-a-post".to_string()), ("input-b".to_string(), "rev-b-post".to_string()),]
+    );
+    assert_eq!(outcome.patched.len(), 1);
+    assert_eq!(outcome.patched[0].name.as_ref(), "OldA");
+    assert_eq!(outcome.remaining_patches, vec![u_b]);
+    assert_eq!(outcome.error.as_deref(), Some("MESSAGES.PLAYLIST_EXPLORER.STALE_REVISION"));
 }

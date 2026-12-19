@@ -106,7 +106,9 @@ Listeners of one station share a single encoder process. Per-user `max_connectio
 streams like to every other live stream: a user at the limit gets no new station connection. Lowering
 `max_radio_transcodes` on reload lets running encoders finish but admits no new encoder until slots
 free below the new limit. `HEAD` requests answer with headers only and never start a station, take a
-connection slot, or evict a live connection. Station stream responses are private and shared caches must not store them.
+connection slot, or evict a live connection; the reported codec is the one a
+`GET` would join, so after a format reload the old codec is reported until the
+boundary handoff installs the new format. Station stream responses are private and shared caches must not store them.
 
 ## Format changes on reload
 

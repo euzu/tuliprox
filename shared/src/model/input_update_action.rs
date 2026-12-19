@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 pub enum InputUpdateAction {
     Provider(InputRefreshPolicy),
     Rescan,
+    Rebuild,
 }
 
 /// Stable input identity and its manual action. Target selection stays on the update request.
@@ -23,6 +24,7 @@ pub struct InputUpdateRequest {
 pub enum InputUpdateCapabilities {
     Manual { policies: &'static [InputRefreshPolicy] },
     Rescan,
+    Rebuild,
     BulkOnly,
     Disabled,
 }
@@ -46,7 +48,8 @@ impl InputUpdateCapabilities {
             InputType::Plex | InputType::Jellyfin | InputType::Emby | InputType::Silo => {
                 Self::Manual { policies: &[InputRefreshPolicy::NORMAL, InputRefreshPolicy::REFRESH] }
             }
-            InputType::Library | InputType::MusicLibrary | InputType::MusicRadio | InputType::TvChannel => Self::Rescan,
+            InputType::Library | InputType::MusicLibrary => Self::Rescan,
+            InputType::MusicRadio | InputType::TvChannel => Self::Rebuild,
             InputType::Staged => Self::BulkOnly,
         }
     }
@@ -55,7 +58,7 @@ impl InputUpdateCapabilities {
     pub const fn policies(self) -> &'static [InputRefreshPolicy] {
         match self {
             Self::Manual { policies } => policies,
-            Self::Rescan | Self::BulkOnly | Self::Disabled => &[],
+            Self::Rescan | Self::Rebuild | Self::BulkOnly | Self::Disabled => &[],
         }
     }
 
@@ -67,11 +70,12 @@ impl InputUpdateCapabilities {
         match action {
             InputUpdateAction::Provider(policy) => self.supports(policy),
             InputUpdateAction::Rescan => self == Self::Rescan,
+            InputUpdateAction::Rebuild => self == Self::Rebuild,
         }
     }
 
     #[must_use]
-    pub const fn rebuilds_targets(self) -> bool { matches!(self, Self::Manual { .. } | Self::Rescan) }
+    pub const fn rebuilds_targets(self) -> bool { matches!(self, Self::Manual { .. } | Self::Rescan | Self::Rebuild) }
 }
 
 #[cfg(test)]
@@ -105,6 +109,27 @@ mod tests {
                 matches!(input_type, InputType::Library | InputType::MusicLibrary)
             );
             assert_eq!(InputUpdateCapabilities::for_input_type(input_type, false), InputUpdateCapabilities::Disabled);
+        }
+    }
+
+    #[test]
+    fn tv_channel_and_music_radio_rebuild_without_a_library_rescan() {
+        for input_type in [InputType::TvChannel, InputType::MusicRadio] {
+            let capabilities = InputUpdateCapabilities::for_input_type(input_type, true);
+            assert!(
+                !capabilities.supports_action(InputUpdateAction::Rescan),
+                "{input_type} must not offer a library rescan"
+            );
+            assert!(capabilities.rebuilds_targets(), "{input_type} must still rebuild its targets");
+            assert_eq!(capabilities, InputUpdateCapabilities::Rebuild);
+            assert!(capabilities.supports_action(InputUpdateAction::Rebuild));
+            assert!(!capabilities.supports_action(InputUpdateAction::Provider(InputRefreshPolicy::NORMAL)));
+        }
+        for input_type in [InputType::Library, InputType::MusicLibrary] {
+            let capabilities = InputUpdateCapabilities::for_input_type(input_type, true);
+            assert_eq!(capabilities, InputUpdateCapabilities::Rescan);
+            assert!(capabilities.supports_action(InputUpdateAction::Rescan));
+            assert!(!capabilities.supports_action(InputUpdateAction::Rebuild));
         }
     }
 }

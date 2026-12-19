@@ -49,6 +49,7 @@ async fn curation_tmdb_client_construction_reports_safe_phases_and_continues_pub
                     epg: Vec::new(),
                     processing: PipelineStats::default(),
                     accepted_empty_clusters: ClusterFlags::empty(),
+                    intentional_empty: false,
                     library_empty: tuliprox_repository::LibraryEmptyPublication::None,
                     analytics_input: TargetAnalyticsInput::default(),
                     overrides: Arc::new(crate::processor::playlist::overrides::TargetOverrideSet::empty(None)),

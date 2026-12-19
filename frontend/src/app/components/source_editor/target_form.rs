@@ -680,8 +680,7 @@ pub fn ConfigTargetView(props: &ConfigTargetViewProps) -> Html {
                 })}
                 { render_bouquet_input() }
                 { render_failover_groups_link() }
-                { html_if!(!props.music_only, {
-                config_field_child!(translate.t(LABEL_PERSIST_FILTER), "TARGET_FORM.PERSIST_FILTER", {
+                { config_field_child!(translate.t(LABEL_PERSIST_FILTER), "TARGET_FORM.PERSIST_FILTER", {
                        html! {
                             <FilterInput filter={target_form_state_3.form.filter.persist.clone()} on_change={Callback::from(move |new_filter: Option<String>| {
                                 let mut filter = target_form_state_3.form.filter.clone();
@@ -689,7 +688,7 @@ pub fn ConfigTargetView(props: &ConfigTargetViewProps) -> Html {
                                 target_form_state_3.dispatch(ConfigTargetFormAction::Filter(filter));
                             })} />
                        }
-                }) }) }
+                }) }
 
                 { html_if!(!props.music_only, {
                 config_field_child!(translate.t(LABEL_PROCESSING_ORDER), "TARGET_FORM.PROCESSING_ORDER", {
@@ -723,12 +722,11 @@ pub fn ConfigTargetView(props: &ConfigTargetViewProps) -> Html {
                         "TARGET_FORM.FILTER",
                         { html! { <span class="tp__form-field__value">{target_form_state.form.filter.processing.clone().unwrap_or_default()}</span> } }
                     ) }
-                    { html_if!(!props.music_only, {
-                    config_field_child!(
+                    { config_field_child!(
                         translate.t(LABEL_PERSIST_FILTER),
                         "TARGET_FORM.PERSIST_FILTER",
                         { html! { <span class="tp__form-field__value">{target_form_state.form.filter.persist.clone().unwrap_or_default()}</span> } }
-                    ) }) }
+                    ) }
                     { render_bouquet_input() }
                     { render_failover_groups_link() }
                     { html_if!(!props.music_only, {

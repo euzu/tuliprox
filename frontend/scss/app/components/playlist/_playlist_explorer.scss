@@ -622,6 +622,17 @@
           color: var(--theme-brand-explorer-epg-missing);
         }
       }
+
+      .hdn {
+        display: inline-block;
+        margin-inline-start: var(--gap-mini);
+        font-size: var(--font-size-xs);
+        padding: 2px 6px;
+        border-radius: 3px;
+        border: 1px dashed var(--theme-brand-explorer-text-secondary);
+        color: var(--theme-brand-explorer-text-secondary);
+        background: var(--theme-brand-tag-surface);
+      }
     }
 
     .row-cell-epg {

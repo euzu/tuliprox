@@ -710,15 +710,29 @@ pub struct ConfigInput {
 }
 
 /// One radio station of a `music_radio` input.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, Eq)]
 pub struct RadioStation {
     pub name: Arc<str>,
     pub logo: Option<Arc<str>>,
     pub filter: Option<String>,
+    pub t_filter: Option<Filter>,
     pub order: RadioOrder,
     pub format: RadioFormat,
     pub bitrate_kbps: u16,
     pub idle: RadioIdle,
+}
+
+impl PartialEq for RadioStation {
+    fn eq(&self, other: &Self) -> bool {
+        self.name == other.name
+            && self.logo == other.logo
+            && self.filter == other.filter
+            && self.t_filter.as_ref().map(ToString::to_string) == other.t_filter.as_ref().map(ToString::to_string)
+            && self.order == other.order
+            && self.format == other.format
+            && self.bitrate_kbps == other.bitrate_kbps
+            && self.idle == other.idle
+    }
 }
 
 impl From<&RadioStationDto> for RadioStation {
@@ -727,6 +741,7 @@ impl From<&RadioStationDto> for RadioStation {
             name: dto.name.clone(),
             logo: dto.logo.as_deref().map(Internable::intern),
             filter: dto.filter.clone(),
+            t_filter: dto.t_filter.clone(),
             order: dto.order,
             format: dto.format,
             bitrate_kbps: dto.bitrate_kbps,
@@ -791,18 +806,30 @@ impl From<&TvScheduleStartDto> for TvStart {
 }
 
 /// One ordered schedule item of a TV channel.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, Eq)]
 pub struct TvScheduleItem {
     pub filter: Option<String>,
+    pub t_filter: Option<Filter>,
     pub order: TvOrder,
     pub mode: TvMode,
     pub start: TvStart,
+}
+
+impl PartialEq for TvScheduleItem {
+    fn eq(&self, other: &Self) -> bool {
+        self.filter == other.filter
+            && self.t_filter.as_ref().map(ToString::to_string) == other.t_filter.as_ref().map(ToString::to_string)
+            && self.order == other.order
+            && self.mode == other.mode
+            && self.start == other.start
+    }
 }
 
 impl From<&TvScheduleItemDto> for TvScheduleItem {
     fn from(dto: &TvScheduleItemDto) -> Self {
         Self {
             filter: dto.collection.filter.clone(),
+            t_filter: dto.collection.t_filter.clone(),
             order: dto.order,
             mode: TvMode::from(&dto.mode),
             start: TvStart::from(&dto.start),
@@ -811,14 +838,25 @@ impl From<&TvScheduleItemDto> for TvScheduleItem {
 }
 
 /// Gap filling of one TV channel.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, Eq)]
 pub struct TvFiller {
     pub filter: Option<String>,
+    pub t_filter: Option<Filter>,
     pub slate: TvSlate,
 }
 
+impl PartialEq for TvFiller {
+    fn eq(&self, other: &Self) -> bool {
+        self.filter == other.filter
+            && self.t_filter.as_ref().map(ToString::to_string) == other.t_filter.as_ref().map(ToString::to_string)
+            && self.slate == other.slate
+    }
+}
+
 impl From<&TvFillerDto> for TvFiller {
-    fn from(dto: &TvFillerDto) -> Self { Self { filter: dto.filter.clone(), slate: dto.slate } }
+    fn from(dto: &TvFillerDto) -> Self {
+        Self { filter: dto.filter.clone(), t_filter: dto.t_filter.clone(), slate: dto.slate }
+    }
 }
 
 /// Output profile of one TV channel.
