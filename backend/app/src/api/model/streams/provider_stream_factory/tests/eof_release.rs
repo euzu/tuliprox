@@ -72,6 +72,7 @@ fn segment_options(stream_url: &Url, response_mode: StreamResponseMode) -> Provi
         buffer_enabled: false,
         buffer_size: 0,
         buffer_max_bytes: 0,
+        buffer_clusters: None,
         pipe_provider_stream: false,
         response_mode,
     };

@@ -61,10 +61,10 @@ fn compute_flags(
             flags.set(ProviderStreamFactoryFlags::InitialRetryLoopEnabled);
         }
     }
-    if stream_options.pipe_provider_stream {
+    if stream_options.pipe_provider_stream_for(item_type) {
         flags.set(ProviderStreamFactoryFlags::PipeStream);
     }
-    if stream_options.buffer_enabled {
+    if stream_options.buffer_enabled_for(item_type) {
         flags.set(ProviderStreamFactoryFlags::BufferEnabled);
     }
     if stream_options.response_mode == StreamResponseMode::HlsResource {
@@ -102,7 +102,7 @@ impl ProviderStreamFactoryOptions {
             content_representation,
             plugin_headers,
         } = request;
-        let buffer_size = if stream_options.buffer_enabled { stream_options.buffer_size } else { 0 };
+        let buffer_size = stream_options.buffer_size_for(*item_type);
         let buffer_max_bytes = stream_options.buffer_max_bytes;
         let user_agent = req_headers
             .get(axum::http::header::USER_AGENT)

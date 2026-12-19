@@ -55,6 +55,7 @@ fn test_provider_stream_factory_options_range_logic() {
         buffer_enabled: true,
         buffer_size: 1024,
         buffer_max_bytes: 0,
+        buffer_clusters: None,
         pipe_provider_stream: false,
         response_mode: StreamResponseMode::Stream,
     };

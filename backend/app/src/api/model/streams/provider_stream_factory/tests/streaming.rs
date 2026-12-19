@@ -9,6 +9,7 @@ fn test_provider_stream_factory_options_propagate_buffer_max_bytes() {
         buffer_enabled: true,
         buffer_size: 1024,
         buffer_max_bytes: 4096,
+        buffer_clusters: None,
         pipe_provider_stream: false,
         response_mode: StreamResponseMode::Stream,
     };
@@ -45,6 +46,7 @@ fn test_shared_streams_do_not_use_provider_buffer_wrapper() {
         buffer_enabled: true,
         buffer_size: 1024,
         buffer_max_bytes: 0,
+        buffer_clusters: None,
         pipe_provider_stream: false,
         response_mode: StreamResponseMode::Stream,
     };
@@ -84,6 +86,7 @@ fn test_provider_stream_factory_options_builds_connect_failed_stream_info_from_h
         buffer_enabled: true,
         buffer_size: 1024,
         buffer_max_bytes: 0,
+        buffer_clusters: None,
         pipe_provider_stream: false,
         response_mode: StreamResponseMode::Stream,
     };
@@ -221,6 +224,82 @@ async fn provider_stream_factory_captures_session_cookies_separately() {
             .iter()
             .all(|(name, _)| !name.eq_ignore_ascii_case("set-cookie"))));
     }
+}
+
+fn factory_options_for_cluster_test(
+    item_type: PlaylistItemType,
+    retry: bool,
+    clusters: Option<ClusterFlags>,
+) -> ProviderStreamFactoryOptions {
+    let addr = "127.0.0.1:8080".parse().unwrap();
+    let stream_url = Url::parse("http://example.com/stream").unwrap();
+    let req_headers = HeaderMap::new();
+    let stream_options = StreamOptions {
+        stream_retry: retry,
+        buffer_enabled: true,
+        buffer_size: 2048,
+        buffer_max_bytes: 4096,
+        buffer_clusters: clusters,
+        pipe_provider_stream: false,
+        response_mode: StreamResponseMode::Stream,
+    };
+    ProviderStreamFactoryOptions::new(&ProviderStreamFactoryParams {
+        addr,
+        item_type,
+        share_stream: false,
+        stream_options: &stream_options,
+        stream_url: &stream_url,
+        req_headers: &req_headers,
+        input_headers: None,
+        session_headers: None,
+        disabled_headers: None,
+        default_user_agent: None,
+        username: None,
+        client_ip: None,
+        stream_channel: None,
+        connect_failure_stage: None,
+        content_representation: ProviderContentRepresentationMode::PreserveOrigin,
+        plugin_headers: None,
+    })
+}
+
+#[test]
+fn buffer_without_clusters_wraps_live_vod_series_and_catchup() {
+    for item_type in
+        [PlaylistItemType::Live, PlaylistItemType::Video, PlaylistItemType::Series, PlaylistItemType::Catchup]
+    {
+        let options = factory_options_for_cluster_test(item_type, true, None);
+        assert_eq!(options.get_buffer_size(), 2048, "{item_type:?}");
+        assert!(should_wrap_provider_stream_in_buffer(&options), "{item_type:?}");
+        assert!(!options.is_piped(), "{item_type:?}");
+    }
+}
+
+#[test]
+fn buffer_live_only_skips_vod_series_and_catchup() {
+    let live = factory_options_for_cluster_test(PlaylistItemType::Live, false, Some(ClusterFlags::Live));
+    assert_eq!(live.get_buffer_size(), 2048);
+    assert!(should_wrap_provider_stream_in_buffer(&live));
+    assert!(!live.is_piped());
+
+    for item_type in [PlaylistItemType::Video, PlaylistItemType::Series, PlaylistItemType::Catchup] {
+        let options = factory_options_for_cluster_test(item_type, false, Some(ClusterFlags::Live));
+        assert_eq!(options.get_buffer_size(), 0, "{item_type:?}");
+        assert!(!should_wrap_provider_stream_in_buffer(&options), "{item_type:?}");
+        assert!(options.is_piped(), "{item_type:?} must pipe directly without retry");
+    }
+}
+
+#[test]
+fn buffer_vod_only_includes_catchup_and_skips_live() {
+    let catchup = factory_options_for_cluster_test(PlaylistItemType::Catchup, true, Some(ClusterFlags::Vod));
+    assert_eq!(catchup.get_buffer_size(), 2048);
+    assert!(should_wrap_provider_stream_in_buffer(&catchup));
+
+    let live = factory_options_for_cluster_test(PlaylistItemType::Live, true, Some(ClusterFlags::Vod));
+    assert_eq!(live.get_buffer_size(), 0);
+    assert!(!should_wrap_provider_stream_in_buffer(&live));
+    assert!(!live.is_piped(), "retry keeps the retry wrapper, only the ring buffer is skipped");
 }
 
 #[test]

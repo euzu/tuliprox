@@ -1313,7 +1313,7 @@ pub(crate) async fn stream_response_with_provider_handle(
                     &fingerprint.addr,
                     shared_subscriber_id,
                     shared_headers,
-                    stream_options.buffer_size,
+                    stream_options.buffer_size_for(item_type),
                     provider_handle,
                     pending_shared_cleanup,
                     connection_priority_for_kind(user, connection_kind),

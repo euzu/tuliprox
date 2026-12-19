@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- **Per-cluster reverse proxy stream buffer.** `reverse_proxy.stream.buffer` gains a `clusters` list
+  (`live`, `vod`, `series`; catch-up counts as VOD). With `clusters: [live]`, only live streams allocate the
+  RAM ring buffer; VOD, series, and catch-up streams are piped directly with no ring buffer, which saves RAM
+  because clients buffer and seek those themselves. Shared live streams use the configured buffer size only
+  when live is selected. When `clusters` is absent, every cluster is buffered exactly as before.
+
 - **Emby and Jellyfin movie and series backdrops and season covers in Xtream output.** Movies now publish their
   server backdrops in `info.backdrop_path` in server order through the resource proxy, and a matched catalogue
   airing in `xmltv.php` lists the same images as `<image type="backdrop">`; a movie without backdrops publishes
