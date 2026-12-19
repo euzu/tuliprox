@@ -1,14 +1,12 @@
 use super::{
     cards::CoverImage,
     menus::{reconcile_star_overrides, use_star_overrides, MusicStarButton, StarOverrideUpdate, TrackMenuButton},
-    model::{format_duration_secs, StarOverrides, COVER_SIZE_SMALL},
+    model::{format_duration_secs, use_music_read_only, StarOverrides, COVER_SIZE_SMALL},
     player::engine::MusicPlayerEngine,
+    track_metadata::{use_music_edit, MusicEditController},
 };
 use crate::{
-    app::components::{
-        define_table_columns, make_translated_header_callback, PagedTable, Table, TableColumn, TableDefinition,
-        TextButton,
-    },
+    app::components::{define_table_columns, Checkbox, PagedTable, Table, TableColumn, TableDefinition, TextButton},
     i18n::{use_translation, YewI18n},
     services::STAR_KIND_TRACK,
 };
@@ -22,6 +20,7 @@ define_table_columns! {
             can_hide: false,
             content: false,
         },
+        Select => ("music-select", "LABEL.MUSIC_BROWSE_COL_SELECT") { can_hide: false },
         Number => ("music-number", "LABEL.MUSIC_BROWSE_COL_NUMBER") { can_hide: false },
         Title => ("music-title", "LABEL.MUSIC_BROWSE_COL_TITLE") { can_hide: false, sortable: true },
         Artist => ("music-artist", "LABEL.MUSIC_BROWSE_COL_ARTIST") { sortable: true },
@@ -73,6 +72,7 @@ struct TrackTableWiring {
     overrides: Rc<StarOverrides>,
     on_overrides: Callback<StarOverrideUpdate>,
     translate: YewI18n,
+    edit: Option<Rc<MusicEditController>>,
 }
 
 fn build_track_definition(wiring: TrackTableWiring) -> Rc<TableDefinition<TrackRow>> {
@@ -88,14 +88,38 @@ fn build_track_definition(wiring: TrackTableWiring) -> Rc<TableDefinition<TrackR
         overrides,
         on_overrides,
         translate,
+        edit,
         ..
     } = wiring;
 
-    let render_header_cell = make_translated_header_callback(translate.clone(), |index| {
-        TrackColumn::from_index(index).map(TrackColumn::header_label)
-    });
+    let render_header_cell = {
+        let translate = translate.clone();
+        let edit_header = edit.clone();
+        let rows_header = rows.clone();
+        Callback::<usize, Html>::from(move |index| match TrackColumn::from_index(index) {
+            Some(TrackColumn::Select) => match &edit_header {
+                Some(controller) => {
+                    let controller = (*controller).clone();
+                    let page: Vec<MusicTrackDto> = rows_header.iter().map(|row| row.track.clone()).collect();
+                    let all_selected = !page.is_empty() && page.iter().all(|track| controller.is_selected(&track.id));
+                    let toggle_all = {
+                        let controller = controller.clone();
+                        Callback::from(move |_: Event| {
+                            let target = !page.iter().all(|track| controller.is_selected(&track.id));
+                            controller.set_selected(&page, target);
+                        })
+                    };
+                    html! { <Checkbox checked={all_selected} aria_label={Some(translate.t("LABEL.MUSIC_SELECT_ALL_TRACKS"))} onchange={toggle_all} /> }
+                }
+                None => html! {},
+            },
+            Some(column) => html! { { translate.t(column.header_label()) } },
+            None => html! {},
+        })
+    };
 
     let render_data_cell = {
+        let edit = edit.clone();
         let play_tracks = play_tracks.clone();
         let on_add_to_playlist = on_add_to_playlist.clone();
         let on_open_album = on_open_album.clone();
@@ -119,10 +143,23 @@ fn build_track_definition(wiring: TrackTableWiring) -> Rc<TableDefinition<TrackR
                         on_overrides={on_overrides.clone()}
                     />
                 },
+                Some(TrackColumn::Select) => match &edit {
+                    Some(controller) => {
+                        let controller = (*controller).clone();
+                        let track = track.clone();
+                        html! {
+                            <Checkbox
+                                checked={controller.is_selected(&track.id)}
+                                onchange={Callback::from(move |_: Event| controller.toggle(&track))}
+                            />
+                        }
+                    }
+                    None => html! {},
+                },
                 Some(TrackColumn::Number) => html! { <span class="tp__music-tab__cell">{ row.number }</span> },
                 Some(TrackColumn::Title) => html! {
                     <span class="tp__music-tab__track-title-cell">
-                        <CoverImage cover_url={track.cover_url.clone()} size={COVER_SIZE_SMALL} class="tp__music-tab__track-cover" />
+                        <CoverImage cover_url={track.cover_url.clone()} size={COVER_SIZE_SMALL} class="tp__music-tab__track-cover" generated_id={track.id.clone()} generated_name={track.title.clone()} />
                         <span class="tp__music-tab__cell-ellipsis" title={track.title.clone()}>{ &track.title }</span>
                     </span>
                 },
@@ -233,6 +270,7 @@ impl TrackTableContext {
             overrides: self.wiring.overrides.clone(),
             on_overrides: self.wiring.on_overrides.clone(),
             translate: self.wiring.translate.clone(),
+            edit: self.wiring.edit.clone(),
         };
         build_track_definition(wiring)
     }
@@ -242,7 +280,27 @@ impl TrackTableContext {
 fn use_track_table_context(props: &TrackTableProps) -> TrackTableContext {
     let translate = use_translation();
     let engine = super::player::provider::use_music_player();
-    let columns = use_memo((), |()| TrackColumn::columns());
+    let read_only = use_music_read_only();
+    let edit = use_music_edit();
+    let edit_available = edit.is_some();
+    let columns = use_memo((read_only, edit_available), |(read_only, edit_available)| {
+        let mut columns = TrackColumn::columns();
+        if *read_only {
+            for column in &mut columns {
+                if column.id.as_ref() == TrackColumn::Star.id() {
+                    column.available = false;
+                }
+            }
+        }
+        if !*edit_available {
+            for column in &mut columns {
+                if column.id.as_ref() == TrackColumn::Select.id() {
+                    column.available = false;
+                }
+            }
+        }
+        columns
+    });
     // One star owner for the whole table: the star column and the
     // row Actions menu read and write the same map. A page may
     // pass its own owner; otherwise the table owns it.
@@ -283,6 +341,7 @@ fn use_track_table_context(props: &TrackTableProps) -> TrackTableContext {
             overrides: overrides.clone(),
             on_overrides,
             translate,
+            edit,
         },
         engine: engine.clone(),
         play_tracks: props.tracks.clone(),

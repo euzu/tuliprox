@@ -4,9 +4,11 @@ use super::{
     library::{AlbumsPage, ArtistsPage, GenresPage, PlaylistsPage, SongsPage},
     menus::{AddToPlaylistDialog, AddToPlaylistTarget},
     model::{
-        playlist_deletion_navigates, BackAction, HistoryBookkeeper, MusicRoute, MusicSection, RouteEntry, RouteStack,
+        playlist_deletion_navigates, use_music_read_only, BackAction, HistoryBookkeeper, MusicRoute, MusicSection,
+        RouteEntry, RouteStack,
     },
     player::provider::{use_music_player_context, MusicNavCallbacks},
+    radio::RadioPage,
     search::SearchPage,
 };
 use crate::{
@@ -174,6 +176,7 @@ pub fn MusicTab() -> Html {
     let _nav_version = *nav_tick;
     let add_track = use_state(|| None::<MusicTrackDto>);
     let player_context = use_music_player_context();
+    let read_only = use_music_read_only();
 
     let go_section = {
         let nav_state = nav_state.clone();
@@ -369,6 +372,7 @@ pub fn MusicTab() -> Html {
         MusicRoute::Section(MusicSection::Songs) => html! { <SongsPage page_props={page_props.clone()} /> },
         MusicRoute::Section(MusicSection::Genres) => html! { <GenresPage page_props={page_props.clone()} /> },
         MusicRoute::Section(MusicSection::Playlists) => html! { <PlaylistsPage page_props={page_props.clone()} /> },
+        MusicRoute::Section(MusicSection::Radio) => html! { <RadioPage page_props={page_props.clone()} /> },
         MusicRoute::Album(album_id) => {
             html! { <AlbumPage album_id={album_id.clone()} page_props={page_props.clone()} /> }
         }
@@ -422,7 +426,7 @@ pub fn MusicTab() -> Html {
     html! {
         <div class="tp__music-tab">
             <nav class="tp__music-tab__nav" aria-label={translate.t("LABEL.MUSIC")}>
-                { for MusicSection::ALL.iter().map(|section| html! {
+                { for MusicSection::ALL.iter().filter(|section| !read_only || !matches!(section, MusicSection::Playlists | MusicSection::Radio)).map(|section| html! {
                     <MenuItem
                         key={section.id()}
                         name={section.id().to_string()}
@@ -459,5 +463,6 @@ const fn section_icon(section: MusicSection) -> &'static str {
         MusicSection::Songs => "Headphones",
         MusicSection::Genres => "Music",
         MusicSection::Playlists => "Playlist",
+        MusicSection::Radio => "PlayCircle",
     }
 }

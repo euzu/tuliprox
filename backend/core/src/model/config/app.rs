@@ -30,6 +30,11 @@ use std::{
 };
 use tuliprox_mpegts::transport_stream_buffer::TransportStreamBuffer;
 
+/// Gates the 24/7 TV channel feature for this release. The TV code
+/// stays in the tree; config validation, route mounting and channel
+/// startup all check this one flag.
+pub const TV_CHANNELS_ENABLED: bool = false;
+
 fn generate_secret() -> [u8; 32] {
     let mut secret = [0u8; 32];
     // The thread RNG is a ChaCha CSPRNG seeded from the operating system; unlike `SysRng` it cannot fail, so the
@@ -323,7 +328,10 @@ impl AppConfig {
             for target in &source.targets {
                 for output in &target.output {
                     match output {
-                        TargetOutput::Xtream(_) | TargetOutput::M3u(_) | TargetOutput::Plugin(_) => {}
+                        TargetOutput::Xtream(_)
+                        | TargetOutput::M3u(_)
+                        | TargetOutput::Plugin(_)
+                        | TargetOutput::Subsonic(_) => {}
                         TargetOutput::Strm(strm_output) => {
                             Self::check_candidate_username(candidate, strm_output.username.as_deref(), &target.name)?;
                         }
@@ -421,6 +429,12 @@ impl AppConfig {
             None => None,
         }
     }
+
+    /// Whether the named target's music is visible through the music
+    /// APIs: the target carries a `subsonic` output and at least one of
+    /// its source inputs is a music input. The single predicate behind
+    /// the music view, the radio lists and `capabilities.music`.
+    pub fn target_has_music(&self, target_name: &str) -> bool { self.sources.load().target_has_music(target_name) }
 
     pub fn get_inputs_for_target(&self, target_name: &str) -> Option<Vec<Arc<ConfigInput>>> {
         let sources = self.sources.load();
@@ -680,6 +694,14 @@ impl AppConfig {
     /// Checks one candidate against the live config (schedules and library
     /// scan directories) without publishing it.
     fn validate_sources(&self, sources: &SourcesConfig) -> Result<(), TuliproxError> {
+        if !TV_CHANNELS_ENABLED {
+            if let Some(input) = sources.inputs.iter().find(|input| input.input_type.is_tv_channel()) {
+                return Err(TuliproxError::ConfigInput(format!(
+                    "tv_channel inputs are not available in this release (input: {})",
+                    input.name
+                )));
+            }
+        }
         let target_names = sources.get_unique_target_names();
         self.check_scheduled_targets(&target_names)?;
         Self::check_unique_input_names(&sources.inputs)?;
@@ -978,6 +1000,7 @@ mod tests {
                 name: "music".intern(),
                 input_type: InputType::MusicLibrary,
                 directories: vec![directory.intern()],
+                radio: None,
                 ..ConfigInput::default()
             })
         };
@@ -993,6 +1016,36 @@ mod tests {
         app_config.set_sources(valid).expect("known directory passes");
         assert!(!Arc::ptr_eq(&app_config.sources.load_full(), &previous));
         assert_eq!(app_config.sources.load().inputs[0].name.as_ref(), "music");
+    }
+
+    #[test]
+    fn set_sources_rejects_tv_channel_inputs_while_tv_channels_are_disabled() {
+        use shared::model::InputType;
+
+        const { assert!(!TV_CHANNELS_ENABLED) }
+        let app_config = test_app_config_with_target(target_with_mapping_id("map1"));
+        let previous = app_config.sources.load_full();
+
+        let tv_input = Arc::new(ConfigInput {
+            id: 1,
+            name: "tv".intern(),
+            input_type: InputType::TvChannel,
+            channels: Some(crate::model::TvInputConfig {
+                channels: vec![crate::model::TvChannel {
+                    name: "Prime".intern(),
+                    schedule: vec![crate::model::TvScheduleItem::default()],
+                    ..crate::model::TvChannel::default()
+                }],
+            }),
+            ..ConfigInput::default()
+        });
+        let candidate = SourcesConfig { inputs: vec![tv_input], ..SourcesConfig::default() };
+        let err = app_config.set_sources(candidate).expect_err("tv_channel input must fail while disabled");
+        assert_eq!(
+            err.to_string(),
+            "config input error: tv_channel inputs are not available in this release (input: tv)"
+        );
+        assert!(Arc::ptr_eq(&app_config.sources.load_full(), &previous), "rejected candidate stays unpublished");
     }
 
     #[test]

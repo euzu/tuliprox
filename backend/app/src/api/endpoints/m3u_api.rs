@@ -2,16 +2,17 @@ use crate::{
     api::{
         api_utils::{
             admission_failure_response, archive_member_order, blocks_new_playback, coalesce_byte_stream,
-            create_m3u_catchup_session_key, create_playback_session_fingerprint, create_session_fingerprint,
-            evaluate_free_join,
+            create_m3u_catchup_session_key, create_playback_session_fingerprint, evaluate_free_join,
             failover_group::{handle_stream_failure_for_group, resolve_playback_source},
             force_provider_stream_response, get_session_reservation_ttl_secs, get_user_target,
             get_user_target_by_credentials, is_running_playback, is_seekable_media_request, is_session_based_playback,
-            is_stream_share_enabled, local_stream_response_guarded, maintenance_rejection_response, redirect_response,
+            is_stream_share_enabled, local_stream_response_guarded, maintenance_rejection_response,
+            radio_head_response, radio_station_id_for, radio_stream_response_guarded, redirect_response,
             reentry_suppressed_response, resolve_initial_stalker_playback_url, resource_proxy_response,
             resource_redirect_or_proxy, separate_number_and_remainder, should_allow_exhausted_shared_reconnect,
             stream_response_with_provider_handle, try_option_bad_request, try_result_bad_request, try_result_not_found,
-            try_unwrap_body, PlaybackSource, RedirectParams, StreamPlaybackOutcome,
+            try_unwrap_body, tv_channel_id_for, tv_entry_head_response, tv_stream_response_guarded, PlaybackSource,
+            RedirectParams, StreamPlaybackOutcome,
         },
         endpoints::{
             hls_api::{
@@ -189,6 +190,7 @@ pub(in crate::api) async fn m3u_api_stream_loaded(
     source: Option<PlaybackSource<'_>>,
     resolved_target: Option<ResolvedStreamTarget>,
     join_shared: bool,
+    is_head: bool,
 ) -> StreamPlaybackOutcome {
     m3u_api_stream_loaded_dedicated(
         user,
@@ -205,6 +207,7 @@ pub(in crate::api) async fn m3u_api_stream_loaded(
         resolved_target,
         join_shared,
         false,
+        is_head,
     )
     .await
 }
@@ -225,6 +228,7 @@ pub(in crate::api) async fn m3u_api_stream_loaded_dedicated(
     resolved_target: Option<ResolvedStreamTarget>,
     join_shared: bool,
     dedicated: bool,
+    is_head: bool,
 ) -> StreamPlaybackOutcome {
     let target_name = &target.name;
     if !target.has_output(TargetType::M3u) {
@@ -323,32 +327,98 @@ pub(in crate::api) async fn m3u_api_stream_loaded_dedicated(
         );
     }
 
-    if pli.item_type.is_local() {
-        let playback_session_token = create_session_fingerprint(fingerprint, &user.username, virtual_id.get(), false);
-        let transition_guard =
-            app_state.active_users.acquire_playback_transition(&user.username, &playback_session_token).await;
-        let user_session =
-            app_state.active_users.get_and_update_user_session(&user.username, &playback_session_token).await;
-        let playback_id = crate::api::api_utils::effective_playback_id_for_user(
-            &app_state.app_config.config.load(),
+    if let Some(station_id) = radio_station_id_for(&input, pli.override_source_url()) {
+        if is_head {
+            return StreamPlaybackOutcome::success(
+                radio_head_response(app_state, &station_id, req_headers).await.into_response(),
+            );
+        }
+        let guarded = crate::api::api_utils::resolve_guarded_admission(
+            app_state,
             &user,
+            fingerprint,
+            virtual_id.get(),
             req_headers,
-        );
-        let (admission, _grace_mode, request_class) =
-            crate::api::api_utils::resolve_playback_request_admission_with_playback_id(
-                &app_state.admission_ctx(),
-                &user,
+        )
+        .await;
+        if guarded.is_reentry_suppressed() {
+            return StreamPlaybackOutcome::failure(reentry_suppressed_response(), FailureClass::Capacity);
+        }
+        return StreamPlaybackOutcome::success(
+            radio_stream_response_guarded(
                 fingerprint,
-                user_session.as_ref(),
-                playback_session_token.as_str(),
-                false,
-                crate::api::api_utils::EvictionReentryGuard::Session(playback_session_token.as_str()),
-                false,
-                false,
-                playback_id,
+                app_state,
+                pli.to_stream_channel(target.id),
+                &station_id,
+                req_headers,
+                &input,
+                &target,
+                &user,
+                guarded.admission.permission(),
+                guarded.admission.kind().unwrap_or(crate::api::model::ConnectionKind::Normal),
+                Some(guarded.playback_session_token.as_str()),
+                Some(guarded.request_class),
+                Some(guarded.transition_guard),
+                is_head,
             )
-            .await;
-        if admission.is_reentry_suppressed() {
+            .await
+            .into_response(),
+        );
+    }
+
+    if let Some(channel_id) = tv_channel_id_for(&input, pli.override_source_url()) {
+        if is_head {
+            let is_hls_request = effective_playback_extension(pli.item_type, &pli.url, stream_ext) == Some(HLS_EXT);
+            return StreamPlaybackOutcome::success(
+                tv_entry_head_response(app_state, &channel_id, is_hls_request).await.into_response(),
+            );
+        }
+        let guarded = crate::api::api_utils::resolve_guarded_admission(
+            app_state,
+            &user,
+            fingerprint,
+            virtual_id.get(),
+            req_headers,
+        )
+        .await;
+        if guarded.is_reentry_suppressed() {
+            return StreamPlaybackOutcome::failure(reentry_suppressed_response(), FailureClass::Capacity);
+        }
+        let is_hls_request = effective_playback_extension(pli.item_type, &pli.url, stream_ext) == Some(HLS_EXT);
+        return StreamPlaybackOutcome::success(
+            tv_stream_response_guarded(
+                fingerprint,
+                app_state,
+                pli.to_stream_channel(target.id),
+                &channel_id,
+                req_headers,
+                &input,
+                &target,
+                &user,
+                guarded.admission.permission(),
+                guarded.admission.kind().unwrap_or(crate::api::model::ConnectionKind::Normal),
+                Some(guarded.playback_session_token.as_str()),
+                Some(guarded.request_class),
+                guarded.grace_mode,
+                Some(guarded.transition_guard),
+                is_hls_request,
+                is_head,
+            )
+            .await
+            .into_response(),
+        );
+    }
+
+    if pli.item_type.is_local() {
+        let guarded = crate::api::api_utils::resolve_guarded_admission(
+            app_state,
+            &user,
+            fingerprint,
+            virtual_id.get(),
+            req_headers,
+        )
+        .await;
+        if guarded.is_reentry_suppressed() {
             return StreamPlaybackOutcome::failure(reentry_suppressed_response(), FailureClass::Capacity);
         }
         return StreamPlaybackOutcome::success(
@@ -360,12 +430,12 @@ pub(in crate::api) async fn m3u_api_stream_loaded_dedicated(
                 &input,
                 &target,
                 &user,
-                admission.permission(),
-                admission.kind().unwrap_or(crate::api::model::ConnectionKind::Normal),
-                Some(playback_session_token.as_str()),
-                Some(request_class),
+                guarded.admission.permission(),
+                guarded.admission.kind().unwrap_or(crate::api::model::ConnectionKind::Normal),
+                Some(guarded.playback_session_token.as_str()),
+                Some(guarded.request_class),
                 true,
-                transition_guard,
+                guarded.transition_guard,
             )
             .await
             .into_response(),
@@ -1069,7 +1139,7 @@ fn archive_member_item(
     pli
 }
 
-#[allow(clippy::too_many_lines)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 async fn m3u_api_stream(
     user: Arc<ProxyUserCredentials>,
     target: Arc<ConfigTarget>,
@@ -1078,6 +1148,7 @@ async fn m3u_api_stream(
     app_state: &Arc<AppState>,
     stream_req: ApiStreamRequest<'_>,
     raw_query: Option<&str>,
+    is_head: bool,
 ) -> impl IntoResponse + Send {
     let _user_guard = app_state.app_config.file_locks.write_lock_str(&user.username).await;
 
@@ -1135,6 +1206,7 @@ async fn m3u_api_stream(
             None,
             None,
             false,
+            is_head,
         )
         .await
         .into_response();
@@ -1213,6 +1285,7 @@ async fn m3u_api_stream(
         Some(resolved_target),
         false,
         dedicated,
+        is_head,
     )
     .await
     .into_response()
@@ -1228,6 +1301,7 @@ async fn m3u_api_stream_nested(
     stream_req: ApiStreamRequest<'_>,
     file: &str,
     raw_query: Option<&str>,
+    is_head: bool,
 ) -> impl IntoResponse + Send {
     let _user_guard = app_state.app_config.file_locks.write_lock_str(&user.username).await;
     if !target.has_output(TargetType::M3u) {
@@ -1339,6 +1413,7 @@ async fn m3u_api_stream_nested(
         Some(resolved_target),
         false,
         dedicated,
+        is_head,
     )
     .await
     .into_response()
@@ -1347,6 +1422,7 @@ async fn m3u_api_stream_nested(
 #[allow(clippy::too_many_lines)]
 async fn m3u_api_catchup(
     fingerprint: Fingerprint,
+    method: axum::http::Method,
     req_headers: axum::http::HeaderMap,
     axum::extract::RawQuery(raw_query): axum::extract::RawQuery,
     axum::extract::Path(token): axum::extract::Path<String>,
@@ -1452,6 +1528,7 @@ async fn m3u_api_catchup(
             None,
             Some(classified.clone()),
             false,
+            method == axum::http::Method::HEAD,
         )
         .await;
 
@@ -1571,6 +1648,7 @@ macro_rules! create_m3u_api_stream {
             axum::extract::Query(api_req): axum::extract::Query<UserApiRequest>,
             axum::extract::Path((username, password, stream_id)): axum::extract::Path<(String, String, String)>,
             axum::extract::State(app_state): axum::extract::State<Arc<AppState>>,
+            method: axum::http::Method,
         ) -> impl IntoResponse + Send {
             let stream_req = ApiStreamRequest::from($context, &username, &password, &stream_id, "");
             let auth_status = app_state.app_config.get_auth_error_status();
@@ -1583,6 +1661,7 @@ macro_rules! create_m3u_api_stream {
                     &app_state,
                     stream_req,
                     raw_query.as_deref(),
+                    method == axum::http::Method::HEAD,
                 )
                 .await
                 .into_response(),
@@ -1606,6 +1685,7 @@ macro_rules! create_nested_m3u_api_stream {
                 String,
             )>,
             axum::extract::State(app_state): axum::extract::State<Arc<AppState>>,
+            method: axum::http::Method,
         ) -> impl IntoResponse + Send {
             let stream_req = ApiStreamRequest::from($context, &username, &password, &stream_id, "");
             let auth_status = app_state.app_config.get_auth_error_status();
@@ -1619,6 +1699,7 @@ macro_rules! create_nested_m3u_api_stream {
                     stream_req,
                     &file,
                     raw_query.as_deref(),
+                    method == axum::http::Method::HEAD,
                 )
                 .await
                 .into_response(),

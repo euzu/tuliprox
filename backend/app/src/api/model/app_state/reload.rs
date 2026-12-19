@@ -43,6 +43,13 @@ async fn update_target_caches(app_state: &Arc<AppState>, target_changes: Option<
                 }
                 TargetStatus::New // Normally, a new target shouldn't require any updates, but attempting to load it does no harm.
                 | TargetStatus::Keep => {
+                    // A kept target that lost its music output or
+                    // input keeps no cached catalog or view: the
+                    // empty-view path never overwrites its entry.
+                    if !app_state.app_config.target_has_music(&target.name) {
+                        app_state.music_target_catalogs.remove(&target.name);
+                        app_state.music_views.remove(&target.name);
+                    }
                     match target.cache_status {
                         TargetCacheState::UnchangedFalse | TargetCacheState::UnchangedTrue => {} // skip this
                         TargetCacheState::ChangedToTrue => {
@@ -74,6 +81,12 @@ pub async fn update_app_state_config_with_sources(
 ) -> Result<(), TuliproxError> {
     let updates = app_state.set_config_with_sources(config, sources_override).await?;
     apply_job_settings(app_state);
+    app_state.radio.sync(app_state).await;
+    app_state.radio.bind_app_state(app_state).await;
+    if tuliprox_core::model::TV_CHANNELS_ENABLED {
+        app_state.tv.sync(app_state).await;
+        app_state.tv.bind_app_state(app_state).await;
+    }
     restart_services(app_state, &updates);
     if updates.flags.contains(UpdateChangesFlags::MusicIndex) {
         app_state.spawn_music_index_rebuild();
@@ -130,7 +143,16 @@ pub async fn update_app_state_sources_with_proxy_reload(
         error!("Could not persist pruned maintenance state: {err}");
     }
     update_target_caches(app_state, updates.targets.as_ref()).await;
+    app_state.radio.sync(app_state).await;
+    app_state.radio.bind_app_state(app_state).await;
+    if tuliprox_core::model::TV_CHANNELS_ENABLED {
+        app_state.tv.sync(app_state).await;
+        app_state.tv.bind_app_state(app_state).await;
+    }
     restart_services(app_state, &updates);
+    if updates.flags.contains(UpdateChangesFlags::MusicIndex) {
+        app_state.spawn_music_index_rebuild();
+    }
     Ok(())
 }
 
@@ -410,10 +432,15 @@ impl AppState {
 #[cfg(test)]
 mod tests {
     use super::{
-        super::change_detection::{UpdateChanges, UpdateChangesFlags, UpdateChangesFlagsSet},
-        cancel_services,
+        super::change_detection::{
+            TargetCacheState, TargetChanges, TargetStatus, UpdateChanges, UpdateChangesFlags, UpdateChangesFlagsSet,
+        },
+        cancel_services, update_target_caches,
     };
-    use crate::{api::model::create_test_app_state, model::Config};
+    use crate::{
+        api::model::{create_test_app_state, TargetMusicSet},
+        model::{Config, ConfigTarget},
+    };
 
     #[tokio::test]
     async fn cancel_services_keeps_the_subsonic_token() {
@@ -431,5 +458,59 @@ mod tests {
             state.cancel_tokens.load().subsonic.is_cancelled(),
             "the loaded subsonic token is the same token as before the reload"
         );
+    }
+
+    #[tokio::test]
+    async fn update_target_caches_evicts_music_caches_when_keep_target_loses_music() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let config = Config {
+            storage_dir: dir.path().to_string_lossy().into_owned(),
+            backup_dir: Some(dir.path().join("backup").to_string_lossy().into_owned()),
+            ..Config::default()
+        };
+        let state = create_test_app_state(config);
+        // The test sources carry no music target, so "main" reads as
+        // a kept target without music on the next reload.
+        assert!(!state.app_config.target_has_music("main"));
+        let index = state.music_index.load();
+        let set = std::sync::Arc::new(TargetMusicSet::new(["tr-a".to_string()]));
+        state.music_views.get_or_build_async("main", index, set).await;
+        assert_eq!(state.music_views.cached_views(), 1, "seeded view cached");
+        let loaded_config = state.app_config.config.load_full();
+        state.music_target_catalogs.get(&loaded_config, "main").await;
+        assert_eq!(state.music_target_catalogs.cached_targets(), 1, "seeded catalog cached");
+
+        let target = std::sync::Arc::new(ConfigTarget {
+            managed_channels: Vec::new(),
+            curation: None,
+            id: 1,
+            enabled: true,
+            name: "main".into(),
+            options: None,
+            sort: None,
+            filter: tuliprox_core::model::StagedFilter::default(),
+            output: Vec::new(),
+            rename: None,
+            mapping_ids: None,
+            mapping: std::sync::Arc::default(),
+            favourites: None,
+            processing_order: shared::model::ProcessingOrder::default(),
+            execution_plan: tuliprox_core::model::TargetExecutionPlan::default(),
+            watch: None,
+            use_memory_cache: false,
+        });
+        let mut changes = std::collections::HashMap::new();
+        changes.insert(
+            "main".to_string(),
+            TargetChanges {
+                name: "main".to_string(),
+                status: TargetStatus::Keep,
+                cache_status: TargetCacheState::UnchangedTrue,
+                target,
+            },
+        );
+        update_target_caches(&state, Some(&changes)).await;
+        assert_eq!(state.music_views.cached_views(), 0, "kept target without music keeps no view");
+        assert_eq!(state.music_target_catalogs.cached_targets(), 0, "kept target without music keeps no catalog");
     }
 }

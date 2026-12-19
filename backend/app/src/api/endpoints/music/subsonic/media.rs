@@ -205,6 +205,23 @@ async fn stream_file(req: SubsonicRequest, download: bool) -> SubsonicResult<Res
 
 async fn stream_file_with(req: SubsonicRequest, download: bool, transcoding_enabled: bool) -> SubsonicResult<Response> {
     let id = req.params.get("id").ok_or_else(|| SubsonicError::missing_parameter("id"))?;
+    if !download && req.view.track_by_id(id).is_none() && shared::model::parse_radio_station_id(id).is_some() {
+        if let Some(user) = req.user.as_ref() {
+            let visible = crate::api::model::visible_radio_stations(&req.state.app_config, &user.target).await;
+            if let Some(station) = visible.into_iter().find(|station| station.id == id) {
+                return Ok(crate::api::api_utils::serve_visible_radio_station(
+                    &req.state,
+                    &user.target,
+                    &user.credentials,
+                    &station,
+                    &req.headers,
+                    &req.fingerprint,
+                    &req.method,
+                )
+                .await);
+            }
+        }
+    }
     let track = req.require_visible_track(id)?.clone();
     if req.method == Method::HEAD {
         // The size comes from the opened handle, so no second
@@ -892,6 +909,8 @@ pub async fn get_cover_art(req: SubsonicRequest) -> SubsonicResult<Response> {
     let mut source_path = match &cover {
         MusicCover::Path(path) => PathBuf::from(path.as_ref()),
         MusicCover::Thumbnail(hash) => storage.get_thumbnail_path(hash),
+        MusicCover::Deezer(file_name) => storage.deezer_file_path(file_name),
+        MusicCover::Custom(file_name) => storage.override_cover_path(file_name),
     };
     // Folder images come from the index, so they pass the same scan
     // root check as stream files and open through the checked
@@ -902,7 +921,7 @@ pub async fn get_cover_art(req: SubsonicRequest) -> SubsonicResult<Response> {
             let requested = source_path.to_string_lossy().into_owned();
             Some(checked_track_file(&req.state, &requested).await.ok_or_else(SubsonicError::not_found)?)
         }
-        MusicCover::Thumbnail(_) => None,
+        MusicCover::Thumbnail(_) | MusicCover::Deezer(_) | MusicCover::Custom(_) => None,
     };
     if let Some(checked) = &checked_file {
         source_path.clone_from(&checked.path);
@@ -1002,6 +1021,11 @@ fn resolve_cover(view: &crate::api::model::MusicView, id: &str) -> Option<MusicC
             .find_map(|album_id| view.album_by_index(*album_id).and_then(|album| album.cover.clone()));
     }
     if let Some(track) = view.track_by_id(id) {
+        // A track asking for itself gets its own custom cover first;
+        // tracks without one keep the album cover fallback.
+        if matches!(track.cover, Some(MusicCover::Custom(_))) {
+            return track.cover.clone();
+        }
         if let Some(album) = view.album_by_index(track.album_id) {
             if album.cover.is_some() {
                 return album.cover.clone();
@@ -1690,6 +1714,8 @@ mod tests {
                 music_category: Arc::from(""),
             },
             thumbnails: crate::model::ThumbnailConfig { enabled: false, width: 320, height: 180 },
+            max_radio_transcodes: 4,
+            max_channel_transcodes: 2,
         });
         state.app_config.config.store(Arc::new(stored));
         state
@@ -2049,6 +2075,78 @@ mod tests {
         let response = super::head_raw_response(&req, &track, size, false);
         assert_eq!(response.status(), axum::http::StatusCode::OK);
         assert_eq!(response.headers().get(header::CONTENT_LENGTH).expect("length header"), "5");
+    }
+
+    #[test]
+    fn resolve_cover_prefers_each_tracks_own_custom_cover() {
+        use shared::model::LibraryContentType;
+        use std::collections::BTreeMap;
+        use tuliprox_library::library::{
+            music_index::{MusicCover, MusicIndex, MusicScanDir},
+            MediaMetadata, MetadataCacheEntry, MusicMetadata, TrackMetadataOverride,
+        };
+
+        let entry = |path: &str, title: &str| {
+            MetadataCacheEntry::new(
+                path.to_string(),
+                1,
+                1,
+                MediaMetadata::Music(MusicMetadata {
+                    title: title.to_string(),
+                    artist: "Artist".to_string(),
+                    album: "Album".to_string(),
+                    album_artist: Some("Artist".to_string()),
+                    ..MusicMetadata::default()
+                }),
+            )
+        };
+        let entries = vec![
+            entry("/music/Album/01.mp3", "One"),
+            entry("/music/Album/02.mp3", "Two"),
+            entry("/music/Album/03.mp3", "Three"),
+        ];
+        let mut overrides: BTreeMap<String, TrackMetadataOverride> = BTreeMap::new();
+        overrides.insert(
+            "/music/Album/01.mp3".to_string(),
+            TrackMetadataOverride { cover_file: Some("cover-a.jpg".to_string()), ..Default::default() },
+        );
+        overrides.insert(
+            "/music/Album/02.mp3".to_string(),
+            TrackMetadataOverride { cover_file: Some("cover-b.jpg".to_string()), ..Default::default() },
+        );
+        let dirs = vec![MusicScanDir {
+            path: "/music".to_string(),
+            name: String::new(),
+            content_type: LibraryContentType::Music,
+            recursive: true,
+            name_pattern: String::new(),
+        }];
+        let index = Arc::new(MusicIndex::build_with_deezer_and_overrides(
+            &entries,
+            &dirs,
+            "",
+            &tuliprox_library::library::DeezerArtwork::default(),
+            &overrides,
+        ));
+        assert_eq!(index.tracks().len(), 3);
+        let visible =
+            Arc::new(crate::api::model::TargetMusicSet::new(index.tracks().iter().map(|track| track.id.to_string())));
+        let view = crate::api::model::MusicView::build(Arc::clone(&index), visible);
+        let by_title = |title: &str| -> String {
+            index.tracks().iter().find(|track| track.title.as_ref() == title).expect("fixture track").id.to_string()
+        };
+        assert_eq!(
+            super::resolve_cover(&view, &by_title("One")),
+            Some(MusicCover::Custom(Arc::from("cover-a.jpg"))),
+            "a track id must return that track's own custom cover"
+        );
+        assert_eq!(super::resolve_cover(&view, &by_title("Two")), Some(MusicCover::Custom(Arc::from("cover-b.jpg"))));
+        let album_cover = index.albums()[0].cover.clone();
+        assert_eq!(
+            super::resolve_cover(&view, &by_title("Three")),
+            album_cover,
+            "a track without a custom cover falls back to the album cover"
+        );
     }
 
     #[test]

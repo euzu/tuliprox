@@ -1,6 +1,10 @@
 use crate::{
     api::model::app_state::AppState,
-    library::{resolve_metadata_storage_path, MetadataStorage, MusicIndex, MusicScanDir},
+    library::{
+        candidates_from_scan_dirs, folder_clusters_from_entries, load_artwork as load_deezer_artwork,
+        resolve_metadata_storage_path, DeezerClient, DeezerService, MetadataStorage, MusicIndex, MusicOverrideStore,
+        MusicScanDir,
+    },
 };
 use log::{debug, error, info};
 use shared::model::{EventKind, EventKindMask, EventMessage, PlaylistUpdateProgressDetail, PlaylistUpdateRunId};
@@ -8,7 +12,23 @@ use std::sync::Arc;
 use tokio::sync::broadcast::error::RecvError;
 use tokio_util::sync::CancellationToken;
 
+/// Delay before a failed index rebuild retries itself. A saved
+/// override stays unpublished until a rebuild adopts it, so a
+/// storage failure schedules one retry instead of dropping the
+/// pending publication until the next unrelated trigger.
+const MUSIC_INDEX_REBUILD_RETRY_DELAY: std::time::Duration = std::time::Duration::from_secs(5);
+
 impl AppState {
+    /// The music override store for the resolved metadata storage
+    /// path, sharing this state's mutation lock.
+    pub(crate) fn music_override_store(&self) -> MusicOverrideStore {
+        let config = self.app_config.config.load_full();
+        MusicOverrideStore::new(
+            resolve_metadata_storage_path(config.metadata_update.as_ref(), &config.storage_dir),
+            Arc::clone(&self.music_override_lock),
+        )
+    }
+
     /// Starts a catalog reload and index rebuild in the background.
     /// The holder coalesces overlapping triggers into one follow-up run.
     pub(crate) fn spawn_music_index_rebuild(self: &Arc<Self>) {
@@ -18,7 +38,26 @@ impl AppState {
         });
     }
 
-    async fn rebuild_music_index(&self) {
+    /// Schedules one delayed rebuild after a failed run. The
+    /// holder coalesces failures into at most one pending timer,
+    /// and a successful rebuild invalidates that timer, so retry
+    /// work stays bounded while storage is unavailable. The
+    /// retry claims a fresh generation when it fires, and a
+    /// retry that fails schedules the next one.
+    fn schedule_music_index_rebuild_retry(self: &Arc<Self>) {
+        let Some(retry_id) = self.music_index.claim_rebuild_retry() else {
+            return;
+        };
+        let app_state = Arc::clone(self);
+        tokio::spawn(async move {
+            tokio::time::sleep(MUSIC_INDEX_REBUILD_RETRY_DELAY).await;
+            if app_state.music_index.release_rebuild_retry(retry_id) {
+                app_state.spawn_music_index_rebuild();
+            }
+        });
+    }
+
+    async fn rebuild_music_index(self: &Arc<Self>) {
         // Single-flight in the holder: a trigger during a running
         // rebuild marks it dirty and this loop runs one follow-up
         // rebuild after it, instead of loading the catalog in parallel.
@@ -26,19 +65,204 @@ impl AppState {
             return;
         };
         loop {
-            self.rebuild_music_index_once(guard.generation()).await;
-            match guard.finish() {
-                Some(next) => guard = next,
-                None => break,
+            let completed = self.rebuild_music_index_once(guard.generation()).await;
+            if let Some(next) = guard.finish() {
+                guard = next;
+            } else {
+                if completed {
+                    self.music_index.invalidate_rebuild_retry();
+                } else {
+                    self.schedule_music_index_rebuild_retry();
+                }
+                break;
             }
         }
     }
 
-    async fn rebuild_music_index_once(&self, generation: u64) {
+    /// Publishes the empty index and, when it lands, retires
+    /// cover files the empty snapshot and the override map no
+    /// longer reference. A superseded publish sweeps nothing:
+    /// the newer snapshot owns its references.
+    async fn publish_empty_and_sweep_covers(self: &Arc<Self>, generation: u64, config: &tuliprox_core::model::Config) {
+        if self.music_index.publish(generation, MusicIndex::empty()) {
+            let store = MusicOverrideStore::new(
+                resolve_metadata_storage_path(config.metadata_update.as_ref(), &config.storage_dir),
+                Arc::clone(&self.music_override_lock),
+            );
+            if let Err(err) = store.sweep_unreferenced_cover_files(&std::collections::HashSet::new()).await {
+                error!("Music cover sweep failed: {err}");
+            }
+        }
+    }
+
+    /// One rebuild run. Returns false only when storage or the
+    /// build task failed before a publish decision, so the caller
+    /// schedules a retry; a superseded or intentionally empty
+    /// publish counts as completed.
+    async fn rebuild_music_index_once(self: &Arc<Self>, generation: u64) -> bool {
         let config = self.app_config.config.load_full();
-        let Some(subsonic) = config.subsonic.as_ref().filter(|subsonic| subsonic.enabled) else {
-            self.music_index.publish(generation, MusicIndex::empty());
+        // The catalog serves the Web UI music APIs, so only a music
+        // target gates it. The `subsonic.enabled` switch gates the
+        // external `/rest` API alone.
+        if !self.app_config.sources.load().any_target_has_music() {
+            self.publish_empty_and_sweep_covers(generation, &config).await;
+            return true;
+        }
+        let scan_dirs: Vec<MusicScanDir> =
+            config.library.as_ref().filter(|library| library.enabled).map_or_else(Vec::new, |library| {
+                library
+                    .scan_directories
+                    .iter()
+                    .filter(|dir| dir.enabled)
+                    .map(|dir| MusicScanDir {
+                        path: dir.path.clone(),
+                        name: dir.name.clone(),
+                        content_type: dir.content_type,
+                        recursive: dir.recursive,
+                        name_pattern: dir.name_pattern.clone(),
+                    })
+                    .collect()
+            });
+        if scan_dirs.is_empty() {
+            self.publish_empty_and_sweep_covers(generation, &config).await;
+            return true;
+        }
+        let ignored_articles = config.subsonic.as_ref().map_or_else(
+            || tuliprox_core::model::SubsonicConfig::default().ignored_articles,
+            |subsonic| subsonic.ignored_articles.clone(),
+        );
+        let storage_path = resolve_metadata_storage_path(config.metadata_update.as_ref(), &config.storage_dir);
+        let storage = MetadataStorage::new(storage_path.clone());
+        if let Err(err) = storage.initialize().await {
+            error!("Music index rebuild failed to open the catalog storage: {err}");
+            return false;
+        }
+        // Best-effort load: the index is a derived cache, so unreadable
+        // entries are skipped instead of freezing the snapshot. A
+        // failed listing keeps the previous index instead of
+        // replacing it with an empty one.
+        let (entries, catalog_complete) = match storage.load_all_best_effort_with_completeness().await {
+            Ok(loaded) => loaded,
+            Err(err) => {
+                error!("Music index rebuild failed to list the catalog storage: {err}");
+                return false;
+            }
+        };
+        // Admin overrides apply before grouping and filtering. A
+        // complete rebuild also prunes overrides of removed files
+        // that stayed missing for 30 days, but only on a complete
+        // catalog reading: an unreadable row is unknown state,
+        // not evidence that its file was removed. Clearing the
+        // stamp of every readable path runs on every rebuild, so
+        // a returning track restarts its retention clock even
+        // while another row stays unreadable. The store rides
+        // the storage path captured above, so one rebuild never
+        // mixes two storage snapshots.
+        let overrides_store = MusicOverrideStore::new(storage_path.clone(), Arc::clone(&self.music_override_lock));
+        let live_paths: std::collections::HashSet<String> =
+            entries.iter().map(|entry| entry.file_path.clone()).collect();
+        if let Err(err) = overrides_store.clear_live_stamps(&live_paths).await {
+            error!("Music override stamp reset failed: {err}");
+        }
+        if catalog_complete {
+            let now_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |duration| i64::try_from(duration.as_millis()).unwrap_or(i64::MAX));
+            if let Err(err) = overrides_store.prune_orphans(&live_paths, now_ms).await {
+                error!("Music override prune failed: {err}");
+            }
+        } else {
+            debug!("Music index rebuild skips override pruning on an unreadable catalog row");
+        }
+        // An unreadable override store fails the rebuild instead
+        // of publishing an index without the edits: the previous
+        // index stays live and the caller schedules a retry.
+        let overrides = match overrides_store.load().await {
+            Ok(overrides) => overrides,
+            Err(err) => {
+                error!("Music index rebuild failed to load the override store: {err}");
+                return false;
+            }
+        };
+        let mut deezer = load_deezer_artwork(&storage.deezer_dir()).await;
+        if !config.metadata_update.as_ref().is_some_and(|update| update.deezer.enabled) {
+            deezer.folders.clear();
+        }
+        let built = tokio::task::spawn_blocking(move || {
+            MusicIndex::build_with_deezer_and_overrides(&entries, &scan_dirs, &ignored_articles, &deezer, &overrides)
+        })
+        .await;
+        match built {
+            Ok(index) => {
+                let count = index.track_count();
+                let published_refs = index.custom_cover_files();
+                if self.music_index.publish(generation, index) {
+                    info!("Music index rebuilt: {count} tracks");
+                    // Superseded cover files retire only now that
+                    // the new snapshot is live; a sweep failure
+                    // leaves them for the next rebuild.
+                    if let Err(err) = overrides_store.sweep_unreferenced_cover_files(&published_refs).await {
+                        error!("Music cover sweep failed: {err}");
+                    }
+                    self.spawn_deezer_artwork_job();
+                } else {
+                    debug!("Music index rebuild dropped: a newer rebuild superseded it");
+                }
+                true
+            }
+            Err(err) => {
+                error!("Music index rebuild failed: {err}");
+                false
+            }
+        }
+    }
+
+    /// Starts the Deezer artwork job in the background. One job
+    /// runs at a time; overlapping triggers coalesce into one
+    /// follow-up run after the active job finishes.
+    pub(crate) fn spawn_deezer_artwork_job(self: &Arc<Self>) {
+        // The slot lives on this holder; its guard releases the
+        // slot when the job task ends, panics, or is aborted.
+        let Some(mut guard) = self.music_index.try_begin_deezer_job() else {
             return;
+        };
+        let app_state = Arc::clone(self);
+        tokio::spawn(async move {
+            loop {
+                app_state.run_deezer_artwork_job().await;
+                match guard.finish() {
+                    Some(next) => guard = next,
+                    None => break,
+                }
+            }
+        });
+    }
+
+    /// Resolves ambiguous single folders, then looks up artwork
+    /// for albums and artists without images when Deezer is
+    /// enabled, and rebuilds the music index so the new names
+    /// and covers show. Disabling Deezer in the config stops
+    /// the run between lookups; the run does no network work at
+    /// all while disabled.
+    async fn run_deezer_artwork_job(self: &Arc<Self>) {
+        let config = self.app_config.config.load_full();
+        let Some(deezer_config) = config.metadata_update.as_ref().map(|update| update.deezer.clone()) else {
+            return;
+        };
+        if !deezer_config.enabled {
+            return;
+        }
+        let storage_path = resolve_metadata_storage_path(config.metadata_update.as_ref(), &config.storage_dir);
+        let storage = MetadataStorage::new(storage_path);
+        if storage.initialize().await.is_err() {
+            return;
+        }
+        let entries = match storage.load_all_best_effort().await {
+            Ok(entries) => entries,
+            Err(err) => {
+                error!("Deezer artwork lookup cannot list the catalog storage: {err}");
+                return;
+            }
         };
         let scan_dirs: Vec<MusicScanDir> =
             config.library.as_ref().filter(|library| library.enabled).map_or_else(Vec::new, |library| {
@@ -51,43 +275,34 @@ impl AppState {
                         name: dir.name.clone(),
                         content_type: dir.content_type,
                         recursive: dir.recursive,
+                        name_pattern: dir.name_pattern.clone(),
                     })
                     .collect()
             });
-        if scan_dirs.is_empty() {
-            self.music_index.publish(generation, MusicIndex::empty());
+        let deezer_dir = storage.deezer_dir();
+        let has_deezer_dir = tokio::fs::try_exists(&deezer_dir).await.unwrap_or(false);
+        if !has_deezer_dir
+            && folder_clusters_from_entries(&entries, &scan_dirs).is_empty()
+            && candidates_from_scan_dirs(&entries, &scan_dirs).is_empty()
+        {
             return;
         }
-        let ignored_articles = subsonic.ignored_articles.clone();
-        let storage_path = resolve_metadata_storage_path(config.metadata_update.as_ref(), &config.storage_dir);
-        let storage = MetadataStorage::new(storage_path);
-        if let Err(err) = storage.initialize().await {
-            error!("Music index rebuild failed to open the catalog storage: {err}");
-            return;
-        }
-        // Best-effort load: the index is a derived cache, so unreadable
-        // entries are skipped instead of freezing the snapshot. A
-        // failed listing keeps the previous index instead of
-        // replacing it with an empty one.
-        let entries = match storage.load_all_best_effort().await {
-            Ok(entries) => entries,
-            Err(err) => {
-                error!("Music index rebuild failed to list the catalog storage: {err}");
-                return;
-            }
+        let http = self.http_clients.default.load_full().as_ref().clone();
+        let image_http = self.http_clients.no_redirect.load_full().as_ref().clone();
+        let service =
+            DeezerService::new(DeezerClient::new(http, image_http, deezer_config.rate_limit_per_sec), deezer_dir);
+        let now_secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |elapsed| i64::try_from(elapsed.as_secs()).unwrap_or(0));
+        let app_config = self.app_config.clone();
+        let shutdown_token = self.cancel_tokens.load_full().subsonic.clone();
+        let cancelled = move || {
+            shutdown_token.is_cancelled()
+                || app_config.config.load().metadata_update.as_ref().is_none_or(|update| !update.deezer.enabled)
         };
-        let built =
-            tokio::task::spawn_blocking(move || MusicIndex::build(&entries, &scan_dirs, &ignored_articles)).await;
-        match built {
-            Ok(index) => {
-                let count = index.track_count();
-                if self.music_index.publish(generation, index) {
-                    info!("Music index rebuilt: {count} tracks");
-                } else {
-                    debug!("Music index rebuild dropped: a newer rebuild superseded it");
-                }
-            }
-            Err(err) => error!("Music index rebuild failed: {err}"),
+        let outcome = service.run_with_resolution(&deezer_config, &entries, &scan_dirs, now_secs, &cancelled).await;
+        if outcome.artwork.downloads > 0 || outcome.folders.changed {
+            self.spawn_music_index_rebuild();
         }
     }
 
@@ -174,6 +389,7 @@ mod tests {
         EventMessage, LibraryScanResult, PlaylistUpdateProgressDetail, PlaylistUpdateProgressEvent,
         PlaylistUpdateRunId, PlaylistUpdateRunOrder,
     };
+    use std::sync::Arc;
 
     fn scan_result(errors: usize) -> LibraryScanResult {
         LibraryScanResult {
@@ -237,10 +453,13 @@ mod tests {
                     music_category: std::sync::Arc::from(""),
                 },
                 thumbnails: tuliprox_core::model::ThumbnailConfig { enabled: false, width: 320, height: 180 },
+                max_radio_transcodes: 4,
+                max_channel_transcodes: 2,
             }),
             ..tuliprox_core::model::Config::default()
         };
         let state = crate::api::model::create_test_app_state(config);
+        state.app_config.sources.store(Arc::new(music_target_sources(true)));
         let storage_path =
             crate::library::resolve_metadata_storage_path(None, dir.path().to_str().expect("utf8 temp path"));
         let storage = crate::library::MetadataStorage::new(storage_path.clone());
@@ -264,6 +483,232 @@ mod tests {
 
         state.rebuild_music_index().await;
         assert_eq!(state.music_index.track_count(), 1, "one broken file must not freeze the index");
+    }
+
+    #[tokio::test]
+    async fn rebuild_with_a_broken_catalog_row_does_not_stamp_overrides_missing() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let music_root = dir.path().join("music");
+        tokio::fs::create_dir_all(&music_root).await.expect("music root creates");
+        let config = music_test_config(dir.path(), &music_root);
+        let state = crate::api::model::create_test_app_state(config);
+        state.app_config.sources.store(Arc::new(music_target_sources(true)));
+        let storage_path =
+            crate::library::resolve_metadata_storage_path(None, dir.path().to_str().expect("utf8 temp path"));
+        let storage = crate::library::MetadataStorage::new(storage_path.clone());
+        storage.initialize().await.expect("storage initializes");
+        let track_path = music_root.join("Artist").join("Album").join("01 - Song.mp3");
+        let track_path = track_path.to_string_lossy().into_owned();
+        let entry = crate::library::MetadataCacheEntry::new(
+            track_path.clone(),
+            10,
+            1,
+            crate::library::MediaMetadata::Music(crate::library::MusicMetadata {
+                title: "Song".to_string(),
+                artist: "Artist".to_string(),
+                album: "Album".to_string(),
+                ..crate::library::MusicMetadata::default()
+            }),
+        );
+        storage.store(&entry).await.expect("valid entry stores");
+        let store = state.music_override_store();
+        let patch =
+            crate::library::TrackMetadataPatch { title: Some(Some("Edited Song".to_string())), ..Default::default() };
+        store.apply(&track_path, &patch, 1000).await.expect("live override applies");
+        store.apply("/music/Gone.mp3", &patch, 1000).await.expect("gone override applies");
+        tokio::fs::write(storage_path.join("library").join("broken.json"), "not json")
+            .await
+            .expect("broken catalog writes");
+
+        state.rebuild_music_index().await;
+        assert_eq!(state.music_index.track_count(), 1, "one broken file must not freeze the index");
+        let live = store.get(&track_path).await.expect("live override loads").expect("live override kept");
+        assert_eq!(live.missing_since_ms, None, "an unreadable catalog row must not stamp a live override");
+        let gone = store.get("/music/Gone.mp3").await.expect("gone override loads").expect("gone override kept");
+        assert_eq!(gone.missing_since_ms, None, "unknown catalog state must not start the missing timer");
+
+        tokio::fs::remove_file(storage_path.join("library").join("broken.json")).await.expect("broken row removed");
+        state.rebuild_music_index().await;
+        let gone = store.get("/music/Gone.mp3").await.expect("gone override loads").expect("gone override kept");
+        assert!(gone.missing_since_ms.is_some(), "a complete catalog stamps a genuinely missing override");
+        let live = store.get(&track_path).await.expect("live override loads").expect("live override kept");
+        assert_eq!(live.missing_since_ms, None);
+    }
+
+    #[tokio::test]
+    async fn incomplete_rebuild_clears_the_missing_stamp_of_a_track_that_is_readable_again() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let music_root = dir.path().join("music");
+        tokio::fs::create_dir_all(&music_root).await.expect("music root creates");
+        let config = music_test_config(dir.path(), &music_root);
+        let state = crate::api::model::create_test_app_state(config);
+        state.app_config.sources.store(Arc::new(music_target_sources(true)));
+        let storage_path =
+            crate::library::resolve_metadata_storage_path(None, dir.path().to_str().expect("utf8 temp path"));
+        let storage = crate::library::MetadataStorage::new(storage_path.clone());
+        storage.initialize().await.expect("storage initializes");
+        let track_path = music_root.join("Artist").join("Album").join("01 - Song.mp3");
+        let track_path = track_path.to_string_lossy().into_owned();
+        let store = state.music_override_store();
+        let patch =
+            crate::library::TrackMetadataPatch { title: Some(Some("Edited Song".to_string())), ..Default::default() };
+        store.apply(&track_path, &patch, 1000).await.expect("live override applies");
+        store.apply("/music/Gone.mp3", &patch, 1000).await.expect("gone override applies");
+
+        // A complete rebuild over an empty catalog stamps both overrides.
+        state.rebuild_music_index().await;
+        let stamped = store.get(&track_path).await.expect("live override loads").expect("live override kept");
+        assert!(stamped.missing_since_ms.is_some(), "a complete catalog stamps a missing override");
+
+        // The track catalog row returns while another row is unreadable.
+        // The incomplete rebuild clears the readable track stamp and
+        // leaves the still-unknown path untouched.
+        let entry = crate::library::MetadataCacheEntry::new(
+            track_path.clone(),
+            10,
+            1,
+            crate::library::MediaMetadata::Music(crate::library::MusicMetadata {
+                title: "Song".to_string(),
+                artist: "Artist".to_string(),
+                album: "Album".to_string(),
+                ..crate::library::MusicMetadata::default()
+            }),
+        );
+        storage.store(&entry).await.expect("valid entry stores");
+        tokio::fs::write(storage_path.join("library").join("broken.json"), "not json")
+            .await
+            .expect("broken catalog writes");
+
+        state.rebuild_music_index().await;
+        assert_eq!(state.music_index.track_count(), 1);
+        let live = store.get(&track_path).await.expect("live override loads").expect("live override kept");
+        assert_eq!(live.missing_since_ms, None, "a readable track clears its stamp on every rebuild");
+        let gone = store.get("/music/Gone.mp3").await.expect("gone override loads").expect("gone override kept");
+        assert_eq!(gone.missing_since_ms, stamped.missing_since_ms, "an unknown path keeps its stamp untouched");
+    }
+
+    #[tokio::test]
+    async fn rebuild_with_an_unreadable_override_store_keeps_the_previous_index() {
+        let (dir, state) = state_with_one_stored_track(None).await;
+        state.app_config.sources.store(Arc::new(music_target_sources(true)));
+        let track_path = dir.path().join("music").join("Artist").join("Album").join("01 - Song.mp3");
+        let track_path = track_path.to_string_lossy().into_owned();
+        let store = state.music_override_store();
+        let patch =
+            crate::library::TrackMetadataPatch { title: Some(Some("Edited Song".to_string())), ..Default::default() };
+        store.apply(&track_path, &patch, 1000).await.expect("override applies");
+        state.rebuild_music_index().await;
+        assert_eq!(state.music_index.load().tracks()[0].title.as_ref(), "Edited Song");
+        let published_before = state.music_index.built_at_ms();
+
+        tokio::fs::write(store.overrides_file(), "not json").await.expect("corrupt override store writes");
+        state.rebuild_music_index().await;
+        assert_eq!(
+            state.music_index.built_at_ms(),
+            published_before,
+            "an unreadable override store must not publish a rebuild without overrides"
+        );
+        assert_eq!(state.music_index.load().tracks()[0].title.as_ref(), "Edited Song");
+    }
+
+    #[tokio::test]
+    async fn rebuild_ignores_cached_folder_decisions_while_deezer_is_disabled() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let music_root = dir.path().join("music");
+        tokio::fs::create_dir_all(&music_root).await.expect("music root creates");
+        let storage_path =
+            crate::library::resolve_metadata_storage_path(None, dir.path().to_str().expect("utf8 temp path"));
+        let storage = crate::library::MetadataStorage::new(storage_path.clone());
+        storage.initialize().await.expect("storage initializes");
+        let track_path = music_root.join("DarioMoreno").join("Ah_Canim_Sevgilim.mp3");
+        let entry = crate::library::MetadataCacheEntry::new(
+            track_path.to_string_lossy().into_owned(),
+            10,
+            1,
+            crate::library::MediaMetadata::Music(crate::library::MusicMetadata {
+                title: "Ah Canim Sevgilim".to_string(),
+                artist: "Unknown Artist".to_string(),
+                album: "DarioMoreno".to_string(),
+                ..crate::library::MusicMetadata::default()
+            }),
+        );
+        storage.store(&entry).await.expect("valid entry stores");
+        let deezer_dir = storage_path.join("deezer");
+        tokio::fs::create_dir_all(&deezer_dir).await.expect("deezer dir creates");
+        let decision = crate::library::FolderDecision {
+            role: crate::library::FolderRole::Artist,
+            artist: Some("Resolved Artist".to_string()),
+            track_albums: std::collections::BTreeMap::new(),
+            fingerprint: "fp".to_string(),
+            updated_at: 1,
+        };
+        let cache = crate::library::DeezerCache {
+            entries: std::collections::BTreeMap::new(),
+            folders: std::collections::BTreeMap::from([(
+                crate::library::folder_cache_key(&music_root, std::path::Path::new("DarioMoreno")),
+                decision,
+            )]),
+        };
+        cache.save(&deezer_dir).await.expect("deezer cache stores");
+
+        let primary_artist = |state: &Arc<crate::api::model::AppState>| {
+            let index = state.music_index.load();
+            let track = &index.tracks()[0];
+            index.artists()[track.artist_ids[0]].name.to_string()
+        };
+
+        let enabled = crate::api::model::create_test_app_state(music_test_config(dir.path(), &music_root));
+        enabled.app_config.sources.store(Arc::new(music_target_sources(true)));
+        enabled.rebuild_music_index().await;
+        assert_eq!(primary_artist(&enabled), "Resolved Artist");
+
+        let mut disabled_config = music_test_config(dir.path(), &music_root);
+        if let Some(update) = disabled_config.metadata_update.as_mut() {
+            update.deezer.enabled = false;
+        }
+        let disabled = crate::api::model::create_test_app_state(disabled_config);
+        disabled.app_config.sources.store(Arc::new(music_target_sources(true)));
+        disabled.rebuild_music_index().await;
+        assert_eq!(primary_artist(&disabled), "Unknown Artist");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(start_paused = true)]
+    async fn failed_rebuild_retries_after_the_storage_recovers() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (dir, state) = state_with_one_stored_track(None).await;
+        state.app_config.sources.store(Arc::new(music_target_sources(true)));
+        state.rebuild_music_index().await;
+        assert_eq!(state.music_index.track_count(), 1);
+        let published_before = state.music_index.built_at_ms();
+
+        let storage_path =
+            crate::library::resolve_metadata_storage_path(None, dir.path().to_str().expect("utf8 temp path"));
+        let library_dir = storage_path.join("library");
+        std::fs::set_permissions(&library_dir, std::fs::Permissions::from_mode(0o000)).expect("block listing");
+        if std::fs::read_dir(&library_dir).is_ok() {
+            std::fs::set_permissions(&library_dir, std::fs::Permissions::from_mode(0o755)).expect("restore listing");
+            return;
+        }
+        state.rebuild_music_index().await;
+        assert_eq!(state.music_index.built_at_ms(), published_before, "the failed rebuild publishes nothing");
+        std::fs::set_permissions(&library_dir, std::fs::Permissions::from_mode(0o755)).expect("restore listing");
+
+        tokio::time::advance(std::time::Duration::from_secs(6)).await;
+        // Paused sleeps cost no real time, so bound the wait by
+        // the wall clock: the retry rebuild runs on the blocking
+        // pool and needs real time to finish under parallel load.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        while std::time::Instant::now() < deadline {
+            if state.music_index.built_at_ms() > published_before {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            tokio::task::yield_now().await;
+        }
+        assert!(state.music_index.built_at_ms() > published_before, "the scheduled retry publishes after recovery");
+        assert_eq!(state.music_index.track_count(), 1);
     }
 
     #[cfg(unix)]
@@ -303,10 +748,13 @@ mod tests {
                     music_category: std::sync::Arc::from(""),
                 },
                 thumbnails: tuliprox_core::model::ThumbnailConfig { enabled: false, width: 320, height: 180 },
+                max_radio_transcodes: 4,
+                max_channel_transcodes: 2,
             }),
             ..tuliprox_core::model::Config::default()
         };
         let state = crate::api::model::create_test_app_state(config);
+        state.app_config.sources.store(Arc::new(music_target_sources(true)));
         let storage_path =
             crate::library::resolve_metadata_storage_path(None, dir.path().to_str().expect("utf8 temp path"));
         let storage = crate::library::MetadataStorage::new(storage_path.clone());
@@ -338,6 +786,141 @@ mod tests {
         state.rebuild_music_index().await;
         std::fs::set_permissions(&library_dir, std::fs::Permissions::from_mode(0o755)).expect("restore listing");
         assert_eq!(state.music_index.track_count(), 1, "a failed listing keeps the previous index");
+    }
+
+    fn music_target_sources(with_subsonic_output: bool) -> tuliprox_core::model::SourcesConfig {
+        use std::sync::Arc;
+        let mut output =
+            vec![tuliprox_core::model::TargetOutput::Subsonic(tuliprox_core::model::SubsonicTargetOutput::default())];
+        if !with_subsonic_output {
+            output = vec![tuliprox_core::model::TargetOutput::M3u(tuliprox_core::model::M3uTargetOutput::default())];
+        }
+        tuliprox_core::model::SourcesConfig {
+            inputs: vec![Arc::new(tuliprox_core::model::ConfigInput {
+                name: Arc::from("musicin"),
+                input_type: shared::model::InputType::MusicLibrary,
+                ..tuliprox_core::model::ConfigInput::default()
+            })],
+            sources: vec![tuliprox_core::model::ConfigSource {
+                inputs: vec![Arc::from("musicin")],
+                targets: vec![Arc::new(tuliprox_core::model::ConfigTarget {
+                    managed_channels: Vec::new(),
+                    curation: None,
+                    id: 1,
+                    enabled: true,
+                    name: "music".to_string(),
+                    options: None,
+                    sort: None,
+                    filter: tuliprox_core::model::StagedFilter::default(),
+                    output,
+                    rename: None,
+                    mapping_ids: None,
+                    mapping: Arc::default(),
+                    favourites: None,
+                    processing_order: shared::model::ProcessingOrder::default(),
+                    execution_plan: tuliprox_core::model::TargetExecutionPlan::default(),
+                    watch: None,
+                    use_memory_cache: false,
+                })],
+            }],
+            ..tuliprox_core::model::SourcesConfig::default()
+        }
+    }
+
+    async fn state_with_one_stored_track(
+        subsonic: Option<tuliprox_core::model::SubsonicConfig>,
+    ) -> (tempfile::TempDir, std::sync::Arc<crate::api::model::AppState>) {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let music_root = dir.path().join("music");
+        tokio::fs::create_dir_all(&music_root).await.expect("music root creates");
+        let config = tuliprox_core::model::Config {
+            storage_dir: dir.path().to_string_lossy().into_owned(),
+            subsonic,
+            library: Some(tuliprox_core::model::LibraryConfig {
+                enabled: true,
+                scan_directories: vec![tuliprox_core::model::LibraryScanDirectory {
+                    enabled: true,
+                    path: music_root.to_string_lossy().into_owned(),
+                    content_type: shared::model::LibraryContentType::Music,
+                    recursive: true,
+                    ..Default::default()
+                }],
+                supported_vod_extensions: Vec::new(),
+                supported_audio_extensions: Vec::new(),
+                metadata: tuliprox_core::model::LibraryMetadataConfig {
+                    read_existing: tuliprox_core::model::LibraryMetadataReadConfig {
+                        kodi: false,
+                        jellyfin: false,
+                        plex: false,
+                    },
+                    fallback_to_filename: false,
+                    formats: Vec::new(),
+                },
+                playlist: tuliprox_core::model::LibraryPlaylistConfig {
+                    movie_category: std::sync::Arc::from(""),
+                    series_category: std::sync::Arc::from(""),
+                    music_category: std::sync::Arc::from(""),
+                },
+                thumbnails: tuliprox_core::model::ThumbnailConfig { enabled: false, width: 320, height: 180 },
+                max_radio_transcodes: 4,
+                max_channel_transcodes: 2,
+            }),
+            ..tuliprox_core::model::Config::default()
+        };
+        let state = crate::api::model::create_test_app_state(config);
+        let storage_path =
+            crate::library::resolve_metadata_storage_path(None, dir.path().to_str().expect("utf8 temp path"));
+        let storage = crate::library::MetadataStorage::new(storage_path);
+        storage.initialize().await.expect("storage initializes");
+        let track_path = music_root.join("Artist").join("Album").join("01 - Song.mp3");
+        let entry = crate::library::MetadataCacheEntry::new(
+            track_path.to_string_lossy().into_owned(),
+            10,
+            1,
+            crate::library::MediaMetadata::Music(crate::library::MusicMetadata {
+                title: "Song".to_string(),
+                artist: "Artist".to_string(),
+                album: "Album".to_string(),
+                ..crate::library::MusicMetadata::default()
+            }),
+        );
+        storage.store(&entry).await.expect("valid entry stores");
+        (dir, state)
+    }
+
+    #[tokio::test]
+    async fn rebuild_builds_the_index_without_a_subsonic_block_when_a_target_has_music() {
+        let (_dir, state) = state_with_one_stored_track(None).await;
+        state.app_config.sources.store(Arc::new(music_target_sources(true)));
+        state.rebuild_music_index().await;
+        assert_eq!(state.music_index.track_count(), 1);
+    }
+
+    #[tokio::test]
+    async fn rebuild_stays_empty_without_a_music_target() {
+        let (_dir, state) = state_with_one_stored_track(None).await;
+        state.app_config.sources.store(Arc::new(music_target_sources(false)));
+        state.rebuild_music_index().await;
+        assert_eq!(state.music_index.track_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn rebuild_builds_the_index_with_a_disabled_subsonic_block() {
+        let (_dir, state) = state_with_one_stored_track(Some(tuliprox_core::model::SubsonicConfig::default())).await;
+        state.app_config.sources.store(Arc::new(music_target_sources(true)));
+        state.rebuild_music_index().await;
+        assert_eq!(state.music_index.track_count(), 1);
+    }
+
+    #[tokio::test]
+    async fn rebuild_follows_the_music_target_after_a_sources_change() {
+        let (_dir, state) = state_with_one_stored_track(None).await;
+        state.app_config.sources.store(Arc::new(music_target_sources(true)));
+        state.rebuild_music_index().await;
+        assert_eq!(state.music_index.track_count(), 1);
+        state.app_config.sources.store(Arc::new(music_target_sources(false)));
+        state.rebuild_music_index().await;
+        assert_eq!(state.music_index.track_count(), 0);
     }
 
     #[tokio::test]
@@ -386,5 +969,151 @@ mod tests {
             LibraryRescanAction::Ignore
         ));
         assert!(matches!(library_rescan_action(&EventMessage::RecordingChanged), LibraryRescanAction::Ignore));
+    }
+
+    fn music_test_config(storage_dir: &std::path::Path, music_root: &std::path::Path) -> tuliprox_core::model::Config {
+        tuliprox_core::model::Config {
+            storage_dir: storage_dir.to_string_lossy().into_owned(),
+            backup_dir: Some(storage_dir.join("backup").to_string_lossy().into_owned()),
+            metadata_update: Some(tuliprox_core::model::MetadataUpdateConfig {
+                deezer: tuliprox_core::model::DeezerConfig { enabled: true, ..Default::default() },
+                ..Default::default()
+            }),
+            library: Some(tuliprox_core::model::LibraryConfig {
+                enabled: true,
+                scan_directories: vec![tuliprox_core::model::LibraryScanDirectory {
+                    enabled: true,
+                    path: music_root.to_string_lossy().into_owned(),
+                    content_type: shared::model::LibraryContentType::Music,
+                    recursive: true,
+                    ..Default::default()
+                }],
+                supported_vod_extensions: Vec::new(),
+                supported_audio_extensions: Vec::new(),
+                metadata: tuliprox_core::model::LibraryMetadataConfig {
+                    read_existing: tuliprox_core::model::LibraryMetadataReadConfig {
+                        kodi: false,
+                        jellyfin: false,
+                        plex: false,
+                    },
+                    fallback_to_filename: false,
+                    formats: Vec::new(),
+                },
+                playlist: tuliprox_core::model::LibraryPlaylistConfig {
+                    movie_category: std::sync::Arc::from(""),
+                    series_category: std::sync::Arc::from(""),
+                    music_category: std::sync::Arc::from(""),
+                },
+                thumbnails: tuliprox_core::model::ThumbnailConfig { enabled: false, width: 320, height: 180 },
+                max_radio_transcodes: 4,
+                max_channel_transcodes: 2,
+            }),
+            ..tuliprox_core::model::Config::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn deezer_job_prunes_stale_state_and_orphan_images_when_no_clusters_or_candidates_exist() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let music_root = dir.path().join("music");
+        let album_dir = music_root.join("Artist").join("Album");
+        tokio::fs::create_dir_all(&album_dir).await.expect("album dir creates");
+        let cover_path = album_dir.join("cover.jpg");
+        tokio::fs::write(&cover_path, b"cover").await.expect("cover writes");
+        let track_path = album_dir.join("01 - Song.mp3");
+
+        let state = crate::api::model::create_test_app_state(music_test_config(dir.path(), &music_root));
+        let storage_path =
+            crate::library::resolve_metadata_storage_path(None, dir.path().to_str().expect("utf8 temp path"));
+        let storage = crate::library::MetadataStorage::new(storage_path);
+        storage.initialize().await.expect("storage initializes");
+        let entry = crate::library::MetadataCacheEntry::new(
+            track_path.to_string_lossy().into_owned(),
+            10,
+            1,
+            crate::library::MediaMetadata::Music(crate::library::MusicMetadata {
+                title: "Song".to_string(),
+                artist: "Artist".to_string(),
+                album_artist: Some("Artist".to_string()),
+                album: "Album".to_string(),
+                cover_path: Some(cover_path.to_string_lossy().into_owned()),
+                ..crate::library::MusicMetadata::default()
+            }),
+        );
+        storage.store(&entry).await.expect("entry stores");
+
+        let deezer_dir = storage.deezer_dir();
+        tokio::fs::create_dir_all(&deezer_dir).await.expect("deezer dir creates");
+        let now_secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |elapsed| i64::try_from(elapsed.as_secs()).unwrap_or(0));
+        let stale_folder = format!("folder:{}", "a".repeat(16));
+        let expired_miss_key = "album:gone\u{0}expired".to_string();
+        let stale_hit_key = "album:deleted\u{0}album".to_string();
+        let seeded = crate::library::DeezerCache {
+            entries: std::collections::BTreeMap::from([
+                (
+                    expired_miss_key.clone(),
+                    crate::library::DeezerCacheEntry { file: None, updated_at: now_secs - 31 * 86_400 },
+                ),
+                (
+                    stale_hit_key.clone(),
+                    crate::library::DeezerCacheEntry { file: Some("stale.jpg".to_string()), updated_at: now_secs },
+                ),
+            ]),
+            folders: std::collections::BTreeMap::from([(
+                stale_folder.clone(),
+                crate::library::FolderDecision {
+                    role: crate::library::FolderRole::Artist,
+                    artist: Some("Deleted".to_string()),
+                    track_albums: std::collections::BTreeMap::new(),
+                    fingerprint: "fp".to_string(),
+                    updated_at: now_secs,
+                },
+            )]),
+        };
+        seeded.save(&deezer_dir).await.expect("seed deezer cache");
+        tokio::fs::write(deezer_dir.join("stale.jpg"), b"stale").await.expect("seed stale img");
+        tokio::fs::write(deezer_dir.join("orphan.jpg"), b"orphan").await.expect("seed orphan img");
+
+        state.run_deezer_artwork_job().await;
+
+        let reloaded = crate::library::DeezerCache::load(&deezer_dir).await;
+        assert!(!reloaded.folders.contains_key(&stale_folder), "absent folder must be pruned");
+        assert!(!reloaded.entries.contains_key(&expired_miss_key), "expired miss must be pruned");
+        assert!(!reloaded.entries.contains_key(&stale_hit_key), "stale hit must be pruned");
+        assert!(!deezer_dir.join("stale.jpg").exists(), "stale image must be removed");
+        assert!(!deezer_dir.join("orphan.jpg").exists(), "orphan image must be removed");
+    }
+
+    #[tokio::test]
+    async fn override_stores_from_one_state_share_the_mutation_lock() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let config = tuliprox_core::model::Config {
+            storage_dir: dir.path().join("storage").to_string_lossy().into_owned(),
+            backup_dir: Some(dir.path().join("backup").to_string_lossy().into_owned()),
+            ..tuliprox_core::model::Config::default()
+        };
+        let state = crate::api::model::create_test_app_state(config);
+        let first = state.music_override_store();
+        let second = state.music_override_store();
+        let title_patch = tuliprox_library::library::TrackMetadataPatch {
+            title: Some(Some("First Title".to_string())),
+            ..Default::default()
+        };
+        let genre_patch = tuliprox_library::library::TrackMetadataPatch {
+            genres: Some(Some(vec!["Jazz".to_string()])),
+            ..Default::default()
+        };
+        let (one, two) = tokio::join!(
+            first.apply("/music/one.mp3", &title_patch, 1000),
+            second.apply("/music/two.mp3", &genre_patch, 2000)
+        );
+        one.expect("first apply");
+        two.expect("second apply");
+        let loaded = first.load().await.expect("load overrides");
+        assert_eq!(loaded.len(), 2, "concurrent updates from two handles lose no update");
+        assert_eq!(loaded["/music/one.mp3"].title.as_deref(), Some("First Title"));
+        assert_eq!(loaded["/music/two.mp3"].genres, Some(vec!["Jazz".to_string()]));
     }
 }

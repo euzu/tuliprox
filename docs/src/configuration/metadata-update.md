@@ -144,6 +144,42 @@ metadata_update:
 
 ---
 
+## 4a. Deezer Artwork Lookup (`deezer`)
+
+Opt-in artwork lookup for music albums and artists without images. The public Deezer API needs no key.
+After a library scan (and when the lookup is enabled), a background job looks up only albums without
+artwork and artists without an image. Embedded and folder art always wins and is never replaced.
+
+```yaml
+metadata_update:
+  deezer:
+    enabled: false
+    rate_limit_per_sec: 5
+    cache_days: 30
+```
+
+| Parameter             | Type   | Default | Description                                                                                  |
+|:----------------------|:-------|:--------|:---------------------------------------------------------------------------------------------|
+| `enabled`             | Bool   | `false` | Global switch for Deezer artwork lookups. No requests run while disabled.                    |
+| `rate_limit_per_sec`  | Int    | `5`     | Maximum requests per second (1 to 10).                                                       |
+| `cache_days`          | Int    | `30`    | Days a miss stays cached before it is retried. Hits stay cached until the names change.      |
+
+The same job first resolves ambiguous single folders (see [Music names](./local-library.md)): up to five
+sampled tracks per folder vote, with the same strict matching and the same rate limit and stop rules, whether
+the folder is the artist or the album. A folder decision is stored in the same cache file and recomputed only
+when the folder's file names change or a miss is older than `cache_days`; the artwork pass then runs with the
+resolved artist and album names. Scan directories with a `name_pattern` are never resolved: no folder requests
+run for their files and stored decisions never override their pattern-derived names. With `enabled: false` the
+job sends no requests at all and names stay as derived.
+
+Matching is strict and never guesses: the artist must match exactly after folding case and diacritics and
+removing punctuation, and the album or track title must be equal or contain the other side with a length
+ratio of at least 0.8. Only artist, title and album strings are sent to Deezer; no other data leaves the
+server. Downloaded images (JPEG or PNG, at most 2 MiB) are stored below the metadata cache path in the
+`deezer` directory and serve as album and track covers and artist images in the Web UI and in Subsonic
+`getCoverArt` and artist info. HTTP 429 and 5xx answers stop the run; one job runs at a time.
+The dashboard credits dialog shows an "Artwork lookup: Deezer" note while the lookup is enabled.
+
 ## 5. IMDb Ratings (`imdb`)
 
 Downloads the official IMDb ratings dataset into a local index and exposes the rating and the vote count to filters.

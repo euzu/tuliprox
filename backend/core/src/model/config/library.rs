@@ -17,6 +17,9 @@ pub struct LibraryScanDirectory {
     pub content_type: LibraryContentType,
     pub recursive: bool,
     pub follow_symlinks: bool,
+    /// Optional music file name pattern; empty means unset.
+    /// Conversion from the DTO copies it unchanged.
+    pub name_pattern: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -56,6 +59,8 @@ pub struct LibraryConfig {
     pub metadata: LibraryMetadataConfig,
     pub playlist: LibraryPlaylistConfig,
     pub thumbnails: ThumbnailConfig,
+    pub max_radio_transcodes: u16,
+    pub max_channel_transcodes: u16,
 }
 
 impl LibraryConfig {
@@ -122,6 +127,7 @@ impl From<&LibraryConfigDto> for LibraryConfig {
                     content_type: d.content_type,
                     recursive: d.recursive,
                     follow_symlinks: d.follow_symlinks,
+                    name_pattern: d.name_pattern.clone(),
                 })
                 .collect(),
             supported_vod_extensions: normalize_vod_extensions(&dto.supported_vod_extensions),
@@ -147,6 +153,8 @@ impl From<&LibraryConfigDto> for LibraryConfig {
                 width: dto.thumbnails.width,
                 height: dto.thumbnails.height,
             },
+            max_radio_transcodes: dto.max_radio_transcodes,
+            max_channel_transcodes: dto.max_channel_transcodes,
         }
     }
 }
@@ -343,6 +351,7 @@ mod tests {
             name: Arc::from(name),
             input_type,
             directories: directories.iter().map(|dir| Arc::from(*dir)).collect(),
+            radio: None,
             ..ConfigInput::default()
         })
     }

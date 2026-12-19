@@ -12,6 +12,7 @@ use tokio::{fs, sync::Mutex};
 use tuliprox_core::utils::atomic_json_store::write_file_atomic;
 
 const THUMBNAILS_PATH: &str = "thumbnails";
+const DEEZER_PATH: &str = "deezer";
 const LIBRARY_PATH: &str = "library";
 const SCAN_FINGERPRINTS_FILE: &str = "scan_fingerprints.json";
 const THUMBNAIL_CLEANUP_GRACE_PERIOD: Duration = Duration::from_secs(30);
@@ -43,6 +44,14 @@ impl MetadataStorage {
         Ok(entries)
     }
 
+    /// Streams the catalog entries one at a time for callers that
+    /// retain only a few matches, so a request never materializes
+    /// the whole catalog. Unreadable entries are skipped and
+    /// logged by the iterator, like in `load_all_best_effort`.
+    pub async fn entries_iter(&self) -> std::io::Result<super::MetadataAsyncIter> {
+        super::MetadataAsyncIter::try_new(&self.storage_dir.join(LIBRARY_PATH)).await
+    }
+
     /// Loads the catalog for derived consumers. A failure to list
     /// the catalog directory is an error, so callers keep their
     /// previous state instead of replacing it with an empty catalog.
@@ -55,6 +64,28 @@ impl MetadataStorage {
             entries.push(entry);
         }
         Ok(entries)
+    }
+
+    /// Best-effort load that also reports whether every listed row
+    /// decoded. Consumers that treat a missing row as a removed
+    /// file (override pruning) must skip that reading while the
+    /// flag is false: an unreadable row is unknown state, not a
+    /// confirmed removal. A failed listing stays an error.
+    pub async fn load_all_best_effort_with_completeness(&self) -> std::io::Result<(Vec<MetadataCacheEntry>, bool)> {
+        let mut iter = super::MetadataAsyncIter::try_new(&self.storage_dir.join(LIBRARY_PATH)).await?;
+        let mut entries = Vec::new();
+        let mut complete = true;
+        loop {
+            match iter.try_next().await {
+                Ok(Some(entry)) => entries.push(entry),
+                Ok(None) => break,
+                Err(err) => {
+                    complete = false;
+                    error!("Failed to read library metadata: {err}");
+                }
+            }
+        }
+        Ok((entries, complete))
     }
 
     // Creates a new metadata storage instance
@@ -93,6 +124,9 @@ impl MetadataStorage {
         fs::create_dir_all(&self.storage_dir).await?;
         fs::create_dir_all(self.storage_dir.join(LIBRARY_PATH)).await?;
         fs::create_dir_all(self.storage_dir.join(THUMBNAILS_PATH)).await?;
+        // The deezer directory is optional artwork storage: the artwork
+        // job creates it when it runs, so a stray file there cannot
+        // abort every library scan.
         Ok(())
     }
 
@@ -373,6 +407,23 @@ impl MetadataStorage {
 
     /// Directory of the scaled cover art cache below the library data.
     pub fn covers_dir(&self) -> PathBuf { self.storage_dir.join(LIBRARY_PATH).join("covers") }
+
+    /// Directory holding Deezer artwork files and its cache.
+    pub fn deezer_dir(&self) -> PathBuf { self.storage_dir.join(DEEZER_PATH) }
+
+    /// Path of one admin-uploaded custom cover file. Only the file
+    /// name component is used.
+    pub fn override_cover_path(&self, file_name: &str) -> PathBuf {
+        crate::library::music_override_cover_path(&self.storage_dir, file_name)
+    }
+
+    /// Path of one Deezer image file by stored file name. Only
+    /// the file name component is used.
+    pub fn deezer_file_path(&self, file_name: &str) -> PathBuf {
+        let name =
+            PathBuf::from(file_name).file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
+        self.deezer_dir().join(name)
+    }
 
     pub async fn store_thumbnail(&self, hash: &str, data: &[u8]) -> std::io::Result<()> {
         let _guard = self.mutation_guard.lock().await;
@@ -988,5 +1039,15 @@ mod tests {
         .unwrap();
         let err = storage.cleanup_orphaned().await.expect_err("an unreadable row propagates");
         assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
+    }
+
+    #[tokio::test]
+    async fn initialize_succeeds_when_the_deezer_path_is_a_regular_file() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        tokio::fs::write(temp_dir.path().join("deezer"), b"not a directory").await.unwrap();
+        let storage = MetadataStorage::new(temp_dir.path().to_path_buf());
+        storage.initialize().await.expect("general initialization must not require the deezer directory");
+        assert!(temp_dir.path().join(LIBRARY_PATH).is_dir());
+        assert!(temp_dir.path().join(THUMBNAILS_PATH).is_dir());
     }
 }

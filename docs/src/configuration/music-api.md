@@ -3,7 +3,8 @@
 Tuliprox serves a Subsonic/OpenSubsonic-compatible music API under `/rest/*` over the audio files in your local
 library. Music clients such as Symfonium, Feishin, Tempo, Amperfy, DSub, Ultrasonic and Substreamer can browse the
 catalog, stream and download tracks, read cover art and lyrics, and keep per-user playlists, stars, ratings and play
-queues. The API is off until you enable it.
+queues. `/rest` is off until you enable it under `subsonic.enabled`; the Web UI music tab and its JSON API
+work without the switch, as long as a target carries a `music_library` input and a `subsonic` output.
 
 The server URL in the client is the Tuliprox base URL (for example `http://tuliprox-host:8901`). The API itself lives
 at `/rest`; every endpoint answers both `/rest/<name>` and `/rest/<name>.view`, on GET and on POST with a
@@ -12,8 +13,11 @@ form-urlencoded body. Responses use the Subsonic envelope (`status`, `version`, 
 
 ## Setup
 
-Three parts are needed: a library scan directory for the music files, the `subsonic:` block in `config.yml`, and a
-user who may use the API and whose target carries a `music_library` input.
+For the Web UI music tab two parts are needed: a library scan directory for the music files, and a user who may
+use the music API and whose target carries a `music_library` input and a `subsonic` output. The `subsonic:` block
+in `config.yml` is only needed to switch on `/rest` for client apps and to change music settings. Without the
+block the settings take their defaults, and the music catalog is still built whenever a target carries a
+`subsonic` output next to a music input.
 
 ### 1. Library scan directory
 
@@ -53,9 +57,10 @@ The catalog a user sees in this API is the music of the user's target: the track
 that target after the target's filters ran. Browse, search and list answers hold only those tracks, and album
 song counts and durations, artist album counts and genre counts come from the visible tracks only. Split the
 music per target with filters, for example `Genre ~ "Jazz"` for one target and a directory-limited input
-(`directories: [kids]`) for another. A target without a `music_library` input gives its users an empty catalog:
-empty folder, album, artist and genre lists, and no errors. The target catalog is written by each target run, so a
-freshly added input serves its tracks after the next run of that target.
+(`directories: [kids]`) for another. A target without a `music_library` (or `music_radio`) input, or without a
+`subsonic` output, gives its users an empty catalog: empty folder, album, artist and genre lists, and no errors.
+The target catalog is written by each target run, so a freshly added input serves its tracks after the next run of
+that target.
 
 Every endpoint that takes an id checks the caller's target: `getSong`, `getAlbum`, `getArtist`, `getMusicDirectory`
 (directory, album and artist ids), `stream`, `download`, `getCoverArt` (track, album, artist and directory ids),
@@ -82,9 +87,12 @@ the playlist right before the update.
 
 ### 2. The `subsonic:` block
 
+The block is optional. Without it every setting below takes its default; `enabled` also stays `false`, so `/rest`
+stays off while the Web UI music API keeps serving the catalog.
+
 | Field                     | Type   | Default                                | Meaning                                                                                                                         |
 |:--------------------------|:-------|:---------------------------------------|:--------------------------------------------------------------------------------------------------------------------------------|
-| `enabled`                 | Bool   | `false`                                | Serve the music API under `/rest`. While disabled, every `/rest` request answers HTTP 404.                                      |
+| `enabled`                 | Bool   | `false`                                | Serve `/rest` for client apps; while disabled, every `/rest` request answers 404. Gates `/rest` only.                           |
 | `legacy_plaintext_auth`   | Bool   | `false`                                | Accept plain-text password auth (`p=`). See Authentication below.                                                               |
 | `ignored_articles`        | String | `The El La Los Las Le Les Die Der Das` | Space-separated articles stripped from the front of sort names for the index letter. An empty value disables stripping.         |
 | `transcoding`             | Bool   | `true`                                 | Transcode streams with ffmpeg when a client asks for another format or a lower bit rate. `false` always serves the stored file. |
@@ -94,16 +102,17 @@ the playlist right before the update.
 
 ### 3. User access
 
-A user may use the music API only when all of these hold:
+A user may use the `/rest` music API only when all of these hold:
 
-* `subsonic.enabled` is `true`.
+* `subsonic.enabled` is `true` (only for `/rest`; the Web UI music API below does not need the switch).
 * The resolved player feature `music` is on for the user. Set `player_features.music: true` on the user or on the
   user's plan in `api-proxy.yml`; explicit user values override plan values. Unset on the user inherits the
   plan value; off only when neither the user nor the plan sets it.
 * The account passes the normal proxy-user checks (active, not expired, plan resolvable, filter valid) and has a
   target.
-* The user's target contains a `music_library` input and has run at least once. Without one, the user gets an
-  empty catalog in every list answer.
+* The user's target has run at least once. For the track catalog it must also contain a
+  `music_library` input; without one the user gets an empty catalog in every list answer, while a
+  `music_radio`-only target still serves stations only.
 * The user's `network_access` rules allow the client address (see Authentication).
 
 Optionally set a per-user `subsonic_password` on the user (`user[].credentials[].subsonic_password` in
@@ -159,8 +168,8 @@ user:
           music: true
 ```
 
-In `source.yml`, attach the music input to the same target. The user then sees exactly the tracks that survive
-the target pipeline; split them there with filters:
+In `source.yml`, attach the music input to the same target and add a `subsonic` output to that target. The user
+then sees exactly the tracks that survive the target pipeline; split them there with filters:
 
 ```yaml
 # In source.yml
@@ -168,7 +177,19 @@ inputs:
   - name: my_music_library
     type: music_library
     enabled: true
+sources:
+  - inputs: [my_music_library]
+    targets:
+      - name: main
+        output:
+          - type: subsonic
 ```
+
+The `subsonic` output is a marker with no settings and writes no playlist file. It is required: without it the
+music APIs serve an empty catalog for the target. A target whose inputs are only `music_library` inputs may
+not carry an IPTV output (`xtream`, `m3u`, `strm`, `hdhomerun`); a target with only a `music_radio` input may
+carry IPTV outputs as well, because its stations are live channels in those outputs. Mixed targets with both
+music and IPTV inputs may combine every output kind. A target takes at most one `subsonic` output.
 
 ### Setup in the Web UI
 
@@ -185,8 +206,9 @@ lock button at the top right and save when you are done.
      browser, "Clear" removes it. Save the user to apply it.
    * Under "Player features", set "Music" to "Enabled", or leave it on "Inherit from plan".
    * Settings > Plans has the same "Music" switch for all members of a plan.
-   * In the source editor, attach a `music_library` input to the user's target and run the target once. The user
-     sees the music that survives that target's filters; without the input the catalog is empty.
+   * In the source editor, attach a `music_library` input and a `subsonic` output to the user's target and run
+     the target once. The user sees the music that survives that target's filters; without the input or without
+     the output the catalog is empty.
 4. **Scrobbling per user:** Settings > User, row menu > "Music scrobbling". Here you store the user's ListenBrainz
    token and connect or disconnect Last.fm (see Scrobbling). The entry is shown whenever music is usable (through
    the Web UI or the Subsonic REST switch) and only to admins with write access to users, so turning the REST
@@ -218,6 +240,8 @@ Music password semantics:
   normal password then fails on `/rest` for that user.
 * When it is unset, the normal user password works for music by token (and by legacy `p=` when enabled).
 * The music password never grants IPTV access. The Xtream, M3U and player APIs keep using the normal password only.
+  Radio stations of such a user stream through the signed `/rest/stream` route, so `getInternetRadioStations`
+  never exposes the normal password to a music-only caller.
 
 Errors inside the envelope: 40 for a wrong username or secret (the two cases are indistinguishable), 44 for an invalid
 `apiKey`, and 50 when the credential was correct but the account may not use the API (inactive or expired account,
@@ -242,7 +266,19 @@ names, because tags win over derived names:
   directly inside it and never resolves to the folder above it.
 * Album folders may carry a year: `2001 - Album`, `Album (2001)` or `Album [2001]`.
 * File names: `01 - Title`, `01 - Artist - Title` or `Artist - Title`. A leading number of 1 to 3 digits followed by
-  `-` is the track number.
+  `-` is the track number. Underscores in folder and file names read as spaces, and CamelCase folder names are
+  split into words for display.
+* Single folder: when the file stem starts with the folder name (compared without spaces or underscores, case
+  folded), the folder is the artist and the rest is the title with no album; with an artist/title separator
+  (` - `, ` – ` or `_-_`) in the stem, artist and title come from the stem and the folder is the album;
+  otherwise the folder is the album and the stem is the title. When the Deezer lookup is enabled
+  (`metadata_update.deezer`), the role of a folder whose files all land on that third case is resolved once per
+  folder before the artwork pass: sampled tracks vote whether the folder is the artist (then each track takes
+  its album from its own strict Deezer hit) or the album (then the album artist comes from the album search);
+  below the match threshold nothing changes. Tags always win over the resolved names, field by field.
+  A scan directory `name_pattern`
+  (`{artist}/{album}/{track} - {title}` and similar) replaces these heuristics for its files; see
+  [Local Library](./local-library.md).
 * Without any of these hints the artist is `Unknown Artist`, the album is `Unknown Album`, and the title is the file
   name without extension.
 
@@ -263,7 +299,10 @@ Embedded art is extracted once per album folder during the scan and stored with 
 `size`, `getCoverArt` serves the source image as stored; with `size` (clamped to 16 to 2048) it serves a JPEG scaled
 to that size. Scaled covers are cached on disk next to the library thumbnails; the cache is capped at 512 MiB and
 evicts the oldest files first. Responses carry an ETag and `Cache-Control: private, no-cache`, so unchanged
-covers answer 304 after revalidation.
+covers answer 304 after revalidation. When the optional Deezer artwork lookup is enabled
+(`metadata_update.deezer`), albums and artists without any of this art get a downloaded Deezer image instead;
+see [Metadata Update](./metadata-update.md). In the Web UI, albums, artists and tracks without any image show a
+generated cover instead. Subsonic clients keep getting no `coverArt` id for those.
 
 Lyrics: `getLyrics` answers plain text from the embedded lyrics first, else from the `.lrc` sidecar (same file stem
 in the same folder, extension matched without regard to case). `getLyricsBySongId` answers structured lines: synced
@@ -345,7 +384,7 @@ Endpoints answered with HTTP 501 (after sign-in, plain text, no envelope): the p
 (`getPodcasts`, `getNewestPodcasts`, `refreshPodcasts`, `createPodcastChannel`, `deletePodcastChannel`,
 `deletePodcastEpisode`, `downloadPodcastEpisode`, `getPodcastEpisode`), `jukeboxControl`, the share endpoints
 (`getShares`, `createShare`, `updateShare`, `deleteShare`), the internet radio endpoints
-(`getInternetRadioStations`, `createInternetRadioStation`, `updateInternetRadioStation`,
+(`createInternetRadioStation`, `updateInternetRadioStation`,
 `deleteInternetRadioStation`), and the user administration endpoints (`createUser`, `updateUser`, `deleteUser`,
 `changePassword`, `getUsers`, `getAvatar`).
 
@@ -391,6 +430,21 @@ at the target bit rate. Transcoded streams have no Range support (`Accept-Ranges
 At most `subsonic.max_transcodes` ffmpeg processes run at once. A request that finds every slot taken waits up to
 5 seconds for a free slot; when none frees up it answers HTTP 503 with `Retry-After: 5`. Disconnecting a stream
 releases its slot and its connection.
+
+## Radio stations
+
+A `music_radio` input defines stations that play the scanned music catalog as continuous live streams.
+Each station has a name, an optional logo and filter, a walk order, an encoded format (`mp3` or `aac`), a
+bitrate, and an idle behavior. Stations appear as live channels in the user target, in
+`GET /api/v1/me/music/radio`, and in the Subsonic `getInternetRadioStations` endpoint. Listeners join at
+the live edge and hear the current track; station encoders share the library `max_radio_transcodes` limit.
+
+Routing decides from the source input and the original item URL, never from the mappable target URL, so a
+target mapping that rewrites URLs cannot divert a station to a provider or turn a live item into a station.
+See [Radio Stations](./radio.md) for the full reference, including the Web UI setup.
+On reload, format and bitrate changes apply at the next track boundary while listeners stay connected. A
+format change ends existing listener responses at that boundary because their content type changes; new
+listeners join in the new format.
 
 ## Per-user data
 
@@ -502,6 +556,13 @@ exists; playback URLs come from the stream-url route below.
 `GET /api/v1/me/capabilities` reports `music: true` only when the `music` player feature is on, the account carries
 a `music_id`, and the user's target has a visible music catalog. Without a music id or a catalog the music routes
 answer 404 with `{ "error": "music_not_available" }`.
+
+The admin playlist explorer shows the same catalog for a chosen target. A music-only target opens the music view
+directly; a mixed target shows Playlist and Music tabs. The explorer reads them from
+`/api/v1/admin/music/{target}/*` behind the playlist read permission. The routes answer the same DTOs without any
+per-user state, so stars, ratings and playlists are empty and playback runs under admin media tokens at
+`/api/v1/admin-music/*`; the music view is read-only and writes nothing. A target without a `subsonic` output next
+to a music input answers 404 with `{ "error": "music_not_available" }`.
 
 Lists are server-paged with `offset` (default 0) and `limit` (default 50, maximum 500; a limit of 0 or a malformed
 number answers 400, a larger limit clamps to 500) and answer `{ "items": [...], "total": <count before paging> }`:
@@ -710,7 +771,8 @@ cover must still be visible in the user's target. Error mapping: a missing, malf
 missing, wrong-scope, wrong-resource or expired token answers 401; a valid token whose user or track is no
 longer allowed answers 403; an unknown track or cover id answers 404. Success answers carry
 `Referrer-Policy: no-referrer` and `Cache-Control: private` (covers: `private, max-age=900`), so token URLs
-never leak as referrers and never enter shared caches.
+never leak as referrers and never enter shared caches. The JSON answers of the `/me/music` and `/admin/music`
+APIs carry `Cache-Control: private, no-store` for the same reason: they mint bound stream, cover and radio URLs.
 
 ### Write actions
 
@@ -823,6 +885,46 @@ assigns fresh entry ids and bumps the revision.
 
 Only the playlist owner may change a playlist; another user answers 403 and an unknown playlist 404. Ids outside
 the user's target answer 404 on the write routes and store nothing, like on `/rest`.
+
+### Editing track metadata (admin)
+
+Web users with the `library.write` permission can correct track metadata in the admin music view of the playlist
+explorer (track row menu *Edit*, or select tracks and use the bulk bar). Reading the edit state needs
+`library.read`; there is no separate metadata permission, and proxy (API) users and Subsonic credentials never
+write. Edits are stored as overrides inside Tuliprox (`music_overrides.json` below the metadata storage, written
+atomically and owner-only); the audio files are never modified. A rescan keeps the overrides. Precedence is
+override over tag over derived file name. Overrides apply when the music index is built, before target filters
+run, so a filter such as `Genre = "Jazz"` and radio station filters already see the edited values. Saving an
+edit triggers an index rebuild at once; if that rebuild fails, it retries until the edit is published. One
+exception: when the edited track's catalog row is unreadable, the rebuild skips the track and completes without
+retrying, so the track stays absent from the published index although the edit is stored; another rebuild after
+the row reads again is the recovery step. A rebuild or target run that cannot read the override store itself
+fails instead of publishing values without the edits. The
+per-target music sets refresh at their next run, so run the targets after bulk corrections that should change
+target membership.
+
+| Route | Permission | Body and answer |
+| :--- | :--- | :--- |
+| `GET /api/v1/music/admin/tracks/{id}/metadata` | `library.read` | Effective values with the source of every field (`override`, `tag` or `derived`; covers name their layer) |
+| `PUT /api/v1/music/admin/tracks/{id}/metadata` | `library.write` | Field edits: absent leaves a field untouched, explicit `null` clears its override, a value sets it |
+| `POST /api/v1/music/admin/tracks/metadata/bulk` | `library.write` | `{ "ids", "set", "clear", "renumber_by_filename"? }` applied atomically (at most 5000 ids); answers `{ "updated" }` |
+| `PUT /api/v1/music/admin/tracks/{id}/cover` | `library.write` | Multipart custom cover for one track (JPEG or PNG, at most 5 MiB) |
+| `PUT /api/v1/music/admin/tracks/cover` | `library.write` | Multipart cover plus one `id` field per track |
+| `DELETE /api/v1/music/admin/tracks/{id}/cover` | `library.write` | Removes the custom cover of one track |
+| `DELETE /api/v1/music/admin/tracks/cover?id=..&id=..` | `library.write` | Removes the custom covers of many tracks |
+
+Editable fields are `title`, `artist`, `album_artist`, `album`, `genres` (a list), `year` (1000 to 9999), `track`
+and `disc` (over 0). Validation answers carry the exact error code in the `error` field, for example
+`invalid_year`, `invalid_track`, `field_too_long` or `unknown_track_id`; a bulk batch with an invalid id applies
+nothing. Bulk set fields apply to every selected track; `clear` names fields whose overrides are removed.
+`renumber_by_filename: true` numbers the batch from 1 in file name order. A cover upload past the 6 MiB request
+limit answers `413` with `cover_too_large`, and a form whose id fields list more than 5000 ids answers `400`
+with `too_many_ids`. A custom cover wins over embedded,
+folder and Deezer artwork everywhere it is served. When a track file is removed, its override is kept for
+30 days and then pruned on the next index rebuild whose catalog read completely - any complete rebuild can
+prune it, including one triggered by an unrelated metadata edit, so postponing scans does not retain the
+override. An unreadable catalog row starts no missing timer, and a file that still exists on disk keeps its
+override even while its scan directory is out of the catalog.
 
 ## Web UI music tab and player
 

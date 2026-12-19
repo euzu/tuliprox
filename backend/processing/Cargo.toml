@@ -23,9 +23,11 @@ tuliprox-library = { workspace = true }
 tuliprox-media-server = { workspace = true }
 tuliprox-parser = { workspace = true }
 tuliprox-repository = { workspace = true }
+tuliprox-channels = { workspace = true }
 tuliprox-session = { workspace = true }
 arc-swap.workspace = true
 chrono.workspace = true
+chrono-tz.workspace = true
 futures.workspace = true
 indexmap.workspace = true
 log.workspace = true

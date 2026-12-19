@@ -114,3 +114,16 @@ sources:
           share_live_streams:
             hls: true
             mpeg_ts: true
+
+# Music example (standalone snippet; replace the `inputs:` and `sources:` blocks
+# above, or merge under them; see docs/src/configuration/music-api.md): a
+# music-only target takes a subsonic output and no IPTV output.
+# inputs:
+#   - name: my_music_library
+#     type: music_library
+# sources:
+#   - inputs: [my_music_library]
+#     targets:
+#       - name: music
+#         output:
+#           - type: subsonic

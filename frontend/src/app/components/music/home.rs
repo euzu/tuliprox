@@ -1,5 +1,5 @@
 use super::{
-    cards::{AlbumCard, ShelfHeading, SkeletonRows, TrackGrid},
+    cards::{AlbumCard, ShelfHeading, SkeletonRows, StationCard, TrackGrid},
     menus::{reconcile_star_overrides_at, use_star_overrides},
     model::{home_has_history, home_has_music},
     music_tab::MusicPageProps,
@@ -9,7 +9,7 @@ use crate::{
     hooks::use_service_context,
     i18n::use_translation,
 };
-use shared::model::MusicHomeDto;
+use shared::model::{MusicHomeDto, MusicRadioStationDto};
 use std::{cell::RefCell, rc::Rc};
 use yew::{platform::spawn_local, prelude::*};
 
@@ -28,6 +28,7 @@ pub fn HomePage(props: &HomePageProps) -> Html {
     let services = use_service_context();
     let translate = use_translation();
     let home = use_state(|| None::<Rc<MusicHomeDto>>);
+    let stations = use_state(Vec::<MusicRadioStationDto>::new);
     let failed = use_state(|| false);
     let retry = use_state(|| 0u32);
     // One star owner for every shelf of the page. Each accepted
@@ -36,6 +37,7 @@ pub fn HomePage(props: &HomePageProps) -> Html {
 
     {
         let home = home.clone();
+        let stations = stations.clone();
         let failed = failed.clone();
         let music = Rc::clone(&services.music);
         let star_live = star_live.clone();
@@ -44,6 +46,7 @@ pub fn HomePage(props: &HomePageProps) -> Html {
             home.set(None);
             failed.set(false);
             let fetch_revision = star_live.write_revision();
+            let music_radio = music.clone();
             let music = music.clone();
             let home = home.clone();
             let failed = failed.clone();
@@ -67,6 +70,11 @@ pub fn HomePage(props: &HomePageProps) -> Html {
                         home.set(Some(dto));
                     }
                     _ => failed.set(true),
+                }
+            });
+            spawn_local(async move {
+                if let Ok(Some(list)) = music_radio.get_radio().await {
+                    stations.set(list);
                 }
             });
             || ()
@@ -99,7 +107,7 @@ pub fn HomePage(props: &HomePageProps) -> Html {
         };
     };
 
-    if !home_has_music(&home) {
+    if !home_has_music(&home) && stations.is_empty() {
         return html! {
             <div class="tp__music-tab__page">
                 <NoContent
@@ -118,6 +126,16 @@ pub fn HomePage(props: &HomePageProps) -> Html {
 
     html! {
         <div class="tp__music-tab__page">
+            if !(*stations).is_empty() {
+                <section class="tp__music-tab__shelf">
+                    <ShelfHeading title={translate.t("LABEL.MUSIC_RADIO")} />
+                    <div class="tp__music-tab__card-scroller">
+                        { for (*stations).iter().map(|station| html! {
+                            <StationCard station={station.clone()} />
+                        }) }
+                    </div>
+                </section>
+            }
             if !home_has_history(&home) {
                 <p class="tp__music-tab__hint">{ translate.t("LABEL.MUSIC_BROWSE_NO_HISTORY") }</p>
             }

@@ -59,6 +59,7 @@ normal tuliprox -> tuliprox-dvr
 normal tuliprox -> tuliprox-hls
 normal tuliprox -> tuliprox-processing
 normal tuliprox -> tuliprox-jobs
+normal tuliprox -> tuliprox-channels
 normal tuliprox -> tuliprox-plugins
 normal tuliprox-plugins -> shared
 normal tuliprox-plugins -> tuliprox-core
@@ -97,6 +98,10 @@ normal tuliprox-scripting -> shared
 # optional category matching/projection to the curation capability.
 normal tuliprox-processing -> shared
 normal tuliprox-processing -> tuliprox-core
+normal tuliprox-processing -> tuliprox-channels
+# The scheduled-channel core feeds its continuous TS remuxer through
+# the MPEG-TS splicer.
+normal tuliprox-channels -> tuliprox-mpegts
 normal tuliprox-processing -> tuliprox-curation
 normal tuliprox-processing -> tuliprox-iptv
 normal tuliprox-processing -> tuliprox-library

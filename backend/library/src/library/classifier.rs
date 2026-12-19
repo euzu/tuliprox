@@ -1,5 +1,5 @@
 use crate::{
-    library::{music::derive_music_names_from_components, scanner::ScannedMediaFile, SeriesKey},
+    library::{music::derive_music_names_with_pattern, scanner::ScannedMediaFile, SeriesKey},
     ptt::{ptt_parse_title, PttMetadata},
 };
 use shared::model::LibraryContentType;
@@ -15,6 +15,7 @@ pub enum MediaClassification {
     /// embedded tags refine them during processing.
     Music {
         artist: String,
+        album_artist: Option<String>,
         album: String,
         title: String,
         track: Option<u32>,
@@ -61,9 +62,11 @@ impl MediaClassifier {
         // scanner only catalogs them in music and auto directories, so
         // this branch needs no content-type check of its own.
         if file.is_audio {
-            let derived = derive_music_names_from_components(&file.relative_folders, &file.file_name);
+            let derived =
+                derive_music_names_with_pattern(&file.relative_folders, &file.file_name, file.name_pattern.as_deref());
             return MediaClassification::Music {
                 artist: derived.artist,
+                album_artist: derived.album_artist,
                 album: derived.album,
                 title: derived.title,
                 track: derived.track,
@@ -211,6 +214,7 @@ mod tests {
             modified_timestamp: 0,
             content_type,
             relative_folders: folder_components(parent_path),
+            name_pattern: None,
         }
     }
 
@@ -435,7 +439,7 @@ mod tests {
         let file = create_test_audio_file("03 - Song Name.mp3", "/music/Artist/Album", LibraryContentType::Music);
         let classification = MediaClassifier::classify(&file, &mut counters);
         match classification {
-            MediaClassification::Music { artist, album, title, track, disc, year } => {
+            MediaClassification::Music { artist, album, title, track, disc, year, .. } => {
                 assert_eq!(artist, "Artist");
                 assert_eq!(album, "Album");
                 assert_eq!(title, "Song Name");
@@ -481,7 +485,7 @@ mod tests {
         let mut counters = HashMap::new();
         let file = create_test_audio_file("01 - Song.mp3", "/music/Artist/Album (2001)/CD2", LibraryContentType::Music);
         match MediaClassifier::classify(&file, &mut counters) {
-            MediaClassification::Music { artist, album, title, track, disc, year } => {
+            MediaClassification::Music { artist, album, title, track, disc, year, .. } => {
                 assert_eq!(artist, "Artist");
                 assert_eq!(album, "Album");
                 assert_eq!(title, "Song");

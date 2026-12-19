@@ -16,6 +16,10 @@ pub struct TransportButtonsProps {
     pub engine: Rc<MusicPlayerEngine>,
     pub playing: bool,
     pub shuffle: bool,
+    /// Live radio shows only play and pause: a stream has no
+    /// previous, next or shuffle.
+    #[prop_or_default]
+    pub live: bool,
     #[prop_or_default]
     pub class: Classes,
 }
@@ -25,6 +29,7 @@ impl PartialEq for TransportButtonsProps {
         Rc::ptr_eq(&self.engine, &other.engine)
             && self.playing == other.playing
             && self.shuffle == other.shuffle
+            && self.live == other.live
             && self.class == other.class
     }
 }
@@ -50,14 +55,18 @@ pub fn TransportButtons(props: &TransportButtonsProps) -> Html {
     let play_label = translate.t(if props.playing { "LABEL.MUSIC_PAUSE" } else { "LABEL.MUSIC_PLAY" });
     html! {
         <div class={classes!("tp__music-transport__controls", props.class.clone())}>
-            <span class="tp__music-player-bar__optional">
-                <IconButton name="music-previous" icon="SkipPrevious" hint={translate.t("LABEL.MUSIC_PREVIOUS_TRACK")} aria_label={translate.t("LABEL.MUSIC_PREVIOUS_TRACK")} onclick={previous} />
-            </span>
+            if !props.live {
+                <span class="tp__music-player-bar__optional">
+                    <IconButton name="music-previous" icon="SkipPrevious" hint={translate.t("LABEL.MUSIC_PREVIOUS_TRACK")} aria_label={translate.t("LABEL.MUSIC_PREVIOUS_TRACK")} onclick={previous} />
+                </span>
+            }
             <IconButton name="music-play-pause" icon={if props.playing { "Pause" } else { "Play" }} hint={play_label.clone()} aria_label={play_label} onclick={toggle_play} />
-            <IconButton name="music-next" icon="SkipNext" hint={translate.t("LABEL.MUSIC_NEXT_TRACK")} aria_label={translate.t("LABEL.MUSIC_NEXT_TRACK")} onclick={next} />
-            <span class="tp__music-player-bar__optional">
-                <IconButton name="music-shuffle" icon="Shuffle" class={if props.shuffle { "active" } else { "" }} hint={translate.t("LABEL.MUSIC_SHUFFLE")} aria_label={translate.t("LABEL.MUSIC_SHUFFLE")} onclick={toggle_shuffle} />
-            </span>
+            if !props.live {
+                <IconButton name="music-next" icon="SkipNext" hint={translate.t("LABEL.MUSIC_NEXT_TRACK")} aria_label={translate.t("LABEL.MUSIC_NEXT_TRACK")} onclick={next} />
+                <span class="tp__music-player-bar__optional">
+                    <IconButton name="music-shuffle" icon="Shuffle" class={if props.shuffle { "active" } else { "" }} hint={translate.t("LABEL.MUSIC_SHUFFLE")} aria_label={translate.t("LABEL.MUSIC_SHUFFLE")} onclick={toggle_shuffle} />
+                </span>
+            }
         </div>
     }
 }
@@ -71,6 +80,9 @@ pub struct SeekBarProps {
     pub position_secs: f64,
     pub duration_secs: f64,
     pub aria_value_text: String,
+    /// Live radio has no position: the seek row shows a Live badge.
+    #[prop_or_default]
+    pub live: bool,
     #[prop_or_default]
     pub class: Classes,
 }
@@ -81,6 +93,7 @@ impl PartialEq for SeekBarProps {
             && self.position_secs == other.position_secs
             && self.duration_secs == other.duration_secs
             && self.aria_value_text == other.aria_value_text
+            && self.live == other.live
             && self.class == other.class
     }
 }
@@ -106,6 +119,13 @@ pub fn SeekBar(props: &SeekBarProps) -> Html {
         Callback::from(move |_: FocusEvent| engine.clear_position_preview())
     };
     let aria_text = props.aria_value_text.clone();
+    if props.live {
+        return html! {
+            <div class={classes!("tp__music-transport__seek", props.class.clone())}>
+                <span class="tp__music-transport__live-badge">{ translate.t("LABEL.MUSIC_LIVE") }</span>
+            </div>
+        };
+    }
     html! {
         <div class={classes!("tp__music-transport__seek", props.class.clone())}>
             <span class="tp__music-transport__time">{ format_track_time(props.position_secs) }</span>

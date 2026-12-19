@@ -1,6 +1,7 @@
 mod active_user_connection_change;
 mod auth;
 mod auth_audit;
+mod bulk_ops;
 mod cluster_flags;
 mod config;
 mod connection_denied;
@@ -80,6 +81,7 @@ mod target_analytics;
 mod target_bouquet;
 mod target_type;
 mod transfer;
+mod tv_channels;
 mod ui_playlist_item;
 mod user_command;
 mod user_failover;
@@ -96,10 +98,10 @@ mod xtream;
 pub mod xtream_const;
 
 pub use self::{
-    active_user_connection_change::*, auth::*, auth_audit::*, cluster_flags::*, config::*, connection_denied::*,
-    custom_video_stream_type::*, epg::*, epg_grid::*, epg_request::*, event::*, failover_group::*,
-    input_refresh_policy::*, input_update_action::*, ip_check::*, item_field::*, jobs::*, joinable_stream::*,
-    library_request::*, log::*, maintenance::*, mapping::*, media_properties::*, messaging::*,
+    active_user_connection_change::*, auth::*, auth_audit::*, bulk_ops::*, cluster_flags::*, config::*,
+    connection_denied::*, custom_video_stream_type::*, epg::*, epg_grid::*, epg_request::*, event::*,
+    failover_group::*, input_refresh_policy::*, input_update_action::*, ip_check::*, item_field::*, jobs::*,
+    joinable_stream::*, library_request::*, log::*, maintenance::*, mapping::*, media_properties::*, messaging::*,
     metadata_update_failure::*, music::*, notification::*, notification_dead_letter::*, pagination::*, player_api::*,
     player_capabilities::*, player_event::*, playlist::*, playlist_categories::*, playlist_info_document::*,
     playlist_override::*, playlist_request::*, playlist_update_run::*, playlist_update_status::*, plugin::*,
@@ -109,8 +111,8 @@ pub use self::{
     search_request::*, server_lifecycle::*, short_epg::*, stalker::*, stalker_item::*, stats::*, status_check::*,
     stream_history::*, stream_history_record::*, stream_info::*, stream_meter::*, stream_probe_failure::*,
     stream_properties::*, strm_export_style::*, system_info::*, target_analytics::*, target_bouquet::*, target_type::*,
-    transfer::*, ui_playlist_item::*, user_command::*, user_failover::*, user_id::*, user_lifecycle::*, user_stream::*,
-    uuidtype::*, watch_health::*, watch_progress::*, web_socket::*, xtream::*,
+    transfer::*, tv_channels::*, ui_playlist_item::*, user_command::*, user_failover::*, user_id::*, user_lifecycle::*,
+    user_stream::*, uuidtype::*, watch_health::*, watch_progress::*, web_socket::*, xtream::*,
 };
 pub use ids::*;
 pub use prepare::*;

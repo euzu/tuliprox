@@ -1,7 +1,7 @@
 # 🚀 Installation (Docker & Binaries)
 
-Tuliprox is designed to run flawlessly in modern DevOps infrastructures (Docker/Kubernetes) but can also be executed as a standalone binary on Linux,
-Windows, or macOS for lightweight setups.
+Tuliprox is designed to run flawlessly in modern DevOps infrastructures (Docker/Kubernetes) but can also be executed as a standalone binary on Linux
+and Windows (on macOS, build it from source) for lightweight setups.
 
 This guide covers the installation using precompiled artifacts. If you want to compile Tuliprox from source, create custom Docker images, or build
 the documentation yourself, please refer to the [Build & Deploy (For Professionals)](build-and-deploy.md) chapter.
@@ -20,7 +20,7 @@ B+Tree files), making the setup extremely lightweight. You can pull the ready-to
 services:
   tuliprox:
     container_name: tuliprox
-    image: ghcr.io/euzu/tuliprox-alpine:latest
+    image: ghcr.io/euzu/tuliprox:latest
     user: "133:144" # (Recommended) Run as non-root User (UID:GID of your host system)
     working_dir: /app
     volumes:
@@ -87,26 +87,24 @@ configuration files. In Docker, three methods are supported:
 > Compose `env_file:`, recreate the container (`docker compose up -d --force-recreate`) to apply changed values.
 > Environment variables are loaded strictly once at application launch for thread safety.
 
-### Docker Image Variants (`scratch` vs. `alpine`)
+### Official Docker Image
 
-Two distinct flavors are available in the container registry:
+Tuliprox ships a single unified Docker image (`ghcr.io/euzu/tuliprox:latest`) built on
+`linuxserver/ffmpeg:version-9.0-cli` (Ubuntu base):
 
-1. **`scratch-final` (`ghcr.io/euzu/tuliprox:latest`)**:
-   This is an extremely hardened, minimalist image (`FROM scratch`). It contains *only* the statically linked Tuliprox binary, FFmpeg/FFprobe
-   binaries, and CA certificates (for HTTPS/TMDB requests). There is no shell (`/bin/sh`), no package manager, and no system libraries.
-   **Advantage:** Maximum security and minimal attack surface (DevSecOps Best Practice).
-   **Disadvantage:** You cannot `docker exec` into the container for manual debugging.
-2. **`alpine-final` (`ghcr.io/euzu/tuliprox-alpine:latest`)**:
-   Based on Alpine Linux. Contains a shell, Tini (init system), and basic tools.
-   **Advantage:** Ideal for debugging. You can `docker exec -it tuliprox sh` to inspect logs or run manual `curl`/`ffprobe` tests from within the
-   container's network namespace to verify provider blocks.
+- Includes hardware-capable `ffmpeg` and `ffprobe` (`vaapi`, `qsv`, `nvenc`, and software `libx264`),
+  plus CA certificates, timezone data, `bash`, and `curl`.
+- The legacy tag `ghcr.io/euzu/tuliprox-alpine:latest` remains published as an alias pointing to the
+  same image for existing Compose files.
+- For GPU passthrough (`VAAPI`, `Intel QSV`, `NVIDIA NVENC`) and `max_radio_transcodes` sizing, see
+  [Radio Stations](configuration/radio.md).
 
 ---
 
 ## 2. Precompiled Standalone Binaries
 
-If you prefer running Tuliprox bare-metal without Docker, you can download the precompiled binaries for your operating system (Linux, Windows,
-macOS, ARM).
+If you prefer running Tuliprox bare-metal without Docker, you can download the precompiled binaries for your operating system (Linux,
+Windows, ARM; macOS builds from source - see [Build & Deploy](build-and-deploy.md)).
 
 1. Go to the [Releases page on GitHub](https://github.com/euzu/tuliprox/releases).
 2. Download the archive matching your OS and Architecture.

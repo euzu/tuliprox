@@ -7,6 +7,7 @@ Tuliprox can ingest:
 - M3U / M3U8 playlists
 - Xtream inputs
 - local library content
+- music library tracks (`music_library`) and internet radio stations (`music_radio`)
 
 ## Output side
 
@@ -16,6 +17,7 @@ Tuliprox can publish:
 - Xtream-style outputs
 - HDHomeRun
 - STRM Files
+- Subsonic/OpenSubsonic (`/rest`) and the Web UI music API for music targets
 
 That makes it usable both for IPTV players and for media-server-oriented workflows.
 
@@ -45,6 +47,7 @@ That makes it usable both for IPTV players and for media-server-oriented workflo
 - group equal live channels from several inputs into one channel with source selection and runtime failover, and
   correct or extend the groups in a Web UI editor or in YAML failover files
   ([Failover Groups](./configuration/failover-groups.md))
+- play radio stations as continuous live streams (HLS and MPEG-TS) from the local catalog
 
 ## Metadata and library
 
@@ -52,6 +55,9 @@ That makes it usable both for IPTV players and for media-server-oriented workflo
 - probe stream capabilities
 - scan local media
 - combine local library content with IPTV-oriented outputs
+- derive music names from folders, files, or a scan directory `name_pattern`, and fill missing music artwork
+  from Deezer (optional)
+- edit music track metadata and covers in the Playlist Explorer (stored as overrides, files untouched)
 
 ## Operational features
 

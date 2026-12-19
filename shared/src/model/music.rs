@@ -203,6 +203,28 @@ pub struct MusicStreamUrlDto {
     pub expires_in: u64,
 }
 
+/// The track a radio station plays at answer time. Times are UTC
+/// epoch milliseconds of the playout item that covers the answer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MusicRadioNowPlayingDto {
+    pub artist: String,
+    pub title: String,
+    pub cover_url: Option<String>,
+    pub started_at: i64,
+    pub duration: u64,
+}
+
+/// One radio station visible in the user target, with its bound
+/// browser stream URL and current track when the playout covers now.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MusicRadioStationDto {
+    pub id: String,
+    pub name: String,
+    pub logo: Option<String>,
+    pub now_playing: Option<MusicRadioNowPlayingDto>,
+    pub stream_url: String,
+}
+
 /// Rating body of `PUT /rating/{id}`: an integer from 0 to 5, where
 /// 0 clears the rating.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -578,6 +600,119 @@ pub struct MusicHomeDto {
     pub forgotten_favourites: Vec<MusicTrackDto>,
     pub recently_added: Vec<MusicAlbumDto>,
     pub genres: Vec<MusicGenreDto>,
+}
+
+/// Effective metadata of one admin-editable track: every field with
+/// the layer it came from (`override`, `tag` or `derived`). The
+/// cover source names the winning artwork layer instead.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MusicTrackMetadataDto {
+    pub id: String,
+    pub title: Option<String>,
+    pub title_source: String,
+    pub artist: Option<String>,
+    pub artist_source: String,
+    pub album_artist: Option<String>,
+    pub album_artist_source: String,
+    pub album: Option<String>,
+    pub album_source: String,
+    pub genres: Vec<String>,
+    pub genre_source: String,
+    pub year: Option<u32>,
+    pub year_source: String,
+    pub track: Option<u32>,
+    pub track_source: String,
+    pub disc: Option<u32>,
+    pub disc_source: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cover_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cover_source: Option<String>,
+    #[serde(default)]
+    pub has_custom_cover: bool,
+}
+
+/// Reads one nullable override field: an absent field is the
+/// outer `None`, an explicit `null` is `Some(None)` (clear the
+/// override), and a value is `Some(Some(value))` (set it). Plain
+/// `Option<Option<T>>` decoding collapses `null` into absent.
+#[allow(clippy::option_option)]
+fn deserialize_nullable<'de, D, T>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::Deserialize<'de>,
+{
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(match value {
+        serde_json::Value::Null => Some(None),
+        raw => Some(Some(T::deserialize(raw).map_err(serde::de::Error::custom)?)),
+    })
+}
+
+/// Field edits of one track override. An absent field stays
+/// untouched, an explicit `null` clears the override of that field,
+/// and a value sets the override.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[allow(clippy::option_option)]
+pub struct MusicTrackMetadataSetDto {
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "deserialize_nullable")]
+    pub title: Option<Option<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "deserialize_nullable")]
+    pub artist: Option<Option<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "deserialize_nullable")]
+    pub album_artist: Option<Option<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "deserialize_nullable")]
+    pub album: Option<Option<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "deserialize_nullable")]
+    pub genres: Option<Option<Vec<String>>>,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "deserialize_nullable")]
+    pub year: Option<Option<u32>>,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "deserialize_nullable")]
+    pub track: Option<Option<u32>>,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "deserialize_nullable")]
+    pub disc: Option<Option<u32>>,
+}
+
+/// Plain field values of a bulk edit: a present field sets the same
+/// value on every selected track. Fields to clear by name ride in
+/// `clear` of the bulk request.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MusicBulkMetadataSetDto {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artist: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub album_artist: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub album: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub genres: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub year: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub track: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disc: Option<u32>,
+}
+
+/// Bulk override edit of many tracks, applied atomically: either
+/// every id updates or none does.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MusicBulkMetadataRequestDto {
+    pub ids: Vec<String>,
+    #[serde(default)]
+    pub set: MusicBulkMetadataSetDto,
+    #[serde(default)]
+    pub clear: Vec<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub renumber_by_filename: bool,
+}
+
+/// Outcome of a bulk metadata edit or a bulk cover change.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MusicBulkMetadataResultDto {
+    pub updated: usize,
 }
 
 #[cfg(test)]

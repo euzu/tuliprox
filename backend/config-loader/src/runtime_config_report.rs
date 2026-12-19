@@ -154,6 +154,7 @@ fn library_config_to_dto(config: &LibraryConfig) -> LibraryConfigDto {
                 content_type: directory.content_type,
                 recursive: directory.recursive,
                 follow_symlinks: directory.follow_symlinks,
+                name_pattern: directory.name_pattern.clone(),
             })
             .collect(),
         supported_vod_extensions: config.supported_vod_extensions.clone(),
@@ -177,6 +178,8 @@ fn library_config_to_dto(config: &LibraryConfig) -> LibraryConfigDto {
             width: config.thumbnails.width,
             height: config.thumbnails.height,
         },
+        max_radio_transcodes: config.max_radio_transcodes,
+        max_channel_transcodes: config.max_channel_transcodes,
     }
 }
 

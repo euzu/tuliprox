@@ -26,6 +26,7 @@ const LABEL_LASTFM: &str = "LABEL.LASTFM";
 const LABEL_LASTFM_API_KEY: &str = "LABEL.LASTFM_API_KEY";
 const LABEL_LASTFM_API_SECRET: &str = "LABEL.LASTFM_API_SECRET";
 const INFO_LEGACY_PLAINTEXT_RISK: &str = "INFO.SUBSONIC_LEGACY_PLAINTEXT_RISK";
+const INFO_ENABLED_HINT: &str = "INFO.SUBSONIC_ENABLED_HINT";
 
 generate_form_reducer!(
     state: SubsonicConfigFormState { form: SubsonicConfigDto },
@@ -101,6 +102,15 @@ pub fn SubsonicConfigView() -> Html {
         });
     }
 
+    let render_enabled_hint = |translate: &crate::i18n::YewI18n| {
+        html! {
+            <div class="tp__subsonic-config-view__info tp__config-view-page__info">
+                <AppIcon name="Help"/>
+                <span class="info">{ translate.t(INFO_ENABLED_HINT) }</span>
+            </div>
+        }
+    };
+
     let render_legacy_hint = |translate: &crate::i18n::YewI18n| {
         html! {
             <div class="tp__subsonic-config-view__info tp__config-view-page__info">
@@ -118,6 +128,7 @@ pub fn SubsonicConfigView() -> Html {
             <>
                 <Card class="tp__config-view__card">
                     { config_field_bool!(subsonic_state.form, translate.t(LABEL_ENABLED), enabled) }
+                    { render_enabled_hint(translate) }
                     { config_field_bool!(subsonic_state.form, translate.t(LABEL_LEGACY_PLAINTEXT_AUTH), legacy_plaintext_auth) }
                     { render_legacy_hint(translate) }
                     { config_field!(subsonic_state.form, translate.t(LABEL_IGNORED_ARTICLES), ignored_articles) }
@@ -147,6 +158,7 @@ pub fn SubsonicConfigView() -> Html {
             <>
                 <Card class="tp__config-view__card">
                     { edit_field_bool!(subsonic_state, translate.t(LABEL_ENABLED), enabled, SubsonicConfigFormAction::Enabled) }
+                    { render_enabled_hint(translate) }
                     { edit_field_bool!(subsonic_state, translate.t(LABEL_LEGACY_PLAINTEXT_AUTH), legacy_plaintext_auth, SubsonicConfigFormAction::LegacyPlaintextAuth) }
                     { render_legacy_hint(translate) }
                     { edit_field_text!(subsonic_state, translate.t(LABEL_IGNORED_ARTICLES), ignored_articles, SubsonicConfigFormAction::IgnoredArticles) }

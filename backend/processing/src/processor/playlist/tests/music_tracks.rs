@@ -121,6 +121,12 @@ fn jazz_movie() -> PlaylistItem {
     genre_item("movie1", "Jazz Movie", "http://example.com/movie.mp4", PlaylistItemType::Video, "Jazz")
 }
 
+fn m3u_output(filename: &str) -> tuliprox_core::model::TargetOutput {
+    tuliprox_core::model::TargetOutput::M3u(tuliprox_core::model::M3uTargetOutput::from(
+        &shared::model::M3uTargetOutputDto { filename: Some(filename.into()), ..Default::default() },
+    ))
+}
+
 /// Runs one target through prepare and finalize in a temp storage dir.
 /// `break_output` puts a regular file where the output directory must
 /// go, so publishing the outputs fails.
@@ -129,6 +135,7 @@ async fn run_music_target(
     filter: Option<&str>,
     mapping_script: Option<&str>,
     break_output: bool,
+    output: tuliprox_core::model::TargetOutput,
 ) -> (tempfile::TempDir, Result<(), Vec<TuliproxError>>, std::path::PathBuf) {
     let temp = tempfile::tempdir().expect("tempdir");
     let storage_dir = temp.path().join("storage");
@@ -154,10 +161,7 @@ async fn run_music_target(
         target.mapping =
             Arc::new(ArcSwapOption::from(Some(Arc::new(CompiledTargetMappings::new(vec![Arc::new(mapping)])))));
     }
-    let filename = if break_output { "blocker/output.m3u" } else { "output.m3u" };
-    target.output = vec![tuliprox_core::model::TargetOutput::M3u(tuliprox_core::model::M3uTargetOutput::from(
-        &shared::model::M3uTargetOutputDto { filename: Some(filename.into()), ..Default::default() },
-    ))];
+    target.output = vec![output];
 
     let source = MemoryPlaylistSource::new(vec![PlaylistGroup {
         id: 1,
@@ -234,6 +238,7 @@ async fn music_tracks_survive_a_target_mapping_that_rewrites_url() {
         None,
         Some(r#"@url = "https://cdn.example/rewritten.mp3""#),
         false,
+        m3u_output("output.m3u"),
     )
     .await;
     assert!(result.is_ok(), "finalize must succeed: {result:?}");
@@ -255,6 +260,7 @@ async fn music_tracks_persist_exactly_the_local_audio_ids_surviving_the_target_f
         Some(r#"Genre ~ "Jazz""#),
         None,
         false,
+        m3u_output("output.m3u"),
     )
     .await;
     assert!(result.is_ok(), "finalize must succeed: {result:?}");
@@ -271,8 +277,14 @@ async fn music_tracks_persist_exactly_the_local_audio_ids_surviving_the_target_f
 
 #[tokio::test]
 async fn music_tracks_persist_an_empty_set_when_no_local_audio_survives() {
-    let (_temp, result, music_file) =
-        run_music_target(vec![rock_audio(), jazz_movie()], Some(r#"Genre ~ "Jazz""#), None, false).await;
+    let (_temp, result, music_file) = run_music_target(
+        vec![rock_audio(), jazz_movie()],
+        Some(r#"Genre ~ "Jazz""#),
+        None,
+        false,
+        m3u_output("output.m3u"),
+    )
+    .await;
     assert!(result.is_ok(), "finalize must succeed: {result:?}");
     let value = read_music_file(&music_file);
     assert_eq!(value["version"], 1);
@@ -280,8 +292,29 @@ async fn music_tracks_persist_an_empty_set_when_no_local_audio_survives() {
 }
 
 #[tokio::test]
+async fn subsonic_only_target_persists_its_music_tracks() {
+    let (_temp, result, music_file) = run_music_target(
+        vec![jazz_audio(), rock_audio(), jazz_movie()],
+        None,
+        None,
+        false,
+        tuliprox_core::model::TargetOutput::Subsonic(tuliprox_core::model::SubsonicTargetOutput::default()),
+    )
+    .await;
+    assert!(result.is_ok(), "finalize must succeed for a subsonic-only target: {result:?}");
+    let value = read_music_file(&music_file);
+    let mut expected = vec![
+        tuliprox_library::library::track_id(JAZZ_PATH).to_string(),
+        tuliprox_library::library::track_id(ROCK_PATH).to_string(),
+    ];
+    expected.sort();
+    assert_eq!(value["track_ids"], serde_json::to_value(expected).expect("expected ids serialize"));
+}
+
+#[tokio::test]
 async fn music_tracks_are_not_written_when_the_run_fails() {
-    let (_temp, result, music_file) = run_music_target(vec![jazz_audio()], None, None, true).await;
+    let (_temp, result, music_file) =
+        run_music_target(vec![jazz_audio()], None, None, true, m3u_output("blocker/output.m3u")).await;
     assert!(result.is_err(), "finalize must fail when the output cannot be published");
     assert!(!music_file.exists(), "a failed run writes no music catalog");
 }

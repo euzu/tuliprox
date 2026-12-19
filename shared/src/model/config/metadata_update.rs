@@ -31,6 +31,8 @@ pub struct MetadataUpdateConfigDto {
     pub ffprobe: FfprobeConfigDto,
     #[serde(default, skip_serializing_if = "TmdbConfigDto::is_empty")]
     pub tmdb: TmdbConfigDto,
+    #[serde(default, skip_serializing_if = "DeezerConfigDto::is_empty")]
+    pub deezer: DeezerConfigDto,
     #[serde(default, skip_serializing_if = "ImdbConfigDto::is_empty")]
     pub imdb: ImdbConfigDto,
     #[serde(default = "default_metadata_retry_delay", skip_serializing_if = "is_default_metadata_retry_delay")]
@@ -63,6 +65,7 @@ impl Default for MetadataUpdateConfigDto {
             probe: ProbeConfigDto::default(),
             ffprobe: FfprobeConfigDto::default(),
             tmdb: TmdbConfigDto::default(),
+            deezer: DeezerConfigDto::default(),
             imdb: ImdbConfigDto::default(),
             retry_delay: default_metadata_retry_delay(),
             worker_idle_timeout: default_metadata_worker_idle_timeout(),
@@ -80,4 +83,6 @@ mod normalize;
 mod policies;
 mod providers;
 pub use policies::{MetadataLogConfigDto, ProbeConfigDto, ResolveConfigDto};
-pub use providers::{FfprobeConfigDto, ImdbConfigDto, ImdbRatingSource, ImdbUpdateResponseDto, TmdbConfigDto};
+pub use providers::{
+    DeezerConfigDto, FfprobeConfigDto, ImdbConfigDto, ImdbRatingSource, ImdbUpdateResponseDto, TmdbConfigDto,
+};

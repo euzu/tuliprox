@@ -1,19 +1,21 @@
 use crate::{
     error::Error,
     services::{
-        get_base_href, request_delete, request_get, request_post, request_post_raw, request_put, Encoding, RawResponse,
+        get_base_href, request_delete, request_get, request_post, request_post_raw, request_put, request_put_form,
+        Encoding, RawResponse,
     },
 };
 use log::error;
 use shared::{
     model::{
-        MusicAlbumDetailDto, MusicAlbumDto, MusicArtistDetailDto, MusicArtistDto, MusicErrorDto, MusicGenreDetailDto,
-        MusicGenreDto, MusicHomeDto, MusicLyricsDto, MusicNowPlayingResponseDto, MusicPageDto,
-        MusicPlaybackRefreshRequestDto, MusicPlaylistCreateRequestDto, MusicPlaylistDetailDto, MusicPlaylistDto,
-        MusicPlaylistOpsRequestDto, MusicQueueOpsRequestDto, MusicQueueOpsResponseDto, MusicQueuePageDto,
-        MusicQueuePositionRequestDto, MusicQueuePositionResponseDto, MusicRatingRequestDto, MusicScrobbleRequestDto,
-        MusicScrobbleResponseDto, MusicSearchDto, MusicSpotifyImportRequestDto, MusicSpotifyImportResponseDto,
-        MusicStreamUrlDto, MusicTrackDto, PlayerCapabilitiesDto,
+        MusicAlbumDetailDto, MusicAlbumDto, MusicArtistDetailDto, MusicArtistDto, MusicBulkMetadataRequestDto,
+        MusicBulkMetadataResultDto, MusicErrorDto, MusicGenreDetailDto, MusicGenreDto, MusicHomeDto, MusicLyricsDto,
+        MusicNowPlayingResponseDto, MusicPageDto, MusicPlaybackRefreshRequestDto, MusicPlaylistCreateRequestDto,
+        MusicPlaylistDetailDto, MusicPlaylistDto, MusicPlaylistOpsRequestDto, MusicQueueOpsRequestDto,
+        MusicQueueOpsResponseDto, MusicQueuePageDto, MusicQueuePositionRequestDto, MusicQueuePositionResponseDto,
+        MusicRadioStationDto, MusicRatingRequestDto, MusicScrobbleRequestDto, MusicScrobbleResponseDto, MusicSearchDto,
+        MusicSpotifyImportRequestDto, MusicSpotifyImportResponseDto, MusicStreamUrlDto, MusicTrackDto,
+        MusicTrackMetadataDto, MusicTrackMetadataSetDto, PlayerCapabilitiesDto,
     },
     utils::concat_path_leading_slash,
 };
@@ -24,11 +26,35 @@ pub const STAR_KIND_TRACK: &str = "track";
 pub const STAR_KIND_ALBUM: &str = "album";
 pub const STAR_KIND_ARTIST: &str = "artist";
 
-fn music_path(base_href: &str, endpoint: &str) -> String {
-    concat_path_leading_slash(base_href, &format!("api/v1/me/music/{endpoint}"))
+/// The catalog a music service reads: the signed-in user's own
+/// music, or one target for the admin playlist explorer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MusicSource {
+    Me,
+    AdminTarget(String),
+}
+
+impl MusicSource {
+    /// Whether write calls may save. The admin source is read-only:
+    /// playback runs, but stars, playlists, queue and play history
+    /// writes stay local no-ops.
+    pub fn is_writable(&self) -> bool { matches!(self, Self::Me) }
+}
+
+fn music_base_path(base_href: &str, source: &MusicSource) -> String {
+    match source {
+        MusicSource::Me => concat_path_leading_slash(base_href, "api/v1/me/music/"),
+        MusicSource::AdminTarget(target) => {
+            concat_path_leading_slash(base_href, &format!("api/v1/admin/music/{}/", encode_path_segment(target)))
+        }
+    }
 }
 
 fn capabilities_path(base_href: &str) -> String { concat_path_leading_slash(base_href, "api/v1/me/capabilities") }
+
+/// Base of the global admin metadata API. Unlike the browse API it
+/// is not scoped to one target: overrides key by file path.
+fn music_metadata_base_path(base_href: &str) -> String { concat_path_leading_slash(base_href, "api/v1/music/admin/") }
 
 /// Percent-encodes one path segment. Unreserved bytes stay literal.
 fn encode_path_segment(value: &str) -> String {
@@ -128,15 +154,37 @@ fn import_outcome(response: &RawResponse) -> Result<MusicSpotifyImportResponseDt
 pub struct MusicService {
     base_path: String,
     capabilities_path: String,
+    metadata_base_path: String,
+    source: MusicSource,
 }
 
 impl MusicService {
-    pub fn new() -> Self {
+    pub fn new() -> Self { Self::with_source(MusicSource::Me) }
+
+    /// A service for one source: the signed-in user, or one target
+    /// for the read-only admin music view.
+    pub fn with_source(source: MusicSource) -> Self {
         let base_href = get_base_href();
-        Self { base_path: music_path(&base_href, ""), capabilities_path: capabilities_path(&base_href) }
+        Self::with_base_href(&base_href, source)
     }
 
+    fn with_base_href(base_href: &str, source: MusicSource) -> Self {
+        Self {
+            base_path: music_base_path(base_href, &source),
+            capabilities_path: capabilities_path(base_href),
+            metadata_base_path: music_metadata_base_path(base_href),
+            source,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_test(source: MusicSource) -> Self { Self::with_base_href("/", source) }
+
+    pub fn source(&self) -> &MusicSource { &self.source }
+
     fn path(&self, endpoint: &str) -> String { format!("{}{endpoint}", self.base_path) }
+
+    fn metadata_path(&self, endpoint: &str) -> String { format!("{}{endpoint}", self.metadata_base_path) }
 
     pub async fn get_capabilities(&self) -> Result<Option<Rc<PlayerCapabilitiesDto>>, Error> {
         request_get::<Rc<PlayerCapabilitiesDto>>(&self.capabilities_path, None, None)
@@ -146,6 +194,14 @@ impl MusicService {
 
     pub async fn get_home(&self) -> Result<Option<Rc<MusicHomeDto>>, Error> {
         request_get::<Rc<MusicHomeDto>>(&self.path("home"), None, Some(Encoding::Cbor))
+            .await
+            .inspect_err(|err| error!("{err}"))
+    }
+
+    /// The radio stations of the user target, each with its bound
+    /// stream URL and current track when the playout covers now.
+    pub async fn get_radio(&self) -> Result<Option<Vec<MusicRadioStationDto>>, Error> {
+        request_get::<Vec<MusicRadioStationDto>>(&self.path("radio"), None, None)
             .await
             .inspect_err(|err| error!("{err}"))
     }
@@ -311,16 +367,25 @@ impl MusicService {
     }
 
     pub async fn star(&self, kind: &str, id: &str) -> Result<(), Error> {
+        if !self.source.is_writable() {
+            return Ok(());
+        }
         let url = self.path(&format!("star/{}/{id}", encode_path_segment(kind), id = encode_path_segment(id)));
         request_put::<(), serde_json::Value>(&url, (), None, None).await.inspect_err(|err| error!("{err}")).map(|_| ())
     }
 
     pub async fn unstar(&self, kind: &str, id: &str) -> Result<(), Error> {
+        if !self.source.is_writable() {
+            return Ok(());
+        }
         let url = self.path(&format!("star/{}/{}", encode_path_segment(kind), encode_path_segment(id)));
         request_delete::<serde_json::Value>(&url, None, None).await.inspect_err(|err| error!("{err}")).map(|_| ())
     }
 
     pub async fn set_rating(&self, track_id: &str, rating: i64) -> Result<(), Error> {
+        if !self.source.is_writable() {
+            return Ok(());
+        }
         let url = self.path(&format!("rating/{}", encode_path_segment(track_id)));
         request_put::<MusicRatingRequestDto, serde_json::Value>(&url, MusicRatingRequestDto { rating }, None, None)
             .await
@@ -328,10 +393,87 @@ impl MusicService {
             .map(|_| ())
     }
 
+    /// Effective metadata of one track with the source of every
+    /// field. Admin-only; the caller gates on `library.read`.
+    pub async fn get_track_metadata(&self, track_id: &str) -> Result<Option<Rc<MusicTrackMetadataDto>>, Error> {
+        let url = self.metadata_path(&format!("tracks/{}/metadata", encode_path_segment(track_id)));
+        request_get::<Rc<MusicTrackMetadataDto>>(&url, None, None).await.inspect_err(|err| error!("{err}"))
+    }
+
+    /// Sets or clears override fields of one track. Admin-only;
+    /// the caller gates on `library.write`.
+    pub async fn put_track_metadata(
+        &self,
+        track_id: &str,
+        body: &MusicTrackMetadataSetDto,
+    ) -> Result<Option<Rc<MusicTrackMetadataDto>>, Error> {
+        let url = self.metadata_path(&format!("tracks/{}/metadata", encode_path_segment(track_id)));
+        request_put::<&MusicTrackMetadataSetDto, Rc<MusicTrackMetadataDto>>(&url, body, None, None)
+            .await
+            .inspect_err(|err| error!("{err}"))
+    }
+
+    /// Applies one atomic bulk metadata edit. Admin-only; the
+    /// caller gates on `library.write`.
+    pub async fn post_bulk_metadata(
+        &self,
+        body: &MusicBulkMetadataRequestDto,
+    ) -> Result<Option<Rc<MusicBulkMetadataResultDto>>, Error> {
+        request_post::<&MusicBulkMetadataRequestDto, Rc<MusicBulkMetadataResultDto>>(
+            &self.metadata_path("tracks/metadata/bulk"),
+            body,
+            None,
+            None,
+        )
+        .await
+        .inspect_err(|err| error!("{err}"))
+    }
+
+    /// Uploads one custom cover image for one or many tracks.
+    /// Admin-only; the caller gates on `library.write`.
+    pub async fn upload_track_cover(
+        &self,
+        ids: &[String],
+        file: &web_sys::File,
+    ) -> Result<MusicBulkMetadataResultDto, Error> {
+        let form = web_sys::FormData::new().map_err(|_| Error::RequestError)?;
+        form.append_with_blob_and_filename("file", file, &file.name()).map_err(|_| Error::RequestError)?;
+        let url = if ids.len() == 1 {
+            self.metadata_path(&format!("tracks/{}/cover", encode_path_segment(&ids[0])))
+        } else {
+            for id in ids {
+                form.append_with_str("id", id).map_err(|_| Error::RequestError)?;
+            }
+            self.metadata_path("tracks/cover")
+        };
+        let response = request_put_form(&url, form).await.inspect_err(|err| error!("{err}"))?;
+        if response.status == 200 {
+            serde_json::from_str(&response.body).map_err(|_| Error::RequestError)
+        } else {
+            error!("cover upload failed: {}", response.status);
+            Err(Error::RequestError)
+        }
+    }
+
+    /// Removes the custom covers of one or many tracks.
+    /// Admin-only; the caller gates on `library.write`.
+    pub async fn delete_track_cover(&self, ids: &[String]) -> Result<Option<Rc<MusicBulkMetadataResultDto>>, Error> {
+        let url = if ids.len() == 1 {
+            self.metadata_path(&format!("tracks/{}/cover", encode_path_segment(&ids[0])))
+        } else {
+            let query: Vec<String> = ids.iter().map(|id| format!("id={}", encode_query_value(id))).collect();
+            format!("{}?{}", self.metadata_path("tracks/cover"), query.join("&"))
+        };
+        request_delete::<Rc<MusicBulkMetadataResultDto>>(&url, None, None).await.inspect_err(|err| error!("{err}"))
+    }
+
     pub async fn create_playlist(
         &self,
         body: &MusicPlaylistCreateRequestDto,
     ) -> Result<Option<Rc<MusicPlaylistDto>>, Error> {
+        if !self.source.is_writable() {
+            return Ok(None);
+        }
         request_post::<&MusicPlaylistCreateRequestDto, Rc<MusicPlaylistDto>>(&self.path("playlists"), body, None, None)
             .await
             .inspect_err(|err| error!("{err}"))
@@ -346,6 +488,9 @@ impl MusicService {
         id: &str,
         body: &MusicPlaylistOpsRequestDto,
     ) -> Result<Option<MusicPlaylistDto>, Error> {
+        if !self.source.is_writable() {
+            return Ok(None);
+        }
         let url = self.path(&format!("playlists/{}/ops", encode_path_segment(id)));
         request_post::<&MusicPlaylistOpsRequestDto, MusicPlaylistDto>(&url, body, None, None)
             .await
@@ -353,6 +498,9 @@ impl MusicService {
     }
 
     pub async fn delete_playlist(&self, id: &str) -> Result<(), Error> {
+        if !self.source.is_writable() {
+            return Ok(());
+        }
         let url = self.path(&format!("playlists/{}", encode_path_segment(id)));
         request_delete::<serde_json::Value>(&url, None, None).await.inspect_err(|err| error!("{err}")).map(|_| ())
     }
@@ -365,6 +513,9 @@ impl MusicService {
         &self,
         body: &MusicSpotifyImportRequestDto,
     ) -> Result<MusicSpotifyImportResponseDto, MusicImportError> {
+        if !self.source.is_writable() {
+            return Err(MusicImportError::Transport);
+        }
         match request_post_raw(&self.path("import/spotify"), body).await {
             Ok(raw) => import_outcome(&raw).inspect_err(|err| error!("{err}")),
             Err(err) => {
@@ -393,6 +544,9 @@ impl MusicService {
         &self,
         body: &MusicQueueOpsRequestDto,
     ) -> Result<Option<MusicQueueOpsResponseDto>, Error> {
+        if !self.source.is_writable() {
+            return Ok(None);
+        }
         request_post::<&MusicQueueOpsRequestDto, MusicQueueOpsResponseDto>(&self.path("queue/ops"), body, None, None)
             .await
             .inspect_err(|err| error!("{err}"))
@@ -404,6 +558,9 @@ impl MusicService {
         &self,
         body: &MusicQueuePositionRequestDto,
     ) -> Result<Option<MusicQueuePositionResponseDto>, Error> {
+        if !self.source.is_writable() {
+            return Ok(None);
+        }
         request_put::<&MusicQueuePositionRequestDto, MusicQueuePositionResponseDto>(
             &self.path("queue/position"),
             body,
@@ -419,6 +576,9 @@ impl MusicService {
         track_id: &str,
         body: &MusicScrobbleRequestDto,
     ) -> Result<Option<MusicNowPlayingResponseDto>, Error> {
+        if !self.source.is_writable() {
+            return Ok(None);
+        }
         let url = self.path(&format!("now-playing/{}", encode_path_segment(track_id)));
         request_post::<&MusicScrobbleRequestDto, MusicNowPlayingResponseDto>(&url, body, None, None)
             .await
@@ -431,6 +591,9 @@ impl MusicService {
         &self,
         body: &MusicPlaybackRefreshRequestDto,
     ) -> Result<Option<MusicNowPlayingResponseDto>, Error> {
+        if !self.source.is_writable() {
+            return Ok(None);
+        }
         request_post::<&MusicPlaybackRefreshRequestDto, MusicNowPlayingResponseDto>(
             &self.path("playback/refresh"),
             body,
@@ -450,6 +613,9 @@ impl MusicService {
         track_id: &str,
         body: &MusicScrobbleRequestDto,
     ) -> Result<Option<MusicScrobbleResponseDto>, Error> {
+        if !self.source.is_writable() {
+            return Ok(None);
+        }
         let url = self.path(&format!("scrobble/{}", encode_path_segment(track_id)));
         request_post::<&MusicScrobbleRequestDto, MusicScrobbleResponseDto>(&url, body, None, None)
             .await
@@ -466,10 +632,30 @@ mod tests {
     use super::*;
 
     #[test]
+    fn music_base_paths_follow_the_source() {
+        assert_eq!(music_base_path("", &MusicSource::Me), "/api/v1/me/music/");
+        assert_eq!(music_base_path("/tp/", &MusicSource::Me), "/tp/api/v1/me/music/");
+        assert_eq!(music_base_path("", &MusicSource::AdminTarget("music".to_string())), "/api/v1/admin/music/music/");
+        assert_eq!(
+            music_base_path("/tp/", &MusicSource::AdminTarget("my target/x".to_string())),
+            "/tp/api/v1/admin/music/my%20target%2Fx/"
+        );
+        assert!(MusicSource::Me.is_writable());
+        assert!(!MusicSource::AdminTarget("music".to_string()).is_writable());
+    }
+
+    #[test]
+    fn music_metadata_base_path_is_global_not_target_scoped() {
+        assert_eq!(music_metadata_base_path(""), "/api/v1/music/admin/");
+        assert_eq!(music_metadata_base_path("/tp/"), "/tp/api/v1/music/admin/");
+    }
+
+    #[test]
     fn music_paths_stack_on_the_base_href() {
-        assert_eq!(music_path("", "home"), "/api/v1/me/music/home");
-        assert_eq!(music_path("/tp/", "queue"), "/tp/api/v1/me/music/queue");
-        assert_eq!(music_path("/tp/", ""), "/tp/api/v1/me/music/");
+        let me_path = |base: &str, endpoint: &str| format!("{}{endpoint}", music_base_path(base, &MusicSource::Me));
+        assert_eq!(me_path("", "home"), "/api/v1/me/music/home");
+        assert_eq!(me_path("/tp/", "queue"), "/tp/api/v1/me/music/queue");
+        assert_eq!(me_path("/tp/", ""), "/tp/api/v1/me/music/");
         assert_eq!(capabilities_path("/tp/"), "/tp/api/v1/me/capabilities");
         assert_eq!(capabilities_path(""), "/api/v1/me/capabilities");
     }
