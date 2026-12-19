@@ -265,6 +265,18 @@ pub struct ConfigTargetViewProps {
     pub(crate) music_only: bool,
 }
 
+/// Pages a music-only target never shows. Mapping, Watch and the
+/// bouquet filter still apply to music-only targets, so their
+/// pages stay available to inspect and edit.
+fn music_only_hides_page(page: TargetFormPage, music_only: bool) -> bool {
+    music_only && matches!(page, TargetFormPage::FailoverGroups | TargetFormPage::ManagedChannels)
+}
+
+/// Whether the bouquet restriction control is shown. The bouquet
+/// filter applies to music-only targets too, so only the read
+/// permission gates it.
+fn bouquet_input_visible(can_read_bouquets: bool) -> bool { can_read_bouquets }
+
 #[component]
 pub fn ConfigTargetView(props: &ConfigTargetViewProps) -> Html {
     let translate = use_translation();
@@ -300,15 +312,7 @@ pub fn ConfigTargetView(props: &ConfigTargetViewProps) -> Html {
     {
         let view_visible = view_visible.clone();
         use_effect_with(props.music_only, move |music_only| {
-            if *music_only
-                && matches!(
-                    *view_visible,
-                    TargetFormPage::FailoverGroups
-                        | TargetFormPage::Mapping
-                        | TargetFormPage::Watch
-                        | TargetFormPage::ManagedChannels
-                )
-            {
+            if music_only_hides_page(*view_visible, *music_only) {
                 view_visible.set(TargetFormPage::Main);
             }
         });
@@ -576,7 +580,7 @@ pub fn ConfigTargetView(props: &ConfigTargetViewProps) -> Html {
     };
 
     let render_bouquet_input = || {
-        if props.music_only || !can_read_bouquets {
+        if !bouquet_input_visible(can_read_bouquets) {
             return html! {};
         }
         let status = match &*bouquet_status {
@@ -761,9 +765,6 @@ pub fn ConfigTargetView(props: &ConfigTargetViewProps) -> Html {
     };
 
     let render_mapping = || {
-        if props.music_only {
-            return html! {};
-        }
         if props.allow_write {
             html! {
                 <Card class="tp__config-view__card">
@@ -828,21 +829,17 @@ pub fn ConfigTargetView(props: &ConfigTargetViewProps) -> Html {
                 <Panel value={TargetFormPage::Options.intern()} active={view_visible.intern()}>
                 {render_options()}
                 </Panel>
-                {html_if!(!props.music_only, {
+                {html_if!(!music_only_hides_page(TargetFormPage::FailoverGroups, props.music_only), {
                     <Panel value={TargetFormPage::FailoverGroups.intern()} active={view_visible.intern()}>
                     {render_failover_groups()}
                     </Panel>
                 })}
-                {html_if!(!props.music_only, {
-                    <Panel value={TargetFormPage::Mapping.intern()} active={view_visible.intern()}>
-                    {render_mapping()}
-                    </Panel>
-                })}
-                {html_if!(!props.music_only, {
-                    <Panel value={TargetFormPage::Watch.intern()} active={view_visible.intern()}>
-                    {render_watch()}
-                    </Panel>
-                })}
+                <Panel value={TargetFormPage::Mapping.intern()} active={view_visible.intern()}>
+                {render_mapping()}
+                </Panel>
+                <Panel value={TargetFormPage::Watch.intern()} active={view_visible.intern()}>
+                {render_watch()}
+                </Panel>
                 {html_if!(show_managed, {
                     <Panel value={TargetFormPage::ManagedChannels.intern()} active={view_visible.intern()}>
                     {render_managed()}
@@ -858,13 +855,11 @@ pub fn ConfigTargetView(props: &ConfigTargetViewProps) -> Html {
             <div class="tp__source-editor-form__sidebar">
             <IconButton class={format!("tp__app-sidebar-menu--{}{}", TargetFormPage::Main, if *view_visible == TargetFormPage::Main { " active" } else {""})}  icon="Settings" hint={translate.t(LABEL_MAIN)} name={TargetFormPage::Main.to_string()} onclick={&handle_menu_click}></IconButton>
             <IconButton class={format!("tp__app-sidebar-menu--{}{}", TargetFormPage::Options, if *view_visible == TargetFormPage::Options { " active" } else {""})}  icon="Options" hint={translate.t(LABEL_OPTIONS)} name={TargetFormPage::Options.to_string()} onclick={&handle_menu_click}></IconButton>
-            {html_if!(!props.music_only, {
-            <>
+            {html_if!(!music_only_hides_page(TargetFormPage::FailoverGroups, props.music_only), {
             <IconButton class={format!("tp__app-sidebar-menu--{}{}", TargetFormPage::FailoverGroups, if *view_visible == TargetFormPage::FailoverGroups { " active" } else {""})}  icon="Failover" hint={translate.t(LABEL_FAILOVER_GROUPS)} name={TargetFormPage::FailoverGroups.to_string()} onclick={&handle_menu_click}></IconButton>
+            })}
             <IconButton class={format!("tp__app-sidebar-menu--{}{}", TargetFormPage::Mapping, if *view_visible == TargetFormPage::Mapping { " active" } else {""})}  icon="Mapping" hint={translate.t(LABEL_MAPPING)} name={TargetFormPage::Mapping.to_string()} onclick={&handle_menu_click}></IconButton>
             <IconButton class={format!("tp__app-sidebar-menu--{}{}", TargetFormPage::Watch, if *view_visible == TargetFormPage::Watch { " active" } else {""})}  icon="Visibility" hint={translate.t(LABEL_WATCH)} name={TargetFormPage::Watch.to_string()} onclick={&handle_menu_click}></IconButton>
-            </>
-            })}
             {html_if!(show_managed, {
                 <IconButton class={format!("tp__app-sidebar-menu--{}{}", TargetFormPage::ManagedChannels, if *view_visible == TargetFormPage::ManagedChannels { " active" } else {""})} icon="Plugin" hint={translate.t(LABEL_MANAGED_CHANNELS)} name={TargetFormPage::ManagedChannels.to_string()} onclick={&handle_menu_click}></IconButton>
             })}
@@ -920,13 +915,29 @@ pub fn ConfigTargetView(props: &ConfigTargetViewProps) -> Html {
 
 #[cfg(test)]
 mod tests {
-    use super::{ConfigTargetOptionsFormAction, ConfigTargetOptionsFormState, TargetFormPage};
+    use super::{
+        bouquet_input_visible, music_only_hides_page, ConfigTargetOptionsFormAction, ConfigTargetOptionsFormState,
+        TargetFormPage,
+    };
     use shared::model::{ConfigTargetOptions, CurationCatalogSelection, CurationConfigDto};
     use std::{rc::Rc, str::FromStr};
     use yew::prelude::Reducible;
 
     fn default_options_state() -> Rc<ConfigTargetOptionsFormState> {
         ConfigTargetOptionsFormState { form: ConfigTargetOptions::default(), modified: false }.into()
+    }
+
+    #[test]
+    fn music_only_targets_keep_mapping_watch_and_bouquet_available() {
+        for page in [TargetFormPage::Main, TargetFormPage::Options, TargetFormPage::Mapping, TargetFormPage::Watch] {
+            assert!(!music_only_hides_page(page, true), "music-only targets keep the {page} page");
+            assert!(!music_only_hides_page(page, false));
+        }
+        assert!(music_only_hides_page(TargetFormPage::FailoverGroups, true));
+        assert!(music_only_hides_page(TargetFormPage::ManagedChannels, true));
+        assert!(!music_only_hides_page(TargetFormPage::FailoverGroups, false));
+        assert!(bouquet_input_visible(true), "the bouquet control follows the read permission only");
+        assert!(!bouquet_input_visible(false));
     }
 
     #[test]

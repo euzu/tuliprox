@@ -573,6 +573,15 @@ async fn load_overrides_file(path: &Path) -> std::io::Result<BTreeMap<String, Tr
     }
 }
 
+/// Strict load of the overrides below a metadata storage
+/// directory for consumers whose result depends on the edits
+/// (target filters, the index build): a torn or unreadable store
+/// is an error, never an empty override set. A missing store
+/// reads as empty. Needs no mutation lock.
+pub async fn load_music_overrides(storage_dir: &Path) -> std::io::Result<BTreeMap<String, TrackMetadataOverride>> {
+    load_overrides_file(&storage_dir.join(OVERRIDES_FILE)).await
+}
+
 /// Best-effort load of the overrides below a metadata storage
 /// directory for derived consumers (the index build): a torn or
 /// unreadable store reads as no overrides. Needs no mutation lock.
@@ -786,11 +795,37 @@ impl MusicOverrideStore {
         Ok(file_paths.len())
     }
 
+    /// Clears the missing stamp of every live path. A rebuild
+    /// runs this for its readable catalog paths even when the
+    /// catalog read is incomplete, so a track that returns while
+    /// another row is unreadable restarts its retention clock
+    /// instead of counting a later absence from the old stamp.
+    /// Returns the number of cleared stamps.
+    pub async fn clear_live_stamps(&self, live_paths: &HashSet<String>) -> std::io::Result<usize> {
+        let _guard = self.mutation_lock.lock().await;
+        let mut map = self.load_unlocked().await?;
+        let mut cleared = 0_usize;
+        for path in live_paths {
+            if let Some(entry) = map.get_mut(path) {
+                if entry.missing_since_ms.take().is_some() {
+                    cleared += 1;
+                }
+            }
+        }
+        if cleared > 0 {
+            self.save_unlocked(&map).await?;
+        }
+        Ok(cleared)
+    }
+
     /// Prunes overrides of files that are gone: the first scan that
     /// misses a file stamps it, and a file missing for 30 days or
     /// longer loses its override. Its custom cover file stays
     /// until the post-publication sweep retires it. A file that
-    /// is back clears its stamp. Returns the pruned count.
+    /// is back clears its stamp. A path whose file still exists
+    /// on disk counts as back: catalog absence alone (for example
+    /// a removed scan directory) never stamps or prunes it.
+    /// Returns the pruned count.
     pub async fn prune_orphans(&self, live_paths: &HashSet<String>, now_ms: i64) -> std::io::Result<usize> {
         let _guard = self.mutation_lock.lock().await;
         let mut map = self.load_unlocked().await?;
@@ -799,7 +834,7 @@ impl MusicOverrideStore {
         let paths: Vec<String> = map.keys().cloned().collect();
         for path in paths {
             let Some(entry) = map.get_mut(&path) else { continue };
-            if live_paths.contains(&path) {
+            if live_paths.contains(&path) || Path::new(&path).exists() {
                 if entry.missing_since_ms.take().is_some() {
                     changed = true;
                 }
@@ -1037,6 +1072,51 @@ mod tests {
         assert_eq!(store.prune_orphans(&live, 5000 + 40 * day).await.expect("prune live"), 0);
         let entry = store.get("/music/back.mp3").await.expect("load").expect("still stored");
         assert_eq!(entry.missing_since_ms, None);
+    }
+
+    #[tokio::test]
+    async fn prune_keeps_an_override_whose_file_exists_outside_the_catalog() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let track_file = dir.path().join("Artist").join("Album").join("01 - Song.mp3");
+        tokio::fs::create_dir_all(track_file.parent().expect("album dir")).await.expect("album dir creates");
+        tokio::fs::write(&track_file, b"audio").await.expect("track file writes");
+        let store = MusicOverrideStore::new(dir.path().join("storage"), Arc::new(Mutex::new(())));
+        let patch = TrackMetadataPatch { title: Some(Some("Kept".to_string())), ..TrackMetadataPatch::default() };
+        let track_path = track_file.to_string_lossy().into_owned();
+        store.apply(&track_path, &patch, 0).await.expect("apply");
+        let empty: HashSet<String> = HashSet::new();
+        let day = 24 * 60 * 60 * 1000_i64;
+
+        assert_eq!(store.prune_orphans(&empty, 1000).await.expect("first prune"), 0);
+        assert_eq!(store.prune_orphans(&empty, 1000 + 31 * day).await.expect("after retention"), 0);
+        let entry = store.get(&track_path).await.expect("load").expect("override kept while its file exists");
+        assert_eq!(entry.missing_since_ms, None);
+    }
+
+    #[tokio::test]
+    async fn clear_live_stamps_clears_only_the_live_paths() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let store = MusicOverrideStore::new(dir.path().to_path_buf(), Arc::new(Mutex::new(())));
+        let patch = TrackMetadataPatch { title: Some(Some("Stamped".to_string())), ..TrackMetadataPatch::default() };
+        store.apply("/music/a.mp3", &patch, 0).await.expect("apply a");
+        store.apply("/music/b.mp3", &patch, 0).await.expect("apply b");
+        let empty: HashSet<String> = HashSet::new();
+        store.prune_orphans(&empty, 1000).await.expect("prune stamps both");
+
+        let live: HashSet<String> = ["/music/a.mp3".to_string()].into_iter().collect();
+        assert_eq!(store.clear_live_stamps(&live).await.expect("clear live"), 1);
+        assert_eq!(store.get("/music/a.mp3").await.expect("load a").expect("kept a").missing_since_ms, None);
+        let other = store.get("/music/b.mp3").await.expect("load b").expect("kept b");
+        assert_eq!(other.missing_since_ms, Some(1000), "a non-live path keeps its stamp");
+        assert_eq!(store.clear_live_stamps(&live).await.expect("clear again"), 0);
+    }
+
+    #[tokio::test]
+    async fn strict_override_load_rejects_an_unreadable_store() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        assert!(load_music_overrides(dir.path()).await.expect("missing store loads empty").is_empty());
+        tokio::fs::write(dir.path().join(OVERRIDES_FILE), "not json").await.expect("corrupt store writes");
+        assert!(load_music_overrides(dir.path()).await.is_err(), "a corrupt store must not read as empty");
     }
 
     #[tokio::test]
@@ -1424,6 +1504,49 @@ mod tests {
         assert_eq!(metadata.album_artist.as_deref(), Some("Miles Davis"));
         assert_eq!(metadata.album_artists, vec!["Miles Davis".to_string()]);
         assert_eq!(metadata.album_artist_sort.as_deref(), Some("Davis, Miles"));
+        assert_eq!(metadata.mb_album_id.as_deref(), Some("mb-album-1"));
+        assert_eq!(metadata.mb_release_group_id.as_deref(), Some("mb-rg-1"));
+    }
+
+    #[test]
+    fn override_of_artist_keeps_tagged_album_credit_when_derived_names_match() {
+        let mut metadata = MusicMetadata {
+            title: "So What".to_string(),
+            artist: "Dario Moreno".to_string(),
+            album_artist: Some("Dario Moreno".to_string()),
+            album: "Kind of Blue".to_string(),
+            source: crate::library::metadata::MetadataSource::EmbeddedTags,
+            artists: vec!["Dario Moreno".to_string()],
+            album_artists: vec!["Dario Moreno".to_string()],
+            album_artist_sort: Some("Moreno, Dario".to_string()),
+            mb_album_id: Some("mb-album-1".to_string()),
+            mb_release_group_id: Some("mb-rg-1".to_string()),
+            artist_tagged: true,
+            album_artist_tagged: true,
+            ..MusicMetadata::default()
+        };
+        let derived = DerivedMusicNames {
+            artist: "Dario Moreno".to_string(),
+            album_artist: Some("Dario Moreno".to_string()),
+            album: "Kind of Blue".to_string(),
+            title: "So What".to_string(),
+            track: None,
+            disc: None,
+            year: None,
+        };
+        let override_ =
+            TrackMetadataOverride { artist: Some("Dario Moreno Quartet".to_string()), ..Default::default() };
+
+        let effective = effective_metadata(&metadata, &derived, Some(&override_));
+        assert_eq!(effective.artist.as_deref(), Some("Dario Moreno Quartet"));
+        assert_eq!(effective.album_artist.as_deref(), Some("Dario Moreno"));
+        assert_eq!(effective.album_artist_source, "tag");
+
+        apply_override_to_metadata_with_derived(&mut metadata, &override_, Some(&derived));
+        assert_eq!(metadata.artist, "Dario Moreno Quartet");
+        assert_eq!(metadata.album_artist.as_deref(), Some("Dario Moreno"));
+        assert_eq!(metadata.album_artists, vec!["Dario Moreno".to_string()]);
+        assert_eq!(metadata.album_artist_sort.as_deref(), Some("Moreno, Dario"));
         assert_eq!(metadata.mb_album_id.as_deref(), Some("mb-album-1"));
         assert_eq!(metadata.mb_release_group_id.as_deref(), Some("mb-rg-1"));
     }

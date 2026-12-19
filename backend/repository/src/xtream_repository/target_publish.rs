@@ -1134,6 +1134,7 @@ pub async fn xtream_write_playlist(
         None,
     )
     .await
+    .map(|_| ())
 }
 
 #[cfg(test)]
@@ -1153,8 +1154,13 @@ pub(crate) async fn xtream_write_playlist_with_injected_empty_replacement_failur
         None,
     )
     .await
+    .map(|_| ())
 }
 
+/// Writes the target clusters and reports whether any lineup
+/// database was committed. Clusters kept because they carry no
+/// items and no empty replacement was accepted write nothing and
+/// report `false` for that cluster.
 pub(crate) async fn xtream_write_playlist_with_mode(
     app_cfg: &Arc<AppConfig>,
     target: &ConfigTarget,
@@ -1162,7 +1168,7 @@ pub(crate) async fn xtream_write_playlist_with_mode(
     replace_empty_clusters: ClusterFlags,
     empty_replacement_mode: TargetEmptyReplacementMode,
     publication: Option<&OrdinaryPublication>,
-) -> Result<(), TuliproxError> {
+) -> Result<bool, TuliproxError> {
     let path = {
         let config = app_cfg.config.load();
         ensure_xtream_storage_path(&config, target.name.as_str()).await?
@@ -1170,13 +1176,14 @@ pub(crate) async fn xtream_write_playlist_with_mode(
     let _category_view = app_cfg.file_locks.write_lock(&super::xtream_category_view_lock_path(&path)).await;
     let TargetPlaylistRows { mut streams, categories } = TargetPlaylistRows::prepare(playlist, &path).await;
     let mut errors = persist_target_categories(app_cfg, &path, categories, replace_empty_clusters, publication).await?;
+    let mut lineup_written = false;
 
     // Process each cluster sequentially to avoid holding multiple fully
     // materialized Xtream collections in memory at the same time.
     for cluster in XTREAM_CLUSTER {
         let items = streams.take(cluster);
         if items.is_empty() && replace_empty_clusters.contains(cluster_flag(cluster)) {
-            if let Err(error) = replace_target_xtream_cluster_with_empty(
+            match replace_target_xtream_cluster_with_empty(
                 app_cfg,
                 &path,
                 cluster,
@@ -1185,7 +1192,8 @@ pub(crate) async fn xtream_write_playlist_with_mode(
             )
             .await
             {
-                errors.push(format!("Persisting empty {cluster} target cluster failed: {error}"));
+                Ok(()) => lineup_written = true,
+                Err(error) => errors.push(format!("Persisting empty {cluster} target cluster failed: {error}")),
             }
             continue;
         }
@@ -1193,7 +1201,7 @@ pub(crate) async fn xtream_write_playlist_with_mode(
             continue;
         }
         let data = items.into_iter().map(XtreamPlaylistItem::from).collect();
-        if let Err(err) = write_playlists_to_file(
+        match write_playlists_to_file(
             app_cfg,
             &path,
             true,
@@ -1204,7 +1212,8 @@ pub(crate) async fn xtream_write_playlist_with_mode(
         )
         .await
         {
-            errors.push(format!("Persisting collection failed:{err}"));
+            Ok(()) => lineup_written = true,
+            Err(err) => errors.push(format!("Persisting collection failed:{err}")),
         }
     }
 
@@ -1212,7 +1221,7 @@ pub(crate) async fn xtream_write_playlist_with_mode(
         return Err(TuliproxError::Config(errors.join("\n")));
     }
 
-    Ok(())
+    Ok(lineup_written)
 }
 
 /// Write ordinary category collections under the caller's category-view lock.

@@ -419,6 +419,90 @@ async fn hidden_overrides_apply_to_managed_before_and_after_items() {
     assert_eq!(visible_ids, vec!["21".to_string(), "23".to_string(), "30".to_string()]);
 }
 
+fn hidden_override_set(input: &ConfigInput, ids: &[&str]) -> TargetOverrideSet {
+    let mut input_lookup = HashMap::new();
+    for id in ids {
+        input_lookup.insert(
+            OverrideKey::new(OverrideItemKind::Live, *id),
+            Arc::new(ItemOverride { hidden: FieldDelta::Set(true), ..Default::default() }),
+        );
+    }
+    let mut input_map = HashMap::new();
+    input_map.insert(Arc::from("test-input"), OverrideLookup::new(input_lookup));
+    let aliases = InputAliasMap::from_inputs(&[Arc::new(input.clone())]);
+    TargetOverrideSet::new(input_map, HashMap::new(), aliases, Vec::new())
+}
+
+#[tokio::test]
+async fn hidden_all_counts_managed_items_when_source_is_empty() {
+    let input = ConfigInput { name: "test-input".intern(), ..ConfigInput::default() };
+    let source = MemoryPlaylistSource::new(vec![]).into_source();
+    let mut fetched = FetchedPlaylist { input: &input, source, epg: None, managed_epg: ManagedEpg::default() };
+    let mut duplicates = std::collections::HashSet::new();
+    let target = ConfigTarget::from(&ConfigTargetDto::default());
+    let pipe = get_processing_pipe(&target);
+    let set = hidden_override_set(&input, &["20"]);
+    let managed = ManagedStageItems {
+        before: vec![make_live_item("20", "test-input", "HiddenBefore", "ManagedBefore")],
+        after: vec![],
+        epg: Vec::new(),
+    };
+    let (mut processed, outcome) = execute_pipe_with_insertions(
+        &target,
+        &pipe,
+        &mut fetched,
+        &mut duplicates,
+        false,
+        None,
+        &NoPlugins,
+        Some(&set),
+        managed,
+        &crate::imdb::ImdbRatingRuntime::default(),
+    )
+    .await
+    .expect("execution with a hidden managed item must succeed");
+    assert!(outcome.hidden_all, "every carried item is hidden, managed included");
+    assert_eq!(outcome.hidden_removed, 1);
+    assert!(processed.source.take_groups().is_empty());
+}
+
+#[tokio::test]
+async fn hidden_all_counts_duplicate_uuid_items() {
+    let input = ConfigInput { name: "test-input".intern(), ..ConfigInput::default() };
+    let item1 = make_live_item("40", "test-input", "Alpha", "News");
+    let mut item2 = make_live_item("41", "test-input", "Beta", "News");
+    item2.header.uuid = item1.header.uuid;
+    let source = MemoryPlaylistSource::new(vec![PlaylistGroup {
+        id: 1,
+        title: "News".intern(),
+        channels: vec![item1, item2],
+        xtream_cluster: XtreamCluster::Live,
+    }])
+    .into_source();
+    let mut fetched = FetchedPlaylist { input: &input, source, epg: None, managed_epg: ManagedEpg::default() };
+    let mut duplicates = std::collections::HashSet::new();
+    let target = ConfigTarget::from(&ConfigTargetDto::default());
+    let pipe = get_processing_pipe(&target);
+    let set = hidden_override_set(&input, &["40", "41"]);
+    let (mut processed, outcome) = execute_pipe_with_insertions(
+        &target,
+        &pipe,
+        &mut fetched,
+        &mut duplicates,
+        false,
+        None,
+        &NoPlugins,
+        Some(&set),
+        ManagedStageItems::default(),
+        &crate::imdb::ImdbRatingRuntime::default(),
+    )
+    .await
+    .expect("execution with duplicate-uuid hidden items must succeed");
+    assert!(outcome.hidden_all, "both duplicate-uuid items are hidden");
+    assert_eq!(outcome.hidden_removed, 2);
+    assert!(processed.source.take_groups().is_empty());
+}
+
 #[tokio::test]
 async fn no_override_dir_no_allocation() {
     let temp = tempdir().expect("tempdir");
@@ -1838,4 +1922,170 @@ async fn benchmark_pipeline_100k_items() {
     assert_eq!(groups_locked.iter().map(|g| g.channels.len()).sum::<usize>(), 100_000);
 
     eprintln!("Benchmark 100k items: clean = {dur_clean:?}, locked (100 overrides) = {dur_locked:?}");
+}
+
+async fn write_input_hide(override_dir: &Path, input_name: &str, id: &str) {
+    let repo = tuliprox_repository::OverrideRepository::new(override_dir);
+    let in_path = repo.file_path(&OverrideScope::Input(input_name.to_string())).unwrap();
+    tokio::fs::create_dir_all(in_path.parent().unwrap()).await.unwrap();
+    tokio::fs::write(&in_path, format!("schema_version: 1\nlive:\n  {id}:\n    hidden: true\n")).await.unwrap();
+}
+
+struct PreparedSummary {
+    intentional_empty: bool,
+    hidden_empty_clusters: ClusterFlags,
+    playlist_nonempty: bool,
+}
+
+async fn prepare_and_finalize_items(
+    ctx: &PlaylistProcessingContext<shared::model::NoopSink>,
+    input: &Arc<ConfigInput>,
+    target: &ConfigTarget,
+    items: Vec<PlaylistItem>,
+) -> PreparedSummary {
+    let groups: Vec<PlaylistGroup> = {
+        let mut by_group: Vec<PlaylistGroup> = Vec::new();
+        for item in items {
+            if let Some(group) = by_group.iter_mut().find(|group| group.title == item.header.group) {
+                group.channels.push(item);
+            } else {
+                let title = item.header.group.clone();
+                by_group.push(PlaylistGroup {
+                    id: u32::try_from(by_group.len() + 1).unwrap_or(u32::MAX),
+                    title,
+                    channels: vec![item],
+                    xtream_cluster: XtreamCluster::Live,
+                });
+            }
+        }
+        by_group
+    };
+    let source = MemoryPlaylistSource::new(groups).into_source();
+    let fpl = FetchedPlaylist { input, source, epg: None, managed_epg: ManagedEpg::default() };
+    let mut playlists = vec![fpl];
+    let mut stats = HashMap::new();
+    let mut errors = Vec::new();
+    let analytics_info = Arc::new(collect_source_analytics_info(&mut playlists));
+    let input_overrides = Arc::new(InputOverrideSet::load(&ctx.config).await);
+    let prepared = prepare_playlist_for_target(
+        ctx,
+        &mut playlists,
+        target,
+        &mut stats,
+        &mut errors,
+        ClusterFlags::empty(),
+        false,
+        &HashMap::new(),
+        &analytics_info,
+        &input_overrides,
+    )
+    .await
+    .expect("prepare_playlist_for_target");
+    let summary = PreparedSummary {
+        intentional_empty: prepared.intentional_empty,
+        hidden_empty_clusters: prepared.hidden_empty_clusters,
+        playlist_nonempty: prepared.playlist.iter().any(|group| !group.channels.is_empty()),
+    };
+    let (result, final_errors, _) = finalize_prepared_target(Arc::new(ctx.clone()), prepared).await;
+    assert!(result.is_ok(), "finalization must succeed: {final_errors:?}");
+    summary
+}
+
+#[tokio::test]
+async fn hiding_only_filter_rejected_items_keeps_published_playlist() {
+    let temp = tempdir().expect("tempdir");
+    let storage_dir = temp.path().join("storage");
+    let config_dir = temp.path().join("config");
+    let override_dir = config_dir.join("overrides");
+    tokio::fs::create_dir_all(&storage_dir).await.unwrap();
+    tokio::fs::create_dir_all(&override_dir).await.unwrap();
+
+    let app_config = test_app_config(&storage_dir, &config_dir);
+    let ctx = test_processing_context(app_config, None);
+    let input = Arc::new(ConfigInput { name: "prov".intern(), ..ConfigInput::default() });
+    ctx.config.sources.store(Arc::new(tuliprox_core::model::SourcesConfig {
+        inputs: vec![Arc::clone(&input)],
+        ..Default::default()
+    }));
+
+    let mut target =
+        ConfigTarget::from(&ConfigTargetDto { name: "keep-target".to_string(), ..ConfigTargetDto::default() });
+    target.filter = get_filter(r#"group = "KeepGroup""#, None).expect("filter").into();
+    target.output = vec![tuliprox_core::model::TargetOutput::M3u(tuliprox_core::model::M3uTargetOutput::from(
+        &shared::model::M3uTargetOutputDto { filename: Some("output.m3u".into()), ..Default::default() },
+    ))];
+
+    // Seed a published playlist with one eligible item.
+    prepare_and_finalize_items(&ctx, &input, &target, vec![make_live_item("seed1", "prov", "SeedName", "KeepGroup")])
+        .await;
+    let m3u_path = storage_dir.join("output.m3u");
+    let published = std::fs::read_to_string(&m3u_path).expect("published m3u");
+    assert!(published.contains("SeedName"), "seed publish must contain the item: {published}");
+
+    // A refresh brings only items the target filter rejects. Hiding one of
+    // them must not authorize replacing the published playlist with empty.
+    write_input_hide(&override_dir, "prov", "drop1").await;
+    let prepared = prepare_and_finalize_items(
+        &ctx,
+        &input,
+        &target,
+        vec![
+            make_live_item("drop1", "prov", "DropHidden", "OtherGroup"),
+            make_live_item("drop2", "prov", "DropOther", "OtherGroup"),
+        ],
+    )
+    .await;
+    assert!(!prepared.intentional_empty, "hiding a filter-rejected item must not authorize an empty publish");
+    assert_eq!(prepared.hidden_empty_clusters, ClusterFlags::empty());
+    let retained = std::fs::read_to_string(&m3u_path).expect("retained m3u");
+    assert!(retained.contains("SeedName"), "published playlist must be retained: {retained}");
+}
+
+#[tokio::test]
+async fn hiding_last_output_filtered_item_publishes_empty_filtered_output() {
+    let temp = tempdir().expect("tempdir");
+    let storage_dir = temp.path().join("storage");
+    let config_dir = temp.path().join("config");
+    let override_dir = config_dir.join("overrides");
+    tokio::fs::create_dir_all(&storage_dir).await.unwrap();
+    tokio::fs::create_dir_all(&override_dir).await.unwrap();
+
+    let app_config = test_app_config(&storage_dir, &config_dir);
+    let ctx = test_processing_context(app_config, None);
+    let input = Arc::new(ConfigInput { name: "prov".intern(), ..ConfigInput::default() });
+    ctx.config.sources.store(Arc::new(tuliprox_core::model::SourcesConfig {
+        inputs: vec![Arc::clone(&input)],
+        ..Default::default()
+    }));
+
+    let mut target =
+        ConfigTarget::from(&ConfigTargetDto { name: "filtered-target".to_string(), ..ConfigTargetDto::default() });
+    target.output = vec![tuliprox_core::model::TargetOutput::M3u(tuliprox_core::model::M3uTargetOutput {
+        filename: Some("output.m3u".into()),
+        include_type_in_url: false,
+        mask_redirect_url: false,
+        filter: Some(get_filter(r#"group = "OnlyMine""#, None).expect("output filter")),
+    })];
+
+    let make_items = || {
+        vec![
+            make_live_item("a1", "prov", "AlphaName", "OnlyMine"),
+            make_live_item("b1", "prov", "BetaName", "OtherGroup"),
+        ]
+    };
+
+    prepare_and_finalize_items(&ctx, &input, &target, make_items()).await;
+    let m3u_path = storage_dir.join("output.m3u");
+    let published = std::fs::read_to_string(&m3u_path).expect("published m3u");
+    assert!(published.contains("AlphaName"), "seed must contain the filtered item: {published}");
+    assert!(!published.contains("BetaName"), "seed must not contain the unfiltered sibling: {published}");
+
+    // Hide the only item the M3U output filter admits. The sibling survives
+    // in the target, so only the filtered output becomes empty.
+    write_input_hide(&override_dir, "prov", "a1").await;
+    let prepared = prepare_and_finalize_items(&ctx, &input, &target, make_items()).await;
+    assert!(prepared.playlist_nonempty, "the sibling item survives in the target");
+    let emptied = std::fs::read_to_string(&m3u_path).expect("emptied m3u");
+    assert!(!emptied.contains("AlphaName"), "hiding the last admitted item must empty the export: {emptied}");
+    assert!(!emptied.contains("BetaName"), "filtered sibling must stay out of the export: {emptied}");
 }

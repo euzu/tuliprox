@@ -214,6 +214,11 @@ pub fn encoder_args(settings: &AudioSettings) -> Vec<OsString> {
 struct Session {
     core: SessionCore,
     encoder_done: AtomicBool,
+    /// The reader saw the encoder end on its own (EOF or read
+    /// error), as opposed to a stop signal ending the loop. The
+    /// fan-out must close for this session even when cleanup races
+    /// the reader and signals stop first.
+    encoder_died: AtomicBool,
     transitions: SharedVec<(u64, String)>,
     /// Item the feeder is currently feeding. The supervisor reads
     /// the live position from it when an idle stop pauses the
@@ -251,6 +256,7 @@ impl Session {
         Self {
             core: SessionCore::new(),
             encoder_done: AtomicBool::new(false),
+            encoder_died: AtomicBool::new(false),
             transitions: shared_vec(),
             current_item: std::sync::Mutex::new(None),
             item_history: std::sync::Mutex::new(Vec::new()),
@@ -274,6 +280,10 @@ impl Session {
     }
 
     fn encoder_finished(&self) -> bool { self.encoder_done.load(Ordering::SeqCst) }
+
+    fn mark_encoder_died(&self) { self.encoder_died.store(true, Ordering::SeqCst); }
+
+    fn encoder_died(&self) -> bool { self.encoder_died.load(Ordering::SeqCst) }
 
     async fn wait_halt(&self) { self.core.wait_done().await; }
 
@@ -376,7 +386,10 @@ struct SeqItem {
 /// Called from the feeder task at the start of every scheduled item
 /// with the item candidate id and its start offset. The hook must
 /// not block the feeder; hosts spawn their boundary handling.
-type TransitionHook = Arc<dyn Fn(String, u64, Option<u64>) + Send + Sync>;
+/// `(session_id, candidate_id, offset_ms, start_utc_ms)`. The
+/// session id tags the callback with the emitting session so the
+/// host can reject callbacks from a replaced runtime.
+type TransitionHook = Arc<dyn Fn(u64, String, u64, Option<u64>) + Send + Sync>;
 
 /// Called from the reader task when the encoder exits without a stop
 /// signal, with the id of the session that ended. Hosts report the
@@ -447,6 +460,25 @@ fn feeder_start_index(
 
 /// Fetches the next scheduled track for the feeder from the shared playout,
 /// extending the horizon dynamically past the initial 48h window.
+/// The requested track at its paused offset, for a paused
+/// occurrence that schedule pruning already dropped.
+fn pruned_occurrence_item(
+    source: &dyn TrackSource,
+    candidate_id: &str,
+    offset_ms: u64,
+    wanted_start: u64,
+) -> Option<SeqItem> {
+    let info = source.track(candidate_id)?;
+    Some(SeqItem {
+        candidate_id: candidate_id.to_string(),
+        title: info.title,
+        path: Some(info.path),
+        duration_ms: info.duration_ms,
+        offset_ms,
+        start_utc_ms: Some(wanted_start),
+    })
+}
+
 fn next_feeder_item(
     playout: &Mutex<Playout>,
     source: &dyn TrackSource,
@@ -458,14 +490,38 @@ fn next_feeder_item(
         match std::mem::replace(cursor, FeederCursor::Exhausted) {
             FeederCursor::Start { candidate_id, offset_ms, start_utc_ms } => {
                 let now_ms = epoch_ms_now();
-                let found = {
+                let (found, exact_found) = {
                     let guard = playout.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                     let items = guard.items();
-                    feeder_start_index(items, &candidate_id, offset_ms, start_utc_ms, now_ms, lead_ms).map(|index| {
-                        let item = &items[index];
-                        (item.candidate_id.clone(), item.duration_ms, item.end_utc_ms(), Some(item.start_utc_ms))
-                    })
+                    let exact_found = start_utc_ms.is_some_and(|wanted| {
+                        items.iter().any(|item| item.candidate_id == candidate_id && item.start_utc_ms == wanted)
+                    });
+                    (
+                        feeder_start_index(items, &candidate_id, offset_ms, start_utc_ms, now_ms, lead_ms).map(
+                            |index| {
+                                let item = &items[index];
+                                (
+                                    item.candidate_id.clone(),
+                                    item.duration_ms,
+                                    item.end_utc_ms(),
+                                    Some(item.start_utc_ms),
+                                )
+                            },
+                        ),
+                        exact_found,
+                    )
                 };
+                // The exact paused occurrence is gone (pruned during
+                // the pause). Resume the requested track at its
+                // offset and continue at its original end, instead
+                // of taking a later occurrence of the same track and
+                // whatever followed that one.
+                if let (Some(wanted_start), false) = (start_utc_ms, exact_found) {
+                    if let Some(item) = pruned_occurrence_item(source, &candidate_id, offset_ms, wanted_start) {
+                        *cursor = FeederCursor::AtUtcMs(wanted_start.saturating_add(item.duration_ms));
+                        return Some(item);
+                    }
+                }
                 if let Some((id, duration_ms, end_utc_ms, item_start_utc_ms)) = found {
                     *cursor = FeederCursor::AtUtcMs(end_utc_ms);
                     return Some(seq_item(source, id, duration_ms, offset_ms, item_start_utc_ms));
@@ -669,6 +725,7 @@ async fn run_feeder(
     start_utc_ms: Option<u64>,
     settings: AudioSettings,
     session: Arc<Session>,
+    session_id: u64,
     transition_hook: Option<TransitionHook>,
 ) {
     let pacer = Pacer::new(Instant::now(), settings.lead, SAMPLE_RATE);
@@ -694,7 +751,7 @@ async fn run_feeder(
                 item.start_utc_ms,
             );
             if let Some(hook) = &transition_hook {
-                hook(item.candidate_id.clone(), item.offset_ms, item.start_utc_ms);
+                hook(session_id, item.candidate_id.clone(), item.offset_ms, item.start_utc_ms);
             }
             let offset_samples = item.offset_ms.saturating_mul(u64::from(SAMPLE_RATE) / 1000);
             let target = item.duration_ms.saturating_mul(u64::from(SAMPLE_RATE) / 1000).saturating_sub(offset_samples);
@@ -815,10 +872,11 @@ async fn run_reader(
     failure_hook: Option<FailureHook>,
 ) {
     let Some(mut stdout) = spawned.stdout.take() else {
+        session.mark_encoder_died();
+        fanout.close();
         session.mark_encoder_done();
         reap("encoder", spawned).await;
         if !session.stop_requested() {
-            fanout.close();
             if let Some(hook) = &failure_hook {
                 hook(session_id);
             }
@@ -829,6 +887,7 @@ async fn run_reader(
     let mut chunk = vec![0u8; READ_BUF];
     let mut samples_seen: u64 = 0;
     let mut last_tag: Option<String> = None;
+    let mut unexpected_eof = false;
     loop {
         if session.stop_requested() {
             break;
@@ -840,7 +899,10 @@ async fn run_reader(
         };
         let Some(read) = read else { break };
         match read {
-            Ok(0) | Err(_) => break,
+            Ok(0) | Err(_) => {
+                unexpected_eof = true;
+                break;
+            }
             Ok(count) => {
                 buffer.extend_from_slice(&chunk[..count]);
                 while let Some((frame, samples)) = pop_frame(&mut buffer, kind) {
@@ -856,10 +918,16 @@ async fn run_reader(
             }
         }
     }
+    if unexpected_eof {
+        // Close now, before publishing the dead state: cleanup that
+        // stops this session during the reap below must not keep
+        // the ring open with no writer left.
+        session.mark_encoder_died();
+        fanout.close();
+    }
     session.mark_encoder_done();
     reap("encoder", spawned).await;
-    if !session.stop_requested() {
-        fanout.close();
+    if unexpected_eof && !session.stop_requested() {
         if let Some(hook) = &failure_hook {
             hook(session_id);
         }
@@ -905,6 +973,13 @@ impl AudioHandle {
     pub async fn shutdown(mut self) {
         self.session.signal_stop();
         self.join_tasks().await;
+        // A reader aborted during its reap never ran its close; a
+        // session whose encoder died still closes its ring here.
+        // Intentional stops never set the flag, so a same-format
+        // handoff keeps the shared ring open.
+        if self.session.encoder_died() {
+            self.fanout.close();
+        }
     }
 
     async fn join_tasks(&mut self) {
@@ -1087,6 +1162,7 @@ impl Pipeline for AudioPipeline {
             start_utc_ms,
             feeder_settings,
             feeder_session,
+            session_id,
             transition_hook,
         ));
         Ok(AudioHandle {
@@ -1330,6 +1406,48 @@ mod tests {
         let second = next_feeder_item(&playout, &source, &resolver, &mut cursor, 2_000).unwrap();
         assert_eq!(second.candidate_id, "a");
         assert!(second.offset_ms >= 3_250);
+    }
+
+    #[test]
+    fn feeder_start_with_pruned_occurrence_resumes_at_its_original_end() {
+        use crate::playout::{PlayoutData, PlayoutItem};
+        let now = epoch_ms_now();
+        // The paused occurrence A started at old_start and was followed
+        // by B. Pruning dropped A itself (and a later A occurrence is
+        // the only A left), but B is still in the schedule.
+        let old_start = now - 120_000;
+        let data = PlayoutData {
+            anchor_utc_ms: old_start,
+            horizon_ms: 600_000,
+            items: vec![
+                PlayoutItem { candidate_id: "b".to_string(), start_utc_ms: old_start + 10_000, duration_ms: 10_000 },
+                PlayoutItem { candidate_id: "a".to_string(), start_utc_ms: now + 30_000, duration_ms: 10_000 },
+                PlayoutItem { candidate_id: "c".to_string(), start_utc_ms: now + 40_000, duration_ms: 10_000 },
+            ],
+            enumerator: crate::enumerator::EnumeratorState::Chronological { position: 0 },
+        };
+        let collection = vec![
+            PlayoutCandidate::new("a", 10_000, "A"),
+            PlayoutCandidate::new("b", 10_000, "B"),
+            PlayoutCandidate::new("c", 10_000, "C"),
+        ];
+        let playout = Mutex::new(Playout::from_data(data, &collection));
+        let source = StaticTrackSource::new(vec![
+            ("a".to_string(), TrackInfo::new("/a.wav", "A", 10_000)),
+            ("b".to_string(), TrackInfo::new("/b.wav", "B", 10_000)),
+            ("c".to_string(), TrackInfo::new("/c.wav", "C", 10_000)),
+        ]);
+        let resolver = StaticResolver::new(collection);
+        let mut cursor =
+            FeederCursor::Start { candidate_id: "a".to_string(), offset_ms: 4_000, start_utc_ms: Some(old_start) };
+        let first = next_feeder_item(&playout, &source, &resolver, &mut cursor, 0).unwrap();
+        assert_eq!((first.candidate_id.as_str(), first.offset_ms, first.start_utc_ms), ("a", 4_000, Some(old_start)));
+        let second = next_feeder_item(&playout, &source, &resolver, &mut cursor, 0).unwrap();
+        assert_eq!(
+            (second.candidate_id.as_str(), second.start_utc_ms),
+            ("b", Some(old_start + 10_000)),
+            "resume must continue with the item that followed the paused occurrence, not a later one"
+        );
     }
 
     #[tokio::test]
@@ -1651,7 +1769,7 @@ mod tests {
         let pipeline = AudioPipeline::new(test_settings(), source, resolver, playout, None);
         let events = Arc::new(std::sync::Mutex::new(Vec::<(String, u64)>::new()));
         let recorded = Arc::clone(&events);
-        pipeline.set_transition_hook(Arc::new(move |candidate_id, offset_ms, _start_utc_ms| {
+        pipeline.set_transition_hook(Arc::new(move |_session_id, candidate_id, offset_ms, _start_utc_ms| {
             recorded.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push((candidate_id, offset_ms));
         }));
         let handle = pipeline.start(&first_id, 0, None).await.unwrap();
@@ -1675,9 +1793,29 @@ mod tests {
         );
     }
 
+    /// An encoder stand-in that stays alive until the gate file
+    /// named by `TULIPROX_TEST_ENCODER_GATE` appears, then exits.
+    /// Tests release the gate only after subscription installed the
+    /// session, so the exit cannot race the install check.
+    #[cfg(unix)]
+    fn gated_encoder_script(dir: &Path) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let script = dir.join("gated-encoder.sh");
+        std::fs::write(
+            &script,
+            "#!/bin/sh\nwhile [ ! -e \"$TULIPROX_TEST_ENCODER_GATE\" ]; do sleep 0.02; done\nexit 0\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        script
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn dead_encoder_exits_and_stops_immediately() {
+        let directory = tempfile::tempdir().unwrap();
+        let gate = directory.path().join("encoder-gate");
+        std::env::set_var("TULIPROX_TEST_ENCODER_GATE", &gate);
         let resolver = StaticResolver::new(vec![PlayoutCandidate::new("a", 2_000, "A")]);
         let playout =
             Arc::new(Mutex::new(Playout::build_with_horizon(&resolver, AnyEnumerator::chronological(), 0, 2_000)));
@@ -1685,7 +1823,7 @@ mod tests {
         let source: Arc<dyn TrackSource> =
             Arc::new(StaticTrackSource::new(vec![("a".to_string(), TrackInfo::new("/nonexistent/a.wav", "A", 2_000))]));
         let settings = AudioSettings {
-            ffmpeg_path: PathBuf::from("true"),
+            ffmpeg_path: gated_encoder_script(directory.path()),
             stall_timeout: Duration::from_secs(30),
             stop_timeout: Duration::from_secs(5),
             ..AudioSettings::default()
@@ -1710,6 +1848,8 @@ mod tests {
         supervisor.subscribe("a", 0).await.unwrap();
         assert!(supervisor.is_running().await);
 
+        // Release the encoder only after the session is installed.
+        std::fs::write(&gate, b"").unwrap();
         let started = StdInstant::now();
         while started.elapsed() < Duration::from_secs(2) {
             if !supervisor.is_running().await {
@@ -1724,12 +1864,15 @@ mod tests {
 
         // After backoff expires, a new subscribe reopens with a fresh fanout.
         tokio::time::sleep(Duration::from_millis(30)).await;
+        std::fs::remove_file(&gate).unwrap();
         supervisor.subscribe("a", 0).await.unwrap();
+        assert!(supervisor.is_running().await, "second session is installed and running");
         let mut next_reader = pipeline.fanout().subscribe_live();
         assert!(
-            !pipeline.fanout().is_closed()
-                || tokio::time::timeout(Duration::from_secs(2), next_reader.recv()).await.is_ok()
+            tokio::time::timeout(Duration::from_millis(100), next_reader.recv()).await.is_err(),
+            "the reopened fanout stays open while the encoder runs"
         );
+        std::fs::write(&gate, b"").unwrap();
         supervisor.stop().await;
     }
 
@@ -1842,7 +1985,7 @@ mod tests {
         let pipeline = AudioPipeline::new(test_settings(), source, resolver, playout, None);
         let events = Arc::new(std::sync::Mutex::new(Vec::<(String, u64)>::new()));
         let recorded = Arc::clone(&events);
-        pipeline.set_transition_hook(Arc::new(move |candidate_id, offset_ms, _start_utc_ms| {
+        pipeline.set_transition_hook(Arc::new(move |_session_id, candidate_id, offset_ms, _start_utc_ms| {
             recorded.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push((candidate_id, offset_ms));
         }));
         let handle = pipeline.start(&first_id, 0, None).await.unwrap();
@@ -2052,6 +2195,7 @@ mod tests {
             None,
             settings,
             Arc::clone(&session),
+            0,
             None,
         ));
         for _ in 0..80 {

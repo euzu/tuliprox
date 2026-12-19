@@ -553,14 +553,20 @@ pub(crate) struct PreparedTarget {
     pub(crate) processing: PipelineStats,
     pub(crate) accepted_empty_clusters: ClusterFlags,
     /// Clusters emptied by hidden overrides: no item of the cluster
-    /// survived, but a hide removed items of it, so an empty cluster
-    /// may replace the published one.
+    /// survived, but a hide removed an item of it that would
+    /// otherwise have passed the filters, so an empty cluster may
+    /// replace the published one.
     pub(crate) hidden_empty_clusters: ClusterFlags,
     /// True when the candidate is empty because hidden overrides
-    /// removed items and no input contributed anything else, so the
-    /// empty result replaces the published playlist instead of
-    /// keeping the previous one.
+    /// removed items that would otherwise have passed the filters
+    /// and no input contributed anything else, so the empty result
+    /// replaces the published playlist instead of keeping the
+    /// previous one.
     pub(crate) intentional_empty: bool,
+    /// Hidden items that would otherwise have passed the filters,
+    /// kept so finalization can tell which filtered outputs a hide
+    /// emptied.
+    pub(crate) hidden_eligible_items: Vec<PlaylistItem>,
     pub(crate) analytics_input: TargetAnalyticsInput,
     pub(crate) overrides: Arc<TargetOverrideSet>,
 }
@@ -627,7 +633,6 @@ pub(crate) async fn prepare_playlist_for_target<
     let previous_error_count = errors.len();
     let mut has_empty_library = false;
     let mut all_inputs_empty = !playlists.is_empty();
-    let mut any_hidden_removed = false;
     let mut hidden_clusters_seen = ClusterFlags::empty();
     let mut all_inputs_post_empty = !playlists.is_empty();
     let mut only_library_inputs = true;
@@ -690,7 +695,6 @@ pub(crate) async fn prepare_playlist_for_target<
         .await
         .map_err(|err| vec![err])?;
         debug!("Target '{}' input '{}' pipeline outcome: {input_outcome:?}", target.name, provider_fpl.input.name);
-        any_hidden_removed |= input_outcome.hidden_removed > 0;
         hidden_clusters_seen.insert(input_outcome.hidden_empty_clusters);
         all_inputs_post_empty &= processed_fpl.source.is_empty();
         aggregate_outcome.merge(input_outcome);
@@ -817,7 +821,8 @@ pub(crate) async fn prepare_playlist_for_target<
         processing: aggregate_outcome.to_stats(),
         accepted_empty_clusters,
         hidden_empty_clusters,
-        intentional_empty: any_hidden_removed && all_inputs_post_empty,
+        intentional_empty: aggregate_outcome.hidden_eligible_removed > 0 && all_inputs_post_empty,
+        hidden_eligible_items: aggregate_outcome.hidden_eligible_items,
         analytics_input,
         overrides: target_overrides,
     })
@@ -1411,6 +1416,7 @@ async fn finalize_target_views<E: EventSink + Clone + 'static, M: MetadataUpdate
     let target = &prepared.target;
     let mut new_playlist = prepared.playlist;
     let mut new_epg = prepared.epg;
+    let hidden_eligible_items = prepared.hidden_eligible_items;
     let mut errors = Vec::new();
     let broadcast_step = create_broadcast_callback(&ctx.events, &ctx.run_id, ctx.execution_order);
     let mut step = StepMeasure::new(&target.name, broadcast_step);
@@ -1596,12 +1602,35 @@ async fn finalize_target_views<E: EventSink + Clone + 'static, M: MetadataUpdate
                 target_dir.to_path_buf(),
             ))
         };
+    // A filtered output whose only admitted items were hidden away
+    // publishes empty even though the target itself is not empty:
+    // the hide, not a broken refresh, emptied exactly this output.
+    let hidden_emptied_outputs: Vec<bool> = target
+        .output
+        .iter()
+        .map(|output| {
+            let Some(filter) = output.filter() else { return false };
+            let source: &[PlaylistGroup] = if matches!(output, tuliprox_core::model::TargetOutput::Xtream(_)) {
+                finalized_xtream.as_deref().unwrap_or(&finalized_base)
+            } else {
+                &finalized_base
+            };
+            let filtered_has_items = tuliprox_core::model::apply_filter_to_playlist(source, filter)
+                .iter()
+                .any(|group| !group.channels.is_empty());
+            if filtered_has_items {
+                return false;
+            }
+            hidden_eligible_items.iter().any(|item| filter.filter(&ValueProvider { pli: item, match_as_ascii: false }))
+        })
+        .collect();
     let options = TargetPlaylistPersistOptions {
         accepted_empty_clusters: prepared.accepted_empty_clusters | prepared.hidden_empty_clusters,
         replace_target_contents: ctx.replace_target_contents,
         replacement_deadline: ctx.publication_deadline.clone().filter(|_| ctx.replace_target_contents),
         library_empty,
         intentional_empty: prepared.intentional_empty,
+        hidden_emptied_outputs,
         publication_plan: views.publication_plan,
         // The music catalog publishes inside the protected publication
         // below, never after it: cancellation cannot publish the

@@ -548,11 +548,13 @@ async fn create_shared_data(
 
     // TV segment directories of a previous run never survive a
     // restart; channels register before anyone can watch.
-    let boot_storage_dir = app_config.config.load().storage_dir.clone();
-    if let Err(err) = tuliprox_channels::clean_tv_channel_dirs(std::path::Path::new(&boot_storage_dir)).await {
-        warn!("TV channel dir cleanup on boot failed: {err}");
+    if tuliprox_core::model::TV_CHANNELS_ENABLED {
+        let boot_storage_dir = app_config.config.load().storage_dir.clone();
+        if let Err(err) = tuliprox_channels::clean_tv_channel_dirs(std::path::Path::new(&boot_storage_dir)).await {
+            warn!("TV channel dir cleanup on boot failed: {err}");
+        }
+        app_state.tv.sync(&app_state).await;
     }
-    app_state.tv.sync(&app_state).await;
 
     Ok((app_state, lanes.system_binding))
 }
@@ -771,7 +773,9 @@ pub async fn start_server(app_config: Arc<AppConfig>, targets: Arc<ProcessTarget
     let (app_shared_data, job_lanes) = create_shared_data(&app_config, &targets).await?;
     let app_state = Arc::new(app_shared_data);
     app_state.radio.bind_app_state(&app_state).await;
-    app_state.tv.bind_app_state(&app_state).await;
+    if tuliprox_core::model::TV_CHANNELS_ENABLED {
+        app_state.tv.bind_app_state(&app_state).await;
+    }
     // Jobs restored from disk wait for this and for the listener below before they run.
     job_lanes.bind(&app_state);
 

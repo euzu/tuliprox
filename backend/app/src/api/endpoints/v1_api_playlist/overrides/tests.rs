@@ -1881,3 +1881,45 @@ async fn hidden_item_stays_in_target_listing_after_processing() {
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["total_matched"], 1, "{body}");
 }
+
+#[tokio::test]
+async fn unreadable_override_file_answers_500_not_conflict() {
+    let fixture = fixture();
+    // Replace the override file with a directory: the revision read
+    // fails instead of reporting a revision.
+    let file = fixture.input_file(CONFIG_INPUT);
+    let _ = std::fs::remove_file(&file);
+    std::fs::create_dir_all(&file).expect("override path as directory");
+
+    let body = save_body(
+        "input",
+        CONFIG_INPUT,
+        "stale-revision",
+        json!([patch(None, "live", "p1", json!({ "name": set("Renamed") }))]),
+    );
+    let (status, body) = fixture.post("/playlist/overrides", body).await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "a failed revision read is not a conflict: {body}");
+}
+
+#[test]
+fn omitted_smart_match_block_defaults_to_disabled_like_processing() {
+    let config = super::default_smart_match();
+    assert!(!config.enabled, "processing leaves smart match disabled when the block is omitted");
+}
+
+#[tokio::test]
+async fn provenance_processed_row_comes_from_the_requested_input() {
+    let fixture = fixture();
+    // Both inputs publish Live ID 42 into the target. The first
+    // stored record belongs to another input than the requested one.
+    let mut from_a = m3u_record_of(CONFIG_INPUT, "42", "A Processed", "Group", PlaylistItemType::Live);
+    from_a.virtual_id = VirtualId::new(1);
+    let mut from_b = m3u_record_of(OTHER_INPUT, "42", "B Processed", "Group", PlaylistItemType::Live);
+    from_b.virtual_id = VirtualId::new(2);
+    fixture.write_target_playlist(M3U_TARGET, vec![from_a, from_b]);
+
+    let (status, body) =
+        fixture.get(&format!("/playlist/overrides/item?target_id=1&input={OTHER_INPUT}&kind=live&id=42")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["processed"]["name"], "B Processed", "the processed layer is the requested input's record: {body}");
+}

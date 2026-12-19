@@ -430,6 +430,17 @@ impl TargetReplacement {
             let stage = stage_plugins.ok_or_else(|| Self::error(&target.name, "plugin output renderer unavailable"))?;
             self.files.extend(stage(base, target_path).await?.into_iter().map(|output| output.file));
         }
+        // The lineup marker commits with the replacement files, so a
+        // rollback publishes neither and an empty committed lineup
+        // still records the publication.
+        let has_lineup_db = target.has_output(TargetType::Xtream)
+            || target.has_output(TargetType::M3u)
+            || (target.has_output(TargetType::Subsonic)
+                && !target.has_output(TargetType::M3u)
+                && !target.has_output(TargetType::Xtream));
+        if has_lineup_db {
+            self.stage_lineup_marker(target_path)?;
+        }
         Ok(staged)
     }
 
@@ -538,6 +549,30 @@ impl TargetReplacement {
         .map_err(|err| error(&err))?
         .map_err(|err| error(&err))
     }
+    /// Stages the radio lineup marker as an empty replaced file, so
+    /// it publishes only when the lineup commits.
+    pub(super) fn stage_lineup_marker(&mut self, target_path: &Path) -> Result<(), TuliproxError> {
+        use std::io::Write;
+
+        let published = crate::radio_lineup_marker_path(target_path);
+        let staged = TargetFileReplacement::staged_file(&published, self.token);
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o644);
+        }
+        options.open(staged.staging_path()).and_then(|mut file| file.write_all(&[])).map_err(|err| {
+            TuliproxError::RepositoryStorage(format!(
+                "Failed to stage radio lineup marker {}: {err}",
+                published.display()
+            ))
+        })?;
+        self.files.push(staged);
+        Ok(())
+    }
+
     /// Stages the music catalog as one of the replaced files, so it
     /// publishes in the same transaction as the outputs. A staging
     /// failure leaves the published catalog untouched.

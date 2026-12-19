@@ -174,7 +174,6 @@ That remains a future feature.
 | ↳ `series_category`          | String   | `Local TV Shows`                                                                     | The category name assigned to TV shows in M3U/Xtream outputs.                                                                              |
 | ↳ `music_category`           | String   | `Music`                                                                              | Fallback group for music tracks without an album artist in generated outputs.                                                              |
 | `max_radio_transcodes`       | Int      | `4`                                                                                  | Maximum concurrent radio station encoders. See [Radio Stations](./radio.md).                                                               |
-| `max_channel_transcodes`     | Int      | `2`                                                                                  | Maximum concurrent TV channel encoders. See [TV Channels](./tv-channels.md).                                                               |
 
 *Note: For TMDB enrichments to work, `metadata_update.tmdb.enabled: true` must be set!*
 

@@ -83,8 +83,10 @@ pub async fn update_app_state_config_with_sources(
     apply_job_settings(app_state);
     app_state.radio.sync(app_state).await;
     app_state.radio.bind_app_state(app_state).await;
-    app_state.tv.sync(app_state).await;
-    app_state.tv.bind_app_state(app_state).await;
+    if tuliprox_core::model::TV_CHANNELS_ENABLED {
+        app_state.tv.sync(app_state).await;
+        app_state.tv.bind_app_state(app_state).await;
+    }
     restart_services(app_state, &updates);
     if updates.flags.contains(UpdateChangesFlags::MusicIndex) {
         app_state.spawn_music_index_rebuild();
@@ -143,8 +145,10 @@ pub async fn update_app_state_sources_with_proxy_reload(
     update_target_caches(app_state, updates.targets.as_ref()).await;
     app_state.radio.sync(app_state).await;
     app_state.radio.bind_app_state(app_state).await;
-    app_state.tv.sync(app_state).await;
-    app_state.tv.bind_app_state(app_state).await;
+    if tuliprox_core::model::TV_CHANNELS_ENABLED {
+        app_state.tv.sync(app_state).await;
+        app_state.tv.bind_app_state(app_state).await;
+    }
     restart_services(app_state, &updates);
     if updates.flags.contains(UpdateChangesFlags::MusicIndex) {
         app_state.spawn_music_index_rebuild();

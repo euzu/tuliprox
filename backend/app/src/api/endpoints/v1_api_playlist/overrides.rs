@@ -558,11 +558,15 @@ async fn scan_input_orphan_inventory(
     Ok(Some(OrphanInventory { keys, scanned }))
 }
 
-/// The record of a target that carries `kind`/`id`, if the target stores a playlist at all.
+/// The record of a target that carries `kind`/`id` for the
+/// resolved parent input, if the target stores a playlist at all.
+/// Two inputs can publish the same key; only the requested
+/// parent's record is the processed layer of that input.
 async fn scan_target_item(
     app_state: &Arc<AppState>,
     target: &ConfigTarget,
     aliases: &InputAliasMap,
+    parent: &str,
     kind: OverrideItemKind,
     id: &str,
 ) -> Result<Option<ItemFieldsDto>, OverrideApiError> {
@@ -575,6 +579,9 @@ async fn scan_target_item(
         };
         while let Some(entry) = records.next().await {
             let item = entry.map_err(|err| read_failure("target", &target.name, &err))?;
+            if parent_input_name(aliases, &item.input_name) != parent {
+                continue;
+            }
             if let Some(found) = xtream_inventory_item(&item, aliases) {
                 if found.key == key {
                     return Ok(Some(found.fields));
@@ -587,6 +594,9 @@ async fn scan_target_item(
         };
         while let Some(entry) = records.next().await {
             let item = entry.map_err(|err| read_failure("target", &target.name, &err))?;
+            if parent_input_name(aliases, &item.input_name) != parent {
+                continue;
+            }
             if let Some(found) = m3u_inventory_item(&item, aliases) {
                 if found.key == key {
                     return Ok(Some(found.fields));
@@ -792,6 +802,18 @@ async fn current_revision(app_state: &Arc<AppState>, scope: &OverrideScope) -> S
             OverrideRevision::empty().to_string()
         }
     }
+}
+
+/// Revision read for the save precheck: a failed read is an
+/// internal error, not a conflict. Only a successful read may
+/// compare unequal against the client base revision.
+async fn current_revision_checked(
+    app_state: &Arc<AppState>,
+    scope: &OverrideScope,
+) -> Result<String, OverrideApiError> {
+    app_state.override_repository().load(scope).await.map(|loaded| loaded.revision.to_string()).map_err(|err| {
+        OverrideApiError::internal(format!("Failed to read the override file '{}': {err}", scope.name()))
+    })
 }
 
 async fn write_error(app_state: &Arc<AppState>, scope: &OverrideScope, err: OverrideWriteError) -> OverrideApiError {
@@ -1127,7 +1149,7 @@ async fn save_overrides(
     // same intervening edit as a 422 mismatch. The repository
     // apply below rechecks the revision atomically at write time.
     let base = OverrideRevision(request.base_revision.clone());
-    let current = current_revision(app_state, &scope).await;
+    let current = current_revision_checked(app_state, &scope).await?;
     if current != base.to_string() {
         return Err(OverrideApiError::Conflict {
             current_revision: current,
@@ -1258,7 +1280,7 @@ async fn item_provenance(
         if let OverrideParseResult::Valid { file, .. } = &target_file.parsed {
             target_override = stored_item(file, Some(&parent), kind, &id).map(fields_of);
         }
-        processed = scan_target_item(app_state, target, &aliases, kind, &id).await?;
+        processed = scan_target_item(app_state, target, &aliases, &parent, kind, &id).await?;
         loaded_target = Some((target.name.clone(), target_file.revision));
     }
 
@@ -1847,14 +1869,14 @@ async fn target_guide_channels(
     Ok((channels, truncated))
 }
 
+/// The effective default processing uses when an input omits the
+/// smart-match block: matching stays disabled.
 fn default_smart_match() -> tuliprox_core::model::EpgSmartMatchConfig {
-    let mut dto = shared::model::EpgSmartMatchConfigDto { enabled: true, fuzzy_matching: true, ..Default::default() };
-    let _ = dto.prepare();
-    tuliprox_core::model::EpgSmartMatchConfig::from(dto)
+    tuliprox_core::model::EpgSmartMatchConfig::from(shared::model::EpgSmartMatchConfigDto::default())
 }
 
 /// The smart-match configuration of one parent input (aliases
-/// resolve to their parent), else an enabled default. Each
+/// resolve to their parent), else the processing default. Each
 /// requested item is matched under its own input's configuration,
 /// as processing would match it.
 fn smart_match_for_input(

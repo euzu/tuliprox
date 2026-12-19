@@ -7,8 +7,7 @@ Tuliprox can ingest:
 - M3U / M3U8 playlists
 - Xtream inputs
 - local library content
-- music library tracks (`music_library`), internet radio stations (`music_radio`), and 24/7 TV channels
-  (`tv_channel`)
+- music library tracks (`music_library`) and internet radio stations (`music_radio`)
 
 ## Output side
 
@@ -48,8 +47,7 @@ That makes it usable both for IPTV players and for media-server-oriented workflo
 - group equal live channels from several inputs into one channel with source selection and runtime failover, and
   correct or extend the groups in a Web UI editor or in YAML failover files
   ([Failover Groups](./configuration/failover-groups.md))
-- play radio stations and 24/7 TV channels as continuous live streams (HLS and MPEG-TS) from the local
-  catalogs
+- play radio stations as continuous live streams (HLS and MPEG-TS) from the local catalog
 
 ## Metadata and library
 

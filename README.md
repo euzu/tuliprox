@@ -19,8 +19,8 @@ the result in the formats your players already understand - from one service wit
   staged catalogs, and plugin inputs in one place.
 - **One catalog, every output** - publish the same processed playlist as M3U, Xtream Codes API, HDHomeRun,
   STRM, or Subsonic without maintaining separate setups.
-- **Local music, radio and TV channels** - scan a music library, serve it over Subsonic/OpenSubsonic, play
-  it as internet radio stations, and run 24/7 TV channels built from your video library.
+- **Local music and radio** - scan a music library, serve it over Subsonic/OpenSubsonic, and play
+  it as internet radio stations.
 - **Configuration in the browser** - a setup wizard and editors for every setting; YAML stays available
   but is never required.
 - **Provider slots under control** - shared streams, connection limits, priorities, and failover keep
@@ -32,10 +32,10 @@ the result in the formats your players already understand - from one service wit
 | Area | What tuliprox gives you |
 | :--- | :--- |
 | Web UI | Setup wizard, editors for every setting, dashboard, playlist explorer, live logs |
-| Inputs | Xtream, M3U, Stalker, Plex, Emby, Jellyfin, Silo, local libraries, music, radio, TV channels, plugins |
+| Inputs | Xtream, M3U, Stalker, Plex, Emby, Jellyfin, Silo, local libraries, music, radio, plugins |
 | Outputs | M3U/M3U8, Xtream Codes API, HDHomeRun, STRM, Subsonic/OpenSubsonic |
 | Music | Local music catalog, Subsonic `/rest`, Web UI player, metadata editing, Deezer artwork (optional) |
-| Radio and TV | Internet radio stations and 24/7 TV channels over HLS and MPEG-TS |
+| Radio | Internet radio stations over HLS and MPEG-TS |
 | Processing | Filtering, mapping DSL, sorting, bulk edits, per-item overrides, EPG matching, curation |
 | Streaming | Reverse proxy and redirects, shared MPEG-TS/HLS, cache and prefetch, catchup, failover groups |
 | Users | Multi-user gateway, plans, connection limits, priorities, categories, network policies, RBAC |
@@ -164,23 +164,19 @@ Providers supply the raw catalog; tuliprox decides what users see and how it is 
   or a target, applied in a fixed pipeline order (see
   [Playlist Item Overrides](docs/src/configuration/playlist-overrides.md)).
 
-### Radio stations and TV channels
+### Radio stations
 
-Your local catalogs become continuous live streams - no provider slot is used for either.
+Your local catalog becomes continuous live streams - no provider slot is used.
 
 - **Internet radio stations** - a `music_radio` input defines stations with a catalog filter, walk
   order (sequential, shuffle, random), format (`mp3`/`aac`), bitrate, and idle behavior; late listeners
   join at the current track with ICY metadata on request (see [Radio Stations](docs/src/configuration/radio.md)).
-- **24/7 TV channels** - a `tv_channel` input defines channels with an ordered schedule (filter
-  collections, walk order, `one`/`multiple`/`duration`/`flood` modes, dynamic or fixed starts), filler
-  collections or an error slate for gaps, and a generated guide (see [TV Channels](docs/src/configuration/tv-channels.md)).
 - **HLS and MPEG-TS from one encoder** - `.m3u8` serves HLS and `.ts` (including HDHomeRun tunes) a
-  continuous MPEG-TS stream; one shared encoder per channel/station serves every viewer, bounded by
-  `max_channel_transcodes` and `max_radio_transcodes` and counted against per-user connection limits.
-- **Hardware encoding** - per-channel `vaapi`, `qsv`, `nvenc`, or `videotoolbox` with software
-  `libx264` fallback; the Docker image ships all of them.
-- **Web UI for channels and stations** - source-editor blocks and dialogs with live filter previews,
-  a TV Channels admin view (status, viewers, guide preview, signed HLS/MPEG-TS preview, restart), and
+  continuous MPEG-TS stream; one shared encoder per station serves every viewer, bounded by
+  `max_radio_transcodes` and counted against per-user connection limits.
+- **Hardware encoding** - `vaapi`, `qsv`, `nvenc`, or `videotoolbox` (macOS only) with
+  software `libx264` fallback; the Docker image ships `vaapi`, `qsv`, and `nvenc`.
+- **Web UI for stations** - source-editor blocks and dialogs with live filter previews, and
   a Radio shelf and page in the music UI with a live player mode.
 
 ### Outputs
@@ -347,7 +343,7 @@ External IPTV players can use gateway features with personal tokens, without adm
   (x86 and ARM), hot configuration reloads, an optional runtime liveness watchdog, and separate
   `/healthcheck` and `/ready` probes.
 - **Unified Docker image** - `ghcr.io/euzu/tuliprox:latest` on `linuxserver/ffmpeg:version-9.0-cli`
-  (amd64/arm64) with hardware-capable FFmpeg (`vaapi`, `qsv`, `nvenc`, `libx264`) for radio and TV
+  (amd64/arm64) with hardware-capable FFmpeg (`vaapi`, `qsv`, `nvenc`, `libx264`) for radio
   transcoding; the `tuliprox-alpine` tag remains as an alias of the same image.
 - **Operator tooling** - `/api/v1/status`, SSDP/HDHomeRun discovery, database inspection tools,
   `${env:VAR}` interpolation and `.env` loading everywhere, an optional redacted runtime-configuration
@@ -429,7 +425,6 @@ The detailed documentation lives in Markdown under `docs/` and renders as a stat
   [Local Media Library](docs/src/configuration/local-library.md),
   [Music API](docs/src/configuration/music-api.md),
   [Radio Stations](docs/src/configuration/radio.md),
-  [TV Channels](docs/src/configuration/tv-channels.md),
   [Playlist Overrides](docs/src/configuration/playlist-overrides.md),
   [Metadata Update](docs/src/configuration/metadata-update.md),
   [Mapping and Templates](docs/src/configuration/template.md),
@@ -463,7 +458,7 @@ Questions, ideas, feedback, and contributions are welcome.
 
 **Does tuliprox have a Web UI?**
 Yes. Sources, targets, users, mappings, failover groups, schedules, notifications, recordings,
-plugins, music, radio, and TV channels can all be set up in the browser.
+plugins, music, and radio can all be set up in the browser.
 
 **Do I need a database server?**
 No. tuliprox stores everything in its own embedded storage engine; it runs as a single binary
@@ -476,9 +471,8 @@ Subsonic/OpenSubsonic music clients such as Symfonium and Feishin. Plex, Emby, J
 can also be used as sources.
 
 **Can it serve my local music, radio, and channels?**
-Yes. Scan a music directory and serve it over Subsonic and the Web UI player, turn catalog filters
-into always-on radio stations, and schedule 24/7 TV channels from your video library over HLS
-and MPEG-TS.
+Yes. Scan a music directory and serve it over Subsonic and the Web UI player, and turn catalog filters
+into always-on radio stations over HLS and MPEG-TS.
 
 **What happens when a provider fails during playback?**
 Provider URLs fail over automatically, and failover groups switch a running live stream to another
