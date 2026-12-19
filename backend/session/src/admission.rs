@@ -573,6 +573,15 @@ pub async fn resolve_admission_with_strategies_with_playback_id(
     resolve_admission_with_strategies_with_placeholder(adm, request, playback_id, None).await.0
 }
 
+/// The token a placeholder cleanup guard must target: the token
+/// the placeholder was inserted under when one was created,
+/// otherwise the request session token. Every guard site derives
+/// its token here so the guard cannot arm one token's identity
+/// and version against another token's session.
+pub(crate) fn placeholder_guard_token(session_token: Option<&str>, placeholder_token: Option<&str>) -> String {
+    placeholder_token.map(str::to_string).or_else(|| session_token.map(str::to_string)).unwrap_or_default()
+}
+
 /// Guards a placeholder until ownership passes on with
 /// [`PlaceholderCleanupGuard::disarm`]. The created bit in the
 /// placeholder info, decided under the write lock when the
@@ -582,10 +591,14 @@ fn placeholder_cleanup_guard(
     adm: &AdmissionCtx,
     username: &str,
     session_token: Option<&str>,
+    placeholder_token: Option<&str>,
     placeholder_info: Option<(u64, crate::SessionIdentity, bool)>,
 ) -> PlaceholderCleanupGuard {
-    let mut guard =
-        PlaceholderCleanupGuard::new(Arc::clone(&adm.active_users), username, session_token.unwrap_or_default());
+    let mut guard = PlaceholderCleanupGuard::new(
+        Arc::clone(&adm.active_users),
+        username,
+        &placeholder_guard_token(session_token, placeholder_token),
+    );
     if let Some((version, identity, true)) = placeholder_info {
         guard.arm(identity, version);
     }
@@ -601,6 +614,7 @@ pub async fn resolve_admission_with_strategies_with_placeholder(
     use shared::model::UserConnectionPermission;
 
     let username = request.username;
+    let placeholder_token = placeholder.as_ref().map(|params| params.session_token.to_string());
     if playback_id.is_none() {
         let admission = get_admission_for_request(adm, &request).await;
 
@@ -665,7 +679,8 @@ pub async fn resolve_admission_with_strategies_with_placeholder(
     };
     // The strategy walk below suspends before the placeholder info
     // reaches the caller, so guard it until ownership passes on.
-    let mut cleanup_guard = placeholder_cleanup_guard(adm, username, request.session_token, placeholder_info);
+    let mut cleanup_guard =
+        placeholder_cleanup_guard(adm, username, request.session_token, placeholder_token.as_deref(), placeholder_info);
 
     if admission.permission() != UserConnectionPermission::Exhausted {
         debug!("Admission became available while waiting on the admission gate for user {username}");
@@ -797,6 +812,14 @@ mod tests {
     use super::*;
     use crate::{AdmissionRejectionReason, ConnectionAdmission};
     use shared::model::UserConnectionPermission;
+
+    #[test]
+    fn placeholder_guard_token_prefers_the_inserted_placeholder_token() {
+        assert_eq!(placeholder_guard_token(Some("request"), Some("placeholder")), "placeholder");
+        assert_eq!(placeholder_guard_token(Some("request"), None), "request");
+        assert_eq!(placeholder_guard_token(None, Some("placeholder")), "placeholder");
+        assert_eq!(placeholder_guard_token(None, None), "");
+    }
 
     #[test]
     fn reentry_ttl_uses_configured_value_and_falls_back_to_default() {

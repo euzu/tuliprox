@@ -55,6 +55,20 @@ pub(crate) fn decide_i64_input(
     }
 }
 
+/// Whether leaving the field must restore the saved value: an
+/// intermediate edit (a lone minus) never emitted, so the model
+/// still holds the old value while the field shows the fragment.
+#[must_use]
+pub(crate) fn blur_restores_intermediate(
+    raw: &str,
+    allow_empty: bool,
+    allow_intermediate: bool,
+    min: Option<i64>,
+    max: Option<i64>,
+) -> bool {
+    decide_i64_input(raw, allow_empty, allow_intermediate, min, max) == I64InputDecision::Intermediate
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum FloatInputDecision {
     Emit(Option<f64>),
@@ -265,6 +279,26 @@ pub fn NumberInput(props: &NumberInputProps) -> Html {
         })
     };
 
+    let on_blur = {
+        let int_value = props.value;
+        let min_i64 = props.min_i64;
+        let max_i64 = props.max_i64;
+        let allow_empty_i64 = props.allow_empty_i64;
+        let allow_intermediate_i64 = props.allow_intermediate_i64;
+        let readonly = props.readonly;
+        Callback::from(move |e: FocusEvent| {
+            if readonly || prefers_float || prefers_u64 {
+                return;
+            }
+            if let Some(input) = e.target_dyn_into::<HtmlInputElement>() {
+                if blur_restores_intermediate(&input.value(), allow_empty_i64, allow_intermediate_i64, min_i64, max_i64)
+                {
+                    input.set_value(&int_value.map(|value| value.to_string()).unwrap_or_default());
+                }
+            }
+        })
+    };
+
     html! {
         <FieldWrapper label={props.label.clone()} field_id={resolved_field_id.clone()} hint_key={props.hint_key.clone()}>
             <input
@@ -276,6 +310,7 @@ pub fn NumberInput(props: &NumberInputProps) -> Html {
                 readonly={props.readonly}
                 onkeydown={handle_keydown.clone()}
                 oninput={on_input.clone()}
+                onblur={on_blur}
             />
         </FieldWrapper>
     }
@@ -346,6 +381,19 @@ mod tests {
         // A field that cannot go negative still restores right away.
         assert_eq!(decide_i64_input("-", true, false, Some(0), Some(255)), I64InputDecision::Restore);
         assert_eq!(decide_i64_input("--", true, false, i8_min, i8_max), I64InputDecision::Restore);
+    }
+
+    #[test]
+    fn blur_restores_a_lone_minus_that_never_emitted() {
+        let i8_min = Some(i64::from(i8::MIN));
+        let i8_max = Some(i64::from(i8::MAX));
+        // A lone minus stays in the field while typing, but on blur the
+        // saved value must come back: the model never received it.
+        assert!(blur_restores_intermediate("-", false, false, i8_min, i8_max));
+        assert!(blur_restores_intermediate("-", true, true, i8_min, i8_max));
+        assert!(!blur_restores_intermediate("-5", false, false, i8_min, i8_max), "an emitted value stays");
+        assert!(!blur_restores_intermediate("3", false, false, i8_min, i8_max));
+        assert!(!blur_restores_intermediate("-", true, false, Some(0), Some(255)), "already restored while typing");
     }
 
     #[test]

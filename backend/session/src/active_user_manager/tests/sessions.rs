@@ -516,8 +516,19 @@ async fn activate_pending_provider_clears_pending_metadata() {
             session_token: Some("tok-pending-activate"),
         })
         .await;
+    let transition_version = manager
+        .get_user_session(&user.username, "tok-pending-activate")
+        .await
+        .expect("session should exist")
+        .transition_version;
     manager
-        .activate_pending_provider(&user.username, "tok-pending-activate", 1, PendingProviderWakeSource::Activated)
+        .activate_pending_provider(
+            &user.username,
+            "tok-pending-activate",
+            1,
+            transition_version,
+            PendingProviderWakeSource::Activated,
+        )
         .await;
 
     let session = manager
@@ -566,11 +577,17 @@ async fn activate_pending_provider_ignores_stale_version_after_replacement() {
         .expect("second pending version should replace the first");
     assert!(second_version > first_version);
 
+    let transition_version = manager
+        .get_user_session(&user.username, "tok-pending-stale")
+        .await
+        .expect("session should exist")
+        .transition_version;
     manager
         .activate_pending_provider(
             &user.username,
             "tok-pending-stale",
             first_version,
+            transition_version,
             PendingProviderWakeSource::CapacityNotify,
         )
         .await;
@@ -617,8 +634,19 @@ async fn expire_pending_provider_marks_session_exhausted() {
         .await
         .expect("pending version should be created");
 
+    let transition_version = manager
+        .get_user_session(&user.username, "tok-pending-expire")
+        .await
+        .expect("session should exist")
+        .transition_version;
     manager
-        .expire_pending_provider(&user.username, "tok-pending-expire", version, PendingProviderWakeSource::Timeout)
+        .expire_pending_provider(
+            &user.username,
+            "tok-pending-expire",
+            version,
+            transition_version,
+            PendingProviderWakeSource::Timeout,
+        )
         .await;
 
     let session = manager
@@ -660,39 +688,46 @@ async fn resolve_grace_at_timeout_activates_only_one_of_two_pending_sessions() {
             .mark_pending_provider(&user.username, token, PendingProviderReason::GraceHold, 6_000)
             .await
             .expect("pending version should be created");
-        let identity = manager
-            .get_and_update_user_session(&user.username, token)
-            .await
-            .expect("pending session should exist")
-            .identity();
-        fences.push((token, identity, version));
+        let session =
+            manager.get_and_update_user_session(&user.username, token).await.expect("pending session should exist");
+        let identity = session.identity();
+        let transition_version = session.transition_version;
+        fences.push((token, identity, version, transition_version));
     }
 
     // A stale fence leaves the session untouched.
-    let (token_a, identity_a, version_a) = fences[0];
+    let (token_a, identity_a, version_a, transition_a) = fences[0];
     manager
         .resolve_grace_at_timeout(
             &user.username,
             token_a,
             identity_a,
-            GraceResolutionFence::PendingProvider(version_a + 99),
+            GraceResolutionFence::PendingProvider { version: version_a + 99, transition_version: transition_a },
         )
         .await;
     let session = manager.get_and_update_user_session(&user.username, token_a).await.expect("session exists");
     assert!(matches!(session.lifecycle, PlaybackLifecycle::PendingProvider { .. }), "stale fence must not resolve");
 
-    let resolve = |token: &'static str, identity: crate::SessionIdentity, version: u64| {
+    let resolve = |token: &'static str, identity: crate::SessionIdentity, version: u64, transition_version: u64| {
         let manager = Arc::clone(&manager);
         let username = user.username.clone();
         async move {
             manager
-                .resolve_grace_at_timeout(&username, token, identity, GraceResolutionFence::PendingProvider(version))
+                .resolve_grace_at_timeout(
+                    &username,
+                    token,
+                    identity,
+                    GraceResolutionFence::PendingProvider { version, transition_version },
+                )
                 .await;
         }
     };
-    let (first, _, _) = fences[0];
-    let (second, identity_b, version_b) = fences[1];
-    tokio::join!(resolve(first, identity_a, version_a), resolve(second, identity_b, version_b));
+    let (first, _, _, _) = fences[0];
+    let (second, identity_b, version_b, transition_b) = fences[1];
+    tokio::join!(
+        resolve(first, identity_a, version_a, transition_a),
+        resolve(second, identity_b, version_b, transition_b)
+    );
 
     let mut active = 0;
     let mut exhausted = 0;
@@ -719,7 +754,8 @@ async fn resolve_grace_at_timeout_pending_activation_publishes_connection_count(
     let mut user = ProxyUserCredentials::default();
     user.username = "grace-timeout-publish".to_string();
     user.max_connections = 1;
-    let (identity, version) = grace_pending_session(&manager, &user, "tok-grace-publish", ConnectionKind::Normal).await;
+    let (identity, version, transition_version) =
+        grace_pending_session(&manager, &user, "tok-grace-publish", ConnectionKind::Normal).await;
     let mut events = manager.events().get_event_channel();
     while events.try_recv().is_ok() {}
 
@@ -729,7 +765,7 @@ async fn resolve_grace_at_timeout_pending_activation_publishes_connection_count(
             &user.username,
             "tok-grace-publish",
             identity,
-            GraceResolutionFence::PendingProvider(version + 99),
+            GraceResolutionFence::PendingProvider { version: version + 99, transition_version },
         )
         .await;
     let mut stale_counts = Vec::new();
@@ -746,7 +782,7 @@ async fn resolve_grace_at_timeout_pending_activation_publishes_connection_count(
             &user.username,
             "tok-grace-publish",
             identity,
-            GraceResolutionFence::PendingProvider(version),
+            GraceResolutionFence::PendingProvider { version, transition_version },
         )
         .await;
     let mut counts = Vec::new();
@@ -764,7 +800,7 @@ async fn grace_pending_session(
     user: &ProxyUserCredentials,
     token: &str,
     kind: ConnectionKind,
-) -> (crate::SessionIdentity, u64) {
+) -> (crate::SessionIdentity, u64, u64) {
     let addr: SocketAddr = "127.0.0.1:55026".parse().unwrap_or_else(|_| unreachable!());
     let _ = manager
         .create_user_session(CreateUserSessionParams {
@@ -783,12 +819,11 @@ async fn grace_pending_session(
         .mark_pending_provider(&user.username, token, PendingProviderReason::GraceHold, 6_000)
         .await
         .expect("pending version should be created");
-    let identity = manager
-        .get_and_update_user_session(&user.username, token)
-        .await
-        .expect("pending session should exist")
-        .identity();
-    (identity, version)
+    let session =
+        manager.get_and_update_user_session(&user.username, token).await.expect("pending session should exist");
+    let identity = session.identity();
+    let transition_version = session.transition_version;
+    (identity, version, transition_version)
 }
 
 /// Creates the counted Normal holder filling the single normal slot.
@@ -831,8 +866,11 @@ async fn resolve_grace_at_timeout_counts_the_decided_kind_not_the_stored_kind() 
     assert!(manager.terminate_session(&user.username, &holder).await, "holder ends before the timers fire");
     assert_eq!(manager.connection_accounting_for_test(&user.username).await, Some((0, 0, Vec::new())));
 
-    let ((identity_a, version_a), (identity_b, version_b), (identity_c, version_c)) =
-        (fences[0].1, fences[1].1, fences[2].1);
+    let (
+        (identity_a, version_a, transition_a),
+        (identity_b, version_b, transition_b),
+        (identity_c, version_c, transition_c),
+    ) = (fences[0].1, fences[1].1, fences[2].1);
 
     // The normal slot is free, so the first timer decides Normal even
     // though the session stored a Soft admission kind.
@@ -841,7 +879,7 @@ async fn resolve_grace_at_timeout_counts_the_decided_kind_not_the_stored_kind() 
             &user.username,
             "tok-grace-soft-a",
             identity_a,
-            GraceResolutionFence::PendingProvider(version_a),
+            GraceResolutionFence::PendingProvider { version: version_a, transition_version: transition_a },
         )
         .await;
     let session =
@@ -860,7 +898,7 @@ async fn resolve_grace_at_timeout_counts_the_decided_kind_not_the_stored_kind() 
             &user.username,
             "tok-grace-soft-b",
             identity_b,
-            GraceResolutionFence::PendingProvider(version_b),
+            GraceResolutionFence::PendingProvider { version: version_b, transition_version: transition_b },
         )
         .await;
     let session =
@@ -875,7 +913,7 @@ async fn resolve_grace_at_timeout_counts_the_decided_kind_not_the_stored_kind() 
             &user.username,
             "tok-grace-soft-c",
             identity_c,
-            GraceResolutionFence::PendingProvider(version_c),
+            GraceResolutionFence::PendingProvider { version: version_c, transition_version: transition_c },
         )
         .await;
     let session =
@@ -897,7 +935,8 @@ async fn resolve_grace_at_timeout_stale_timer_does_not_rewrite_stored_limits() {
     user.soft_connections = 0;
 
     let _holder = grace_holder(&manager, &user).await;
-    let (identity, version) = grace_pending_session(&manager, &user, "tok-grace-stale", ConnectionKind::Normal).await;
+    let (identity, version, transition_version) =
+        grace_pending_session(&manager, &user, "tok-grace-stale", ConnectionKind::Normal).await;
 
     // A stale timer (wrong fence) must leave the live user's stored
     // limits untouched.
@@ -906,7 +945,7 @@ async fn resolve_grace_at_timeout_stale_timer_does_not_rewrite_stored_limits() {
             &user.username,
             "tok-grace-stale",
             identity,
-            GraceResolutionFence::PendingProvider(version + 99),
+            GraceResolutionFence::PendingProvider { version: version + 99, transition_version },
         )
         .await;
 
@@ -934,7 +973,8 @@ async fn resolve_grace_at_timeout_decides_with_stored_limits_not_arm_time_values
 
     // The holder fills the single stored normal slot.
     let _holder = grace_holder(&manager, &user).await;
-    let (identity, version) = grace_pending_session(&manager, &user, "tok-grace-stored", ConnectionKind::Normal).await;
+    let (identity, version, transition_version) =
+        grace_pending_session(&manager, &user, "tok-grace-stored", ConnectionKind::Normal).await;
 
     // The decision runs under the stored limits (max 1, already
     // taken), so the pending session exhausts instead of activating
@@ -944,7 +984,7 @@ async fn resolve_grace_at_timeout_decides_with_stored_limits_not_arm_time_values
             &user.username,
             "tok-grace-stored",
             identity,
-            GraceResolutionFence::PendingProvider(version),
+            GraceResolutionFence::PendingProvider { version, transition_version },
         )
         .await;
 
@@ -953,6 +993,67 @@ async fn resolve_grace_at_timeout_decides_with_stored_limits_not_arm_time_values
     assert_ne!(session.lifecycle, PlaybackLifecycle::Active, "stored max 1 is already taken by the holder");
     assert_eq!(session.permission, UserConnectionPermission::Exhausted);
     assert_eq!(manager.connection_accounting_for_test(&user.username).await, Some((1, 0, Vec::new())));
+}
+
+#[tokio::test]
+async fn resolve_grace_at_timeout_pending_fence_ignores_same_token_adoption() {
+    let config = Config::default();
+    let geoip = Arc::new(ArcSwapOption::<GeoIp>::default());
+    let event_manager = Arc::new(EventManager::new());
+    let manager = Arc::new(ActiveUserManager::new(&config, &geoip, &event_manager));
+    let mut user = ProxyUserCredentials::default();
+    user.username = "grace-adoption".to_string();
+    user.max_connections = 1;
+
+    let (identity, version, transition_version) =
+        grace_pending_session(&manager, &user, "tok-grace-adopt", ConnectionKind::Normal).await;
+
+    // A same-token retry adopts the standing pending session: the
+    // identity and pending data version stay, only the transition
+    // version advances.
+    let addr: SocketAddr = "127.0.0.1:55028".parse().unwrap_or_else(|_| unreachable!());
+    let _ = manager
+        .create_user_session(CreateUserSessionParams {
+            user: &user,
+            session_token: "tok-grace-adopt",
+            virtual_id: 1008,
+            provider: "provider-a",
+            stream_url: "http://provider/live/1008.m3u8",
+            addr: &addr,
+            connection_permission: UserConnectionPermission::GracePeriod,
+            connection_kind: Some(ConnectionKind::Normal),
+            socket_bound: false,
+        })
+        .await;
+
+    // The timer armed before the adoption must not resolve the retry.
+    manager
+        .resolve_grace_at_timeout(
+            &user.username,
+            "tok-grace-adopt",
+            identity,
+            GraceResolutionFence::PendingProvider { version, transition_version },
+        )
+        .await;
+    let session = manager.get_and_update_user_session(&user.username, "tok-grace-adopt").await.expect("session exists");
+    assert!(
+        matches!(session.lifecycle, PlaybackLifecycle::PendingProvider { .. }),
+        "a pre-adoption timer must not resolve the adopted session"
+    );
+
+    // A fence captured after the adoption resolves normally.
+    let fresh_transition = session.transition_version;
+    assert_ne!(fresh_transition, transition_version, "adoption advanced the transition version");
+    manager
+        .resolve_grace_at_timeout(
+            &user.username,
+            "tok-grace-adopt",
+            identity,
+            GraceResolutionFence::PendingProvider { version, transition_version: fresh_transition },
+        )
+        .await;
+    let session = manager.get_and_update_user_session(&user.username, "tok-grace-adopt").await.expect("session exists");
+    assert_eq!(session.lifecycle, PlaybackLifecycle::Active, "the post-adoption fence resolves the session");
 }
 
 #[tokio::test]

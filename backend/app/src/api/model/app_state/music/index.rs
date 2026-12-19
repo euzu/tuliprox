@@ -18,6 +18,14 @@ use tokio_util::sync::CancellationToken;
 /// pending publication until the next unrelated trigger.
 const MUSIC_INDEX_REBUILD_RETRY_DELAY: std::time::Duration = std::time::Duration::from_secs(5);
 
+/// Whether a Deezer job outcome changed the published index
+/// inputs. Only persisted changes count: an unsaved download or
+/// folder decision would reload unchanged on the next job and
+/// rebuild forever.
+fn deezer_outcome_needs_rebuild(outcome: &crate::library::ResolutionRunOutcome) -> bool {
+    outcome.cache_persisted && (outcome.artwork.downloads > 0 || outcome.folders.changed)
+}
+
 impl AppState {
     /// The music override store for the resolved metadata storage
     /// path, sharing this state's mutation lock.
@@ -229,14 +237,22 @@ impl AppState {
     /// follow-up run after the active job finishes.
     pub(crate) fn spawn_deezer_artwork_job(self: &Arc<Self>) {
         // The slot lives on this holder; its guard releases the
-        // slot when the job task ends, panics, or is aborted.
+        // slot when the job task ends or is aborted. The guard
+        // stays with this supervisor while each job runs in its
+        // own task, so a panicked job still finishes through the
+        // guard and a dirty follow-up keeps its run.
         let Some(mut guard) = self.music_index.try_begin_deezer_job() else {
             return;
         };
         let app_state = Arc::clone(self);
         tokio::spawn(async move {
             loop {
-                app_state.run_deezer_artwork_job().await;
+                let job_state = Arc::clone(&app_state);
+                if let Err(err) = tokio::spawn(async move { job_state.run_deezer_artwork_job().await }).await {
+                    if err.is_panic() {
+                        error!("Deezer artwork job panicked: {err}");
+                    }
+                }
                 match guard.finish() {
                     Some(next) => guard = next,
                     None => break,
@@ -260,7 +276,7 @@ impl AppState {
             return;
         }
         let storage_path = resolve_metadata_storage_path(config.metadata_update.as_ref(), &config.storage_dir);
-        let storage = MetadataStorage::new(storage_path);
+        let storage = MetadataStorage::new(storage_path.clone());
         if storage.initialize().await.is_err() {
             return;
         }
@@ -268,6 +284,17 @@ impl AppState {
             Ok(entries) => entries,
             Err(err) => {
                 error!("Deezer artwork lookup cannot list the catalog storage: {err}");
+                return;
+            }
+        };
+        // Candidates and cache keys use the override-applied
+        // names, like the index build; an unreadable store stops
+        // the job instead of caching covers under raw names.
+        let overrides_store = MusicOverrideStore::new(storage_path, Arc::clone(&self.music_override_lock));
+        let overrides = match overrides_store.load().await {
+            Ok(overrides) => overrides,
+            Err(err) => {
+                error!("Deezer artwork lookup cannot load the override store: {err}");
                 return;
             }
         };
@@ -307,8 +334,9 @@ impl AppState {
             shutdown_token.is_cancelled()
                 || app_config.config.load().metadata_update.as_ref().is_none_or(|update| !update.deezer.enabled)
         };
-        let outcome = service.run_with_resolution(&deezer_config, &entries, &scan_dirs, now_secs, &cancelled).await;
-        if outcome.artwork.downloads > 0 || outcome.folders.changed {
+        let outcome =
+            service.run_with_resolution(&deezer_config, &entries, &scan_dirs, &overrides, now_secs, &cancelled).await;
+        if deezer_outcome_needs_rebuild(&outcome) {
             self.spawn_music_index_rebuild();
         }
     }
@@ -1192,5 +1220,34 @@ mod tests {
         assert_eq!(loaded.len(), 2, "concurrent updates from two handles lose no update");
         assert_eq!(loaded["/music/one.mp3"].title.as_deref(), Some("First Title"));
         assert_eq!(loaded["/music/two.mp3"].genres, Some(vec!["Jazz".to_string()]));
+    }
+
+    #[test]
+    fn deezer_rebuild_trigger_requires_a_persisted_change() {
+        use super::deezer_outcome_needs_rebuild;
+        use tuliprox_library::library::{DeezerRunSummary, FolderRunSummary, ResolutionRunOutcome};
+
+        let downloaded = ResolutionRunOutcome {
+            artwork: DeezerRunSummary { downloads: 1, cache_persisted: true, ..Default::default() },
+            folders: FolderRunSummary::default(),
+            cache_persisted: true,
+        };
+        assert!(deezer_outcome_needs_rebuild(&downloaded), "a persisted download rebuilds");
+
+        let unpersisted = ResolutionRunOutcome {
+            artwork: DeezerRunSummary { downloads: 1, cache_persisted: false, ..Default::default() },
+            folders: FolderRunSummary::default(),
+            cache_persisted: false,
+        };
+        assert!(!deezer_outcome_needs_rebuild(&unpersisted), "an unsaved download must not rebuild");
+
+        let folder_changed = ResolutionRunOutcome {
+            artwork: DeezerRunSummary::default(),
+            folders: FolderRunSummary { changed: true, cache_persisted: true, ..Default::default() },
+            cache_persisted: true,
+        };
+        assert!(deezer_outcome_needs_rebuild(&folder_changed), "a persisted folder change rebuilds");
+
+        assert!(!deezer_outcome_needs_rebuild(&ResolutionRunOutcome::default()), "an unchanged outcome never rebuilds");
     }
 }

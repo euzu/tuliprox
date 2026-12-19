@@ -391,15 +391,10 @@ pub async fn get_internet_radio_stations(req: SubsonicRequest) -> SubsonicResult
     let user = req.user.clone().ok_or_else(SubsonicError::not_authorized)?;
     let visible = crate::api::model::visible_radio_stations(&req.state.app_config, &user.target).await;
     // The Xtream and M3U stream routes mount at the server root, so
-    // the origin carries no web UI path. A configured server wins
-    // over the Host header (protocol, host, port).
-    let origin = req.state.app_config.get_user_server_info(&user.credentials).map_or_else(
-        || {
-            let host = req.headers.get("host").and_then(|value| value.to_str().ok()).unwrap_or_default();
-            format!("http://{host}")
-        },
-        |info| info.get_base_url(),
-    );
+    // the origin carries no web UI path. The shared public origin
+    // prefers the configured server, then forwarded host and
+    // scheme, then Host, then the local listener.
+    let origin = crate::api::endpoints::music::scrobbling::public_origin(&req.state, &user.username, &req.headers);
     // With a music-only password every station streams through the
     // signed Subsonic route: a direct IPTV URL would hand the
     // cleartext IPTV password to a music-only caller.

@@ -235,6 +235,7 @@ pub fn AlbumPage(props: &AlbumPageProps) -> Html {
         let retry = retry.clone();
         Callback::from(move |()| retry.set(*retry + 1))
     };
+    let edit = use_music_edit();
     let hero_ref = use_hero_accent((*detail).as_ref().and_then(|loaded| loaded.1.album.cover_url.clone()));
     let detail_handle = detail.clone();
 
@@ -252,7 +253,6 @@ pub fn AlbumPage(props: &AlbumPageProps) -> Html {
 
     let album = &detail.album;
     let tracks = detail.tracks.clone();
-    let edit = use_music_edit();
     let select_all_tracks = match &edit {
         Some(controller) => {
             let controller = (*controller).clone();
@@ -656,6 +656,7 @@ pub fn ArtistPage(props: &ArtistPageProps) -> Html {
         Callback::from(move |()| retry.set(*retry + 1))
     };
 
+    let edit = use_music_edit();
     let hero_ref = use_hero_accent((*detail).as_ref().and_then(|loaded| loaded.1.artist.cover_url.clone()));
     let detail_handle = detail.clone();
 
@@ -673,7 +674,6 @@ pub fn ArtistPage(props: &ArtistPageProps) -> Html {
 
     let artist = &detail.artist;
     let top_tracks = detail.top_tracks.clone();
-    let edit = use_music_edit();
     let select_all_tracks = match &edit {
         Some(controller) => {
             let controller = (*controller).clone();

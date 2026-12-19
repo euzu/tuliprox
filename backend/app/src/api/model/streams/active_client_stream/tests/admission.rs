@@ -157,8 +157,8 @@ pub(in crate::api::model::streams::active_client_stream::tests) async fn start_d
         .expect("deferred provider handle must be retained during grace");
     let test_user = create_test_user("grace-user");
     let test_fingerprint = create_test_fingerprint(deferred_addr);
-    let pending_provider_version = if let Some(token) = session_token {
-        app_state.active_users.pending_provider_version(&test_user.username, token).await
+    let pending_provider_fence = if let Some(token) = session_token {
+        app_state.active_users.pending_provider_fence(&test_user.username, token).await
     } else {
         None
     };
@@ -174,7 +174,7 @@ pub(in crate::api::model::streams::active_client_stream::tests) async fn start_d
         waker: None,
         hold_stream: true,
         capacity_notify: app_state.connection_manager.capacity_notified(),
-        pending_provider_version,
+        pending_provider_fence,
         grace_active_version: None,
         grace_resolution_context: None,
         grace_kind: None,
@@ -824,7 +824,7 @@ async fn test_user_grace_failure_preserves_soft_kind_on_exhausted() {
 
     let pending_version = app_state
         .active_users
-        .pending_provider_version("grace-soft-user", "tok-second")
+        .pending_provider_fence("grace-soft-user", "tok-second")
         .await
         .expect("pending version must be created for tok-second");
 
@@ -861,7 +861,7 @@ async fn test_user_grace_failure_preserves_soft_kind_on_exhausted() {
         waker: None,
         hold_stream: true,
         capacity_notify: app_state.connection_manager.capacity_notified(),
-        pending_provider_version: Some(pending_version),
+        pending_provider_fence: Some(pending_version),
         grace_active_version: None,
         grace_resolution_context: Some(grace_context),
         grace_kind: Some(crate::api::model::ConnectionKind::Soft),
@@ -1077,7 +1077,7 @@ async fn test_user_grace_failure_reentry_suppression_terminates_quietly() {
     };
     let pending_version = app_state
         .active_users
-        .pending_provider_version("grace-reentry-user", "tok-second")
+        .pending_provider_fence("grace-reentry-user", "tok-second")
         .await
         .expect("pending version must be created for tok-second");
 
@@ -1114,7 +1114,7 @@ async fn test_user_grace_failure_reentry_suppression_terminates_quietly() {
         waker: None,
         hold_stream: true,
         capacity_notify: app_state.connection_manager.capacity_notified(),
-        pending_provider_version: Some(pending_version),
+        pending_provider_fence: Some(pending_version),
         grace_active_version: None,
         grace_resolution_context: Some(grace_context),
         grace_kind: Some(crate::api::model::ConnectionKind::Soft),

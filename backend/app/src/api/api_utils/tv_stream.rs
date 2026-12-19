@@ -483,7 +483,7 @@ fn grace_fence_for(
             Some(tuliprox_session::GraceResolutionFence::GraceActive(transition_version))
         }
         crate::api::model::PlaybackLifecycle::PendingProvider { data } => {
-            Some(tuliprox_session::GraceResolutionFence::PendingProvider(data.version))
+            Some(tuliprox_session::GraceResolutionFence::PendingProvider { version: data.version, transition_version })
         }
         _ => None,
     }

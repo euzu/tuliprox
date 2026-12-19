@@ -4,9 +4,9 @@ use crate::{
         input::Input,
         playlist::explorer::{
             bulk_tools::{
-                capture_undo_state, override_file_dto_error, patch_items_with_provenance, resolve_save_revision,
-                translate_bulk_error, undo_after_save, BulkTools, BulkUndoEmission, CachedOverrideEntries,
-                UndoCapturePayload,
+                capture_undo_state, input_identity_classes, override_file_dto_error, patch_items_with_provenance,
+                resolve_save_revision, translate_bulk_error, undo_after_save, BulkTools, BulkUndoEmission,
+                CachedOverrideEntries, UndoCapturePayload,
             },
             edit_panel::explorer_rating_source,
             epg_picker::EpgPicker,
@@ -194,9 +194,11 @@ pub(crate) async fn patch_saved_items<'a>(
     target_name: Option<&str>,
     cached_entries: Option<&CachedOverrideEntries>,
     rating_source: ImdbRatingSource,
+    classes: &HashMap<String, Vec<String>>,
 ) -> (Vec<UiPlaylistItem>, Option<String>) {
     let pairs: Vec<(&Rc<UiPlaylistItem>, &ItemOverridePatch)> = items.map(|item| (item, patch)).collect();
-    patch_items_with_provenance(services, pairs, scope, target_id, target_name, cached_entries, rating_source).await
+    patch_items_with_provenance(services, pairs, scope, target_id, target_name, cached_entries, rating_source, classes)
+        .await
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -515,7 +517,10 @@ pub struct BulkEditPanelProps {
 pub fn BulkEditPanel(props: &BulkEditPanelProps) -> Html {
     let translate = use_translation();
     let services = use_service_context();
-    let rating_source = explorer_rating_source(use_context::<crate::app::context::ConfigContext>().as_ref());
+    let config_ctx = use_context::<crate::app::context::ConfigContext>();
+    let rating_source = explorer_rating_source(config_ctx.as_ref());
+    let identity_classes =
+        input_identity_classes(config_ctx.as_ref().and_then(|ctx| ctx.config.as_ref()).map(|cfg| &cfg.sources));
 
     let form_data = use_state(BulkFormData::default);
     let is_saving = use_state(|| false);
@@ -595,6 +600,7 @@ pub fn BulkEditPanel(props: &BulkEditPanelProps) -> Html {
         let expected_gen = props.generation.clone();
         let is_mounted = is_mounted.clone();
         let latest_generation = latest_generation.clone();
+        let identity_classes = identity_classes.clone();
 
         Callback::from(move |_: String| {
             if *is_saving {
@@ -620,6 +626,7 @@ pub fn BulkEditPanel(props: &BulkEditPanelProps) -> Html {
             let expected_gen = expected_gen.clone();
             let is_mounted = is_mounted.clone();
             let latest_generation = latest_generation.clone();
+            let identity_classes = identity_classes.clone();
 
             spawn_local(async move {
                 // The snapshot reads pre-save state now but is
@@ -634,7 +641,9 @@ pub fn BulkEditPanel(props: &BulkEditPanelProps) -> Html {
                         } else {
                             prepare_bulk_target_save_request(&target_name, "", &items[..], &patch).patches
                         };
-                        capture_undo_state(&services, scope, Some(&target_name), &capture_patches).await.ok()
+                        capture_undo_state(&services, scope, Some(&target_name), &capture_patches, &identity_classes)
+                            .await
+                            .ok()
                     }
                     None => None,
                 };
@@ -757,6 +766,7 @@ pub fn BulkEditPanel(props: &BulkEditPanelProps) -> Html {
                             (!target_name.is_empty()).then_some(target_name.as_str()),
                             cached_entries.as_ref(),
                             rating_source,
+                            &identity_classes,
                         )
                         .await;
                         if let Some(warning) = prov_warning {
@@ -856,6 +866,7 @@ pub fn BulkEditPanel(props: &BulkEditPanelProps) -> Html {
                             (!target_name.is_empty()).then_some(target_name.as_str()),
                             cached_entries.as_ref(),
                             rating_source,
+                            &identity_classes,
                         )
                         .await;
                         if let Some(warning) = prov_warning {

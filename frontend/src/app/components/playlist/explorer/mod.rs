@@ -42,7 +42,7 @@ const RATING_FILTER_STEPS: [u8; 9] = [1, 2, 3, 4, 5, 6, 7, 8, 9];
 
 pub use bulk_edit::BulkEditPanel;
 use bulk_tools::{
-    apply_hidden_overlay, apply_undo_snapshot, group_vids, hidden_item_keys, item_override_key,
+    apply_hidden_overlay, apply_undo_snapshot, group_vids, hidden_item_keys, input_identity_classes, item_override_key,
     merge_undo_patched_onto_current, override_file_dto_error, range_vids, translate_bulk_error, BulkUndoEmission,
     UndoSnapshot,
 };
@@ -463,18 +463,25 @@ fn finish_undo_snapshot(
 /// Maps every input name (parent or alias) to its full identity
 /// class, so hidden keys match items under any member name.
 fn hidden_input_classes(sources: Option<&shared::model::SourcesConfigDto>) -> HashMap<String, Vec<String>> {
-    let mut classes = HashMap::new();
-    let Some(sources) = sources else { return classes };
-    for input in &sources.inputs {
-        let mut class = vec![input.name.to_string()];
-        if let Some(aliases) = &input.aliases {
-            class.extend(aliases.iter().map(|alias| alias.name.to_string()));
-        }
-        for member in &class {
-            classes.insert(member.clone(), class.clone());
+    input_identity_classes(sources)
+}
+
+/// Every catalog item of the live source catalog, in catalog order.
+fn source_catalog_items(source: &shared::model::UiPlaylistCategories) -> Vec<Rc<UiPlaylistItem>> {
+    let mut items = Vec::new();
+    for groups in [&source.live, &source.vod, &source.series].into_iter().flatten() {
+        for group in groups {
+            items.extend(group.channels.iter().cloned());
         }
     }
-    classes
+    items
+}
+
+/// Whether an undo completion may still publish its rows: the
+/// dispatch generation still matches the live source and no newer
+/// bulk save took over the active undo snapshot meanwhile.
+fn undo_rows_still_current(active_undo_id: Option<u64>, snapshot_id: u64, matches_source: bool) -> bool {
+    matches_source && active_undo_id == Some(snapshot_id)
 }
 
 fn merge_hidden_layer(
@@ -697,6 +704,7 @@ pub fn PlaylistExplorer(props: &PlaylistExplorerProps) -> Html {
     // hidden overrides drop out of the badge/filter set.
     let hidden_refresh_seq = use_state(|| 0u32);
     let hidden_classes = hidden_input_classes(config_ctx.config.as_ref().map(|app_config| &app_config.sources));
+    let hidden_classes_for_undo = hidden_classes.clone();
     let current_hidden_binding =
         HiddenSourceBinding { request: (*context.playlist_request).clone(), target_name: target_name.clone() };
     // Generation of the current hidden-ids fetch: a late answer
@@ -1681,6 +1689,8 @@ pub fn PlaylistExplorer(props: &PlaylistExplorerProps) -> Html {
         let latest_generation = latest_generation.clone();
         let on_bulk_updated = handle_bulk_updated.clone();
         let catalog_items = all_cluster_items.clone();
+        let live_source = current_source_catalog.clone();
+        let undo_classes = hidden_classes_for_undo.clone();
         let undo_target_id = target_id;
         let undo_target_name = target_name.clone();
         let undo_in_flight = undo_in_flight.clone();
@@ -1701,6 +1711,8 @@ pub fn PlaylistExplorer(props: &PlaylistExplorerProps) -> Html {
             let latest_generation = latest_generation.clone();
             let on_bulk_updated = on_bulk_updated.clone();
             let catalog_items = catalog_items.clone();
+            let live_source = live_source.clone();
+            let undo_classes = undo_classes.clone();
             let undo_target_name = undo_target_name.clone();
             let undo_in_flight = undo_in_flight.clone();
             spawn_local(async move {
@@ -1712,13 +1724,27 @@ pub fn PlaylistExplorer(props: &PlaylistExplorerProps) -> Html {
                     undo_target_id,
                     undo_target_name.as_deref(),
                     rating_source,
+                    &undo_classes,
                 )
                 .await;
                 *undo_in_flight.borrow_mut() = false;
                 if !outcome.patched.is_empty() {
-                    let current_items: Vec<Rc<UiPlaylistItem>> = (*catalog_items).clone();
-                    let merged = merge_undo_patched_onto_current(&captured_items, &outcome.patched, &current_items);
-                    on_bulk_updated.emit((generation.clone(), merged));
+                    let still_current = undo_rows_still_current(
+                        *active_undo_id.borrow(),
+                        snapshot.id,
+                        generation.matches_source(&latest_generation.borrow()),
+                    );
+                    if still_current {
+                        // The merge base is the live catalog at completion, not the
+                        // dispatch snapshot: edits that landed while the undo ran win.
+                        let current_items = live_source
+                            .borrow()
+                            .as_ref()
+                            .map(|source| source_catalog_items(source))
+                            .unwrap_or_else(|| captured_items.clone());
+                        let merged = merge_undo_patched_onto_current(&captured_items, &outcome.patched, &current_items);
+                        on_bulk_updated.emit((generation.clone(), merged));
+                    }
                 }
                 let mut active_id = active_undo_id.borrow_mut();
                 if let Some(next_undo) = finish_undo_snapshot(
@@ -2361,7 +2387,7 @@ pub fn PlaylistExplorer(props: &PlaylistExplorerProps) -> Html {
                                                         if let SelectedGroup::Group(group_title) = &*selected_group {
                                                             let group_title = group_title.clone();
                                                             let sel = selected_ids.clone();
-                                                            let items = all_cluster_items.clone();
+                                                            let items = filtered_items.clone();
                                                             html! {
                                                                 <TextButton
                                                                     class="secondary"
@@ -3602,7 +3628,7 @@ mod tests {
     }
 
     #[test]
-    fn clearing_selection_resets_shift_anchor_and_group_and_numbering_use_unfiltered_catalog() {
+    fn clearing_selection_resets_shift_anchor_and_numbering_uses_unfiltered_catalog() {
         let mut selected = HashSet::from([1u32, 2u32]);
         let mut anchor = Some(1u32);
         clear_selection_state(&mut selected, &mut anchor);
@@ -3657,5 +3683,51 @@ mod tests {
         toggle_select_state(&mut selected, &mut anchor, 20);
         assert_eq!(selected, HashSet::from([10]));
         assert_eq!(anchor, Some(20));
+    }
+
+    #[test]
+    fn select_group_uses_filtered_items_only() {
+        let item = |vid: u32| {
+            Rc::new(UiPlaylistItem {
+                virtual_id: vid,
+                name: std::sync::Arc::from(format!("Item{vid}")),
+                group: std::sync::Arc::from("News"),
+                ..Default::default()
+            })
+        };
+        let filtered = vec![item(1)];
+        assert_eq!(group_vids(&filtered, "News"), vec![1], "a filtered-out group row stays unselected");
+    }
+
+    #[test]
+    fn source_catalog_items_flatten_every_cluster() {
+        let item = |vid: u32| {
+            Rc::new(UiPlaylistItem {
+                virtual_id: vid,
+                name: std::sync::Arc::from(format!("Item{vid}")),
+                ..Default::default()
+            })
+        };
+        let group = |vid: u32| UiPlaylistGroup {
+            id: vid,
+            title: std::sync::Arc::from("G"),
+            channels: vec![item(vid)],
+            xtream_cluster: XtreamCluster::Live,
+        };
+        let source = UiPlaylistCategories {
+            live: Some(vec![Rc::new(group(1))]),
+            vod: Some(vec![Rc::new(group(2))]),
+            series: None,
+        };
+        let items = source_catalog_items(&source);
+        assert_eq!(items.iter().map(|item| item.virtual_id).collect::<Vec<_>>(), vec![1, 2]);
+    }
+
+    #[test]
+    fn undo_rows_publish_only_while_the_snapshot_stays_active() {
+        assert!(undo_rows_still_current(Some(7), 7, true));
+        assert!(!undo_rows_still_current(Some(8), 7, true), "a newer undo snapshot supersedes the rows");
+        assert!(!undo_rows_still_current(None, 7, true));
+        assert!(!undo_rows_still_current(Some(7), 7, false), "a source switch supersedes the rows");
     }
 }

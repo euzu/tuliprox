@@ -29,6 +29,20 @@ pub(crate) struct PlaybackIdReplacementEffect {
     pub(crate) ended_session_tokens: Vec<String>,
 }
 
+/// Work the replacement commit produced beyond the effect itself:
+/// the divergence snapshot, the active-user log flag, the capacity
+/// promotions, and the pending-binding generation captured with
+/// the placeholder. The caller runs it through
+/// [`ActiveUserManager::run_replacement_post_commit`] after it owns
+/// the effect, so a cancel in these awaits cannot drop the effect
+/// whose rows are already gone from the table.
+pub(crate) struct ReplacementPostCommit {
+    pub(crate) divergence_snapshot: Option<super::observability::DivergenceSnapshot>,
+    pub(crate) connection_changed: bool,
+    pub(crate) promotions: Vec<PromotionAction>,
+    pub(crate) placeholder_pending_generation: Option<u64>,
+}
+
 impl PlaybackLifecycle {
     /// Returns true for lifecycle states that own a counted admission lease.
     /// Both `Active` and `GraceActive` count — `GraceActive` is a provisional
@@ -706,13 +720,13 @@ impl ActiveUserManager {
         session_token: Option<&str>,
         activate_unbound_session: bool,
         placeholder: Option<CreateUserSessionParams<'_>>,
-    ) -> (ConnectionAdmission, PlaybackIdReplacementEffect, Option<(u64, SessionIdentity, bool)>) {
+    ) -> (ConnectionAdmission, PlaybackIdReplacementEffect, Option<(u64, SessionIdentity, bool)>, ReplacementPostCommit)
+    {
         self.gc();
-        let guard_token = placeholder
-            .as_ref()
-            .map(|params| params.session_token.to_string())
-            .or_else(|| session_token.map(str::to_string))
-            .unwrap_or_default();
+        let guard_token = crate::admission::placeholder_guard_token(
+            session_token,
+            placeholder.as_ref().map(|params| params.session_token),
+        );
 
         let (
             admission,
@@ -921,30 +935,37 @@ impl ActiveUserManager {
             )
         };
 
-        // Arm cleanup for a placeholder this call inserted before
-        // the post-commit awaits below: a cancel there strands the
-        // committed session if the guard waited for the callers
-        // that only see the placeholder info after this returns.
-        let mut cleanup_guard =
-            super::session_lifecycle::PlaceholderCleanupGuard::new(Arc::clone(self), username, &guard_token);
-        if let Some((version, identity, true)) = placeholder_info {
-            cleanup_guard.arm_with_pending_generation(identity, version, placeholder_pending_generation);
-        }
         let _ = disconnected_addrs;
-        self.log_divergence_snapshot(divergence_snapshot).await;
-        if connection_changed {
-            self.log_active_user().await;
-        }
-        for action in promotions {
-            self.emit_promotion_update(username, action).await;
-        }
-        cleanup_guard.disarm();
-
+        // Return the effect before any post-commit await: the old
+        // rows are already gone, so a cancel here would drop the
+        // teardown duties with nobody able to rebuild them. The
+        // caller owns the effect from this return and runs the
+        // post-commit work after its teardown.
         (
             admission,
             PlaybackIdReplacementEffect { removed_streams, ended_session_tokens: matched_session_tokens },
             placeholder_info,
+            ReplacementPostCommit {
+                divergence_snapshot,
+                connection_changed,
+                promotions,
+                placeholder_pending_generation,
+            },
         )
+    }
+
+    /// Runs the post-commit logs and promotions of one playback-id
+    /// replacement. Callers run this only after they own and tore
+    /// down the replacement effect, so a cancel here loses log
+    /// lines at most, never provider slots or sockets.
+    pub(crate) async fn run_replacement_post_commit(&self, username: &str, post_commit: ReplacementPostCommit) {
+        self.log_divergence_snapshot(post_commit.divergence_snapshot).await;
+        if post_commit.connection_changed {
+            self.log_active_user().await;
+        }
+        for action in post_commit.promotions {
+            self.emit_promotion_update(username, action).await;
+        }
     }
 
     pub async fn release_unbound_session_reservation(

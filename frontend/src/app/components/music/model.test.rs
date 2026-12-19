@@ -748,6 +748,7 @@ fn bulk_request_builder_only_sets_edited_fields() {
         album: None,
         genres: Some(Vec::new()),
         year: Some(2010),
+        clear_fields: Vec::new(),
         renumber_by_filename: true,
     };
     let request = build_bulk_request(&ids, &edits);
@@ -764,6 +765,28 @@ fn bulk_request_builder_only_sets_edited_fields() {
     assert_eq!(untouched.set, shared::model::MusicBulkMetadataSetDto::default());
     assert_eq!(untouched.clear, Vec::<String>::new());
     assert!(!untouched.renumber_by_filename);
+}
+
+#[test]
+fn bulk_request_builder_clears_fields_edited_to_empty() {
+    let ids = vec!["tr-1".to_string()];
+    let edits = BulkMetadataEdits {
+        artist: None,
+        album_artist: None,
+        album: None,
+        genres: None,
+        year: None,
+        clear_fields: vec!["artist".to_string(), "album".to_string(), "year".to_string()],
+        renumber_by_filename: false,
+    };
+    let request = build_bulk_request(&ids, &edits);
+    assert_eq!(request.clear, vec!["artist".to_string(), "album".to_string(), "year".to_string()]);
+    assert_eq!(request.set.artist, None, "a cleared field sets nothing");
+    assert_eq!(request.set.year, None);
+
+    let deduped =
+        BulkMetadataEdits { genres: Some(Vec::new()), clear_fields: vec!["genre".to_string()], ..Default::default() };
+    assert_eq!(build_bulk_request(&ids, &deduped).clear, vec!["genre".to_string()], "genre clears only once");
 }
 
 #[test]

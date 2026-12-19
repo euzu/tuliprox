@@ -1280,9 +1280,10 @@ pub fn bulk_year_state(items: &[MusicTrackMetadataDto]) -> BulkFieldState<u32> {
 }
 
 /// Edited bulk values. A present field sets that value on every
-/// selected track; an absent field stays untouched. An edited
-/// empty genre list clears the genre override instead of setting
-/// an empty one.
+/// selected track; an absent field stays untouched. A field the
+/// user edited down to empty lands in `clear_fields` instead, so
+/// the stored override is removed rather than kept. An edited
+/// empty genre list clears the genre override the same way.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct BulkMetadataEdits {
     pub artist: Option<String>,
@@ -1290,6 +1291,7 @@ pub struct BulkMetadataEdits {
     pub album: Option<String>,
     pub genres: Option<Vec<String>>,
     pub year: Option<u32>,
+    pub clear_fields: Vec<String>,
     pub renumber_by_filename: bool,
 }
 
@@ -1299,9 +1301,16 @@ pub struct BulkMetadataEdits {
 #[must_use]
 pub fn build_bulk_request(ids: &[String], edits: &BulkMetadataEdits) -> MusicBulkMetadataRequestDto {
     let mut clear: Vec<String> = Vec::new();
+    for field in &edits.clear_fields {
+        if !clear.contains(field) {
+            clear.push(field.clone());
+        }
+    }
     let genres = match &edits.genres {
         Some(values) if values.is_empty() => {
-            clear.push("genre".to_string());
+            if !clear.iter().any(|field| field == "genre") {
+                clear.push("genre".to_string());
+            }
             None
         }
         other => other.clone(),

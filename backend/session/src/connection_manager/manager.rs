@@ -299,11 +299,11 @@ impl ConnectionManager {
         activate_unbound_session: bool,
         placeholder: Option<crate::CreateUserSessionParams<'_>>,
     ) -> (crate::ConnectionAdmission, Option<(u64, crate::SessionIdentity, bool)>) {
-        let guard_token = session_token
-            .map(str::to_string)
-            .or_else(|| placeholder.as_ref().map(|params| params.session_token.to_string()))
-            .unwrap_or_default();
-        let (admission, effect, placeholder_info) = self
+        let guard_token = crate::admission::placeholder_guard_token(
+            session_token,
+            placeholder.as_ref().map(|params| params.session_token),
+        );
+        let (admission, effect, placeholder_info, post_commit) = self
             .user_manager
             .replace_playback_id_and_connection_admission_with_placeholder(
                 username,
@@ -324,11 +324,12 @@ impl ConnectionManager {
         // a session that already stood belongs to its owner.
         let mut cleanup_guard = PlaceholderCleanupGuard::new(Arc::clone(&self.user_manager), username, &guard_token);
         if let Some((version, identity, true)) = placeholder_info {
-            cleanup_guard.arm(identity, version);
+            cleanup_guard.arm_with_pending_generation(identity, version, post_commit.placeholder_pending_generation);
         }
 
         let had_effect = !effect.removed_streams.is_empty() || !effect.ended_session_tokens.is_empty();
         if !had_effect {
+            self.user_manager.run_replacement_post_commit(username, post_commit).await;
             cleanup_guard.disarm();
             return (admission, placeholder_info);
         }
@@ -380,6 +381,10 @@ impl ConnectionManager {
         }
         notify_capacity(self.capacity_notify.as_ref());
 
+        // The effect is torn down above; only now do the
+        // post-commit logs and promotions run, so a cancel during
+        // them cannot drop the teardown duties.
+        self.user_manager.run_replacement_post_commit(username, post_commit).await;
         cleanup_guard.disarm();
         (admission, placeholder_info)
     }

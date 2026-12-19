@@ -1105,13 +1105,18 @@ fn radio_permits(config: &Config) -> usize {
     usize::from(config.library.as_ref().map_or(4, |library| library.max_radio_transcodes))
 }
 
+/// The cached catalog snapshot cell, shared with the TTL expiry
+/// timer armed at store time.
+type CatalogSnapshotCell = Arc<Mutex<Option<(tokio::time::Instant, Arc<Vec<RadioTrack>>)>>>;
+
 /// Shared radio state of the server: the station registry, the
 /// global transcode limiter, and a short-lived catalog snapshot.
 pub struct RadioRegistry {
     stations: Mutex<HashMap<String, Arc<RadioStation>>>,
     limiter: Mutex<TranscodeLimiter>,
-    catalog: Mutex<Option<(tokio::time::Instant, Arc<Vec<RadioTrack>>)>>,
-    catalog_generation: Mutex<u64>,
+    catalog: CatalogSnapshotCell,
+    catalog_generation: Arc<Mutex<u64>>,
+    catalog_load: Arc<Mutex<()>>,
     sync_lock: Mutex<()>,
     stopped: std::sync::atomic::AtomicBool,
 }
@@ -1121,8 +1126,9 @@ impl RadioRegistry {
         Self {
             stations: Mutex::new(HashMap::new()),
             limiter: Mutex::new(TranscodeLimiter::new(permits)),
-            catalog: Mutex::new(None),
-            catalog_generation: Mutex::new(0),
+            catalog: Arc::new(Mutex::new(None)),
+            catalog_generation: Arc::new(Mutex::new(0)),
+            catalog_load: Arc::new(Mutex::new(())),
             sync_lock: Mutex::new(()),
             stopped: std::sync::atomic::AtomicBool::new(false),
         }
@@ -1138,6 +1144,19 @@ impl RadioRegistry {
     /// the fresher state; it rescans instead.
     pub async fn catalog(&self, app_config: &AppConfig) -> Arc<Vec<RadioTrack>> {
         loop {
+            {
+                let cached = self.catalog.lock().await;
+                if let Some((at, tracks)) = cached.as_ref() {
+                    if at.elapsed() < CATALOG_TTL {
+                        return Arc::clone(tracks);
+                    }
+                }
+            }
+            // Single-flight per scan: the load gate serializes misses
+            // so concurrent callers share one library scan instead of
+            // materializing one catalog each. Waiters recheck the
+            // cache under the gate and take the winner's snapshot.
+            let _load_guard = self.catalog_load.lock().await;
             {
                 let mut cached = self.catalog.lock().await;
                 if let Some((at, tracks)) = cached.as_ref() {
@@ -1187,7 +1206,28 @@ impl RadioRegistry {
         if *current != generation {
             return false;
         }
-        *self.catalog.lock().await = Some((tokio::time::Instant::now(), tracks));
+        let stored_at = tokio::time::Instant::now();
+        *self.catalog.lock().await = Some((stored_at, tracks));
+        drop(current);
+        // Arm the TTL expiry at store time: an idle server must not
+        // hold the whole catalog between listens, and no later call
+        // is guaranteed to run the expiry check. The timer expires
+        // only the snapshot it was armed for, fenced on the scan
+        // generation, so a fresher snapshot keeps its own timer.
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let catalog = Arc::clone(&self.catalog);
+            let catalog_generation = Arc::clone(&self.catalog_generation);
+            handle.spawn(async move {
+                tokio::time::sleep_until(stored_at + CATALOG_TTL).await;
+                if *catalog_generation.lock().await != generation {
+                    return;
+                }
+                let mut cached = catalog.lock().await;
+                if cached.as_ref().is_some_and(|(at, _)| *at == stored_at) {
+                    *cached = None;
+                }
+            });
+        }
         true
     }
 
@@ -1332,7 +1372,7 @@ impl RadioStation {
         registry: &RadioRegistry,
         state: &AppState,
         station: &RadioStationConfig,
-    ) -> Vec<RadioTrack> {
+    ) -> Arc<Vec<RadioTrack>> {
         let catalog = registry.catalog(&state.app_config).await;
         let parsed_fallback;
         let filter = match station.t_filter.as_ref() {
@@ -1347,14 +1387,19 @@ impl RadioStation {
                         }
                         Err(err) => {
                             warn!("radio station {} filter does not parse: {err}", self.id);
-                            return Vec::new();
+                            return Arc::new(Vec::new());
                         }
                     }
                 }
                 None => None,
             },
         };
-        filter_tracks(&catalog, filter, &station.name)
+        // A filter-less station reuses the cached catalog snapshot
+        // directly instead of deep-cloning every track per request.
+        match filter {
+            None => catalog,
+            Some(filter) => Arc::new(filter_tracks(&catalog, Some(filter), &station.name)),
+        }
     }
 
     async fn listen(
@@ -1390,14 +1435,14 @@ impl RadioStation {
         limiter: TranscodeLimiter,
         storage_dir: &str,
     ) -> Result<RadioListener, RadioListenError> {
-        self.listen_on_tracks_inner(filtered, limiter, storage_dir, None).await
+        self.listen_on_tracks_inner(Arc::new(filtered), limiter, storage_dir, None).await
     }
 
     /// Opens a listener only while the station config still matches
     /// the generation the tracks resolved under.
     async fn listen_on_tracks_fenced(
         self: &Arc<Self>,
-        filtered: Vec<RadioTrack>,
+        filtered: Arc<Vec<RadioTrack>>,
         limiter: TranscodeLimiter,
         storage_dir: &str,
         expected_generation: u64,
@@ -1408,7 +1453,7 @@ impl RadioStation {
     #[allow(clippy::too_many_lines)]
     async fn listen_on_tracks_inner(
         self: &Arc<Self>,
-        filtered: Vec<RadioTrack>,
+        filtered: Arc<Vec<RadioTrack>>,
         limiter: TranscodeLimiter,
         storage_dir: &str,
         expected_generation: Option<u64>,
@@ -3106,6 +3151,7 @@ mod tests {
             Some(first_token.as_str()),
             None,
             None,
+            None,
             false,
         )
         .await
@@ -3132,6 +3178,7 @@ mod tests {
             UserConnectionPermission::Allowed,
             crate::api::model::ConnectionKind::Normal,
             Some(second_token.as_str()),
+            None,
             None,
             None,
             false,
@@ -3210,6 +3257,7 @@ mod tests {
             Some(icy_token.as_str()),
             None,
             None,
+            None,
             false,
         )
         .await
@@ -3285,6 +3333,7 @@ mod tests {
             Some(token.as_str()),
             None,
             None,
+            None,
             false,
         )
         .await
@@ -3322,6 +3371,7 @@ mod tests {
             UserConnectionPermission::Allowed,
             crate::api::model::ConnectionKind::Normal,
             Some(token.as_str()),
+            None,
             None,
             None,
             false,
@@ -3389,6 +3439,7 @@ mod tests {
             UserConnectionPermission::Allowed,
             crate::api::model::ConnectionKind::Normal,
             Some(token.as_str()),
+            None,
             None,
             None,
             false,
@@ -5064,14 +5115,19 @@ mod tests {
         station.apply_config(station_config(320)).await;
 
         let refused = station
-            .listen_on_tracks_fenced(vec![fake_track()], TranscodeLimiter::new(4), &storage, stale_generation)
+            .listen_on_tracks_fenced(Arc::new(vec![fake_track()]), TranscodeLimiter::new(4), &storage, stale_generation)
             .await;
         assert!(matches!(refused, Err(RadioListenError::Unavailable(_))), "stale listen must be refused");
         assert_eq!(instances.count(), 0, "stale listen builds no pipeline");
 
         let current_generation = station.inner.lock().await.config_generation;
         let listener = station
-            .listen_on_tracks_fenced(vec![fake_track()], TranscodeLimiter::new(4), &storage, current_generation)
+            .listen_on_tracks_fenced(
+                Arc::new(vec![fake_track()]),
+                TranscodeLimiter::new(4),
+                &storage,
+                current_generation,
+            )
             .await
             .unwrap();
         drop(listener);
@@ -5422,6 +5478,7 @@ mod tests {
             None,
             None,
             None,
+            None,
             true,
         )
         .await
@@ -5497,6 +5554,7 @@ mod tests {
             Some(first_token.as_str()),
             None,
             None,
+            None,
             false,
         )
         .await
@@ -5520,6 +5578,7 @@ mod tests {
             UserConnectionPermission::Allowed,
             crate::api::model::ConnectionKind::Normal,
             Some(second_token.as_str()),
+            None,
             None,
             None,
             false,
@@ -6364,6 +6423,95 @@ mod tests {
         assert_eq!(registry.catalog.lock().await.as_ref().unwrap().1.len(), 1);
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn catalog_snapshot_expires_after_ttl_without_a_new_request() {
+        let registry = RadioRegistry::new(4);
+        let generation = *registry.catalog_generation.lock().await;
+        assert!(registry.store_catalog_if_current(generation, Arc::new(vec![fake_track()])).await);
+        assert!(registry.catalog.lock().await.is_some(), "stored snapshot is cached");
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        tokio::time::advance(CATALOG_TTL + Duration::from_secs(1)).await;
+        for _ in 0..100 {
+            if registry.catalog.lock().await.is_none() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            registry.catalog.lock().await.is_none(),
+            "the expiry timer armed at store time releases the snapshot at TTL with no further request"
+        );
+    }
+
+    #[tokio::test]
+    async fn concurrent_catalog_misses_share_one_scan() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let storage = temp.path().to_string_lossy().into_owned();
+        let backup = temp.path().join("backup").to_string_lossy().into_owned();
+        let music_dir = temp.path().join("music");
+        std::fs::create_dir(&music_dir).expect("music dir");
+        let config = Config {
+            storage_dir: storage,
+            backup_dir: Some(backup),
+            library: Some(crate::model::LibraryConfig {
+                enabled: true,
+                scan_directories: vec![crate::model::LibraryScanDirectory {
+                    enabled: true,
+                    path: music_dir.to_string_lossy().into_owned(),
+                    name: "music".to_string(),
+                    content_type: shared::model::LibraryContentType::Music,
+                    recursive: true,
+                    follow_symlinks: false,
+                    name_pattern: String::new(),
+                }],
+                supported_vod_extensions: Vec::new(),
+                supported_audio_extensions: Vec::new(),
+                metadata: crate::model::LibraryMetadataConfig {
+                    read_existing: crate::model::LibraryMetadataReadConfig {
+                        kodi: false,
+                        jellyfin: false,
+                        plex: false,
+                    },
+                    fallback_to_filename: true,
+                    formats: Vec::new(),
+                },
+                playlist: crate::model::LibraryPlaylistConfig {
+                    movie_category: Arc::from("Local Movies"),
+                    series_category: Arc::from("Local Series"),
+                    music_category: Arc::from("Music"),
+                },
+                thumbnails: crate::model::ThumbnailConfig { enabled: false, width: 320, height: 180 },
+                max_radio_transcodes: 4,
+                max_channel_transcodes: 0,
+            }),
+            ..Config::default()
+        };
+        let state = crate::api::model::create_test_app_state(config);
+        let registry = Arc::new(RadioRegistry::new(4));
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let registry = Arc::clone(&registry);
+            let app_config = Arc::clone(&state.app_config);
+            handles.push(tokio::spawn(async move { registry.catalog(&app_config).await }));
+            for _ in 0..4 {
+                tokio::task::yield_now().await;
+            }
+        }
+        let mut results = Vec::new();
+        for handle in handles {
+            results.push(handle.await.expect("catalog task joins"));
+        }
+        assert_eq!(results.len(), 8);
+        for other in &results[1..] {
+            assert!(
+                Arc::ptr_eq(&results[0], other),
+                "concurrent misses on one generation share the single scanned snapshot"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn prepared_templated_station_filter_matches_catalog_tracks() {
         let temp = tempfile::tempdir().expect("tempdir");
@@ -6397,5 +6545,26 @@ mod tests {
         let matched = station.filtered_tracks(&state.radio, &state, &station_cfg).await;
         assert_eq!(matched.len(), 1);
         assert_eq!(matched[0].genre, "Jazz");
+    }
+
+    #[tokio::test]
+    async fn filterless_station_reuses_the_cached_catalog_snapshot() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let config = Config {
+            storage_dir: temp.path().to_string_lossy().into_owned(),
+            backup_dir: Some(temp.path().join("backup").to_string_lossy().into_owned()),
+            ..Config::default()
+        };
+        let state = crate::api::model::create_test_app_state(config);
+        let station_cfg = RadioStationConfig { name: Arc::from("All"), ..RadioStationConfig::default() };
+        let station = RadioStation::new("radio::All".to_string(), station_cfg.clone());
+        state.radio.seed_catalog_for_test(vec![fake_track()]).await;
+        let cached = state.radio.catalog.lock().await.clone().expect("seeded snapshot").1;
+        let filtered = station.filtered_tracks(&state.radio, &state, &station_cfg).await;
+        assert!(
+            Arc::ptr_eq(&filtered, &cached),
+            "a filter-less station must reuse the catalog snapshot instead of cloning every track"
+        );
+        assert_eq!(filtered.len(), 1);
     }
 }

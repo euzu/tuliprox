@@ -114,6 +114,12 @@ fn cluster_flag(cluster: XtreamCluster) -> ClusterFlags {
 }
 
 impl PipelineOutcome {
+    /// The merge identity for `hidden_all`: merging every input
+    /// into a fresh aggregate keeps an all-hidden target true
+    /// only when the aggregate starts true, because `merge`
+    /// ANDs the flag per input.
+    pub(crate) fn hidden_aggregate() -> Self { Self { hidden_all: true, ..Self::default() } }
+
     pub(crate) fn merge(&mut self, other: Self) {
         self.hidden_all = self.hidden_all && other.hidden_all;
         self.hidden_removed += other.hidden_removed;
@@ -1103,4 +1109,21 @@ pub(crate) fn flatten_groups(playlistgroups: Vec<PlaylistGroup>) -> Vec<Playlist
         }
     }
     sort_order
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hidden_aggregate_stays_true_only_when_every_input_is_all_hidden() {
+        let all_hidden = |hidden_all: bool| PipelineOutcome { hidden_all, ..PipelineOutcome::default() };
+        let mut aggregate = PipelineOutcome::hidden_aggregate();
+        aggregate.merge(all_hidden(true));
+        assert!(aggregate.hidden_all, "one all-hidden input keeps the aggregate true");
+        aggregate.merge(all_hidden(true));
+        assert!(aggregate.hidden_all, "a second all-hidden input keeps the aggregate true");
+        aggregate.merge(all_hidden(false));
+        assert!(!aggregate.hidden_all, "one input with visible items clears the aggregate");
+    }
 }

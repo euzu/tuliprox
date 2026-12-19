@@ -66,7 +66,15 @@ pub struct PendingProviderState {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GraceResolutionFence {
     GraceActive(u64),
-    PendingProvider(u64),
+    /// Pending-provider fence: the pending data version plus the
+    /// session transition version at arming time. A same-token
+    /// adoption advances only the transition version, so checking
+    /// the data version alone would let a stale timer resolve the
+    /// adopted session.
+    PendingProvider {
+        version: u64,
+        transition_version: u64,
+    },
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]

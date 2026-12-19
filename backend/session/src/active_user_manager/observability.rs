@@ -47,7 +47,7 @@ pub(super) struct DivergenceEntry {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
-pub(super) enum DivergenceKind {
+pub(crate) enum DivergenceKind {
     CountedSessionWithoutStream,
     StreamWithoutCountedSession,
     ConnectionCountMismatch { legacy: u32, counted: u32 },
@@ -63,12 +63,12 @@ pub(super) fn divergence_key(username: &str, kind: &DivergenceKind) -> String {
     }
 }
 
-pub(super) struct DivergenceSnapshot {
-    pub(super) username: String,
-    pub(super) connections: u32,
-    pub(super) counted_sessions: usize,
-    pub(super) streams_count: usize,
-    pub(super) kinds: Vec<DivergenceKind>,
+pub(crate) struct DivergenceSnapshot {
+    pub(crate) username: String,
+    pub(crate) connections: u32,
+    pub(crate) counted_sessions: usize,
+    pub(crate) streams_count: usize,
+    pub(crate) kinds: Vec<DivergenceKind>,
 }
 
 impl ActiveUserManager {

@@ -1,6 +1,7 @@
 use super::{
     session_identity, test_adaptive_channel, test_channel, test_user_credentials, ActiveUserConnectionParams,
-    ActiveUserManager, CreateUserSessionParams, PendingProviderReason, PendingProviderWakeSource, PlaybackLifecycle,
+    ActiveUserManager, CreateUserSessionParams, PendingProviderReason, PendingProviderWakeSource,
+    PlaceholderCleanupGuard, PlaybackLifecycle,
 };
 use crate::{active_provider_manager::ConnectionKind, EventManager};
 use arc_swap::ArcSwapOption;
@@ -112,11 +113,17 @@ async fn expire_pending_provider_releases_counted_slot_for_pending_session() {
         .await
         .expect("pending version should be created");
 
+    let transition_version = manager
+        .get_user_session(&user.username, "tok-pending-expire-counted")
+        .await
+        .expect("session should exist")
+        .transition_version;
     manager
         .expire_pending_provider(
             &user.username,
             "tok-pending-expire-counted",
             version,
+            transition_version,
             PendingProviderWakeSource::Timeout,
         )
         .await;
@@ -762,24 +769,13 @@ async fn connection_admission_for_session_evaluates_admission_for_uncounted_sess
     );
 }
 
-struct DebugTestLogger;
-
-impl log::Log for DebugTestLogger {
-    fn enabled(&self, metadata: &log::Metadata<'_>) -> bool { metadata.level() <= log::Level::Debug }
-    fn log(&self, _record: &log::Record<'_>) {}
-    fn flush(&self) {}
-}
-
-/// A cancel during the post-commit divergence log of a playback-id
-/// replacement must remove the placeholder that call created: the
-/// placeholder is committed under the write lock before those
-/// awaits, so a cleanup guard armed only after them never runs.
+/// A cancel after the replacement commit returns must remove the
+/// placeholder that call created through the caller-side guard:
+/// the commit returns the effect and placeholder info before any
+/// post-commit await, so ownership (and its guard) sits with the
+/// caller from that return on.
 #[tokio::test]
-async fn replace_placeholder_cancel_during_divergence_log_removes_placeholder() {
-    static LOGGER: DebugTestLogger = DebugTestLogger;
-    let _ = log::set_logger(&LOGGER);
-    log::set_max_level(log::LevelFilter::Debug);
-
+async fn replace_placeholder_cancel_after_return_removes_placeholder_via_caller_guard() {
     let config = Config::default();
     let geoip = Arc::new(ArcSwapOption::<GeoIp>::default());
     let event_manager = Arc::new(EventManager::new());
@@ -791,7 +787,8 @@ async fn replace_placeholder_cancel_during_divergence_log_removes_placeholder() 
 
     let addr: SocketAddr = "127.0.0.1:55201".parse().unwrap();
     // A counted session without a stream makes the divergence
-    // snapshot carry a kind, so the log call locks the cache.
+    // snapshot carry a kind, so the post-commit log would lock the
+    // cache if it still ran inside the replacement call.
     let counted_token = manager
         .create_user_session(CreateUserSessionParams {
             user: &user,
@@ -818,22 +815,144 @@ async fn replace_placeholder_cancel_during_divergence_log_removes_placeholder() 
     let mut task_user = ProxyUserCredentials::default();
     task_user.username = user.username.clone();
     task_user.max_connections = 2;
+    let username = user.username.clone();
+    let (_admission, _effect, placeholder_info, post_commit) = tokio::time::timeout(
+        Duration::from_millis(500),
+        tokio::spawn(async move {
+            let addr: SocketAddr = "127.0.0.1:55202".parse().unwrap();
+            task_manager
+                .replace_playback_id_and_connection_admission_with_placeholder(
+                    &task_user.username,
+                    2,
+                    0,
+                    &addr,
+                    "pb-replace-cancel",
+                    true,
+                    Some("tok-new"),
+                    true,
+                    Some(CreateUserSessionParams {
+                        user: &task_user,
+                        session_token: "tok-new",
+                        virtual_id: 9302,
+                        provider: "provider-a",
+                        stream_url: "http://localhost/new.m3u8",
+                        addr: &addr,
+                        connection_permission: UserConnectionPermission::Allowed,
+                        connection_kind: Some(ConnectionKind::Normal),
+                        socket_bound: false,
+                    }),
+                )
+                .await
+        }),
+    )
+    .await
+    .expect("replacement returns before the locked divergence cache")
+    .expect("replacement task joins");
+    assert!(
+        session_identity(&manager, &username, "tok-new").await.is_some(),
+        "the placeholder is committed when ownership passes to the caller"
+    );
+    let mut guard = PlaceholderCleanupGuard::new(Arc::clone(&manager), &username, "tok-new");
+    if let Some((version, identity, true)) = placeholder_info {
+        guard.arm_with_pending_generation(identity, version, post_commit.placeholder_pending_generation);
+    }
+    drop(guard);
+    drop(cache_guard);
+    for _ in 0..200 {
+        if session_identity(&manager, &username, "tok-new").await.is_none() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        session_identity(&manager, &username, "tok-new").await,
+        None,
+        "a caller cancel after the return removes the placeholder this call created"
+    );
+}
+
+/// The replacement effect must reach the caller before any
+/// post-commit await: a cancel during the divergence log otherwise
+/// drops the effect nobody else can rebuild, because the old
+/// session and stream rows are already gone from the table.
+#[tokio::test]
+async fn replace_returns_effect_before_divergence_log_awaits() {
+    let config = Config::default();
+    let geoip = Arc::new(ArcSwapOption::<GeoIp>::default());
+    let event_manager = Arc::new(EventManager::new());
+    let manager = Arc::new(ActiveUserManager::new(&config, &geoip, &event_manager));
+
+    let mut user = ProxyUserCredentials::default();
+    user.username = "user-replace-effect".to_string();
+    user.max_connections = 2;
+
+    let addr: SocketAddr = "127.0.0.1:55211".parse().unwrap();
+    let counted_token = manager
+        .create_user_session(CreateUserSessionParams {
+            user: &user,
+            session_token: "tok-effect-old",
+            virtual_id: 9311,
+            provider: "provider-a",
+            stream_url: "http://localhost/old.m3u8",
+            addr: &addr,
+            connection_permission: UserConnectionPermission::Allowed,
+            connection_kind: Some(ConnectionKind::Normal),
+            socket_bound: false,
+        })
+        .await;
+    {
+        let mut connections = manager.connections.write().await;
+        let data = connections.by_key.get_mut(&user.username).unwrap();
+        let session = data.sessions.iter_mut().find(|s| s.token == counted_token).unwrap();
+        session.lifecycle = PlaybackLifecycle::Active;
+        session.playback_id = Some(Arc::from("pb-effect"));
+        data.increment_kind(ConnectionKind::Normal);
+    }
+    // A second counted session without the playback id stays after
+    // the replacement, so the collected divergence snapshot carries
+    // a kind and the log call locks the cache.
+    let other_token = manager
+        .create_user_session(CreateUserSessionParams {
+            user: &user,
+            session_token: "tok-effect-other",
+            virtual_id: 9313,
+            provider: "provider-a",
+            stream_url: "http://localhost/other.m3u8",
+            addr: &addr,
+            connection_permission: UserConnectionPermission::Allowed,
+            connection_kind: Some(ConnectionKind::Normal),
+            socket_bound: false,
+        })
+        .await;
+    {
+        let mut connections = manager.connections.write().await;
+        let data = connections.by_key.get_mut(&user.username).unwrap();
+        let session = data.sessions.iter_mut().find(|s| s.token == other_token).unwrap();
+        session.lifecycle = PlaybackLifecycle::Active;
+        data.increment_kind(ConnectionKind::Normal);
+    }
+
+    let cache_guard = manager.divergence_cache.lock().await;
+    let task_manager = Arc::clone(&manager);
+    let mut task_user = ProxyUserCredentials::default();
+    task_user.username = user.username.clone();
+    task_user.max_connections = 2;
     let task = tokio::spawn(async move {
-        let addr: SocketAddr = "127.0.0.1:55202".parse().unwrap();
+        let addr: SocketAddr = "127.0.0.1:55212".parse().unwrap();
         task_manager
             .replace_playback_id_and_connection_admission_with_placeholder(
                 &task_user.username,
                 2,
                 0,
                 &addr,
-                "pb-replace-cancel",
+                "pb-effect",
                 true,
-                Some("tok-new"),
+                Some("tok-effect-new"),
                 true,
                 Some(CreateUserSessionParams {
                     user: &task_user,
-                    session_token: "tok-new",
-                    virtual_id: 9302,
+                    session_token: "tok-effect-new",
+                    virtual_id: 9312,
                     provider: "provider-a",
                     stream_url: "http://localhost/new.m3u8",
                     addr: &addr,
@@ -844,27 +963,10 @@ async fn replace_placeholder_cancel_during_divergence_log_removes_placeholder() 
             )
             .await
     });
-    for _ in 0..200 {
-        if manager.get_user_session(&user.username, "tok-new").await.is_some() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
-    assert!(
-        manager.get_user_session(&user.username, "tok-new").await.is_some(),
-        "the placeholder is committed before the divergence log parks"
-    );
-    task.abort();
+    let (_admission, effect, _placeholder_info, _post_commit) = tokio::time::timeout(Duration::from_millis(500), task)
+        .await
+        .expect("replacement effect must be returned before the divergence log parks on the cache lock")
+        .expect("replacement task joins");
     drop(cache_guard);
-    for _ in 0..200 {
-        if session_identity(&manager, &user.username, "tok-new").await.is_none() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    assert_eq!(
-        session_identity(&manager, &user.username, "tok-new").await,
-        None,
-        "a cancel during the post-commit awaits removes the placeholder this call created"
-    );
+    assert_eq!(effect.ended_session_tokens, vec!["tok-effect-old".to_string()]);
 }

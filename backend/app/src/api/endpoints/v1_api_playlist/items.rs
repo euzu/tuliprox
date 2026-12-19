@@ -243,7 +243,12 @@ impl StoredPlaylistRecord for PlaylistItemHeader {
 
     fn override_id(&self, aliases: &InputAliasMap) -> Option<Arc<str>> {
         let url = if self.input_url.is_empty() { &self.url } else { &self.input_url };
-        override_key_for(&self.id, url, &self.input_name, self.item_type, aliases).map(|key| key.id)
+        // Like the record impls: the input stream id is the
+        // override identity when present, because a rewritten
+        // provider id (for example "0" for a url-hash M3U input)
+        // does not name the source item the override file keys.
+        let id = if self.input_stream_id.is_empty() { &self.id } else { &self.input_stream_id };
+        override_key_for(id, url, &self.input_name, self.item_type, aliases).map(|key| key.id)
     }
 
     fn epg_channel_id(&self) -> Option<&str> { self.epg_channel_id.as_deref() }

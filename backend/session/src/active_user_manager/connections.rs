@@ -187,7 +187,7 @@ impl ConnectionAdmission {
 }
 
 #[derive(Debug, Clone, Copy)]
-pub(super) struct PromotionAction {
+pub(crate) struct PromotionAction {
     pub(super) addr: SocketAddr,
     pub(super) uid: u32,
     pub(super) new_priority: i8,

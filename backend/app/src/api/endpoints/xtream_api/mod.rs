@@ -655,6 +655,9 @@ async fn xtream_player_api_stream_with_query(
             if is_head {
                 return radio_head_response(app_state, &station_id, req_headers).await.into_response();
             }
+            if !crate::api::api_utils::radio_station_request_valid(app_state, &input, &station_id).await {
+                return axum::http::StatusCode::NOT_FOUND.into_response();
+            }
             let guarded = crate::api::api_utils::resolve_guarded_admission(
                 app_state,
                 &user,
@@ -679,6 +682,7 @@ async fn xtream_player_api_stream_with_query(
                 guarded.admission.kind().unwrap_or(crate::api::model::ConnectionKind::Normal),
                 Some(guarded.playback_session_token.as_str()),
                 Some(guarded.request_class),
+                guarded.grace_mode,
                 Some(guarded.transition_guard),
                 is_head,
             )
@@ -1547,6 +1551,7 @@ pub(in crate::api) async fn xtream_player_api_stream_with_resolved_target(
                 shared::model::UserConnectionPermission::Allowed,
                 crate::api::model::ConnectionKind::Normal,
                 Some(playback_session_token.as_str()),
+                None,
                 None,
                 None,
                 is_head,

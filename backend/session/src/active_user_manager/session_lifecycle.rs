@@ -777,9 +777,17 @@ impl ActiveUserManager {
         username: &str,
         token: &str,
         expected_version: u64,
+        expected_transition_version: u64,
         wake_source: PendingProviderWakeSource,
     ) {
-        self.activate_pending_provider_inner(username, token, expected_version, wake_source).await;
+        self.activate_pending_provider_inner(
+            username,
+            token,
+            expected_version,
+            expected_transition_version,
+            wake_source,
+        )
+        .await;
     }
 
     /// Activates one pending-provider session in one write. The
@@ -790,6 +798,7 @@ impl ActiveUserManager {
         username: &str,
         token: &str,
         expected_version: u64,
+        expected_transition_version: u64,
         wake_source: PendingProviderWakeSource,
     ) {
         let mut user_connections = self.write_connections().await;
@@ -804,6 +813,9 @@ impl ActiveUserManager {
             _ => return,
         };
         if pending_version != expected_version {
+            return;
+        }
+        if connection_data.sessions[session_index].transition_version != expected_transition_version {
             return;
         }
         let session = &mut connection_data.sessions[session_index];
@@ -1194,6 +1206,7 @@ impl ActiveUserManager {
         username: &str,
         token: &str,
         expected_version: u64,
+        expected_transition_version: u64,
         wake_source: PendingProviderWakeSource,
     ) {
         let mut user_connections = self.write_connections().await;
@@ -1208,6 +1221,9 @@ impl ActiveUserManager {
             _ => return,
         };
         if pending_version != expected_version {
+            return;
+        }
+        if connection_data.sessions[session_index].transition_version != expected_transition_version {
             return;
         }
         // Capture counted status BEFORE lifecycle changes.
@@ -1237,6 +1253,18 @@ impl ActiveUserManager {
     /// kind replaces the stored admission kind and is the kind the
     /// counters take, so a kind granted by the decision is counted
     /// exactly once.
+    fn grace_fence_matches(session: &UserSession, fence: GraceResolutionFence) -> bool {
+        match fence {
+            GraceResolutionFence::GraceActive(version) => {
+                session.lifecycle == PlaybackLifecycle::GraceActive && session.transition_version == version
+            }
+            GraceResolutionFence::PendingProvider { version, transition_version } => {
+                session.transition_version == transition_version
+                    && matches!(&session.lifecycle, PlaybackLifecycle::PendingProvider { data } if data.version == version)
+            }
+        }
+    }
+
     pub async fn resolve_grace_at_timeout(
         &self,
         username: &str,
@@ -1256,15 +1284,7 @@ impl ActiveUserManager {
             if session.identity() != identity {
                 return;
             }
-            let fence_matches = match fence {
-                GraceResolutionFence::GraceActive(version) => {
-                    session.lifecycle == PlaybackLifecycle::GraceActive && session.transition_version == version
-                }
-                GraceResolutionFence::PendingProvider(version) => {
-                    matches!(&session.lifecycle, PlaybackLifecycle::PendingProvider { data } if data.version == version)
-                }
-            };
-            if !fence_matches {
+            if !Self::grace_fence_matches(session, fence) {
                 return;
             }
             let counted = session.lifecycle.is_counted();
@@ -1315,7 +1335,7 @@ impl ActiveUserManager {
                     }
                     divergence = Some(Self::collect_divergence_snapshot(connection_data, username));
                 }
-                (GraceResolutionFence::PendingProvider(_), Some(decided_kind)) => {
+                (GraceResolutionFence::PendingProvider { .. }, Some(decided_kind)) => {
                     let session = &mut connection_data.sessions[session_index];
                     if let PlaybackLifecycle::PendingProvider { data } = &mut session.lifecycle {
                         data.wake_source = Some(PendingProviderWakeSource::Timeout);
@@ -1329,7 +1349,7 @@ impl ActiveUserManager {
                     // the published connection total.
                     connection_changed = true;
                 }
-                (GraceResolutionFence::PendingProvider(_), None) => {
+                (GraceResolutionFence::PendingProvider { .. }, None) => {
                     let session = &mut connection_data.sessions[session_index];
                     Self::clear_session_pending_with_permission(
                         session,
@@ -1383,12 +1403,16 @@ impl ActiveUserManager {
         addrs
     }
 
-    pub async fn pending_provider_version(&self, username: &str, token: &str) -> Option<u64> {
+    /// The pending-provider fence of one session: its pending data
+    /// version and its transition version. Timers capture both so a
+    /// same-token adoption, which advances only the transition
+    /// version, fences them off.
+    pub async fn pending_provider_fence(&self, username: &str, token: &str) -> Option<(u64, u64)> {
         let user_connections = self.connections.read().await;
         let connection_data = user_connections.by_key.get(username)?;
         let session = connection_data.sessions.iter().find(|session| session.token == token)?;
         match &session.lifecycle {
-            PlaybackLifecycle::PendingProvider { data } => Some(data.version),
+            PlaybackLifecycle::PendingProvider { data } => Some((data.version, session.transition_version)),
             _ => None,
         }
     }

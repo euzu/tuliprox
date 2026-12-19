@@ -26,7 +26,7 @@ pub fn sanitize_title(title: &str) -> String {
 }
 
 /// Cuts a title to at most `max_bytes` bytes on a char boundary.
-fn cap_title(title: &str, max_bytes: usize) -> &str {
+pub(crate) fn cap_title(title: &str, max_bytes: usize) -> &str {
     if title.len() <= max_bytes {
         return title;
     }

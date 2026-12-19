@@ -281,6 +281,25 @@ fn hidden_input_class(classes: &HashMap<String, Vec<String>>, name: &str) -> Vec
     classes.get(name).cloned().unwrap_or_else(|| vec![name.to_string()])
 }
 
+/// Maps every input name (parent or alias) to its full identity
+/// class, parent first. Override files store the parent name while
+/// catalog rows loaded through an alias carry the alias name, so
+/// every lookup by input name must try the whole class.
+pub fn input_identity_classes(sources: Option<&shared::model::SourcesConfigDto>) -> HashMap<String, Vec<String>> {
+    let mut classes = HashMap::new();
+    let Some(sources) = sources else { return classes };
+    for input in &sources.inputs {
+        let mut class = vec![input.name.to_string()];
+        if let Some(aliases) = &input.aliases {
+            class.extend(aliases.iter().map(|alias| alias.name.to_string()));
+        }
+        for member in &class {
+            classes.insert(member.clone(), class.clone());
+        }
+    }
+    classes
+}
+
 pub fn hidden_item_keys(
     entries: &[OverrideEntryDto],
     parent_input: &str,
@@ -557,6 +576,29 @@ pub fn entry_fields_map(entries: &[OverrideEntryDto], fallback_input: &str) -> O
         .collect()
 }
 
+/// The stored fields of `item` in one override-file map. The item
+/// carries its runtime input name (an alias for alias-loaded rows)
+/// while the file stores the parent name, so the lookup tries the
+/// whole identity class of the item name.
+fn entry_for_item(
+    map: &OverrideEntryFieldMap,
+    item: &UiPlaylistItem,
+    classes: &HashMap<String, Vec<String>>,
+) -> Option<BTreeMap<String, serde_json::Value>> {
+    let (input, kind, id) = item_override_key(item);
+    if let Some(fields) = map.get(&(input.clone(), kind, id.clone())) {
+        return Some(fields.clone());
+    }
+    for member in hidden_input_class(classes, &input) {
+        if member != input {
+            if let Some(fields) = map.get(&(member, kind, id.clone())) {
+                return Some(fields.clone());
+            }
+        }
+    }
+    None
+}
+
 /// Builds file-derived provenance for `item` without per-item server round trips.
 #[must_use]
 pub fn provenance_from_override_files(
@@ -564,12 +606,18 @@ pub fn provenance_from_override_files(
     target_entries: Option<&OverrideEntryFieldMap>,
     input_entries: Option<&OverrideEntryFieldMap>,
     item: &UiPlaylistItem,
+    classes: &HashMap<String, Vec<String>>,
 ) -> Option<OverrideProvenanceDto> {
-    let key = item_override_key(item);
-    let target_override =
-        if scope == OverrideScopeDto::Input { target_entries.and_then(|map| map.get(&key).cloned()) } else { None };
-    let input_override =
-        if scope == OverrideScopeDto::Target { input_entries.and_then(|map| map.get(&key).cloned()) } else { None };
+    let target_override = if scope == OverrideScopeDto::Input {
+        target_entries.and_then(|map| entry_for_item(map, item, classes))
+    } else {
+        None
+    };
+    let input_override = if scope == OverrideScopeDto::Target {
+        input_entries.and_then(|map| entry_for_item(map, item, classes))
+    } else {
+        None
+    };
     if target_override.is_none() && input_override.is_none() {
         return None;
     }
@@ -657,6 +705,36 @@ fn collect_wanted_entries(
     }
 }
 
+/// The stored fields of the entry `patch` restores from, found under any member of the
+/// patch input identity class (stored entries carry the parent name).
+fn undo_stored_fields<'a>(
+    entries: &'a HashMap<(String, &'static str, String), BTreeMap<String, serde_json::Value>>,
+    patch: &ItemPatchDto,
+    classes: &HashMap<String, Vec<String>>,
+) -> Option<&'a BTreeMap<String, serde_json::Value>> {
+    let parent = patch.input.clone().unwrap_or_default();
+    hidden_input_class(classes, &parent)
+        .iter()
+        .find_map(|member| entries.get(&(member.clone(), kind_key(patch.kind), patch.id.clone())))
+}
+
+/// The wanted entries of one override file under the expanded identity classes, in file order.
+/// Only these entries travel into the undo snapshot and the provenance cache.
+fn filter_wanted_entries(
+    entries: &[OverrideEntryDto],
+    key_name: &str,
+    wanted: &HashSet<(String, &'static str, String)>,
+) -> Vec<OverrideEntryDto> {
+    entries
+        .iter()
+        .filter(|entry| {
+            let parent = entry.input.clone().unwrap_or_else(|| key_name.to_string());
+            wanted.contains(&(parent, kind_key(entry.kind), entry.id.clone()))
+        })
+        .cloned()
+        .collect()
+}
+
 /// Reads the current override files and builds the restore patches, captured revisions, and
 /// file entries for `patches`. A failed read fails the whole capture: guessing the previous
 /// state from an empty file would turn every existing override into a reset on undo.
@@ -665,6 +743,7 @@ pub async fn capture_undo_state(
     scope: OverrideScopeDto,
     target_name: Option<&str>,
     patches: &[ItemPatchDto],
+    classes: &HashMap<String, Vec<String>>,
 ) -> Result<CapturedUndo, String> {
     let mut entries: HashMap<(String, &'static str, String), BTreeMap<String, serde_json::Value>> = HashMap::new();
     let mut revisions: HashMap<String, String> = HashMap::new();
@@ -687,10 +766,15 @@ pub async fn capture_undo_state(
             }
         }
     }
-    let wanted: HashSet<(String, &'static str, String)> = patches
-        .iter()
-        .map(|patch| (patch.input.clone().unwrap_or_default(), kind_key(patch.kind), patch.id.clone()))
-        .collect();
+    // Patches name the runtime input (an alias for alias-loaded items) while stored
+    // entries carry the parent name, so the wanted set covers the whole identity class.
+    let mut wanted: HashSet<(String, &'static str, String)> = HashSet::new();
+    for patch in patches {
+        let input = patch.input.clone().unwrap_or_default();
+        for member in hidden_input_class(classes, &input) {
+            wanted.insert((member, kind_key(patch.kind), patch.id.clone()));
+        }
+    }
     for (key_name, file_scope, file_name) in files {
         match services.playlist.get_overrides(file_scope, &file_name).await {
             Ok(Some(file)) => {
@@ -699,7 +783,8 @@ pub async fn capture_undo_state(
                 }
                 revisions.insert(file_name.clone(), file.revision);
                 collect_wanted_entries(&file.entries, &key_name, &wanted, &mut entries);
-                entries_by_file.insert((file_scope, file_name), file.entries);
+                let kept = filter_wanted_entries(&file.entries, &key_name, &wanted);
+                entries_by_file.insert((file_scope, file_name), kept);
             }
             Ok(None) => {
                 revisions.insert(file_name, String::new());
@@ -710,8 +795,7 @@ pub async fn capture_undo_state(
     let restore_patches = patches
         .iter()
         .map(|patch| {
-            let parent = patch.input.clone().unwrap_or_default();
-            let fields = entries.get(&(parent.clone(), kind_key(patch.kind), patch.id.clone()));
+            let fields = undo_stored_fields(&entries, patch, classes);
             let restore = match fields {
                 Some(fields) => previous_patch_from_entry(fields, &patch.patch),
                 None => previous_patch_from_entry(&BTreeMap::new(), &patch.patch),
@@ -904,6 +988,7 @@ pub(crate) async fn patch_items_with_provenance(
     target_name: Option<&str>,
     cached_entries: Option<&CachedOverrideEntries>,
     rating_source: ImdbRatingSource,
+    classes: &HashMap<String, Vec<String>>,
 ) -> (Vec<UiPlaylistItem>, Option<String>) {
     patch_items_with_provenance_using(
         items_and_patches,
@@ -912,6 +997,7 @@ pub(crate) async fn patch_items_with_provenance(
         target_name,
         cached_entries,
         rating_source,
+        classes,
         |file_scope, file_name| async move {
             services.playlist.get_overrides(file_scope, &file_name).await.map_err(|err| err.to_string())
         },
@@ -937,6 +1023,7 @@ pub(crate) async fn patch_items_with_provenance_using<FOv, FutOv, FIt, FutIt>(
     target_name: Option<&str>,
     cached_entries: Option<&CachedOverrideEntries>,
     rating_source: ImdbRatingSource,
+    classes: &HashMap<String, Vec<String>>,
     fetch_overrides: FOv,
     fetch_override_item: FIt,
 ) -> (Vec<UiPlaylistItem>, Option<String>)
@@ -1052,7 +1139,8 @@ where
                     provider_indices.push(idx);
                 }
                 Some(LayerRead::Verified(target_map)) => {
-                    file_provenances[idx] = provenance_from_override_files(scope, Some(target_map), None, item);
+                    file_provenances[idx] =
+                        provenance_from_override_files(scope, Some(target_map), None, item, classes);
                     if item_needs_provider_provenance(patch, scope, target_id, file_provenances[idx].as_ref()) {
                         provider_indices.push(idx);
                     }
@@ -1075,7 +1163,8 @@ where
                             provider_indices.push(idx);
                         }
                         Some(LayerRead::Verified(input_map)) => {
-                            file_provenances[idx] = provenance_from_override_files(scope, None, Some(input_map), item);
+                            file_provenances[idx] =
+                                provenance_from_override_files(scope, None, Some(input_map), item, classes);
                             if item_needs_provider_provenance(patch, scope, target_id, file_provenances[idx].as_ref()) {
                                 provider_indices.push(idx);
                             }
@@ -1140,12 +1229,14 @@ pub async fn patch_items_with_own_patches(
     target_name: Option<&str>,
     cached_entries: Option<&CachedOverrideEntries>,
     rating_source: ImdbRatingSource,
+    classes: &HashMap<String, Vec<String>>,
 ) -> (Vec<UiPlaylistItem>, Option<String>) {
     let pairs: Vec<(&Rc<UiPlaylistItem>, &ItemOverridePatch)> = items
         .iter()
         .filter_map(|item| patches.iter().find(|patch| patch_matches_item(patch, item)).map(|own| (item, &own.patch)))
         .collect();
-    patch_items_with_provenance(services, pairs, scope, target_id, target_name, cached_entries, rating_source).await
+    patch_items_with_provenance(services, pairs, scope, target_id, target_name, cached_entries, rating_source, classes)
+        .await
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1449,6 +1540,7 @@ async fn apply_and_patch(
     rating_source: ImdbRatingSource,
     capture_undo: bool,
     reuse_undo_patches: Option<Vec<ItemPatchDto>>,
+    classes: &HashMap<String, Vec<String>>,
 ) -> ApplyBulkResult {
     // The undo snapshot reads the pre-save state, but it only
     // becomes visible once at least one save succeeded; a failed capture
@@ -1459,7 +1551,7 @@ async fn apply_and_patch(
     // keeps the first restore point, while a field another editor
     // changed in between restores to the fresh value.
     let captured = if capture_undo {
-        capture_undo_state(services, scope, target_name.as_deref(), &patches).await.ok()
+        capture_undo_state(services, scope, target_name.as_deref(), &patches, classes).await.ok()
     } else {
         None
     };
@@ -1490,6 +1582,7 @@ async fn apply_and_patch(
         target_name.as_deref(),
         cached_entries.as_ref(),
         rating_source,
+        classes,
     )
     .await;
     ApplyBulkResult {
@@ -1558,7 +1651,10 @@ pub struct BulkToolsProps {
 pub fn BulkTools(props: &BulkToolsProps) -> Html {
     let translate = use_translation();
     let services = use_service_context();
-    let rating_source = explorer_rating_source(use_context::<crate::app::context::ConfigContext>().as_ref());
+    let config_ctx = use_context::<crate::app::context::ConfigContext>();
+    let rating_source = explorer_rating_source(config_ctx.as_ref());
+    let identity_classes =
+        input_identity_classes(config_ctx.as_ref().and_then(|ctx| ctx.config.as_ref()).map(|cfg| &cfg.sources));
     let items = props.items.clone();
     let first_kind = items.first().map(|item| OverrideItemKind::from(item.item_type));
     let is_live = first_kind == Some(OverrideItemKind::Live);
@@ -1676,6 +1772,7 @@ pub fn BulkTools(props: &BulkToolsProps) -> Html {
                 let target_name = target_name.clone();
                 let rewrite_provenances = rewrite_provenances.clone();
                 let items = items.clone();
+                let identity_classes = identity_classes.clone();
                 is_saving.set(true);
                 error_message.set(None);
                 spawn_local(async move {
@@ -1758,6 +1855,7 @@ pub fn BulkTools(props: &BulkToolsProps) -> Html {
                         rating_source,
                         on_capture_undo.is_some(),
                         reuse_undo_patches,
+                        &identity_classes,
                     )
                     .await;
                     if !generation.matches_source(&latest_generation.borrow()) {
@@ -2394,6 +2492,7 @@ pub async fn apply_undo_snapshot(
     target_id: Option<u16>,
     target_name: Option<&str>,
     rating_source: ImdbRatingSource,
+    classes: &HashMap<String, Vec<String>>,
 ) -> ApplyUndoOutcome {
     apply_undo_snapshot_with(
         snapshot,
@@ -2401,6 +2500,7 @@ pub async fn apply_undo_snapshot(
         target_id,
         target_name,
         rating_source,
+        classes,
         |file_scope, file_name| async move {
             services.playlist.get_overrides(file_scope, &file_name).await.map_err(|err| err.to_string())
         },
@@ -2419,6 +2519,7 @@ pub(crate) async fn apply_undo_snapshot_with<FOv, FutOv, FSave, FutSave, FIt, Fu
     target_id: Option<u16>,
     target_name: Option<&str>,
     rating_source: ImdbRatingSource,
+    classes: &HashMap<String, Vec<String>>,
     fetch_overrides: FOv,
     save_request: FSave,
     fetch_override_item: FIt,
@@ -2457,6 +2558,7 @@ where
         target_name.or(snapshot.target_name.as_deref()),
         None,
         rating_source,
+        classes,
         fetch_overrides,
         fetch_override_item,
     )

@@ -397,6 +397,7 @@ async fn acquire_track_transition_at(
 struct TrackStreamSetup {
     token: String,
     request_class: PlaybackRequestClass,
+    grace_mode: Option<crate::api::model::GraceMode>,
     permission: UserConnectionPermission,
     kind: ConnectionKind,
     channel: StreamChannel,
@@ -414,7 +415,7 @@ async fn track_stream_setup(
     let virtual_id = track_virtual_id(track);
     let token = track_session_token(&req.fingerprint, &user.username, track);
     let user_session = req.state.active_users.get_and_update_user_session(&user.username, &token).await;
-    let (admission, _grace_mode, request_class) = resolve_playback_request_admission(
+    let (admission, grace_mode, request_class) = resolve_playback_request_admission(
         &req.state.admission_ctx(),
         credentials,
         &req.fingerprint,
@@ -450,6 +451,7 @@ async fn track_stream_setup(
     Ok(TrackStreamSetup {
         token,
         request_class,
+        grace_mode,
         permission: admission.permission(),
         kind: admission.kind().unwrap_or(ConnectionKind::Normal),
         channel,
@@ -733,6 +735,7 @@ async fn serve_transcoded(
         setup.kind,
         Some(&setup.token),
         Some(setup.request_class),
+        setup.grace_mode,
         stream,
     )
     .await
@@ -2146,6 +2149,24 @@ mod tests {
             super::resolve_cover(&view, &by_title("Three")),
             album_cover,
             "a track without a custom cover falls back to the album cover"
+        );
+
+        let track_of =
+            |title: &str| index.tracks().iter().find(|track| track.title.as_ref() == title).expect("fixture track");
+        let one = track_of("One");
+        assert_eq!(
+            super::super::model::track_child_view(&view, one, None).cover_art.as_deref(),
+            Some(one.id.as_ref()),
+            "a custom-cover track advertises its own id as the cover id"
+        );
+        let two = track_of("Two");
+        assert_eq!(super::super::model::track_child_view(&view, two, None).cover_art.as_deref(), Some(two.id.as_ref()));
+        assert_ne!(one.id, two.id);
+        let three = track_of("Three");
+        assert_eq!(
+            super::super::model::track_child_view(&view, three, None).cover_art.as_deref(),
+            Some(index.albums()[0].id.as_ref()),
+            "a track without a custom cover advertises the album cover id"
         );
     }
 

@@ -46,7 +46,7 @@ pub(super) struct GracePeriodParams {
     pub(super) waker: Option<Arc<AtomicWaker>>,
     pub(super) hold_stream: bool,
     pub(super) capacity_notify: Arc<Notify>,
-    pub(super) pending_provider_version: Option<u64>,
+    pub(super) pending_provider_fence: Option<(u64, u64)>,
     // The `transition_version` of the session if it is in `GraceActive` lifecycle.
     // Used by the grace task to confirm the session is still in `GraceActive` before resolving.
     pub(super) grace_active_version: Option<u64>,
@@ -261,9 +261,9 @@ pub(crate) async fn create_active_client_stream(
     let provisioning_stop_signal = provisioning_info.as_ref().map(|info| info.stop_signal.clone());
     let hold_stream = stream_details.grace_period.hold_stream;
     let capacity_notify = app_state.connection_manager.capacity_notified();
-    let pending_provider_version = if hold_stream {
+    let pending_provider_fence = if hold_stream {
         if let Some(token) = session_token {
-            app_state.active_users.pending_provider_version(&user.username, token).await
+            app_state.active_users.pending_provider_fence(&user.username, token).await
         } else {
             None
         }
@@ -331,7 +331,7 @@ pub(crate) async fn create_active_client_stream(
         waker: grace_waker,
         hold_stream,
         capacity_notify,
-        pending_provider_version,
+        pending_provider_fence,
         grace_active_version,
         grace_resolution_context: owned_grace_ctx,
         grace_kind: Some(connection_kind),
