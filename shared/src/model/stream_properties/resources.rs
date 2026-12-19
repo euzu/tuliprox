@@ -13,6 +13,19 @@ pub(super) fn movie_backdrop_index(field: &str) -> Option<usize> {
     index.parse().ok()
 }
 
+/// The unindexed series field is an alias for the first backdrop; numbered links use the stored array index.
+pub(super) fn series_backdrop_index(field: &str) -> Option<usize> {
+    let suffix = field.strip_prefix("backdrop_path")?;
+    if suffix.is_empty() {
+        return Some(0);
+    }
+    let index = suffix.strip_prefix('_')?;
+    if !index.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    index.parse().ok()
+}
+
 /// Field names accepted by resource-proxy endpoints. This is deliberately defined beside the
 /// resource traversal and selector so adding a new endpoint-visible resource has one review site.
 ///

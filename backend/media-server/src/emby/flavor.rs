@@ -111,6 +111,7 @@ pub struct EmbyImageRefParts<'a> {
     pub item_id: &'a str,
     pub image_kind: &'a str,
     pub tag: Option<&'a str>,
+    pub image_index: Option<u32>,
 }
 
 /// Wire differences between Emby and Jellyfin, selected at compile time so the
@@ -132,6 +133,7 @@ pub trait EmbyFamilyFlavor: sealed::Sealed + Send + Sync + 'static {
         item_id: &Arc<str>,
         image_kind: Arc<str>,
         tag: Option<Arc<str>>,
+        image_index: Option<u32>,
     ) -> MediaServerImageRef;
 
     /// `None` when the reference belongs to a different media-server kind.
@@ -198,6 +200,7 @@ macro_rules! impl_emby_family_flavor {
                 item_id: &::std::sync::Arc<str>,
                 image_kind: ::std::sync::Arc<str>,
                 tag: Option<::std::sync::Arc<str>>,
+                image_index: Option<u32>,
             ) -> $crate::MediaServerImageRef {
                 $crate::MediaServerImageRef::$flavor {
                     input_name: ::std::sync::Arc::clone(input_name),
@@ -205,6 +208,7 @@ macro_rules! impl_emby_family_flavor {
                     item_id: ::std::sync::Arc::clone(item_id),
                     image_kind,
                     tag,
+                    image_index,
                 }
             }
 
@@ -228,13 +232,14 @@ macro_rules! impl_emby_family_flavor {
                 image_ref: &$crate::MediaServerImageRef,
             ) -> Option<$crate::emby::flavor::EmbyImageRefParts<'_>> {
                 match image_ref {
-                    $crate::MediaServerImageRef::$flavor { input_name, server_id, item_id, image_kind, tag } => {
+                    $crate::MediaServerImageRef::$flavor { input_name, server_id, item_id, image_kind, tag, image_index } => {
                         Some($crate::emby::flavor::EmbyImageRefParts {
                             input_name,
                             server_id,
                             item_id,
                             image_kind,
                             tag: tag.as_deref(),
+                            image_index: *image_index,
                         })
                     }
                     _ => None,

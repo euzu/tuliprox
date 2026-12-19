@@ -7,6 +7,24 @@ pub enum ClusterFlagsInputMode {
     #[default]
     NoneIsAll,
     NoneIsNone,
+    // An omitted value displays as all clusters, but removing the last selected
+    // cluster stays an explicit empty selection instead of the omitted value.
+    PreserveEmpty,
+}
+
+fn flags_for_value(mode: ClusterFlagsInputMode, value: Option<ClusterFlags>) -> ClusterFlags {
+    value.unwrap_or_else(|| match mode {
+        ClusterFlagsInputMode::NoneIsAll | ClusterFlagsInputMode::PreserveEmpty => ClusterFlags::all(),
+        ClusterFlagsInputMode::NoneIsNone => ClusterFlags::empty(),
+    })
+}
+
+fn emitted_cluster_flags(mode: ClusterFlagsInputMode, new_flags: ClusterFlags) -> Option<ClusterFlags> {
+    if new_flags.is_empty() && mode != ClusterFlagsInputMode::PreserveEmpty {
+        None
+    } else {
+        Some(new_flags)
+    }
 }
 
 #[derive(Properties, Clone, PartialEq, Debug)]
@@ -28,43 +46,24 @@ pub struct ClusterFlagsInputProps {
 pub fn ClusterFlagsInput(props: &ClusterFlagsInputProps) -> Html {
     let translate = use_translation();
 
-    let flags = use_state(|| {
-        props.value.unwrap_or_else(|| match props.mode {
-            ClusterFlagsInputMode::NoneIsAll => ClusterFlags::all(),
-            ClusterFlagsInputMode::NoneIsNone => ClusterFlags::empty(),
-        })
-    });
+    let flags = use_state(|| flags_for_value(props.mode, props.value));
     {
         let set_flags = flags.clone();
         use_effect_with((props.value, props.mode), move |(val, cmode)| {
-            set_flags.set((*val).unwrap_or_else(|| match cmode {
-                ClusterFlagsInputMode::NoneIsAll => ClusterFlags::all(),
-                ClusterFlagsInputMode::NoneIsNone => ClusterFlags::empty(),
-            }));
+            set_flags.set(flags_for_value(*cmode, *val));
         });
     }
 
-    let handle_change = {
-        let onchange = props.on_change.clone();
-        let name = props.name.clone();
-        Callback::from(move |new_flags: Option<ClusterFlags>| {
-            let cluster_flags = if new_flags.is_none_or(|f| f.is_empty()) { None } else { new_flags };
-            let name = name.clone();
-            onchange.emit((name, cluster_flags));
-        })
-    };
-
     let handle_flag_click = {
         let current_flags = flags.clone();
+        let onchange = props.on_change.clone();
+        let name = props.name.clone();
+        let mode = props.mode;
         Callback::from(move |new_flag| {
             let mut new_flags = *current_flags;
             new_flags.toggle(new_flag);
             current_flags.set(new_flags);
-            if new_flags.is_empty() {
-                handle_change.emit(None);
-            } else {
-                handle_change.emit(Some(new_flags));
-            }
+            onchange.emit((name.clone(), emitted_cluster_flags(mode, new_flags)));
         })
     };
 
@@ -102,5 +101,40 @@ pub fn ClusterFlagsInput(props: &ClusterFlagsInputProps) -> Html {
               { render_cluster() }
             </div>
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{emitted_cluster_flags, flags_for_value, ClusterFlagsInputMode};
+    use shared::model::ClusterFlags;
+
+    #[test]
+    fn preserve_empty_mode_keeps_an_explicit_empty_selection() {
+        assert_eq!(
+            emitted_cluster_flags(ClusterFlagsInputMode::PreserveEmpty, ClusterFlags::empty()),
+            Some(ClusterFlags::empty())
+        );
+        assert_eq!(
+            emitted_cluster_flags(ClusterFlagsInputMode::PreserveEmpty, ClusterFlags::Vod),
+            Some(ClusterFlags::Vod)
+        );
+        assert_eq!(flags_for_value(ClusterFlagsInputMode::PreserveEmpty, None), ClusterFlags::all());
+        assert_eq!(
+            flags_for_value(ClusterFlagsInputMode::PreserveEmpty, Some(ClusterFlags::empty())),
+            ClusterFlags::empty()
+        );
+    }
+
+    #[test]
+    fn default_modes_still_emit_none_for_an_empty_selection() {
+        assert_eq!(emitted_cluster_flags(ClusterFlagsInputMode::NoneIsAll, ClusterFlags::empty()), None);
+        assert_eq!(emitted_cluster_flags(ClusterFlagsInputMode::NoneIsNone, ClusterFlags::empty()), None);
+        assert_eq!(
+            emitted_cluster_flags(ClusterFlagsInputMode::NoneIsAll, ClusterFlags::Live),
+            Some(ClusterFlags::Live)
+        );
+        assert_eq!(flags_for_value(ClusterFlagsInputMode::NoneIsAll, None), ClusterFlags::all());
+        assert_eq!(flags_for_value(ClusterFlagsInputMode::NoneIsNone, None), ClusterFlags::empty());
     }
 }

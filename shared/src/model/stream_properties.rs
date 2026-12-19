@@ -295,11 +295,10 @@ impl StreamProperties {
 
     pub fn resolve_resource_url(&self, field: &str) -> Option<Arc<str>> {
         if field.starts_with("backdrop_path") {
+            let index = resources::series_backdrop_index(field)?;
             if let StreamProperties::Series(series) = self {
                 if let Some(backdrop) = series.backdrop_path.as_ref() {
-                    if let Some(url) = backdrop.first() {
-                        return Some(Arc::clone(url));
-                    }
+                    return backdrop.get(index).cloned();
                 }
             }
             return None;

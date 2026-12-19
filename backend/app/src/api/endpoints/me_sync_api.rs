@@ -31,7 +31,6 @@ const HEADER_SYNC_DEVICE: &str = "x-sync-device";
 const HEADER_SYNC_LABEL: &str = "x-sync-label";
 const HEADER_SYNC_REVOKE: &str = "x-sync-revoke";
 const HEADER_PLAYER_APP: &str = "x-player-app";
-const HEADER_VESPERTV_APP: &str = "x-vespertv-app";
 
 const HEADER_SYNC_ERROR: HeaderName = HeaderName::from_static("x-sync-error");
 const HEADER_SYNC_MAX_DEVICES: HeaderName = HeaderName::from_static("x-sync-max-devices");
@@ -83,35 +82,11 @@ impl SyncRateLimiter {
     }
 }
 
-/// Remembers which deprecated sync names a user already used, so each one warns once per user
-/// instead of once per request.
-#[derive(Debug, Default)]
-pub struct SyncDeprecationLog {
-    seen: Mutex<std::collections::HashSet<(String, &'static str)>>,
-}
-
-impl SyncDeprecationLog {
-    fn warn_once(&self, username: &str, kind: &'static str, message: &str) {
-        let mut seen = self.seen.lock().unwrap_or_else(PoisonError::into_inner);
-        if seen.insert((username.to_owned(), kind)) {
-            log::warn!("{message} (user '{username}')");
-        }
-    }
-
-    #[cfg(test)]
-    fn warned(&self, username: &str, kind: &'static str) -> bool {
-        self.seen.lock().unwrap_or_else(PoisonError::into_inner).contains(&(username.to_owned(), kind))
-    }
-}
-
-/// Per-router sync dependencies shared by the handlers. One instance is built per mount; the new
-/// and deprecated mounts share one rate limiter and one deprecation log.
+/// Per-router sync dependencies shared by the handlers.
 #[derive(Debug)]
 pub struct SyncRouteState {
     limiter: Arc<SyncRateLimiter>,
     clock: SyncClock,
-    deprecation_log: Arc<SyncDeprecationLog>,
-    deprecated_mount: bool,
 }
 
 fn sync_storage_root(app_config: &AppConfig) -> PathBuf { app_config.resolve_storage_dir().join(SYNC_DIR_NAME) }
@@ -151,7 +126,6 @@ fn insert_no_store(headers: &mut HeaderMap) {
 }
 
 /// Enforces `player_features.sync` and the per-user hourly rate limit, returning the sync storage root.
-/// The deprecated route mount and the deprecated app header keep working and warn once per user.
 #[allow(clippy::result_large_err)]
 fn authorize_sync(
     app_state: &AppState,
@@ -166,23 +140,8 @@ fn authorize_sync(
     if !route_state.limiter.allow(&api_user.user.username, now) {
         return Err(StatusCode::TOO_MANY_REQUESTS.into_response());
     }
-    if route_state.deprecated_mount {
-        route_state.deprecation_log.warn_once(
-            &api_user.user.username,
-            "route",
-            "Deprecated sync route used: /me/vesper-sync; migrate to /me/sync",
-        );
-    }
     if let Some(app) = optional_header(headers, HEADER_PLAYER_APP) {
         log::debug!("Sync request from '{}' (X-Player-App: {app})", api_user.user.username);
-    }
-    if let Some(app_version) = optional_header(headers, HEADER_VESPERTV_APP) {
-        log::debug!("Sync request from '{}' (X-VesperTV-App: {app_version})", api_user.user.username);
-        route_state.deprecation_log.warn_once(
-            &api_user.user.username,
-            "header",
-            "Deprecated sync header used: X-VesperTV-App; migrate to X-Player-App",
-        );
     }
     Ok(sync_storage_root(&app_state.app_config))
 }
@@ -470,51 +429,20 @@ async fn delete_sync_device_slot(
     }
 }
 
-/// Builds the `/me/sync` and deprecated `/me/vesper-sync` sub-routers over one shared rate limiter
-/// and deprecation log, so both mounts serve the same data under the same limits.
-pub fn me_sync_api_routers() -> (Router<Arc<AppState>>, Router<Arc<AppState>>) {
-    me_sync_api_routers_with_limit_clock_log(
-        DEFAULT_SYNC_HOURLY_LIMIT,
-        SyncClock::system,
-        Arc::new(SyncDeprecationLog::default()),
-    )
+/// Builds the `/me/sync` sub-router.
+pub fn me_sync_api_router() -> Router<Arc<AppState>> {
+    me_sync_api_router_with_limit_and_clock(DEFAULT_SYNC_HOURLY_LIMIT, SyncClock::system())
 }
 
-#[cfg(test)]
 fn me_sync_api_router_with_limit_and_clock(limit_per_hour: u32, clock: SyncClock) -> Router<Arc<AppState>> {
-    me_sync_api_router_for_mount(
-        Arc::new(SyncRateLimiter::new(limit_per_hour)),
-        clock,
-        Arc::new(SyncDeprecationLog::default()),
-        false,
-    )
-}
-
-fn me_sync_api_routers_with_limit_clock_log(
-    limit_per_hour: u32,
-    make_clock: impl Fn() -> SyncClock,
-    deprecation_log: Arc<SyncDeprecationLog>,
-) -> (Router<Arc<AppState>>, Router<Arc<AppState>>) {
     let limiter = Arc::new(SyncRateLimiter::new(limit_per_hour));
-    (
-        me_sync_api_router_for_mount(Arc::clone(&limiter), make_clock(), Arc::clone(&deprecation_log), false),
-        me_sync_api_router_for_mount(limiter, make_clock(), deprecation_log, true),
-    )
-}
-
-fn me_sync_api_router_for_mount(
-    limiter: Arc<SyncRateLimiter>,
-    clock: SyncClock,
-    deprecation_log: Arc<SyncDeprecationLog>,
-    deprecated_mount: bool,
-) -> Router<Arc<AppState>> {
     Router::new()
         .route("/{id}", axum::routing::get(get_sync).put(put_sync).delete(delete_sync))
         .route("/{id}/device", axum::routing::delete(delete_sync_own_device))
         .route("/{id}/devices", axum::routing::get(get_sync_devices))
         .route("/{id}/devices/{slot}", axum::routing::delete(delete_sync_device_slot))
         .layer(DefaultBodyLimit::max(MAX_BLOB_BYTES))
-        .layer(Extension(Arc::new(SyncRouteState { limiter, clock, deprecation_log, deprecated_mount })))
+        .layer(Extension(Arc::new(SyncRouteState { limiter, clock })))
 }
 
 async fn run_sync_sweep_with_clock(app_config: &AppConfig, clock: &SyncClock) {
@@ -765,7 +693,7 @@ mod tests {
                     .header("If-Match", "\"0\"")
                     .header("X-Sync-Device", DEVICE_A)
                     .header("X-Sync-Label", LABEL_A)
-                    .header("X-VesperTV-App", "1.2.3")
+                    .header("X-Player-App", "vespertv/1.2.3")
                     .body(Body::from(blob_v1.clone()))
                     .unwrap(),
             )
@@ -1848,240 +1776,5 @@ mod tests {
             .unwrap();
         assert_eq!(expired_put_res.status(), StatusCode::PRECONDITION_FAILED);
         assert_eq!(expired_put_res.headers().get(header::ETAG).unwrap(), "\"0\"");
-    }
-
-    #[tokio::test]
-    async fn sync_old_and_new_routes_serve_same_data() {
-        let env = setup_test_env();
-        let app = v1_api_register(true, &env.app_state, "").with_state(Arc::clone(&env.app_state));
-        let blob = make_blob(0xD4, 64);
-
-        let create_res = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method("PUT")
-                    .uri(format!("/api/v1/me/sync/{VALID_SYNC_ID}"))
-                    .header("Authorization", format!("Bearer {}", env.alice_token))
-                    .header("X-Vault-Token", VALID_TOKEN)
-                    .header("If-Match", "\"0\"")
-                    .header("X-Sync-Device", DEVICE_A)
-                    .header("X-Sync-Label", LABEL_A)
-                    .header("X-Player-App", "vespertv/1.2.3")
-                    .body(Body::from(blob.clone()))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(create_res.status(), StatusCode::NO_CONTENT);
-        assert_eq!(create_res.headers().get(header::ETAG).unwrap(), "\"1\"");
-
-        // The deprecated mount reads the same sync written through the new mount.
-        let old_mount_res = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method("GET")
-                    .uri(format!("/api/v1/me/vesper-sync/{VALID_SYNC_ID}"))
-                    .header("Authorization", format!("Bearer {}", env.bob_token))
-                    .header("X-Sync-Device", DEVICE_B)
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(old_mount_res.status(), StatusCode::OK);
-        assert_eq!(old_mount_res.headers().get(header::ETAG).unwrap(), "\"1\"");
-        let old_mount_body = to_bytes(old_mount_res.into_body(), 1024).await.unwrap();
-        assert_eq!(&old_mount_body[..], &blob[..]);
-
-        // The deprecated mount writes the next version; the new mount sees it.
-        let blob_v2 = make_blob(0xE5, 32);
-        let update_res = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method("PUT")
-                    .uri(format!("/api/v1/me/vesper-sync/{VALID_SYNC_ID}"))
-                    .header("Authorization", format!("Bearer {}", env.alice_token))
-                    .header("X-Vault-Token", VALID_TOKEN)
-                    .header("If-Match", "\"1\"")
-                    .header("X-Sync-Device", DEVICE_A)
-                    .body(Body::from(blob_v2.clone()))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(update_res.status(), StatusCode::NO_CONTENT);
-        assert_eq!(update_res.headers().get(header::ETAG).unwrap(), "\"2\"");
-
-        let new_mount_res = app
-            .oneshot(
-                Request::builder()
-                    .method("GET")
-                    .uri(format!("/api/v1/me/sync/{VALID_SYNC_ID}"))
-                    .header("Authorization", format!("Bearer {}", env.bob_token))
-                    .header("X-Sync-Device", DEVICE_B)
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(new_mount_res.status(), StatusCode::OK);
-        let new_mount_body = to_bytes(new_mount_res.into_body(), 1024).await.unwrap();
-        assert_eq!(&new_mount_body[..], &blob_v2[..]);
-    }
-
-    #[tokio::test]
-    async fn sync_deprecated_mount_keeps_feature_gate_and_old_header() {
-        let env = setup_test_env();
-        let app = v1_api_register(true, &env.app_state, "").with_state(Arc::clone(&env.app_state));
-
-        let disabled_res = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method("GET")
-                    .uri(format!("/api/v1/me/vesper-sync/{VALID_SYNC_ID}"))
-                    .header("Authorization", format!("Bearer {}", env.carol_token))
-                    .header("X-VesperTV-App", "1.2.3")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(disabled_res.status(), StatusCode::FORBIDDEN);
-        let disabled_body = to_bytes(disabled_res.into_body(), 1024).await.unwrap();
-        assert_eq!(&disabled_body[..], b"feature_disabled");
-
-        // Old app header on the new mount: accepted (404 for the unknown sync, not a header error).
-        let old_header_res = app
-            .oneshot(
-                Request::builder()
-                    .method("GET")
-                    .uri(format!("/api/v1/me/sync/{UNKNOWN_SYNC_ID}"))
-                    .header("Authorization", format!("Bearer {}", env.alice_token))
-                    .header("X-VesperTV-App", "1.2.3")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(old_header_res.status(), StatusCode::NOT_FOUND);
-    }
-
-    #[tokio::test]
-    async fn deprecated_names_warn_once_per_user() {
-        let env = setup_test_env();
-        let deprecation_log = Arc::new(SyncDeprecationLog::default());
-        let (sync_router, deprecated_router) = me_sync_api_routers_with_limit_clock_log(
-            10,
-            || SyncClock::fixed(1_799_999_999),
-            Arc::clone(&deprecation_log),
-        );
-        let app = Router::new()
-            .nest("/api/v1/me/sync", sync_router)
-            .nest("/api/v1/me/vesper-sync", deprecated_router)
-            .layer(mock_peer())
-            .with_state(Arc::clone(&env.app_state));
-
-        // Old mount request: route warning for alice, none for bob, no header warning yet.
-        let old_mount_res = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method("GET")
-                    .uri(format!("/api/v1/me/vesper-sync/{UNKNOWN_SYNC_ID}"))
-                    .header("Authorization", format!("Bearer {}", env.alice_token))
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(old_mount_res.status(), StatusCode::NOT_FOUND);
-        assert!(deprecation_log.warned("alice", "route"));
-        assert!(!deprecation_log.warned("alice", "header"));
-        assert!(!deprecation_log.warned("bob", "route"));
-
-        // Old header on the new mount: header warning for alice.
-        let old_header_res = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method("GET")
-                    .uri(format!("/api/v1/me/sync/{UNKNOWN_SYNC_ID}"))
-                    .header("Authorization", format!("Bearer {}", env.alice_token))
-                    .header("X-VesperTV-App", "1.2.3")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(old_header_res.status(), StatusCode::NOT_FOUND);
-        assert!(deprecation_log.warned("alice", "header"));
-
-        // New names only: no warnings for bob.
-        let new_names_res = app
-            .oneshot(
-                Request::builder()
-                    .method("GET")
-                    .uri(format!("/api/v1/me/sync/{UNKNOWN_SYNC_ID}"))
-                    .header("Authorization", format!("Bearer {}", env.bob_token))
-                    .header("X-Player-App", "vespertv/1.2.3")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(new_names_res.status(), StatusCode::NOT_FOUND);
-        assert!(!deprecation_log.warned("bob", "route"));
-        assert!(!deprecation_log.warned("bob", "header"));
-    }
-
-    #[tokio::test]
-    async fn sync_mounts_share_one_rate_limiter() {
-        let env = setup_test_env();
-        let (sync_router, deprecated_router) = me_sync_api_routers_with_limit_clock_log(
-            2,
-            || SyncClock::fixed(1_799_999_999),
-            Arc::new(SyncDeprecationLog::default()),
-        );
-        let app = Router::new()
-            .nest("/api/v1/me/sync", sync_router)
-            .nest("/api/v1/me/vesper-sync", deprecated_router)
-            .layer(mock_peer())
-            .with_state(Arc::clone(&env.app_state));
-
-        for (label, uri) in [
-            ("new mount", format!("/api/v1/me/sync/{UNKNOWN_SYNC_ID}")),
-            ("deprecated mount", format!("/api/v1/me/vesper-sync/{UNKNOWN_SYNC_ID}")),
-        ] {
-            let res = app
-                .clone()
-                .oneshot(
-                    Request::builder()
-                        .method("GET")
-                        .uri(uri)
-                        .header("Authorization", format!("Bearer {}", env.alice_token))
-                        .body(Body::empty())
-                        .unwrap(),
-                )
-                .await
-                .unwrap();
-            assert_eq!(res.status(), StatusCode::NOT_FOUND, "{label} must pass the shared limiter");
-        }
-
-        let third_res = app
-            .oneshot(
-                Request::builder()
-                    .method("GET")
-                    .uri(format!("/api/v1/me/sync/{UNKNOWN_SYNC_ID}"))
-                    .header("Authorization", format!("Bearer {}", env.alice_token))
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(third_res.status(), StatusCode::TOO_MANY_REQUESTS);
     }
 }

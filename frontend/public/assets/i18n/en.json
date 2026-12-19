@@ -882,7 +882,8 @@
     },
     "STREAM_BUFFER_CONFIG": {
       "ENABLED": "Buffers the stream in memory. Useful if the provider is faster than the consumer player.",
-      "SIZE": "Size of the stream buffer in 8192-byte chunks. A value of 1024 means approximately 8MB."
+      "SIZE": "Size of the stream buffer in 8192-byte chunks. A value of 1024 means approximately 8MB.",
+      "CLUSTERS": "Clusters the stream buffer applies to. Leaving the setting out selects all clusters; an explicitly empty selection buffers no cluster. Streams outside the selection are piped directly without a ring buffer. Catch-up counts as VOD."
     },
     "STREAM_CONFIG": {
       "CATCHUP_SESSION_TTL_SECS": "How long to keep a catchup provider-account reservation alive after the last request so resume/seek can stay on the same provider account.",
@@ -1418,6 +1419,7 @@
     "BOUQUETS": "Bouquets",
     "BUFFER_ENABLED": "Buffer Enabled",
     "BUFFER_SIZE": "Buffer Size",
+    "BUFFER_CLUSTERS": "Buffer Clusters",
     "BUILD_TIME": "Build time",
     "BURST_SIZE": "Burst Size",
     "CACHE": "Cache",

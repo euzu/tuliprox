@@ -1655,7 +1655,11 @@ For Emby and Jellyfin the import reads, per selected library:
 * **Movies** and, for TV libraries, **series**, **seasons** and **episodes**, with title, year, release date,
   provider ids (TMDB, IMDb, TVDB), summary, genres, studio or network, content and audience rating, cast and crew,
   and, when `catalog.include_media_sources` is enabled, container, codec, resolution, bitrate and duration.
-* The **primary image** of every item that has one.
+* The **primary image** of every item that has one, plus the **backdrops** of movies and series in server order.
+  A season's primary image becomes that season's cover in `get_series_info`; a season without one publishes no
+  cover, never the show poster. Movie backdrops appear in the VOD `info.backdrop_path` and, for a matched
+  catalogue airing, as `<image type="backdrop">` in `xmltv.php`. Series backdrops appear in both `get_series` and
+  `get_series_info`; a series without backdrops publishes an empty list there, never its poster.
 * Every library becomes its own playlist group named after the library (for example `Movies 1`, `Movies 2`), so it
   appears as a separate category in Xtream, M3U and all other outputs. Libraries with the same name on one input are
   merged into one group. Items of libraries not present in the catalog fall back to `Media Server Movies` /
@@ -1693,7 +1697,8 @@ Playlist entries of a media server input point to Tuliprox, never to the media s
   are forwarded, so seeking works and the server's `206` status and `Content-Range` are passed on. Nothing is
   transcoded.
 * **Artwork:** posters are fetched from the server on demand (`Primary` image, using the image tag so changes are
-  picked up) and served by Tuliprox.
+  picked up) and served by Tuliprox. Movie and series backdrops are fetched the same way by their server index
+  (`Backdrop` image with its position), so every published backdrop link serves its own image.
 * **No credentials for clients:** the server URL, token, API key and password are never part of playlists, redirects
   or responses. Only `Content-Type`, `Content-Length`, `Content-Range`, `Accept-Ranges`, `ETag` and `Last-Modified`
   are passed from the server to the client.

@@ -143,6 +143,7 @@ fn expected_movies(input_name: &Arc<str>, server_id: &Arc<str>) -> Vec<MediaServ
             item_id: Arc::from("movie-1"),
             image_key: Arc::from("image-movie-1"),
         }),
+        backdrop_refs: Vec::new(),
     }]
 }
 
@@ -182,6 +183,7 @@ fn expected_series(input_name: &Arc<str>, server_id: &Arc<str>) -> Vec<MediaServ
             item_id: Arc::from("series-1"),
             image_key: Arc::from("image-series-1"),
         }),
+        backdrop_refs: Vec::new(),
     }]
 }
 

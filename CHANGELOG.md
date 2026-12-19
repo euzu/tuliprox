@@ -2,6 +2,24 @@
 
 ## Unreleased
 
+- **Per-cluster reverse proxy stream buffer.** `reverse_proxy.stream.buffer` gains a `clusters` list
+  (`live`, `vod`, `series`; catch-up counts as VOD). With `clusters: [live]`, only live streams allocate the
+  RAM ring buffer; VOD, series, and catch-up streams are piped directly with no ring buffer, which saves RAM
+  because clients buffer and seek those themselves. Shared live streams use the configured buffer size only
+  when live is selected. When `clusters` is absent, every cluster is buffered exactly as before.
+  Movie and series HLS resources follow their source cluster, timeshift archive playback counts as VOD
+  on every route, and the Web UI stores an explicitly empty `clusters: []` selection instead of
+  resetting it to all clusters.
+
+- **Emby and Jellyfin movie and series backdrops and season covers in Xtream output.** Movies now publish their
+  server backdrops in `info.backdrop_path` in server order through the resource proxy, and a matched catalogue
+  airing in `xmltv.php` lists the same images as `<image type="backdrop">`; a movie without backdrops publishes
+  an empty list and no backdrop element. Series publish the show backdrops in both `get_series` and
+  `get_series_info` (an empty list when the show has none, never the poster, also for shows without a
+  year or seasons), and each season carries its own
+  primary image as `cover` and `cover_big`, left unset when the season has none. Episode artwork is unchanged.
+  All image URLs stay on the Tuliprox resource proxy, so no media server credentials reach clients.
+
 - **Music Web player now-playing sharing, browser Forward, and playlist edit fixes.** The Web player now reports
   under its own fixed client name (`tuliprox-web`), separate from REST clients by report origin, even a REST
   client that uses the same name, so neither replaces the other's now-playing row. The music documentation now states that Web playback appears in
@@ -912,6 +930,16 @@
   per field after the split.
 
 ## ⚠️ Breaking Changes
+
+- **Deprecated `vesper_sync` player sync aliases removed.** Use the generic names introduced earlier; stored sync data
+  under `<storage_dir>/sync/` is unchanged:
+  - Config key `player_features.vesper_sync` on users and plans is removed in favor of `player_features.sync`. Because
+    `player_features` rejects unknown fields, configs that still set `vesper_sync` fail to load at startup or reload
+    with ``unknown field `vesper_sync` ``.
+  - Routes under `/api/v1/me/vesper-sync/*` are removed; use `/api/v1/me/sync/*`.
+  - Capability fields `vesper_sync` and `vesper_sync_path` are removed from `GET /api/v1/me/capabilities`; use `sync`
+    and `sync_path`.
+  - Request header `X-VesperTV-App` is no longer read or logged; send `X-Player-App: <app>/<version>`.
 
 - **Duplicate input or alias names across inputs now fail config loading.** Connection counters and health are
   keyed by account name, so a repeated name would silently share state. Rename the duplicate input or alias; the

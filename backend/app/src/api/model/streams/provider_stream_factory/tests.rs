@@ -14,7 +14,7 @@ use bytes::Bytes;
 use futures::TryStreamExt;
 use reqwest::StatusCode;
 use shared::{
-    model::{ConfigPaths, PlaylistItemType, StreamChannel, XtreamCluster},
+    model::{ClusterFlags, ConfigPaths, PlaylistItemType, StreamChannel, XtreamCluster},
     utils::Internable,
 };
 use std::{
@@ -187,6 +187,7 @@ fn test_options(
         buffer_enabled: false,
         buffer_size: 0,
         buffer_max_bytes: 0,
+        buffer_clusters: None,
         pipe_provider_stream: false,
         response_mode: StreamResponseMode::Stream,
     };

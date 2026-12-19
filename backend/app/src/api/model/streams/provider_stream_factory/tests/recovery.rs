@@ -10,6 +10,7 @@ fn test_provider_stream_factory_options_keeps_initial_retry_for_live_adaptive_st
         buffer_enabled: true,
         buffer_size: 1024,
         buffer_max_bytes: 0,
+        buffer_clusters: None,
         pipe_provider_stream: false,
         response_mode: StreamResponseMode::Stream,
     };

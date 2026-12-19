@@ -1,7 +1,7 @@
 use crate::model::macros;
 use shared::{
     defaults::DEFAULT_RECENT_EVICTION_REENTRY_TTL_MS,
-    model::{AdmissionStrategy, StreamBufferConfigDto, StreamConfigDto},
+    model::{AdmissionStrategy, ClusterFlags, PlaylistItemType, StreamBufferConfigDto, StreamConfigDto, XtreamCluster},
     utils::parse_to_kbps,
 };
 use std::time::Duration;
@@ -12,18 +12,32 @@ pub struct StreamBufferConfig {
     pub enabled: bool,
     pub size: usize,
     pub max_bytes_mb: u64,
+    /// Clusters the ring buffer applies to. `None` means all clusters.
+    pub clusters: Option<ClusterFlags>,
+}
+
+impl StreamBufferConfig {
+    /// Whether the ring buffer applies to an item type. Catch-up counts as VOD.
+    pub fn is_enabled_for(&self, item_type: PlaylistItemType) -> bool {
+        self.is_enabled_for_cluster(item_type.cluster())
+    }
+
+    /// Whether the ring buffer applies to a playback cluster.
+    pub fn is_enabled_for_cluster(&self, cluster: XtreamCluster) -> bool {
+        self.enabled && self.clusters.is_none_or(|clusters| clusters.has_xtream_cluster(cluster))
+    }
 }
 
 macros::from_impl!(StreamBufferConfig);
 impl From<&StreamBufferConfigDto> for StreamBufferConfig {
     fn from(dto: &StreamBufferConfigDto) -> Self {
-        Self { enabled: dto.enabled, size: dto.size, max_bytes_mb: dto.max_bytes_mb }
+        Self { enabled: dto.enabled, size: dto.size, max_bytes_mb: dto.max_bytes_mb, clusters: dto.clusters }
     }
 }
 
 impl From<&StreamBufferConfig> for StreamBufferConfigDto {
     fn from(dto: &StreamBufferConfig) -> Self {
-        Self { enabled: dto.enabled, size: dto.size, max_bytes_mb: dto.max_bytes_mb }
+        Self { enabled: dto.enabled, size: dto.size, max_bytes_mb: dto.max_bytes_mb, clusters: dto.clusters }
     }
 }
 
@@ -144,8 +158,8 @@ pub struct CustomStreamResponse {
 
 #[cfg(test)]
 mod tests {
-    use super::StreamConfig;
-    use shared::model::{AdmissionStrategy, StreamConfigDto};
+    use super::{StreamBufferConfig, StreamConfig};
+    use shared::model::{AdmissionStrategy, ClusterFlags, PlaylistItemType, StreamBufferConfigDto, StreamConfigDto};
 
     #[test]
     fn stream_config_defaults_reentry_ttl_to_the_shared_default() {
@@ -215,5 +229,44 @@ mod tests {
                 AdmissionStrategy::EvictUserLatest,
             ])
         );
+    }
+
+    #[test]
+    fn buffer_without_clusters_roundtrips_as_all_clusters() {
+        let dto = StreamBufferConfigDto { enabled: true, size: 2048, clusters: None, ..Default::default() };
+        let domain = StreamBufferConfig::from(&dto);
+        assert_eq!(domain.clusters, None);
+        assert!(domain.is_enabled_for(PlaylistItemType::Live));
+        assert!(domain.is_enabled_for(PlaylistItemType::Video));
+        assert!(domain.is_enabled_for(PlaylistItemType::Series));
+        assert!(domain.is_enabled_for(PlaylistItemType::Catchup));
+        assert_eq!(StreamBufferConfigDto::from(&domain).clusters, None);
+    }
+
+    #[test]
+    fn buffer_live_only_roundtrips_and_skips_vod_series_and_catchup() {
+        let dto = StreamBufferConfigDto {
+            enabled: true,
+            size: 2048,
+            clusters: Some(ClusterFlags::Live),
+            ..Default::default()
+        };
+        let domain = StreamBufferConfig::from(&dto);
+        assert_eq!(domain.clusters, Some(ClusterFlags::Live));
+        assert!(domain.is_enabled_for(PlaylistItemType::Live));
+        assert!(!domain.is_enabled_for(PlaylistItemType::Video));
+        assert!(!domain.is_enabled_for(PlaylistItemType::Series));
+        assert!(!domain.is_enabled_for(PlaylistItemType::Catchup));
+        assert_eq!(StreamBufferConfigDto::from(&domain).clusters, Some(ClusterFlags::Live));
+    }
+
+    #[test]
+    fn buffer_vod_only_includes_catchup() {
+        let domain =
+            StreamBufferConfig { enabled: true, size: 2048, max_bytes_mb: 5, clusters: Some(ClusterFlags::Vod) };
+        assert!(!domain.is_enabled_for(PlaylistItemType::Live));
+        assert!(domain.is_enabled_for(PlaylistItemType::Video));
+        assert!(domain.is_enabled_for(PlaylistItemType::Catchup));
+        assert!(!domain.is_enabled_for(PlaylistItemType::Series));
     }
 }

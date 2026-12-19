@@ -490,8 +490,9 @@ impl XtreamDocument {
 mod tests {
     use super::*;
     use crate::model::{
-        PlaylistEntry, PlaylistItemType, PlaylistItemTypeSet, SeriesStreamDetailProperties, SeriesStreamProperties,
-        VideoStreamDetailProperties, VideoStreamProperties, VirtualId,
+        PlaylistEntry, PlaylistItemType, PlaylistItemTypeSet, SeriesStreamDetailProperties,
+        SeriesStreamDetailSeasonProperties, SeriesStreamProperties, VideoStreamDetailProperties, VideoStreamProperties,
+        VirtualId,
     };
 
     fn sample_options() -> XtreamMappingOptions {
@@ -839,6 +840,142 @@ mod tests {
             details: Some(SeriesStreamDetailProperties::new(None, vec![], None)),
             ..SeriesStreamProperties::default()
         }))
+    }
+
+    const POSTER_URL: &str = "media-server://image/emby/media_server/server/item?image_kind=Primary&tag=poster-tag";
+    const BACKDROP_0_URL: &str =
+        "media-server://image/emby/media_server/server/item?image_kind=Backdrop&tag=backdrop-0&image_index=0";
+    const BACKDROP_1_URL: &str =
+        "media-server://image/emby/media_server/server/item?image_kind=Backdrop&tag=backdrop-1&image_index=1";
+    const SEASON_POSTER_URL: &str =
+        "media-server://image/emby/media_server/server/season-1?image_kind=Primary&tag=season-tag";
+
+    fn video_item_with_backdrops(backdrops: Option<Vec<Arc<str>>>) -> XtreamPlaylistItem {
+        let properties = StreamProperties::Video(Box::new(VideoStreamProperties {
+            name: "Test".intern(),
+            stream_icon: POSTER_URL.intern(),
+            details: Some(VideoStreamDetailProperties {
+                cover_big: Some(POSTER_URL.intern()),
+                movie_image: Some(POSTER_URL.intern()),
+                backdrop_path: backdrops,
+                ..Default::default()
+            }),
+            ..Default::default()
+        }));
+        let mut item = video_item("", Some(properties));
+        item.logo = POSTER_URL.intern();
+        item
+    }
+
+    fn season_detail(number: u32, cover: Option<Arc<str>>) -> SeriesStreamDetailSeasonProperties {
+        SeriesStreamDetailSeasonProperties {
+            name: format!("Season {number}").intern(),
+            season_number: number,
+            episode_count: 2,
+            overview: None,
+            air_date: None,
+            cover_big: cover.clone(),
+            cover,
+            cover_tmdb: None,
+            duration: None,
+        }
+    }
+
+    fn series_item_with_backdrops(backdrops: Option<Vec<Arc<str>>>) -> XtreamPlaylistItem {
+        let properties = StreamProperties::Series(Box::new(SeriesStreamProperties {
+            name: "Test".intern(),
+            cover: POSTER_URL.intern(),
+            backdrop_path: backdrops,
+            details: Some(SeriesStreamDetailProperties {
+                year: Some(2024),
+                seasons: Some(vec![season_detail(1, Some(SEASON_POSTER_URL.intern())), season_detail(2, None)]),
+                episodes: None,
+            }),
+            ..SeriesStreamProperties::default()
+        }));
+        let mut item = series_item(properties);
+        item.logo = POSTER_URL.intern();
+        item
+    }
+
+    #[test]
+    fn video_info_publishes_stored_backdrops_through_the_resource_proxy() {
+        let item = video_item_with_backdrops(Some(vec![BACKDROP_0_URL.intern(), BACKDROP_1_URL.intern()]));
+
+        let XtreamInfoDocument::Video(doc) = item.to_info_document(&sample_options()) else {
+            panic!("expected a video info document");
+        };
+
+        assert_eq!(
+            doc.info.backdrop_path.iter().map(AsRef::as_ref).collect::<Vec<_>>(),
+            vec![
+                "http://proxy.example/resource/movie/user/pass/4711/nfo_backdrop_path_0",
+                "http://proxy.example/resource/movie/user/pass/4711/nfo_backdrop_path_1",
+            ]
+        );
+        assert_eq!(doc.info.cover_big.as_ref(), "http://proxy.example/resource/movie/user/pass/4711/nfo_cover_big");
+        assert_eq!(doc.info.movie_image.as_ref(), "http://proxy.example/resource/movie/user/pass/4711/nfo_movie_image");
+    }
+
+    #[test]
+    fn video_info_without_backdrops_publishes_no_backdrop() {
+        let item = video_item_with_backdrops(None);
+
+        let XtreamInfoDocument::Video(doc) = item.to_info_document(&sample_options()) else {
+            panic!("expected a video info document");
+        };
+
+        assert_eq!(doc.info.backdrop_path, Vec::<Arc<str>>::new());
+        assert_eq!(doc.info.cover_big.as_ref(), "http://proxy.example/resource/movie/user/pass/4711/nfo_cover_big");
+    }
+
+    #[test]
+    fn series_documents_publish_the_same_backdrops_in_order() {
+        let item = series_item_with_backdrops(Some(vec![BACKDROP_0_URL.intern(), BACKDROP_1_URL.intern()]));
+        let options = sample_options();
+        let expected_backdrops = vec![
+            Arc::<str>::from("http://proxy.example/resource/series/user/pass/4711/backdrop_path_0"),
+            Arc::<str>::from("http://proxy.example/resource/series/user/pass/4711/backdrop_path_1"),
+        ];
+
+        let XtreamDocument::Series(listing) = item.to_document(&options) else {
+            panic!("expected a series document");
+        };
+        assert_eq!(listing.backdrop_path, expected_backdrops);
+        assert_eq!(listing.cover.as_ref(), "http://proxy.example/resource/series/user/pass/4711/cover");
+
+        let XtreamInfoDocument::Series(doc) = item.to_info_document(&options) else {
+            panic!("expected a series info document");
+        };
+        assert_eq!(doc.info.backdrop_path, expected_backdrops);
+        assert_eq!(doc.seasons.len(), 2);
+        assert_eq!(
+            doc.seasons[0].cover.as_deref(),
+            Some("http://proxy.example/resource/series/user/pass/4711/nfo_s_1_cover")
+        );
+        assert_eq!(
+            doc.seasons[0].cover_big.as_deref(),
+            Some("http://proxy.example/resource/series/user/pass/4711/nfo_s_1_cover_big")
+        );
+        assert_eq!(doc.seasons[1].cover, None);
+        assert_eq!(doc.seasons[1].cover_big, None);
+    }
+
+    #[test]
+    fn series_with_declared_empty_backdrops_publishes_no_backdrop() {
+        let item = series_item_with_backdrops(Some(Vec::new()));
+        let options = sample_options();
+
+        let XtreamDocument::Series(listing) = item.to_document(&options) else {
+            panic!("expected a series document");
+        };
+        assert_eq!(listing.backdrop_path, Vec::<Arc<str>>::new());
+
+        let XtreamInfoDocument::Series(doc) = item.to_info_document(&options) else {
+            panic!("expected a series info document");
+        };
+        assert_eq!(doc.info.backdrop_path, Vec::<Arc<str>>::new());
+        assert!(doc.seasons[1].cover.is_none());
     }
 
     /// The four rating fields added for `IMDb` must not leak into any Xtream document.

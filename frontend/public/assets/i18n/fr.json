@@ -882,7 +882,8 @@
     },
     "STREAM_BUFFER_CONFIG": {
       "ENABLED": "Met le flux en mémoire tampon. Utile si le fournisseur est plus rapide que le lecteur consommateur.",
-      "SIZE": "Taille du tampon de flux en blocs de 8192 octets. Une valeur de 1024 correspond à environ 8 Mo."
+      "SIZE": "Taille du tampon de flux en blocs de 8192 octets. Une valeur de 1024 correspond à environ 8 Mo.",
+      "CLUSTERS": "Clusters auxquels le tampon de flux s'applique. Si le réglage est absent, tous les clusters sont sélectionnés ; une sélection explicitement vide ne met aucun cluster en tampon. Les flux hors de la sélection sont transmis directement sans tampon circulaire. Le catch-up compte comme du VOD."
     },
     "STREAM_CONFIG": {
       "CATCHUP_SESSION_TTL_SECS": "Durée de conservation d'une réservation de compte fournisseur pour le rattrapage après la dernière requête, afin que la reprise ou la recherche reste sur le même compte fournisseur.",
@@ -1418,6 +1419,7 @@
     "BOUQUETS": "Bouquets",
     "BUFFER_ENABLED": "Tampon activé",
     "BUFFER_SIZE": "Taille du tampon",
+    "BUFFER_CLUSTERS": "Clusters du tampon",
     "BUILD_TIME": "Date de compilation",
     "BURST_SIZE": "Taille de rafale",
     "CACHE": "Cache",
