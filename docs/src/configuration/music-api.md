@@ -895,7 +895,11 @@ write. Edits are stored as overrides inside Tuliprox (`music_overrides.json` bel
 atomically and owner-only); the audio files are never modified. A rescan keeps the overrides. Precedence is
 override over tag over derived file name. Overrides apply when the music index is built, before target filters
 run, so a filter such as `Genre = "Jazz"` and radio station filters already see the edited values. Saving an
-edit triggers an index rebuild at once; if that rebuild fails, it retries until the edit is published. The
+edit triggers an index rebuild at once; if that rebuild fails, it retries until the edit is published. One
+exception: when the edited track's catalog row is unreadable, the rebuild skips the track and completes without
+retrying, so the track stays absent from the published index although the edit is stored; another rebuild after
+the row reads again is the recovery step. A rebuild or target run that cannot read the override store itself
+fails instead of publishing values without the edits. The
 per-target music sets refresh at their next run, so run the targets after bulk corrections that should change
 target membership.
 
@@ -917,8 +921,10 @@ nothing. Bulk set fields apply to every selected track; `clear` names fields who
 limit answers `413` with `cover_too_large`, and a form whose id fields list more than 5000 ids answers `400`
 with `too_many_ids`. A custom cover wins over embedded,
 folder and Deezer artwork everywhere it is served. When a track file is removed, its override is kept for
-30 days and then pruned on the next scan-driven index rebuild whose catalog read completely; an unreadable
-catalog row starts no missing timer.
+30 days and then pruned on the next index rebuild whose catalog read completely - any complete rebuild can
+prune it, including one triggered by an unrelated metadata edit, so postponing scans does not retain the
+override. An unreadable catalog row starts no missing timer, and a file that still exists on disk keeps its
+override even while its scan directory is out of the catalog.
 
 ## Web UI music tab and player
 

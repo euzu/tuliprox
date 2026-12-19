@@ -957,6 +957,8 @@ struct RebuildFlightState {
     active: bool,
     dirty: bool,
     generation: u64,
+    retry_pending: bool,
+    retry_id: u64,
 }
 
 /// Flight slot of the single Deezer artwork job: whether a job runs,
@@ -1045,6 +1047,42 @@ impl MusicIndexHolder {
     #[must_use]
     pub fn deezer_job_running(&self) -> bool {
         self.deezer_state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).active
+    }
+
+    /// Claims the single pending rebuild retry of this holder.
+    /// Returns the claim id, or none when a retry timer is already
+    /// pending, so repeated failures coalesce into one timer
+    /// instead of growing with the number of failed triggers.
+    pub fn claim_rebuild_retry(&self) -> Option<u64> {
+        let mut state = self.rebuild_state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.retry_pending {
+            return None;
+        }
+        state.retry_pending = true;
+        state.retry_id = state.retry_id.wrapping_add(1);
+        Some(state.retry_id)
+    }
+
+    /// Releases the retry claim of the timer that owns it. Returns
+    /// false for a stale claim: a timer whose claim a successful
+    /// rebuild invalidated, or that a newer claim replaced.
+    pub fn release_rebuild_retry(&self, retry_id: u64) -> bool {
+        let mut state = self.rebuild_state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !state.retry_pending || state.retry_id != retry_id {
+            return false;
+        }
+        state.retry_pending = false;
+        true
+    }
+
+    /// Invalidates the pending retry timer, if any. A successful
+    /// rebuild makes the timer unnecessary; bumping the claim id
+    /// keeps the sleeping timer from firing a second rebuild when
+    /// it wakes, and frees the claim for the next failure.
+    pub fn invalidate_rebuild_retry(&self) {
+        let mut state = self.rebuild_state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.retry_pending = false;
+        state.retry_id = state.retry_id.wrapping_add(1);
     }
 
     /// Releases the flight slot after one rebuild run, but only for

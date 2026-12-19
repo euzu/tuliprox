@@ -696,7 +696,7 @@ impl ActiveUserManager {
         reason = "Replacing an old playback-id connection, creating/tagging the caller placeholder, and admitting it must share one write_connections critical section."
     )]
     pub(crate) async fn replace_playback_id_and_connection_admission_with_placeholder(
-        &self,
+        self: &Arc<Self>,
         username: &str,
         max_connections: u32,
         soft_connections: u16,
@@ -706,8 +706,13 @@ impl ActiveUserManager {
         session_token: Option<&str>,
         activate_unbound_session: bool,
         placeholder: Option<CreateUserSessionParams<'_>>,
-    ) -> (ConnectionAdmission, PlaybackIdReplacementEffect, Option<(u64, SessionIdentity)>) {
+    ) -> (ConnectionAdmission, PlaybackIdReplacementEffect, Option<(u64, SessionIdentity, bool)>) {
         self.gc();
+        let guard_token = placeholder
+            .as_ref()
+            .map(|params| params.session_token.to_string())
+            .or_else(|| session_token.map(str::to_string))
+            .unwrap_or_default();
 
         let (
             admission,
@@ -804,14 +809,15 @@ impl ActiveUserManager {
             }
 
             let placeholder_info = if let Some(ref placeholder_params) = placeholder {
-                let (version, identity, placeholder_divergence) = self.ensure_user_session_placeholder_in_data(
-                    &mut user_connections,
-                    placeholder_params,
-                    Some(playback_id),
-                    true,
-                );
+                let (version, identity, placeholder_divergence, created) = self
+                    .ensure_user_session_placeholder_in_data(
+                        &mut user_connections,
+                        placeholder_params,
+                        Some(playback_id),
+                        true,
+                    );
                 divergence_snapshot = placeholder_divergence;
-                Some((version, identity))
+                Some((version, identity, created))
             } else {
                 None
             };
@@ -898,6 +904,15 @@ impl ActiveUserManager {
             )
         };
 
+        // Arm cleanup for a placeholder this call inserted before
+        // the post-commit awaits below: a cancel there strands the
+        // committed session if the guard waited for the callers
+        // that only see the placeholder info after this returns.
+        let mut cleanup_guard =
+            super::session_lifecycle::PlaceholderCleanupGuard::new(Arc::clone(self), username, &guard_token);
+        if let Some((version, identity, true)) = placeholder_info {
+            cleanup_guard.arm(identity, version);
+        }
         let _ = disconnected_addrs;
         self.log_divergence_snapshot(divergence_snapshot).await;
         if connection_changed {
@@ -906,6 +921,7 @@ impl ActiveUserManager {
         for action in promotions {
             self.emit_promotion_update(username, action).await;
         }
+        cleanup_guard.disarm();
 
         (
             admission,
