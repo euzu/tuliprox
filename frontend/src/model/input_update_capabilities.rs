@@ -14,6 +14,7 @@ impl InputUpdateCapabilitiesExt for InputUpdateCapabilities {
     fn selected_action(self, policy: InputRefreshPolicy) -> InputUpdateAction {
         match self {
             Self::Rescan => InputUpdateAction::Rescan,
+            Self::Rebuild => InputUpdateAction::Rebuild,
             Self::Manual { .. } | Self::BulkOnly | Self::Disabled => InputUpdateAction::Provider(policy),
         }
     }
@@ -37,6 +38,7 @@ impl InputUpdateCapabilitiesExt for InputUpdateCapabilities {
                 }
             }
             Self::Rescan => "MESSAGES.PLAYLIST_UPDATE.LIBRARY_DESCRIPTION",
+            Self::Rebuild => "MESSAGES.PLAYLIST_UPDATE.REBUILD_DESCRIPTION",
             Self::BulkOnly => "MESSAGES.PLAYLIST_UPDATE.BULK_ONLY_DESCRIPTION",
             Self::Disabled => "MESSAGES.PLAYLIST_UPDATE.INPUT_DISABLED",
         }

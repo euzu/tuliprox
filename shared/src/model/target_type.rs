@@ -13,10 +13,13 @@ pub enum TargetType {
     /// A custom output format rendered by a plugin (`type: plugin` + `plugin: <id>`, plan §18 Q6).
     /// Unit variant: the plugin id lives in `PluginTargetOutputDto::plugin`.
     Plugin,
+    /// The Subsonic/OpenSubsonic music output (`type: subsonic`). A marker:
+    /// it writes no playlist file and gates the music APIs to this target.
+    Subsonic,
 }
 
 impl TargetType {
-    /// Lowercase wire name, identical to the `serde` representation (`xtream`, `m3u`, `strm`, `hdhomerun`).
+    /// Lowercase wire name, identical to the `serde` representation (`xtream`, `m3u`, `strm`, `hdhomerun`, `plugin`, `subsonic`).
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -25,6 +28,7 @@ impl TargetType {
             Self::Strm => "strm",
             Self::HdHomeRun => "hdhomerun",
             Self::Plugin => "plugin",
+            Self::Subsonic => "subsonic",
         }
     }
 
@@ -53,6 +57,11 @@ impl TargetType {
             // the rendered file is not a playlist db the memory cache could serve.
             Self::Plugin => {
                 TargetCapabilities { supports_filter: true, supports_epg: false, supports_memory_cache: false }
+            }
+            // A marker output: no playlist file, no filter, no EPG and no
+            // playlist database a memory cache could serve.
+            Self::Subsonic => {
+                TargetCapabilities { supports_filter: false, supports_epg: false, supports_memory_cache: false }
             }
         }
     }
@@ -101,6 +110,17 @@ mod tests {
         assert!(!capabilities.supports_epg);
         assert!(!capabilities.supports_memory_cache);
         assert_eq!(TargetType::Plugin.as_str(), "plugin");
+    }
+
+    #[test]
+    fn subsonic_row_is_a_marker_on_all_three_flags() {
+        let capabilities = TargetType::Subsonic.capabilities();
+        assert!(!capabilities.supports_filter);
+        assert!(!capabilities.supports_epg);
+        assert!(!capabilities.supports_memory_cache);
+        assert_eq!(TargetType::Subsonic.as_str(), "subsonic");
+        assert_eq!(serde_json::to_value(TargetType::Subsonic).unwrap(), serde_json::json!("subsonic"));
+        assert_eq!(serde_json::from_value::<TargetType>(serde_json::json!("subsonic")).unwrap(), TargetType::Subsonic);
     }
 
     #[test]

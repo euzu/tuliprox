@@ -20,8 +20,8 @@ use crate::{
     use_default_form_reducer,
 };
 use shared::model::{
-    FfprobeConfigDto, ImdbConfigDto, ImdbRatingSource, MetadataLogConfigDto, MetadataUpdateConfigDto, ProbeConfigDto,
-    ResolveConfigDto, TmdbConfigDto,
+    DeezerConfigDto, FfprobeConfigDto, ImdbConfigDto, ImdbRatingSource, MetadataLogConfigDto, MetadataUpdateConfigDto,
+    ProbeConfigDto, ResolveConfigDto, TmdbConfigDto,
 };
 use std::rc::Rc;
 use yew::prelude::*;
@@ -54,6 +54,8 @@ const LABEL_FFPROBE_PROBE_SIZE: &str = "LABEL.METADATA_FFPROBE_PROBE_SIZE";
 const LABEL_FFPROBE_LIVE_ANALYZE_DURATION: &str = "LABEL.METADATA_FFPROBE_LIVE_ANALYZE_DURATION";
 const LABEL_FFPROBE_LIVE_PROBE_SIZE: &str = "LABEL.METADATA_FFPROBE_LIVE_PROBE_SIZE";
 const LABEL_TMDB: &str = "LABEL.TMDB";
+const LABEL_DEEZER: &str = "LABEL.DEEZER";
+const LABEL_RATE_LIMIT_PER_SEC: &str = "LABEL.RATE_LIMIT_PER_SEC";
 const LABEL_LOG: &str = "LABEL.LOG";
 const LABEL_RESOLVE: &str = "LABEL.RESOLVE";
 const LABEL_PROBE: &str = "LABEL.PROBE";
@@ -182,6 +184,16 @@ generate_form_reducer!(
 );
 
 generate_form_reducer!(
+    state: DeezerConfigFormState { form: DeezerConfigDto },
+    action_name: DeezerConfigFormAction,
+    fields {
+        Enabled => enabled: bool,
+        RateLimitPerSec => rate_limit_per_sec: u32,
+        CacheDays => cache_days: u32,
+    }
+);
+
+generate_form_reducer!(
     state: ImdbConfigFormState { form: ImdbConfigDto },
     action_name: ImdbConfigFormAction,
     fields {
@@ -212,6 +224,8 @@ pub fn MetadataUpdateConfigView() -> Html {
         use_reducer(|| FfprobeConfigFormState { form: FfprobeConfigDto::default(), modified: false });
     let tmdb_state: UseReducerHandle<TmdbConfigFormState> =
         use_reducer(|| TmdbConfigFormState { form: TmdbConfigDto::default(), modified: false });
+    let deezer_state: UseReducerHandle<DeezerConfigFormState> =
+        use_reducer(|| DeezerConfigFormState { form: DeezerConfigDto::default(), modified: false });
     let imdb_state: UseReducerHandle<ImdbConfigFormState> =
         use_default_form_reducer!(ImdbConfigFormState { form: ImdbConfigDto::default() });
 
@@ -223,6 +237,7 @@ pub fn MetadataUpdateConfigView() -> Html {
             (probe_state.form.clone(), probe_state.modified),
             (ffprobe_state.form.clone(), ffprobe_state.modified),
             (tmdb_state.form.clone(), tmdb_state.modified),
+            (deezer_state.form.clone(), deezer_state.modified),
             (imdb_state.form.clone(), imdb_state.modified),
         );
         use_emit_mapped(
@@ -235,6 +250,7 @@ pub fn MetadataUpdateConfigView() -> Html {
                 (probe, probe_modified),
                 (ffprobe, ffprobe_modified),
                 (tmdb, tmdb_modified),
+                (deezer, deezer_modified),
                 (imdb, imdb_modified),
             )| {
                 let mut merged = form;
@@ -243,6 +259,7 @@ pub fn MetadataUpdateConfigView() -> Html {
                 merged.probe = probe;
                 merged.ffprobe = ffprobe;
                 merged.tmdb = tmdb;
+                merged.deezer = deezer;
                 merged.imdb = imdb;
                 ConfigForm::MetadataUpdate(
                     form_modified
@@ -251,6 +268,7 @@ pub fn MetadataUpdateConfigView() -> Html {
                         || probe_modified
                         || ffprobe_modified
                         || tmdb_modified
+                        || deezer_modified
                         || imdb_modified,
                     merged,
                 )
@@ -265,6 +283,7 @@ pub fn MetadataUpdateConfigView() -> Html {
         let probe_state = probe_state.clone();
         let ffprobe_state = ffprobe_state.clone();
         let tmdb_state = tmdb_state.clone();
+        let deezer_state = deezer_state.clone();
         let imdb_state = imdb_state.clone();
 
         let metadata_update_cfg =
@@ -276,6 +295,7 @@ pub fn MetadataUpdateConfigView() -> Html {
             probe_state.dispatch(ProbeConfigFormAction::SetAll(cfg.probe.clone()));
             ffprobe_state.dispatch(FfprobeConfigFormAction::SetAll(cfg.ffprobe.clone()));
             tmdb_state.dispatch(TmdbConfigFormAction::SetAll(cfg.tmdb.clone()));
+            deezer_state.dispatch(DeezerConfigFormAction::SetAll(cfg.deezer.clone()));
             imdb_state.dispatch(ImdbConfigFormAction::SetAll(cfg.imdb.clone()));
             || ()
         });
@@ -302,6 +322,7 @@ pub fn MetadataUpdateConfigView() -> Html {
         let probe = &probe_state.form;
         let ffprobe = &ffprobe_state.form;
         let tmdb = &tmdb_state.form;
+        let deezer = &deezer_state.form;
         let imdb = &imdb_state.form;
 
         html! {
@@ -339,6 +360,13 @@ pub fn MetadataUpdateConfigView() -> Html {
                     { config_field!(tmdb, translate.t(LABEL_TMDB_COOLDOWN), cooldown) }
                     { config_field!(tmdb, translate.t(LABEL_TMDB_MATCH_THRESHOLD), match_threshold) }
 
+                </Card>
+
+                <Card class="tp__config-view__card">
+                    <h1>{translate.t(LABEL_DEEZER)}</h1>
+                    { config_field_bool!(deezer, translate.t(LABEL_ENABLED), enabled) }
+                    { config_field!(deezer, translate.t(LABEL_RATE_LIMIT_PER_SEC), rate_limit_per_sec, "DEEZER_CONFIG.RATE_LIMIT_PER_SEC") }
+                    { config_field!(deezer, translate.t(LABEL_CACHE_DURATION_DAYS), cache_days, "DEEZER_CONFIG.CACHE_DAYS") }
                 </Card>
 
                 <Card class="tp__config-view__card">
@@ -420,6 +448,24 @@ pub fn MetadataUpdateConfigView() -> Html {
             })
         };
 
+        let deezer_rate_change = {
+            let deezer_state = deezer_state.clone();
+            Callback::from(move |value: Option<i64>| {
+                let clamped = value.unwrap_or(5).clamp(1, 10);
+                if let Ok(parsed) = u32::try_from(clamped) {
+                    deezer_state.dispatch(DeezerConfigFormAction::RateLimitPerSec(parsed));
+                }
+            })
+        };
+        let deezer_cache_change = {
+            let deezer_state = deezer_state.clone();
+            Callback::from(move |value: Option<i64>| {
+                if let Ok(parsed) = u32::try_from(value.unwrap_or(0)) {
+                    deezer_state.dispatch(DeezerConfigFormAction::CacheDays(parsed));
+                }
+            })
+        };
+
         html! {
             <>
 
@@ -485,6 +531,34 @@ pub fn MetadataUpdateConfigView() -> Html {
                     { edit_field_text!(tmdb_state, translate.t(LABEL_LANGUAGE), language, TmdbConfigFormAction::Language) }
                     { edit_field_text!(tmdb_state, translate.t(LABEL_TMDB_COOLDOWN), cooldown, TmdbConfigFormAction::Cooldown) }
                     { edit_field_number_u16!(tmdb_state, translate.t(LABEL_TMDB_MATCH_THRESHOLD), match_threshold, TmdbConfigFormAction::MatchThreshold) }
+                </Card>
+
+                <Card class="tp__config-view__card">
+                    <h1>{translate.t(LABEL_DEEZER)}</h1>
+                    { edit_field_bool!(deezer_state, translate.t(LABEL_ENABLED), enabled, DeezerConfigFormAction::Enabled) }
+                    <div class="tp__form-field tp__form-field__number">
+                        <NumberInput
+                            label={Some(translate.t(LABEL_RATE_LIMIT_PER_SEC))}
+                            name={"rate_limit_per_sec"}
+                            field_id={Some(dto_field_id(&deezer_state.form, "rate_limit_per_sec"))}
+                            hint_key={Some("DEEZER_CONFIG.RATE_LIMIT_PER_SEC".to_string())}
+                            value={Some(i64::from(deezer_state.form.rate_limit_per_sec))}
+                            min_i64={Some(1)}
+                            max_i64={Some(10)}
+                            on_change={deezer_rate_change.clone()}
+                        />
+                    </div>
+                    <div class="tp__form-field tp__form-field__number">
+                        <NumberInput
+                            label={Some(translate.t(LABEL_CACHE_DURATION_DAYS))}
+                            name={"cache_days"}
+                            field_id={Some(dto_field_id(&deezer_state.form, "cache_days"))}
+                            hint_key={Some("DEEZER_CONFIG.CACHE_DAYS".to_string())}
+                            value={Some(i64::from(deezer_state.form.cache_days))}
+                            min_i64={Some(0)}
+                            on_change={deezer_cache_change.clone()}
+                        />
+                    </div>
                 </Card>
 
                 <Card class="tp__config-view__card">

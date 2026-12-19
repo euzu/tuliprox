@@ -177,6 +177,14 @@ pub struct TargetPlaylistPersistOptions {
     pub replace_target_contents: bool,
     pub replacement_deadline: Option<Arc<TargetReplacementDeadline>>,
     pub library_empty: LibraryEmptyPublication,
+    /// Every input emptied intentionally (all items hidden), so the
+    /// empty result replaces the published playlist on every output.
+    pub intentional_empty: bool,
+    /// Per-output authority, aligned with `target.output`: the
+    /// output filter admits nothing because a hide removed its last
+    /// eligible item, so this output publishes empty while the
+    /// target itself stays non-empty.
+    pub hidden_emptied_outputs: Vec<bool>,
     pub publication_plan: PlaylistPublicationPlan,
     /// The target music catalog to publish with the outputs. `None`
     /// leaves the stored catalog untouched; `Some` replaces it in the
@@ -192,6 +200,8 @@ impl Default for TargetPlaylistPersistOptions {
             replace_target_contents: false,
             replacement_deadline: None,
             library_empty: LibraryEmptyPublication::None,
+            intentional_empty: false,
+            hidden_emptied_outputs: Vec::new(),
             publication_plan: PlaylistPublicationPlan::Ordinary,
             music_track_ids: None,
         }
@@ -207,6 +217,7 @@ pub(super) fn validate_target_playlist_persistence(
         return Ok(());
     }
     if !playlist_is_empty
+        || options.intentional_empty
         || options.library_empty.replaces_empty_target()
         || options.publication_plan.allows_any_empty_output()
     {
@@ -250,16 +261,22 @@ pub(super) fn validate_force_empty_output_filters(
     prepared_outputs: &[Option<Vec<PlaylistGroup>>],
     options: &TargetPlaylistPersistOptions,
 ) -> Result<(), TuliproxError> {
-    if options.replace_target_contents || options.accepted_empty_clusters.is_empty() {
+    if options.replace_target_contents || options.intentional_empty || options.accepted_empty_clusters.is_empty() {
         return Ok(());
     }
 
     debug_assert_eq!(target.output.len(), prepared_outputs.len());
-    for (output, prepared_output) in target.output.iter().zip(prepared_outputs) {
+    for (index, (output, prepared_output)) in target.output.iter().zip(prepared_outputs).enumerate() {
+        if options.hidden_emptied_outputs.get(index).copied().unwrap_or(false) {
+            continue;
+        }
         let output_name = match output {
             TargetOutput::M3u(_) => "M3U",
             TargetOutput::Strm(_) => "STRM",
-            TargetOutput::Xtream(_) | TargetOutput::HdHomeRun(_) | TargetOutput::Plugin(_) => continue,
+            TargetOutput::Xtream(_)
+            | TargetOutput::HdHomeRun(_)
+            | TargetOutput::Plugin(_)
+            | TargetOutput::Subsonic(_) => continue,
         };
         let Some(filtered_playlist) = prepared_output else {
             continue;
@@ -284,7 +301,7 @@ pub(super) async fn persist_xtream_target_playlist(
     accepted_empty_clusters: ClusterFlags,
     mode: TargetPersistenceMode,
     publication: Option<&OrdinaryPublication>,
-) -> Result<(), TuliproxError> {
+) -> Result<bool, TuliproxError> {
     #[cfg(test)]
     if let TargetPersistenceMode::FailEmptyReplacementAt(failure) = mode {
         return crate::xtream_write_playlist_with_injected_empty_replacement_failure(
@@ -294,7 +311,8 @@ pub(super) async fn persist_xtream_target_playlist(
             accepted_empty_clusters,
             failure,
         )
-        .await;
+        .await
+        .map(|()| true);
     }
     #[cfg(not(test))]
     let _ = mode;

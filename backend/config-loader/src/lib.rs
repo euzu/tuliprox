@@ -800,6 +800,7 @@ fn read_failover_overrides(paths: &ConfigPaths, config: &Config, resolve_env: bo
     }
 }
 
+#[allow(clippy::too_many_lines)]
 pub async fn read_initial_app_config(
     paths: &mut ConfigPaths,
     resolve_env: bool,
@@ -861,8 +862,8 @@ pub async fn read_initial_app_config(
         )?;
     }
     sources_dto.templates = None;
-
-    let sources: SourcesConfig = SourcesConfig::try_from(sources_dto)?;
+    let mut sources: SourcesConfig = SourcesConfig::try_from(sources_dto)?;
+    sources.templates = sources.templates.or_else(|| prepared_templates.clone());
     let mut config: Config = Config::from(config_dto);
     config.prepare(config_path, paths.home_path.as_str())?;
     paths.storage_path.clone_from(&config.storage_dir);

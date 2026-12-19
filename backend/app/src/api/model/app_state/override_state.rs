@@ -9,10 +9,14 @@
 //! status document from the storage path; both are fixed for the lifetime of the process, which
 //! is what makes a single cached instance correct.
 
-use super::AppState;
+use super::{
+    hidden_overlay::{HiddenOverlayCache, HiddenOverlayKey},
+    AppState,
+};
 use std::{
+    collections::HashMap,
     path::PathBuf,
-    sync::{Arc, OnceLock, RwLock},
+    sync::{Arc, Mutex, OnceLock, RwLock},
 };
 use tuliprox_core::utils::resolve_override_dir;
 use tuliprox_repository::{OverrideRepository, OverrideStatusStore};
@@ -22,9 +26,62 @@ use tuliprox_repository::{OverrideRepository, OverrideStatusStore};
 pub struct OverrideState {
     repository: OnceLock<Arc<OverrideRepository>>,
     status: RwLock<Option<(PathBuf, Arc<OverrideStatusStore>)>>,
+    hidden_cache: Mutex<HiddenOverlayCache>,
+    hidden_gates: Arc<Mutex<HashMap<HiddenOverlayKey, HiddenGateEntry>>>,
+}
+
+struct HiddenGateEntry {
+    gate: Arc<tokio::sync::Mutex<()>>,
+    registrations: usize,
+}
+
+/// One caller's hold on a hidden-overlay gate. While any
+/// registration of a key lives, the map keeps the key on that gate,
+/// so a waiter can never be split onto a second gate. Dropping the
+/// last registration removes the entry, including when the owning
+/// request was canceled before it could release explicitly.
+pub struct HiddenGateRegistration {
+    gates: Arc<Mutex<HashMap<HiddenOverlayKey, HiddenGateEntry>>>,
+    key: HiddenOverlayKey,
+    gate: Arc<tokio::sync::Mutex<()>>,
+}
+
+impl HiddenGateRegistration {
+    pub fn gate(&self) -> &Arc<tokio::sync::Mutex<()>> { &self.gate }
+}
+
+impl Drop for HiddenGateRegistration {
+    fn drop(&mut self) {
+        let mut gates = self.gates.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(entry) = gates.get_mut(&self.key) {
+            if Arc::ptr_eq(&entry.gate, &self.gate) {
+                entry.registrations = entry.registrations.saturating_sub(1);
+                if entry.registrations == 0 {
+                    gates.remove(&self.key);
+                }
+            }
+        }
+    }
 }
 
 impl OverrideState {
+    /// The cache of resolved hidden overlay rows, shared by every request.
+    pub fn hidden_cache(&self) -> &Mutex<HiddenOverlayCache> { &self.hidden_cache }
+
+    /// Registers the caller on the shared gate of one hidden
+    /// overlay key, creating the gate on first use. The returned
+    /// registration keeps the key mapped to this gate until its
+    /// last holder drops, so waiters stay on the same gate and a
+    /// canceled request leaves no stale entry behind.
+    pub fn hidden_gate(&self, key: HiddenOverlayKey) -> HiddenGateRegistration {
+        let mut gates = self.hidden_gates.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let entry = gates
+            .entry(key.clone())
+            .or_insert_with(|| HiddenGateEntry { gate: Arc::new(tokio::sync::Mutex::new(())), registrations: 0 });
+        entry.registrations += 1;
+        HiddenGateRegistration { gates: Arc::clone(&self.hidden_gates), key, gate: Arc::clone(&entry.gate) }
+    }
+
     /// The repository of `override_dir`, created on first use.
     pub fn repository(&self, override_dir: PathBuf) -> Arc<OverrideRepository> {
         Arc::clone(self.repository.get_or_init(|| Arc::new(OverrideRepository::new(override_dir))))
@@ -84,5 +141,26 @@ mod tests {
 
         let store2 = state.status(dir2);
         assert!(!Arc::ptr_eq(&store1, &store2));
+    }
+
+    #[test]
+    fn gate_entry_survives_until_last_registration_drops() {
+        use shared::model::XtreamCluster;
+
+        let state = OverrideState::default();
+        let key = HiddenOverlayKey { target: "target".to_string(), cluster: XtreamCluster::Live };
+        let resolver = state.hidden_gate(key.clone());
+        let gate = Arc::clone(resolver.gate());
+        let waiter = state.hidden_gate(key.clone());
+        assert!(Arc::ptr_eq(waiter.gate(), &gate), "waiters share the resolver gate");
+
+        drop(resolver);
+        let late = state.hidden_gate(key.clone());
+        assert!(Arc::ptr_eq(late.gate(), &gate), "a live waiter keeps the key on the same gate");
+
+        drop(waiter);
+        drop(late);
+        let fresh = state.hidden_gate(key);
+        assert!(!Arc::ptr_eq(fresh.gate(), &gate), "the last drop removes the entry like a canceled request");
     }
 }

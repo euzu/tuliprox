@@ -263,6 +263,7 @@ pub(crate) struct RecordingStreamQuery {
 
 pub(crate) async fn playlist_recording_stream(
     fingerprint: crate::auth::Fingerprint,
+    method: axum::http::Method,
     axum::extract::Path((token, cluster, virtual_id)): axum::extract::Path<(String, String, u32)>,
     axum::extract::Query(query): axum::extract::Query<RecordingStreamQuery>,
     axum::extract::State(app_state): axum::extract::State<Arc<AppState>>,
@@ -281,6 +282,10 @@ pub(crate) async fn playlist_recording_stream(
     };
     let input = crate::api::api_utils::with_recording_headers(&app_state.app_config, resolved.input);
     let join_shared = query.join_shared.as_deref() == Some("1");
+    // Axum routes HEAD to this GET handler: a HEAD probe must
+    // reach the radio and TV branches as a headers-only request
+    // and never admit a user or take a listener slot.
+    let is_head = method == axum::http::Method::HEAD;
     if resolved.target.has_output(TargetType::Xtream) {
         let stream_id = virtual_id.to_string();
         return xtream_player_api_stream_with_resolved_target(
@@ -293,6 +298,7 @@ pub(crate) async fn playlist_recording_stream(
             query.provider_allocation_id,
             join_shared,
             query.priority,
+            is_head,
         )
         .await
         .into_response();
@@ -328,6 +334,7 @@ pub(crate) async fn playlist_recording_stream(
         None,
         None,
         join_shared,
+        is_head,
     )
     .await
     .into_response()

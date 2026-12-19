@@ -30,7 +30,7 @@ use tokio::{
 };
 use tuliprox_testkit::{
     bootstrap::{fixture_password, IsolatedFixture},
-    config::{ExpectedPlayback, OriginFaultSpec, PostReadAction, RuntimeAssertions, Scenario},
+    config::{ExpectedPlayback, OriginFaultSpec, PostReadAction, RuntimeAssertions, Scenario, TvListenFormat},
     control::{PlaybackRegistry, StartDisposition},
     custom_video::WireMarkerScanner,
     discovery::VirtualIdMap,
@@ -62,6 +62,41 @@ fn is_rejection_http_status(status: u16, headers: &reqwest::header::HeaderMap) -
 /// quiet termination instead of observing a bare end-of-body.
 fn quiet_suppression_outcome(status: u16) -> Option<PlaybackOutcome> {
     (status == 204).then_some(PlaybackOutcome::AdmissionRejected { reason: RejectionReason::HttpStatus(status) })
+}
+
+/// Whether the status line and headers alone prove an admission
+/// rejection. A plain non-success status (for example a bare 500)
+/// does not: only the rejection statuses tuliprox answers with,
+/// and the quiet 204 suppression, count as evidence.
+fn response_http_admission_evidence(status: u16, headers: &reqwest::header::HeaderMap) -> bool {
+    quiet_suppression_outcome(status).is_some() || is_rejection_http_status(status, headers)
+}
+
+/// Whether the body of a successful response is the admission
+/// error stream: the wire marker must name an admission kind.
+async fn response_body_shows_admission_rejection(response: reqwest::Response) -> bool {
+    let mut scanner = WireMarkerScanner::default();
+    let mut stream = response.bytes_stream();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while tokio::time::Instant::now() < deadline {
+        let Ok(Some(Ok(chunk))) = tokio::time::timeout(Duration::from_secs(2), stream.next()).await else {
+            return false;
+        };
+        match scanner.push(&chunk) {
+            Ok(Some(kind)) => {
+                return matches!(
+                    kind,
+                    tuliprox_testkit::custom_video::CustomVideoKind::UserConnectionsExhausted
+                        | tuliprox_testkit::custom_video::CustomVideoKind::ProviderConnectionsExhausted
+                        | tuliprox_testkit::custom_video::CustomVideoKind::LowPriorityPreempted
+                        | tuliprox_testkit::custom_video::CustomVideoKind::UserAccountExpired
+                );
+            }
+            Ok(None) => {}
+            Err(_) => return false,
+        }
+    }
+    false
 }
 
 /// Build the final playback URL for a live channel, dispatching between M3U-discovered URLs and
@@ -2433,6 +2468,21 @@ async fn run_controller(
             return Err(err);
         }
     };
+    if (scenario.radio.is_some() || scenario.tv.is_some()) && !tuliprox_testkit::bootstrap::ffmpeg_available() {
+        eprintln!("radio/TV scenario skipped: ffmpeg is not available");
+        write_report(
+            &scenario,
+            report_directory,
+            RunExit::Inconclusive,
+            Vec::new(),
+            "pre-start",
+            run_id,
+            Some("ffmpeg_unavailable"),
+            Some("ffmpeg is required to generate the radio fixture audio"),
+            Some(3),
+        )?;
+        return Ok(RunExit::Inconclusive);
+    }
     let fixture = match scenario.tuliprox.execution_mode {
         tuliprox_testkit::config::ExecutionMode::IsolatedFixture => {
             let Some(bootstrap) = scenario.tuliprox.bootstrap.as_ref() else {
@@ -2488,6 +2538,8 @@ async fn run_controller(
                         .map_or(&[][..], |failover| failover.inputs.as_slice()),
                     failover_runtime: scenario.tuliprox.failover_groups.as_ref().and_then(|failover| failover.runtime),
                     managed_channels: &scenario.tuliprox.input_managed_channels,
+                    radio: scenario.radio.as_ref(),
+                    tv: scenario.tv.as_ref(),
                 },
                 scenario.mock_http.as_ref(),
                 scenario.tuliprox.plugins.as_ref(),
@@ -2511,6 +2563,12 @@ async fn run_controller(
                     return Err(err);
                 }
             };
+            if scenario.radio.is_some() {
+                scenario.radio_media_dir = Some(fixture.paths.root.join("media").to_string_lossy().into_owned());
+            }
+            if scenario.tv.is_some() {
+                scenario.tv_media_dir = Some(fixture.paths.root.join("media").to_string_lossy().into_owned());
+            }
             scenario.tuliprox.base_url.clone_from(&fixture.base_url);
             scenario.tuliprox.api_base_url = Some(format!("{}/api/v1", fixture.base_url));
             let has_vod =
@@ -2545,9 +2603,17 @@ async fn run_controller(
         tuliprox_testkit::config::ExecutionMode::ExistingInstance => None,
     };
     let origin_control_url = fixture.as_ref().map(|f| f.origin_control_url.clone());
+    let sut_pid = fixture.as_ref().and_then(tuliprox_testkit::bootstrap::IsolatedFixture::sut_pid);
     let scenario_name_for_err = scenario.name.clone();
-    let result =
-        run_controller_scenario(scenario, report_directory, agent_listen, origin_control_url.as_deref(), run_id).await;
+    let result = run_controller_scenario(
+        scenario,
+        report_directory,
+        agent_listen,
+        origin_control_url.as_deref(),
+        run_id,
+        sut_pid,
+    )
+    .await;
     let cleanup = match fixture {
         Some(fixture) => fixture.stop().await,
         None => Ok(()),
@@ -2592,6 +2658,7 @@ async fn run_controller_scenario(
     agent_listen: SocketAddr,
     origin_control_url: Option<&str>,
     run_id: Option<&str>,
+    sut_pid: Option<u32>,
 ) -> Result<RunExit, TestkitError> {
     if scenario.tuliprox.execution_mode == tuliprox_testkit::config::ExecutionMode::ExistingInstance {
         eprintln!("existing-instance mode is intentionally inconclusive until loaded-policy evidence is available");
@@ -2758,6 +2825,7 @@ async fn run_controller_scenario(
         origin_observer.as_ref(),
         &controller_state,
         &virtual_ids_by_user,
+        sut_pid,
     )
     .await;
     let _ = stop_lease_renewals.send(true);
@@ -3330,6 +3398,23 @@ fn origin_condition_matches(
     true
 }
 
+fn bounded_deadline(timeout_millis: u64) -> Result<tokio::time::Instant, TestkitError> {
+    if timeout_millis > tuliprox_testkit::config::MAX_STEP_TIMEOUT_MILLIS {
+        return Err(TestkitError::Configuration(format!(
+            "timeout_millis {timeout_millis} exceeds maximum {}",
+            tuliprox_testkit::config::MAX_STEP_TIMEOUT_MILLIS
+        )));
+    }
+    tokio::time::Instant::now()
+        .checked_add(Duration::from_millis(timeout_millis))
+        .ok_or_else(|| TestkitError::Configuration(format!("timeout_millis {timeout_millis} overflows clock")))
+}
+
+async fn sleep_poll_step(poll_interval: Duration, deadline: tokio::time::Instant) {
+    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+    tokio::time::sleep(poll_interval.min(remaining)).await;
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn wait_for_origin_condition<'a>(
     step_id: &'a str,
@@ -3340,9 +3425,11 @@ async fn wait_for_origin_condition<'a>(
     any_failed: &mut bool,
     observations_incomplete: &mut bool,
 ) {
-    let timeout = Duration::from_millis(
-        await_origin.timeout_millis.unwrap_or(tuliprox_testkit::config::AwaitOrigin::DEFAULT_TIMEOUT_MILLIS),
-    );
+    let millis = await_origin
+        .timeout_millis
+        .unwrap_or(tuliprox_testkit::config::AwaitOrigin::DEFAULT_TIMEOUT_MILLIS)
+        .min(tuliprox_testkit::config::MAX_STEP_TIMEOUT_MILLIS);
+    let timeout = Duration::from_millis(millis);
     let deadline = tokio::time::Instant::now() + timeout;
     let needs_stats = origin_stats_needed(&await_origin.condition);
     let needs_events = origin_events_needed(&await_origin.condition);
@@ -3500,6 +3587,353 @@ async fn check_manifest_assertion<'a>(
     }
 }
 
+/// One held TV listen: the fetched media playlist and the sealed
+/// segment URLs it carried, plus the actor identity that fetched
+/// them (segment fetches must present the same viewer session).
+struct TvPlayback {
+    segment_urls: Vec<String>,
+    user_agent: String,
+}
+
+/// One held radio listen: the reader task and the buffered head
+/// of the stream, enough for the ICY block at byte 16000.
+struct RadioPlayback {
+    task: tokio::task::JoinHandle<()>,
+    buffer: Arc<std::sync::Mutex<Vec<u8>>>,
+}
+
+/// One held TV TS listen: the reader task draining the continuous
+/// stream and the buffered head (capped at 1 MiB, enough for the
+/// sync-byte assertions).
+struct TvTsPlayback {
+    task: tokio::task::JoinHandle<()>,
+    buffer: Arc<std::sync::Mutex<Vec<u8>>>,
+    total_bytes: Arc<std::sync::atomic::AtomicU64>,
+}
+
+/// Extracts the `StreamTitle` of the ICY metadata block that
+/// starts at byte 16000. Returns none while the block is incomplete.
+fn parse_icy_stream_title(bytes: &[u8]) -> Option<String> {
+    const METAINIT: usize = 16_000;
+    let length_units = *bytes.get(METAINIT)? as usize;
+    if length_units == 0 {
+        return None;
+    }
+    let start = METAINIT + 1;
+    let end = start.checked_add(length_units.checked_mul(16)?)?;
+    let block = bytes.get(start..end)?;
+    let text = String::from_utf8_lossy(block);
+    let text = text.trim_end_matches('\0');
+    let prefix = "StreamTitle='";
+    let title_start = text.find(prefix)? + prefix.len();
+    let title_end = title_start + text[title_start..].find('\'')?;
+    Some(text[title_start..title_end].to_owned())
+}
+
+/// Counts running processes whose command line references the
+/// fixture media directory and an ffmpeg binary. None when the
+/// process table is unreadable on this platform.
+/// True when every complete 188-byte packet starts with the sync
+/// byte `0x47`.
+fn valid_ts_sync(bytes: &[u8]) -> bool {
+    let complete = bytes.len() / 188 * 188;
+    complete > 0 && bytes[..complete].chunks(188).all(|packet| packet.first() == Some(&0x47))
+}
+
+/// True when a TV media playlist carries at least one segment:
+/// an `#EXTINF:` line followed by a URI line naming a channel
+/// segment. A segment is a raw `seg-` name or a rewritten channel
+/// HLS route URI (`/hls/.../<token>.ts`, never the `/cvs/hls/`
+/// error-video tail), always with a `.ts` suffix. Segment durations
+/// vary, so the duration text itself never gates acceptance. A
+/// live playlist never carries `#EXT-X-ENDLIST`; terminal error
+/// manifests do, so their presence rejects the playlist.
+fn playlist_has_tv_segments(body: &str) -> bool {
+    if body.lines().any(|line| line.trim() == "#EXT-X-ENDLIST") {
+        return false;
+    }
+    let mut pending_extinf = false;
+    for line in body.lines() {
+        let line = line.trim();
+        if line.starts_with("#EXTINF:") {
+            pending_extinf = true;
+        } else if pending_extinf && !line.is_empty() && !line.starts_with('#') {
+            let uri_path = line.split('?').next().unwrap_or(line);
+            let is_ts_segment =
+                std::path::Path::new(uri_path).extension().is_some_and(|ext| ext.eq_ignore_ascii_case("ts"));
+            let is_hls_route = uri_path.contains("/hls/") && !uri_path.contains("/cvs/hls/");
+            if is_ts_segment && (uri_path.contains("seg-") || is_hls_route) {
+                return true;
+            }
+            pending_extinf = false;
+        }
+    }
+    false
+}
+
+/// True when a response content type names a video stream.
+/// Admission failures answer HTTP 200 with the error video, so
+/// only a non-video success counts as accepted audio.
+fn content_type_is_video(content_type: Option<&str>) -> bool {
+    content_type.is_some_and(|value| value.contains("video"))
+}
+
+/// True when `count` satisfies every bound that is set.
+/// Validation rejects a step with both bounds unset first.
+fn count_matches(count: usize, equals: Option<usize>, max: Option<usize>) -> bool {
+    equals.is_none_or(|expected| count == expected) && max.is_none_or(|limit| count <= limit)
+}
+
+/// Counts running channel TS remux processes: ffmpeg command
+/// lines reading the segment pipe (`pipe:0`) and writing the
+/// mpegts muxer. The remuxer carries no file path, so the pipe
+/// shape is the marker. None when the process table is
+/// unreadable on this platform.
+fn count_remux_processes(sut_pid: Option<u32>) -> Option<usize> {
+    let mut count = 0;
+    for entry in std::fs::read_dir("/proc").ok()? {
+        let Ok(entry) = entry else { continue };
+        let Some(name) = entry.file_name().to_str().map(ToOwned::to_owned) else { continue };
+        if !name.chars().all(|ch| ch.is_ascii_digit()) {
+            continue;
+        }
+        if !proc_is_child_of(&entry.path(), sut_pid) {
+            continue;
+        }
+        let Ok(cmdline) = std::fs::read(entry.path().join("cmdline")) else { continue };
+        let cmdline = String::from_utf8_lossy(&cmdline);
+        if cmdline.contains("ffmpeg") && cmdline.contains("mpegts") && cmdline.contains("pipe:0") {
+            count += 1;
+        }
+    }
+    Some(count)
+}
+
+fn is_encoder_cmdline(cmdline: &str, media_dir: &str, is_radio: bool) -> bool {
+    if !cmdline.contains("ffmpeg") {
+        return false;
+    }
+    if is_radio {
+        cmdline.contains("pipe:0") && (cmdline.contains("libmp3lame") || cmdline.contains("aac"))
+    } else {
+        cmdline.contains(media_dir)
+    }
+}
+
+fn proc_is_child_of(proc_dir: &std::path::Path, sut_pid: Option<u32>) -> bool {
+    let Some(expected_ppid) = sut_pid else { return true };
+    let Ok(stat) = std::fs::read_to_string(proc_dir.join("stat")) else { return false };
+    let Some(after_comm) = stat.rfind(')').and_then(|idx| stat.get(idx + 1..)) else { return false };
+    after_comm
+        .split_whitespace()
+        .nth(1)
+        .and_then(|ppid| ppid.parse::<u32>().ok())
+        .is_some_and(|ppid| ppid == expected_ppid)
+}
+
+fn count_encoder_processes(media_dir: &str, is_radio: bool, sut_pid: Option<u32>) -> Option<usize> {
+    let mut count = 0;
+    for entry in std::fs::read_dir("/proc").ok()? {
+        let Ok(entry) = entry else { continue };
+        let Some(name) = entry.file_name().to_str().map(ToOwned::to_owned) else { continue };
+        if !name.chars().all(|ch| ch.is_ascii_digit()) {
+            continue;
+        }
+        if !proc_is_child_of(&entry.path(), sut_pid) {
+            continue;
+        }
+        let Ok(cmdline) = std::fs::read(entry.path().join("cmdline")) else { continue };
+        let cmdline = String::from_utf8_lossy(&cmdline);
+        if is_encoder_cmdline(&cmdline, media_dir, is_radio) {
+            count += 1;
+        }
+    }
+    Some(count)
+}
+
+const MAX_PLAYBACK_HEAD_BYTES: usize = 1_048_576;
+
+fn append_capped_head(buffer: &mut Vec<u8>, chunk: &[u8], cap: usize) {
+    let remaining = cap.saturating_sub(buffer.len());
+    if remaining > 0 {
+        let take = chunk.len().min(remaining);
+        buffer.extend_from_slice(&chunk[..take]);
+    }
+}
+
+fn spawn_playback_reader(
+    response: reqwest::Response,
+    buffer: Arc<std::sync::Mutex<Vec<u8>>>,
+    total_bytes: Option<Arc<std::sync::atomic::AtomicU64>>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut stream = response.bytes_stream();
+        while let Some(Ok(chunk)) = stream.next().await {
+            if let Some(counter) = &total_bytes {
+                counter.fetch_add(chunk.len() as u64, std::sync::atomic::Ordering::Relaxed);
+            }
+            let mut guard = buffer.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            append_capped_head(&mut guard, &chunk, MAX_PLAYBACK_HEAD_BYTES);
+        }
+    })
+}
+
+async fn abort_playback_task(task: tokio::task::JoinHandle<()>) {
+    task.abort();
+    let _ = task.await;
+}
+
+fn extinf_title(line: &str) -> Option<&str> {
+    let mut in_quotes = false;
+    for (idx, byte) in line.bytes().enumerate() {
+        match byte {
+            b'"' => in_quotes = !in_quotes,
+            b',' if !in_quotes => return Some(line[idx + 1..].trim()),
+            _ => {}
+        }
+    }
+    None
+}
+
+async fn fetch_m3u_entry_url(
+    client: &reqwest::Client,
+    scenario: &Scenario,
+    username: &str,
+    entry_name: &str,
+    kind_label: &str,
+    missing_error: String,
+) -> Result<String, TestkitError> {
+    let playlist_url = format!(
+        "{}/m3u?username={}&password={}",
+        scenario.tuliprox.base_url.trim_end_matches('/'),
+        url::form_urlencoded::byte_serialize(username.as_bytes()).collect::<String>(),
+        fixture_password(),
+    );
+    let playlist = client
+        .get(&playlist_url)
+        .send()
+        .await
+        .map_err(|e| TestkitError::Protocol(format!("{kind_label} playlist fetch failed: {e}")))?
+        .error_for_status()
+        .map_err(|e| TestkitError::Protocol(format!("{kind_label} playlist fetch failed: {e}")))?
+        .text()
+        .await
+        .map_err(|e| TestkitError::Protocol(format!("{kind_label} playlist read failed: {e}")))?;
+    let expected = entry_name.trim();
+    let mut lines = playlist.lines();
+    while let Some(raw_line) = lines.next() {
+        let line = raw_line.trim();
+        if line.starts_with("#EXTINF") && extinf_title(line) == Some(expected) {
+            for next in lines.by_ref() {
+                let next = next.trim();
+                if next.is_empty() || next.starts_with('#') {
+                    continue;
+                }
+                if next.starts_with("http://") || next.starts_with("https://") {
+                    return Ok(next.to_owned());
+                }
+                let base = scenario.tuliprox.base_url.trim_end_matches('/');
+                return Ok(format!("{base}/{next}", next = next.trim_start_matches('/')));
+            }
+        }
+    }
+    Err(TestkitError::Protocol(missing_error))
+}
+
+/// Resolves the stream URL of one station from the M3U playlist
+/// of one actor, by station name.
+async fn radio_stream_url(
+    client: &reqwest::Client,
+    scenario: &Scenario,
+    username: &str,
+) -> Result<String, TestkitError> {
+    let station = scenario
+        .radio
+        .as_ref()
+        .ok_or_else(|| TestkitError::Configuration("radio scenario has no radio block".to_owned()))?
+        .station_name
+        .clone();
+    fetch_m3u_entry_url(
+        client,
+        scenario,
+        username,
+        &station,
+        "radio",
+        format!("station {station} not found in the M3U playlist"),
+    )
+    .await
+}
+
+/// Resolves the HLS stream URL of one TV channel from the M3U
+/// playlist of one actor, by channel name. The published playlist
+/// URL may carry any extension; TV channels serve `.m3u8` and `.ts`.
+async fn tv_channel_url(
+    client: &reqwest::Client,
+    scenario: &Scenario,
+    username: &str,
+    extension: &str,
+) -> Result<String, TestkitError> {
+    let channel = scenario
+        .tv
+        .as_ref()
+        .ok_or_else(|| TestkitError::Configuration("tv scenario has no tv block".to_owned()))?
+        .channel_name
+        .clone();
+    let raw = fetch_m3u_entry_url(
+        client,
+        scenario,
+        username,
+        &channel,
+        "tv",
+        format!("channel {channel} not found in the M3U playlist"),
+    )
+    .await?;
+    Ok(force_extension(&raw, extension))
+}
+
+/// Replaces the path extension of a stream URL with the given
+/// extension (without a leading dot).
+fn force_extension(url: &str, extension: &str) -> String {
+    let (without_query, query) = match url.split_once('?') {
+        Some((u, q)) => (u, Some(q)),
+        None => (url, None),
+    };
+    let last_slash = without_query.rfind('/').unwrap_or(0);
+    let result = match without_query.rfind('.') {
+        Some(dot) if dot > last_slash => format!("{}.{}", &without_query[..dot], extension),
+        _ => format!("{without_query}.{extension}"),
+    };
+    match query {
+        Some(q) => format!("{result}?{q}"),
+        None => result,
+    }
+}
+
+/// Probes one downloaded segment with ffprobe when it is
+/// available. `None` means ffprobe is missing (skipped), `Some`
+/// carries the video codec name it reported.
+fn ffprobe_video_codec(bytes: &[u8], _marker: &str) -> Option<String> {
+    // A unique temp file per probe: concurrent runs never share
+    // one path, and the drop removes it on every exit path,
+    // including a missing ffprobe binary.
+    let mut probe_file = tempfile::Builder::new().prefix("tuliprox-testkit-segment-").suffix(".ts").tempfile().ok()?;
+    if std::io::Write::write_all(&mut probe_file, bytes).is_err() {
+        return None;
+    }
+    let _ = std::io::Write::flush(&mut probe_file);
+    let path = probe_file.path().to_owned();
+    let output = std::process::Command::new("ffprobe")
+        .args(["-v", "error", "-select_streams", "v:0", "-show_entries", "stream=codec_name", "-of", "csv=p=0"])
+        .arg(&path)
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    text.lines().next().map(str::trim).filter(|codec| !codec.is_empty()).map(ToOwned::to_owned)
+}
+
 #[allow(clippy::too_many_lines)]
 async fn execute_scenario_steps<'a>(
     scenario: &'a Scenario,
@@ -3508,11 +3942,15 @@ async fn execute_scenario_steps<'a>(
     origin_observer: Option<&OriginObserver>,
     controller_state: &ControllerState,
     virtual_ids_by_user: &HashMap<String, VirtualIdMap>,
+    sut_pid: Option<u32>,
 ) -> Result<(bool, bool, Vec<(&'a str, &'static str)>), TestkitError> {
     let mut any_failed = false;
     let mut observations_incomplete = false;
     let mut events = Vec::new();
     let mut held_playbacks: HashMap<String, HeldPlayback> = HashMap::new();
+    let mut radio_playbacks: HashMap<String, RadioPlayback> = HashMap::new();
+    let mut tv_playbacks: HashMap<String, TvPlayback> = HashMap::new();
+    let mut tv_ts_playbacks: HashMap<String, TvTsPlayback> = HashMap::new();
     let mut remote_playbacks: HashMap<String, String> = HashMap::new();
     let mut expected_terminations = HashSet::new();
     let mut playback_users = HashMap::new();
@@ -3550,7 +3988,8 @@ async fn execute_scenario_steps<'a>(
     let execution_result = async {
         for step in steps {
             if let Some(pause_millis) = step.pause_millis {
-                tokio::time::sleep(Duration::from_millis(pause_millis)).await;
+                let deadline = bounded_deadline(pause_millis)?;
+                tokio::time::sleep_until(deadline).await;
                 events.push((step.command_id.as_str(), "paused"));
                 continue;
             }
@@ -3597,6 +4036,7 @@ async fn execute_scenario_steps<'a>(
                 continue;
             }
             if let Some(api_req) = &step.api_request {
+                let _ = bounded_deadline(api_req.timeout_millis.unwrap_or(0))?;
                 let actor = scenario
                     .actors
                     .iter()
@@ -3676,10 +4116,13 @@ async fn execute_scenario_steps<'a>(
                         }
                     }
                 }
-                let timeout = Duration::from_millis(api_req.timeout_millis.unwrap_or(0));
-                let deadline = tokio::time::Instant::now() + timeout;
-                let poll_interval =
-                    Duration::from_millis(api_req.poll_interval_millis.unwrap_or(200).max(1));
+                let deadline = bounded_deadline(api_req.timeout_millis.unwrap_or(0))?;
+                let poll_interval = Duration::from_millis(
+                    api_req
+                        .poll_interval_millis
+                        .unwrap_or(200)
+                        .clamp(1, tuliprox_testkit::config::MAX_STEP_TIMEOUT_MILLIS),
+                );
                 let needs_body = api_req.assert_body_contains.is_some()
                     || !api_req.assert_body_contains_all.is_empty()
                     || !api_req.assert_body_not_contains.is_empty()
@@ -3716,7 +4159,7 @@ async fn execute_scenario_steps<'a>(
                                 return Err(TestkitError::Protocol(format!("api_request failed: {error}")));
                             }
                             eprintln!("api_request step {} retrying after a transport error: {error}", step.command_id);
-                            tokio::time::sleep(poll_interval).await;
+                            sleep_poll_step(poll_interval, deadline).await;
                             continue;
                         }
                     };
@@ -3785,7 +4228,7 @@ async fn execute_scenario_steps<'a>(
                         }
                         break;
                     }
-                    tokio::time::sleep(poll_interval).await;
+                    sleep_poll_step(poll_interval, deadline).await;
                 }
                 if api_req.method.eq_ignore_ascii_case("DELETE") && path.contains("/me/streams/") && status == 204 {
                     if let Some(oracles) = admission_oracles.as_mut() {
@@ -3831,6 +4274,466 @@ async fn execute_scenario_steps<'a>(
                 }
                 continue;
             }
+            if let Some(listen) = &step.tv_listen {
+                let actor = scenario
+                    .actors
+                    .iter()
+                    .find(|actor| actor.id == listen.actor)
+                    .ok_or_else(|| TestkitError::Configuration(format!("unknown actor {}", listen.actor)))?;
+                let username = actor.username.as_deref().unwrap_or(&listen.actor).to_owned();
+                let user_agent = actor.user_agent.clone().unwrap_or_else(|| listen.actor.clone());
+                let rejected_expected = step.expect.is_rejected();
+                if listen.format == TvListenFormat::Ts {
+                    let resolved = {
+                        let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+                        loop {
+                            match tv_channel_url(&http_client, scenario, &username, "ts").await {
+                                Ok(url) => break Ok(url),
+                                Err(error) => {
+                                    if tokio::time::Instant::now() >= deadline {
+                                        break Err(error);
+                                    }
+                                    tokio::time::sleep(Duration::from_millis(500)).await;
+                                }
+                            }
+                        }
+                    };
+                    match resolved {
+                        Ok(url) => {
+                            match http_client.get(&url).header("User-Agent", &user_agent).send().await {
+                                Ok(response) => {
+                                    let status = response.status();
+                                    let is_ts = response
+                                        .headers()
+                                        .get("content-type")
+                                        .and_then(|value| value.to_str().ok())
+                                        .is_some_and(|content_type| content_type.contains("video/mp2t"));
+                                    // A rejection needs evidence: a
+                                    // rejection status, the quiet 204,
+                                    // or the admission marker in the
+                                    // body. Anything else fails.
+                                    let http_evidence =
+                                        response_http_admission_evidence(status.as_u16(), response.headers());
+                                    let (response, body_evidence) =
+                                        if rejected_expected && !http_evidence && status.is_success() {
+                                            (None, response_body_shows_admission_rejection(response).await)
+                                        } else {
+                                            (Some(response), false)
+                                        };
+                                    if rejected_expected && (http_evidence || body_evidence) {
+                                        events.push((step.command_id.as_str(), "tv_ts_listen_rejected"));
+                                    } else if !rejected_expected && status.is_success() && is_ts {
+                                        let buffer = Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+                                        let total_bytes = Arc::new(std::sync::atomic::AtomicU64::new(0));
+                                        let task = spawn_playback_reader(
+                                            response.expect("accepted path keeps the response"),
+                                            Arc::clone(&buffer),
+                                            Some(Arc::clone(&total_bytes)),
+                                        );
+                                        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+                                        let mut valid = false;
+                                        while tokio::time::Instant::now() < deadline {
+                                            {
+                                                let guard =
+                                                    buffer.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                                                if guard.len() >= 3760 && valid_ts_sync(&guard) {
+                                                    valid = true;
+                                                }
+                                            }
+                                            if valid || task.is_finished() {
+                                                break;
+                                            }
+                                            tokio::time::sleep(Duration::from_millis(200)).await;
+                                        }
+                                        if valid {
+                                            tv_ts_playbacks.insert(
+                                                listen.playback_id.clone(),
+                                                TvTsPlayback { task, buffer, total_bytes },
+                                            );
+                                            events.push((step.command_id.as_str(), "tv_ts_listen_started"));
+                                        } else {
+                                            abort_playback_task(task).await;
+                                            eprintln!(
+                                                "tv_ts_listen step {} got no valid TS head (HTTP {})",
+                                                step.command_id, status
+                                            );
+                                            any_failed = true;
+                                            events.push((step.command_id.as_str(), "tv_ts_listen_failed"));
+                                        }
+                                    } else {
+                                        eprintln!(
+                                            "tv_ts_listen step {} got HTTP {} ts={is_ts} (expect rejected: {rejected_expected})",
+                                            step.command_id, status
+                                        );
+                                        any_failed = true;
+                                        events.push((step.command_id.as_str(), "tv_ts_listen_failed"));
+                                    }
+                                }
+                                Err(error) => {
+                                    eprintln!("tv_ts_listen step {} failed: {error}", step.command_id);
+                                    any_failed = true;
+                                    events.push((step.command_id.as_str(), "tv_ts_listen_failed"));
+                                }
+                            }
+                        }
+                        Err(error) => {
+                            eprintln!("tv_ts_listen step {} failed: {error}", step.command_id);
+                            any_failed = true;
+                            events.push((step.command_id.as_str(), "tv_ts_listen_failed"));
+                        }
+                    }
+                    continue;
+                }
+                let resolved = {
+                    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+                    loop {
+                        match tv_channel_url(&http_client, scenario, &username, "m3u8").await {
+                            Ok(url) => break Ok(url),
+                            Err(error) => {
+                                if tokio::time::Instant::now() >= deadline {
+                                    break Err(error);
+                                }
+                                tokio::time::sleep(Duration::from_millis(500)).await;
+                            }
+                        }
+                    }
+                };
+                match resolved {
+                    Ok(url) => {
+                        match http_client.get(&url).header("User-Agent", &user_agent).send().await {
+                            Ok(response) => {
+                                let status = response.status();
+                                let http_evidence = response_http_admission_evidence(status.as_u16(), response.headers());
+                                // Admission failures answer a manifest
+                                // without channel segments; only a
+                                // playlist with `#EXTINF` segment lines
+                                // counts as accepted TV playback here.
+                                // A rejection needs evidence: a
+                                // rejection status, the quiet 204, or
+                                // such a segment-less success manifest.
+                                // A bare server error never passes.
+                                let body = response.text().await.unwrap_or_default();
+                                let has_segments = playlist_has_tv_segments(&body);
+                                let manifest_evidence = status.is_success() && !has_segments;
+                                if rejected_expected && (http_evidence || manifest_evidence) {
+                                    events.push((step.command_id.as_str(), "tv_listen_rejected"));
+                                } else if !rejected_expected && status.is_success() && has_segments {
+                                    let base = scenario.tuliprox.base_url.trim_end_matches('/').to_owned();
+                                    let segment_urls = body
+                                        .lines()
+                                        .map(str::trim)
+                                        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+                                        .map(|line| {
+                                            if line.starts_with("http://") || line.starts_with("https://") {
+                                                line.to_owned()
+                                            } else {
+                                                format!("{base}/{}", line.trim_start_matches('/'))
+                                            }
+                                        })
+                                        .collect();
+                                    tv_playbacks.insert(
+                                        listen.playback_id.clone(),
+                                        TvPlayback { segment_urls, user_agent: user_agent.clone() },
+                                    );
+                                    events.push((step.command_id.as_str(), "tv_listen_started"));
+                                } else {
+                                    eprintln!(
+                                        "tv_listen step {} got HTTP {} segments={has_segments} (expect rejected: {rejected_expected})",
+                                        step.command_id, status
+                                    );
+                                    any_failed = true;
+                                    events.push((step.command_id.as_str(), "tv_listen_failed"));
+                                }
+                            }
+                            Err(error) => {
+                                eprintln!("tv_listen step {} failed: {error}", step.command_id);
+                                any_failed = true;
+                                events.push((step.command_id.as_str(), "tv_listen_failed"));
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        eprintln!("tv_listen step {} failed: {error}", step.command_id);
+                        any_failed = true;
+                        events.push((step.command_id.as_str(), "tv_listen_failed"));
+                    }
+                }
+                continue;
+            }
+            if let Some(assert_tv) = &step.assert_tv_segment {
+                let Some(playback) = tv_playbacks.get(&assert_tv.playback_id) else {
+                    any_failed = true;
+                    events.push((step.command_id.as_str(), "tv_segment_playback_missing"));
+                    continue;
+                };
+                let result = async {
+                    let segment_url = playback
+                        .segment_urls
+                        .first()
+                        .ok_or_else(|| TestkitError::Protocol("tv playlist has no segments".to_owned()))?;
+                    let response = http_client
+                        .get(segment_url)
+                        .header("User-Agent", &playback.user_agent)
+                        .send()
+                        .await
+                        .map_err(|e| TestkitError::Protocol(format!("segment fetch failed: {e}")))?;
+                    if !response.status().is_success() {
+                        return Err(TestkitError::Protocol(format!("segment fetch HTTP {}", response.status())));
+                    }
+                    let bytes =
+                        response.bytes().await.map_err(|e| TestkitError::Protocol(format!("segment read failed: {e}")))?;
+                    if bytes.len() < 188 || bytes.first() != Some(&0x47) {
+                        return Err(TestkitError::Protocol(format!("segment is not MPEG-TS ({} bytes)", bytes.len())));
+                    }
+                    // ffprobe is a bonus oracle: without it the
+                    // sync-byte evidence above still proves a
+                    // decodable TS segment shape.
+                    if let Some(codec) = ffprobe_video_codec(&bytes, &assert_tv.playback_id) {
+                        if codec != "h264" {
+                            return Err(TestkitError::Protocol(format!("segment video codec is {codec}, expect h264")));
+                        }
+                    }
+                    Ok::<(), TestkitError>(())
+                }
+                .await;
+                match result {
+                    Ok(()) => events.push((step.command_id.as_str(), "assert_tv_segment_success")),
+                    Err(error) => {
+                        eprintln!("assert_tv_segment step {} failed: {error}", step.command_id);
+                        any_failed = true;
+                        events.push((step.command_id.as_str(), "assert_tv_segment_mismatch"));
+                    }
+                }
+                continue;
+            }
+            if let Some(assert_ts) = &step.assert_tv_ts {
+                let Some(playback) = tv_ts_playbacks.get(&assert_ts.playback_id) else {
+                    any_failed = true;
+                    events.push((step.command_id.as_str(), "tv_ts_playback_missing"));
+                    continue;
+                };
+                let baseline = playback.total_bytes.load(std::sync::atomic::Ordering::Relaxed);
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+                let mut ok = false;
+                while tokio::time::Instant::now() < deadline {
+                    let valid = {
+                        let guard = playback.buffer.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                        guard.len() >= 3760 && valid_ts_sync(&guard)
+                    };
+                    let current = playback.total_bytes.load(std::sync::atomic::Ordering::Relaxed);
+                    if valid && current > baseline && !playback.task.is_finished() {
+                        ok = true;
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                }
+                if ok {
+                    events.push((step.command_id.as_str(), "assert_tv_ts_success"));
+                } else {
+                    eprintln!("assert_tv_ts step {} failed: stream not flowing or invalid TS", step.command_id);
+                    any_failed = true;
+                    events.push((step.command_id.as_str(), "assert_tv_ts_mismatch"));
+                }
+                continue;
+            }
+            if let Some(listen) = &step.radio_listen {
+                let actor = scenario
+                    .actors
+                    .iter()
+                    .find(|actor| actor.id == listen.actor)
+                    .ok_or_else(|| TestkitError::Configuration(format!("unknown actor {}", listen.actor)))?;
+                let username = actor.username.as_deref().unwrap_or(&listen.actor).to_owned();
+                // Distinct actors need distinct session fingerprints:
+                // the raw client sends one User-Agent for all listens.
+                let user_agent = actor.user_agent.clone().unwrap_or_else(|| listen.actor.clone());
+                let rejected_expected = step.expect.is_rejected();
+                // The boot playlist update publishes the target
+                // asynchronously; poll the discovery until the
+                // station URL resolves.
+                let resolved = {
+                    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+                    loop {
+                        match radio_stream_url(&http_client, scenario, &username).await {
+                            Ok(url) => break Ok(url),
+                            Err(error) => {
+                                if tokio::time::Instant::now() >= deadline {
+                                    break Err(error);
+                                }
+                                tokio::time::sleep(Duration::from_millis(500)).await;
+                            }
+                        }
+                    }
+                };
+                match resolved {
+                    Ok(url) => {
+                        match http_client.get(&url).header("Icy-MetaData", "1").header("User-Agent", &user_agent).send().await {
+                            // Admission failures stream the error video
+                            // with HTTP 200; only a non-video success
+                            // counts as accepted audio here. A rejection
+                            // needs evidence: a rejection status, the
+                            // quiet 204, or the admission wire marker in
+                            // the body. A bare server error or a
+                            // transport failure is a failed step, never
+                            // a passed rejection.
+                            Ok(response) if rejected_expected => {
+                                let status = response.status().as_u16();
+                                let http_evidence = response_http_admission_evidence(status, response.headers());
+                                let body_evidence = !http_evidence
+                                    && response.status().is_success()
+                                    && response_body_shows_admission_rejection(response).await;
+                                if http_evidence || body_evidence {
+                                    events.push((step.command_id.as_str(), "radio_listen_rejected"));
+                                } else {
+                                    eprintln!(
+                                        "radio_listen step {} expected an admission rejection but got no rejection evidence (HTTP {status})",
+                                        step.command_id
+                                    );
+                                    any_failed = true;
+                                    events.push((step.command_id.as_str(), "radio_listen_failed"));
+                                }
+                            }
+                            Ok(response)
+                                if response.status().is_success()
+                                    && !rejected_expected
+                                    && !content_type_is_video(
+                                        response
+                                            .headers()
+                                            .get(reqwest::header::CONTENT_TYPE)
+                                            .and_then(|value| value.to_str().ok()),
+                                    ) =>
+                            {
+                                let buffer = Arc::new(std::sync::Mutex::new(Vec::new()));
+                                let task = spawn_playback_reader(response, Arc::clone(&buffer), None);
+                                radio_playbacks
+                                    .insert(listen.playback_id.clone(), RadioPlayback { task, buffer });
+                                events.push((step.command_id.as_str(), "radio_listen_started"));
+                            }
+                            Ok(response) => {
+                                eprintln!(
+                                    "radio_listen step {} got HTTP {} content-type {:?} (expect rejected: {rejected_expected})",
+                                    step.command_id,
+                                    response.status(),
+                                    response
+                                        .headers()
+                                        .get(reqwest::header::CONTENT_TYPE)
+                                        .and_then(|value| value.to_str().ok())
+                                );
+                                any_failed = true;
+                                events.push((step.command_id.as_str(), "radio_listen_failed"));
+                            }
+                            Err(error) => {
+                                eprintln!("radio_listen step {} failed: {error}", step.command_id);
+                                any_failed = true;
+                                events.push((step.command_id.as_str(), "radio_listen_failed"));
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        eprintln!("radio_listen step {} failed: {error}", step.command_id);
+                        any_failed = true;
+                        events.push((step.command_id.as_str(), "radio_listen_failed"));
+                    }
+                }
+                continue;
+            }
+            if let Some(assert_icy) = &step.assert_icy {
+                let Some(playback) = radio_playbacks.get(&assert_icy.playback_id) else {
+                    any_failed = true;
+                    events.push((step.command_id.as_str(), "icy_playback_missing"));
+                    continue;
+                };
+                let buffer = Arc::clone(&playback.buffer);
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+                let mut title: Option<String> = None;
+                while tokio::time::Instant::now() < deadline {
+                    title = {
+                        let guard = buffer.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                        parse_icy_stream_title(&guard)
+                    };
+                    if title.is_some() {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                }
+                if title.as_deref().is_some_and(|title| title.contains(&assert_icy.stream_title_contains)) {
+                    events.push((step.command_id.as_str(), "assert_icy_success"));
+                } else {
+                    eprintln!(
+                        "assert_icy step {} failed: title {title:?} does not contain {:?}",
+                        step.command_id, assert_icy.stream_title_contains
+                    );
+                    any_failed = true;
+                    events.push((step.command_id.as_str(), "assert_icy_mismatch"));
+                }
+                continue;
+            }
+            if let Some(assert_encoders) = &step.assert_encoder_count {
+                let Some(media_dir) = scenario.radio_media_dir.clone().or_else(|| scenario.tv_media_dir.clone()) else {
+                    observations_incomplete = true;
+                    events.push((step.command_id.as_str(), "encoder_probe_unavailable"));
+                    continue;
+                };
+                let deadline = bounded_deadline(assert_encoders.timeout_millis.unwrap_or(20_000).max(1))?;
+                let mut matched = false;
+                let mut last_count: Option<usize> = None;
+                let is_radio = scenario.radio.is_some();
+                while tokio::time::Instant::now() < deadline {
+                    last_count = count_encoder_processes(&media_dir, is_radio, sut_pid);
+                    let Some(count) = last_count else { break };
+                    // A max-only check also passes at zero before the
+                    // encoder starts; scenarios order an ICY assertion
+                    // first, so flowing audio already proves a run.
+                    let ok = count_matches(count, assert_encoders.equals, assert_encoders.max);
+                    if ok {
+                        matched = true;
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                }
+                if last_count.is_none() {
+                    observations_incomplete = true;
+                    events.push((step.command_id.as_str(), "encoder_probe_unavailable"));
+                } else if matched {
+                    events.push((step.command_id.as_str(), "assert_encoder_count_success"));
+                } else {
+                    eprintln!(
+                        "assert_encoder_count step {} failed: count {last_count:?} (equals {:?}, max {:?})",
+                        step.command_id, assert_encoders.equals, assert_encoders.max
+                    );
+                    any_failed = true;
+                    events.push((step.command_id.as_str(), "assert_encoder_count_mismatch"));
+                }
+                continue;
+            }
+            if let Some(assert_remux) = &step.assert_tv_remux_count {
+                let deadline = bounded_deadline(assert_remux.timeout_millis.unwrap_or(20_000).max(1))?;
+                let mut matched = false;
+                let mut last_count: Option<usize> = None;
+                while tokio::time::Instant::now() < deadline {
+                    last_count = count_remux_processes(sut_pid);
+                    let Some(count) = last_count else { break };
+                    let ok = count_matches(count, assert_remux.equals, assert_remux.max);
+                    if ok {
+                        matched = true;
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                }
+                if last_count.is_none() {
+                    observations_incomplete = true;
+                    events.push((step.command_id.as_str(), "remux_probe_unavailable"));
+                } else if matched {
+                    events.push((step.command_id.as_str(), "assert_tv_remux_count_success"));
+                } else {
+                    eprintln!(
+                        "assert_tv_remux_count step {} failed: count {last_count:?} (equals {:?}, max {:?})",
+                        step.command_id, assert_remux.equals, assert_remux.max
+                    );
+                    any_failed = true;
+                    events.push((step.command_id.as_str(), "assert_tv_remux_count_mismatch"));
+                }
+                continue;
+            }
             if let Some(stop) = &step.stop {
                 if let Some(oracles) = admission_oracles.as_mut() {
                     if let Some(username) = playback_users.remove(&stop.playback_id) {
@@ -3840,7 +4743,15 @@ async fn execute_scenario_steps<'a>(
                             .release(&stop.playback_id)?;
                     }
                 }
-                if let Some(held) = held_playbacks.remove(&stop.playback_id) {
+                if let Some(ts) = tv_ts_playbacks.remove(&stop.playback_id) {
+                    abort_playback_task(ts.task).await;
+                    events.push((stop.playback_id.as_str(), "stopped"));
+                } else if let Some(_tv) = tv_playbacks.remove(&stop.playback_id) {
+                    events.push((stop.playback_id.as_str(), "stopped"));
+                } else if let Some(radio) = radio_playbacks.remove(&stop.playback_id) {
+                    abort_playback_task(radio.task).await;
+                    events.push((stop.playback_id.as_str(), "stopped"));
+                } else if let Some(held) = held_playbacks.remove(&stop.playback_id) {
                     let _ = held.release.send(());
                     match held.task.await {
                         Ok(Ok(PlaybackOutcome::ExplicitStop | PlaybackOutcome::Streaming { .. })) => {
@@ -4292,6 +5203,12 @@ async fn execute_scenario_steps<'a>(
         Ok::<(), TestkitError>(())
     }
     .await;
+    for (_, radio) in radio_playbacks {
+        abort_playback_task(radio.task).await;
+    }
+    for (_, ts) in tv_ts_playbacks {
+        abort_playback_task(ts.task).await;
+    }
     for (_, mut held) in held_playbacks {
         let expected_termination = expected_terminations.contains(&held.playback_id);
         let event_playback_id = steps
@@ -4676,6 +5593,91 @@ mod tests {
     use super::*;
 
     #[test]
+    fn tv_playlist_segment_detection_uses_segment_uri_not_duration() {
+        let full = "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:5\n#EXT-X-MEDIA-SEQUENCE:4\n#EXTINF:4.300,\nseg-000004.ts\n#EXTINF:2.000,\nseg-000005.ts\n";
+        assert!(playlist_has_tv_segments(full));
+        let boundary = "#EXTM3U\n#EXTINF:2.000,\nseg-000002.ts\n";
+        assert!(playlist_has_tv_segments(boundary));
+        let admission = "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:0\n#EXT-X-MEDIA-SEQUENCE:0\n";
+        assert!(!playlist_has_tv_segments(admission));
+        let no_segment_uri = "#EXTM3U\n#EXTINF:4.000,\nindex.m3u8\n";
+        assert!(!playlist_has_tv_segments(no_segment_uri));
+        assert!(!playlist_has_tv_segments(""));
+    }
+
+    #[test]
+    fn tv_playlist_segment_detection_accepts_rewritten_hls_route_and_rejects_error_tails() {
+        let rewritten = "#EXTM3U\n#EXT-X-VERSION:3\n#EXTINF:4.000,\nhttp://127.0.0.1:8080/hls/viewer/pass/1/7/42/AbCtoken123.ts\n#EXTINF:4.000,\nhttp://127.0.0.1:8080/hls/viewer/pass/1/7/42/DefToken456.ts\n";
+        assert!(playlist_has_tv_segments(rewritten));
+        let rewritten_relative = "#EXTM3U\n#EXTINF:4.000,\n/hls/viewer/pass/1/7/42/AbCtoken123.ts\n";
+        assert!(playlist_has_tv_segments(rewritten_relative));
+        let cvs_tail = "#EXTM3U\n#EXTINF:4.000,\n/iptv/cvs/hls/lease-7/0.ts\n";
+        assert!(!playlist_has_tv_segments(cvs_tail));
+        let cvs_tail_bare = "#EXTM3U\n#EXTINF:4.000,\n/cvs/hls/lease-7/0.ts\n";
+        assert!(!playlist_has_tv_segments(cvs_tail_bare));
+        let endlist_error = "#EXTM3U\n#EXT-X-ENDLIST\n";
+        assert!(!playlist_has_tv_segments(endlist_error));
+        let endlist_with_segment = "#EXTM3U\n#EXTINF:4.000,\nseg-000000.ts\n#EXT-X-ENDLIST\n";
+        assert!(!playlist_has_tv_segments(endlist_with_segment));
+    }
+
+    #[test]
+    fn http_admission_evidence_requires_a_rejection_signal() {
+        let headers = reqwest::header::HeaderMap::new();
+        assert!(!response_http_admission_evidence(200, &headers), "a plain success carries no HTTP evidence");
+        assert!(!response_http_admission_evidence(500, &headers), "a bare server error is not a rejection");
+        assert!(!response_http_admission_evidence(503, &headers), "503 without the rejection header is not evidence");
+        assert!(response_http_admission_evidence(204, &headers), "the quiet suppression answers 204");
+        assert!(response_http_admission_evidence(403, &headers));
+        assert!(response_http_admission_evidence(429, &headers));
+
+        let mut marked = reqwest::header::HeaderMap::new();
+        marked.insert("x-tuliprox-rejection", reqwest::header::HeaderValue::from_static("admission"));
+        assert!(response_http_admission_evidence(503, &marked));
+        assert!(response_http_admission_evidence(502, &marked));
+        assert!(!response_http_admission_evidence(500, &marked), "the header only counts on 502/503");
+    }
+
+    #[test]
+    fn radio_video_content_type_is_not_accepted_audio() {
+        assert!(content_type_is_video(Some("video/mp2t")));
+        assert!(content_type_is_video(Some("video/mp4; codecs=avc1")));
+        assert!(!content_type_is_video(Some("audio/mpeg")));
+        assert!(!content_type_is_video(Some("application/octet-stream")));
+        assert!(!content_type_is_video(None));
+    }
+
+    #[test]
+    fn count_match_requires_every_set_bound() {
+        assert!(!count_matches(0, Some(1), Some(5)));
+        assert!(count_matches(1, Some(1), Some(5)));
+        assert!(count_matches(5, Some(5), Some(5)));
+        assert!(!count_matches(6, Some(6), Some(5)));
+        assert!(count_matches(0, Some(0), None));
+        assert!(!count_matches(1, Some(0), None));
+        assert!(count_matches(0, None, Some(1)));
+        assert!(!count_matches(2, None, Some(1)));
+    }
+
+    #[test]
+    fn proc_child_filter_matches_parent_pid_only() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("stat"), "4242 (ffmpeg) S 1000 4242 4242 0 -1 4194304").unwrap();
+        assert!(proc_is_child_of(dir.path(), Some(1000)));
+        assert!(!proc_is_child_of(dir.path(), Some(9999)));
+        assert!(proc_is_child_of(dir.path(), None));
+    }
+
+    #[test]
+    fn ffprobe_probe_leaves_no_temp_file() {
+        let marker = "leak-check-7f3a";
+        let legacy = std::env::temp_dir().join(format!("tuliprox-testkit-segment-{marker}.ts"));
+        let _ = std::fs::remove_file(&legacy);
+        assert_eq!(ffprobe_video_codec(b"not a ts segment", marker), None);
+        assert!(!legacy.exists(), "probe temp file must not survive the call");
+    }
+
+    #[test]
     fn expected_eviction_requires_matching_playback_stream_termination() {
         let expected = HashSet::from(["playback-a".to_owned()]);
         let eof = PlaybackOutcome::UnexpectedEof { frames: 3, bytes: 100 };
@@ -4970,6 +5972,126 @@ mod tests {
         let catalog = parse_catalog(None, &mut markers).expect("the legacy markers build a catalog");
         assert_eq!(catalog.iter().map(|entry| entry.marker).collect::<Vec<_>>(), [3, 5]);
         assert_eq!(markers, [3, 5]);
+    }
+
+    #[test]
+    fn icy_title_parses_the_block_at_byte_16000() {
+        let title_text = "StreamTitle='Testkit Artist - Test Tone';";
+        let units = title_text.len().div_ceil(16);
+        let mut bytes = vec![0xFFu8; 16_000];
+        bytes.push(u8::try_from(units).unwrap());
+        let mut block = title_text.as_bytes().to_vec();
+        block.resize(units * 16, 0);
+        bytes.extend_from_slice(&block);
+        assert_eq!(parse_icy_stream_title(&bytes).as_deref(), Some("Testkit Artist - Test Tone"),);
+        assert_eq!(parse_icy_stream_title(&bytes[..16_000]), None, "no length byte yet");
+        assert_eq!(parse_icy_stream_title(&bytes[..16_010]), None, "block incomplete");
+        let mut silent = vec![0xFFu8; 16_001];
+        silent[16_000] = 0;
+        assert_eq!(parse_icy_stream_title(&silent), None, "a zero length carries no block");
+    }
+
+    #[test]
+    fn encoder_count_finds_no_process_for_an_unknown_media_dir() {
+        if cfg!(target_os = "linux") {
+            assert_eq!(count_encoder_processes("/nonexistent-testkit-media-dir", false, None), Some(0));
+        }
+    }
+
+    #[test]
+    fn encoder_cmdline_matches_radio_pipe_encoder_and_ignores_decoder() {
+        let media_dir = "/tmp/testkit-radio-media";
+        let mp3_encoder = [
+            "ffmpeg",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-f",
+            "s16le",
+            "-ar",
+            "48000",
+            "-ac",
+            "2",
+            "-i",
+            "pipe:0",
+            "-c:a",
+            "libmp3lame",
+            "-b:a",
+            "192k",
+            "-ar",
+            "48000",
+            "-flush_packets",
+            "1",
+            "-f",
+            "mp3",
+            "pipe:1",
+        ]
+        .join("\0");
+        let aac_encoder = [
+            "ffmpeg",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-f",
+            "s16le",
+            "-ar",
+            "48000",
+            "-ac",
+            "2",
+            "-i",
+            "pipe:0",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "128k",
+            "-ar",
+            "48000",
+            "-flush_packets",
+            "1",
+            "-f",
+            "adts",
+            "pipe:1",
+        ]
+        .join("\0");
+        let decoder = [
+            "ffmpeg",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-i",
+            "/tmp/testkit-radio-media/song.wav",
+            "-vn",
+            "-f",
+            "s16le",
+            "-ac",
+            "2",
+            "-ar",
+            "48000",
+            "pipe:1",
+        ]
+        .join("\0");
+        let remuxer = [
+            "ffmpeg",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-f",
+            "mpegts",
+            "-i",
+            "pipe:0",
+            "-c",
+            "copy",
+            "-f",
+            "mpegts",
+            "pipe:1",
+        ]
+        .join("\0");
+
+        assert!(is_encoder_cmdline(&mp3_encoder, media_dir, true), "must match mp3 radio pipe encoder");
+        assert!(is_encoder_cmdline(&aac_encoder, media_dir, true), "must match aac radio pipe encoder");
+        assert!(!is_encoder_cmdline(&decoder, media_dir, true), "must ignore per-track radio decoder");
+        assert!(!is_encoder_cmdline(&remuxer, media_dir, true), "must ignore tv mpegts remuxer");
+        assert!(is_encoder_cmdline(&decoder, "/tmp/testkit-radio-media", false), "tv mode matches media_dir");
     }
 
     #[tokio::test]
@@ -5905,5 +7027,428 @@ mod tests {
         assert!(any_failed);
         assert!(events.contains(&("wait-step", "origin_condition_timeout")));
         assert!(events.contains(&("wait-step", "origin_segment_account_mismatch")));
+    }
+
+    fn minimal_test_scenario(base_url: String, steps: Vec<tuliprox_testkit::config::Step>) -> Scenario {
+        Scenario {
+            schema_version: 1,
+            name: "unit-test".to_owned(),
+            tuliprox: tuliprox_testkit::config::TuliproxConfig {
+                base_url,
+                api_base_url: None,
+                input_type: tuliprox_testkit::config::FixtureInputType::default(),
+                stalker: tuliprox_testkit::config::FixtureStalker::default(),
+                failover_groups: None,
+                admin_username: None,
+                admin_password_env: None,
+                playlist_url: None,
+                bootstrap: None,
+                execution_mode: tuliprox_testkit::config::ExecutionMode::ExistingInstance,
+                playback_endpoint: tuliprox_testkit::config::PlaybackEndpoint::default(),
+                fixture_stream: tuliprox_testkit::config::FixtureStreamOptions::default(),
+                update_on_boot: true,
+                plugins: None,
+                input_managed_channels: Vec::new(),
+            },
+            origin: None,
+            actors: vec![tuliprox_testkit::config::Actor {
+                id: "a".to_owned(),
+                agent: "local".to_owned(),
+                username: Some("listener".to_owned()),
+                password_env: None,
+                user_agent: None,
+                client_ip: None,
+            }],
+            channels: HashMap::new(),
+            agents: tuliprox_testkit::config::AgentsConfig::default(),
+            policy_contract: None,
+            steps,
+            mock_http: None,
+            radio: Some(tuliprox_testkit::config::RadioConfig::default()),
+            radio_media_dir: Some("/nonexistent-testkit-media-dir".to_owned()),
+            tv: None,
+            tv_media_dir: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn radio_stream_url_and_tv_channel_url_match_exact_extinf_title() {
+        use axum::routing::get;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let base = format!("http://127.0.0.1:{port}");
+        let playlist = format!(
+            "#EXTM3U\n\
+             #EXTINF:-1 group-title=\"Test Radio\",Other Station\n{base}/radio-attr\n\
+             #EXTINF:-1,Test Radio 2\n{base}/radio-prefix\n\
+             #EXTINF:-1,Test Radio\n{base}/radio-exact\n\
+             #EXTINF:-1 group-title=\"Radio, Hits\",Radio, Rock\n{base}/radio-comma-title\n\
+             #EXTINF:-1,Rock\n{base}/radio-suffix\n\
+             #EXTINF:-1 group-title=\"Test TV\",Other TV\n{base}/tv-attr.m3u8\n\
+             #EXTINF:-1,Test TV 2\n{base}/tv-prefix.m3u8\n\
+             #EXTINF:-1,Test TV\n{base}/tv-exact.m3u8\n\
+             #EXTINF:-1 group-title=\"TV, HD\",News, Live\n{base}/tv-comma-title.m3u8\n\
+             #EXTINF:-1,Live\n{base}/tv-suffix.m3u8\n"
+        );
+        let app = Router::new().route("/m3u", get(move || async move { playlist.clone() }));
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let mut scenario = minimal_test_scenario(base.clone(), Vec::new());
+        scenario.tv = Some(tuliprox_testkit::config::TvConfig::default());
+        let client = reqwest::Client::new();
+
+        let radio_url = radio_stream_url(&client, &scenario, "listener").await.unwrap();
+        assert_eq!(radio_url, format!("{base}/radio-exact"));
+
+        scenario.radio.as_mut().unwrap().station_name = "Radio, Rock".to_owned();
+        let radio_comma_url = radio_stream_url(&client, &scenario, "listener").await.unwrap();
+        assert_eq!(radio_comma_url, format!("{base}/radio-comma-title"));
+
+        scenario.radio.as_mut().unwrap().station_name = "Rock".to_owned();
+        let radio_suffix_url = radio_stream_url(&client, &scenario, "listener").await.unwrap();
+        assert_eq!(radio_suffix_url, format!("{base}/radio-suffix"));
+
+        let tv_url = tv_channel_url(&client, &scenario, "listener", "ts").await.unwrap();
+        assert_eq!(tv_url, format!("{base}/tv-exact.ts"));
+
+        scenario.tv.as_mut().unwrap().channel_name = "News, Live".to_owned();
+        let tv_comma_url = tv_channel_url(&client, &scenario, "listener", "ts").await.unwrap();
+        assert_eq!(tv_comma_url, format!("{base}/tv-comma-title.ts"));
+
+        scenario.tv.as_mut().unwrap().channel_name = "Live".to_owned();
+        let tv_suffix_url = tv_channel_url(&client, &scenario, "listener", "ts").await.unwrap();
+        assert_eq!(tv_suffix_url, format!("{base}/tv-suffix.ts"));
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn execute_scenario_steps_rejects_unbounded_timeout_without_panicking() {
+        let step: tuliprox_testkit::config::Step = serde_saphyr::from_str(
+            "command_id: check\nassert_encoder_count: { equals: 0, timeout_millis: 18446744073709551615 }\n",
+        )
+        .unwrap();
+        let scenario = minimal_test_scenario("http://127.0.0.1:0".to_owned(), vec![step]);
+        let observer = TuliproxObserver::new("http://127.0.0.1:0", None);
+        let controller_state: ControllerState = Arc::new(SharedControllerState::new(RunId::new("test"), 1));
+        let result = execute_scenario_steps(
+            &scenario,
+            &scenario.steps,
+            &observer,
+            None,
+            &controller_state,
+            &HashMap::new(),
+            None,
+        )
+        .await;
+        assert!(matches!(result, Err(TestkitError::Configuration(_))), "expected config error, got {result:?}");
+
+        let remux_step: tuliprox_testkit::config::Step = serde_saphyr::from_str(
+            "command_id: check-remux\nassert_tv_remux_count: { equals: 0, timeout_millis: 18446744073709551615 }\n",
+        )
+        .unwrap();
+        let remux_scenario = minimal_test_scenario("http://127.0.0.1:0".to_owned(), vec![remux_step]);
+        let remux_result = execute_scenario_steps(
+            &remux_scenario,
+            &remux_scenario.steps,
+            &observer,
+            None,
+            &controller_state,
+            &HashMap::new(),
+            None,
+        )
+        .await;
+        assert!(
+            matches!(remux_result, Err(TestkitError::Configuration(_))),
+            "expected config error, got {remux_result:?}"
+        );
+
+        let api_step: tuliprox_testkit::config::Step = serde_saphyr::from_str(
+            "command_id: check-api\napi_request: { actor: a, method: GET, url: http://127.0.0.1:0/x, timeout_millis: 18446744073709551615 }\n",
+        )
+        .unwrap();
+        let api_scenario = minimal_test_scenario("http://127.0.0.1:0".to_owned(), vec![api_step]);
+        let api_result = execute_scenario_steps(
+            &api_scenario,
+            &api_scenario.steps,
+            &observer,
+            None,
+            &controller_state,
+            &HashMap::new(),
+            None,
+        )
+        .await;
+        assert!(matches!(api_result, Err(TestkitError::Configuration(_))), "expected config error, got {api_result:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn execute_scenario_steps_rejects_unbounded_pause_without_sleeping() {
+        let pause_step: tuliprox_testkit::config::Step =
+            serde_saphyr::from_str("command_id: pause\npause_millis: 18446744073709551615\n").unwrap();
+        let pause_scenario = minimal_test_scenario("http://127.0.0.1:0".to_owned(), vec![pause_step]);
+        let observer = TuliproxObserver::new("http://127.0.0.1:0", None);
+        let controller_state: ControllerState = Arc::new(SharedControllerState::new(RunId::new("test"), 1));
+        let pause_result = execute_scenario_steps(
+            &pause_scenario,
+            &pause_scenario.steps,
+            &observer,
+            None,
+            &controller_state,
+            &HashMap::new(),
+            None,
+        )
+        .await;
+        assert!(
+            matches!(pause_result, Err(TestkitError::Configuration(_))),
+            "expected config error for unbounded pause, got {pause_result:?}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn execute_scenario_steps_bounds_api_poll_sleep() {
+        use axum::{
+            http::StatusCode,
+            routing::{get, post},
+        };
+
+        let observer = TuliproxObserver::new("http://127.0.0.1:0", None);
+        let controller_state: ControllerState = Arc::new(SharedControllerState::new(RunId::new("test"), 1));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let base = format!("http://127.0.0.1:{port}");
+        let app = Router::new()
+            .route("/auth/token", post(|| async { axum::Json(serde_json::json!({"token": "tok"})) }))
+            .route("/poll", get(|| async { StatusCode::SERVICE_UNAVAILABLE }));
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let poll_step: tuliprox_testkit::config::Step = serde_saphyr::from_str(&format!(
+            "command_id: poll\napi_request: {{ actor: a, method: GET, url: {base}/poll, expect_status: 200, timeout_millis: 50, poll_interval_millis: 18446744073709551615 }}\n"
+        ))
+        .unwrap();
+        let poll_scenario = minimal_test_scenario(base, vec![poll_step]);
+        let started = tokio::time::Instant::now();
+        let (any_failed, _, events) = execute_scenario_steps(
+            &poll_scenario,
+            &poll_scenario.steps,
+            &observer,
+            None,
+            &controller_state,
+            &HashMap::new(),
+            None,
+        )
+        .await
+        .unwrap();
+        let elapsed = started.elapsed();
+        assert!(elapsed < Duration::from_secs(1), "poll sleep escaped timeout bound: {elapsed:?}");
+        assert!(any_failed);
+        assert_eq!(events, vec![("poll", "api_status_mismatch"), ("poll", "api_request_success")]);
+        server.abort();
+    }
+
+    fn spawn_counting_stream_server() -> (
+        String,
+        u16,
+        Arc<std::sync::atomic::AtomicUsize>,
+        Arc<std::sync::atomic::AtomicBool>,
+        std::thread::JoinHandle<()>,
+    ) {
+        use std::{
+            io::{Read, Write},
+            sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+        };
+
+        let std_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = std_listener.local_addr().unwrap().port();
+        let base = format!("http://127.0.0.1:{port}");
+        let closed_count = Arc::new(AtomicUsize::new(0));
+        let closed_count_srv = Arc::clone(&closed_count);
+        let shutdown_srv = Arc::new(AtomicBool::new(false));
+        let shutdown_srv_loop = Arc::clone(&shutdown_srv);
+
+        let srv_thread = std::thread::spawn(move || {
+            while !shutdown_srv_loop.load(Ordering::Relaxed) {
+                let Ok((mut stream, _)) = std_listener.accept() else { break };
+                let mut buf = [0u8; 1024];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                if req.starts_with("GET /m3u") {
+                    let body = format!(
+                        "#EXTM3U\n#EXTINF:-1,Test TV\nhttp://127.0.0.1:{port}/live.ts\n\
+                         #EXTINF:-1,Test Radio\nhttp://127.0.0.1:{port}/radio\n"
+                    );
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                } else if req.starts_with("GET /live.ts") || req.starts_with("GET /radio") {
+                    let is_ts = req.starts_with("GET /live.ts");
+                    let closed_conn = Arc::clone(&closed_count_srv);
+                    let shutdown_conn = Arc::clone(&shutdown_srv_loop);
+                    std::thread::spawn(move || {
+                        let header = if is_ts {
+                            "HTTP/1.1 200 OK\r\nContent-Type: video/mp2t\r\n\r\n"
+                        } else {
+                            "HTTP/1.1 200 OK\r\nContent-Type: audio/mpeg\r\n\r\n"
+                        };
+                        let _ = stream.write_all(header.as_bytes());
+                        let mut packet = [0u8; 3760];
+                        for chunk in packet.as_chunks_mut::<188>().0 {
+                            chunk[0] = 0x47;
+                        }
+                        let _ = stream.write_all(&packet);
+                        let _ = stream.flush();
+                        let one_packet = &packet[..188];
+                        while !shutdown_conn.load(Ordering::Relaxed) {
+                            std::thread::sleep(std::time::Duration::from_millis(2));
+                            if stream.write_all(one_packet).is_err() {
+                                closed_conn.fetch_add(1, Ordering::Release);
+                                break;
+                            }
+                        }
+                    });
+                }
+            }
+        });
+        (base, port, closed_count, shutdown_srv, srv_thread)
+    }
+
+    #[tokio::test]
+    async fn stop_and_teardown_await_tv_ts_reader_task_before_returning() {
+        use std::sync::atomic::Ordering;
+
+        let (base, port, closed_count, shutdown_srv, srv_thread) = spawn_counting_stream_server();
+        let observer = TuliproxObserver::new("http://127.0.0.1:0", None);
+        let controller_state: ControllerState = Arc::new(SharedControllerState::new(RunId::new("test"), 1));
+
+        // Explicit stop + teardown for TV TS
+        let ts_steps: Vec<tuliprox_testkit::config::Step> = vec![
+            serde_saphyr::from_str("command_id: ts-1\ntv_listen: { actor: a, playback_id: pb-1, format: ts }\n")
+                .unwrap(),
+            serde_saphyr::from_str("command_id: stop-1\nstop: { playback_id: pb-1 }\n").unwrap(),
+            serde_saphyr::from_str("command_id: ts-2\ntv_listen: { actor: a, playback_id: pb-2, format: ts }\n")
+                .unwrap(),
+        ];
+        let mut ts_scenario = minimal_test_scenario(base.clone(), ts_steps);
+        ts_scenario.radio = None;
+        ts_scenario.radio_media_dir = None;
+        ts_scenario.tv = Some(tuliprox_testkit::config::TvConfig::default());
+        let (any_failed, _, events) = execute_scenario_steps(
+            &ts_scenario,
+            &ts_scenario.steps,
+            &observer,
+            None,
+            &controller_state,
+            &HashMap::new(),
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(!any_failed);
+        assert_eq!(
+            events,
+            vec![("ts-1", "tv_ts_listen_started"), ("pb-1", "stopped"), ("ts-2", "tv_ts_listen_started")]
+        );
+
+        // Explicit stop + teardown for radio
+        let radio_steps: Vec<tuliprox_testkit::config::Step> = vec![
+            serde_saphyr::from_str("command_id: r-1\nradio_listen: { actor: a, playback_id: rp-1 }\n").unwrap(),
+            serde_saphyr::from_str("command_id: stop-r-1\nstop: { playback_id: rp-1 }\n").unwrap(),
+            serde_saphyr::from_str("command_id: r-2\nradio_listen: { actor: a, playback_id: rp-2 }\n").unwrap(),
+        ];
+        let radio_scenario = minimal_test_scenario(base, radio_steps);
+        let (any_failed, _, events) = execute_scenario_steps(
+            &radio_scenario,
+            &radio_scenario.steps,
+            &observer,
+            None,
+            &controller_state,
+            &HashMap::new(),
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(!any_failed);
+        assert_eq!(events, vec![("r-1", "radio_listen_started"), ("rp-1", "stopped"), ("r-2", "radio_listen_started")]);
+
+        // Without yielding the test runtime, check if the server already observed all 4 closed
+        // sockets within a short OS-thread poll window.
+        let mut observed_all = false;
+        for _ in 0..25 {
+            if closed_count.load(Ordering::Acquire) == 4 {
+                observed_all = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        shutdown_srv.store(true, Ordering::Release);
+        let _ = std::net::TcpStream::connect(format!("127.0.0.1:{port}"));
+        let _ = srv_thread.join();
+        assert!(observed_all, "expected 4 closed reader sockets, got {}", closed_count.load(Ordering::Acquire));
+    }
+
+    #[tokio::test]
+    async fn append_capped_head_and_spawn_playback_reader_never_overshoot_cap() {
+        use axum::routing::get;
+
+        let mut buf = vec![0xAAu8; MAX_PLAYBACK_HEAD_BYTES - 10];
+        append_capped_head(&mut buf, &[0xBBu8; 25], MAX_PLAYBACK_HEAD_BYTES);
+        assert_eq!(buf.len(), MAX_PLAYBACK_HEAD_BYTES);
+        assert_eq!(&buf[MAX_PLAYBACK_HEAD_BYTES - 10..], &[0xBBu8; 10]);
+        append_capped_head(&mut buf, &[0xCCu8; 5], MAX_PLAYBACK_HEAD_BYTES);
+        assert_eq!(buf.len(), MAX_PLAYBACK_HEAD_BYTES);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let app = Router::new().route(
+            "/stream",
+            get(|| async {
+                let stream_body = futures::stream::iter(vec![
+                    Ok::<_, std::io::Error>(Bytes::from(vec![0x11u8; MAX_PLAYBACK_HEAD_BYTES - 100])),
+                    Ok::<_, std::io::Error>(Bytes::from(vec![0x22u8; 500])),
+                ]);
+                axum::body::Body::from_stream(stream_body)
+            }),
+        );
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let response = reqwest::Client::new().get(format!("http://127.0.0.1:{port}/stream")).send().await.unwrap();
+        let buffer = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let total_bytes = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let task = spawn_playback_reader(response, Arc::clone(&buffer), Some(Arc::clone(&total_bytes)));
+        task.await.unwrap();
+        assert_eq!(buffer.lock().unwrap().len(), MAX_PLAYBACK_HEAD_BYTES);
+        assert_eq!(total_bytes.load(std::sync::atomic::Ordering::Relaxed), (MAX_PLAYBACK_HEAD_BYTES + 400) as u64);
+        server.abort();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn assert_encoder_count_timeout_uses_paused_clock() {
+        let step: tuliprox_testkit::config::Step =
+            serde_saphyr::from_str("command_id: check\nassert_encoder_count: { equals: 99, timeout_millis: 5000 }\n")
+                .unwrap();
+        let scenario = minimal_test_scenario("http://127.0.0.1:0".to_owned(), vec![step]);
+        let observer = TuliproxObserver::new("http://127.0.0.1:0", None);
+        let controller_state: ControllerState = Arc::new(SharedControllerState::new(RunId::new("test"), 1));
+        let (any_failed, _, events) = execute_scenario_steps(
+            &scenario,
+            &scenario.steps,
+            &observer,
+            None,
+            &controller_state,
+            &HashMap::new(),
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(any_failed);
+        assert_eq!(events, vec![("check", "assert_encoder_count_mismatch")]);
     }
 }

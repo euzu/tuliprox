@@ -1060,3 +1060,23 @@ fn input_scope_edit_keeps_fields_the_target_overrides() {
     );
     assert_eq!(&*target.group, "Provider Group");
 }
+
+#[test]
+fn get_unknown_fields_excludes_hidden_and_keeps_truly_unknown_keys() {
+    let provenance = OverrideProvenanceDto {
+        provider: None,
+        input_override: None,
+        target_override: Some(BTreeMap::from([
+            ("hidden".to_string(), serde_json::Value::Bool(true)),
+            ("catchup".to_string(), serde_json::json!(7)),
+            ("name".to_string(), serde_json::Value::String("Custom".to_string())),
+            ("legacy_extra".to_string(), serde_json::Value::String("keep".to_string())),
+        ])),
+        processed: None,
+        pending_per_target: Vec::new(),
+        ambiguous: false,
+    };
+
+    let unknown = get_unknown_fields(OverrideScopeDto::Target, Some(&provenance));
+    assert_eq!(unknown, vec![("legacy_extra".to_string(), "\"keep\"".to_string())]);
+}

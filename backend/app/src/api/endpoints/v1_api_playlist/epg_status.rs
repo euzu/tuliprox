@@ -397,7 +397,10 @@ fn targets_for_input(app_config: &crate::model::AppConfig, aliases: &InputAliasM
 }
 
 /// Computes the override key for a UI playlist item without allocating dummy headers or cloning fields.
-fn override_key_of_ui_item(item: &UiPlaylistItem, aliases: &InputAliasMap) -> Option<OverrideKey> {
+pub(in crate::api::endpoints) fn override_key_of_ui_item(
+    item: &UiPlaylistItem,
+    aliases: &InputAliasMap,
+) -> Option<OverrideKey> {
     let id = item.explorer_meta.as_ref().and_then(|m| m.override_source_id.as_ref()).unwrap_or(&item.provider_id);
     let url = item.explorer_meta.as_ref().and_then(|m| m.override_source_url.as_deref()).unwrap_or(&item.url);
     override_key_for(id, url, &item.input_name, item.item_type, aliases)
@@ -582,7 +585,10 @@ pub async fn apply_overlay_target(items: &mut [UiPlaylistItem], target: &ConfigT
     if let Some(loaded) = &target_file {
         if let OverrideParseResult::Valid { file: ParsedOverrideFile::Target(file), .. } = &loaded.parsed {
             for (parent_name, sections) in &file.inputs {
-                let parent_arc: Arc<str> = Arc::from(parent_name.as_str());
+                // Target sections may be scoped to an alias; the
+                // lookup keys parents, like hidden-row resolution.
+                let normalized = aliases.parent_of(parent_name.as_str()).unwrap_or(parent_name.as_str());
+                let parent_arc: Arc<str> = Arc::from(normalized);
                 for (kind, section) in [
                     (OverrideItemKind::Live, &sections.live),
                     (OverrideItemKind::Vod, &sections.vod),
@@ -1562,5 +1568,153 @@ mod tests {
         assert_eq!(item.rating, 8.5);
         assert_eq!(item.effective_rating, None);
         assert_eq!(item.rating_origin, None);
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn overlay_target_marks_alias_scoped_override_as_edited() {
+        use crate::{
+            api::model::create_test_app_state,
+            repository::{OverridePatchItem, OverrideScope},
+        };
+        use arc_swap::ArcSwapOption;
+        use shared::model::{
+            ConfigPaths, InputType, ItemOverridePatch, OverrideFieldOp, OverrideItemKind, PlaylistItemType,
+            ProcessingOrder, VirtualId, XtreamPlaylistItem,
+        };
+        use tuliprox_core::model::{
+            Config, ConfigInput, ConfigInputAlias, ConfigSource, ConfigTarget, SourcesConfig, StagedFilter,
+            TargetOutput,
+        };
+
+        let dir = tempfile::tempdir().expect("temp dir");
+        let root = dir.path().to_path_buf();
+        let config_dir = root.join("config");
+        let storage_dir = root.join("storage");
+        let backup_dir = root.join("backup");
+        for path in [&config_dir, &storage_dir, &backup_dir] {
+            std::fs::create_dir_all(path).expect("fixture dir");
+        }
+        let config = Config {
+            storage_dir: storage_dir.to_string_lossy().into_owned(),
+            backup_dir: Some(backup_dir.to_string_lossy().into_owned()),
+            ..Config::default()
+        };
+        let app_state = create_test_app_state(config);
+        app_state.app_config.paths.store(Arc::new(ConfigPaths {
+            home_path: String::new(),
+            config_path: config_dir.to_string_lossy().into_owned(),
+            storage_path: storage_dir.to_string_lossy().into_owned(),
+            config_file_path: String::new(),
+            sources_file_path: String::new(),
+            mapping_file_path: None,
+            mapping_files_used: None,
+            template_file_path: None,
+            template_files_used: None,
+            failover_file_path: None,
+            api_proxy_file_path: String::new(),
+            custom_stream_response_path: None,
+        }));
+
+        let alias = ConfigInputAlias {
+            id: 0,
+            name: Arc::from("alias-a"),
+            url: "http://alias.example/live".to_string(),
+            username: None,
+            password: None,
+            priority: 0,
+            max_connections: 1,
+            exp_date: None,
+            enabled: true,
+            stalker: None,
+            account_disabled_reason: None,
+        };
+        let parent = Arc::new(ConfigInput {
+            id: 1,
+            enabled: true,
+            name: Arc::from("parent-a"),
+            input_type: InputType::Xtream,
+            url: "http://provider.example".to_string(),
+            aliases: Some(vec![alias]),
+            ..ConfigInput::default()
+        });
+        let target = Arc::new(ConfigTarget {
+            managed_channels: Vec::new(),
+            curation: None,
+            id: 1,
+            enabled: true,
+            name: "alias-target".to_string(),
+            options: None,
+            sort: None,
+            filter: StagedFilter::default(),
+            output: Vec::<TargetOutput>::new(),
+            rename: None,
+            mapping_ids: None,
+            mapping: Arc::new(ArcSwapOption::new(None)),
+            favourites: None,
+            processing_order: ProcessingOrder::default(),
+            execution_plan: tuliprox_core::model::TargetExecutionPlan::default(),
+            watch: None,
+            use_memory_cache: false,
+        });
+        let inputs = vec![Arc::clone(&parent)];
+        app_state.app_config.sources.store(Arc::new(SourcesConfig {
+            group_lookup: shared::model::provider_saturation::build_group_lookup(&inputs),
+            inputs,
+            sources: vec![ConfigSource { inputs: vec![Arc::from("parent-a")], targets: vec![Arc::clone(&target)] }],
+            ..SourcesConfig::default()
+        }));
+
+        // A target override scoped to the alias, not the parent.
+        let scope = OverrideScope::Target("alias-target".to_string());
+        let repository = app_state.override_repository();
+        let revision = repository.revision(&scope).await.expect("current revision");
+        repository
+            .apply_patches(
+                &scope,
+                &revision,
+                vec![OverridePatchItem {
+                    kind: OverrideItemKind::Live,
+                    input: Some("alias-a".to_string()),
+                    id: "101".to_string(),
+                    patch: ItemOverridePatch {
+                        title: Some(OverrideFieldOp::Set("Edited Title".to_string())),
+                        ..Default::default()
+                    },
+                    hint: String::new(),
+                }],
+            )
+            .await
+            .expect("alias-scoped override applies");
+
+        let xtream = XtreamPlaylistItem {
+            virtual_id: VirtualId::new(1),
+            provider_id: 101,
+            name: "Original".intern(),
+            logo: "".intern(),
+            logo_small: "".intern(),
+            group: "News".intern(),
+            title: "Original".intern(),
+            parent_code: "".intern(),
+            rec: "".intern(),
+            url: "http://provider.example/live/101.ts".intern(),
+            epg_channel_id: None,
+            xtream_cluster: XtreamCluster::Live,
+            additional_properties: None,
+            item_type: PlaylistItemType::Live,
+            category_id: 1,
+            input_name: Arc::from("parent-a"),
+            channel_no: 1,
+            source_ordinal: 0,
+            input_stream_id: Arc::from("101"),
+            upstream_user_agent: None,
+            input_url: "".intern(),
+        };
+        let mut items = vec![UiPlaylistItem::from_xtream(xtream, true)];
+        apply_overlay_target(&mut items, &target, &app_state).await;
+
+        assert_eq!(items[0].title.as_ref(), "Edited Title", "the alias-scoped override applies to the parent row");
+        let meta = items[0].explorer_meta.as_ref().expect("explorer meta");
+        assert!(meta.override_state.edited, "the restored row must report edited");
     }
 }

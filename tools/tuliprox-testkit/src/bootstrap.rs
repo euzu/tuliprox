@@ -1,7 +1,7 @@
 use crate::{
     config::{
         is_confined_relative_path, BootstrapConfig, Channel, ExtraConfigFile, FixtureFailoverGroupsRuntime,
-        FixtureInputType, FixtureMockHttp, FixturePlugins, FixtureStalker, PolicyContract,
+        FixtureInputType, FixtureMockHttp, FixturePlugins, FixtureStalker, PolicyContract, RadioConfig, TvConfig,
     },
     TestkitError,
 };
@@ -36,6 +36,10 @@ pub struct FixtureInputPlan<'a> {
     pub failover_runtime: Option<FixtureFailoverGroupsRuntime>,
     /// Managed-channel plugin references rendered on the generated input.
     pub managed_channels: &'a [String],
+    /// Radio fixture inputs rendered instead of the provider input.
+    pub radio: Option<&'a RadioConfig>,
+    /// TV fixture inputs rendered instead of the provider input.
+    pub tv: Option<&'a TvConfig>,
 }
 
 impl FixtureInputPlan<'_> {
@@ -79,6 +83,22 @@ impl FixturePaths {
         std::fs::create_dir_all(&backup_dir)?;
         std::fs::create_dir_all(&history_dir)?;
 
+        let radio_media_dir = match input.radio {
+            Some(radio) => {
+                let dir = root.join("media");
+                generate_radio_media(&dir, radio)?;
+                Some(dir)
+            }
+            None => None,
+        };
+        let tv_media_dir = match input.tv {
+            Some(_) => {
+                let dir = root.join("media");
+                generate_tv_media(&dir)?;
+                Some(dir)
+            }
+            None => None,
+        };
         let config_file = root.join("config.yml");
         let source_file = root.join("source.yml");
         let api_proxy_file = root.join("api-proxy.yml");
@@ -93,6 +113,8 @@ impl FixturePaths {
             plugins,
             mock_http_url,
             update_on_boot,
+            radio_media_dir.as_deref(),
+            tv_media_dir.as_deref(),
         )?;
         if let Some(mode) = fixture_stream.hls_startup_mode {
             let _ = writeln!(config,
@@ -169,6 +191,103 @@ impl FixturePaths {
 #[must_use]
 pub const fn fixture_password() -> &'static str { FIXTURE_PASSWORD }
 
+#[must_use]
+pub fn ffmpeg_available() -> bool {
+    std::process::Command::new("ffmpeg")
+        .arg("-version")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
+#[allow(clippy::too_many_arguments)]
+/// Generates two short WAV files with the fixture artist and
+/// title tags. The controller skips radio scenarios without
+/// ffmpeg before this runs; a failure here is a hard error.
+fn generate_radio_media(dir: &Path, radio: &RadioConfig) -> Result<(), TestkitError> {
+    std::fs::create_dir_all(dir)?;
+    for index in 0..2 {
+        // Fixed filenames keep untrusted artist/title strings out of filesystem paths;
+        // tags travel through ffmpeg -metadata arguments.
+        let target = dir.join(format!("track-{}.wav", index + 1));
+        let source = format!("sine=frequency={}:duration=6", 440 + index * 110);
+        let status = std::process::Command::new("ffmpeg")
+            .args([
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                &source,
+                "-metadata",
+                &format!("title={}", radio.title),
+                "-metadata",
+                &format!("artist={}", radio.artist),
+                "-codec:a",
+                "pcm_s16le",
+            ])
+            .arg(&target)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map_err(|error| TestkitError::Protocol(format!("ffmpeg failed to start: {error}")))?;
+        if !status.success() {
+            return Err(TestkitError::Protocol(format!(
+                "ffmpeg failed to generate radio fixture {}",
+                target.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Generates two short MP4 files with the fixture video titles.
+/// The controller skips TV scenarios without ffmpeg before this
+/// runs; a failure here is a hard error.
+fn generate_tv_media(dir: &Path) -> Result<(), TestkitError> {
+    std::fs::create_dir_all(dir)?;
+    for (index, title) in ["Test Movie One", "Test Movie Two"].iter().enumerate() {
+        let target = dir.join(format!("{title}.mp4"));
+        let status = std::process::Command::new("ffmpeg")
+            .args([
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=0x336699:size=640x360:rate=25",
+                "-f",
+                "lavfi",
+                "-i",
+                &format!("sine=frequency={}:sample_rate=48000", 440 + index * 110),
+                "-t",
+                "6",
+                "-metadata",
+                &format!("title={title}"),
+                "-c:v",
+                "libx264",
+                "-preset",
+                "veryfast",
+                "-pix_fmt",
+                "yuv420p",
+                "-c:a",
+                "aac",
+                "-shortest",
+            ])
+            .arg(&target)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map_err(|error| TestkitError::Protocol(format!("ffmpeg failed to start: {error}")))?;
+        if !status.success() {
+            return Err(TestkitError::Protocol(format!("ffmpeg failed to generate TV fixture {}", target.display())));
+        }
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_config(
     tuliprox_address: SocketAddr,
@@ -181,6 +300,8 @@ fn render_config(
     plugins: Option<&FixturePlugins>,
     mock_http_url: Option<&str>,
     update_on_boot: bool,
+    radio_media_dir: Option<&Path>,
+    tv_media_dir: Option<&Path>,
 ) -> Result<String, TestkitError> {
     let user_access_control = policy.is_some_and(|contract| contract.user_access_control);
     let grace = policy.and_then(|contract| contract.grace.as_ref());
@@ -239,6 +360,20 @@ fn render_config(
         "  stream_history:\n    stream_history_enabled: true\n    stream_history_directory: {}\n  rewrite_secret: 0123456789abcdef0123456789abcdef",
         yaml_scalar(history_dir)
     );
+    if let Some(media_dir) = radio_media_dir {
+        let _ = writeln!(
+            config,
+            "library:\n  enabled: true\n  scan_directories:\n    - path: {}\n      name: radio-media\n      content_type: music\n",
+            yaml_scalar(media_dir)
+        );
+    }
+    if let Some(media_dir) = tv_media_dir {
+        let _ = writeln!(
+            config,
+            "library:\n  enabled: true\n  scan_directories:\n    - path: {}\n      name: tv-media\n      content_type: auto\n",
+            yaml_scalar(media_dir)
+        );
+    }
     if let Some(plugins) = plugins {
         config.push_str(&render_plugins(plugins, mock_http_url)?);
     }
@@ -327,6 +462,18 @@ fn render_sources(
     add_xtream_output: bool,
     input: &FixtureInputPlan<'_>,
 ) -> String {
+    if let Some(tv) = input.tv {
+        return format!(
+            "inputs:\n  - name: test-library\n    type: library\n  - name: test-tv\n    type: tv_channel\n    channels:\n      - name: {}\n        schedule:\n          - mode: flood\nsources:\n  - inputs:\n      - test-library\n      - test-tv\n    targets:\n      - name: testkit\n        output:\n          - type: m3u\n",
+            yaml_string(&tv.channel_name)
+        );
+    }
+    if let Some(radio) = input.radio {
+        return format!(
+            "inputs:\n  - name: test-music\n    type: music_library\n  - name: test-radio\n    type: music_radio\n    radio:\n      stations:\n        - name: {}\n          order: sequential\n          format: mp3\n          bitrate_kbps: 96\n          idle: on_demand\nsources:\n  - inputs:\n      - test-music\n      - test-radio\n    targets:\n      - name: testkit\n        output:\n          - type: m3u\n",
+            yaml_string(&radio.station_name)
+        );
+    }
     let mut markers = channels.values().map(|channel| channel.origin_marker).collect::<Vec<_>>();
     markers.sort_unstable();
     markers.dedup();
@@ -725,6 +872,7 @@ impl IsolatedFixture {
             update_on_boot,
         )?;
         paths.copy_extra_config_files(&bootstrap.extra_config_files, working_directory)?;
+        run_radio_prescan(input.radio.is_some() || input.tv.is_some(), bootstrap, &paths).await?;
         let markers = fixture_markers(channels);
         let mut origin_cmd = Command::new(testkit_binary);
         let catalog = catalog_entries(channels);
@@ -801,6 +949,8 @@ impl IsolatedFixture {
         Ok(Self { paths, base_url, origin_control_url, origin, sut, _mock_http: mock_http_fixture })
     }
 
+    pub fn sut_pid(&self) -> Option<u32> { self.sut.child.id() }
+
     pub async fn stop(mut self) -> Result<(), TestkitError> {
         let sut_result = self.sut.stop().await;
         let origin_result = stop_child(&mut self.origin).await;
@@ -853,6 +1003,36 @@ fn fixture_markers(channels: &HashMap<String, Channel>) -> String {
         markers.push(17);
     }
     markers.iter().map(u32::to_string).collect::<Vec<_>>().join(",")
+}
+
+/// Runs the SUT library scan CLI against the fixture config so
+/// the boot playlist update finds a catalog. The boot update
+/// reads the catalog but never scans, so radio fixtures scan first.
+async fn run_radio_prescan(radio: bool, bootstrap: &BootstrapConfig, paths: &FixturePaths) -> Result<(), TestkitError> {
+    if !radio {
+        return Ok(());
+    }
+    let rendered = render_bootstrap(bootstrap, paths, "http://127.0.0.1")?;
+    let mut command = Command::new(&rendered.command);
+    command.arg("--scan-library");
+    for argument in &rendered.arguments {
+        if argument != "-s" && argument != "--server" {
+            command.arg(argument);
+        }
+    }
+    command
+        .envs(&rendered.env)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    let status = command
+        .status()
+        .await
+        .map_err(|error| TestkitError::Protocol(format!("radio fixture scan failed to start: {error}")))?;
+    if !status.success() {
+        return Err(TestkitError::Protocol(format!("radio fixture scan failed: {status}")));
+    }
+    Ok(())
 }
 
 fn render_bootstrap(
@@ -1039,6 +1219,8 @@ mod tests {
                 failover_inputs: &[],
                 failover_runtime: None,
                 managed_channels: &[],
+                radio: None,
+                tv: None,
             },
             None,
             None,
@@ -1083,6 +1265,8 @@ mod tests {
             failover_inputs: &[],
             failover_runtime: None,
             managed_channels: &[],
+            radio: None,
+            tv: None,
         }
     }
 
@@ -1101,6 +1285,8 @@ mod tests {
             failover_inputs: &[],
             failover_runtime: None,
             managed_channels: &[],
+            radio: None,
+            tv: None,
         };
         let source = render_sources(
             "run",
@@ -1142,6 +1328,8 @@ mod tests {
             failover_inputs: &[],
             failover_runtime: None,
             managed_channels: &references,
+            radio: None,
+            tv: None,
         };
         let source = render_sources(
             "run",
@@ -1302,6 +1490,8 @@ mod tests {
                 same_source_retries: Some(1),
             }),
             managed_channels: &[],
+            radio: None,
+            tv: None,
         };
         let paths = FixturePaths::create(
             "failover-runtime-run",
@@ -1371,6 +1561,8 @@ mod tests {
             failover_inputs: &names,
             failover_runtime: None,
             managed_channels: &[],
+            radio: None,
+            tv: None,
         };
         let source = render_sources(
             "run",
@@ -1411,16 +1603,16 @@ mod tests {
         let path = Path::new("/tmp");
 
         let mut policy = PolicyContract { player_api: Some(true), ..Default::default() };
-        let cfg = render_config(dummy_addr, path, path, path, path, path, Some(&policy), None, None, true)?;
+        let cfg = render_config(dummy_addr, path, path, path, path, path, Some(&policy), None, None, true, None, None)?;
         assert!(cfg.contains("web_ui:\n  enabled: true\n  user_ui_enabled: true\n"));
 
         policy.user_ui_enabled = Some(false);
-        let cfg = render_config(dummy_addr, path, path, path, path, path, Some(&policy), None, None, true)?;
+        let cfg = render_config(dummy_addr, path, path, path, path, path, Some(&policy), None, None, true, None, None)?;
         assert!(cfg.contains("web_ui:\n  enabled: true\n  user_ui_enabled: false\n"));
 
         policy.player_api = None;
         policy.user_ui_enabled = Some(true);
-        let cfg = render_config(dummy_addr, path, path, path, path, path, Some(&policy), None, None, true)?;
+        let cfg = render_config(dummy_addr, path, path, path, path, path, Some(&policy), None, None, true, None, None)?;
         assert!(cfg.contains("web_ui:\n  enabled: true\n  user_ui_enabled: true\n"));
         Ok(())
     }
@@ -1431,15 +1623,15 @@ mod tests {
         let path = Path::new("/tmp");
 
         let mut policy = PolicyContract { player_api: Some(true), ..Default::default() };
-        let cfg = render_config(dummy_addr, path, path, path, path, path, Some(&policy), None, None, true)?;
+        let cfg = render_config(dummy_addr, path, path, path, path, path, Some(&policy), None, None, true, None, None)?;
         assert!(!cfg.contains("player_api_enabled"));
 
         policy.player_api_enabled = Some(true);
-        let cfg = render_config(dummy_addr, path, path, path, path, path, Some(&policy), None, None, true)?;
+        let cfg = render_config(dummy_addr, path, path, path, path, path, Some(&policy), None, None, true, None, None)?;
         assert!(cfg.contains("web_ui:\n  enabled: true\n  user_ui_enabled: true\n  player_api_enabled: true\n"));
 
         policy.player_api_enabled = Some(false);
-        let cfg = render_config(dummy_addr, path, path, path, path, path, Some(&policy), None, None, true)?;
+        let cfg = render_config(dummy_addr, path, path, path, path, path, Some(&policy), None, None, true, None, None)?;
         assert!(cfg.contains("web_ui:\n  enabled: true\n  user_ui_enabled: true\n  player_api_enabled: false\n"));
         Ok(())
     }
@@ -1469,6 +1661,28 @@ mod tests {
         assert!(proxy.contains("        player_features:\n          api_enabled: true\n"));
         let _: serde_json::Value =
             serde_saphyr::from_str(&proxy).map_err(|e| TestkitError::Configuration(e.to_string()))?;
+        Ok(())
+    }
+
+    #[test]
+    fn generate_radio_media_uses_fixed_filenames_for_arbitrary_artist_and_title() -> Result<(), TestkitError> {
+        if !ffmpeg_available() {
+            return Ok(());
+        }
+        let dir = tempfile::tempdir()?;
+        let radio = RadioConfig {
+            station_name: "Test Radio".to_owned(),
+            artist: "AC/DC".to_owned(),
+            title: "/Escape".to_owned(),
+        };
+        generate_radio_media(dir.path(), &radio)?;
+        assert!(dir.path().join("track-1.wav").is_file());
+        assert!(dir.path().join("track-2.wav").is_file());
+        let mut names = std::fs::read_dir(dir.path())?
+            .map(|entry| entry.map(|e| e.file_name().to_string_lossy().into_owned()))
+            .collect::<Result<Vec<_>, _>>()?;
+        names.sort();
+        assert_eq!(names, vec!["track-1.wav", "track-2.wav"]);
         Ok(())
     }
 }

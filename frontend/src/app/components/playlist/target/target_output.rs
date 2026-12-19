@@ -51,6 +51,11 @@ pub fn TargetOutput(props: &TargetOutputProps) -> Html {
                             { format!("{} ({})", translate.t("LABEL.PLUGINS"), plugin.plugin) }
                         </span>
                     },
+                    TargetOutputDto::Subsonic(_) => html! {
+                        <span class={"tp__target-output__subsonic"}>
+                        {translate.t("LABEL.SUBSONIC")}
+                        </span>
+                    },
                     TargetOutputDto::HdHomeRun(hdhr) => html! {
                         <RevealContent preview={ html!{
                             <span class={"tp__target-output__hdhomerun"}>

@@ -110,6 +110,8 @@ pub struct ItemOverride {
     pub time_shift: FieldDelta<String>,
     pub title: FieldDelta<String>,
     pub tmdb: FieldDelta<u32>,
+    /// Appended last on purpose: stored values are positional, so a new field must not shift earlier ones.
+    pub hidden: FieldDelta<bool>,
     pub unknown: BTreeMap<String, serde_json::Value>,
 }
 
@@ -157,6 +159,7 @@ impl Serialize for ItemOverride {
         insert_delta!("time_shift", self.time_shift);
         insert_delta!("title", self.title);
         insert_delta!("tmdb", self.tmdb);
+        insert_delta!("hidden", self.hidden);
 
         for (k, v) in &self.unknown {
             map.insert(k.as_str(), v.clone());
@@ -198,6 +201,7 @@ impl ItemOverride {
             && self.time_shift.is_keep()
             && self.title.is_keep()
             && self.tmdb.is_keep()
+            && self.hidden.is_keep()
             && self.unknown.is_empty()
     }
 
@@ -221,6 +225,7 @@ impl ItemOverride {
         apply_field_op(&mut self.time_shift, &patch.time_shift);
         apply_field_op(&mut self.title, &patch.title);
         apply_field_op(&mut self.tmdb, &patch.tmdb);
+        apply_field_op(&mut self.hidden, &patch.hidden);
 
         if patch.audio_track.is_some() {
             self.unknown.remove("audio_track");
@@ -278,6 +283,9 @@ impl ItemOverride {
         }
         if patch.tmdb.is_some() {
             self.unknown.remove("tmdb");
+        }
+        if patch.hidden.is_some() {
+            self.unknown.remove("hidden");
         }
 
         for key in &patch.remove_unknown {
@@ -405,6 +413,12 @@ impl ItemOverride {
 
         errors
     }
+}
+
+impl ItemOverride {
+    /// True when the effective delta hides the item from every target output.
+    #[must_use]
+    pub fn is_hidden(&self) -> bool { matches!(self.hidden, FieldDelta::Set(true)) }
 }
 
 pub fn validate(item: &ItemOverride, kind: OverrideItemKind) -> Vec<FieldError> { item.validate(kind) }
@@ -561,6 +575,9 @@ pub struct ItemOverridePatch {
     #[serde(default, deserialize_with = "deserialize_patch_op", skip_serializing_if = "Option::is_none")]
     pub tmdb: Option<OverrideFieldOp<u32>>,
 
+    #[serde(default, deserialize_with = "deserialize_patch_op", skip_serializing_if = "Option::is_none")]
+    pub hidden: Option<OverrideFieldOp<bool>>,
+
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub remove_unknown: Vec<String>,
 }
@@ -705,6 +722,24 @@ fn parse_f64_field(
     }
 }
 
+fn parse_bool_field(
+    delta: &mut FieldDelta<bool>,
+    entry: &str,
+    key: &str,
+    val: &serde_json::Value,
+    errors: &mut Vec<FieldError>,
+    unknown: &mut BTreeMap<String, serde_json::Value>,
+) {
+    match val {
+        serde_json::Value::Null => *delta = FieldDelta::Clear,
+        serde_json::Value::Bool(b) => *delta = FieldDelta::Set(*b),
+        _ => {
+            errors.push(FieldError::new(key, "error.invalid_type").with_entry(entry));
+            unknown.insert(key.to_string(), val.clone());
+        }
+    }
+}
+
 fn parse_item_override(val: &serde_json::Value, entry: &str, errors: &mut Vec<FieldError>) -> ItemOverride {
     let mut item = ItemOverride::default();
     let Some(map) = val.as_object() else {
@@ -740,6 +775,7 @@ fn parse_item_override(val: &serde_json::Value, entry: &str, errors: &mut Vec<Fi
             "time_shift" => parse_string_field(&mut item.time_shift, entry, k, v, errors, &mut item.unknown),
             "title" => parse_string_field(&mut item.title, entry, k, v, errors, &mut item.unknown),
             "tmdb" => parse_u32_field(&mut item.tmdb, entry, k, v, errors, &mut item.unknown),
+            "hidden" => parse_bool_field(&mut item.hidden, entry, k, v, errors, &mut item.unknown),
             unknown_key => {
                 errors.push(FieldError::new(unknown_key, "error.unknown_field").with_entry(entry));
                 item.unknown.insert(unknown_key.to_string(), v.clone());
@@ -973,6 +1009,9 @@ pub struct OverrideSaveRequest {
     pub base_revision: String,
     #[serde(default)]
     pub patches: Vec<ItemPatchDto>,
+    /// Bulk name/title rewrite the patches were derived from; the backend re-runs it on apply.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rewrite: Option<crate::model::NameRewriteSpecDto>,
 }
 
 /// Body of a successful save or discard.
@@ -1116,6 +1155,56 @@ pub struct OverrideDiscardRequest {
     pub base_revision: String,
     #[serde(default)]
     pub items: Vec<OverrideDiscardItemDto>,
+}
+
+/// One live item the EPG auto-match dialog asks a proposal for.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EpgProposalRequestItemDto {
+    pub input: String,
+    pub kind: OverrideItemKind,
+    pub id: String,
+    pub name: String,
+}
+
+/// Body of `POST /playlist/epg/proposals`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EpgProposalRequestDto {
+    pub target_id: u16,
+    #[serde(default)]
+    pub items: Vec<EpgProposalRequestItemDto>,
+}
+
+/// The smart-match proposal for one requested item; `epg_channel_id` is `None` without a match.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EpgProposalDto {
+    pub input: String,
+    pub kind: OverrideItemKind,
+    pub id: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub epg_channel_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub score: Option<u16>,
+    #[serde(default)]
+    pub exact: bool,
+    /// The smart-match threshold of the proposal's own input. Items
+    /// of one request can come from inputs with different thresholds,
+    /// so preselection compares each score against this value.
+    #[serde(default)]
+    pub threshold: u16,
+}
+
+/// Body of a successful EPG proposal request; `threshold` is the configured smart-match threshold.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EpgProposalsResponseDto {
+    pub threshold: u16,
+    #[serde(default)]
+    pub proposals: Vec<EpgProposalDto>,
+    /// The guide held more channels than the proposal work limit:
+    /// channels past the limit were not offered to the matcher, so
+    /// a missing proposal is not proof that no match exists.
+    #[serde(default)]
+    pub guide_truncated: bool,
 }
 
 /// One EPG channel candidate for the `epg_channel_id` editor.

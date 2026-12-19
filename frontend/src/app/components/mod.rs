@@ -68,6 +68,7 @@ mod theme;
 mod theme_picker;
 mod toastr;
 mod toggle_switch;
+pub mod tv_channels;
 mod userlist;
 mod websocket_status;
 
@@ -99,7 +100,8 @@ pub(crate) use self::{
     playlist::*, progress_indicator::*, radio_button_group::*, range_slider::*, rbac::*, recording_options::*,
     reveal_content::*, role_based_content::*, search::*, select::*, select_helpers::*, setup::*, sidebar::*,
     source_editor::*, split_pane::*, svg_icon::*, tabset::*, tag_list::*, task_status_badge::*, text_button::*,
-    textarea::*, theme_picker::*, title_card::*, toastr::*, toggle_switch::*, userlist::*, websocket_status::*,
+    textarea::*, theme_picker::*, title_card::*, toastr::*, toggle_switch::*, tv_channels::*, userlist::*,
+    websocket_status::*,
 };
 pub use self::{
     autocomplete_input::*, checkbox::*, confirm_dialog::*, content_dialog::*, plugins::*, split_button::*, table::*,

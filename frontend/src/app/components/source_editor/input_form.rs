@@ -3,9 +3,12 @@ mod common;
 mod library;
 mod m3u;
 mod media_server;
+mod radio;
 pub(super) use media_server::media_server_flavor_label_key;
 mod staged;
 mod stalker;
+mod tv_channel;
+pub(crate) use tv_channel::TvChannelDialog;
 mod xtream;
 
 use self::{
@@ -13,11 +16,13 @@ use self::{
     library::LibraryInputForm,
     m3u::M3uInputForm,
     media_server::{MediaServerInputForm, MediaServerSettingsForm},
+    radio::RadioInputForm,
     staged::StagedInputForm,
     stalker::{
         empty_device_form_state, stalker_options_fields, StalkerDeviceFormAction, StalkerDeviceFormState,
         StalkerDeviceInputForm, StalkerInputForm,
     },
+    tv_channel::TvChannelInputForm,
     xtream::XtreamInputForm,
 };
 use crate::{
@@ -174,6 +179,8 @@ fn options_kind_for(input_type: InputType, staged_type: StagedInputType) -> Opti
         InputType::Staged if staged_type == StagedInputType::M3u => OptionsKind::M3u,
         InputType::Library
         | InputType::MusicLibrary
+        | InputType::MusicRadio
+        | InputType::TvChannel
         | InputType::Emby
         | InputType::Jellyfin
         | InputType::Silo
@@ -347,13 +354,14 @@ fn input_form_pages(input_type: shared::model::InputType) -> Vec<InputFormPage> 
     if input_type.is_media_server() {
         pages.push(InputFormPage::Libraries);
     }
-    if !input_type.is_library() && !input_type.is_staged() && !input_type.is_media_server() {
+    let library_like = input_type.is_library() || input_type.is_music_radio() || input_type.is_tv_channel();
+    if !library_like && !input_type.is_staged() && !input_type.is_media_server() {
         pages.push(InputFormPage::Alias);
     }
-    if !input_type.is_library() && !input_type.is_media_server() {
+    if !library_like && !input_type.is_media_server() {
         pages.push(InputFormPage::Options);
     }
-    if !input_type.is_library() && !input_type.is_staged() && !input_type.is_media_server() {
+    if !library_like && !input_type.is_staged() && !input_type.is_media_server() {
         pages.extend([InputFormPage::Epg, InputFormPage::Provider]);
     }
     if !input_type.is_staged() {
@@ -429,6 +437,8 @@ generate_form_reducer!(
         Name => name: String,
         ManagedChannels => managed_channels: Vec<shared::model::PluginRef>,
         Directories => directories: Vec<String>,
+        Channels => channels: Option<Vec<shared::model::TvChannelDto>>,
+        Radio => radio: Option<shared::model::RadioInputConfigDto>,
         Url => url: String,
         Username => username: Option<String>,
         Password => password: Option<String>,
@@ -934,7 +944,11 @@ pub fn ConfigInputView(props: &ConfigInputViewProps) -> Html {
         })
     };
 
-    let library_input = input_form_state.form.input_type.is_library();
+    // Radio follows the library inputs: main form only, no alias,
+    // options, EPG or provider pages.
+    let library_input = input_form_state.form.input_type.is_library()
+        || input_form_state.form.input_type.is_music_radio()
+        || input_form_state.form.input_type.is_tv_channel();
     let media_server_input = input_form_state.form.input_type.is_media_server();
     let stalker_input = input_form_state.form.input_type.is_stalker();
     let staged_input = input_form_state.form.input_type.is_staged();
@@ -966,6 +980,13 @@ pub fn ConfigInputView(props: &ConfigInputViewProps) -> Html {
         },
         shared::model::InputType::Library | shared::model::InputType::MusicLibrary => html! {
             <LibraryInputForm state={input_form_state.clone()} allow_write={props.allow_write} />
+        },
+        shared::model::InputType::TvChannel if crate::app::components::sidebar::TV_CHANNELS_ENABLED => html! {
+            <TvChannelInputForm state={input_form_state.clone()} allow_write={props.allow_write} />
+        },
+        shared::model::InputType::TvChannel => html! {},
+        shared::model::InputType::MusicRadio => html! {
+            <RadioInputForm state={input_form_state.clone()} allow_write={props.allow_write} />
         },
     };
 
@@ -1383,6 +1404,13 @@ pub fn ConfigInputView(props: &ConfigInputViewProps) -> Html {
                 input.provider = Some(providers);
             }
 
+            if !input.input_type.is_music_radio() {
+                input.radio = None;
+            }
+            if !input.input_type.is_tv_channel() {
+                input.channels = None;
+            }
+
             if input.input_type.is_stalker() {
                 input.stalker = Some(materialize_stalker_config(
                     (*stalker_config_state).clone(),
@@ -1537,6 +1565,17 @@ mod tests {
     fn media_server_libraries_page_round_trips() {
         assert_eq!(InputFormPage::from_str(InputFormPage::LIBRARIES).ok(), Some(InputFormPage::Libraries));
         assert_eq!(InputFormPage::Libraries.to_string(), InputFormPage::LIBRARIES);
+    }
+
+    #[test]
+    fn radio_inputs_follow_the_library_pages() {
+        let pages = input_form_pages(InputType::MusicRadio);
+        assert_eq!(pages, input_form_pages(InputType::MusicLibrary));
+        assert!(pages.contains(&InputFormPage::Main));
+        assert!(!pages.contains(&InputFormPage::Alias));
+        assert!(!pages.contains(&InputFormPage::Options));
+        assert!(!pages.contains(&InputFormPage::Epg));
+        assert!(!pages.contains(&InputFormPage::Provider));
     }
 
     #[test]

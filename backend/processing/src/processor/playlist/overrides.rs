@@ -432,6 +432,8 @@ pub struct OverrideApplyOutcome {
     pub applied: usize,
     pub ambiguous: Vec<OverrideKey>,
     pub target_locked: HashMap<UUIDType, Arc<ItemOverride>>,
+    /// Items whose effective override hides them; the caller drops them before every output.
+    pub hidden_uuids: HashSet<UUIDType>,
 }
 
 #[inline]
@@ -516,6 +518,7 @@ pub fn apply_overrides(items: &mut [PlaylistItem], set: &TargetOverrideSet) -> O
 
     let mut applied = 0;
     let mut target_locked = HashMap::new();
+    let mut hidden_uuids = HashSet::new();
 
     for (item, key_opt) in items.iter_mut().zip(item_keys) {
         let Some(key) = key_opt else {
@@ -544,9 +547,21 @@ pub fn apply_overrides(items: &mut [PlaylistItem], set: &TargetOverrideSet) -> O
                 target_locked.insert(uuid, Arc::clone(ov));
             }
         }
+
+        // The target delta wins over the input delta; a clear or an explicit false shows the item again.
+        let target_delta = target_ov.map(|ov| &ov.hidden);
+        let effective_hidden = match target_delta {
+            Some(delta) if !delta.is_keep() => Some(delta),
+            _ => input_ov.map(|ov| &ov.hidden).or(target_delta),
+        };
+        if effective_hidden.is_some_and(|delta| matches!(delta, shared::model::FieldDelta::Set(true))) {
+            if let Some(uuid) = resolve_item_uuid(item) {
+                hidden_uuids.insert(uuid);
+            }
+        }
     }
 
-    OverrideApplyOutcome { applied, ambiguous, target_locked }
+    OverrideApplyOutcome { applied, ambiguous, target_locked, hidden_uuids }
 }
 
 pub fn reapply_target_overrides<'a, S: std::hash::BuildHasher>(
