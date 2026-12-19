@@ -21,9 +21,9 @@ use gloo_timers::callback::Timeout;
 use shared::{
     foundation::get_filter,
     model::{
-        is_valid_tv_time_zone, parse_tv_fixed_start, TvChannelDto, TvFillerDto, TvHwaccel, TvIdle, TvOrder,
-        TvProfileDto, TvResolution, TvScheduleItemDto, TvScheduleModeDto, TvScheduleModeSimple, TvScheduleStartDto,
-        TvScheduleStartSimple, TvSlate, TV_CHANNEL_NUMBER_MAX,
+        is_valid_tv_time_zone, parse_tv_fixed_start, PatternTemplate, TvChannelDto, TvFillerDto, TvHwaccel, TvIdle,
+        TvOrder, TvProfileDto, TvResolution, TvScheduleItemDto, TvScheduleModeDto, TvScheduleModeSimple,
+        TvScheduleStartDto, TvScheduleStartSimple, TvSlate, TV_CHANNEL_NUMBER_MAX,
     },
     utils::{get_trimmed_string, Internable},
 };
@@ -117,7 +117,8 @@ impl ScheduleStartKind {
 enum FilterPreviewState {
     Loading,
     Count(usize),
-    Error(String),
+    Invalid,
+    Unavailable,
 }
 
 pub(crate) fn default_schedule_item() -> TvScheduleItemDto { TvScheduleItemDto::default() }
@@ -183,7 +184,7 @@ pub fn normalize_channel(channel: &TvChannelDto) -> TvChannelDto {
         if filter.is_none() && filler.slate == TvSlate::ErrorSlate {
             None
         } else {
-            Some(TvFillerDto { filter, slate: filler.slate })
+            Some(TvFillerDto { filter, t_filter: None, slate: filler.slate })
         }
     });
 
@@ -215,14 +216,27 @@ pub(crate) fn u32_from_input(value: Option<i64>) -> u32 {
     value.and_then(|value| u32::try_from(value).ok()).unwrap_or(0)
 }
 
-pub(crate) fn optional_u32_from_input(value: Option<i64>) -> Option<u32> { value.map(|v| u32_from_input(Some(v))) }
+/// The draft channel number for one unsigned input event, plus
+/// whether the text was invalid. Blank clears the number and is
+/// not invalid; a value past the u32 range is invalid and must
+/// block the save instead of silently clearing the number.
+pub(crate) fn channel_number_from_u64_input(value: Option<u64>) -> (Option<u32>, bool) {
+    match value {
+        None => (None, false),
+        Some(value) => u32::try_from(value).map_or((None, true), |number| (Some(number), false)),
+    }
+}
 
-pub fn validate_channel(channel: &TvChannelDto, others: &[TvChannelDto]) -> Option<&'static str> {
+pub fn validate_channel(
+    channel: &TvChannelDto,
+    others: &[TvChannelDto],
+    templates: Option<&[PatternTemplate]>,
+) -> Option<&'static str> {
     let normalized = normalize_channel(channel);
     if normalized.name.is_empty() {
         return Some("LABEL.TV_CHANNEL_VALIDATION_NAME_REQUIRED");
     }
-    if others.iter().any(|other| other.name.trim() == normalized.name.as_ref()) {
+    if others.iter().any(|other| other.name.trim().to_lowercase() == normalized.name.to_lowercase().as_str()) {
         return Some("LABEL.TV_CHANNEL_VALIDATION_NAME_DUPLICATE");
     }
     if let Some(number) = normalized.number {
@@ -246,7 +260,7 @@ pub fn validate_channel(channel: &TvChannelDto, others: &[TvChannelDto]) -> Opti
     }
     for item in &normalized.schedule {
         if let Some(filter) = item.collection.filter.as_deref() {
-            if get_filter(filter, None).is_err() {
+            if get_filter(filter, templates).is_err() {
                 return Some("LABEL.TV_CHANNEL_VALIDATION_FILTER_INVALID");
             }
         }
@@ -267,7 +281,7 @@ pub fn validate_channel(channel: &TvChannelDto, others: &[TvChannelDto]) -> Opti
     }
     if let Some(filler) = normalized.filler.as_ref() {
         if let Some(filter) = filler.filter.as_deref() {
-            if get_filter(filter, None).is_err() {
+            if get_filter(filter, templates).is_err() {
                 return Some("LABEL.TV_CHANNEL_VALIDATION_FILLER_FILTER_INVALID");
             }
         }
@@ -563,6 +577,8 @@ pub(crate) struct TvChannelDialogProps {
     pub siblings: Vec<TvChannelDto>,
     #[prop_or_default]
     pub directories: Vec<String>,
+    #[prop_or_default]
+    pub saving: bool,
     pub on_save: Callback<TvChannelDto>,
     pub on_close: Callback<()>,
 }
@@ -571,6 +587,14 @@ pub(crate) struct TvChannelDialogProps {
 pub(crate) fn TvChannelDialog(props: &TvChannelDialogProps) -> Html {
     let translate = use_translation();
     let services = use_service_context();
+    let config_ctx = use_context::<ConfigContext>();
+    // The dialog validates filters with the config templates,
+    // like the filter inputs and the backend prepare do.
+    let dialog_templates = config_ctx.as_ref().and_then(|c| {
+        c.config.as_ref().and_then(|c| {
+            c.templates.as_ref().map(|definition| definition.templates.clone()).or_else(|| c.sources.templates.clone())
+        })
+    });
 
     let initial_channel = props
         .initial
@@ -581,6 +605,10 @@ pub(crate) fn TvChannelDialog(props: &TvChannelDialogProps) -> Html {
     let channel_draft = use_state(|| initial_channel.clone());
     let rows = use_state(|| rows_from_schedule(&initial_channel.schedule));
     let validation_error = use_state(|| None::<String>);
+    // Set when the channel number text does not parse: the field
+    // restores its last valid text, but the save stays blocked
+    // until the next valid or blank input clears this flag.
+    let number_invalid = use_state(|| false);
 
     let previews = use_state(HashMap::<String, FilterPreviewState>::new);
     // Concurrent preview replies merge into this live map; the state
@@ -638,7 +666,8 @@ pub(crate) fn TvChannelDialog(props: &TvChannelDialogProps) -> Html {
                     let value = match result {
                         Ok(Some(resp)) => FilterPreviewState::Count(resp.matched),
                         Ok(None) => FilterPreviewState::Count(0),
-                        Err(err) => FilterPreviewState::Error(err.to_string()),
+                        Err(crate::services::TvFilterPreviewError::InvalidFilter) => FilterPreviewState::Invalid,
+                        Err(crate::services::TvFilterPreviewError::Unavailable) => FilterPreviewState::Unavailable,
                     };
                     let snapshot = {
                         let mut live = previews_live.borrow_mut();
@@ -684,14 +713,20 @@ pub(crate) fn TvChannelDialog(props: &TvChannelDialogProps) -> Html {
         let siblings = props.siblings.clone();
         let on_save = props.on_save.clone();
         let on_close = props.on_close.clone();
+        let dialog_templates = dialog_templates.clone();
+        let number_invalid = number_invalid.clone();
         Callback::from(move |result: DialogResult| {
             if result != DialogResult::Ok {
                 on_close.emit(());
                 return;
             }
+            if *number_invalid {
+                validation_error.set(Some("LABEL.TV_CHANNEL_VALIDATION_NUMBER_INVALID".to_string()));
+                return;
+            }
             let mut candidate = (*channel_draft).clone();
             candidate.schedule = rows.iter().map(|row| row.item.clone()).collect();
-            if let Some(err_key) = validate_channel(&candidate, &siblings) {
+            if let Some(err_key) = validate_channel(&candidate, &siblings, dialog_templates.as_deref()) {
                 validation_error.set(Some(err_key.to_string()));
                 return;
             }
@@ -1084,7 +1119,7 @@ pub(crate) fn TvChannelDialog(props: &TvChannelDialogProps) -> Html {
     let filler_preview_badge = render_preview_badge(previews.get(FILLER_PREVIEW_KEY), &translate);
 
     let content = html! {
-        <div class="tp__tv-channel-dialog">
+        <fieldset class="tp__tv-channel-dialog" disabled={props.saving}>
             <h2>{ heading }</h2>
             <div class="tp__tv-channel-dialog__body">
                 { if let Some(err_key) = (*validation_error).as_ref() {
@@ -1111,18 +1146,25 @@ pub(crate) fn TvChannelDialog(props: &TvChannelDialogProps) -> Html {
                         }) }
                         { config_field_child!(translate.t("LABEL.NUMBER"), "TV_CHANNEL.NUMBER", {
                             let channel_draft = channel_draft.clone();
+                            let number_invalid_change = number_invalid.clone();
+                            let number_invalid_flag = number_invalid.clone();
                             html! {
                                 <NumberInput
                                     name="tv_channel_number"
-                                    value={channel.number.map(i64::from)}
-                                    min_i64={Some(1)}
-                                    max_i64={Some(i64::from(TV_CHANNEL_NUMBER_MAX))}
-                                    allow_empty_i64={true} allow_intermediate_i64={true}
-                                    on_change={Callback::from(move |value: Option<i64>| {
-                                        let mut next = (*channel_draft).clone();
-                                        next.number = optional_u32_from_input(value);
-                                        channel_draft.set(next);
-                                    })}
+                                    u64_value={channel.number.map(u64::from)}
+                                    allow_empty_u64={true}
+                                    on_change_u64={Some(Callback::from(move |value: Option<u64>| {
+                                        let (number, invalid) = channel_number_from_u64_input(value);
+                                        number_invalid_change.set(invalid);
+                                        if !invalid {
+                                            let mut next = (*channel_draft).clone();
+                                            next.number = number;
+                                            channel_draft.set(next);
+                                        }
+                                    }))}
+                                    on_invalid_u64={Some(Callback::from(move |_| {
+                                        number_invalid_flag.set(true);
+                                    }))}
                                 />
                             }
                         }) }
@@ -1331,7 +1373,7 @@ pub(crate) fn TvChannelDialog(props: &TvChannelDialogProps) -> Html {
                     </div>
                 </div>
             </div>
-        </div>
+        </fieldset>
     };
 
     html! {
@@ -1347,6 +1389,16 @@ pub(crate) fn TvChannelDialog(props: &TvChannelDialogProps) -> Html {
 
 fn filler_filter_is_empty(filter: Option<&str>) -> bool { filter.is_none_or(|filter| filter.trim().is_empty()) }
 
+/// The badge label for a failed preview: an invalid expression
+/// keeps the invalid label, a failed request is unavailable.
+fn preview_error_label_key(state: &FilterPreviewState) -> Option<&'static str> {
+    match state {
+        FilterPreviewState::Invalid => Some("LABEL.TV_CHANNEL_FILTER_INVALID"),
+        FilterPreviewState::Unavailable => Some("LABEL.TV_CHANNEL_FILTER_PREVIEW_UNAVAILABLE"),
+        FilterPreviewState::Loading | FilterPreviewState::Count(_) => None,
+    }
+}
+
 fn render_preview_badge(state: Option<&FilterPreviewState>, translate: &YewI18n) -> Html {
     match state {
         Some(FilterPreviewState::Loading) | None => {
@@ -1358,8 +1410,9 @@ fn render_preview_badge(state: Option<&FilterPreviewState>, translate: &YewI18n)
                 if *count == 0 { "tp__tv-filter-count tp__tv-filter-count--empty" } else { "tp__tv-filter-count" };
             html! { <span class={class}>{ label }</span> }
         }
-        Some(FilterPreviewState::Error(_)) => {
-            html! { <span class="tp__tv-filter-count tp__tv-filter-count--error">{ translate.t("LABEL.TV_CHANNEL_FILTER_INVALID") }</span> }
+        Some(state @ (FilterPreviewState::Invalid | FilterPreviewState::Unavailable)) => {
+            let key = preview_error_label_key(state).unwrap_or("LABEL.TV_CHANNEL_FILTER_PREVIEW_UNAVAILABLE");
+            html! { <span class="tp__tv-filter-count tp__tv-filter-count--error">{ translate.t(key) }</span> }
         }
     }
 }
@@ -1400,7 +1453,7 @@ mod tests {
             name: name.intern(),
             number,
             schedule: vec![TvScheduleItemDto {
-                collection: TvCollectionDto { filter: Some("Group ~ \"Sci-Fi\"".to_string()) },
+                collection: TvCollectionDto { filter: Some("Group ~ \"Sci-Fi\"".to_string()), t_filter: None },
                 ..TvScheduleItemDto::default()
             }],
             ..TvChannelDto::default()
@@ -1419,11 +1472,11 @@ mod tests {
     fn reorder_schedule_rows_preserves_stable_ids_and_rejects_mismatches() {
         let rows = rows_from_schedule(&[
             TvScheduleItemDto {
-                collection: TvCollectionDto { filter: Some("Group ~ \"A\"".to_string()) },
+                collection: TvCollectionDto { filter: Some("Group ~ \"A\"".to_string()), t_filter: None },
                 ..TvScheduleItemDto::default()
             },
             TvScheduleItemDto {
-                collection: TvCollectionDto { filter: Some("Group ~ \"B\"".to_string()) },
+                collection: TvCollectionDto { filter: Some("Group ~ \"B\"".to_string()), t_filter: None },
                 order: TvOrder::Shuffled,
                 ..TvScheduleItemDto::default()
             },
@@ -1445,47 +1498,57 @@ mod tests {
         let siblings = vec![sample_channel("Movies", Some(10))];
 
         assert_eq!(
-            validate_channel(&sample_channel("   ", Some(1)), &siblings),
+            validate_channel(&sample_channel("   ", Some(1)), &siblings, None),
             Some("LABEL.TV_CHANNEL_VALIDATION_NAME_REQUIRED")
         );
         assert_eq!(
-            validate_channel(&sample_channel("Movies", Some(2)), &siblings),
+            validate_channel(&sample_channel("Movies", Some(2)), &siblings, None),
             Some("LABEL.TV_CHANNEL_VALIDATION_NAME_DUPLICATE")
         );
         assert_eq!(
-            validate_channel(&sample_channel("SciFi", Some(0)), &siblings),
+            validate_channel(&sample_channel("movies", Some(2)), &siblings, None),
+            Some("LABEL.TV_CHANNEL_VALIDATION_NAME_DUPLICATE")
+        );
+        assert_eq!(
+            validate_channel(&sample_channel("SciFi", Some(0)), &siblings, None),
             Some("LABEL.TV_CHANNEL_VALIDATION_NUMBER_MIN")
         );
         assert_eq!(
-            validate_channel(&sample_channel("SciFi", Some(100_000)), &siblings),
+            validate_channel(&sample_channel("SciFi", Some(100_000)), &siblings, None),
             Some("LABEL.TV_CHANNEL_VALIDATION_NUMBER_MAX")
         );
-        assert_eq!(validate_channel(&sample_channel("SciFi", Some(99_999)), &siblings), None);
+        assert_eq!(validate_channel(&sample_channel("SciFi", Some(99_999)), &siblings, None), None);
         assert_eq!(
-            validate_channel(&sample_channel("SciFi", Some(10)), &siblings),
+            validate_channel(&sample_channel("SciFi", Some(10)), &siblings, None),
             Some("LABEL.TV_CHANNEL_VALIDATION_NUMBER_DUPLICATE")
         );
 
         let mut bad_tz = sample_channel("SciFi", Some(11));
         bad_tz.time_zone = Some("Mars/Olympus".to_string());
-        assert_eq!(validate_channel(&bad_tz, &siblings), Some("LABEL.TV_CHANNEL_VALIDATION_TIME_ZONE_INVALID"));
+        assert_eq!(validate_channel(&bad_tz, &siblings, None), Some("LABEL.TV_CHANNEL_VALIDATION_TIME_ZONE_INVALID"));
 
         let mut bad_fixed = sample_channel("SciFi", Some(11));
         bad_fixed.schedule[0].start = TvScheduleStartDto::Fixed { fixed: "25:00".to_string() };
-        assert_eq!(validate_channel(&bad_fixed, &siblings), Some("LABEL.TV_CHANNEL_VALIDATION_FIXED_START_INVALID"));
+        assert_eq!(
+            validate_channel(&bad_fixed, &siblings, None),
+            Some("LABEL.TV_CHANNEL_VALIDATION_FIXED_START_INVALID")
+        );
 
         let mut bad_filter = sample_channel("SciFi", Some(11));
         bad_filter.schedule[0].collection.filter = Some("(((".to_string());
-        assert_eq!(validate_channel(&bad_filter, &siblings), Some("LABEL.TV_CHANNEL_VALIDATION_FILTER_INVALID"));
+        assert_eq!(validate_channel(&bad_filter, &siblings, None), Some("LABEL.TV_CHANNEL_VALIDATION_FILTER_INVALID"));
 
         let mut empty_schedule = sample_channel("SciFi", Some(11));
         empty_schedule.schedule.clear();
-        assert_eq!(validate_channel(&empty_schedule, &siblings), Some("LABEL.TV_CHANNEL_VALIDATION_SCHEDULE_REQUIRED"));
+        assert_eq!(
+            validate_channel(&empty_schedule, &siblings, None),
+            Some("LABEL.TV_CHANNEL_VALIDATION_SCHEDULE_REQUIRED")
+        );
 
         let mut valid = sample_channel("SciFi", Some(11));
         valid.time_zone = Some("Europe/Berlin".to_string());
         valid.schedule[0].start = TvScheduleStartDto::Fixed { fixed: "20:00".to_string() };
-        assert_eq!(validate_channel(&valid, &siblings), None);
+        assert_eq!(validate_channel(&valid, &siblings, None), None);
     }
 
     #[test]
@@ -1496,11 +1559,11 @@ mod tests {
             logo: Some("   ".to_string()),
             time_zone: Some(" UTC ".to_string()),
             schedule: vec![TvScheduleItemDto {
-                collection: TvCollectionDto { filter: Some("  ".to_string()) },
+                collection: TvCollectionDto { filter: Some("  ".to_string()), t_filter: None },
                 start: TvScheduleStartDto::Fixed { fixed: " 08:30 ".to_string() },
                 ..TvScheduleItemDto::default()
             }],
-            filler: Some(TvFillerDto { filter: Some(" ".to_string()), slate: TvSlate::ErrorSlate }),
+            filler: Some(TvFillerDto { filter: Some(" ".to_string()), t_filter: None, slate: TvSlate::ErrorSlate }),
             idle: TvIdle::OnDemand,
             profile: Some(TvProfileDto::default()),
             hwaccel: TvHwaccel::Vaapi,
@@ -1524,24 +1587,56 @@ mod tests {
         assert_eq!(u32_from_input(Some(-5)), 0);
         let mut channel = sample_channel("SciFi", Some(10));
         channel.schedule[0].mode = TvScheduleModeDto::Multiple { multiple: u32_from_input(None) };
-        assert_eq!(validate_channel(&channel, &[]), Some("LABEL.TV_CHANNEL_VALIDATION_MODE_COUNT_MIN"));
+        assert_eq!(validate_channel(&channel, &[], None), Some("LABEL.TV_CHANNEL_VALIDATION_MODE_COUNT_MIN"));
         let mut profiled = sample_channel("SciFi", Some(10));
         profiled.profile =
             Some(TvProfileDto { video_bitrate_kbps: u32_from_input(Some(0)), ..TvProfileDto::default() });
-        assert_eq!(validate_channel(&profiled, &[]), Some("LABEL.TV_CHANNEL_VALIDATION_BITRATE_MIN"));
+        assert_eq!(validate_channel(&profiled, &[], None), Some("LABEL.TV_CHANNEL_VALIDATION_BITRATE_MIN"));
     }
 
     #[test]
-    fn optional_u32_input_maps_invalid_numbers_to_zero_and_keeps_empty_none() {
-        assert_eq!(optional_u32_from_input(None), None);
-        assert_eq!(optional_u32_from_input(Some(42)), Some(42));
-        assert_eq!(optional_u32_from_input(Some(0)), Some(0));
-        assert_eq!(optional_u32_from_input(Some(-5)), Some(0));
-        assert_eq!(optional_u32_from_input(Some(i64::from(u32::MAX) + 1)), Some(0));
+    fn channel_number_input_distinguishes_blank_from_invalid_text() {
+        assert_eq!(channel_number_from_u64_input(None), (None, false), "blank clears the number");
+        assert_eq!(channel_number_from_u64_input(Some(42)), (Some(42), false));
+        assert_eq!(channel_number_from_u64_input(Some(0)), (Some(0), false));
+        assert_eq!(
+            channel_number_from_u64_input(Some(u64::from(u32::MAX) + 1)),
+            (None, true),
+            "overflow is invalid, not blank"
+        );
 
-        let mut channel = sample_channel("SciFi", optional_u32_from_input(Some(-5)));
-        assert_eq!(validate_channel(&channel, &[]), Some("LABEL.TV_CHANNEL_VALIDATION_NUMBER_MIN"));
-        channel.number = optional_u32_from_input(None);
-        assert_eq!(validate_channel(&channel, &[]), None);
+        let mut channel = sample_channel("SciFi", channel_number_from_u64_input(Some(0)).0);
+        assert_eq!(validate_channel(&channel, &[], None), Some("LABEL.TV_CHANNEL_VALIDATION_NUMBER_MIN"));
+        channel.number = channel_number_from_u64_input(None).0;
+        assert_eq!(validate_channel(&channel, &[], None), None, "blank stays a valid cleared number");
+    }
+
+    #[test]
+    fn validate_channel_accepts_templated_filters_only_with_templates() {
+        let mut templates = vec![PatternTemplate {
+            name: "DRAMA".to_string(),
+            value: shared::model::TemplateValue::Single(r#"Genre = "Drama""#.to_string()),
+            placeholder: String::new(),
+        }];
+        let templates = shared::foundation::prepare_templates(&mut templates).expect("templates prepare");
+        let mut channel = sample_channel("SciFi", Some(11));
+        channel.schedule[0].collection.filter = Some("!DRAMA!".to_string());
+        assert_eq!(
+            validate_channel(&channel, &[], None),
+            Some("LABEL.TV_CHANNEL_VALIDATION_FILTER_INVALID"),
+            "a bare placeholder without templates stays invalid"
+        );
+        assert_eq!(validate_channel(&channel, &[], Some(&templates)), None);
+    }
+
+    #[test]
+    fn preview_error_labels_distinguish_invalid_from_unavailable() {
+        assert_eq!(preview_error_label_key(&FilterPreviewState::Invalid), Some("LABEL.TV_CHANNEL_FILTER_INVALID"));
+        assert_eq!(
+            preview_error_label_key(&FilterPreviewState::Unavailable),
+            Some("LABEL.TV_CHANNEL_FILTER_PREVIEW_UNAVAILABLE")
+        );
+        assert_eq!(preview_error_label_key(&FilterPreviewState::Count(3)), None);
+        assert_eq!(preview_error_label_key(&FilterPreviewState::Loading), None);
     }
 }

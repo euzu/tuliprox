@@ -1720,10 +1720,97 @@ async fn epg_proposals_require_playlist_read_and_answer_without_a_guide() {
     let (status, body) = fixture.call("POST", "/playlist/epg/proposals", Some(&fixture.reader), Some(body)).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["threshold"], 80);
+    assert_eq!(body["guide_truncated"], false, "no guide database is not a truncated guide: {body}");
     let proposals = body["proposals"].as_array().expect("proposals");
     assert_eq!(proposals.len(), 1);
     assert_eq!(proposals[0]["name"], "BBC One");
     assert!(proposals[0].get("epg_channel_id").is_none(), "no guide database means no proposal: {body}");
+}
+
+#[tokio::test]
+async fn rewrite_save_with_stale_base_revision_answers_conflict_not_mismatch() {
+    let fixture = fixture();
+    fixture.write_input_playlist(CONFIG_INPUT, vec![m3u_record("p1", "Alpha", "G", PlaylistItemType::Live)]);
+    let stale_base = fixture.revision("input", CONFIG_INPUT).await;
+
+    // Another editor renames the item first.
+    let fresh = fixture.revision("input", CONFIG_INPUT).await;
+    let body =
+        save_body("input", CONFIG_INPUT, &fresh, json!([patch(None, "live", "p1", json!({ "name": set("Beta") }))]));
+    let (status, body) = fixture.post("/playlist/overrides", body).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let current = fixture.revision("input", CONFIG_INPUT).await;
+    assert_ne!(current, stale_base);
+
+    // The stale rewrite save now conflicts instead of reporting a
+    // 422 mismatch against Beta, and writes nothing.
+    let mut body = save_body(
+        "input",
+        CONFIG_INPUT,
+        &stale_base,
+        json!([patch(None, "live", "p1", json!({ "name": set("New Alpha") }))]),
+    );
+    body["rewrite"] = json!({ "mode": "prefix", "prefix": "New " });
+    let (status, body) = fixture.post("/playlist/overrides", body).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["current_revision"], current, "conflict carries the current revision: {body}");
+    assert_eq!(fixture.revision("input", CONFIG_INPUT).await, current, "nothing was written");
+}
+
+#[tokio::test]
+async fn epg_proposals_use_each_items_own_input_smart_match_config() {
+    let fixture = fixture();
+    let smart_input = |id: u16, name: &str, enabled: bool| {
+        let mut dto = shared::model::EpgSmartMatchConfigDto { enabled, fuzzy_matching: true, ..Default::default() };
+        dto.prepare().expect("smart match config");
+        let epg = crate::model::EpgConfig {
+            configured_sources: None,
+            sources: Vec::new(),
+            smart_match: Some(crate::model::EpgSmartMatchConfig::from(dto)),
+        };
+        Arc::new(ConfigInput { epg: Some(epg), ..(*input(id, name, InputType::M3u)).clone() })
+    };
+    fixture.install_sources(
+        vec![smart_input(1, CONFIG_INPUT, true), smart_input(2, OTHER_INPUT, false)],
+        vec![ConfigSource {
+            inputs: vec![CONFIG_INPUT.intern(), OTHER_INPUT.intern()],
+            targets: vec![target(1, M3U_TARGET, m3u_output())],
+        }],
+    );
+    fixture.write_target_epg(M3U_TARGET, &[("bbc-one.uk", "BBC One"), ("ard.de", "Das Erste")]);
+
+    let body = json!({
+        "target_id": 1,
+        "items": [
+            { "input": OTHER_INPUT, "kind": "live", "id": "p2", "name": "BBC One" },
+            { "input": CONFIG_INPUT, "kind": "live", "id": "p1", "name": "Das Erste" },
+        ]
+    });
+    let (status, body) = fixture.call("POST", "/playlist/epg/proposals", Some(&fixture.reader), Some(body)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["guide_truncated"], false);
+    let proposals = body["proposals"].as_array().expect("proposals");
+    assert_eq!(proposals.len(), 2);
+    assert!(
+        proposals[0].get("epg_channel_id").is_none(),
+        "the disabled input proposes nothing, not even an exact match: {body}"
+    );
+    assert_eq!(proposals[1]["epg_channel_id"], "ard.de", "the enabled input proposes its exact match: {body}");
+    assert_eq!(proposals[1]["score"], 100);
+}
+
+#[tokio::test]
+async fn epg_proposals_report_guide_truncation_past_the_limit() {
+    let fixture = fixture();
+    let channels: Vec<(String, String)> =
+        (0..10_001).map(|index| (format!("ch{index}.example"), format!("Channel {index}"))).collect();
+    let refs: Vec<(&str, &str)> = channels.iter().map(|(id, title)| (id.as_str(), title.as_str())).collect();
+    fixture.write_target_epg(M3U_TARGET, &refs);
+    let body = json!({ "target_id": 1, "items": [{ "input": CONFIG_INPUT, "kind": "live", "id": "p1", "name": "Channel 0" }] });
+    let (status, body) = fixture.call("POST", "/playlist/epg/proposals", Some(&fixture.reader), Some(body)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["guide_truncated"], true, "the 10001st channel proves truncation: {body}");
+    assert_eq!(body["proposals"].as_array().expect("proposals").len(), 1);
 }
 
 #[tokio::test]
@@ -1740,6 +1827,18 @@ async fn epg_proposals_reject_oversized_item_batches() {
 #[tokio::test]
 async fn hidden_item_stays_in_target_listing_after_processing() {
     let fixture = fixture();
+    // A feeding input is enabled; the fixture helper leaves the
+    // derived default (disabled), which contributes no hidden rows.
+    let enabled_input = |id: u16, name: &str, input_type: InputType| {
+        Arc::new(ConfigInput { enabled: true, ..(*input(id, name, input_type)).clone() })
+    };
+    fixture.install_sources(
+        vec![enabled_input(1, CONFIG_INPUT, InputType::M3u), enabled_input(2, OTHER_INPUT, InputType::Xtream)],
+        vec![ConfigSource {
+            inputs: vec![CONFIG_INPUT.intern(), OTHER_INPUT.intern()],
+            targets: vec![target(1, M3U_TARGET, m3u_output()), target(2, XTREAM_TARGET, xtream_output())],
+        }],
+    );
     // The input inventory carries both items; the stored target preset no longer carries the
     // hidden one, exactly as target processing left it (absent from every output group).
     fixture.write_input_playlist(

@@ -462,6 +462,7 @@ async fn recording_request_with_preacquired_handle_resolves_to_single_and_opens_
 
     let response = playlist_recording_stream(
         fingerprint,
+        axum::http::Method::GET,
         AxumPath((token, "live".to_string(), env.group_vid)),
         Query(RecordingStreamQuery {
             target_name: env.target.name.clone(),

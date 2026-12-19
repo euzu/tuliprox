@@ -1195,6 +1195,11 @@ pub struct EpgProposalsResponseDto {
     pub threshold: u16,
     #[serde(default)]
     pub proposals: Vec<EpgProposalDto>,
+    /// The guide held more channels than the proposal work limit:
+    /// channels past the limit were not offered to the matcher, so
+    /// a missing proposal is not proof that no match exists.
+    #[serde(default)]
+    pub guide_truncated: bool,
 }
 
 /// One EPG channel candidate for the `epg_channel_id` editor.

@@ -1017,6 +1017,16 @@ mod tests {
                 "i8 must restore on {raw:?}"
             );
         }
+        // A lone minus starts a negative priority: keep it as an
+        // intermediate keystroke, then -5 emits as a valid i8.
+        assert_eq!(
+            decide_i64_input("-", i8_props.allow_empty_i64, false, i8_props.min_i64, i8_props.max_i64),
+            I64InputDecision::Intermediate
+        );
+        assert_eq!(
+            decide_i64_input("-5", i8_props.allow_empty_i64, false, i8_props.min_i64, i8_props.max_i64),
+            I64InputDecision::Emit(Some(-5))
+        );
         i8_props.on_change.emit(Some(-5));
         assert_eq!(*dispatched_i8.borrow(), vec![-5]);
 

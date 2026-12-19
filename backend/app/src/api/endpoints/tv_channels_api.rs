@@ -38,8 +38,7 @@ use std::{
     },
     time::Duration,
 };
-use tuliprox_channels::is_valid_segment_name;
-use tuliprox_processing::processor::library::{load_tv_catalog, tv_filtered_collection};
+use tuliprox_processing::processor::library::{load_tv_catalog, tv_filtered_collection_with_templates};
 
 const DEFAULT_GUIDE_LIMIT: usize = 50;
 const MAX_GUIDE_LIMIT: usize = 200;
@@ -57,6 +56,8 @@ pub struct TvGuideQuery {
     pub offset: Option<usize>,
     pub limit: Option<usize>,
     pub hours: Option<u64>,
+    pub anchor: Option<u64>,
+    pub since: Option<u64>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -124,7 +125,9 @@ async fn get_tv_channel_guide(
         None => DEFAULT_GUIDE_HOURS,
     };
     let offset = query.offset.unwrap_or(0);
-    let Some(page) = app_state.tv.channel_guide(&app_state, &channel_id, hours, offset, limit).await else {
+    let Some(page) =
+        app_state.tv.channel_guide(&app_state, &channel_id, hours, offset, limit, query.anchor, query.since).await
+    else {
         return StatusCode::NOT_FOUND.into_response();
     };
     let mut response = json_or_bin_response(accept.as_deref(), &page).into_response();
@@ -179,8 +182,9 @@ async fn post_tv_filter_preview(
 
 async fn tv_filter_preview_response(app_state: &Arc<AppState>, req: TvFilterPreviewRequestDto) -> Response {
     let normalized_filter = req.filter.as_deref().map(str::trim).filter(|text| !text.is_empty()).map(str::to_string);
+    let templates = app_state.app_config.sources.load().templates.clone();
     if let Some(filter_text) = normalized_filter.as_deref() {
-        if let Err(err) = get_filter(filter_text, None) {
+        if let Err(err) = get_filter(filter_text, templates.as_deref()) {
             return (StatusCode::UNPROCESSABLE_ENTITY, Json(json!({ "error": err.to_string() }))).into_response();
         }
     }
@@ -200,12 +204,16 @@ async fn tv_filter_preview_response(app_state: &Arc<AppState>, req: TvFilterPrev
         directories: req.directories.into_iter().map(Arc::from).collect(),
         ..ConfigInput::default()
     };
-    let entries = load_tv_catalog(&app_state.app_config, &probe_input).await.unwrap_or_default();
-    let sample_limit = req.limit.unwrap_or(DEFAULT_FILTER_SAMPLE_LIMIT).min(MAX_FILTER_SAMPLE_LIMIT);
-    let matched_candidates = match tv_filtered_collection(&entries, normalized_filter.as_deref()) {
-        Ok(candidates) => candidates,
-        Err(err) => return (StatusCode::UNPROCESSABLE_ENTITY, Json(json!({ "error": err }))).into_response(),
+    let entries = match load_tv_catalog(&app_state.app_config, &probe_input).await {
+        Ok(entries) => entries,
+        Err(err) => return (StatusCode::SERVICE_UNAVAILABLE, Json(json!({ "error": err }))).into_response(),
     };
+    let sample_limit = req.limit.unwrap_or(DEFAULT_FILTER_SAMPLE_LIMIT).min(MAX_FILTER_SAMPLE_LIMIT);
+    let matched_candidates =
+        match tv_filtered_collection_with_templates(&entries, normalized_filter.as_deref(), templates.as_deref()) {
+            Ok(candidates) => candidates,
+            Err(err) => return (StatusCode::UNPROCESSABLE_ENTITY, Json(json!({ "error": err }))).into_response(),
+        };
     let sample_titles = matched_candidates.iter().take(sample_limit).map(|entry| entry.epg.title.clone()).collect();
     Json(TvFilterPreviewResponseDto {
         library_enabled: true,
@@ -268,16 +276,13 @@ async fn preview_stream_segment(
     let Some(token) = verify_preview_token(&app_state, &channel_id, query.token.as_deref()) else {
         return StatusCode::UNAUTHORIZED.into_response();
     };
-    if !is_valid_segment_name(&segment_name) {
-        return StatusCode::NOT_FOUND.into_response();
-    }
     let Some(channel) = app_state.tv.channel(&channel_id).await else {
         return StatusCode::NOT_FOUND.into_response();
     };
     let Some(origin) = channel.current_origin().await else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    let Some(path) = origin.segment_path(&segment_name).await else {
+    let Some(path) = origin.bound_segment_path(&segment_name).await else {
         return StatusCode::NOT_FOUND.into_response();
     };
     if method == Method::HEAD {
@@ -447,6 +452,7 @@ mod tests {
                 order: TvOrder::Chronological,
                 mode: TvMode::Flood,
                 start: TvStart::Dynamic,
+                ..Default::default()
             }],
             idle: TvIdle::OnDemand,
             ..TvChannelConfig::default()
@@ -636,9 +642,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn filter_preview_reports_unavailable_when_catalog_cannot_be_read() {
+        let temp = tempfile::tempdir().unwrap();
+        let (app_state, _instances, _channel) = setup_tv_state(temp.path()).await;
+        let storage_root = resolve_metadata_storage_path(
+            app_state.app_config.config.load().metadata_update.as_ref(),
+            &app_state.app_config.config.load().storage_dir,
+        );
+        tokio::fs::remove_dir_all(storage_root.join("library")).await.unwrap();
+
+        let res = tv_filter_preview_response(
+            &app_state,
+            TvFilterPreviewRequestDto { filter: None, directories: vec![], limit: None },
+        )
+        .await;
+        assert_eq!(res.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let bytes = axum::body::to_bytes(res.into_body(), usize::MAX).await.unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert!(
+            body.get("error").and_then(|value| value.as_str()).is_some_and(|error| error.contains("Library catalog")),
+            "{body}"
+        );
+    }
+
+    #[tokio::test]
     async fn preview_head_does_not_start_encoder_and_restart_requires_system_write() {
         let temp = tempfile::tempdir().unwrap();
-        let (app_state, instances, _channel) = setup_tv_state(temp.path()).await;
+        let (app_state, instances, channel) = setup_tv_state(temp.path()).await;
         let config = app_state.app_config.config.load();
         let sys_read = bearer_token(&config, "reader", Permission::SystemRead.into());
         let sys_write = bearer_token(&config, "writer", Permission::SystemWrite.into());
@@ -715,7 +745,11 @@ mod tests {
         assert_eq!(res.status(), StatusCode::OK);
         let body =
             String::from_utf8(axum::body::to_bytes(res.into_body(), usize::MAX).await.unwrap().to_vec()).unwrap();
-        assert!(body.contains("/tv-channels/preview/tv%3A%3APrime/seg/seg-000000.ts?token="), "{body}");
+        let run_id = channel.current_origin().await.expect("origin after preview start").run_id();
+        assert!(
+            body.contains(&format!("/tv-channels/preview/tv%3A%3APrime/seg/r{run_id}-seg-000000.ts?token=")),
+            "{body}"
+        );
         assert_eq!(instances.count(), 1);
     }
 
@@ -749,5 +783,40 @@ mod tests {
         let body =
             String::from_utf8(axum::body::to_bytes(res.into_body(), usize::MAX).await.unwrap().to_vec()).unwrap();
         assert!(body.contains(&format!("?token={token}\n")), "segment URIs carry the trimmed token only: {body}");
+    }
+
+    #[tokio::test]
+    async fn filter_preview_resolves_config_templates() {
+        let temp = tempfile::tempdir().unwrap();
+        let (app_state, _instances, _channel) = setup_tv_state(temp.path()).await;
+        let mut templates = vec![shared::model::PatternTemplate {
+            name: "DRAMA".to_string(),
+            value: shared::model::TemplateValue::Single(r#"Genre = "Drama""#.to_string()),
+            placeholder: String::new(),
+        }];
+        let prepared = shared::foundation::prepare_templates(&mut templates).expect("templates prepare");
+        let mut sources = (**app_state.app_config.sources.load()).clone();
+        sources.templates = Some(prepared);
+        app_state.app_config.sources.store(Arc::new(sources));
+
+        let config = app_state.app_config.config.load();
+        let src_read = bearer_token(&config, "editor", Permission::SourceRead.into());
+        let res = router_for(&app_state, true)
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/tv-channels/filter/preview")
+                    .header(header::AUTHORIZATION, format!("Bearer {src_read}"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"filter":"!DRAMA!"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(res.into_body(), usize::MAX).await.unwrap();
+        let preview: TvFilterPreviewResponseDto = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(preview.matched, 1);
+        assert_eq!(preview.sample_titles, vec!["The Drama".to_string()]);
     }
 }

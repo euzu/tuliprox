@@ -257,6 +257,17 @@ fn classification_fingerprint(config: &LibraryConfig, directory: &LibraryScanDir
     blake3::hash(input.as_bytes()).to_hex().to_string()
 }
 
+/// The video-relevant fingerprint: classification without the music
+/// naming pattern, so a pattern edit alone never reclassifies video.
+fn video_classification_fingerprint(config: &LibraryConfig, directory: &LibraryScanDirectory) -> String {
+    let mut video_only = directory.clone();
+    video_only.name_pattern.clear();
+    classification_fingerprint(config, &video_only)
+}
+
+/// Storage key of the applied video fingerprint of one named directory.
+fn fingerprint_video_key(path: &str, name: &str) -> String { format!("{path}\u{1f}{name}\u{1f}video") }
+
 /// The fingerprint stored for one path: the single directory's
 /// fingerprint, or a hash of every ordinary directory fingerprint on
 /// a shared path, so a change to any one of them counts.
@@ -812,6 +823,8 @@ impl LibraryProcessor {
         let directories = &self.config.scan_directories;
         let current_by_index: Vec<String> =
             directories.iter().map(|directory| classification_fingerprint(&self.config, directory)).collect();
+        let current_video_by_index: Vec<String> =
+            directories.iter().map(|directory| video_classification_fingerprint(&self.config, directory)).collect();
         // Applied fingerprint per directory index. A path that held
         // one directory stores its fingerprint under the path key; a
         // shared path stores one key per directory name. A legacy
@@ -841,22 +854,42 @@ impl LibraryProcessor {
         // input selects keeps its fingerprint for a later scan, but
         // must not send the completed sibling's files through
         // metadata resolution again on every scan.
+        // Applied video fingerprints live under their own keys. A
+        // directory without one (first scan after they were introduced)
+        // stores it without a video reclassification.
+        let mut applied_video_by_index: Vec<Option<String>> = vec![None; directories.len()];
+        for (path, indexes) in &fingerprint_groups {
+            for index in indexes {
+                let directory = &directories[*index];
+                applied_video_by_index[*index] =
+                    stored_fingerprints.get(&fingerprint_video_key(path, &directory.name)).cloned();
+            }
+        }
         let reclassify_paths: Vec<RootReach> = directories
             .iter()
             .enumerate()
             .filter(|(index, directory)| {
                 directory.enabled
                     && !failed_root_indexes.contains(index)
-                    && applied_by_index[*index].as_ref().is_some_and(|applied| applied != &current_by_index[*index])
+                    && (applied_by_index[*index].as_ref().is_some_and(|applied| applied != &current_by_index[*index])
+                        || applied_video_by_index[*index]
+                            .as_ref()
+                            .is_some_and(|applied| applied != &current_video_by_index[*index]))
             })
             .filter_map(|(index, directory)| {
                 let base = RootReach::from_directory(directory);
                 let consumption = self.scanner.consumption_for(index);
+                let music_changed =
+                    applied_by_index[index].as_ref().is_some_and(|applied| applied != &current_by_index[index]);
+                let video_changed = match &applied_video_by_index[index] {
+                    Some(applied) => applied != &current_video_by_index[index],
+                    None => music_changed,
+                };
                 let reach = RootReach {
                     path: base.path,
                     recursive: base.recursive,
-                    video: base.video && consumption.video,
-                    music: base.music && consumption.music,
+                    video: base.video && consumption.video && video_changed,
+                    music: base.music && consumption.music && music_changed,
                 };
                 (reach.video || reach.music).then_some(reach)
             })
@@ -1138,6 +1171,14 @@ impl LibraryProcessor {
                     } else {
                         applied_by_index[*index].clone()
                     };
+                    let applied_video = if complete {
+                        Some(current_video_by_index[*index].clone())
+                    } else {
+                        applied_video_by_index[*index].clone()
+                    };
+                    if let Some(applied_video) = applied_video {
+                        fingerprints_to_store.insert(fingerprint_video_key(path, &directory.name), applied_video);
+                    }
                     match applied {
                         Some(applied) => {
                             if shared_path {
@@ -1496,7 +1537,9 @@ impl LibraryProcessor {
             // The sidecar shortcut only serves music entries whose probe completed.
             // A reclassify root for music skips it: the file goes
             // through normal processing and its row is re-derived.
+            let derivation_current = matches!(&existing_entry.metadata, MediaMetadata::Music(music) if music.derivation_root == self.derivation_context(&file.file_path));
             let sidecar_shortcut = reused
+                && derivation_current
                 && matches!(&existing_entry.metadata, MediaMetadata::Music(music) if !music.probe_incomplete || !music_state.can_probe);
             let reclassify = reaches_any_root_for_kind(Path::new(&file.file_path), reclassify_roots, true);
             if !force_rescan && !reclassify && sidecar_shortcut && !existing_entry.is_file_modified(file, 0, 0) {
@@ -1659,6 +1702,36 @@ impl LibraryProcessor {
         self.build_music_metadata_with_probe(group, music_state, created, stored_sidecars, probe.as_ref()).await
     }
 
+    /// Identity of the scan root that wins discovery for one track
+    /// file: deepest enabled music-consuming root covering the path,
+    /// lowest index on ties, with its naming-relevant settings.
+    fn derivation_context(&self, file_path: &str) -> String {
+        let path = Path::new(file_path);
+        let mut best: Option<usize> = None;
+        for (index, directory) in self.config.scan_directories.iter().enumerate() {
+            if !directory.enabled || !self.scanner.consumption_for(index).allows(true) {
+                continue;
+            }
+            if !super::scanner::root_covers_path(Path::new(&directory.path), directory.recursive, path) {
+                continue;
+            }
+            let deeper = best.is_none_or(|current| {
+                Path::new(&directory.path).components().count()
+                    > Path::new(&self.config.scan_directories[current].path).components().count()
+            });
+            if deeper {
+                best = Some(index);
+            }
+        }
+        best.map_or_else(String::new, |index| {
+            let directory = &self.config.scan_directories[index];
+            format!(
+                "{}|{:?}|{}|{}",
+                directory.path, directory.content_type, directory.recursive, directory.name_pattern
+            )
+        })
+    }
+
     async fn build_music_metadata_with_probe(
         &self,
         group: &MediaGroup,
@@ -1685,8 +1758,15 @@ impl LibraryProcessor {
             disc: *disc,
             year: *year,
         };
-        let (display_artist, album_artist, artists, album_artists, used_derived_album_artist) =
-            Self::resolve_music_artists(tags, &derived);
+        let (
+            display_artist,
+            album_artist,
+            artists,
+            album_artists,
+            used_derived_album_artist,
+            artist_tagged,
+            album_artist_tagged,
+        ) = Self::resolve_music_artists(tags, &derived);
 
         let stored_cover = stored_sidecars.as_ref().map(|stored| (stored.0.clone(), stored.1.clone()));
         let cover = self.resolve_music_cover(file, probe, music_state, stored_cover).await;
@@ -1699,6 +1779,8 @@ impl LibraryProcessor {
         };
         let now = chrono::Utc::now().timestamp();
 
+        let title_tagged = tag_title.is_some();
+        let album_tagged = tag_album.is_some();
         let metadata = MusicMetadata {
             title: tag_title.unwrap_or(derived.title),
             artist: display_artist,
@@ -1746,6 +1828,14 @@ impl LibraryProcessor {
             lyrics_path,
             created: created.filter(|value| *value > 0).unwrap_or(now),
             probe_incomplete: probe.is_none(),
+            title_tagged,
+            artist_tagged,
+            album_artist_tagged,
+            album_tagged,
+            year_tagged: tags.is_some_and(|tags| tags.year.is_some()),
+            track_tagged: tags.is_some_and(|tags| tags.track.is_some()),
+            disc_tagged: tags.is_some_and(|tags| tags.disc.is_some()),
+            derivation_root: self.derivation_context(&file.file_path),
         };
         (MediaMetadata::Music(metadata), cover.1)
     }
@@ -1753,7 +1843,7 @@ impl LibraryProcessor {
     fn resolve_music_artists(
         tags: Option<&MusicTags>,
         derived: &DerivedMusicNames,
-    ) -> (String, String, Vec<String>, Vec<String>, bool) {
+    ) -> (String, String, Vec<String>, Vec<String>, bool, bool, bool) {
         let tag_artist = tags.and_then(|tags| tags.artist.clone());
         let tag_album_artist = tags.and_then(|tags| tags.album_artist.clone());
         let tag_artists = tags.map_or_else(Vec::new, |tags| tags.artists.clone());
@@ -1765,7 +1855,11 @@ impl LibraryProcessor {
         // for both scalar and list fields.
         let has_mb_album_artist =
             tags.and_then(|tags| tags.mb_album_artist_id.as_deref()).is_some_and(|id| !id.trim().is_empty());
+        let album_scalar_explicit = tags.is_some_and(|tags| tags.album_artist_explicit);
+        let album_list_explicit = tags.is_some_and(|tags| tags.album_artists_explicit);
+        let album_credit_explicit = album_scalar_explicit || album_list_explicit;
         let tag_album_artist_inferred = !has_mb_album_artist
+            && !album_credit_explicit
             && match (tag_artist.as_deref().map(str::trim), tag_album_artist.as_deref().map(str::trim)) {
                 (Some(artist), album_artist) if !artist.is_empty() => {
                     album_artist
@@ -1780,8 +1874,11 @@ impl LibraryProcessor {
                 _ => false,
             };
         let derived_album_artist = derived.album_artist.clone().filter(|value| !value.trim().is_empty());
-        let use_derived_album_artist =
-            derived_album_artist.as_ref().filter(|_| tag_album_artist.is_none() || tag_album_artist_inferred);
+        let album_artists_missing =
+            tag_album_artists.iter().all(|value| value.trim().is_empty()) && !has_mb_album_artist;
+        let use_derived_album_artist = derived_album_artist.as_ref().filter(|_| {
+            tag_album_artist_inferred || (!album_scalar_explicit && tag_album_artist.is_none() && album_artists_missing)
+        });
 
         let display_artist = tag_artist
             .clone()
@@ -1790,16 +1887,30 @@ impl LibraryProcessor {
             .unwrap_or_else(|| derived.artist.clone());
         let album_artist = use_derived_album_artist
             .cloned()
-            .or_else(|| tag_album_artist.clone())
+            .or_else(|| album_scalar_explicit.then(|| tag_album_artist.clone()).flatten())
+            .or_else(|| album_list_explicit.then(|| tag_album_artists.first().cloned()).flatten())
             .or_else(|| tag_artist.clone())
             .unwrap_or_else(|| display_artist.clone());
+        let artist_tagged = tag_artist.is_some()
+            || tags.is_some_and(|tags| tags.artists_explicit && !tag_artists.is_empty())
+            || (tag_artist.is_none() && tag_artists.is_empty() && album_scalar_explicit);
         let artists = if tag_artists.is_empty() { vec![display_artist.clone()] } else { tag_artists };
         let album_artists = if use_derived_album_artist.is_some() || tag_album_artists.is_empty() {
             vec![album_artist.clone()]
         } else {
             tag_album_artists
         };
-        (display_artist, album_artist, artists, album_artists, use_derived_album_artist.is_some())
+        let album_artist_tagged = use_derived_album_artist.is_none()
+            && (album_credit_explicit || tag_artist.is_some() || tags.is_some_and(|tags| tags.artists_explicit));
+        (
+            display_artist,
+            album_artist,
+            artists,
+            album_artists,
+            use_derived_album_artist.is_some(),
+            artist_tagged,
+            album_artist_tagged,
+        )
     }
 
     async fn probe_music_file(&self, file_path: &str) -> Option<ParsedMusicProbe> {
@@ -3487,6 +3598,251 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn pattern_albumartist_does_not_override_explicit_multi_value_albumartists_tag() {
+        let storage = tempfile::tempdir().unwrap();
+        let music_root = tempfile::tempdir().unwrap();
+        let album_dir = music_root.path().join("Various Artists").join("Soundtrack");
+        tokio::fs::create_dir_all(&album_dir).await.unwrap();
+        let track_path = album_dir.join("Track Artist - Song.mp3");
+        tokio::fs::write(&track_path, b"fake audio").await.unwrap();
+        let processor = music_scan_processor(storage.path(), music_root.path());
+        let file = ScannedMediaFile {
+            relative_folders: vec!["Various Artists".to_string(), "Soundtrack".to_string()],
+            name_pattern: Some("{albumartist}/{album}/{artist} - {title}".to_string()),
+            ..track_file(track_path, 10, 42)
+        };
+        let group = MediaGroup::Track {
+            file,
+            artist: "Track Artist".to_string(),
+            album_artist: Some("Various Artists".to_string()),
+            album: "Soundtrack".to_string(),
+            title: "Song".to_string(),
+            track: None,
+            disc: None,
+            year: None,
+        };
+        let mut state = music_state(false);
+
+        // Only a multi-valued ALBUMARTISTS tag: no singular album
+        // artist tag and no artist tag. The pattern must not replace
+        // the explicit list.
+        let probe = parse_music_probe(&serde_json::json!({
+            "format": {"tags": {"title": "Song", "albumartists": "Album Artist One; Album Artist Two"}},
+            "streams": []
+        }));
+        let (MediaMetadata::Music(built), _) =
+            processor.build_music_metadata_with_probe(&group, &mut state, None, None, Some(&probe)).await
+        else {
+            panic!("expected music metadata");
+        };
+        assert_eq!(built.album_artists, vec!["Album Artist One".to_string(), "Album Artist Two".to_string()]);
+        assert_eq!(built.album_artist.as_deref(), Some("Album Artist One"));
+
+        // A MusicBrainz album artist id with no album artist tags
+        // also blocks the pattern shortcut.
+        let mb_probe = parse_music_probe(&serde_json::json!({
+            "format": {"tags": {"title": "Song", "musicbrainz_albumartistid": "mb-aa-1"}},
+            "streams": []
+        }));
+        let (MediaMetadata::Music(with_mb), _) =
+            processor.build_music_metadata_with_probe(&group, &mut state, None, None, Some(&mb_probe)).await
+        else {
+            panic!("expected music metadata");
+        };
+        assert_eq!(with_mb.album_artist.as_deref(), Some("Track Artist"));
+        assert_eq!(with_mb.album_artists, vec!["Track Artist".to_string()]);
+        assert_eq!(with_mb.mb_album_artist_id.as_deref(), Some("mb-aa-1"));
+    }
+
+    #[tokio::test]
+    async fn explicit_same_name_album_artist_tag_wins_over_the_pattern() {
+        let storage = tempfile::tempdir().unwrap();
+        let music_root = tempfile::tempdir().unwrap();
+        let album_dir = music_root.path().join("Various Artists").join("Soundtrack");
+        tokio::fs::create_dir_all(&album_dir).await.unwrap();
+        let track_path = album_dir.join("Track Artist - Song.mp3");
+        tokio::fs::write(&track_path, b"fake audio").await.unwrap();
+        let processor = music_scan_processor(storage.path(), music_root.path());
+        let file = ScannedMediaFile {
+            relative_folders: vec!["Various Artists".to_string(), "Soundtrack".to_string()],
+            name_pattern: Some("{albumartist}/{album}/{artist} - {title}".to_string()),
+            ..track_file(track_path, 10, 42)
+        };
+        let group = MediaGroup::Track {
+            file,
+            artist: "Track Artist".to_string(),
+            album_artist: Some("Various Artists".to_string()),
+            album: "Soundtrack".to_string(),
+            title: "Song".to_string(),
+            track: None,
+            disc: None,
+            year: None,
+        };
+        let mut state = music_state(false);
+        let probe = parse_music_probe(&serde_json::json!({
+            "format": {"tags": {
+                "title": "Song",
+                "artist": "Track Artist",
+                "album_artist": "Track Artist",
+                "album": "Soundtrack"
+            }},
+            "streams": []
+        }));
+        let (MediaMetadata::Music(built), _) =
+            processor.build_music_metadata_with_probe(&group, &mut state, None, None, Some(&probe)).await
+        else {
+            panic!("expected music metadata");
+        };
+        assert_eq!(
+            built.album_artist.as_deref(),
+            Some("Track Artist"),
+            "an explicit same-name album artist tag must win over the pattern"
+        );
+        assert_eq!(built.album_artists, vec!["Track Artist".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn list_only_album_artists_supply_the_primary_scalar() {
+        let storage = tempfile::tempdir().unwrap();
+        let music_root = tempfile::tempdir().unwrap();
+        let album_dir = music_root.path().join("Various Artists").join("Soundtrack");
+        tokio::fs::create_dir_all(&album_dir).await.unwrap();
+        let track_path = album_dir.join("Track Artist - Song.mp3");
+        tokio::fs::write(&track_path, b"fake audio").await.unwrap();
+        let processor = music_scan_processor(storage.path(), music_root.path());
+        let file = ScannedMediaFile {
+            relative_folders: vec!["Various Artists".to_string(), "Soundtrack".to_string()],
+            name_pattern: Some("{albumartist}/{album}/{artist} - {title}".to_string()),
+            ..track_file(track_path, 10, 42)
+        };
+        let group = MediaGroup::Track {
+            file,
+            artist: "Track Artist".to_string(),
+            album_artist: Some("Various Artists".to_string()),
+            album: "Soundtrack".to_string(),
+            title: "Song".to_string(),
+            track: None,
+            disc: None,
+            year: None,
+        };
+        let mut state = music_state(false);
+        let probe = parse_music_probe(&serde_json::json!({
+            "format": {"tags": {"title": "Song", "albumartists": "Album Artist One; Album Artist Two"}},
+            "streams": []
+        }));
+        let (MediaMetadata::Music(built), _) =
+            processor.build_music_metadata_with_probe(&group, &mut state, None, None, Some(&probe)).await
+        else {
+            panic!("expected music metadata");
+        };
+        assert_eq!(built.album_artists, vec!["Album Artist One".to_string(), "Album Artist Two".to_string()]);
+        assert_eq!(
+            built.album_artist.as_deref(),
+            Some("Album Artist One"),
+            "the list primary is the scalar album artist"
+        );
+    }
+
+    #[tokio::test]
+    async fn tagged_values_equal_to_derived_report_the_tag_source() {
+        let storage = tempfile::tempdir().unwrap();
+        let music_root = tempfile::tempdir().unwrap();
+        let album_dir = music_root.path().join("Various Artists").join("Soundtrack");
+        tokio::fs::create_dir_all(&album_dir).await.unwrap();
+        let track_path = album_dir.join("Track Artist - Song.mp3");
+        tokio::fs::write(&track_path, b"fake audio").await.unwrap();
+        let processor = music_scan_processor(storage.path(), music_root.path());
+        let file = ScannedMediaFile {
+            relative_folders: vec!["Various Artists".to_string(), "Soundtrack".to_string()],
+            name_pattern: Some("{albumartist}/{album}/{artist} - {title}".to_string()),
+            ..track_file(track_path, 10, 42)
+        };
+        let group = MediaGroup::Track {
+            file,
+            artist: "Track Artist".to_string(),
+            album_artist: Some("Various Artists".to_string()),
+            album: "Soundtrack".to_string(),
+            title: "Song".to_string(),
+            track: Some(7),
+            disc: None,
+            year: None,
+        };
+        let mut state = music_state(false);
+        let probe = parse_music_probe(&serde_json::json!({
+            "format": {"tags": {"title": "Song", "album": "Soundtrack", "track": "7"}},
+            "streams": []
+        }));
+        let (MediaMetadata::Music(built), _) =
+            processor.build_music_metadata_with_probe(&group, &mut state, None, None, Some(&probe)).await
+        else {
+            panic!("expected music metadata");
+        };
+        let derived = DerivedMusicNames {
+            artist: "Track Artist".to_string(),
+            album_artist: Some("Various Artists".to_string()),
+            album: "Soundtrack".to_string(),
+            title: "Song".to_string(),
+            track: Some(7),
+            disc: None,
+            year: None,
+        };
+        let effective = crate::library::effective_metadata(&built, &derived, None);
+        assert_eq!(effective.title_source, "tag");
+        assert_eq!(effective.album_source, "tag");
+        assert_eq!(effective.track_source, "tag");
+    }
+
+    #[tokio::test]
+    async fn folder_decision_preserves_an_explicit_album_equal_to_the_folder_name() {
+        let storage = tempfile::tempdir().unwrap();
+        let music_root = tempfile::tempdir().unwrap();
+        let album_dir = music_root.path().join("Soundtrack");
+        tokio::fs::create_dir_all(&album_dir).await.unwrap();
+        let track_path = album_dir.join("Song.mp3");
+        tokio::fs::write(&track_path, b"fake audio").await.unwrap();
+        let processor = music_scan_processor(storage.path(), music_root.path());
+        let file = ScannedMediaFile {
+            relative_folders: vec!["Soundtrack".to_string()],
+            name_pattern: None,
+            ..track_file(track_path, 10, 42)
+        };
+        let group = MediaGroup::Track {
+            file,
+            artist: crate::library::UNKNOWN_ARTIST.to_string(),
+            album_artist: None,
+            album: "Soundtrack".to_string(),
+            title: "Song".to_string(),
+            track: None,
+            disc: None,
+            year: None,
+        };
+        let mut state = music_state(false);
+        let probe = parse_music_probe(&serde_json::json!({
+            "format": {"tags": {"title": "Song", "album": "Soundtrack"}},
+            "streams": []
+        }));
+        let (MediaMetadata::Music(mut built), _) =
+            processor.build_music_metadata_with_probe(&group, &mut state, None, None, Some(&probe)).await
+        else {
+            panic!("expected music metadata");
+        };
+        assert_eq!(built.album, "Soundtrack");
+        let decision = crate::library::FolderDecision {
+            role: crate::library::FolderRole::Artist,
+            artist: Some("Dario Moreno".to_string()),
+            track_albums: std::collections::BTreeMap::new(),
+            fingerprint: "fp".to_string(),
+            updated_at: 1,
+        };
+        crate::library::apply_folder_decision(&mut built, &["Soundtrack".to_string()], "Song.mp3", &decision);
+        assert_eq!(
+            built.album, "Soundtrack",
+            "an explicit album tag must survive a folder decision even when it equals the folder name"
+        );
+        assert_eq!(built.artist, "Dario Moreno");
+    }
+
+    #[tokio::test]
     async fn failed_cover_extraction_retries_up_to_three_attempts_per_folder() {
         let temp = tempfile::tempdir().unwrap();
         let processor = music_scan_processor(temp.path(), temp.path());
@@ -4142,7 +4498,11 @@ mod tests {
         let processor = music_scan_processor(storage.path(), music_root.path());
         processor.storage.initialize().await.unwrap();
         let file = track_file(track_path, 10, 42);
-        let stored = MusicMetadata { source: MetadataSource::FilenameParsed, ..MusicMetadata::default() };
+        let stored = MusicMetadata {
+            source: MetadataSource::FilenameParsed,
+            derivation_root: processor.derivation_context(&file.file_path),
+            ..MusicMetadata::default()
+        };
         let existing = MetadataCacheEntry::new(file.file_path.clone(), 10, 42, MediaMetadata::Music(stored));
         processor.storage.store(&existing).await.unwrap();
         let existing_map: HashMap<String, Vec<MetadataCacheEntry>> =
@@ -4814,6 +5174,134 @@ mod tests {
         let result = again.scan(false).await.expect("unchanged-config scan");
         assert_eq!((result.files_added, result.files_updated, result.files_removed), (0, usize::from(can_probe), 0));
         assert_eq!(catalog_kinds_of(&again.get_all_entries().await.unwrap()), vec!["music"]);
+    }
+
+    #[tokio::test]
+    async fn music_naming_pattern_edit_does_not_reclassify_video_on_a_video_only_scan() {
+        use shared::model::InputType;
+        use std::sync::Arc;
+        use tuliprox_core::model::ConfigInput;
+
+        let storage = tempfile::tempdir().unwrap();
+        let media_root = tempfile::tempdir().unwrap();
+        tokio::fs::write(media_root.path().join("Clip.mkv"), b"fake clip").await.unwrap();
+        let root_path = media_root.path().to_string_lossy().into_owned();
+        let make = |pattern: &str, video_only: bool| {
+            let config = LibraryConfig::from(&LibraryConfigDto {
+                enabled: true,
+                supported_vod_extensions: vec!["mkv".to_string()],
+                supported_audio_extensions: vec!["mp3".to_string()],
+                scan_directories: vec![LibraryScanDirectoryDto {
+                    path: root_path.clone(),
+                    name: "media".to_string(),
+                    content_type: LibraryContentType::Auto,
+                    name_pattern: pattern.to_string(),
+                    ..LibraryScanDirectoryDto::default()
+                }],
+                metadata: shared::model::LibraryMetadataConfigDto { fallback_to_filename: true, ..Default::default() },
+                ..LibraryConfigDto::default()
+            });
+            let mut processor =
+                LibraryProcessor::new(config, None, reqwest::Client::new(), storage.path().to_str().unwrap());
+            if video_only {
+                let input = Arc::new(ConfigInput {
+                    name: Arc::from("video"),
+                    input_type: InputType::Library,
+                    enabled: true,
+                    ..ConfigInput::default()
+                });
+                processor = processor.with_scan_inputs(&[input]);
+            }
+            processor
+        };
+
+        // A both-kinds scan stores the classification fingerprint.
+        let first = make("", false);
+        let result = first.scan(false).await.expect("first scan");
+        assert_eq!((result.files_added, result.files_updated, result.errors), (1, 0, 0));
+
+        // A music naming pattern edit must not reprocess the movie on
+        // video-only scans, however often they repeat while the music
+        // side stays unconsumed and the fingerprint cannot advance.
+        for _ in 0..2 {
+            let renamed = make("{artist}/{title}", true);
+            let result = renamed.scan(false).await.expect("pattern-only edit video-only scan");
+            assert_eq!(
+                (result.files_added, result.files_updated, result.files_removed, result.errors),
+                (0, 0, 0, 0),
+                "a music naming pattern edit must not reprocess unchanged movies on a video-only scan"
+            );
+        }
+        assert_eq!(catalog_kinds_of(&make("{artist}/{title}", true).get_all_entries().await.unwrap()), vec!["movie"]);
+    }
+
+    #[tokio::test]
+    async fn disabling_the_winning_root_rederives_unchanged_tracks() {
+        let storage = tempfile::tempdir().unwrap();
+        let media_root = tempfile::tempdir().unwrap();
+        let album_dir = media_root.path().join("Album");
+        tokio::fs::create_dir_all(&album_dir).await.unwrap();
+        let track_path = album_dir.join("Song.wav");
+        let rendered = std::process::Command::new("ffmpeg")
+            .args(["-y", "-f", "lavfi", "-i", "sine=frequency=440:duration=1", "-c:a", "pcm_s16le"])
+            .arg(&track_path)
+            .output();
+        let rendered = match rendered {
+            Ok(output) if output.status.success() && track_path.exists() => output,
+            _ => return,
+        };
+        let _ = rendered;
+        let root_path = media_root.path().to_string_lossy().into_owned();
+        let album_root = album_dir.to_string_lossy().into_owned();
+        let make = |deep_enabled: bool| {
+            let config = LibraryConfig::from(&LibraryConfigDto {
+                enabled: true,
+                supported_vod_extensions: vec!["mkv".to_string()],
+                supported_audio_extensions: vec!["wav".to_string()],
+                scan_directories: vec![
+                    LibraryScanDirectoryDto {
+                        path: root_path.clone(),
+                        name: "shallow".to_string(),
+                        content_type: LibraryContentType::Music,
+                        enabled: true,
+                        ..LibraryScanDirectoryDto::default()
+                    },
+                    LibraryScanDirectoryDto {
+                        path: album_root.clone(),
+                        name: "deep".to_string(),
+                        content_type: LibraryContentType::Music,
+                        enabled: deep_enabled,
+                        ..LibraryScanDirectoryDto::default()
+                    },
+                ],
+                metadata: shared::model::LibraryMetadataConfigDto { fallback_to_filename: true, ..Default::default() },
+                ..LibraryConfigDto::default()
+            });
+            LibraryProcessor::new(config, None, reqwest::Client::new(), storage.path().to_str().unwrap())
+        };
+        let music_album = |entries: &[MetadataCacheEntry]| -> String {
+            entries
+                .iter()
+                .find_map(|entry| match &entry.metadata {
+                    MediaMetadata::Music(music) => Some(music.album.clone()),
+                    _ => None,
+                })
+                .expect("music entry")
+        };
+
+        let both = make(true);
+        let result = both.scan(false).await.expect("both roots scan");
+        assert_eq!((result.files_added, result.errors), (1, 0));
+        assert_eq!(music_album(&both.get_all_entries().await.unwrap()), crate::library::UNKNOWN_ALBUM);
+
+        let shallow_only = make(false);
+        let result = shallow_only.scan(false).await.expect("deep root disabled scan");
+        assert_eq!(result.errors, 0);
+        assert_eq!(
+            music_album(&shallow_only.get_all_entries().await.unwrap()),
+            "Album",
+            "the track must re-derive from the root that now wins"
+        );
     }
 
     #[tokio::test]
@@ -6429,7 +6917,7 @@ mod tests {
         assert_eq!(catalog_kinds_of(&entries), vec!["movie"]);
         assert_eq!(entries[0].uuid, seeded_uuid);
         let stored = processor.storage.load_scan_fingerprints().await;
-        assert_eq!(stored.len(), 1);
+        assert_eq!(stored.len(), 2, "the path key plus its video fingerprint key: {stored:?}");
         assert!(stored.contains_key(&media_root.path().to_string_lossy().into_owned()));
 
         // From now on a list change reclassifies the root in place.
@@ -7232,7 +7720,7 @@ mod tests {
         let series_uuid = initial[0].uuid.clone();
         assert_eq!(series_episode_paths(&initial[0]).len(), 2);
         let old_fingerprints = first.storage.load_scan_fingerprints().await;
-        assert_eq!(old_fingerprints.len(), 2);
+        assert_eq!(old_fingerprints.len(), 4, "one path key and one video key per root: {old_fingerprints:?}");
 
         tokio::fs::set_permissions(root_b.path(), std::fs::Permissions::from_mode(0o000)).await.unwrap();
         if std::fs::read_dir(root_b.path()).is_ok() {

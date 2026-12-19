@@ -53,6 +53,7 @@ steps:
     tv_listen: { actor: limited-b, playback_id: pb-limited-2, format: ts }
   - command_id: stop-limited-1
     stop: { playback_id: pb-limited-1 }
+    assert_runtime: { active_users: 1, active_user_connections: 2 }
   - command_id: limited-ts-2-reopen
     tv_listen: { actor: limited-b, playback_id: pb-limited-2-open, format: ts }
   - command_id: stop-limited-2

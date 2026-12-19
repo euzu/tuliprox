@@ -1,6 +1,6 @@
 use crate::{
-    error::Error,
-    services::{get_base_href, request_get, request_post, Encoding},
+    error::{Error, ErrorInfo},
+    services::{get_base_href, request_get, request_post, request_post_with_error_body, Encoding},
     utils::encoding_for_query,
 };
 use shared::{
@@ -10,6 +10,15 @@ use shared::{
     },
     utils::concat_path_leading_slash,
 };
+
+/// Why a filter preview produced no count: the expression itself
+/// is invalid (the preview endpoint answered 422), or the request
+/// never produced a usable answer (network, server, auth).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TvFilterPreviewError {
+    InvalidFilter,
+    Unavailable,
+}
 
 pub struct TvChannelsService {
     base_path: String,
@@ -36,9 +45,17 @@ impl TvChannelsService {
         hours: u64,
         offset: usize,
         limit: usize,
+        anchor_utc_ms: Option<u64>,
+        since_utc_ms: Option<u64>,
     ) -> Result<Option<TvChannelGuidePageDto>, Error> {
         let encoded_id = encoding_for_query(channel_id);
-        let path = format!("{}/{encoded_id}/guide?hours={hours}&offset={offset}&limit={limit}", self.base_path);
+        let mut path = format!("{}/{encoded_id}/guide?hours={hours}&offset={offset}&limit={limit}", self.base_path);
+        if let Some(anchor) = anchor_utc_ms {
+            path.push_str(&format!("&anchor={anchor}"));
+        }
+        if let Some(since) = since_utc_ms {
+            path.push_str(&format!("&since={since}"));
+        }
         request_get::<TvChannelGuidePageDto>(&path, None, Some(Encoding::Cbor)).await
     }
 
@@ -59,9 +76,17 @@ impl TvChannelsService {
         &self,
         filter: Option<String>,
         directories: Vec<String>,
-    ) -> Result<Option<TvFilterPreviewResponseDto>, Error> {
+    ) -> Result<Option<TvFilterPreviewResponseDto>, TvFilterPreviewError> {
         let path = format!("{}/filter/preview", self.base_path);
         let request = TvFilterPreviewRequestDto { filter, directories, limit: Some(5) };
-        request_post::<TvFilterPreviewRequestDto, TvFilterPreviewResponseDto>(&path, request, None, None).await
+        match request_post_with_error_body::<TvFilterPreviewRequestDto, TvFilterPreviewResponseDto, ErrorInfo>(
+            &path, request,
+        )
+        .await
+        {
+            Ok(body) => Ok(body),
+            Err(failure) if failure.status == 422 => Err(TvFilterPreviewError::InvalidFilter),
+            Err(_) => Err(TvFilterPreviewError::Unavailable),
+        }
     }
 }

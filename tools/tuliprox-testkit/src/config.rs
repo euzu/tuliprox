@@ -1000,6 +1000,8 @@ impl Scenario {
                     || step.await_condition.is_some()
                     || step.assert_origin.is_some()
                     || step.assert_runtime.is_some()
+                    || step.assert_headers.is_some()
+                    || step.assert_manifest_contains.is_some()
                 {
                     return Err(TestkitError::Configuration(
                         "pause_millis cannot be combined with playback expectations or checks".to_owned(),
@@ -1023,6 +1025,7 @@ impl Scenario {
                 continue;
             }
             if let Some(listen) = &step.radio_listen {
+                reject_unsupported_media_step_modifiers(step, "radio_listen", true)?;
                 if self.radio.is_none() {
                     return Err(TestkitError::Configuration("radio_listen requires a radio fixture block".to_owned()));
                 }
@@ -1040,6 +1043,7 @@ impl Scenario {
                 continue;
             }
             if let Some(listen) = &step.tv_listen {
+                reject_unsupported_media_step_modifiers(step, "tv_listen", true)?;
                 if self.tv.is_none() {
                     return Err(TestkitError::Configuration("tv_listen requires a tv fixture block".to_owned()));
                 }
@@ -1060,6 +1064,7 @@ impl Scenario {
                 continue;
             }
             if let Some(assert_tv) = &step.assert_tv_segment {
+                reject_unsupported_media_step_modifiers(step, "assert_tv_segment", false)?;
                 validate_listen_assertion_playback_id(
                     "assert_tv_segment",
                     &assert_tv.playback_id,
@@ -1068,10 +1073,12 @@ impl Scenario {
                 continue;
             }
             if let Some(assert_ts) = &step.assert_tv_ts {
+                reject_unsupported_media_step_modifiers(step, "assert_tv_ts", false)?;
                 validate_listen_assertion_playback_id("assert_tv_ts", &assert_ts.playback_id, &tv_ts_playback_ids)?;
                 continue;
             }
             if let Some(assert_icy) = &step.assert_icy {
+                reject_unsupported_media_step_modifiers(step, "assert_icy", false)?;
                 validate_listen_assertion_playback_id("assert_icy", &assert_icy.playback_id, &radio_playback_ids)?;
                 if assert_icy.stream_title_contains.is_empty() {
                     return Err(TestkitError::Configuration("assert_icy requires stream_title_contains".to_owned()));
@@ -1079,6 +1086,7 @@ impl Scenario {
                 continue;
             }
             if let Some(assert_encoders) = &step.assert_encoder_count {
+                reject_unsupported_media_step_modifiers(step, "assert_encoder_count", false)?;
                 if assert_encoders.equals.is_none() && assert_encoders.max.is_none() {
                     return Err(TestkitError::Configuration("assert_encoder_count requires equals or max".to_owned()));
                 }
@@ -1086,6 +1094,7 @@ impl Scenario {
                 continue;
             }
             if let Some(assert_remux) = &step.assert_tv_remux_count {
+                reject_unsupported_media_step_modifiers(step, "assert_tv_remux_count", false)?;
                 if assert_remux.equals.is_none() && assert_remux.max.is_none() {
                     return Err(TestkitError::Configuration("assert_tv_remux_count requires equals or max".to_owned()));
                 }
@@ -1377,6 +1386,9 @@ fn validate_origin_fault_step(step: &Step) -> Result<(), TestkitError> {
         || step.await_condition.is_some()
         || step.assert_origin.is_some()
         || step.assert_runtime.is_some()
+        || step.assert_headers.is_some()
+        || step.assert_manifest_contains.is_some()
+        || !step.expect.is_streaming()
     {
         return Err(TestkitError::Configuration(
             "origin_fault cannot be combined with playback steps or checks".to_owned(),
@@ -1424,6 +1436,22 @@ fn validate_step_kind_exclusivity(step: &Step) -> Result<(), TestkitError> {
     }
     if kind_count > 1 {
         return Err(TestkitError::Configuration("each step must specify only one action or assertion kind".to_owned()));
+    }
+    Ok(())
+}
+
+fn reject_unsupported_media_step_modifiers(step: &Step, kind: &str, allow_expect: bool) -> Result<(), TestkitError> {
+    if (!allow_expect && !step.expect.is_streaming())
+        || step.await_frames.is_some()
+        || step.await_condition.is_some()
+        || step.assert_origin.is_some()
+        || step.assert_runtime.is_some()
+        || step.assert_headers.is_some()
+        || step.assert_manifest_contains.is_some()
+    {
+        return Err(TestkitError::Configuration(format!(
+            "{kind} cannot be combined with unsupported playback checks or modifiers"
+        )));
     }
     Ok(())
 }
@@ -2447,6 +2475,25 @@ tuliprox:
         ] {
             let scenario: Scenario = serde_saphyr::from_str(valid).unwrap();
             assert!(scenario.validate().is_ok(), "boundary timeout_millis must be accepted: {valid}");
+        }
+    }
+
+    #[test]
+    fn media_listen_and_assertion_steps_reject_unsupported_checks() {
+        for invalid in [
+            "schema_version: 1\nname: x\ntuliprox: { base_url: http://example.invalid, execution_mode: existing_instance }\nactors: [{ id: a, agent: local }]\nradio: {}\nsteps:\n  - command_id: c\n    radio_listen: { actor: a, playback_id: pb-1 }\n    assert_runtime: { active_user_connections: 999 }\n",
+            "schema_version: 1\nname: x\ntuliprox: { base_url: http://example.invalid, execution_mode: existing_instance }\nactors: [{ id: a, agent: local }]\nradio: {}\nsteps:\n  - command_id: c\n    radio_listen: { actor: a, playback_id: pb-1 }\n    assert_origin: { no_evictions: true }\n",
+            "schema_version: 1\nname: x\ntuliprox: { base_url: http://example.invalid, execution_mode: existing_instance }\nactors: [{ id: a, agent: local }]\nradio: {}\nsteps:\n  - command_id: c\n    radio_listen: { actor: a, playback_id: pb-1 }\n    assert_headers: { content-type: audio/mpeg }\n",
+            "schema_version: 1\nname: x\ntuliprox: { base_url: http://example.invalid, execution_mode: existing_instance }\nactors: [{ id: a, agent: local }]\nradio: {}\nsteps:\n  - command_id: c\n    radio_listen: { actor: a, playback_id: pb-1 }\n    assert_manifest_contains: '#EXTM3U'\n",
+            "schema_version: 1\nname: x\ntuliprox: { base_url: http://example.invalid, execution_mode: existing_instance }\nactors: [{ id: a, agent: local }]\nradio: {}\nsteps:\n  - command_id: c\n    radio_listen: { actor: a, playback_id: pb-1 }\n    await_frames: 2\n",
+            "schema_version: 1\nname: x\ntuliprox: { base_url: http://example.invalid, execution_mode: existing_instance }\nactors: [{ id: a, agent: local }]\nradio: {}\nsteps:\n  - command_id: c\n    radio_listen: { actor: a, playback_id: pb-1 }\n    await: { valid_frames: 2 }\n",
+            "schema_version: 1\nname: x\ntuliprox: { base_url: http://example.invalid, execution_mode: existing_instance }\nactors: [{ id: a, agent: local }]\ntv: {}\nsteps:\n  - command_id: c\n    tv_listen: { actor: a, playback_id: pb-1 }\n    assert_runtime: { active_user_connections: 1 }\n",
+            "schema_version: 1\nname: x\ntuliprox: { base_url: http://example.invalid, execution_mode: existing_instance }\nactors: [{ id: a, agent: local }]\ntv: {}\nsteps:\n  - command_id: c\n    tv_listen: { actor: a, playback_id: pb-1, format: ts }\n    assert_manifest_contains: '#EXTM3U'\n",
+            "schema_version: 1\nname: x\ntuliprox: { base_url: http://example.invalid, execution_mode: existing_instance }\nactors: [{ id: a, agent: local }]\nradio: {}\nsteps:\n  - command_id: l\n    radio_listen: { actor: a, playback_id: pb-1 }\n  - command_id: c\n    assert_icy: { playback_id: pb-1, stream_title_contains: 'x' }\n    assert_runtime: { active_user_connections: 1 }\n",
+            "schema_version: 1\nname: x\ntuliprox: { base_url: http://example.invalid, execution_mode: existing_instance }\nactors: [{ id: a, agent: local }]\nsteps:\n  - command_id: c\n    assert_encoder_count: { equals: 0 }\n    expect: rejected\n",
+        ] {
+            let scenario: Scenario = serde_saphyr::from_str(invalid).unwrap();
+            assert!(scenario.validate().is_err(), "unsupported modifier must be rejected: {invalid}");
         }
     }
 }

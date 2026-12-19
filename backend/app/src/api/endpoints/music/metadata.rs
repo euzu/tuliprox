@@ -23,8 +23,8 @@ use std::{
     sync::Arc,
 };
 use tuliprox_library::library::{
-    apply_resolutions_to_entry, derive_music_names_with_pattern, effective_metadata, music_index::MusicCover,
-    override_field_from_name, resolve_metadata_storage_path, root_covers_path, sanitize_genres, sanitize_text,
+    apply_resolutions_to_entry, derive_music_names_for_path, derive_music_names_with_pattern, effective_metadata,
+    music_index::MusicCover, override_field_from_name, resolve_metadata_storage_path, sanitize_genres, sanitize_text,
     track_id, validate_cover_bytes, validate_track_or_disc, validate_year, DeezerCache, DerivedMusicNames,
     MediaMetadata, MetadataCacheEntry, MetadataStorage, MusicOverrideStore, MusicScanDir, TrackMetadataOverride,
     TrackMetadataPatch, MAX_GENRES, MAX_TEXT_CHARS,
@@ -59,53 +59,45 @@ fn now_ms() -> i64 {
         .map_or(0, |duration| i64::try_from(duration.as_millis()).unwrap_or(i64::MAX))
 }
 
-fn override_store(state: &AppState) -> MusicOverrideStore {
-    let config = state.app_config.config.load_full();
-    MusicOverrideStore::new(resolve_metadata_storage_path(config.metadata_update.as_ref(), &config.storage_dir))
-}
+fn override_store(state: &AppState) -> MusicOverrideStore { state.music_override_store() }
 
 fn metadata_storage(state: &AppState) -> MetadataStorage {
     let config = state.app_config.config.load_full();
     MetadataStorage::new(resolve_metadata_storage_path(config.metadata_update.as_ref(), &config.storage_dir))
 }
 
-/// Resolves track ids to file paths through the current index,
-/// falling back to one streamed catalog scan while an index
-/// rebuild is pending. The scan retains only the requested ids.
-/// Only music entries resolve: an id of another media kind stays
-/// unknown instead of writing an override for it.
+/// Resolves track ids to file paths. The index is only a lookup
+/// hint: a rescan can remove a catalog row while the published
+/// index still lists the track, so every id is validated against
+/// one streamed pass over the current catalog, which retains only
+/// the requested ids. Only music entries resolve: an id of
+/// another media kind stays unknown instead of writing an
+/// override for it. A catalog that cannot be read resolves
+/// nothing, so a mutation never acts on unproven rows.
 async fn resolve_track_paths(state: &AppState, ids: &[&str]) -> Vec<Option<String>> {
-    let index = state.music_index.load();
-    let mut resolved: Vec<Option<String>> = Vec::with_capacity(ids.len());
-    let mut missing: Vec<usize> = Vec::new();
-    for (position, id) in ids.iter().enumerate() {
-        if let Some(track) = index.track(id) {
-            resolved.push(Some(track.path.to_string()));
-        } else {
-            resolved.push(None);
-            missing.push(position);
+    let mut resolved: Vec<Option<String>> = vec![None; ids.len()];
+    if ids.is_empty() {
+        return resolved;
+    }
+    let Ok(mut iter) = metadata_storage(state).entries_iter().await else {
+        return resolved;
+    };
+    let mut remaining: HashSet<&str> = ids.iter().copied().collect();
+    let mut by_id: HashMap<String, String> = HashMap::new();
+    while !remaining.is_empty() {
+        let Some(entry) = iter.next().await else { break };
+        if !matches!(&entry.metadata, MediaMetadata::Music(_)) {
+            continue;
+        }
+        let id = track_id(&entry.file_path);
+        let id_ref: &str = &id;
+        if remaining.remove(id_ref) {
+            by_id.insert(id.to_string(), entry.file_path);
         }
     }
-    if !missing.is_empty() {
-        if let Ok(mut iter) = metadata_storage(state).entries_iter().await {
-            let mut remaining: HashSet<&str> = missing.iter().map(|&position| ids[position]).collect();
-            let mut by_id: HashMap<String, String> = HashMap::new();
-            while !remaining.is_empty() {
-                let Some(entry) = iter.next().await else { break };
-                if !matches!(&entry.metadata, MediaMetadata::Music(_)) {
-                    continue;
-                }
-                let id = track_id(&entry.file_path);
-                let id_ref: &str = &id;
-                if remaining.remove(id_ref) {
-                    by_id.insert(id.to_string(), entry.file_path);
-                }
-            }
-            for position in missing {
-                if let Some(path) = by_id.get(ids[position]) {
-                    resolved[position] = Some(path.clone());
-                }
-            }
+    for (position, id) in ids.iter().enumerate() {
+        if let Some(path) = by_id.get(*id) {
+            resolved[position] = Some(path.clone());
         }
     }
     resolved
@@ -145,7 +137,7 @@ fn scan_dirs(state: &AppState) -> Vec<MusicScanDir> {
                 name: dir.name.clone(),
                 content_type: dir.content_type,
                 recursive: dir.recursive,
-                has_name_pattern: !dir.name_pattern.trim().is_empty(),
+                name_pattern: dir.name_pattern.clone(),
             })
             .collect()
     })
@@ -156,37 +148,17 @@ fn scan_dirs(state: &AppState) -> Vec<MusicScanDir> {
 /// directory name pattern when one is set.
 fn derived_names(state: &AppState, path: &str) -> DerivedMusicNames {
     let config = state.app_config.config.load_full();
-    let file_path = StdPath::new(path);
-    let file_name = file_path.file_name().map_or_else(String::new, |name| name.to_string_lossy().into_owned());
+    let file_name = StdPath::new(path).file_name().map_or_else(String::new, |name| name.to_string_lossy().into_owned());
     let Some(library) = config.library.as_ref() else {
         return derive_music_names_with_pattern(&[], &file_name, None);
     };
-    let mut best: Option<(usize, &tuliprox_core::model::LibraryScanDirectory)> = None;
-    for dir in library.scan_directories.iter().filter(|dir| dir.enabled) {
-        let root = StdPath::new(&dir.path);
-        if root_covers_path(root, dir.recursive, file_path) {
-            let depth = root.components().count();
-            if best.is_none_or(|(current, _)| depth > current) {
-                best = Some((depth, dir));
-            }
-        }
-    }
-    let Some((_, dir)) = best else {
-        return derive_music_names_with_pattern(&[], &file_name, None);
-    };
-    let root = StdPath::new(&dir.path);
-    let folders: Vec<String> =
-        file_path.parent().and_then(|parent| parent.strip_prefix(root).ok()).map_or_else(Vec::new, |relative| {
-            relative
-                .components()
-                .filter_map(|component| match component {
-                    std::path::Component::Normal(part) => Some(part.to_string_lossy().into_owned()),
-                    _ => None,
-                })
-                .collect()
-        });
-    let pattern = (!dir.name_pattern.trim().is_empty()).then_some(dir.name_pattern.as_str());
-    derive_music_names_with_pattern(&folders, &file_name, pattern)
+    let roots: Vec<(std::path::PathBuf, bool, String)> = library
+        .scan_directories
+        .iter()
+        .filter(|dir| dir.enabled)
+        .map(|dir| (std::path::PathBuf::from(&dir.path), dir.recursive, dir.name_pattern.clone()))
+        .collect();
+    derive_music_names_for_path(StdPath::new(path), &roots)
 }
 
 /// The cover layer of the stored entry before overrides: embedded
@@ -341,6 +313,10 @@ async fn put_track_metadata(
         return rejected;
     }
     let Some(path) = resolve_track_path(&state, &id).await else { return not_found() };
+    // Load the validated catalog row before the write: the
+    // response is built from this row, so a rescan landing during
+    // the save cannot turn a committed edit into a 404.
+    let Some(entry) = load_entry(&state, &path).await else { return not_found() };
     let mut field_edits = patch_from_set(&dto);
     if let Err(code) = sanitize_patch_fields(&mut field_edits) {
         return bad_request(code);
@@ -353,7 +329,6 @@ async fn put_track_metadata(
         }
     };
     state.spawn_music_index_rebuild();
-    let Some(entry) = load_entry(&state, &path).await else { return not_found() };
     match effective_dto(&state, &id, &entry, stored.as_ref()).await {
         Some(dto) => Json(dto).into_response(),
         None => not_found(),
@@ -453,12 +428,16 @@ async fn read_cover_upload(multipart: &mut axum::extract::Multipart) -> Result<(
         if is_file && bytes.is_empty() {
             bytes = data.to_vec();
         } else if name == "id" || name == "ids" {
-            if let Ok(text) = std::str::from_utf8(&data) {
-                for id in text.split(',').map(str::trim).filter(|id| !id.is_empty()) {
-                    ids.push(id.to_string());
-                    if ids.len() > MAX_BULK_IDS {
-                        return Err(bad_request("too_many_ids"));
-                    }
+            // An id field that is not valid UTF-8 invalidates the
+            // whole selection: dropping it would silently apply
+            // the cover to a subset of the requested tracks.
+            let Ok(text) = std::str::from_utf8(&data) else {
+                return Err(bad_request("invalid_id"));
+            };
+            for id in text.split(',').map(str::trim).filter(|id| !id.is_empty()) {
+                ids.push(id.to_string());
+                if ids.len() > MAX_BULK_IDS {
+                    return Err(bad_request("too_many_ids"));
                 }
             }
         }
@@ -754,6 +733,13 @@ mod tests {
             year: Some(year),
             track: Some(track),
             disc: Some(1),
+            title_tagged: true,
+            artist_tagged: true,
+            album_artist_tagged: true,
+            album_tagged: true,
+            year_tagged: true,
+            track_tagged: true,
+            disc_tagged: true,
             suffix: "mp3".to_string(),
             content_type: "audio/mpeg".to_string(),
             ..MusicMetadata::default()
@@ -858,7 +844,7 @@ mod tests {
             name: String::new(),
             content_type: LibraryContentType::Music,
             recursive: true,
-            has_name_pattern: false,
+            name_pattern: String::new(),
         }];
         let index = MusicIndex::build(&entries, &scan_dirs, "");
         let generation = state.music_index.begin_rebuild();
@@ -969,6 +955,19 @@ mod tests {
         (Body::from(body), format!("multipart/form-data; boundary={boundary}"))
     }
 
+    // A structurally complete 1x1 PNG: signature, IHDR, IDAT, IEND.
+    fn test_png() -> Vec<u8> {
+        vec![
+            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52, 0x00, 0x00,
+            0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1F, 0x15, 0xC4, 0x89, 0x00, 0x00, 0x00,
+            0x0A, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9C, 0x63, 0x00, 0x01, 0x00, 0x00, 0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D,
+            0xB4, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+        ]
+    }
+
+    // A minimal JFIF image: SOI, APP0 header, EOI.
+    fn test_jpeg() -> Vec<u8> { vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, b'J', b'F', b'I', b'F', 0x00, 0xFF, 0xD9] }
+
     #[tokio::test]
     async fn metadata_rbac_matrix_rejects_every_write_without_library_write() {
         let env = setup_env().await;
@@ -1011,7 +1010,7 @@ mod tests {
                 call(&env.state, method, uri, Some(&reader), json_body(&body_value), Some("application/json")).await;
             assert_eq!(status, StatusCode::FORBIDDEN, "library.read cannot write {method} {uri}");
         }
-        let (body_bytes, content_type) = multipart_body(&[("file", &[0xFF, 0xD8, 0xFF, 0x00], Some("c.jpg"))]);
+        let (body_bytes, content_type) = multipart_body(&[("file", &test_jpeg(), Some("c.jpg"))]);
         let (status, _) = call(
             &env.state,
             "PUT",
@@ -1308,7 +1307,7 @@ mod tests {
         assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE, "{body_value}");
         assert_eq!(body_value["error"], "cover_too_large");
 
-        let png = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 1, 2, 3];
+        let png = test_png();
         let (body, content_type) = multipart_body(&[("file", &png, Some("cover.png"))]);
         let (status, body_value) = call(&env.state, "PUT", &cover_uri, Some(&writer), body, Some(&content_type)).await;
         assert_eq!(status, StatusCode::OK, "{body_value}");
@@ -1350,11 +1349,8 @@ mod tests {
         // Bulk cover upload for many ids in one form.
         let one_id = env.one.as_bytes();
         let two_id = env.two.as_bytes();
-        let (body, content_type) = multipart_body(&[
-            ("id", one_id, None),
-            ("id", two_id, None),
-            ("file", &[0xFF, 0xD8, 0xFF, 0x00], Some("c.jpg")),
-        ]);
+        let (body, content_type) =
+            multipart_body(&[("id", one_id, None), ("id", two_id, None), ("file", &test_jpeg(), Some("c.jpg"))]);
         let (status, body) =
             call(&env.state, "PUT", "/api/v1/music/admin/tracks/cover", Some(&writer), body, Some(&content_type)).await;
         assert_eq!(status, StatusCode::OK, "{body}");
@@ -1376,7 +1372,7 @@ mod tests {
     async fn bulk_cover_upload_stores_one_shared_file() {
         let env = setup_env().await;
         let writer = token(&env.state, Permission::LibraryWrite);
-        let jpeg = [0xFF, 0xD8, 0xFF, 0x00];
+        let jpeg = test_jpeg();
         let (body, content_type) = multipart_body(&[
             ("id", env.one.as_bytes(), None),
             ("id", env.two.as_bytes(), None),
@@ -1429,7 +1425,7 @@ mod tests {
         let env = setup_env().await;
         let writer = token(&env.state, Permission::LibraryWrite);
         let ids: Vec<String> = (0..=MAX_BULK_IDS).map(|index| format!("tr-{index}")).collect();
-        let png = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 1, 2, 3];
+        let png = test_png();
         let (body, content_type) =
             multipart_body(&[("ids", ids.join(",").as_bytes(), None), ("file", &png, Some("cover.png"))]);
         let uri = format!("/api/v1/music/admin/tracks/{}/cover", env.one);
@@ -1574,7 +1570,7 @@ mod tests {
             name: String::new(),
             content_type: LibraryContentType::Music,
             recursive: true,
-            has_name_pattern: false,
+            name_pattern: String::new(),
         }];
         let index = MusicIndex::build_with_deezer_and_overrides(
             &entry,
@@ -1593,7 +1589,7 @@ mod tests {
         let env = setup_env().await;
         let writer = token(&env.state, Permission::LibraryWrite);
         let cover_uri = format!("/api/v1/music/admin/tracks/{}/cover", env.one);
-        let png = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 1, 2, 3];
+        let png = test_png();
         let (body, content_type) = multipart_body(&[("file", &png, Some("cover.png"))]);
         let (status, body) = call(&env.state, "PUT", &cover_uri, Some(&writer), body, Some(&content_type)).await;
         assert_eq!(status, StatusCode::OK, "{body}");
@@ -1601,7 +1597,7 @@ mod tests {
         let png_path = store.cover_path(&cover_file_name(&png, "png"));
         assert!(png_path.exists(), "png cover stored");
 
-        let jpg = [0xFF, 0xD8, 0xFF, 0x00];
+        let jpg = test_jpeg();
         let (body, content_type) = multipart_body(&[("file", &jpg, Some("cover.jpg"))]);
         let (status, body) = call(&env.state, "PUT", &cover_uri, Some(&writer), body, Some(&content_type)).await;
         assert_eq!(status, StatusCode::OK, "{body}");
@@ -1616,7 +1612,7 @@ mod tests {
         let env = setup_env().await;
         let writer = token(&env.state, Permission::LibraryWrite);
         let cover_uri = format!("/api/v1/music/admin/tracks/{}/cover", env.one);
-        let png = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 1, 2, 3];
+        let png = test_png();
         let (body, content_type) = multipart_body(&[("file", &png, Some("cover.png"))]);
         let (status, body) = call(&env.state, "PUT", &cover_uri, Some(&writer), body, Some(&content_type)).await;
         assert_eq!(status, StatusCode::OK, "{body}");
@@ -1709,7 +1705,7 @@ mod tests {
         let writer = token(&env.state, Permission::LibraryWrite);
         let reader = token(&env.state, Permission::LibraryRead);
         let cover_uri = format!("/api/v1/music/admin/tracks/{}/cover", env.one);
-        let png = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 1, 2, 3];
+        let png = test_png();
         let (body, content_type) = multipart_body(&[("file", &png, Some("cover.png"))]);
         let (status, body) = call(&env.state, "PUT", &cover_uri, Some(&writer), body, Some(&content_type)).await;
         assert_eq!(status, StatusCode::OK, "{body}");
@@ -1724,7 +1720,7 @@ mod tests {
             name: String::new(),
             content_type: shared::model::LibraryContentType::Music,
             recursive: true,
-            has_name_pattern: false,
+            name_pattern: String::new(),
         }];
         let index = MusicIndex::build_with_deezer_and_overrides(
             &entries,
@@ -1759,5 +1755,75 @@ mod tests {
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(body["has_custom_cover"], false);
         assert_eq!(body["cover_source"], serde_json::Value::Null);
+    }
+
+    #[tokio::test]
+    async fn stale_index_hit_is_rejected_before_any_override_write() {
+        let env = setup_env().await;
+        let writer = token(&env.state, Permission::LibraryWrite);
+        // The index still lists a track the catalog no longer holds:
+        // a rescan removed the row but no rebuild published yet.
+        let ghost_path = format!("{}/Band/Album/99 - Ghost.mp3", env.lib_path);
+        let ghost_entry = music_entry(&ghost_path, tagged("Ghost", "Rock", 2001, 99));
+        let scan_dirs = vec![MusicScanDir {
+            path: env.lib_path.clone(),
+            name: String::new(),
+            content_type: LibraryContentType::Music,
+            recursive: true,
+            name_pattern: String::new(),
+        }];
+        let ghost_id = track_id(&ghost_path).to_string();
+        let index = MusicIndex::build(&[ghost_entry], &scan_dirs, "");
+        assert!(index.track(&ghost_id).is_some(), "ghost track is in the stale index");
+        let generation = env.state.music_index.begin_rebuild();
+        assert!(env.state.music_index.publish(generation, index), "stale index publishes");
+
+        let (status, body) = call(
+            &env.state,
+            "PUT",
+            &format!("/api/v1/music/admin/tracks/{ghost_id}/metadata"),
+            Some(&writer),
+            json_body(&serde_json::json!({ "title": "Edited Ghost" })),
+            Some("application/json"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "stale single PUT answers 404: {body}");
+        let stored = override_store(&env.state).get(&ghost_path).await.expect("override load");
+        assert!(stored.is_none(), "stale single PUT must not write an override");
+
+        let (status, body) = call(
+            &env.state,
+            "POST",
+            "/api/v1/music/admin/tracks/metadata/bulk",
+            Some(&writer),
+            json_body(&serde_json::json!({ "ids": [ghost_id], "set": { "title": "Edited Ghost" }, "clear": [] })),
+            Some("application/json"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "stale bulk PUT answers 400: {body}");
+        assert_eq!(body["error"], "unknown_track_id");
+        let stored = override_store(&env.state).get(&ghost_path).await.expect("override load");
+        assert!(stored.is_none(), "stale bulk PUT must not write an override");
+    }
+
+    #[tokio::test]
+    async fn cover_upload_with_invalid_utf8_id_field_answers_bad_request_without_writing() {
+        let env = setup_env().await;
+        let writer = token(&env.state, Permission::LibraryWrite);
+        let jpeg = test_jpeg();
+        let (body, content_type) = multipart_body(&[
+            ("id", env.one.as_bytes(), None),
+            ("id", &[0xFF, 0xFE], None),
+            ("file", &jpeg, Some("c.jpg")),
+        ]);
+        let (status, body) =
+            call(&env.state, "PUT", "/api/v1/music/admin/tracks/cover", Some(&writer), body, Some(&content_type)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "invalid utf-8 id answers 400: {body}");
+        assert_eq!(body["error"], "invalid_id");
+        let stored = override_store(&env.state).get(&env.paths[&env.one]).await.expect("override load");
+        assert!(
+            stored.is_none_or(|override_| override_.cover_file.is_none()),
+            "no cover is written for a malformed selection"
+        );
     }
 }

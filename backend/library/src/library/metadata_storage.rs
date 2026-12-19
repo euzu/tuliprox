@@ -102,7 +102,9 @@ impl MetadataStorage {
         fs::create_dir_all(&self.storage_dir).await?;
         fs::create_dir_all(self.storage_dir.join(LIBRARY_PATH)).await?;
         fs::create_dir_all(self.storage_dir.join(THUMBNAILS_PATH)).await?;
-        fs::create_dir_all(self.deezer_dir()).await?;
+        // The deezer directory is optional artwork storage: the artwork
+        // job creates it when it runs, so a stray file there cannot
+        // abort every library scan.
         Ok(())
     }
 
@@ -390,7 +392,7 @@ impl MetadataStorage {
     /// Path of one admin-uploaded custom cover file. Only the file
     /// name component is used.
     pub fn override_cover_path(&self, file_name: &str) -> PathBuf {
-        crate::library::MusicOverrideStore::new(self.storage_dir.clone()).cover_path(file_name)
+        crate::library::music_override_cover_path(&self.storage_dir, file_name)
     }
 
     /// Path of one Deezer image file by stored file name. Only
@@ -1015,5 +1017,15 @@ mod tests {
         .unwrap();
         let err = storage.cleanup_orphaned().await.expect_err("an unreadable row propagates");
         assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
+    }
+
+    #[tokio::test]
+    async fn initialize_succeeds_when_the_deezer_path_is_a_regular_file() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        tokio::fs::write(temp_dir.path().join("deezer"), b"not a directory").await.unwrap();
+        let storage = MetadataStorage::new(temp_dir.path().to_path_buf());
+        storage.initialize().await.expect("general initialization must not require the deezer directory");
+        assert!(temp_dir.path().join(LIBRARY_PATH).is_dir());
+        assert!(temp_dir.path().join(THUMBNAILS_PATH).is_dir());
     }
 }

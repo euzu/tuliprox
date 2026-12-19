@@ -544,7 +544,9 @@ impl PlaylistService {
     pub async fn propose_epg(&self, request: &EpgProposalRequestDto) -> Result<EpgProposalsResponseDto, Error> {
         let res: Result<Option<EpgProposalsResponseDto>, Error> =
             request_post(&self.epg_proposals_path, &request, None, None).await;
-        res.map(|opt| opt.unwrap_or(EpgProposalsResponseDto { threshold: 0, proposals: Vec::new() }))
+        res.map(|opt| {
+            opt.unwrap_or(EpgProposalsResponseDto { threshold: 0, proposals: Vec::new(), guide_truncated: false })
+        })
     }
 
     pub async fn get_orphans(&self, input: Option<&str>) -> Result<Option<OverrideOrphansDto>, Error> {
@@ -620,11 +622,13 @@ fn build_manual_input_update_request(
         shared::model::InputUpdateAction::Provider(policy) => {
             build_input_playlist_update_request(target_ids, InputRefreshOverride { input_id: request.input_id, policy })
         }
-        shared::model::InputUpdateAction::Rescan => PlaylistUpdateRequestDto {
-            target_ids: Some(target_ids.to_vec()),
-            input_action: Some(request),
-            ..PlaylistUpdateRequestDto::default()
-        },
+        shared::model::InputUpdateAction::Rescan | shared::model::InputUpdateAction::Rebuild => {
+            PlaylistUpdateRequestDto {
+                target_ids: Some(target_ids.to_vec()),
+                input_action: Some(request),
+                ..PlaylistUpdateRequestDto::default()
+            }
+        }
     }
 }
 

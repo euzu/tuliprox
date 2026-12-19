@@ -72,7 +72,7 @@ impl Playout {
     ) -> Self {
         let collection = resolver.resolve();
         let mut items = Vec::new();
-        fill(&mut enumerator, &collection, anchor_utc_ms, anchor_utc_ms.saturating_add(horizon_ms), &mut items);
+        fill(&mut enumerator, &collection, anchor_utc_ms, anchor_utc_ms.saturating_add(horizon_ms), &mut items, None);
         let snapshot = enumerator.snapshot();
         Self {
             data: PlayoutData { anchor_utc_ms, horizon_ms, items, enumerator: snapshot },
@@ -157,6 +157,7 @@ impl Playout {
         cursor_ms: u64,
     ) -> bool {
         let before_len = self.data.items.len();
+        let tail_end_ms = self.horizon_end_ms();
         self.data.items.retain(|item| item.end_utc_ms() > prune_before_ms);
         let mut changed = self.data.items.len() != before_len;
 
@@ -171,17 +172,22 @@ impl Playout {
             let restart = self.data.items[index].start_utc_ms;
             self.data.items.truncate(index);
             let target = cursor_ms.saturating_add(self.data.horizon_ms);
-            fill(&mut self.enumerator, collection, restart, target, &mut self.data.items);
+            fill(&mut self.enumerator, collection, restart, target, &mut self.data.items, None);
             changed = true;
         }
 
         if self.needs_extension(cursor_ms) || self.horizon_end_ms().is_none_or(|end| end <= cursor_ms) {
-            let start = self.horizon_end_ms().unwrap_or(cursor_ms);
+            let start = self.horizon_end_ms().or(tail_end_ms).unwrap_or(cursor_ms);
             let base = start.max(cursor_ms);
             let target = base.saturating_add(self.data.horizon_ms);
             let len_before = self.data.items.len();
-            fill(&mut self.enumerator, collection, start, target, &mut self.data.items);
-            if self.data.items.len() != len_before {
+            // When the whole horizon expired before this call (an
+            // idle on-demand station nobody polled), the fill walks
+            // the elapsed slots without retaining them, keeping the
+            // slot covering the cursor with its true start.
+            let retain_after = (start < cursor_ms).then_some(cursor_ms);
+            let advanced = fill(&mut self.enumerator, collection, start, target, &mut self.data.items, retain_after);
+            if advanced || self.data.items.len() != len_before {
                 changed = true;
             }
         }
@@ -233,38 +239,48 @@ impl Playout {
 /// Zero-duration candidates are skipped. Playable candidates exist (checked
 /// up front), so a zero streak always ends within a cycle or soon after;
 /// the skip cap is only a generous safety stop, never a correctness bound.
+/// Slots ending at or before `retain_after_ms` advance the enumerator
+/// without being retained, so a long-elapsed span costs a walk, not an
+/// allocation per slot. Returns whether any slot was consumed.
 fn fill(
     enumerator: &mut AnyEnumerator,
     collection: &[crate::collection::PlayoutCandidate],
     start_ms: u64,
     target_ms: u64,
     items: &mut Vec<PlayoutItem>,
-) {
+    retain_after_ms: Option<u64>,
+) -> bool {
     if !collection.iter().any(|candidate| candidate.duration_ms > 0) {
-        return;
+        return false;
     }
     let max_zero_skips = collection.len().saturating_mul(64).saturating_add(1024);
     let collection_fp = collection_fingerprint(collection);
     let mut cursor = start_ms;
     let mut zero_skips = 0usize;
+    let mut advanced = false;
     while cursor < target_ms {
-        let Some(index) = enumerator.next_index_with_fingerprint(collection, collection_fp) else { return };
+        let Some(index) = enumerator.next_index_with_fingerprint(collection, collection_fp) else { return advanced };
         let candidate = &collection[index];
         if candidate.duration_ms == 0 {
             zero_skips += 1;
             if zero_skips > max_zero_skips {
-                return;
+                return advanced;
             }
             continue;
         }
         zero_skips = 0;
-        items.push(PlayoutItem {
-            candidate_id: candidate.id.clone(),
-            start_utc_ms: cursor,
-            duration_ms: candidate.duration_ms,
-        });
-        cursor = cursor.saturating_add(candidate.duration_ms);
+        advanced = true;
+        let end_ms = cursor.saturating_add(candidate.duration_ms);
+        if retain_after_ms.is_none_or(|after| end_ms > after) {
+            items.push(PlayoutItem {
+                candidate_id: candidate.id.clone(),
+                start_utc_ms: cursor,
+                duration_ms: candidate.duration_ms,
+            });
+        }
+        cursor = end_ms;
     }
+    advanced
 }
 
 #[cfg(test)]
@@ -426,6 +442,35 @@ mod tests {
         assert!(playout.ensure_horizon(&reduced, 0));
         assert_eq!(playout.horizon_end_ms(), Some(300));
         assert_eq!(ids(&playout), vec!["a", "b", "b"]);
+    }
+
+    #[test]
+    fn expired_horizon_advances_elapsed_slots_before_refilling() {
+        let mut playout = Playout::build_with_horizon(&tracks(), AnyEnumerator::chronological(), 0, 300);
+        assert_eq!(ids(&playout), vec!["a", "b", "c"]);
+        // The whole horizon expired: at 550 the continuous schedule
+        // stands in the second cycle's c at offset 50, not at a fresh
+        // a at offset 0.
+        playout.ensure_horizon(&tracks(), 550);
+        let (item, offset) = playout.item_at(550).unwrap();
+        assert_eq!((item.candidate_id.as_str(), offset), ("c", 50));
+        assert_eq!(item.start_utc_ms, 500);
+        assert_eq!(playout.horizon_end_ms(), Some(900));
+    }
+
+    #[test]
+    fn expired_horizon_fill_does_not_materialize_elapsed_slots() {
+        let mut playout = Playout::build_with_horizon(&tracks(), AnyEnumerator::chronological(), 0, 300);
+        // About a day of 100 ms slots elapsed with nobody polling.
+        // The fill walks them to keep the continuous clock, but only
+        // the covering slot and the horizon ahead may be retained.
+        playout.ensure_horizon(&tracks(), 10_000_050);
+        let (item, offset) = playout.item_at(10_000_050).unwrap();
+        assert_eq!((item.candidate_id.as_str(), offset), ("b", 50));
+        assert_eq!(item.start_utc_ms, 10_000_000);
+        assert_eq!(ids(&playout), vec!["b", "c", "a", "b"]);
+        assert_eq!(playout.horizon_end_ms(), Some(10_000_400));
+        assert!(playout.data.items.capacity() < 1024, "capacity {}", playout.data.items.capacity());
     }
 
     #[test]

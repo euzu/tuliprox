@@ -67,6 +67,15 @@ pub(super) async fn activate_session_before_stream_open_with_playback_id(
         granted_grace_mode,
         socket_bound,
     } = request;
+    // Ends a placeholder this activation created when the caller
+    // is cancelled before ownership passes on with the result.
+    // Each creation point below arms it synchronously with the
+    // returned identity, before its next await.
+    let mut cleanup_guard = tuliprox_session::PlaceholderCleanupGuard::new(
+        Arc::clone(&app_state.active_users),
+        &user.username,
+        session_token,
+    );
     // Classify based on current session state, not the pre-computed value.
     // If caller passes FollowUp, verify the session is still counted under the guard.
     // A stale FollowUp would bypass admission — reclassify to catch this.
@@ -96,6 +105,10 @@ pub(super) async fn activate_session_before_stream_open_with_playback_id(
         });
         (classified, Some(existing_session))
     };
+    // Only a placeholder this activation observed as missing is
+    // safe to end on cancel: an identity an ensure returns for a
+    // session that already stood belongs to its owner.
+    let created_placeholder_armed = matches!(loaded_session, Some(None));
     let limits_enabled = app_state.app_config.config.load().user_access_control
         && (user.max_connections > 0 || user.soft_connections > 0);
     // Prepare: session setup without admission cost. The caller handles the actual activation.
@@ -125,6 +138,9 @@ pub(super) async fn activate_session_before_stream_open_with_playback_id(
                 .active_users
                 .ensure_user_session_placeholder_with_identity(placeholder_params, playback_id, true)
                 .await;
+            if created_placeholder_armed {
+                cleanup_guard.arm(identity);
+            }
             placeholder_identity = Some(identity);
         }
         // Materialize grace lifecycle under the guard so the session state is consistent.
@@ -196,6 +212,7 @@ pub(super) async fn activate_session_before_stream_open_with_playback_id(
                 }
             }
         };
+        cleanup_guard.disarm();
         return PlaybackActivationResult {
             admission: crate::api::model::ConnectionAdmission::from_permission(
                 connection_permission,
@@ -288,10 +305,18 @@ pub(super) async fn activate_session_before_stream_open_with_playback_id(
             Some((version, identity)) => (Some(version), Some(identity)),
             None => (None, None),
         };
+        if created_placeholder_armed {
+            if let Some(identity) = identity {
+                cleanup_guard.arm(identity);
+            }
+        }
         (result, version, identity)
     } else {
         let (version, identity) =
             app_state.active_users.ensure_user_session_placeholder_with_identity(placeholder_params, None, true).await;
+        if created_placeholder_armed {
+            cleanup_guard.arm(identity);
+        }
         let (result, _) = resolve_admission_with_strategies_with_placeholder(
             &app_state.admission_ctx(),
             admission_request,
@@ -320,6 +345,7 @@ pub(super) async fn activate_session_before_stream_open_with_playback_id(
         }
     }
 
+    cleanup_guard.disarm();
     PlaybackActivationResult {
         admission,
         grace_mode,

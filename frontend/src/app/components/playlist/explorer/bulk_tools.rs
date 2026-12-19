@@ -15,8 +15,9 @@ use crate::{
 };
 use shared::model::{
     rewrite_value, BulkOpError, EpgProposalDto, EpgProposalRequestDto, EpgProposalsResponseDto, ImdbRatingSource,
-    ItemOverridePatch, ItemPatchDto, NameRewriteSpecDto, OverrideEntryDto, OverrideFieldOp, OverrideFileDto,
-    OverrideItemKind, OverrideProvenanceDto, OverrideSaveRequest, OverrideScopeDto, Permission, UiPlaylistItem,
+    ItemOverride, ItemOverridePatch, ItemPatchDto, NameRewriteSpecDto, OverrideEntryDto, OverrideFieldOp,
+    OverrideFileDto, OverrideItemKind, OverrideProvenanceDto, OverrideSaveRequest, OverrideScopeDto, Permission,
+    UiPlaylistItem,
 };
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
@@ -92,33 +93,79 @@ pub struct RewriteApplyItem {
     pub patch: ItemOverridePatch,
 }
 
+/// The value a rewrite starts from for one field: the same
+/// scope-effective layers the server verification resolves
+/// (target scope: target layer, processed fields, input layer,
+/// provider; input scope: input layer, provider), falling back
+/// to the displayed catalog value without provenance.
+pub fn rewrite_scope_base(
+    item: &UiPlaylistItem,
+    scope: OverrideScopeDto,
+    provenance: Option<&OverrideProvenanceDto>,
+    field: &str,
+) -> String {
+    let displayed = if field == "title" { item.title.to_string() } else { item.name.to_string() };
+    let Some(provenance) = provenance else { return displayed };
+    let layer_value = |layer: &Option<BTreeMap<String, serde_json::Value>>| {
+        layer.as_ref().and_then(|map| map.get(field)).and_then(serde_json::Value::as_str).map(str::to_string)
+    };
+    let dto_value = |fields: &shared::model::ItemFieldsDto| {
+        if field == "title" {
+            fields.title.clone()
+        } else {
+            fields.name.clone()
+        }
+    };
+    let resolved = match scope {
+        OverrideScopeDto::Target => layer_value(&provenance.target_override)
+            .or_else(|| provenance.processed.as_ref().map(dto_value))
+            .or_else(|| layer_value(&provenance.input_override))
+            .or_else(|| provenance.provider.as_ref().map(dto_value)),
+        OverrideScopeDto::Input => {
+            layer_value(&provenance.input_override).or_else(|| provenance.provider.as_ref().map(dto_value))
+        }
+    };
+    resolved.unwrap_or(displayed)
+}
+
 /// Rewrites the selection preview-side: live items rewrite `name`, VOD and series rewrite
 /// `title` and `name` (the fields the single-item editor edits). Items whose result is empty
-/// land in the skipped list by display title and get no patch.
-pub fn build_rewrite_patches(
+/// land in the skipped list by display title and get no patch. Every rewrite starts from
+/// the scope-effective base of the aligned provenance entry
+/// (see [`rewrite_scope_base`]), so the preview shows the value
+/// server verification expects for the selected scope.
+pub fn build_rewrite_patches_scoped(
     items: &[Rc<UiPlaylistItem>],
     spec: &NameRewriteSpecDto,
+    scope: OverrideScopeDto,
+    provenances: &[Option<OverrideProvenanceDto>],
 ) -> Result<(Vec<RewriteApplyItem>, Vec<String>), BulkOpError> {
     let compiled = spec.compile_regex()?;
     let mut applied = Vec::new();
     let mut skipped = Vec::new();
     for (index, item) in items.iter().enumerate() {
         let display = if item.title.is_empty() { item.name.to_string() } else { item.title.to_string() };
+        let provenance = provenances.get(index).and_then(|entry| entry.as_ref());
         let kind = OverrideItemKind::from(item.item_type);
         let mut patch = ItemOverridePatch::default();
         let mut ok = true;
         match kind {
-            OverrideItemKind::Live => match rewrite_value(&item.name, spec, compiled.as_ref()) {
-                Ok(value) => patch.name = Some(OverrideFieldOp::Set(value)),
-                Err(_) => ok = false,
-            },
+            OverrideItemKind::Live => {
+                let base = rewrite_scope_base(item, scope, provenance, "name");
+                match rewrite_value(&base, spec, compiled.as_ref()) {
+                    Ok(value) => patch.name = Some(OverrideFieldOp::Set(value)),
+                    Err(_) => ok = false,
+                }
+            }
             OverrideItemKind::Vod | OverrideItemKind::Series => {
-                match rewrite_value(&item.title, spec, compiled.as_ref()) {
+                let title_base = rewrite_scope_base(item, scope, provenance, "title");
+                match rewrite_value(&title_base, spec, compiled.as_ref()) {
                     Ok(value) => patch.title = Some(OverrideFieldOp::Set(value)),
                     Err(_) => ok = false,
                 }
                 if ok {
-                    match rewrite_value(&item.name, spec, compiled.as_ref()) {
+                    let name_base = rewrite_scope_base(item, scope, provenance, "name");
+                    match rewrite_value(&name_base, spec, compiled.as_ref()) {
                         Ok(value) => patch.name = Some(OverrideFieldOp::Set(value)),
                         Err(_) => ok = false,
                     }
@@ -132,6 +179,23 @@ pub fn build_rewrite_patches(
         }
     }
     Ok((applied, skipped))
+}
+
+/// Realigns provenances fetched for `full_items` to a subset
+/// (a retry keeps only the failed items) by override identity.
+/// A subset item without a fetched provenance maps to none and
+/// falls back to its displayed value.
+pub fn align_provenances(
+    full_items: &[Rc<UiPlaylistItem>],
+    full_provenances: &[Option<OverrideProvenanceDto>],
+    subset: &[Rc<UiPlaylistItem>],
+) -> Vec<Option<OverrideProvenanceDto>> {
+    let by_key: HashMap<(String, OverrideItemKind, String), Option<OverrideProvenanceDto>> = full_items
+        .iter()
+        .zip(full_provenances.iter())
+        .map(|(item, provenance)| (item_override_key(item), provenance.clone()))
+        .collect();
+    subset.iter().map(|item| by_key.get(&item_override_key(item)).cloned().flatten()).collect()
 }
 
 /// The full override identity of one catalog item: its parent
@@ -314,6 +378,7 @@ pub fn previous_patch_from_entry(
 pub struct SavePatchSetsOutcome {
     pub succeeded_inputs: HashSet<String>,
     pub target_saved: bool,
+    pub saved_revisions: HashMap<String, String>,
     pub errors: Vec<String>,
 }
 
@@ -361,12 +426,31 @@ impl SavePatchSetsOutcome {
     }
 }
 
+/// Pre-save undo payload: restore patches paired with the post-save file revisions
+/// that must still match when Undo runs.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct UndoCapturePayload {
+    pub patches: Vec<ItemPatchDto>,
+    pub revisions: HashMap<String, String>,
+}
+
+/// Generation-fenced undo emission from a bulk save tool or the bulk edit panel.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BulkUndoEmission {
+    pub generation: CatalogGeneration,
+    pub scope: OverrideScopeDto,
+    pub target_name: Option<String>,
+    /// `Some(payload)` installs a new undo snapshot; `None` clears any stale snapshot
+    /// after a save succeeded without a valid pre-save capture.
+    pub payload: Option<UndoCapturePayload>,
+}
+
 pub fn reconcile_bulk_apply_outcome(
     scope: OverrideScopeDto,
     patches: &[ItemPatchDto],
     captured_undo: Option<Vec<ItemPatchDto>>,
     outcome: &SavePatchSetsOutcome,
-) -> (Vec<ItemPatchDto>, Option<Option<Vec<ItemPatchDto>>>, Option<String>) {
+) -> (Vec<ItemPatchDto>, Option<Option<UndoCapturePayload>>, Option<String>) {
     let any_saved = outcome.any_saved();
     let saved = outcome.filter_patches(scope, patches);
     let undo_emission = match undo_after_save(captured_undo, any_saved) {
@@ -375,10 +459,11 @@ pub fn reconcile_bulk_apply_outcome(
             if filtered.is_empty() {
                 None
             } else {
-                Some(Some(filtered))
+                Some(Some(UndoCapturePayload { patches: filtered, revisions: outcome.saved_revisions.clone() }))
             }
         }
-        other => other,
+        Some(None) => Some(None),
+        None => None,
     };
     (saved, undo_emission, outcome.first_error().map(str::to_string))
 }
@@ -498,7 +583,11 @@ pub struct CapturedUndo {
 #[derive(Debug, Clone, Default)]
 pub struct ApplyBulkResult {
     pub patched: Vec<UiPlaylistItem>,
+    pub saved_patches: Vec<ItemPatchDto>,
+    pub remaining_patches: Vec<ItemPatchDto>,
+    pub undo_emission: Option<Option<UndoCapturePayload>>,
     pub error: Option<String>,
+    pub warning: Option<String>,
 }
 
 /// Outcome of running an undo snapshot.
@@ -509,12 +598,24 @@ pub struct ApplyUndoOutcome {
     pub error: Option<String>,
 }
 
-/// One undo level: the patches that restore the state before the last bulk operation.
-#[derive(Debug, Clone)]
+/// One undo level: the patches that restore the state before the last bulk operation,
+/// bound to the post-save file revisions so Undo rejects intervening edits.
+#[derive(Debug, Clone, PartialEq)]
 pub struct UndoSnapshot {
+    pub id: u64,
     pub scope: OverrideScopeDto,
     pub target_name: Option<String>,
     pub patches: Vec<ItemPatchDto>,
+    pub revisions: HashMap<String, String>,
+}
+
+/// Returns the error description when an override file DTO carries a parse or schema error.
+pub(crate) fn override_file_dto_error(file: &OverrideFileDto) -> Option<String> {
+    if let Some(ref parse_err) = file.parse_error {
+        Some(parse_err.clone())
+    } else {
+        file.schema_error.map(|version| format!("Unsupported override schema version: {version}"))
+    }
 }
 
 /// The stored fields of the wanted entries of one override file, keyed like the undo lookup.
@@ -572,6 +673,9 @@ pub async fn capture_undo_state(
     for (key_name, file_scope, file_name) in files {
         match services.playlist.get_overrides(file_scope, &file_name).await {
             Ok(Some(file)) => {
+                if let Some(err) = override_file_dto_error(&file) {
+                    return Err(err);
+                }
                 revisions.insert(file_name.clone(), file.revision);
                 collect_wanted_entries(&file.entries, &key_name, &wanted, &mut entries);
                 entries_by_file.insert((file_scope, file_name), file.entries);
@@ -614,24 +718,69 @@ pub async fn save_patch_sets(
     rewrite: Option<NameRewriteSpecDto>,
     known_revisions: &HashMap<String, String>,
 ) -> SavePatchSetsOutcome {
+    save_patch_sets_with(
+        scope,
+        target_name,
+        patches,
+        rewrite,
+        known_revisions,
+        false,
+        |file_scope, file_name| async move {
+            services.playlist.get_overrides(file_scope, &file_name).await.map_err(|err| err.to_string())
+        },
+        |request| async move { save_one(services, &request).await },
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn save_patch_sets_with<FOv, FutOv, FSave, FutSave>(
+    scope: OverrideScopeDto,
+    target_name: Option<&str>,
+    patches: Vec<ItemPatchDto>,
+    rewrite: Option<NameRewriteSpecDto>,
+    known_revisions: &HashMap<String, String>,
+    require_known_revision: bool,
+    fetch_overrides: FOv,
+    save_request: FSave,
+) -> SavePatchSetsOutcome
+where
+    FOv: Fn(OverrideScopeDto, String) -> FutOv,
+    FutOv: Future<Output = Result<Option<OverrideFileDto>, String>>,
+    FSave: Fn(OverrideSaveRequest) -> FutSave,
+    FutSave: Future<Output = Result<String, String>>,
+{
     let mut outcome = SavePatchSetsOutcome::default();
     match scope {
         OverrideScopeDto::Target => {
             let name = target_name.unwrap_or_default().to_string();
             let revision = if let Some(rev) = resolve_save_revision(known_revisions, &name) {
                 rev.to_string()
+            } else if require_known_revision {
+                outcome.errors.push("MESSAGES.PLAYLIST_EXPLORER.STALE_REVISION".to_string());
+                return outcome;
             } else {
-                match services.playlist.get_overrides(OverrideScopeDto::Target, &name).await {
-                    Ok(file) => file.map_or_else(String::new, |f| f.revision),
+                match fetch_overrides(OverrideScopeDto::Target, name.clone()).await {
+                    Ok(Some(file)) => {
+                        if let Some(err) = override_file_dto_error(&file) {
+                            outcome.errors.push(err);
+                            return outcome;
+                        }
+                        file.revision
+                    }
+                    Ok(None) => String::new(),
                     Err(err) => {
-                        outcome.errors.push(err.to_string());
+                        outcome.errors.push(err);
                         return outcome;
                     }
                 }
             };
-            let request = OverrideSaveRequest { scope, name, base_revision: revision, patches, rewrite };
-            match save_one(services, &request).await {
-                Ok(()) => outcome.target_saved = true,
+            let request = OverrideSaveRequest { scope, name: name.clone(), base_revision: revision, patches, rewrite };
+            match save_request(request).await {
+                Ok(committed_rev) => {
+                    outcome.target_saved = true;
+                    outcome.saved_revisions.insert(name, committed_rev);
+                }
                 Err(err) => outcome.errors.push(err),
             }
         }
@@ -643,11 +792,21 @@ pub async fn save_patch_sets(
             for (input_name, group) in grouped {
                 let revision = if let Some(rev) = resolve_save_revision(known_revisions, &input_name) {
                     rev.to_string()
+                } else if require_known_revision {
+                    outcome.errors.push("MESSAGES.PLAYLIST_EXPLORER.STALE_REVISION".to_string());
+                    continue;
                 } else {
-                    match services.playlist.get_overrides(OverrideScopeDto::Input, &input_name).await {
-                        Ok(file) => file.map_or_else(String::new, |f| f.revision),
+                    match fetch_overrides(OverrideScopeDto::Input, input_name.clone()).await {
+                        Ok(Some(file)) => {
+                            if let Some(err) = override_file_dto_error(&file) {
+                                outcome.errors.push(err);
+                                continue;
+                            }
+                            file.revision
+                        }
+                        Ok(None) => String::new(),
                         Err(err) => {
-                            outcome.errors.push(err.to_string());
+                            outcome.errors.push(err);
                             continue;
                         }
                     }
@@ -659,9 +818,10 @@ pub async fn save_patch_sets(
                     patches: group,
                     rewrite: rewrite.clone(),
                 };
-                match save_one(services, &request).await {
-                    Ok(()) => {
-                        outcome.succeeded_inputs.insert(input_name);
+                match save_request(request).await {
+                    Ok(committed_rev) => {
+                        outcome.succeeded_inputs.insert(input_name.clone());
+                        outcome.saved_revisions.insert(input_name, committed_rev);
                     }
                     Err(err) => outcome.errors.push(err),
                 }
@@ -672,13 +832,19 @@ pub async fn save_patch_sets(
 }
 
 /// The translation key for one bulk save failure, or `None` when
-/// the message is display text already. Only key-shaped strings
-/// (uppercase segments joined by dots) go through the translator;
-/// raw server text never does.
+/// the message is display text already. Recognizes uppercase
+/// key-shaped strings and `error.*` field validation keys; raw
+/// server text never goes through the translator.
 fn bulk_error_translation_key(message: &str) -> Option<String> {
     match message {
         "conflict" => Some("MESSAGES.PLAYLIST_EXPLORER.STALE_REVISION".to_string()),
         "validation" => Some("LABEL.VALIDATION".to_string()),
+        _ if message.strip_prefix("error.").is_some_and(|rest| {
+            !rest.is_empty() && rest.chars().all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '_')
+        }) =>
+        {
+            Some(message.to_string())
+        }
         _ if !message.is_empty()
             && message.contains('.')
             && message.chars().all(|ch| ch.is_ascii_uppercase() || ch.is_ascii_digit() || ch == '_' || ch == '.') =>
@@ -689,9 +855,13 @@ fn bulk_error_translation_key(message: &str) -> Option<String> {
     }
 }
 
-async fn save_one(services: &Services, request: &OverrideSaveRequest) -> Result<(), String> {
+pub(crate) fn translate_bulk_error(translate: &crate::i18n::YewI18n, message: &str) -> String {
+    bulk_error_translation_key(message).map_or_else(|| message.to_string(), |key| translate.t(&key))
+}
+
+async fn save_one(services: &Services, request: &OverrideSaveRequest) -> Result<String, String> {
     match services.playlist.save_overrides(request).await {
-        crate::services::OverrideSaveResult::Ok(_) => Ok(()),
+        crate::services::OverrideSaveResult::Ok(rev) => Ok(rev.revision),
         crate::services::OverrideSaveResult::Conflict(conflict) => {
             Err(conflict.error.unwrap_or_else(|| "MESSAGES.PLAYLIST_EXPLORER.STALE_REVISION".to_string()))
         }
@@ -731,6 +901,13 @@ pub(crate) async fn patch_items_with_provenance(
     .await
 }
 
+#[derive(Clone)]
+enum LayerRead {
+    Verified(OverrideEntryFieldMap),
+    FetchFailed,
+    FileInvalid,
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn patch_items_with_provenance_using<FOv, FutOv, FIt, FutIt>(
     items_and_patches: Vec<(&Rc<UiPlaylistItem>, &ItemOverridePatch)>,
@@ -761,27 +938,32 @@ where
         return (patched, None);
     }
 
-    let mut errors: Vec<String> = Vec::new();
+    let mut refresh_failed = false;
 
     // Input scope inside a target view needs the target override layer once, not per item.
-    let target_entries = if scope == OverrideScopeDto::Input && target_id.is_some() {
-        if let Some(name) = target_name {
-            if let Some(entries) =
-                cached_entries.and_then(|cache| cache.get(&(OverrideScopeDto::Target, name.to_string())))
-            {
-                Some(entry_fields_map(entries, name))
-            } else {
-                match fetch_overrides(OverrideScopeDto::Target, name.to_string()).await {
-                    Ok(Some(file)) => Some(entry_fields_map(&file.entries, name)),
-                    Ok(None) => Some(HashMap::new()),
-                    Err(err) => {
-                        errors.push(err);
-                        None
+    // Distinguish a verified absent layer (Ok(None)) from an unreadable layer (Err/parse/schema).
+    let target_layer = if scope == OverrideScopeDto::Input && target_id.is_some() {
+        match target_name.filter(|name| !name.is_empty()) {
+            Some(name) => {
+                if let Some(entries) =
+                    cached_entries.and_then(|cache| cache.get(&(OverrideScopeDto::Target, name.to_string())))
+                {
+                    Some(LayerRead::Verified(entry_fields_map(entries, name)))
+                } else {
+                    match fetch_overrides(OverrideScopeDto::Target, name.to_string()).await {
+                        Ok(Some(file)) => {
+                            if override_file_dto_error(&file).is_some() {
+                                Some(LayerRead::FileInvalid)
+                            } else {
+                                Some(LayerRead::Verified(entry_fields_map(&file.entries, name)))
+                            }
+                        }
+                        Ok(None) => Some(LayerRead::Verified(HashMap::new())),
+                        Err(_) => Some(LayerRead::FetchFailed),
                     }
                 }
             }
-        } else {
-            None
+            None => Some(LayerRead::FetchFailed),
         }
     } else {
         None
@@ -789,8 +971,7 @@ where
 
     // Target scope with Reset fields needs each parent input override layer once, not per item.
     let any_reset = items_and_patches.iter().any(|(_, patch)| patch_needs_reset_provenance(patch));
-    let mut input_entries: OverrideEntryFieldMap = OverrideEntryFieldMap::new();
-    let mut input_layer_failed = false;
+    let mut input_layers: HashMap<String, LayerRead> = HashMap::new();
     if scope == OverrideScopeDto::Target && any_reset {
         let mut unique_inputs: Vec<String> = Vec::new();
         let mut seen = HashSet::new();
@@ -804,7 +985,7 @@ where
             if let Some(entries) =
                 cached_entries.and_then(|cache| cache.get(&(OverrideScopeDto::Input, input_name.clone())))
             {
-                input_entries.extend(entry_fields_map(entries, &input_name));
+                input_layers.insert(input_name.clone(), LayerRead::Verified(entry_fields_map(entries, &input_name)));
             } else {
                 to_fetch.push(input_name);
             }
@@ -815,33 +996,74 @@ where
         )
         .await;
         for (input_name, res) in to_fetch.into_iter().zip(fetched) {
-            match res {
-                Ok(Some(file)) => input_entries.extend(entry_fields_map(&file.entries, &input_name)),
-                Ok(None) => {}
-                Err(err) => {
-                    input_layer_failed = true;
-                    errors.push(err);
+            let layer = match res {
+                Ok(Some(file)) => {
+                    if override_file_dto_error(&file).is_some() {
+                        LayerRead::FileInvalid
+                    } else {
+                        LayerRead::Verified(entry_fields_map(&file.entries, &input_name))
+                    }
+                }
+                Ok(None) => LayerRead::Verified(HashMap::new()),
+                Err(_) => LayerRead::FetchFailed,
+            };
+            input_layers.insert(input_name, layer);
+        }
+    }
+
+    let mut file_provenances: Vec<Option<OverrideProvenanceDto>> = vec![None; items_and_patches.len()];
+    let mut preserve_unchanged: Vec<bool> = vec![false; items_and_patches.len()];
+    let mut provider_indices: Vec<usize> = Vec::new();
+    let mut layer_fallback_indices: HashSet<usize> = HashSet::new();
+
+    for (idx, (item, patch)) in items_and_patches.iter().enumerate() {
+        if !patch_touches_visible_item_fields(patch) {
+            continue;
+        }
+        match scope {
+            OverrideScopeDto::Input => match &target_layer {
+                Some(LayerRead::FileInvalid) => {
+                    preserve_unchanged[idx] = true;
+                    refresh_failed = true;
+                }
+                Some(LayerRead::FetchFailed) => {
+                    layer_fallback_indices.insert(idx);
+                    provider_indices.push(idx);
+                }
+                Some(LayerRead::Verified(target_map)) => {
+                    file_provenances[idx] = provenance_from_override_files(scope, Some(target_map), None, item);
+                    if item_needs_provider_provenance(patch, scope, target_id, file_provenances[idx].as_ref()) {
+                        provider_indices.push(idx);
+                    }
+                }
+                None => {
+                    if item_needs_provider_provenance(patch, scope, target_id, None) {
+                        provider_indices.push(idx);
+                    }
+                }
+            },
+            OverrideScopeDto::Target => {
+                if patch_needs_reset_provenance(patch) {
+                    match input_layers.get(item.input_name.as_ref()) {
+                        Some(LayerRead::FileInvalid) => {
+                            preserve_unchanged[idx] = true;
+                            refresh_failed = true;
+                        }
+                        Some(LayerRead::FetchFailed) | None => {
+                            layer_fallback_indices.insert(idx);
+                            provider_indices.push(idx);
+                        }
+                        Some(LayerRead::Verified(input_map)) => {
+                            file_provenances[idx] = provenance_from_override_files(scope, None, Some(input_map), item);
+                            if item_needs_provider_provenance(patch, scope, target_id, file_provenances[idx].as_ref()) {
+                                provider_indices.push(idx);
+                            }
+                        }
+                    }
                 }
             }
         }
     }
-
-    let input_entries_opt =
-        if scope == OverrideScopeDto::Target && any_reset && !input_layer_failed { Some(&input_entries) } else { None };
-    let mut file_provenances: Vec<Option<OverrideProvenanceDto>> = items_and_patches
-        .iter()
-        .map(|(item, _)| provenance_from_override_files(scope, target_entries.as_ref(), input_entries_opt, item))
-        .collect();
-
-    // Only items whose Reset fields still require the server provider record query get_override_item.
-    let provider_indices: Vec<usize> = items_and_patches
-        .iter()
-        .enumerate()
-        .filter(|(idx, (_, patch))| {
-            item_needs_provider_provenance(patch, scope, target_id, file_provenances[*idx].as_ref())
-        })
-        .map(|(idx, _)| idx)
-        .collect();
 
     if !provider_indices.is_empty() {
         let fetched = crate::utils::join_bounded(
@@ -858,10 +1080,13 @@ where
         )
         .await;
         for (idx, res) in provider_indices.into_iter().zip(fetched) {
-            match res {
-                Ok(Some(prov)) => file_provenances[idx] = Some(prov),
-                Ok(None) => {}
-                Err(err) => errors.push(err),
+            if let Ok(Some(prov)) = res {
+                file_provenances[idx] = Some(prov);
+            } else {
+                refresh_failed = true;
+                if layer_fallback_indices.contains(&idx) {
+                    preserve_unchanged[idx] = true;
+                }
             }
         }
     }
@@ -869,10 +1094,18 @@ where
     let patched = items_and_patches
         .into_iter()
         .zip(file_provenances)
-        .map(|((item, patch), prov)| patch_playlist_item_bulk(item, patch, scope, prov.as_ref(), rating_source))
+        .zip(preserve_unchanged)
+        .map(|(((item, patch), prov), unchanged)| {
+            if unchanged {
+                (**item).clone()
+            } else {
+                patch_playlist_item_bulk(item, patch, scope, prov.as_ref(), rating_source)
+            }
+        })
         .collect();
 
-    (patched, errors.into_iter().next())
+    let warning = refresh_failed.then(|| "MESSAGES.PLAYLIST_EXPLORER.SAVED_REFRESH_FAILED".to_string());
+    (patched, warning)
 }
 
 /// Patches catalog items locally from their own saved patch each.
@@ -903,6 +1136,138 @@ enum BulkTool {
     Show,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum RetryParamSnapshot {
+    Number { start: String, step: String, skip: bool },
+    Other,
+}
+
+#[derive(Debug, Clone, PartialEq, Default)]
+struct BulkToolRetryState {
+    tool: Option<BulkTool>,
+    completed_keys: HashSet<(String, OverrideItemKind, String)>,
+    failed_patches: Vec<ItemPatchDto>,
+    /// `None` before any item saved; `Some(None)` if a prior save lacked valid undo capture;
+    /// `Some(Some(payload))` retains the original undo patches and committed revisions for
+    /// items already saved.
+    retained_undo: Option<Option<UndoCapturePayload>>,
+    params: Option<RetryParamSnapshot>,
+}
+
+impl BulkToolRetryState {
+    fn is_active_for(&self, tool: BulkTool) -> bool { self.tool == Some(tool) && !self.completed_keys.is_empty() }
+
+    fn remaining_items(&self, tool: BulkTool, items: &[Rc<UiPlaylistItem>]) -> Vec<Rc<UiPlaylistItem>> {
+        if self.is_active_for(tool) {
+            items.iter().filter(|item| !self.completed_keys.contains(&item_override_key(item))).cloned().collect()
+        } else {
+            items.to_vec()
+        }
+    }
+
+    fn record_attempt(
+        &mut self,
+        tool: BulkTool,
+        saved_patches: &[ItemPatchDto],
+        remaining_patches: Vec<ItemPatchDto>,
+        merged_undo: Option<Option<UndoCapturePayload>>,
+        params: RetryParamSnapshot,
+    ) {
+        self.tool = Some(tool);
+        for patch in saved_patches {
+            self.completed_keys.insert((patch.input.clone().unwrap_or_default(), patch.kind, patch.id.clone()));
+        }
+        self.failed_patches = remaining_patches;
+        if let Some(undo) = merged_undo {
+            self.retained_undo = Some(undo);
+        }
+        self.params = Some(params);
+    }
+}
+
+fn merge_undo_payloads(
+    retained: Option<Option<UndoCapturePayload>>,
+    current: Option<Option<UndoCapturePayload>>,
+) -> Option<Option<UndoCapturePayload>> {
+    match (retained, current) {
+        (None, cur) => cur,
+        (Some(prev), None) => Some(prev),
+        (Some(None), Some(_)) | (Some(_), Some(None)) => Some(None),
+        (Some(Some(mut prev)), Some(Some(cur))) => {
+            prev.patches.extend(cur.patches);
+            prev.revisions.extend(cur.revisions);
+            Some(Some(prev))
+        }
+    }
+}
+
+fn validate_override_patch(patch: &ItemOverridePatch, kind: OverrideItemKind, id: &str) -> Result<(), String> {
+    let mut probe = ItemOverride::default();
+    probe.apply_patch(patch);
+    let errors = probe.validate(kind);
+    if let Some(first) = errors.first() {
+        let _ = id;
+        return Err(first.message_key.clone());
+    }
+    Ok(())
+}
+
+/// Revalidates failed retry patches against the current catalog items and tool spec before
+/// dispatching another save. Only items present in `current_items` that pass rewrite/override
+/// validation are returned.
+fn revalidate_retry_patches(
+    patches: &[ItemPatchDto],
+    current_items: &[Rc<UiPlaylistItem>],
+    rewrite: Option<&NameRewriteSpecDto>,
+    scope: OverrideScopeDto,
+    provenances: &[Option<OverrideProvenanceDto>],
+) -> Result<(Vec<ItemPatchDto>, Vec<Rc<UiPlaylistItem>>), String> {
+    let mut matched_items = Vec::new();
+    let mut matched_patches = Vec::new();
+    for patch in patches {
+        if let Some(item) = current_items.iter().find(|item| patch_matches_item(patch, item)) {
+            matched_items.push(Rc::clone(item));
+            matched_patches.push(patch.clone());
+        }
+    }
+    if matched_items.is_empty() {
+        return Err("LABEL.VALIDATION".to_string());
+    }
+
+    let final_patches = if let Some(spec) = rewrite {
+        let matched_provenances = align_provenances(current_items, provenances, &matched_items);
+        let (applied, skipped) = build_rewrite_patches_scoped(&matched_items, spec, scope, &matched_provenances)
+            .map_err(|e| e.message_key.to_string())?;
+        if applied.is_empty() || !skipped.is_empty() {
+            return Err("error.bulk_empty_result".to_string());
+        }
+        applied.into_iter().map(|entry| make_patch_dto(&matched_items[entry.index], entry.patch)).collect()
+    } else {
+        matched_patches
+    };
+
+    for patch in &final_patches {
+        validate_override_patch(&patch.patch, patch.kind, &patch.id)?;
+    }
+
+    Ok((final_patches, matched_items))
+}
+
+fn epg_apply_disabled(
+    epg_response: Option<&EpgProposalsResponseDto>,
+    live_items: &[Rc<UiPlaylistItem>],
+    epg_accepted: &[bool],
+    is_saving: bool,
+) -> bool {
+    if is_saving {
+        return true;
+    }
+    let Some(response) = epg_response else {
+        return true;
+    };
+    build_epg_patches(live_items, &response.proposals, epg_accepted).is_empty()
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn apply_and_patch(
     services: &Services,
@@ -913,12 +1278,12 @@ async fn apply_and_patch(
     items: &[Rc<UiPlaylistItem>],
     target_id: Option<u16>,
     rating_source: ImdbRatingSource,
-    on_capture_undo: Option<Callback<Option<Vec<ItemPatchDto>>>>,
+    capture_undo: bool,
 ) -> ApplyBulkResult {
     // The undo snapshot reads the pre-save state, but it only
     // becomes visible once at least one save succeeded; a failed capture
     // clears the previous snapshot instead of letting it revert this save.
-    let captured = if on_capture_undo.is_some() {
+    let captured = if capture_undo {
         capture_undo_state(services, scope, target_name.as_deref(), &patches).await.ok()
     } else {
         None
@@ -931,12 +1296,8 @@ async fn apply_and_patch(
         save_patch_sets(services, scope, target_name.as_deref(), patches.clone(), rewrite, &known_revisions).await;
     let (saved_patches, undo_emission, save_error) =
         reconcile_bulk_apply_outcome(scope, &patches, captured_patches, &save_outcome);
+    let remaining_patches = save_outcome.remaining_patches(scope, &patches);
 
-    if let Some(callback) = &on_capture_undo {
-        if let Some(emission) = undo_emission {
-            callback.emit(emission);
-        }
-    }
     let (patched, prov_warning) = patch_items_with_own_patches(
         services,
         items,
@@ -948,7 +1309,14 @@ async fn apply_and_patch(
         rating_source,
     )
     .await;
-    ApplyBulkResult { patched, error: save_error.or(prov_warning) }
+    ApplyBulkResult {
+        patched,
+        saved_patches,
+        remaining_patches,
+        undo_emission,
+        error: save_error,
+        warning: prov_warning,
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -998,7 +1366,7 @@ pub struct BulkToolsProps {
     #[prop_or_default]
     pub all_items: Option<Id<Vec<Rc<UiPlaylistItem>>>>,
     #[prop_or_default]
-    pub on_capture_undo: Option<Callback<Option<Vec<ItemPatchDto>>>>,
+    pub on_capture_undo: Option<Callback<BulkUndoEmission>>,
     pub on_saved: Callback<(CatalogGeneration, Vec<UiPlaylistItem>)>,
 }
 
@@ -1014,6 +1382,7 @@ pub fn BulkTools(props: &BulkToolsProps) -> Html {
     let tool = use_state(|| None::<BulkTool>);
     let is_saving = use_state(|| false);
     let error_message = use_state(|| None::<String>);
+    let pending_retry = use_state(BulkToolRetryState::default);
     let number_start = use_state(|| "1".to_string());
     let number_step = use_state(|| "1".to_string());
     let number_skip = use_state(|| false);
@@ -1028,76 +1397,161 @@ pub fn BulkTools(props: &BulkToolsProps) -> Html {
     // Generation of the current EPG fetch: a late answer of an
     // older fetch must not overwrite the current proposals.
     let epg_generation = use_mut_ref(|| 0u64);
+    // Scope-effective bases of the rewrite preview: provenance
+    // per selected item, fetched when the dialog opens.
+    let rewrite_provenances = use_state(Vec::<Option<OverrideProvenanceDto>>::new);
+    let rewrite_generation = use_mut_ref(|| 0u64);
+    let latest_generation = use_mut_ref(|| props.generation.clone());
+    *latest_generation.borrow_mut() = props.generation.clone();
+    let source_key =
+        (props.generation.source_revision, props.generation.target_name.clone(), props.generation.cluster, props.scope);
+    let seen_source_key = use_mut_ref(|| source_key.clone());
+    if *seen_source_key.borrow() != source_key {
+        *seen_source_key.borrow_mut() = source_key;
+        pending_retry.set(BulkToolRetryState::default());
+        error_message.set(None);
+        tool.set(None);
+        *epg_generation.borrow_mut() += 1;
+        epg_loading.set(false);
+    }
 
     let close = {
         let tool = tool.clone();
         let error_message = error_message.clone();
+        let pending_retry = pending_retry.clone();
         let epg_generation = epg_generation.clone();
+        let rewrite_generation = rewrite_generation.clone();
         let epg_loading = epg_loading.clone();
         Callback::from(move |_: String| {
             tool.set(None);
             error_message.set(None);
+            pending_retry.set(BulkToolRetryState::default());
             *epg_generation.borrow_mut() += 1;
+            *rewrite_generation.borrow_mut() += 1;
             epg_loading.set(false);
         })
     };
 
     let run_apply = {
         let services = services.clone();
+        let translate = translate.clone();
         let tool_state = tool.clone();
         let is_saving = is_saving.clone();
         let error_message = error_message.clone();
+        let pending_retry = pending_retry.clone();
         let on_saved = props.on_saved.clone();
         let generation = props.generation.clone();
+        let latest_generation = latest_generation.clone();
         let scope = props.scope;
         let target_name = props.target_name.clone();
         let target_id = props.target_id;
         let on_capture_undo = props.on_capture_undo.clone();
-        let items_for_apply = items.clone();
-        Callback::from(move |prepared: (Vec<ItemPatchDto>, Option<NameRewriteSpecDto>, Vec<Rc<UiPlaylistItem>>)| {
-            let (patches, rewrite, apply_items) = prepared;
-            if patches.is_empty() {
-                return;
-            }
-            let services = services.clone();
-            let tool_state = tool_state.clone();
-            let is_saving = is_saving.clone();
-            let error_message = error_message.clone();
-            let on_saved = on_saved.clone();
-            let generation = generation.clone();
-            let on_capture_undo = on_capture_undo.clone();
-            let target_name = target_name.clone();
-            is_saving.set(true);
-            error_message.set(None);
-            spawn_local(async move {
-                let result = apply_and_patch(
-                    &services,
-                    scope,
-                    target_name,
-                    patches,
-                    rewrite,
-                    &apply_items,
-                    target_id,
-                    rating_source,
-                    on_capture_undo,
-                )
-                .await;
-                is_saving.set(false);
-                if !result.patched.is_empty() {
-                    on_saved.emit((generation, result.patched));
+        let rewrite_provenances = rewrite_provenances.clone();
+        let items = items.clone();
+        Callback::from(
+            move |prepared: (
+                BulkTool,
+                Vec<ItemPatchDto>,
+                Option<NameRewriteSpecDto>,
+                Vec<Rc<UiPlaylistItem>>,
+                RetryParamSnapshot,
+            )| {
+                let (active_tool, raw_patches, rewrite, apply_items, params) = prepared;
+                let current_retry = (*pending_retry).clone();
+                let (patches, effective_items) = if current_retry.is_active_for(active_tool) {
+                    let apply_provenances = align_provenances(&items, &rewrite_provenances, &apply_items);
+                    match revalidate_retry_patches(
+                        &raw_patches,
+                        &apply_items,
+                        rewrite.as_ref(),
+                        scope,
+                        &apply_provenances,
+                    ) {
+                        Ok(validated) => validated,
+                        Err(err_key) => {
+                            error_message.set(Some(err_key));
+                            return;
+                        }
+                    }
+                } else {
+                    (raw_patches, apply_items)
+                };
+                if patches.is_empty() {
+                    return;
                 }
-                match result.error {
-                    None => tool_state.set(None),
-                    Some(message) => error_message.set(Some(message)),
-                }
-            });
-            let _ = &items_for_apply;
-        })
+                let services = services.clone();
+                let translate = translate.clone();
+                let tool_state = tool_state.clone();
+                let is_saving = is_saving.clone();
+                let error_message = error_message.clone();
+                let pending_retry = pending_retry.clone();
+                let on_saved = on_saved.clone();
+                let generation = generation.clone();
+                let latest_generation = latest_generation.clone();
+                let on_capture_undo = on_capture_undo.clone();
+                let target_name = target_name.clone();
+                is_saving.set(true);
+                error_message.set(None);
+                spawn_local(async move {
+                    let result = apply_and_patch(
+                        &services,
+                        scope,
+                        target_name.clone(),
+                        patches,
+                        rewrite,
+                        &effective_items,
+                        target_id,
+                        rating_source,
+                        on_capture_undo.is_some(),
+                    )
+                    .await;
+                    if !generation.matches_source(&latest_generation.borrow()) {
+                        return;
+                    }
+                    is_saving.set(false);
+                    if let Some(warning) = result.warning {
+                        services.toastr.warning(translate_bulk_error(&translate, &warning));
+                    }
+                    let merged_undo = if result.saved_patches.is_empty() {
+                        None
+                    } else {
+                        merge_undo_payloads(current_retry.retained_undo.clone(), result.undo_emission)
+                    };
+                    if let (Some(callback), Some(payload_opt)) = (&on_capture_undo, &merged_undo) {
+                        callback.emit(BulkUndoEmission {
+                            generation: generation.clone(),
+                            scope,
+                            target_name: target_name.clone(),
+                            payload: payload_opt.clone(),
+                        });
+                    }
+                    if !result.patched.is_empty() {
+                        on_saved.emit((generation, result.patched));
+                    }
+                    if result.error.is_none() && result.remaining_patches.is_empty() {
+                        pending_retry.set(BulkToolRetryState::default());
+                        tool_state.set(None);
+                    } else {
+                        let mut next_retry = current_retry;
+                        next_retry.record_attempt(
+                            active_tool,
+                            &result.saved_patches,
+                            result.remaining_patches,
+                            merged_undo,
+                            params,
+                        );
+                        pending_retry.set(next_retry);
+                        error_message.set(result.error);
+                    }
+                });
+            },
+        )
     };
 
     let open_tool = {
         let tool = tool.clone();
         let error_message = error_message.clone();
+        let pending_retry = pending_retry.clone();
         let services = services.clone();
         let target_id = props.target_id;
         let epg_response = epg_response.clone();
@@ -1105,9 +1559,48 @@ pub fn BulkTools(props: &BulkToolsProps) -> Html {
         let epg_loading = epg_loading.clone();
         let epg_generation = epg_generation.clone();
         let items_for_epg = items.clone();
+        let rewrite_provenances = rewrite_provenances.clone();
+        let rewrite_generation = rewrite_generation.clone();
+        let items_for_rewrite = items.clone();
         Callback::from(move |kind: BulkTool| {
             error_message.set(None);
+            pending_retry.set(BulkToolRetryState::default());
             tool.set(Some(kind));
+            if kind == BulkTool::Rewrite {
+                // The preview rewrites from the scope-effective
+                // values, not the displayed catalog fields: fetch
+                // per-item provenance once, bounded, and let the
+                // preview fall back to the displayed value until
+                // (or unless) an item's provenance arrives.
+                rewrite_provenances.set(Vec::new());
+                let generation = {
+                    let mut gen = rewrite_generation.borrow_mut();
+                    *gen += 1;
+                    *gen
+                };
+                let services = services.clone();
+                let rewrite_provenances = rewrite_provenances.clone();
+                let rewrite_generation = rewrite_generation.clone();
+                let items_for_rewrite = items_for_rewrite.clone();
+                spawn_local(async move {
+                    let fetched = crate::utils::join_bounded(
+                        items_for_rewrite.iter().map(|item| {
+                            let services = services.clone();
+                            let input = item.input_name.to_string();
+                            let kind = OverrideItemKind::from(item.item_type);
+                            let id = item_override_id(item).to_string();
+                            async move {
+                                services.playlist.get_override_item(&input, kind, &id, target_id).await.ok().flatten()
+                            }
+                        }),
+                        12,
+                    )
+                    .await;
+                    if *rewrite_generation.borrow() == generation {
+                        rewrite_provenances.set(fetched);
+                    }
+                });
+            }
             if kind == BulkTool::Epg {
                 // Stale proposals of an earlier selection never
                 // survive reopening the dialog.
@@ -1170,24 +1663,63 @@ pub fn BulkTools(props: &BulkToolsProps) -> Html {
     // catalog or rewrite the whole selection.
     let error_html = match error_message.as_ref() {
         Some(message) => {
-            let text = bulk_error_translation_key(message).map_or_else(|| message.clone(), |key| translate.t(&key));
+            let text = translate_bulk_error(&translate, message);
             html! { <p class="tp__bulk-tool-error">{ text }</p> }
         }
         None => html! {},
     };
 
     let number_dialog = if *tool == Some(BulkTool::Number) {
-        let sorted = sorted_selection(&items, props.explorer_sort, props.explorer_sort_desc);
-        let selected_vids: HashSet<u32> = items.iter().map(|item| item.virtual_id).collect();
-        let all: Vec<Rc<UiPlaylistItem>> = props
-            .all_items
-            .as_ref()
-            .map(|all| all.iter().cloned().collect())
-            .unwrap_or_else(|| items.iter().cloned().collect());
-        let used = used_numbers(&all, &selected_vids);
-        let start = number_start.trim().parse::<u32>().unwrap_or(0);
-        let step = number_step.trim().parse::<u32>().unwrap_or(0);
-        let plan = shared::model::plan_channel_numbers(start, step, sorted.len(), &used, *number_skip);
+        let working_items = pending_retry.remaining_items(BulkTool::Number, &items);
+        let sorted = sorted_selection(&working_items, props.explorer_sort, props.explorer_sort_desc);
+        let current_params = RetryParamSnapshot::Number {
+            start: (*number_start).clone(),
+            step: (*number_step).clone(),
+            skip: *number_skip,
+        };
+        let reuse_failed_numbers = pending_retry.is_active_for(BulkTool::Number)
+            && pending_retry.params.as_ref() == Some(&current_params)
+            && !pending_retry.failed_patches.is_empty();
+        let plan: Result<Vec<u32>, BulkOpError> = if reuse_failed_numbers {
+            let mut numbers = Vec::with_capacity(sorted.len());
+            for item in &sorted {
+                if let Some(n) =
+                    pending_retry.failed_patches.iter().find(|patch| patch_matches_item(patch, item)).and_then(
+                        |patch| match patch.patch.chno {
+                            Some(OverrideFieldOp::Set(n)) => Some(n),
+                            _ => None,
+                        },
+                    )
+                {
+                    numbers.push(n);
+                }
+            }
+            if numbers.len() == sorted.len() && !numbers.is_empty() {
+                Ok(numbers)
+            } else {
+                let selected_vids: HashSet<u32> = working_items.iter().map(|item| item.virtual_id).collect();
+                let all: Vec<Rc<UiPlaylistItem>> = props
+                    .all_items
+                    .as_ref()
+                    .map(|all| all.iter().cloned().collect())
+                    .unwrap_or_else(|| items.iter().cloned().collect());
+                let used = used_numbers(&all, &selected_vids);
+                let start = number_start.trim().parse::<u32>().unwrap_or(0);
+                let step = number_step.trim().parse::<u32>().unwrap_or(0);
+                shared::model::plan_channel_numbers(start, step, sorted.len(), &used, *number_skip)
+            }
+        } else {
+            let selected_vids: HashSet<u32> = working_items.iter().map(|item| item.virtual_id).collect();
+            let all: Vec<Rc<UiPlaylistItem>> = props
+                .all_items
+                .as_ref()
+                .map(|all| all.iter().cloned().collect())
+                .unwrap_or_else(|| items.iter().cloned().collect());
+            let used = used_numbers(&all, &selected_vids);
+            let start = number_start.trim().parse::<u32>().unwrap_or(0);
+            let step = number_step.trim().parse::<u32>().unwrap_or(0);
+            shared::model::plan_channel_numbers(start, step, sorted.len(), &used, *number_skip)
+        };
         let body = match &plan {
             Ok(numbers) => html! {
                 <>
@@ -1208,9 +1740,16 @@ pub fn BulkTools(props: &BulkToolsProps) -> Html {
             let run_apply = run_apply.clone();
             let plan = plan.clone();
             let sorted = sorted.clone();
+            let current_params = current_params.clone();
             Callback::from(move |_: String| {
                 if let Ok(numbers) = &plan {
-                    run_apply.emit((build_numbering_patches(&sorted, numbers), None, sorted.clone()));
+                    run_apply.emit((
+                        BulkTool::Number,
+                        build_numbering_patches(&sorted, numbers),
+                        None,
+                        sorted.clone(),
+                        current_params.clone(),
+                    ));
                 }
             })
         };
@@ -1242,6 +1781,7 @@ pub fn BulkTools(props: &BulkToolsProps) -> Html {
     };
 
     let rewrite_dialog = if *tool == Some(BulkTool::Rewrite) {
+        let working_items = pending_retry.remaining_items(BulkTool::Rewrite, &items);
         let rewrite_spec = match rewrite_mode.as_str() {
             "prefix" => NameRewriteSpecDto::Prefix { prefix: (*rewrite_prefix).clone() },
             "suffix" => NameRewriteSpecDto::Suffix { suffix: (*rewrite_suffix).clone() },
@@ -1250,7 +1790,12 @@ pub fn BulkTools(props: &BulkToolsProps) -> Html {
                 replacement: (*rewrite_replacement).clone(),
             },
         };
-        let rewrite_preview = build_rewrite_patches(&items, &rewrite_spec);
+        // A retry narrows the dialog to the failed items, so the
+        // provenances fetched for the full selection are realigned
+        // to that subset by override identity before previewing.
+        let working_provenances = align_provenances(&items, &rewrite_provenances, &working_items);
+        let rewrite_preview =
+            build_rewrite_patches_scoped(&working_items, &rewrite_spec, props.scope, &working_provenances);
         let mode_options = Rc::new(vec![
             DropDownOption::new(
                 "regex",
@@ -1297,12 +1842,10 @@ pub fn BulkTools(props: &BulkToolsProps) -> Html {
         let (preview_body, apply_patches_ready) = match &rewrite_preview {
             Ok((applied, skipped)) => {
                 let rows = applied.iter().map(|entry| {
-                    let item = &items[entry.index];
-                    let before = if first_kind == Some(OverrideItemKind::Live) {
-                        item.name.to_string()
-                    } else {
-                        item.title.to_string()
-                    };
+                    let item = &working_items[entry.index];
+                    let provenance = working_provenances.get(entry.index).and_then(|entry| entry.as_ref());
+                    let before_field = if first_kind == Some(OverrideItemKind::Live) { "name" } else { "title" };
+                    let before = rewrite_scope_base(item, props.scope, provenance, before_field);
                     let after = entry.patch.title.as_ref().or(entry.patch.name.as_ref());
                     let after_text = match after {
                         Some(OverrideFieldOp::Set(value)) => value.clone(),
@@ -1327,14 +1870,24 @@ pub fn BulkTools(props: &BulkToolsProps) -> Html {
         let apply = {
             let run_apply = run_apply.clone();
             let spec = rewrite_spec.clone();
-            let items_for_apply = items.clone();
+            let items_for_apply = working_items.clone();
+            let provenances_for_apply = working_provenances.clone();
+            let scope = props.scope;
             Callback::from(move |_: String| {
-                if let Ok((applied, _skipped)) = build_rewrite_patches(&items_for_apply, &spec) {
+                if let Ok((applied, _skipped)) =
+                    build_rewrite_patches_scoped(&items_for_apply, &spec, scope, &provenances_for_apply)
+                {
                     let patches: Vec<ItemPatchDto> = applied
                         .iter()
                         .map(|entry| make_patch_dto(&items_for_apply[entry.index], entry.patch.clone()))
                         .collect();
-                    run_apply.emit((patches, Some(spec.clone()), items_for_apply.iter().cloned().collect()));
+                    run_apply.emit((
+                        BulkTool::Rewrite,
+                        patches,
+                        Some(spec.clone()),
+                        items_for_apply.clone(),
+                        RetryParamSnapshot::Other,
+                    ));
                 }
             })
         };
@@ -1358,9 +1911,23 @@ pub fn BulkTools(props: &BulkToolsProps) -> Html {
     };
 
     let epg_dialog = if *tool == Some(BulkTool::Epg) {
+        let working_items = pending_retry.remaining_items(BulkTool::Epg, &items);
+        let live_items: Vec<Rc<UiPlaylistItem>> = working_items
+            .iter()
+            .filter(|item| OverrideItemKind::from(item.item_type) == OverrideItemKind::Live)
+            .cloned()
+            .collect();
+        let remaining_keys: HashSet<(String, OverrideItemKind, String)> =
+            live_items.iter().map(|item| item_override_key(item)).collect();
+        let is_retry = pending_retry.is_active_for(BulkTool::Epg);
         let body = match epg_response.as_ref() {
             Some(response) => {
-                let rows = response.proposals.iter().enumerate().map(|(index, proposal)| {
+                let rows = response.proposals.iter().enumerate().filter_map(|(index, proposal)| {
+                    if is_retry
+                        && !remaining_keys.contains(&(proposal.input.clone(), proposal.kind, proposal.id.clone()))
+                    {
+                        return None;
+                    }
                     let accepted = epg_accepted.get(index).copied().unwrap_or(false);
                     let on_toggle = Callback::from({
                         let epg_accepted = epg_accepted.clone();
@@ -1372,31 +1939,30 @@ pub fn BulkTools(props: &BulkToolsProps) -> Html {
                     });
                     let proposal_text = proposal.epg_channel_id.clone().unwrap_or_else(|| translate.t("LABEL.EXPLORER_EPG_NO_MATCH"));
                     let score_text = proposal.score.map_or_else(String::new, |score| score.to_string());
-                    html! { <div key={index} class="tp__bulk-tool-row">
+                    Some(html! { <div key={index} class="tp__bulk-tool-row">
                         <Checkbox checked={accepted} disabled={proposal.epg_channel_id.is_none()} onchange={on_toggle} />
                         <span>{ proposal.name.clone() }</span><span>{ proposal_text }</span><span>{ score_text }</span>
-                    </div> }
+                    </div> })
                 });
-                html! { <>{ error_html.clone() }<div class="tp__bulk-tool-preview">{ for rows }</div></> }
+                let truncated_note = response.guide_truncated.then(|| {
+                    html! { <p class="tp__bulk-tool-skipped">{ translate.t("LABEL.EXPLORER_EPG_GUIDE_TRUNCATED") }</p> }
+                });
+                html! { <>{ error_html.clone() }{ truncated_note }<div class="tp__bulk-tool-preview">{ for rows }</div></> }
             }
             None => {
                 html! { <p>{ if *epg_loading { translate.t("LABEL.LOADING") } else { String::new() } }</p> }
             }
         };
+        let apply_disabled = epg_apply_disabled((*epg_response).as_ref(), &live_items, &epg_accepted, *is_saving);
         let apply = {
             let run_apply = run_apply.clone();
-            let items_for_apply = items.clone();
+            let live_items = live_items.clone();
             let epg_accepted = epg_accepted.clone();
             let epg_response = epg_response.clone();
             Callback::from(move |_: String| {
                 if let Some(response) = (*epg_response).as_ref() {
-                    let live_items: Vec<Rc<UiPlaylistItem>> = items_for_apply
-                        .iter()
-                        .filter(|item| OverrideItemKind::from(item.item_type) == OverrideItemKind::Live)
-                        .cloned()
-                        .collect();
                     let patches = build_epg_patches(&live_items, &response.proposals, &epg_accepted);
-                    run_apply.emit((patches, None, live_items));
+                    run_apply.emit((BulkTool::Epg, patches, None, live_items.clone(), RetryParamSnapshot::Other));
                 }
             })
         };
@@ -1405,7 +1971,7 @@ pub fn BulkTools(props: &BulkToolsProps) -> Html {
             "LABEL.EXPLORER_BULK_EPG_MATCH",
             "tp__bulk-epg-dialog",
             body,
-            epg_response.is_none() || *is_saving,
+            apply_disabled,
             close.clone(),
             apply,
         )
@@ -1414,20 +1980,24 @@ pub fn BulkTools(props: &BulkToolsProps) -> Html {
     };
 
     let hide_dialog = if matches!(*tool, Some(BulkTool::Hide | BulkTool::Show)) {
-        let hidden = *tool == Some(BulkTool::Hide);
+        let active_tool = (*tool).unwrap_or(BulkTool::Hide);
+        let hidden = active_tool == BulkTool::Hide;
+        let working_items = pending_retry.remaining_items(active_tool, &items);
         let title_key = if hidden { "LABEL.EXPLORER_BULK_HIDE" } else { "LABEL.EXPLORER_BULK_SHOW" };
         let body = html! {
             <p>{ translate.t(if hidden { "LABEL.EXPLORER_BULK_HIDE_MSG" } else { "LABEL.EXPLORER_BULK_SHOW_MSG" })
-                .replace("{count}", &items.len().to_string()) }</p>
+                .replace("{count}", &working_items.len().to_string()) }</p>
         };
         let apply = {
             let run_apply = run_apply.clone();
-            let items_for_apply = items.clone();
+            let items_for_apply = working_items.clone();
             Callback::from(move |_: String| {
                 run_apply.emit((
+                    active_tool,
                     build_hidden_patches(&items_for_apply, hidden),
                     None,
-                    items_for_apply.iter().cloned().collect(),
+                    items_for_apply.clone(),
+                    RetryParamSnapshot::Other,
                 ));
             })
         };
@@ -1436,7 +2006,7 @@ pub fn BulkTools(props: &BulkToolsProps) -> Html {
             title_key,
             "tp__bulk-hide-dialog",
             html! { <>{ error_html.clone() }{ body }</> },
-            *is_saving,
+            working_items.is_empty() || *is_saving,
             close.clone(),
             apply,
         )
@@ -1472,8 +2042,8 @@ pub fn BulkTools(props: &BulkToolsProps) -> Html {
     }
 }
 
-/// Runs one undo snapshot end to end and returns the locally patched items plus any unapplied
-/// patches when an input-scope undo partially failed.
+/// Runs one undo snapshot end to end using its captured post-save file revisions so
+/// intervening edits trigger a conflict and stay in `remaining_patches` without rebasing.
 pub async fn apply_undo_snapshot(
     services: &Services,
     snapshot: &UndoSnapshot,
@@ -1482,27 +2052,70 @@ pub async fn apply_undo_snapshot(
     target_name: Option<&str>,
     rating_source: ImdbRatingSource,
 ) -> ApplyUndoOutcome {
-    let empty_revisions = HashMap::new();
-    let save_outcome = save_patch_sets(
-        services,
+    apply_undo_snapshot_with(
+        snapshot,
+        catalog_items,
+        target_id,
+        target_name,
+        rating_source,
+        |file_scope, file_name| async move {
+            services.playlist.get_overrides(file_scope, &file_name).await.map_err(|err| err.to_string())
+        },
+        |request| async move { save_one(services, &request).await },
+        |input, kind, id, tgt_id| async move {
+            services.playlist.get_override_item(&input, kind, &id, tgt_id).await.map_err(|err| err.to_string())
+        },
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn apply_undo_snapshot_with<FOv, FutOv, FSave, FutSave, FIt, FutIt>(
+    snapshot: &UndoSnapshot,
+    catalog_items: &[Rc<UiPlaylistItem>],
+    target_id: Option<u16>,
+    target_name: Option<&str>,
+    rating_source: ImdbRatingSource,
+    fetch_overrides: FOv,
+    save_request: FSave,
+    fetch_override_item: FIt,
+) -> ApplyUndoOutcome
+where
+    FOv: Fn(OverrideScopeDto, String) -> FutOv + Clone,
+    FutOv: Future<Output = Result<Option<OverrideFileDto>, String>>,
+    FSave: Fn(OverrideSaveRequest) -> FutSave,
+    FutSave: Future<Output = Result<String, String>>,
+    FIt: Fn(String, OverrideItemKind, String, Option<u16>) -> FutIt,
+    FutIt: Future<Output = Result<Option<OverrideProvenanceDto>, String>>,
+{
+    let save_outcome = save_patch_sets_with(
         snapshot.scope,
         snapshot.target_name.as_deref(),
         snapshot.patches.clone(),
         None,
-        &empty_revisions,
+        &snapshot.revisions,
+        true,
+        fetch_overrides.clone(),
+        save_request,
     )
     .await;
     let saved_patches = save_outcome.filter_patches(snapshot.scope, &snapshot.patches);
     let remaining_patches = save_outcome.remaining_patches(snapshot.scope, &snapshot.patches);
-    let (patched, prov_warning) = patch_items_with_own_patches(
-        services,
-        catalog_items,
-        &saved_patches,
+    let pairs: Vec<(&Rc<UiPlaylistItem>, &ItemOverridePatch)> = catalog_items
+        .iter()
+        .filter_map(|item| {
+            saved_patches.iter().find(|patch| patch_matches_item(patch, item)).map(|own| (item, &own.patch))
+        })
+        .collect();
+    let (patched, prov_warning) = patch_items_with_provenance_using(
+        pairs,
         snapshot.scope,
         target_id,
         target_name.or(snapshot.target_name.as_deref()),
         None,
         rating_source,
+        fetch_overrides,
+        fetch_override_item,
     )
     .await;
     ApplyUndoOutcome {

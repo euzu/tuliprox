@@ -1,8 +1,8 @@
 use super::{
-    activate_session_before_stream_open, admission_failure_video_type, create_test_app_config, create_test_app_state,
-    create_test_app_state_for_config, create_test_fingerprint, create_test_live_channel,
-    create_test_provider_app_config, create_test_shared_target, load_test_channel, load_test_user,
-    resolve_admission_with_strategies, should_allow_exhausted_shared_reconnect,
+    activate_session_before_stream_open, activate_session_before_stream_open_with_playback_id,
+    admission_failure_video_type, create_test_app_config, create_test_app_state, create_test_app_state_for_config,
+    create_test_fingerprint, create_test_live_channel, create_test_provider_app_config, create_test_shared_target,
+    load_test_channel, load_test_user, resolve_admission_with_strategies, should_allow_exhausted_shared_reconnect,
     should_defer_provider_open_for_grace_hold, spawn_load_test_origin, stream_admission_rejected_response,
     stream_response, AdmissionRequest, EvictionReentryGuard, PlaybackSource, SessionActivationRequest,
 };
@@ -452,6 +452,100 @@ fn grace_hold_defers_live_and_fresh_video_but_not_catchup_or_affine_reopens() {
     assert!(!should_defer_provider_open_for_grace_hold(true, true, PlaylistItemType::Catchup, true));
     assert!(!should_defer_provider_open_for_grace_hold(true, true, PlaylistItemType::Video, true));
     assert!(!should_defer_provider_open_for_grace_hold(true, false, PlaylistItemType::Video, true));
+}
+
+#[tokio::test]
+async fn cancelled_activation_ends_the_placeholder_it_created() {
+    let mut app_cfg = create_test_app_config();
+    app_cfg.config = Arc::new(ArcSwap::from_pointee(Config { user_access_control: true, ..Config::default() }));
+    let app_state = create_test_app_state_for_config(Arc::new(app_cfg));
+    let input = app_state.app_config.sources.load().inputs[0].clone();
+    let mut user = ProxyUserCredentials::default();
+    user.username = "cancel-activation-user".to_string();
+    user.max_connections = 1;
+    let fingerprint = create_test_fingerprint("127.0.0.1:55240".parse().unwrap_or_else(|_| unreachable!()));
+    let stream_url = "http://provider.example/live/1.m3u8".to_string();
+
+    // A counted first session makes admission answer Exhausted, so
+    // the activation under test walks past the fast path and parks
+    // on the admission gate below instead of completing at once.
+    let first_addr: SocketAddr = "127.0.0.1:55241".parse().unwrap_or_else(|_| unreachable!());
+    let first_fingerprint = create_test_fingerprint(first_addr);
+    let first_channel = create_test_live_channel("http://provider-1.example/live/1.ts");
+    app_state.connection_manager.add_connection(&first_addr).await;
+    app_state
+        .connection_manager
+        .update_connection(crate::api::model::ConnectionParams {
+            meter_uid: 1,
+            username: &user.username,
+            max_connections: user.max_connections,
+            soft_connections: user.soft_connections,
+            connection_kind: crate::api::model::ConnectionKind::Normal,
+            priority: 0,
+            soft_priority: 10,
+            fingerprint: &first_fingerprint,
+            provider: input.name.clone(),
+            stream_channel: &first_channel,
+            user_agent: Cow::Borrowed("ua"),
+            session_token: Some("tok-first"),
+        })
+        .await;
+    assert_eq!(app_state.active_users.user_connections(&user.username).await, 1, "the first session holds the slot");
+
+    // Hold the per-user admission gate: activation creates its
+    // placeholder first, then parks on this gate inside admission.
+    let admission_gate = app_state.active_users.acquire_user_admission(&user.username).await;
+    let task_state = Arc::clone(&app_state);
+    let task_user = user.clone();
+    let task = tokio::spawn(async move {
+        activate_session_before_stream_open_with_playback_id(
+            &task_state,
+            SessionActivationRequest {
+                fingerprint: &fingerprint,
+                input: input.as_ref(),
+                user: &task_user,
+                session_token: "tok-cancel-activation",
+                request_class: None,
+                virtual_id: VirtualId::new(55240),
+                item_type: PlaylistItemType::LiveHls,
+                stream_url: &stream_url,
+                connection_permission: UserConnectionPermission::Allowed,
+                connection_kind: crate::api::model::ConnectionKind::Normal,
+                granted_grace_mode: None,
+                socket_bound: false,
+            },
+            None,
+        )
+        .await
+    });
+    let mut placeholder_seen = false;
+    for _ in 0..200 {
+        if app_state.active_users.get_user_session(&user.username, "tok-cancel-activation").await.is_some() {
+            placeholder_seen = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert!(placeholder_seen, "activation created its placeholder before parking on admission");
+
+    task.abort();
+    let _ = task.await;
+    drop(admission_gate);
+
+    let mut gone = false;
+    for _ in 0..200 {
+        if app_state.active_users.get_user_session(&user.username, "tok-cancel-activation").await.is_none() {
+            gone = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert!(gone, "cancelling activation ends the placeholder it created");
+    assert_eq!(
+        app_state.active_users.user_connections(&user.username).await,
+        1,
+        "the counted first session stays untouched"
+    );
 }
 
 #[test]

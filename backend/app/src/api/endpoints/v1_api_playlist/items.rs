@@ -509,7 +509,7 @@ fn kind_for_cluster(cluster: XtreamCluster) -> OverrideItemKind {
 }
 
 /// Wire name of an override kind, as used in hidden key tuples.
-fn override_kind_name(kind: OverrideItemKind) -> &'static str {
+pub(in crate::api::endpoints) fn override_kind_name(kind: OverrideItemKind) -> &'static str {
     match kind {
         OverrideItemKind::Live => "live",
         OverrideItemKind::Vod => "vod",
@@ -519,7 +519,7 @@ fn override_kind_name(kind: OverrideItemKind) -> &'static str {
 
 /// The hidden-overlay identity of one record: parent input, kind
 /// name and override id. `None` without an override id.
-fn stored_item_key<R: StoredPlaylistRecord>(
+pub(in crate::api::endpoints) fn stored_item_key<R: StoredPlaylistRecord>(
     record: &R,
     aliases: &InputAliasMap,
 ) -> Option<(String, &'static str, String)> {
@@ -836,14 +836,44 @@ fn merge_hidden_items(page: &mut ItemPage, hidden: Vec<ItemRow>, window: PageWin
     let preset_total = page.total_matched;
     page.total_matched += hidden.len();
     let start = window.offset.max(preset_total);
-    let end = (window.offset + window.limit).min(preset_total + hidden.len());
+    // Saturating: offsets near usize::MAX pass validation on
+    // 32-bit targets and must not overflow the exclusive end.
+    let end = window.offset.saturating_add(window.limit).min(preset_total + hidden.len());
     if start < end {
         page.items.extend(hidden.into_iter().skip(start - preset_total).take(end - start));
     }
 }
 
 /// Stream of raw input records reduced to their headers, as the hidden overlay consumes them.
-type HiddenHeaderStream = futures::stream::BoxStream<'static, Result<PlaylistItemHeader, TuliproxError>>;
+/// Carries the producer's skip counter through the header adapter:
+/// a record that failed to decode is skipped without yielding an
+/// error, so the counter is the only signal that the pass missed
+/// rows a later cache entry must not claim to cover.
+pub struct HiddenHeaderStream {
+    inner: futures::stream::BoxStream<'static, Result<PlaylistItemHeader, TuliproxError>>,
+    skipped: Option<Arc<std::sync::atomic::AtomicUsize>>,
+}
+
+impl HiddenHeaderStream {
+    fn new(
+        inner: futures::stream::BoxStream<'static, Result<PlaylistItemHeader, TuliproxError>>,
+        skipped: Option<Arc<std::sync::atomic::AtomicUsize>>,
+    ) -> Self {
+        Self { inner, skipped }
+    }
+
+    fn skipped_records(&self) -> usize {
+        self.skipped.as_ref().map_or(0, |counter| counter.load(std::sync::atomic::Ordering::Acquire))
+    }
+}
+
+impl futures::Stream for HiddenHeaderStream {
+    type Item = Result<PlaylistItemHeader, TuliproxError>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<Option<Self::Item>> {
+        Pin::new(&mut self.inner).poll_next(cx)
+    }
+}
 
 /// One effectively hidden override id of one parent input, with both override layers.
 struct HiddenWanted {
@@ -911,6 +941,12 @@ fn hidden_parents(
             inputs_by_parent.insert(parent.clone(), Arc::clone(input));
         }
     }
+    // A disabled input no longer feeds the target: its stored
+    // database must not contribute hidden rows, and dropping the
+    // parent here also drops it from the fingerprint, so the
+    // eligibility change invalidates cached overlays on its own.
+    parents.retain(|parent| inputs_by_parent.get(parent).is_some_and(|input| input.enabled));
+    inputs_by_parent.retain(|parent, _| parents.contains(parent));
     (parents, aliases, inputs_by_parent)
 }
 
@@ -981,35 +1017,85 @@ async fn hidden_fingerprint(
 /// of the one kind the requested cluster lists. Other kinds never
 /// resolve from this cluster's records, so collecting them would
 /// send every listing into a full input scan that cannot finish.
+/// Outcome of one hide collection: the wanted keys, whether every
+/// file read completed, and the revision of each file that
+/// supplied rows. A malformed or unsupported file counts as absent
+/// (processing skips that layer the same way); a failed read is
+/// incomplete and its revision is missing, so the caller serves
+/// the rows once without caching them.
+struct CollectedHidden {
+    keys: HiddenKeyMap,
+    complete: bool,
+    target_revision: Option<String>,
+    input_revisions: HashMap<String, String>,
+}
+
+/// Merges the target file sections under their parent input,
+/// mirroring processing: a section named for a configured alias
+/// lands under the parent, and a later section wins a duplicate
+/// key.
+fn normalized_target_sections(
+    file: &shared::model::TargetOverrideFile,
+    aliases: &InputAliasMap,
+) -> HashMap<String, InputOverrideSections> {
+    let mut merged: HashMap<String, InputOverrideSections> = HashMap::new();
+    for (input_key, sections) in &file.inputs {
+        let parent = aliases.parent_of(input_key).unwrap_or(input_key.as_str()).to_string();
+        let entry = merged.entry(parent).or_default();
+        entry.live.extend(sections.live.iter().map(|(id, item)| (id.clone(), item.clone())));
+        entry.vod.extend(sections.vod.iter().map(|(id, item)| (id.clone(), item.clone())));
+        entry.series.extend(sections.series.iter().map(|(id, item)| (id.clone(), item.clone())));
+    }
+    merged
+}
+
 async fn collect_hidden_keys(
     app_state: &Arc<AppState>,
     target: &ConfigTarget,
     parents: &[String],
     cluster: XtreamCluster,
-) -> HiddenKeyMap {
-    let target_file = match app_state.override_repository().load(&OverrideScope::Target(target.name.clone())).await {
-        Ok(loaded) => match loaded.parsed {
-            OverrideParseResult::Valid { file: crate::repository::ParsedOverrideFile::Target(file), .. } => file,
-            _ => return HiddenKeyMap::new(),
-        },
-        Err(err) => {
-            error!("Failed to read the target overrides for hidden items of '{}': {err}", target.name);
-            return HiddenKeyMap::new();
-        }
-    };
+    aliases: &InputAliasMap,
+) -> CollectedHidden {
+    let mut complete = true;
+    let mut target_revision: Option<String> = None;
+    let target_sections_by_parent: HashMap<String, InputOverrideSections> =
+        match app_state.override_repository().load(&OverrideScope::Target(target.name.clone())).await {
+            Ok(loaded) => {
+                target_revision = Some(loaded.revision.to_string());
+                match loaded.parsed {
+                    OverrideParseResult::Valid {
+                        file: crate::repository::ParsedOverrideFile::Target(file), ..
+                    } => normalized_target_sections(&file, aliases),
+                    // A malformed or unsupported target file is an
+                    // absent layer, as in processing: valid input
+                    // hides still collect underneath it.
+                    _ => HashMap::new(),
+                }
+            }
+            Err(err) => {
+                error!("Failed to read the target overrides for hidden items of '{}': {err}", target.name);
+                complete = false;
+                HashMap::new()
+            }
+        };
 
     let mut hidden_keys: HiddenKeyMap = BTreeMap::new();
+    let mut input_revisions: HashMap<String, String> = HashMap::new();
     for parent in parents {
-        let input_sections = match app_state.override_repository().load(&OverrideScope::Input(parent.clone())).await {
-            Ok(loaded) => match loaded.parsed {
-                OverrideParseResult::Valid { file: crate::repository::ParsedOverrideFile::Input(file), .. } => {
-                    Some(file.sections)
+        let input_sections =
+            if let Ok(loaded) = app_state.override_repository().load(&OverrideScope::Input(parent.clone())).await {
+                input_revisions.insert(parent.clone(), loaded.revision.to_string());
+                match loaded.parsed {
+                    OverrideParseResult::Valid { file: crate::repository::ParsedOverrideFile::Input(file), .. } => {
+                        Some(file.sections)
+                    }
+                    _ => None,
                 }
-                _ => None,
-            },
-            Err(_) => None,
-        };
-        let target_sections = target_file.inputs.get(parent);
+            } else {
+                complete = false;
+                None
+            };
+        let target_sections = target_sections_by_parent.get(parent);
         for kind in [kind_for_cluster(cluster)] {
             let mut ids: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
             if let Some(sections) = &input_sections {
@@ -1032,7 +1118,7 @@ async fn collect_hidden_keys(
             }
         }
     }
-    hidden_keys
+    CollectedHidden { keys: hidden_keys, complete, target_revision, input_revisions }
 }
 
 /// (parent, kind name, id) -> (kind, input override, target override) for effectively hidden items.
@@ -1065,7 +1151,9 @@ where
             pending.entry(wanted.id.clone()).or_default().push(wanted);
         }
         let Some(mut records) = opener(Arc::clone(&group.input), cluster).await else {
-            complete = false;
+            if !pending.is_empty() {
+                complete = false;
+            }
             continue;
         };
         while let Some(entry) = records.next().await {
@@ -1073,7 +1161,9 @@ where
                 Ok(header) => header,
                 Err(err) => {
                     error!("Failed to read hidden items of input '{}': {err}", group.input.name);
-                    complete = false;
+                    if !pending.is_empty() {
+                        complete = false;
+                    }
                     break;
                 }
             };
@@ -1105,6 +1195,12 @@ where
                 break;
             }
         }
+        // Records the producer skipped on decode failure never
+        // surface as errors: a pass that skipped any cannot claim
+        // a complete overlay for the cache.
+        if records.skipped_records() > 0 {
+            complete = false;
+        }
     }
     resolved.sort_by(|left, right| (&left.0, left.1, &left.2).cmp(&(&right.0, right.1, &right.2)));
     (resolved.into_iter().map(|(_, _, _, header)| header).collect(), complete)
@@ -1119,26 +1215,51 @@ fn production_hidden_opener(
         let app_state = Arc::clone(&app_state);
         Box::pin(async move {
             let app_config = &app_state.app_config;
+            // Every adapter keeps the producer skip counter beside
+            // the mapped stream so the resolver can refuse to
+            // cache a pass that silently skipped records.
             if input.input_type.is_m3u() {
                 let records = iter_raw_m3u_input_playlist(app_config, &input, Some(cluster)).await?;
-                Some(<_ as futures::StreamExt>::boxed(<_ as futures::StreamExt>::map(records, |entry| {
-                    entry.map(|record| PlaylistItem::from(&record).header)
-                })))
+                let skipped = records.skip_counter();
+                Some(HiddenHeaderStream::new(
+                    <_ as futures::StreamExt>::boxed(<_ as futures::StreamExt>::map(records, |entry| {
+                        entry.map(|record| PlaylistItem::from(&record).header)
+                    })),
+                    skipped,
+                ))
             } else if input.input_type.is_xtream() {
                 let records = iter_raw_xtream_input_playlist(app_config, &input, cluster).await?;
-                Some(<_ as futures::StreamExt>::boxed(<_ as futures::StreamExt>::map(records, |entry| {
-                    entry.map(|record| PlaylistItem::from(&record).header)
-                })))
+                let skipped = records.skip_counter();
+                Some(HiddenHeaderStream::new(
+                    <_ as futures::StreamExt>::boxed(<_ as futures::StreamExt>::map(records, |entry| {
+                        entry.map(|record| PlaylistItem::from(&record).header)
+                    })),
+                    skipped,
+                ))
             } else if input.is_media_server_with_plugins(&app_state.plugins) {
                 let records = iter_media_server_input_playlist(app_config, &input).await?;
-                Some(<_ as futures::StreamExt>::boxed(<_ as futures::StreamExt>::map(records, |entry| {
-                    entry.map(|record| PlaylistItem::from(&record).header)
-                })))
+                let skipped = records.skip_counter();
+                Some(HiddenHeaderStream::new(
+                    <_ as futures::StreamExt>::boxed(<_ as futures::StreamExt>::map(records, |entry| {
+                        entry.map(|record| PlaylistItem::from(&record).header)
+                    })),
+                    skipped,
+                ))
             } else {
                 None
             }
         }) as Pin<Box<dyn Future<Output = Option<HiddenHeaderStream>> + Send>>
     }
+}
+
+/// Hidden items of a target listing for the explorer endpoint (`?explorer=true`).
+pub(in crate::api::endpoints) async fn hidden_overlay_rows_for_explorer(
+    app_state: &Arc<AppState>,
+    target: &ConfigTarget,
+    cluster: XtreamCluster,
+) -> (Arc<Vec<PlaylistItemHeader>>, InputAliasMap) {
+    let mut opener = production_hidden_opener(app_state);
+    hidden_overlay_rows_with_opener(app_state, target, cluster, &mut opener).await
 }
 
 /// Hidden items of a target listing, with the input opener as the counting seam for tests.
@@ -1180,25 +1301,28 @@ where
         let rows = if let Some(rows) = app_state.hidden_overlay_cached(&key, &fingerprint) {
             rows
         } else {
-            let hidden_keys = collect_hidden_keys(app_state, target, &parents, cluster).await;
-            if hidden_keys.is_empty() {
+            let collected = collect_hidden_keys(app_state, target, &parents, cluster, &aliases).await;
+            let read_revisions_match = read_revisions_match(&fingerprint, &collected);
+            if collected.keys.is_empty() {
                 let rows = Arc::new(Vec::new());
-                store_hidden_overlay_if_unchanged(
-                    app_state,
-                    &key,
-                    &fingerprint,
-                    target,
-                    cluster,
-                    &parents,
-                    &inputs_by_parent,
-                    Vec::new(),
-                )
-                .await;
+                if read_revisions_match {
+                    store_hidden_overlay_if_unchanged(
+                        app_state,
+                        &key,
+                        &fingerprint,
+                        target,
+                        cluster,
+                        &parents,
+                        &inputs_by_parent,
+                        Vec::new(),
+                    )
+                    .await;
+                }
                 rows
             } else {
-                let groups = group_hidden_keys(&hidden_keys, &inputs_by_parent);
+                let groups = group_hidden_keys(&collected.keys, &inputs_by_parent);
                 let (resolved, complete) = resolve_hidden_rows(groups, cluster, &aliases, opener).await;
-                if complete {
+                if complete && read_revisions_match {
                     store_hidden_overlay_if_unchanged(
                         app_state,
                         &key,
@@ -1219,6 +1343,19 @@ where
         rows
     };
     (rows, aliases)
+}
+
+/// Whether the files that supplied the collected rows are exactly
+/// the revisions the fingerprint was taken over. Cache only then:
+/// a read that raced an edit can carry newer revisions than the
+/// key, and caching it under the older key would serve torn rows
+/// on a later matching fingerprint.
+fn read_revisions_match(fingerprint: &HiddenOverlayFingerprint, collected: &CollectedHidden) -> bool {
+    collected.complete
+        && collected.target_revision.as_deref() == Some(fingerprint.target_revision.as_str())
+        && fingerprint.inputs.iter().all(|input| {
+            collected.input_revisions.get(&input.parent).map(String::as_str) == Some(input.override_revision.as_str())
+        })
 }
 
 /// Stores a resolved overlay only while the fingerprint taken before the

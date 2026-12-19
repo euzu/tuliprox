@@ -31,13 +31,14 @@ struct PreviewModalState {
     urls: TvChannelPreviewUrlsDto,
 }
 
-#[derive(Clone, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 struct EditChannelTarget {
     input_name: String,
     original_channel_name: String,
     directories: Vec<String>,
     channel: TvChannelDto,
     siblings: Vec<TvChannelDto>,
+    open_id: u64,
 }
 
 #[derive(Properties, PartialEq, Clone)]
@@ -91,8 +92,6 @@ pub fn guide_page_bounds(offset: usize, count: usize, total: usize) -> Option<(u
     Some((start, end))
 }
 
-pub fn can_prev_page(offset: usize) -> bool { offset > 0 }
-
 pub fn can_next_page(offset: usize, count: usize, total: usize) -> bool {
     count > 0 && offset.saturating_add(count) < total
 }
@@ -106,6 +105,53 @@ pub fn channel_by_id<'a>(channels: &'a [TvChannelStatusDto], id: &str) -> Option
 
 /// Whether a captured fetch generation is still the latest one.
 fn generation_is_current(held: u64, current: u64) -> bool { held == current }
+
+/// Claims the single in-flight status poll slot. A slow poll
+/// keeps the slot until it completes, so interval ticks in
+/// between are skipped instead of invalidating its result.
+fn begin_status_poll(in_flight: &mut Option<u64>, generation: u64) -> bool {
+    if in_flight.is_some() {
+        return false;
+    }
+    *in_flight = Some(generation);
+    true
+}
+
+/// Releases the status poll slot when its owning generation
+/// completes. A superseded generation never releases a newer
+/// poll's slot.
+fn finish_status_poll(in_flight: &mut Option<u64>, generation: u64) {
+    if *in_flight == Some(generation) {
+        *in_flight = None;
+    }
+}
+
+/// The selection after a status refresh: the current channel
+/// while it is still listed, otherwise the first listed channel.
+fn selection_after_status_refresh(current: &Option<String>, list: &[TvChannelStatusDto]) -> Option<String> {
+    match current {
+        Some(id) if list.iter().any(|channel| &channel.id == id) => current.clone(),
+        _ => list.first().map(|channel| channel.id.clone()),
+    }
+}
+
+/// Whether a preview completion may open its dialog: only while
+/// the TV channels view is still the active tab.
+fn preview_completion_should_open(is_active: bool) -> bool { is_active }
+
+/// Whether a finished edit save may close the dialog: only the
+/// exact draft session it submitted, never a dialog opened for
+/// another channel in the meantime.
+fn edit_save_should_close(current_open_id: Option<u64>, submitted_open_id: u64) -> bool {
+    current_open_id == Some(submitted_open_id)
+}
+
+/// Whether the guide item starting at `start_utc_ms` and stopping
+/// at `stop_utc_ms` plays at `now_utc_ms` (start inclusive, stop
+/// exclusive).
+fn guide_item_is_current(start_utc_ms: u64, stop_utc_ms: u64, now_utc_ms: u64) -> bool {
+    start_utc_ms <= now_utc_ms && now_utc_ms < stop_utc_ms
+}
 
 /// The next guide revision from the shared counter. A state
 /// handle captured by an effect or an async task can hold a
@@ -179,12 +225,10 @@ fn format_guide_item_time(start_utc_ms: u64, stop_utc_ms: u64) -> String {
 
 fn select_guide_channel_state(
     selected_channel_id: &mut Option<String>,
-    guide_offset: &mut usize,
     revision_counter: &mut u32,
     channel_id: &str,
 ) -> u32 {
     *selected_channel_id = Some(channel_id.to_string());
-    *guide_offset = 0;
     next_guide_revision_value(revision_counter)
 }
 
@@ -204,11 +248,35 @@ fn prepare_channel_save_sources(
     Ok(next_sources)
 }
 
-fn apply_channel_save_prepare_result(
-    result: Result<SourcesConfigDto, &'static str>,
-    _edit_target: &mut Option<EditChannelTarget>,
-) -> Result<SourcesConfigDto, &'static str> {
-    result
+fn prepare_channel_edit_save(
+    target: &EditChannelTarget,
+    sources: Option<&SourcesConfigDto>,
+    updated: TvChannelDto,
+) -> (Option<EditChannelTarget>, Result<SourcesConfigDto, &'static str>) {
+    // A channel changed since the dialog opened must not be
+    // overwritten by the stale draft: report a conflict and keep
+    // the draft open. An unchanged channel still applies to the
+    // latest sources, preserving edits to other channels.
+    let unchanged = sources.is_some_and(|sources| {
+        sources
+            .inputs
+            .iter()
+            .find(|input| input.input_type.is_tv_channel() && input.name.as_ref() == target.input_name)
+            .and_then(|input| input.channels.as_ref())
+            .and_then(|channels| channels.iter().find(|ch| ch.name.as_ref() == target.original_channel_name))
+            .is_some_and(|current| current == &target.channel)
+    });
+    if sources.is_some() && !unchanged {
+        return (Some(target.clone()), Err("MESSAGES.PLAYLIST_EXPLORER.STALE_REVISION"));
+    }
+    let result = prepare_channel_save_sources(sources, &target.input_name, &target.original_channel_name, updated);
+    // The prepare step never closes the dialog: the callback
+    // installs this target on failure, and clears it only after
+    // the async save succeeds.
+    match result {
+        Ok(sources) => (Some(target.clone()), Ok(sources)),
+        Err(error) => (Some(target.clone()), Err(error)),
+    }
 }
 
 pub fn find_edit_target(
@@ -279,7 +347,14 @@ pub fn TvChannelsView(props: &TvChannelsViewProps) -> Html {
         });
     }
     let guide_hours = use_state(|| 12u64);
-    let guide_offset = use_state(|| 0usize);
+    // Guide paging cursor: the stop time of the last item of the
+    // previous page. A channel or window change resets it, and
+    // the window anchor beside it keeps the paged slice stable,
+    // so paging never skips a programme that falls out of the
+    // live window between page requests.
+    let guide_since = use_state(|| None::<u64>);
+    let guide_since_stack = use_mut_ref(Vec::<Option<u64>>::new);
+    let guide_anchor = use_mut_ref(|| None::<u64>);
     let guide_page = use_state(|| None::<TvChannelGuidePageDto>);
     let guide_loading = use_state(|| false);
     let preview_modal = use_state(|| None::<PreviewModalState>);
@@ -291,6 +366,10 @@ pub fn TvChannelsView(props: &TvChannelsViewProps) -> Html {
     // late answer of an older fetch must not overwrite newer
     // state after a channel, page, or refresh change.
     let status_generation = use_mut_ref(|| 0u64);
+    let status_in_flight = use_mut_ref(|| None::<u64>);
+    let active_ref = use_mut_ref(|| props.active);
+    *active_ref.borrow_mut() = props.active;
+    let edit_open_counter = use_mut_ref(|| 0u64);
     let guide_generation = use_mut_ref(|| 0u64);
     // Bumped whenever the guide must refetch without its normal
     // inputs (channel, hours, page) changing. The counter cell
@@ -307,34 +386,56 @@ pub fn TvChannelsView(props: &TvChannelsViewProps) -> Html {
         let selected_channel_id = selected_channel_id.clone();
         let selected_channel_ref = selected_channel_ref.clone();
         let status_generation = status_generation.clone();
+        let status_in_flight = status_in_flight.clone();
+        let guide_since = guide_since.clone();
+        let guide_since_stack = guide_since_stack.clone();
+        let guide_anchor = guide_anchor.clone();
         Callback::from(move |show_spinner: bool| {
+            // One poll at a time: while a request is pending the
+            // tick is skipped instead of invalidating the pending
+            // result with a newer generation.
+            if status_in_flight.borrow().is_some() {
+                return;
+            }
             let services = services.clone();
             let channels = channels.clone();
             let loading = loading.clone();
             let selected_channel_id = selected_channel_id.clone();
             let selected_channel_ref = selected_channel_ref.clone();
             let status_generation = status_generation.clone();
+            let status_in_flight = status_in_flight.clone();
+            let guide_since = guide_since.clone();
+            let guide_since_stack = guide_since_stack.clone();
+            let guide_anchor = guide_anchor.clone();
             let generation = {
                 let mut gen = status_generation.borrow_mut();
                 *gen += 1;
                 *gen
             };
+            if !begin_status_poll(&mut status_in_flight.borrow_mut(), generation) {
+                return;
+            }
             if show_spinner {
                 loading.set(true);
             }
             yew::platform::spawn_local(async move {
                 let result = services.tv_channels.list_status().await;
+                finish_status_poll(&mut status_in_flight.borrow_mut(), generation);
                 if !generation_is_current(generation, *status_generation.borrow()) {
                     return;
                 }
                 match result {
                     Ok(list) => {
                         let current = selected_channel_ref.borrow().clone();
-                        let still_present = current.as_ref().is_some_and(|id| list.iter().any(|ch| &ch.id == id));
-                        if !still_present {
-                            let first = list.first().map(|ch| ch.id.clone());
-                            *selected_channel_ref.borrow_mut() = first.clone();
-                            selected_channel_id.set(first);
+                        let next_selection = selection_after_status_refresh(&current, &list);
+                        if next_selection != current {
+                            *selected_channel_ref.borrow_mut() = next_selection.clone();
+                            selected_channel_id.set(next_selection);
+                            // A new channel opens its guide on the
+                            // first page of a fresh window.
+                            guide_since.set(None);
+                            guide_since_stack.borrow_mut().clear();
+                            *guide_anchor.borrow_mut() = None;
                         }
                         channels.set(list);
                     }
@@ -352,6 +453,7 @@ pub fn TvChannelsView(props: &TvChannelsViewProps) -> Html {
     {
         let refresh_statuses = refresh_statuses.clone();
         let status_generation = status_generation.clone();
+        let status_in_flight = status_in_flight.clone();
         use_effect_with(props.active, move |active| {
             let interval = if *active {
                 refresh_statuses.emit(true);
@@ -363,9 +465,11 @@ pub fn TvChannelsView(props: &TvChannelsViewProps) -> Html {
                 None
             };
             let status_generation = status_generation.clone();
+            let status_in_flight = status_in_flight.clone();
             move || {
                 drop(interval);
                 *status_generation.borrow_mut() += 1;
+                *status_in_flight.borrow_mut() = None;
             }
         });
     }
@@ -403,9 +507,10 @@ pub fn TvChannelsView(props: &TvChannelsViewProps) -> Html {
         let guide_page = guide_page.clone();
         let guide_loading = guide_loading.clone();
         let guide_generation = guide_generation.clone();
+        let guide_anchor = guide_anchor.clone();
         use_effect_with(
-            (props.active, (*selected_channel_id).clone(), *guide_hours, *guide_offset, *guide_revision),
-            move |(active, channel_id, hours, offset, _revision)| {
+            (props.active, (*selected_channel_id).clone(), *guide_hours, *guide_since, *guide_revision),
+            move |(active, channel_id, hours, since, _revision)| {
                 let guide_generation = guide_generation.clone();
                 let generation = {
                     let mut gen = guide_generation.borrow_mut();
@@ -418,16 +523,25 @@ pub fn TvChannelsView(props: &TvChannelsViewProps) -> Html {
                         let guide_page = guide_page.clone();
                         let guide_loading = guide_loading.clone();
                         let guide_generation = guide_generation.clone();
+                        let guide_anchor = guide_anchor.clone();
                         let hours = *hours;
-                        let offset = *offset;
+                        let since = *since;
+                        let anchor = *guide_anchor.borrow();
                         guide_loading.set(true);
                         yew::platform::spawn_local(async move {
-                            let result = services.tv_channels.get_guide(&id, hours, offset, GUIDE_PAGE_LIMIT).await;
+                            let result =
+                                services.tv_channels.get_guide(&id, hours, 0, GUIDE_PAGE_LIMIT, anchor, since).await;
                             if !generation_is_current(generation, *guide_generation.borrow()) {
                                 return;
                             }
                             match result {
-                                Ok(page) => guide_page.set(page),
+                                Ok(Some(page)) => {
+                                    if anchor.is_none() {
+                                        *guide_anchor.borrow_mut() = Some(page.now_utc_ms);
+                                    }
+                                    guide_page.set(Some(page));
+                                }
+                                Ok(None) => guide_page.set(None),
                                 Err(err) => {
                                     services.toastr.error(err.to_string());
                                     guide_page.set(None);
@@ -619,10 +733,14 @@ pub fn TvChannelsView(props: &TvChannelsViewProps) -> Html {
         let selected_action_id = selected_action_id.clone();
         let channels = channels.clone();
         let selected_channel_id = selected_channel_id.clone();
-        let guide_offset = guide_offset.clone();
+        let guide_since = guide_since.clone();
+        let guide_since_stack = guide_since_stack.clone();
+        let guide_anchor = guide_anchor.clone();
         let guide_revision = guide_revision.clone();
         let guide_revision_counter = guide_revision_counter.clone();
         let preview_modal = preview_modal.clone();
+        let active_ref = active_ref.clone();
+        let edit_open_counter = edit_open_counter.clone();
         let edit_target = edit_target.clone();
         let config_ctx = config_ctx.clone();
         let services = services.clone();
@@ -640,12 +758,21 @@ pub fn TvChannelsView(props: &TvChannelsViewProps) -> Html {
                 "preview" => {
                     let services = services.clone();
                     let preview_modal = preview_modal.clone();
+                    let active_ref = active_ref.clone();
                     let channel_name = status.name.clone();
                     let channel_id = status.id.clone();
                     let unavailable = translate.t("LABEL.TV_CHANNEL_PREVIEW_UNAVAILABLE");
                     yew::platform::spawn_local(async move {
                         match services.tv_channels.get_preview_urls(&channel_id).await {
-                            Ok(Some(urls)) => preview_modal.set(Some(PreviewModalState { channel_name, urls })),
+                            Ok(Some(urls)) => {
+                                // The view stays mounted while another
+                                // tab is shown; a completion arriving
+                                // then must not open the dialog on
+                                // return without a new action.
+                                if preview_completion_should_open(*active_ref.borrow()) {
+                                    preview_modal.set(Some(PreviewModalState { channel_name, urls }));
+                                }
+                            }
                             Ok(None) => services.toastr.error(unavailable),
                             Err(err) => services.toastr.error(err.to_string()),
                         }
@@ -653,15 +780,15 @@ pub fn TvChannelsView(props: &TvChannelsViewProps) -> Html {
                 }
                 "guide" => {
                     let mut next_selected = (*selected_channel_id).clone();
-                    let mut next_offset = *guide_offset;
                     let next_rev = select_guide_channel_state(
                         &mut next_selected,
-                        &mut next_offset,
                         &mut guide_revision_counter.borrow_mut(),
                         &status.id,
                     );
                     selected_channel_id.set(next_selected);
-                    guide_offset.set(next_offset);
+                    guide_since.set(None);
+                    guide_since_stack.borrow_mut().clear();
+                    *guide_anchor.borrow_mut() = None;
                     guide_revision.set(next_rev);
                 }
                 "restart" if can_system_write => {
@@ -687,12 +814,18 @@ pub fn TvChannelsView(props: &TvChannelsViewProps) -> Html {
                         if let Some((directories, channel, siblings)) =
                             find_edit_target(&cfg.sources, &status.input_name, &status.name)
                         {
+                            let open_id = {
+                                let mut counter = edit_open_counter.borrow_mut();
+                                *counter += 1;
+                                *counter
+                            };
                             edit_target.set(Some(EditChannelTarget {
                                 input_name: status.input_name.clone(),
                                 original_channel_name: status.name.clone(),
                                 directories,
                                 channel,
                                 siblings,
+                                open_id,
                             }));
                         }
                     }
@@ -722,16 +855,9 @@ pub fn TvChannelsView(props: &TvChannelsViewProps) -> Html {
                 return;
             };
             let app_config = config_ctx.as_ref().and_then(|c| c.config.as_ref());
-            let mut next_edit_target = Some(target.clone());
-            let next_sources = match apply_channel_save_prepare_result(
-                prepare_channel_save_sources(
-                    app_config.map(|cfg| &cfg.sources),
-                    &target.input_name,
-                    &target.original_channel_name,
-                    updated,
-                ),
-                &mut next_edit_target,
-            ) {
+            let (next_edit_target, prepared) =
+                prepare_channel_edit_save(&target, app_config.map(|cfg| &cfg.sources), updated);
+            let next_sources = match prepared {
                 Ok(sources) => sources,
                 Err(err_key) => {
                     services.toastr.error(translate.t(err_key));
@@ -750,13 +876,21 @@ pub fn TvChannelsView(props: &TvChannelsViewProps) -> Html {
             let guide_revision_counter = guide_revision_counter.clone();
             let refresh_statuses = refresh_statuses.clone();
             let success_msg = translate.t("MESSAGES.SAVE.SOURCES_CONFIG.SUCCESS");
+            let submitted_open_id = target.open_id;
             edit_saving.set(true);
             yew::platform::spawn_local(async move {
                 match services.config.save_sources(next_sources, revision).await {
                     Ok(_) => {
                         services.toastr.success(success_msg);
                         let _ = services.config.get_server_config().await;
-                        edit_target.set(None);
+                        // Close only the exact draft that was
+                        // submitted: a completion landing after
+                        // the operator moved on must not dismiss
+                        // a dialog opened in the meantime.
+                        let current_open_id = (*edit_target).as_ref().map(|current| current.open_id);
+                        if edit_save_should_close(current_open_id, submitted_open_id) {
+                            edit_target.set(None);
+                        }
                         refresh_statuses.emit(false);
                         bump_guide_revision(&guide_revision_counter, &guide_revision);
                     }
@@ -842,13 +976,22 @@ pub fn TvChannelsView(props: &TvChannelsViewProps) -> Html {
 
     let edit_dialog = if let Some(target) = (*edit_target).clone() {
         let edit_target_close = edit_target.clone();
+        let edit_saving_close = edit_saving.clone();
         html! {
             <TvChannelDialog
                 initial={Some(target.channel)}
                 siblings={target.siblings}
                 directories={target.directories}
+                saving={*edit_saving}
                 on_save={on_edit_save}
-                on_close={Callback::from(move |()| edit_target_close.set(None))}
+                on_close={Callback::from(move |()| {
+                    // While a save runs the dialog stays open: its
+                    // completion closes the submitted draft, and a
+                    // dismissal in between must not strand it.
+                    if !*edit_saving_close {
+                        edit_target_close.set(None);
+                    }
+                })}
             />
         }
     } else {
@@ -862,8 +1005,65 @@ pub fn TvChannelsView(props: &TvChannelsViewProps) -> Html {
             .collect::<Vec<_>>(),
     );
 
-    let guide_panel =
-        render_guide_panel(&translate, &guide_page, *guide_loading, hours_options, &guide_hours, &guide_offset);
+    // Paging stays disabled until the displayed page belongs to
+    // the selected channel, so paging never applies the previous
+    // channel's offset to the new selection.
+    let guide_matches_selection = !*guide_loading
+        && guide_page
+            .as_ref()
+            .is_some_and(|page| selected_channel_id.as_ref().is_some_and(|id| id == &page.channel_id));
+    let guide_has_next = guide_matches_selection
+        && guide_page.as_ref().is_some_and(|page| can_next_page(page.offset, page.items.len(), page.total));
+    let guide_has_prev = guide_matches_selection && !guide_since_stack.borrow().is_empty();
+    let on_guide_next = {
+        let guide_since = guide_since.clone();
+        let guide_since_stack = guide_since_stack.clone();
+        let guide_page = guide_page.clone();
+        Callback::from(move |()| {
+            let Some(page) = (*guide_page).clone() else { return };
+            let Some(last) = page.items.last() else { return };
+            guide_since_stack.borrow_mut().push(*guide_since);
+            guide_since.set(Some(last.stop_utc_ms));
+        })
+    };
+    let on_guide_prev = {
+        let guide_since = guide_since.clone();
+        let guide_since_stack = guide_since_stack.clone();
+        Callback::from(move |()| {
+            if let Some(previous) = guide_since_stack.borrow_mut().pop() {
+                guide_since.set(previous);
+            }
+        })
+    };
+    let on_guide_hours = {
+        let guide_hours = guide_hours.clone();
+        let guide_since = guide_since.clone();
+        let guide_since_stack = guide_since_stack.clone();
+        let guide_anchor = guide_anchor.clone();
+        Callback::from(move |(_, selection): (String, DropDownSelection)| {
+            if let DropDownSelection::Single(val) = selection {
+                if let Ok(hours) = val.parse::<u64>() {
+                    guide_hours.set(hours);
+                    guide_since.set(None);
+                    guide_since_stack.borrow_mut().clear();
+                    *guide_anchor.borrow_mut() = None;
+                }
+            }
+        })
+    };
+    let now_utc_ms = u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap_or(0);
+    let guide_panel = render_guide_panel(
+        &translate,
+        &guide_page,
+        *guide_loading,
+        hours_options,
+        on_guide_hours,
+        guide_has_prev,
+        guide_has_next,
+        on_guide_prev,
+        on_guide_next,
+        now_utc_ms,
+    );
 
     html! {
         <div class="tp__tv-channels tp__list-view">
@@ -874,8 +1074,11 @@ pub fn TvChannelsView(props: &TvChannelsViewProps) -> Html {
                         name="refresh_tv_channels"
                         icon="Refresh"
                         hint={translate.t("LABEL.REFRESH")}
-                        onclick={Callback::from({ let guide_revision = guide_revision.clone(); let guide_revision_counter = guide_revision_counter.clone(); move |_| {
+                        onclick={Callback::from({ let guide_revision = guide_revision.clone(); let guide_revision_counter = guide_revision_counter.clone(); let guide_since = guide_since.clone(); let guide_since_stack = guide_since_stack.clone(); let guide_anchor = guide_anchor.clone(); move |_| {
                             refresh_statuses.emit(true);
+                            guide_since.set(None);
+                            guide_since_stack.borrow_mut().clear();
+                            *guide_anchor.borrow_mut() = None;
                             bump_guide_revision(&guide_revision_counter, &guide_revision);
                         } })}
                     />
@@ -926,57 +1129,40 @@ pub fn TvChannelsView(props: &TvChannelsViewProps) -> Html {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_guide_panel(
     translate: &YewI18n,
     guide_page: &Option<TvChannelGuidePageDto>,
     guide_loading: bool,
     hours_options: Rc<Vec<DropDownOption>>,
-    guide_hours: &UseStateHandle<u64>,
-    guide_offset: &UseStateHandle<usize>,
+    on_hours_select: Callback<(String, DropDownSelection)>,
+    has_prev: bool,
+    has_next: bool,
+    on_prev_page: Callback<()>,
+    on_next_page: Callback<()>,
+    now_utc_ms: u64,
 ) -> Html {
-    let on_hours_select = {
-        let guide_hours = guide_hours.clone();
-        let guide_offset = guide_offset.clone();
-        Callback::from(move |(_, selection): (String, DropDownSelection)| {
-            if let DropDownSelection::Single(val) = selection {
-                if let Ok(hours) = val.parse::<u64>() {
-                    guide_hours.set(hours);
-                    guide_offset.set(0);
-                }
-            }
-        })
-    };
-
-    let (title_suffix, bounds_text, has_prev, has_next, prev_offset, next_offset) = if let Some(page) = guide_page {
+    let (title_suffix, bounds_text) = if let Some(page) = guide_page {
         let bounds = guide_page_bounds(page.offset, page.items.len(), page.total)
             .map_or_else(|| format!("0 / {}", page.total), |(s, e)| format!("{s}-{e} / {}", page.total));
-        let prev = page.offset.saturating_sub(GUIDE_PAGE_LIMIT);
-        let next = page.offset.saturating_add(GUIDE_PAGE_LIMIT);
-        (
-            format!(" - {}", page.channel_name),
-            bounds,
-            can_prev_page(page.offset),
-            can_next_page(page.offset, page.items.len(), page.total),
-            prev,
-            next,
-        )
+        (format!(" - {}", page.channel_name), bounds)
     } else {
-        (String::new(), String::new(), false, false, 0, 0)
+        (String::new(), String::new())
     };
 
     let on_prev = {
-        let guide_offset = guide_offset.clone();
+        let on_prev_page = on_prev_page.clone();
         Callback::from(move |_| {
             if has_prev {
-                guide_offset.set(prev_offset);
+                on_prev_page.emit(());
             }
         })
     };
     let on_next = {
-        let guide_offset = guide_offset.clone();
+        let on_next_page = on_next_page.clone();
         Callback::from(move |_| {
             if has_next {
-                guide_offset.set(next_offset);
+                on_next_page.emit(());
             }
         })
     };
@@ -1012,12 +1198,17 @@ fn render_guide_panel(
                     None => html! { <NoContent /> },
                     Some(page) if page.items.is_empty() => html! { <NoContent /> },
                     Some(page) => page.items.iter().map(|item| {
-                        let row_cls = classes!("tp__tv-guide__item", item.is_current.then_some("tp__tv-guide__item--current"));
+                        // The LIVE marker follows the clock, not the
+                        // fetch time: the status poll rerenders this
+                        // panel, so the marker moves on as playout
+                        // advances without refetching or repaging.
+                        let is_current = guide_item_is_current(item.start_utc_ms, item.stop_utc_ms, now_utc_ms);
+                        let row_cls = classes!("tp__tv-guide__item", is_current.then_some("tp__tv-guide__item--current"));
                         html! {
                             <div class={row_cls}>
                                 <span class="tp__tv-guide__time">{ format_guide_item_time(item.start_utc_ms, item.stop_utc_ms) }</span>
                                 <span class="tp__tv-guide__title">{ &item.title }</span>
-                                { if item.is_current {
+                                { if is_current {
                                     html! { <span class="tp__tv-guide__live">{ translate.t("LABEL.LIVE") }</span> }
                                 } else {
                                     html! {}
@@ -1053,11 +1244,9 @@ mod tests {
     fn guide_paging_bounds_and_flags_work_for_empty_and_partial_pages() {
         assert_eq!(guide_page_bounds(0, 0, 0), None);
         assert_eq!(guide_page_bounds(0, 20, 45), Some((1, 20)));
-        assert!(!can_prev_page(0));
         assert!(can_next_page(0, 20, 45));
 
         assert_eq!(guide_page_bounds(40, 5, 45), Some((41, 45)));
-        assert!(can_prev_page(40));
         assert!(!can_next_page(40, 5, 45));
     }
 
@@ -1084,7 +1273,7 @@ mod tests {
             name: "One".intern(),
             number: Some(1),
             schedule: vec![TvScheduleItemDto {
-                collection: TvCollectionDto { filter: Some("Group ~ \"A\"".to_string()) },
+                collection: TvCollectionDto { filter: Some("Group ~ \"A\"".to_string()), t_filter: None },
                 ..TvScheduleItemDto::default()
             }],
             ..TvChannelDto::default()
@@ -1182,11 +1371,9 @@ mod tests {
     #[test]
     fn selecting_guide_for_already_selected_channel_advances_revision() {
         let mut selected = Some("ch-1".to_string());
-        let mut offset = 0usize;
         let mut counter = 5u32;
-        let rev = select_guide_channel_state(&mut selected, &mut offset, &mut counter, "ch-1");
+        let rev = select_guide_channel_state(&mut selected, &mut counter, "ch-1");
         assert_eq!(selected.as_deref(), Some("ch-1"));
-        assert_eq!(offset, 0);
         assert_eq!(rev, 6);
     }
 
@@ -1206,20 +1393,127 @@ mod tests {
 
     #[test]
     fn stale_channel_save_keeps_edit_dialog_draft_open() {
-        let mut target = Some(EditChannelTarget {
+        let target = EditChannelTarget {
             input_name: "tv_in".to_string(),
             original_channel_name: "One".to_string(),
             channel: TvChannelDto { name: "One".intern(), ..TvChannelDto::default() },
             siblings: Vec::new(),
             directories: Vec::new(),
-        });
+            open_id: 1,
+        };
         let updated = TvChannelDto { name: "DraftName".intern(), ..TvChannelDto::default() };
         let empty = SourcesConfigDto::default();
-        let res = apply_channel_save_prepare_result(
-            prepare_channel_save_sources(Some(&empty), "tv_in", "One", updated),
-            &mut target,
-        );
+        // The stale-revision prepare failure is the exact branch the
+        // save callback installs: it must hand back the open target
+        // so the callback re-installs it and the dialog stays open.
+        let (next_target, res) = prepare_channel_edit_save(&target, Some(&empty), updated.clone());
         assert_eq!(res, Err("MESSAGES.PLAYLIST_EXPLORER.STALE_REVISION"));
-        assert!(target.is_some(), "prepare failure must keep the edit dialog and draft open");
+        assert_eq!(next_target, Some(target.clone()), "prepare failure must keep the edit dialog open");
+
+        // A successful prepare also keeps the target installed; the
+        // callback clears it only after the async save succeeds.
+        let sources = SourcesConfigDto {
+            inputs: vec![ConfigInputDto {
+                name: "tv_in".intern(),
+                input_type: InputType::TvChannel,
+                channels: Some(vec![target.channel.clone()]),
+                ..ConfigInputDto::default()
+            }],
+            ..SourcesConfigDto::default()
+        };
+        let (next_target, res) = prepare_channel_edit_save(&target, Some(&sources), updated);
+        assert_eq!(next_target, Some(target));
+        let saved_name = res
+            .ok()
+            .and_then(|saved| saved.inputs.into_iter().next())
+            .and_then(|input| input.channels)
+            .and_then(|channels| channels.into_iter().next())
+            .map(|channel| channel.name);
+        assert_eq!(saved_name.as_deref(), Some("DraftName"));
+    }
+
+    #[test]
+    fn prepare_channel_save_rejects_overwriting_channel_modified_under_newer_revision() {
+        let opened_channel = TvChannelDto { name: "One".intern(), number: Some(1), ..TvChannelDto::default() };
+        let server_channel = TvChannelDto { name: "One".intern(), number: Some(99), ..TvChannelDto::default() };
+        let other_channel = TvChannelDto { name: "Two".intern(), number: Some(2), ..TvChannelDto::default() };
+        let mut input = ConfigInputDto::new_with_type(InputType::TvChannel);
+        input.name = "tv_in".intern();
+        input.channels = Some(vec![server_channel, other_channel]);
+        let latest_sources = SourcesConfigDto { inputs: vec![input], ..SourcesConfigDto::default() };
+        let updated = TvChannelDto { name: "One".intern(), number: Some(2), ..TvChannelDto::default() };
+        assert!(
+            opened_channel != latest_sources.inputs[0].channels.as_ref().unwrap()[0],
+            "server channel changed since open"
+        );
+        let target = EditChannelTarget {
+            input_name: "tv_in".to_string(),
+            original_channel_name: "One".to_string(),
+            channel: opened_channel,
+            siblings: Vec::new(),
+            directories: Vec::new(),
+            open_id: 1,
+        };
+        let (next_target, res) = prepare_channel_edit_save(&target, Some(&latest_sources), updated.clone());
+        assert_eq!(res, Err("MESSAGES.PLAYLIST_EXPLORER.STALE_REVISION"));
+        assert_eq!(next_target, Some(target.clone()), "the stale draft stays open for the operator");
+
+        // An unchanged channel still applies to the latest
+        // sources, preserving the other channel's newer edit.
+        let mut fresh_sources = latest_sources.clone();
+        fresh_sources.inputs[0].channels.as_mut().unwrap()[0].number = Some(1);
+        fresh_sources.inputs[0].channels.as_mut().unwrap()[1].number = Some(22);
+        let (_, res) = prepare_channel_edit_save(&target, Some(&fresh_sources), updated);
+        let saved = res.expect("unchanged channel saves onto latest sources");
+        let channels = saved.inputs[0].channels.as_ref().unwrap();
+        assert_eq!(channels[0].number, Some(2));
+        assert_eq!(channels[1].number, Some(22), "another channel's newer edit is preserved");
+    }
+
+    #[test]
+    fn status_poll_slot_skips_ticks_while_a_slow_poll_runs() {
+        let mut in_flight = None;
+        assert!(begin_status_poll(&mut in_flight, 1));
+        assert!(!begin_status_poll(&mut in_flight, 2), "a tick during a slow poll must be skipped");
+        assert_eq!(in_flight, Some(1));
+        finish_status_poll(&mut in_flight, 2);
+        assert_eq!(in_flight, Some(1), "a superseded generation must not release the slot");
+        finish_status_poll(&mut in_flight, 1);
+        assert_eq!(in_flight, None);
+        assert!(begin_status_poll(&mut in_flight, 3), "the next tick polls again after completion");
+    }
+
+    #[test]
+    fn status_refresh_selection_falls_back_to_first_channel_only_when_current_disappears() {
+        let list = vec![status("ch-a", "A"), status("ch-b", "B")];
+        assert_eq!(
+            selection_after_status_refresh(&Some("ch-b".to_string()), &list),
+            Some("ch-b".to_string()),
+            "a retained channel keeps its page and selection"
+        );
+        assert_eq!(selection_after_status_refresh(&Some("ch-gone".to_string()), &list), Some("ch-a".to_string()));
+        assert_eq!(selection_after_status_refresh(&None, &list), Some("ch-a".to_string()));
+        assert_eq!(selection_after_status_refresh(&Some("ch-a".to_string()), &[]), None);
+    }
+
+    #[test]
+    fn preview_completion_opens_only_while_the_view_is_active() {
+        assert!(preview_completion_should_open(true));
+        assert!(!preview_completion_should_open(false));
+    }
+
+    #[test]
+    fn edit_save_completion_closes_only_the_submitted_draft() {
+        assert!(edit_save_should_close(Some(7), 7));
+        assert!(!edit_save_should_close(Some(8), 7), "a newer dialog must not be closed by an older save");
+        assert!(!edit_save_should_close(None, 7), "a cancelled dialog is already closed");
+    }
+
+    #[test]
+    fn guide_current_marker_uses_start_inclusive_stop_exclusive_bounds() {
+        assert!(guide_item_is_current(1_000, 2_000, 1_000));
+        assert!(guide_item_is_current(1_000, 2_000, 1_999));
+        assert!(!guide_item_is_current(1_000, 2_000, 2_000));
+        assert!(!guide_item_is_current(1_000, 2_000, 999));
     }
 }

@@ -31,12 +31,13 @@ pub use supervisor::{
 };
 pub use tv::{
     hls::{
-        build_ffmpeg_args, build_ffmpeg_args_with_options, build_ffmpeg_args_with_slate_text, channel_dir_name,
-        clean_channel_dir, clean_tv_channel_dirs, is_saturated, is_saturation_error, is_valid_segment_name,
-        pace_wait_ms, parse_ffmpeg_playlist, parse_segment_index, remove_channel_dir, render_playlist,
-        segment_file_name, tv_channel_dir, tv_playout_dir, tv_playout_file_name, ChunkPlan, FfmpegSegment, HlsOrigin,
-        SegmentRecord, StaticTvVideoSource, TvHlsHandle, TvHlsPipeline, TvHlsSettings, TvHwaccel, TvPlayoutItemPlan,
-        TvPlayoutSource, TvProfileSettings, TvVideoInfo, TvVideoSource, SATURATED_MESSAGE,
+        bound_segment_name, build_ffmpeg_args, build_ffmpeg_args_with_options, build_ffmpeg_args_with_slate_text,
+        channel_dir_name, clean_channel_dir, clean_tv_channel_dirs, is_saturated, is_saturation_error,
+        is_valid_segment_name, pace_wait_ms, parse_bound_segment_name, parse_ffmpeg_playlist, parse_segment_index,
+        remove_channel_dir, render_playlist, segment_file_name, tv_channel_dir, tv_playout_dir, tv_playout_file_name,
+        ChunkPlan, FfmpegSegment, HlsOrigin, SegmentRecord, StaticTvVideoSource, TvHlsHandle, TvHlsPipeline,
+        TvHlsSettings, TvHwaccel, TvPlayoutItemPlan, TvPlayoutSource, TvProfileSettings, TvVideoInfo, TvVideoSource,
+        SATURATED_MESSAGE,
     },
     render_xmltv, render_xmltv_channels,
     ts::{build_remux_args, TvTsHandle, TvTsPipeline, TvTsSettings, TS_LEAD_CHUNKS},

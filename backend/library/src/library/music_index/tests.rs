@@ -31,7 +31,7 @@ fn scan_dir(path: &str) -> MusicScanDir {
         name: String::new(),
         content_type: LibraryContentType::Music,
         recursive: true,
-        has_name_pattern: false,
+        name_pattern: String::new(),
     }
 }
 
@@ -492,7 +492,7 @@ fn overlapping_folders_keep_separate_directory_nodes() {
             name: String::new(),
             content_type: LibraryContentType::Music,
             recursive: false,
-            has_name_pattern: false,
+            name_pattern: String::new(),
         },
     ];
     let index = build(&entries, &dirs);
@@ -523,7 +523,7 @@ fn overlapping_folder_dir_id_stays_stable_when_sibling_gains_a_track() {
             name: String::new(),
             content_type: LibraryContentType::Music,
             recursive: false,
-            has_name_pattern: false,
+            name_pattern: String::new(),
         },
     ];
     let deep_only = build(&[track("/music/archive/sub/Deep.mp3", "Deep", "Artist", "Album")], &dirs);
@@ -1036,7 +1036,7 @@ fn pattern_root_keeps_pattern_names_even_with_a_stored_folder_decision() {
         folders: HashMap::from([(folder_cache_key(Path::new("/pattern"), Path::new("DarioMoreno")), decision)]),
         ..Default::default()
     };
-    let pattern_dir = MusicScanDir { has_name_pattern: true, ..scan_dir("/pattern") };
+    let pattern_dir = MusicScanDir { name_pattern: "{artist}/{album}/{title}".to_string(), ..scan_dir("/pattern") };
     let index = MusicIndex::build_with_deezer(&entries, &[pattern_dir], ARTICLES, &deezer);
     assert_eq!(index.artists().len(), 1);
     assert_eq!(index.artists()[0].name.as_ref(), UNKNOWN_ARTIST);
@@ -1190,7 +1190,7 @@ fn folder_names_come_from_the_directory_names_and_ids_stay_position_based() {
         name: name.to_string(),
         content_type: LibraryContentType::Music,
         recursive: true,
-        has_name_pattern: false,
+        name_pattern: String::new(),
     };
     // Without names the folders carry the last path component.
     let unnamed = build(&entries, &[scan_dir("/one"), scan_dir("/two")]);
@@ -1345,7 +1345,7 @@ fn non_recursive_music_root_excludes_subdirectory_tracks_from_index() {
         name: String::new(),
         content_type: LibraryContentType::Music,
         recursive: false,
-        has_name_pattern: false,
+        name_pattern: String::new(),
     }];
     let index = build(&entries, &dirs);
     let paths: Vec<&str> = index.tracks().iter().map(|track| track.path.as_ref()).collect();
@@ -1704,6 +1704,46 @@ fn artist_override_moves_untagged_album_out_of_unknown_artist() {
     assert_eq!(dario.album_count, 1);
     assert!(dario.is_album_artist);
     assert!(!index.artists().iter().any(|artist| artist.name.as_ref() == UNKNOWN_ARTIST));
+}
+
+#[test]
+fn artist_override_follows_pattern_derived_album_artist() {
+    let path = "/pattern/Album Folder/Artist Folder/Song.mp3";
+    let entries = vec![entry(
+        path,
+        MusicMetadata {
+            title: "Song".to_string(),
+            artist: "Artist Folder".to_string(),
+            album_artist: Some("Artist Folder".to_string()),
+            album: "Album Folder".to_string(),
+            artists: vec!["Artist Folder".to_string()],
+            album_artists: vec!["Artist Folder".to_string()],
+            source: crate::library::MetadataSource::EmbeddedTags,
+            ..MusicMetadata::default()
+        },
+    )];
+    let overrides = std::collections::BTreeMap::from([(
+        path.to_string(),
+        crate::library::TrackMetadataOverride {
+            artist: Some("Override Artist".to_string()),
+            ..crate::library::TrackMetadataOverride::default()
+        },
+    )]);
+    let dir = MusicScanDir { name_pattern: "{album}/{artist}/{title}".to_string(), ..scan_dir("/pattern") };
+    let index = MusicIndex::build_with_deezer_and_overrides(
+        &entries,
+        &[dir],
+        ARTICLES,
+        &crate::library::DeezerArtwork::default(),
+        &overrides,
+    );
+    assert_eq!(index.tracks().len(), 1);
+    assert_eq!(index.tracks()[0].album_artist_ids.len(), 1);
+    assert_eq!(
+        index.artists()[index.tracks()[0].album_artist_ids[0]].name.as_ref(),
+        "Override Artist",
+        "an artist override follows the pattern-derived album artist"
+    );
 }
 
 #[test]

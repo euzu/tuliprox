@@ -94,13 +94,19 @@ pub struct TvPlayoutItemPlan {
     pub duration_ms: u64,
     pub offset_ms: u64,
     pub end_utc_ms: Option<u64>,
+    pub start_utc_ms: Option<u64>,
 }
 
 /// Resolves scheduled items dynamically across the playout horizon.
 /// Hosts implement this over a shared, extensible [`TvPlayout`]; tests
 /// and static snapshots use [`TvPlayout`] directly.
 pub trait TvPlayoutSource: Send + Sync {
-    fn initial_item(&self, start_id: &str, start_offset_ms: u64) -> Option<TvPlayoutItemPlan>;
+    fn initial_item(
+        &self,
+        start_id: &str,
+        start_offset_ms: u64,
+        start_utc_ms: Option<u64>,
+    ) -> Option<TvPlayoutItemPlan>;
     fn item_after(&self, cursor_ms: u64) -> Option<TvPlayoutItemPlan>;
 }
 
@@ -136,10 +142,20 @@ fn initial_item_index(items: &[TvPlayoutItem], start_id: &str, start_offset_ms: 
 }
 
 impl TvPlayoutSource for TvPlayout {
-    fn initial_item(&self, start_id: &str, start_offset_ms: u64) -> Option<TvPlayoutItemPlan> {
+    fn initial_item(
+        &self,
+        start_id: &str,
+        start_offset_ms: u64,
+        start_utc_ms: Option<u64>,
+    ) -> Option<TvPlayoutItemPlan> {
         let now_ms = epoch_ms_now();
         let items = self.items();
-        let index = initial_item_index(items, start_id, start_offset_ms, now_ms)?;
+        // An explicit occurrence wins outright; the nearest-slot
+        // guess below replays the covering slot when a boundary
+        // restart joins the next slot of the same candidate.
+        let index = start_utc_ms
+            .and_then(|start| items.iter().position(|item| item.candidate_id == start_id && item.start_utc_ms == start))
+            .or_else(|| initial_item_index(items, start_id, start_offset_ms, now_ms))?;
         let item = &items[index];
         Some(TvPlayoutItemPlan {
             candidate_id: item.candidate_id.clone(),
@@ -147,6 +163,7 @@ impl TvPlayoutSource for TvPlayout {
             duration_ms: item.duration_ms,
             offset_ms: start_offset_ms,
             end_utc_ms: Some(item.end_utc_ms()),
+            start_utc_ms: Some(item.start_utc_ms),
         })
     }
 
@@ -163,6 +180,7 @@ impl TvPlayoutSource for TvPlayout {
             duration_ms: item.duration_ms,
             offset_ms,
             end_utc_ms: Some(item.end_utc_ms()),
+            start_utc_ms: Some(item.start_utc_ms),
         })
     }
 }
@@ -176,6 +194,7 @@ struct SeqItem {
     path: Option<PathBuf>,
     duration_ms: u64,
     offset_ms: u64,
+    start_utc_ms: Option<u64>,
 }
 
 fn epoch_ms_now() -> u64 {
@@ -215,7 +234,7 @@ fn absolutize_path(path: &Path) -> PathBuf {
 fn chunk_below_frame(take_ms: u64, fps: u32) -> bool { fps > 0 && take_ms < 1000u64.div_ceil(u64::from(fps)) }
 
 enum WorkerCursor {
-    Start { candidate_id: String, offset_ms: u64 },
+    Start { candidate_id: String, offset_ms: u64, start_utc_ms: Option<u64> },
     AtUtcMs(u64),
     Exhausted,
 }
@@ -223,7 +242,13 @@ enum WorkerCursor {
 fn resolve_seq_item(plan: TvPlayoutItemPlan, source: &dyn TvVideoSource) -> SeqItem {
     let path =
         if plan.is_slate { None } else { source.video(&plan.candidate_id).and_then(|info| existing_path(&info)) };
-    SeqItem { candidate_id: plan.candidate_id, path, duration_ms: plan.duration_ms, offset_ms: plan.offset_ms }
+    SeqItem {
+        candidate_id: plan.candidate_id,
+        path,
+        duration_ms: plan.duration_ms,
+        offset_ms: plan.offset_ms,
+        start_utc_ms: plan.start_utc_ms,
+    }
 }
 
 fn next_worker_item(
@@ -232,8 +257,8 @@ fn next_worker_item(
     cursor: &mut WorkerCursor,
 ) -> Option<SeqItem> {
     match std::mem::replace(cursor, WorkerCursor::Exhausted) {
-        WorkerCursor::Start { candidate_id, offset_ms } => {
-            if let Some(plan) = playout.initial_item(&candidate_id, offset_ms) {
+        WorkerCursor::Start { candidate_id, offset_ms, start_utc_ms } => {
+            if let Some(plan) = playout.initial_item(&candidate_id, offset_ms, start_utc_ms) {
                 if let Some(end_utc_ms) = plan.end_utc_ms {
                     *cursor = WorkerCursor::AtUtcMs(end_utc_ms);
                 }
@@ -244,6 +269,7 @@ fn next_worker_item(
                     path: existing_path(&info),
                     duration_ms: info.duration_ms,
                     offset_ms,
+                    start_utc_ms: None,
                 })
             }
         }
@@ -282,6 +308,7 @@ fn build_sequence(
                     path: existing_path(&info),
                     duration_ms: info.duration_ms,
                     offset_ms: start_offset_ms,
+                    start_utc_ms: None,
                 }]
             }
             None => Vec::new(),
@@ -301,6 +328,7 @@ fn build_sequence(
                 path,
                 duration_ms: item.duration_ms,
                 offset_ms: if pos == 0 { start_offset_ms } else { 0 },
+                start_utc_ms: Some(item.start_utc_ms),
             }
         })
         .collect()
@@ -352,6 +380,9 @@ struct Session {
     core: SessionCore,
     exited_tx: watch::Sender<bool>,
     exited_rx: watch::Receiver<bool>,
+    /// Chunk the worker is encoding. `PauseOnIdle` reads the
+    /// live position from it at idle stop.
+    current_item: Mutex<Option<CurrentChunk>>,
 }
 
 impl std::ops::Deref for Session {
@@ -360,10 +391,20 @@ impl std::ops::Deref for Session {
     fn deref(&self) -> &Self::Target { &self.core }
 }
 
+/// The chunk the worker is currently encoding.
+#[derive(Debug, Clone)]
+struct CurrentChunk {
+    candidate_id: String,
+    seek_ms: u64,
+    take_ms: u64,
+    started: Instant,
+    start_utc_ms: Option<u64>,
+}
+
 impl Session {
     fn new() -> Self {
         let (exited_tx, exited_rx) = watch::channel(false);
-        Self { core: SessionCore::new(), exited_tx, exited_rx }
+        Self { core: SessionCore::new(), exited_tx, exited_rx, current_item: Mutex::new(None) }
     }
 
     fn mark_worker_done(&self) {
@@ -372,6 +413,29 @@ impl Session {
     }
 
     fn worker_finished(&self) -> bool { self.core.done() }
+
+    fn set_current_item(&self, candidate_id: &str, seek_ms: u64, take_ms: u64, start_utc_ms: Option<u64>) {
+        let mut current = self.current_item.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        *current = Some(CurrentChunk {
+            candidate_id: candidate_id.to_string(),
+            seek_ms,
+            take_ms,
+            started: Instant::now(),
+            start_utc_ms,
+        });
+    }
+
+    /// Live position inside the item being encoded, from the
+    /// chunk seek plus wall time since the chunk started, capped
+    /// at the chunk end. Encoding runs ahead of realtime, so this
+    /// reads low inside a chunk but never below its seek.
+    fn position(&self) -> Option<(String, u64, Option<u64>)> {
+        let current = self.current_item.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()?;
+        let elapsed_ms = u64::try_from(current.started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let position_ms =
+            current.seek_ms.saturating_add(elapsed_ms).min(current.seek_ms.saturating_add(current.take_ms));
+        Some((current.candidate_id, position_ms, current.start_utc_ms))
+    }
 
     /// Resolves when the worker task actually ended (its done
     /// guard dropped), as opposed to a stop signal alone.
@@ -638,7 +702,7 @@ async fn run_chunk(
 /// Called from the worker at the first chunk of every item with
 /// the candidate id and the seek offset inside the item. The hook
 /// must not block the worker; hosts spawn their boundary handling.
-type TransitionHook = Arc<dyn Fn(String, u64) + Send + Sync>;
+type TransitionHook = Arc<dyn Fn(String, u64, Option<u64>) + Send + Sync>;
 
 /// Called when the worker exits without a stop request, with the
 /// id of the session that ended, so the supervisor can drop the
@@ -779,6 +843,7 @@ impl WorkerEncodeState {
 async fn run_worker(
     start_id: String,
     start_offset_ms: u64,
+    start_utc_ms: Option<u64>,
     playout: Arc<dyn TvPlayoutSource>,
     source: Arc<dyn TvVideoSource>,
     settings: TvHlsSettings,
@@ -789,13 +854,17 @@ async fn run_worker(
     session_id: u64,
     generation: u64,
     failure_hook: Option<FailureHook>,
+    done_guard: WorkerDoneGuard,
 ) {
-    let _done_guard = WorkerDoneGuard { session: Arc::clone(&session) };
+    // The caller constructs the guard before spawning, so an
+    // abort before the first poll still drops it (as a future
+    // capture) and signals the exit.
+    let _done_guard = done_guard;
     let wall_start = Instant::now();
     let lead_ms = u64::try_from(settings.lead.as_millis()).unwrap_or(u64::MAX);
     let mut encode = WorkerEncodeState::new(settings.hwaccel);
     let mut timeline_ms: u64 = 0;
-    let mut cursor = WorkerCursor::Start { candidate_id: start_id, offset_ms: start_offset_ms };
+    let mut cursor = WorkerCursor::Start { candidate_id: start_id, offset_ms: start_offset_ms, start_utc_ms };
     let mut failed = false;
     while !failed {
         let Some(item) = next_worker_item(playout.as_ref(), source.as_ref(), &mut cursor) else { break };
@@ -822,9 +891,12 @@ async fn run_worker(
                     () = tokio::time::sleep(Duration::from_millis(wait_ms)) => {}
                 }
             }
+            // Every chunk advances the live position; only the
+            // first chunk of an item announces the title transition.
+            session.set_current_item(&chunk.candidate_id, chunk.seek_ms, chunk.take_ms, item.start_utc_ms);
             if chunk.first_in_item {
                 if let Some(hook) = &transition_hook {
-                    hook(chunk.candidate_id.clone(), chunk.seek_ms);
+                    hook(chunk.candidate_id.clone(), chunk.seek_ms, item.start_utc_ms);
                 }
             }
             let result =
@@ -834,7 +906,7 @@ async fn run_worker(
                 // A file chunk that produced nothing (or stalled
                 // after its first segments) plays the slate for
                 // the uncovered span instead of silently advancing
-                // the timeline. If the slate also produces nothing
+                // the timeline. If the slate also falls short
                 // (or this chunk already was the slate), the worker
                 // exits so the failure hook releases the permit.
                 if chunk.source_path.is_some() {
@@ -860,11 +932,21 @@ async fn run_worker(
                                 &spawned_pids,
                             )
                             .await;
-                        if slate_result.covered_ms == 0 && !session.stop_requested() {
+                        // A slate cover that itself stalls short
+                        // of its span leaves the rest uncovered:
+                        // fail the worker instead of letting the
+                        // next chunk jump over the hole.
+                        let slate_covered_ms = slate_result.covered_ms.min(slate_take_ms);
+                        if partial_remainder_ms(slate_take_ms, slate_covered_ms, settings.profile.fps).is_some()
+                            && !session.stop_requested()
+                        {
                             failed = true;
                         }
                     }
-                } else if covered_ms == 0 {
+                } else if partial_remainder_ms(chunk.take_ms, covered_ms, settings.profile.fps).is_some() {
+                    // A planned slate chunk that produced less
+                    // than its span (beyond rounding) leaves a
+                    // hole: fail instead of advancing the timeline.
                     failed = true;
                 }
             }
@@ -923,6 +1005,9 @@ impl TvHlsHandle {
     /// True when the worker already ended, so installing this
     /// handle would only wedge viewers on a dead origin.
     pub fn is_dead(&self) -> bool { self.session.worker_finished() }
+
+    /// Live position inside the item being encoded.
+    pub fn position(&self) -> Option<(String, u64, Option<u64>)> { self.session.position() }
 
     /// Signals stop, joins the worker, and cleans the channel
     /// directory. Consumes the handle so a session cannot be shut
@@ -1011,7 +1096,7 @@ impl TvHlsPipeline {
         let channel_id = channel_id.into();
         let dir = settings.channel_dir(&channel_id);
         let grace = settings.retained_segments().saturating_sub(settings.window_segments.max(1));
-        let origin = Arc::new(HlsOrigin::new(dir, settings.window_segments, grace));
+        let origin = Arc::new(HlsOrigin::new(dir, settings.window_segments, grace, settings.target_duration_secs()));
         Self {
             settings,
             channel_id,
@@ -1061,7 +1146,12 @@ impl TvHlsPipeline {
 impl Pipeline for TvHlsPipeline {
     type Handle = TvHlsHandle;
 
-    async fn start(&self, candidate_id: &str, offset_ms: u64) -> Result<Self::Handle, PipelineError> {
+    async fn start(
+        &self,
+        candidate_id: &str,
+        offset_ms: u64,
+        start_utc_ms: Option<u64>,
+    ) -> Result<Self::Handle, PipelineError> {
         let permit = match &self.limiter {
             Some(limiter) => Some(
                 limiter
@@ -1077,8 +1167,15 @@ impl Pipeline for TvHlsPipeline {
         // before reusing the directory: two workers must never
         // share the channel directory.
         self.origin.reset().await;
-        let previous = { self.active_session.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take() };
-        let previous_abort = { self.active_abort.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take() };
+        // Clone the slots instead of taking them: cancelling this
+        // start during the wait must not drop the previous worker
+        // from its slot, or the next start would skip the wait and
+        // clean the directory under the old worker. The slots
+        // clear only once the exit is confirmed (the lifecycle
+        // lock serializes slot writers, so no new worker can land
+        // in between).
+        let previous = { self.active_session.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone() };
+        let previous_abort = { self.active_abort.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone() };
         if let Some(previous) = previous {
             previous.signal_stop();
             if tokio::time::timeout(self.settings.stop_timeout, previous.wait_worker_done()).await.is_err() {
@@ -1091,12 +1188,11 @@ impl Pipeline for TvHlsPipeline {
                     abort.abort();
                 }
                 if tokio::time::timeout(self.settings.stop_timeout, previous.wait_worker_done()).await.is_err() {
-                    *self.active_session.lock().unwrap_or_else(std::sync::PoisonError::into_inner) =
-                        Some(Arc::clone(&previous));
-                    *self.active_abort.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = previous_abort;
                     return Err(PipelineError::new("previous tv worker did not stop"));
                 }
             }
+            *self.active_session.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+            *self.active_abort.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         }
         clean_channel_dir(self.origin.dir()).await.map_err(|error| {
             PipelineError::new(format!("tv channel dir clean failed {}: {error}", self.origin.dir().display()))
@@ -1107,9 +1203,11 @@ impl Pipeline for TvHlsPipeline {
         let session_id = NEXT_SESSION_ID.fetch_add(1, Ordering::SeqCst);
         let transition_hook = self.transition_hook.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
         let failure_hook = self.failure_hook.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+        let done_guard = WorkerDoneGuard { session: Arc::clone(&session) };
         let worker = tokio::spawn(run_worker(
             candidate_id.to_string(),
             offset_ms,
+            start_utc_ms,
             Arc::clone(&self.playout),
             Arc::clone(&self.source),
             self.settings.clone(),
@@ -1120,6 +1218,7 @@ impl Pipeline for TvHlsPipeline {
             session_id,
             generation,
             failure_hook,
+            done_guard,
         ));
         *self.active_abort.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(worker.abort_handle());
         Ok(TvHlsHandle {
@@ -1139,6 +1238,8 @@ impl Pipeline for TvHlsPipeline {
     fn session_id(&self, handle: &Self::Handle) -> u64 { handle.session_id() }
 
     fn is_dead(&self, handle: &Self::Handle) -> bool { handle.is_dead() }
+
+    fn position(&self, handle: &Self::Handle) -> Option<(String, u64, Option<u64>)> { handle.position() }
 }
 
 #[cfg(test)]
@@ -1152,7 +1253,13 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     fn seq_item(id: &str, path: Option<&str>, duration_ms: u64, offset_ms: u64) -> SeqItem {
-        SeqItem { candidate_id: id.to_string(), path: path.map(PathBuf::from), duration_ms, offset_ms }
+        SeqItem {
+            candidate_id: id.to_string(),
+            path: path.map(PathBuf::from),
+            duration_ms,
+            offset_ms,
+            start_utc_ms: None,
+        }
     }
 
     #[test]
@@ -1232,7 +1339,8 @@ mod tests {
         let present = temp.path().join("a.mkv");
         std::fs::write(&present, b"x").unwrap();
         let missing = temp.path().join("b.mkv");
-        let playout = two_item_playout(epoch_ms_now());
+        let anchor_ms = epoch_ms_now();
+        let playout = two_item_playout(anchor_ms);
         let source = StaticTvVideoSource::new(vec![
             ("a".to_string(), TvVideoInfo::new(present.clone(), "A", 6000)),
             ("b".to_string(), TvVideoInfo::new(missing, "B", 6000)),
@@ -1241,8 +1349,20 @@ mod tests {
         assert_eq!(
             sequence,
             vec![
-                SeqItem { candidate_id: "a".into(), path: Some(present), duration_ms: 6000, offset_ms: 1500 },
-                SeqItem { candidate_id: "b".into(), path: None, duration_ms: 6000, offset_ms: 0 },
+                SeqItem {
+                    candidate_id: "a".into(),
+                    path: Some(present),
+                    duration_ms: 6000,
+                    offset_ms: 1500,
+                    start_utc_ms: Some(anchor_ms)
+                },
+                SeqItem {
+                    candidate_id: "b".into(),
+                    path: None,
+                    duration_ms: 6000,
+                    offset_ms: 0,
+                    start_utc_ms: Some(anchor_ms + 6_000)
+                },
             ]
         );
     }
@@ -1256,7 +1376,13 @@ mod tests {
         let source = StaticTvVideoSource::new(vec![("x".to_string(), TvVideoInfo::new(present.clone(), "X", 4000))]);
         assert_eq!(
             build_sequence(&playout, &source, "x", 500),
-            vec![SeqItem { candidate_id: "x".into(), path: Some(present), duration_ms: 4000, offset_ms: 500 }]
+            vec![SeqItem {
+                candidate_id: "x".into(),
+                path: Some(present),
+                duration_ms: 4000,
+                offset_ms: 500,
+                start_utc_ms: None
+            }]
         );
         assert_eq!(build_sequence(&playout, &source, "unknown", 0), [] as [SeqItem; 0]);
     }
@@ -1286,7 +1412,7 @@ mod tests {
             playout,
             Some(limiter),
         );
-        let error = pipeline.start("a", 0).await.err().unwrap();
+        let error = pipeline.start("a", 0, None).await.err().unwrap();
         assert!(is_saturated(&error), "{error}");
         assert!(is_saturation_error(&SupervisorError::Pipeline(error)));
         drop(held);
@@ -1312,7 +1438,7 @@ mod tests {
              for a in \"$@\"; do case \"$a\" in *drawtext*) exit 1;; esac; done\n\
              dir=$(dirname \"$last\")\n\
              printf x > \"$dir/seg-000000.ts\"\n\
-             printf '#EXTM3U\\n#EXT-X-VERSION:3\\n#EXT-X-TARGETDURATION:4\\n#EXT-X-MEDIA-SEQUENCE:0\\n#EXTINF:4.000000,\\nseg-000000.ts\\n' > \"$last\"\n\
+             printf '#EXTM3U\\n#EXT-X-VERSION:3\\n#EXT-X-TARGETDURATION:6\\n#EXT-X-MEDIA-SEQUENCE:0\\n#EXTINF:6.000000,\\nseg-000000.ts\\n' > \"$last\"\n\
              exit 0\n",
         )
         .unwrap();
@@ -1323,7 +1449,7 @@ mod tests {
         let playout = Arc::new(two_item_playout(epoch_ms_now()));
         let pipeline =
             TvHlsPipeline::new(settings, "input::Prime", Arc::new(StaticTvVideoSource::default()), playout, None);
-        let handle = pipeline.start("a", 0).await.unwrap();
+        let handle = pipeline.start("a", 0, None).await.unwrap();
         let origin = Arc::clone(pipeline.origin());
         let (_playlist, records) = wait_for(&origin, "plain slate segment", |_text, recs| !recs.is_empty()).await;
         assert_eq!(records[0].name, "seg-000000.ts");
@@ -1459,11 +1585,11 @@ mod tests {
         let pipeline = Arc::new(TvHlsPipeline::new(fast_settings(temp.path()), "input::Prime", source, playout, None));
         let boundary_seen = Arc::new(AtomicUsize::new(0));
         let hook_seen = Arc::clone(&boundary_seen);
-        pipeline.set_transition_hook(Arc::new(move |id, offset| {
+        pipeline.set_transition_hook(Arc::new(move |id, offset, _start_utc_ms| {
             hook_seen.fetch_add(1, Ordering::SeqCst);
             let _ = (id, offset);
         }));
-        let handle = pipeline.start("a", 0).await.unwrap();
+        let handle = pipeline.start("a", 0, None).await.unwrap();
         let origin = Arc::clone(pipeline.origin());
         let (playlist, records) = wait_for(&origin, "discontinuity segment", |text, recs| {
             text.contains("#EXT-X-DISCONTINUITY") && recs.len() >= 3
@@ -1502,7 +1628,7 @@ mod tests {
             TvVideoInfo::new(temp.path().join("gone.mp4"), "A", 6000),
         )]));
         let pipeline = TvHlsPipeline::new(fast_settings(temp.path()), "input::Prime", source, playout, None);
-        let handle = pipeline.start("a", 0).await.unwrap();
+        let handle = pipeline.start("a", 0, None).await.unwrap();
         let origin = Arc::clone(pipeline.origin());
         let (_playlist, records) = wait_for(&origin, "slate segment", |_text, recs| !recs.is_empty()).await;
         let slate_path = origin.segment(&records[0].name).await.unwrap();
@@ -1587,7 +1713,7 @@ mod tests {
         ));
         let source = Arc::new(StaticTvVideoSource::new(vec![("a".to_string(), TvVideoInfo::new(path_a, "A", 6000))]));
         let pipeline = TvHlsPipeline::new(fast_settings(temp.path()), "input::Prime", source, playout, None);
-        let handle = pipeline.start("a", 0).await.unwrap();
+        let handle = pipeline.start("a", 0, None).await.unwrap();
         let origin = Arc::clone(pipeline.origin());
         let deadline = Instant::now() + Duration::from_secs(10);
         let mut produced = Vec::new();
@@ -1691,9 +1817,14 @@ mod tests {
     }
 
     impl TvPlayoutSource for ExtendingPlayoutSource {
-        fn initial_item(&self, start_id: &str, start_offset_ms: u64) -> Option<TvPlayoutItemPlan> {
+        fn initial_item(
+            &self,
+            start_id: &str,
+            start_offset_ms: u64,
+            start_utc_ms: Option<u64>,
+        ) -> Option<TvPlayoutItemPlan> {
             let guard = self.playout.lock().unwrap();
-            guard.initial_item(start_id, start_offset_ms)
+            guard.initial_item(start_id, start_offset_ms, start_utc_ms)
         }
 
         fn item_after(&self, cursor_ms: u64) -> Option<TvPlayoutItemPlan> {
@@ -1760,10 +1891,10 @@ mod tests {
             playout_source,
             None,
         );
-        pipeline.set_transition_hook(Arc::new(move |id, _offset| {
+        pipeline.set_transition_hook(Arc::new(move |id, _offset, _start_utc_ms| {
             seen_hook.lock().unwrap().push(id);
         }));
-        let handle = pipeline.start("a", 0).await.unwrap();
+        let handle = pipeline.start("a", 0, None).await.unwrap();
         let deadline = Instant::now() + Duration::from_secs(10);
         while Instant::now() < deadline {
             if seen.lock().unwrap().len() >= 3 {
@@ -1800,7 +1931,7 @@ mod tests {
             continuation: None,
             fingerprint: String::new(),
         });
-        let plan = playout.initial_item("x", 0).unwrap();
+        let plan = playout.initial_item("x", 0, None).unwrap();
         assert_eq!(plan.duration_ms, 7_200_000, "the boundary restart must join the upcoming x, not the past one");
         assert_eq!(plan.end_utc_ms, Some(now_ms + 60_000 + 7_200_000));
     }
@@ -1844,7 +1975,7 @@ mod tests {
         pipeline.set_failure_hook(Arc::new(move |session_id| {
             reported_hook.lock().unwrap().push(session_id);
         }));
-        let handle = pipeline.start("missing", 0).await.unwrap();
+        let handle = pipeline.start("missing", 0, None).await.unwrap();
         let first_id = handle.session_id();
         assert_ne!(first_id, 0);
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -1859,7 +1990,7 @@ mod tests {
         assert!(generation_after_stop > generation_before_stop, "shutdown resets the origin generation");
         assert!(!pipeline.origin().register_as(SegmentRecord::new(9, 4000, false), generation_before_stop).await);
 
-        let second = pipeline.start("missing", 0).await.unwrap();
+        let second = pipeline.start("missing", 0, None).await.unwrap();
         let second_id = second.session_id();
         assert!(second_id > first_id);
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -1880,7 +2011,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let dir = temp.path().join("chan");
         std::fs::create_dir_all(&dir).unwrap();
-        let origin = HlsOrigin::new(dir, 6, 3);
+        let origin = HlsOrigin::new(dir, 6, 3, 6);
         let session = Arc::new(Session::new());
         session.signal_stop();
         let spawned_pids = shared_vec();
@@ -1926,10 +2057,11 @@ mod tests {
             epoch_ms_now(),
             4000,
         ));
-        let origin = Arc::new(HlsOrigin::new(temp.path().join("chan"), 6, 3));
+        let origin = Arc::new(HlsOrigin::new(temp.path().join("chan"), 6, 3, 6));
         let worker = tokio::spawn(run_worker(
             "missing".to_string(),
             0,
+            None,
             playout,
             Arc::new(StaticTvVideoSource::default()),
             fast_settings(temp.path()),
@@ -1940,11 +2072,38 @@ mod tests {
             7,
             0,
             Some(failure_hook),
+            WorkerDoneGuard { session: Arc::clone(&session) },
         ));
         tokio::time::timeout(Duration::from_secs(5), worker).await.unwrap().unwrap();
         assert_eq!(reported.lock().unwrap().clone(), vec![7]);
         assert!(done_at_hook.load(Ordering::SeqCst), "is_dead must already report the end inside the failure hook");
         assert!(session.worker_finished());
+    }
+
+    #[test]
+    fn initial_item_with_adjacent_same_candidate_slots() {
+        let now_ms = epoch_ms_now();
+        let item = |candidate_id: &str, start_utc_ms: u64, duration_ms: u64| crate::tv::TvPlayoutItem {
+            candidate_id: candidate_id.to_string(),
+            kind: TvItemKind::Scheduled,
+            schedule_index: Some(0),
+            start_utc_ms,
+            duration_ms,
+        };
+        let playout = TvPlayout::from_data(crate::tv::TvPlayoutData {
+            anchor_utc_ms: now_ms - 500,
+            horizon_ms: 60_000,
+            items: vec![item("x", now_ms - 500, 2_000), item("x", now_ms + 1_500, 3_000)],
+            enumerator_states: vec![],
+            filler_state: AnyEnumerator::chronological().snapshot(),
+            continuation: None,
+            fingerprint: String::new(),
+        });
+        // A boundary restart joining the second x must not replay
+        // the covering first x just because its start is nearer.
+        let plan = playout.initial_item("x", 0, Some(now_ms + 1_500)).unwrap();
+        assert_eq!(plan.duration_ms, 3_000, "the restart must join the upcoming x slot");
+        assert_eq!(plan.end_utc_ms, Some(now_ms + 1_500 + 3_000));
     }
 
     #[tokio::test]
@@ -1969,14 +2128,14 @@ mod tests {
             playout,
             None,
         );
-        let first = pipeline.start("missing", 0).await.unwrap();
+        let first = pipeline.start("missing", 0, None).await.unwrap();
         let first_generation = pipeline.origin().generation().await;
         let deadline = Instant::now() + Duration::from_secs(5);
         while !first.is_dead() {
             assert!(Instant::now() < deadline, "exhausted first worker must finish");
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        let second = pipeline.start("missing", 0).await.unwrap();
+        let second = pipeline.start("missing", 0, None).await.unwrap();
         let second_generation = pipeline.origin().generation().await;
         assert_eq!(second_generation, first_generation + 1);
         let seg_path = pipeline.origin().dir().join(crate::tv::hls::segment_file_name(0));
@@ -2016,13 +2175,13 @@ mod tests {
             continuation: None,
             fingerprint: String::new(),
         });
-        let plan = playout.initial_item("x", 0).unwrap();
+        let plan = playout.initial_item("x", 0, None).unwrap();
         assert_eq!(
             plan.end_utc_ms,
             Some(now_ms + 3_600_000 + 3_600_000),
             "offset 0 joins the upcoming slot, not the covering one"
         );
-        let resumed = playout.initial_item("x", 1_000).unwrap();
+        let resumed = playout.initial_item("x", 1_000, None).unwrap();
         assert_eq!(resumed.end_utc_ms, Some(now_ms + 3_600_000), "a positive offset resumes the covering slot");
     }
 
@@ -2046,7 +2205,7 @@ mod tests {
             session: Arc::new(Session::new()),
             session_id: 7,
             worker: Some(worker),
-            origin: Arc::new(HlsOrigin::new(temp.path().join("chan"), 6, 3)),
+            origin: Arc::new(HlsOrigin::new(temp.path().join("chan"), 6, 3, 6)),
             lifecycle: Arc::new(tokio::sync::Mutex::new(())),
             generation: 0,
             stop_timeout: Duration::from_secs(3_600),
@@ -2073,11 +2232,17 @@ mod tests {
             duration_ms: 4000,
             offset_ms: 0,
             end_utc_ms: Some(end_utc_ms),
+            start_utc_ms: None,
         }
     }
 
     impl TvPlayoutSource for EndlessPlayout {
-        fn initial_item(&self, _start_id: &str, _start_offset_ms: u64) -> Option<TvPlayoutItemPlan> {
+        fn initial_item(
+            &self,
+            _start_id: &str,
+            _start_offset_ms: u64,
+            _start_utc_ms: Option<u64>,
+        ) -> Option<TvPlayoutItemPlan> {
             Some(endless_plan(epoch_ms_now().saturating_add(4000)))
         }
 
@@ -2109,7 +2274,7 @@ mod tests {
             continuation: None,
             fingerprint: String::new(),
         });
-        let plan = playout.initial_item("a", 0).unwrap();
+        let plan = playout.initial_item("a", 0, None).unwrap();
         assert_eq!(plan.duration_ms, 1_800_000, "offset 0 must join the covering a, not the distant next a");
         assert_eq!(plan.end_utc_ms, Some(now_ms + 60_000));
     }
@@ -2189,7 +2354,7 @@ mod tests {
         let source = Arc::new(StaticTvVideoSource::new(vec![("a".to_string(), TvVideoInfo::new(media, "A", 4000))]));
         let pipeline =
             TvHlsPipeline::with_playout_source(settings, "input::Prime", source, Arc::new(EndlessPlayout), None);
-        let handle = pipeline.start("a", 0).await.unwrap();
+        let handle = pipeline.start("a", 0, None).await.unwrap();
         let origin = Arc::clone(pipeline.origin());
         let deadline = Instant::now() + Duration::from_secs(10);
         let mut records = Vec::new();
@@ -2203,6 +2368,80 @@ mod tests {
         pipeline.stop(handle).await;
         assert!(!records.is_empty(), "a file chunk with zero segments must fall back to slate");
         assert_eq!(records[0].name, "seg-000000.ts");
+    }
+
+    struct LongItemPlayout;
+
+    impl TvPlayoutSource for LongItemPlayout {
+        fn initial_item(
+            &self,
+            _start_id: &str,
+            _start_offset_ms: u64,
+            _start_utc_ms: Option<u64>,
+        ) -> Option<TvPlayoutItemPlan> {
+            Some(TvPlayoutItemPlan {
+                candidate_id: "a".to_string(),
+                is_slate: false,
+                duration_ms: 180_000,
+                offset_ms: 0,
+                end_utc_ms: Some(epoch_ms_now().saturating_add(180_000)),
+                start_utc_ms: None,
+            })
+        }
+
+        fn item_after(&self, cursor_ms: u64) -> Option<TvPlayoutItemPlan> {
+            Some(TvPlayoutItemPlan {
+                candidate_id: "a".to_string(),
+                is_slate: false,
+                duration_ms: 180_000,
+                offset_ms: 0,
+                end_utc_ms: Some(cursor_ms.saturating_add(180_000)),
+                start_utc_ms: None,
+            })
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn position_advances_past_the_first_chunk_of_a_long_item() {
+        let temp = tempfile::tempdir().unwrap();
+        let media = temp.path().join("a.mkv");
+        std::fs::write(&media, b"x").unwrap();
+        let count_file = temp.path().join("count");
+        let calls_file = temp.path().join("calls.log");
+        // Each chunk call covers its 60 s span with fifteen 4 s
+        // segments; the second chunk stalls inside its encoding so
+        // the test can read the live position mid-chunk.
+        let body = format!(
+            "#!/bin/sh\nn=0\n[ -f {} ] && n=$(cat {})\nn=$((n+1))\nprintf %s \"$n\" > {}\necho call >> {}\nif [ \"$n\" = \"2\" ]; then sleep 30; fi\nlast=\"\"\nstart=0\nprev=\"\"\nfor a in \"$@\"; do if [ \"$prev\" = \"-start_number\" ]; then start=\"$a\"; fi; prev=\"$a\"; last=\"$a\"; done\ndir=$(dirname \"$last\")\nprintf '#EXTM3U\\n#EXT-X-VERSION:3\\n#EXT-X-TARGETDURATION:4\\n#EXT-X-MEDIA-SEQUENCE:%s\\n' \"$start\" > \"$last\"\ni=0\nwhile [ \"$i\" -lt 15 ]; do\nidx=$((start+i))\nname=$(printf 'seg-%06d.ts' \"$idx\")\nprintf x > \"$dir/$name\"\nprintf '#EXTINF:4.000000,\\n%s\\n' \"$name\" >> \"$last\"\ni=$((i+1))\ndone\nexit 0\n",
+            count_file.display(),
+            count_file.display(),
+            count_file.display(),
+            calls_file.display()
+        );
+        let script = write_script(temp.path(), &body);
+        let mut settings = fast_settings(temp.path());
+        settings.ffmpeg_path = script;
+        let source = Arc::new(StaticTvVideoSource::new(vec![("a".to_string(), TvVideoInfo::new(media, "A", 180_000))]));
+        let pipeline =
+            TvHlsPipeline::with_playout_source(settings, "input::Prime", source, Arc::new(LongItemPlayout), None);
+        let handle = pipeline.start("a", 0, None).await.unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let calls = std::fs::read_to_string(&calls_file).unwrap_or_default();
+            if calls.lines().count() >= 2 {
+                break;
+            }
+            assert!(Instant::now() < deadline, "second chunk must start encoding");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let (candidate_id, position_ms, _) = handle.position().unwrap();
+        pipeline.stop(handle).await;
+        assert_eq!(candidate_id, "a");
+        assert!(
+            (60_000..120_000).contains(&position_ms),
+            "position {position_ms} must be inside the second chunk span"
+        );
     }
 
     #[cfg(unix)]
@@ -2222,7 +2461,7 @@ mod tests {
         pipeline.set_failure_hook(Arc::new(move |session_id| {
             reported_hook.lock().unwrap().push(session_id);
         }));
-        let handle = pipeline.start("a", 0).await.unwrap();
+        let handle = pipeline.start("a", 0, None).await.unwrap();
         let session_id = handle.session_id();
         let deadline = Instant::now() + Duration::from_secs(10);
         while !handle.is_dead() {
@@ -2265,7 +2504,7 @@ mod tests {
         settings.hwaccel = TvHwaccel::Vaapi;
         let source = Arc::new(StaticTvVideoSource::new(vec![("a".to_string(), TvVideoInfo::new(media, "A", 4000))]));
         let pipeline = TvHlsPipeline::new(settings, "input::Prime", source, playout, None);
-        let handle = pipeline.start("gone", 0).await.unwrap();
+        let handle = pipeline.start("gone", 0, None).await.unwrap();
         let calls_path = pipeline.origin().dir().join("calls.log");
         let deadline = Instant::now() + Duration::from_secs(15);
         let mut file_call = String::new();
@@ -2297,7 +2536,7 @@ mod tests {
         settings.poll_interval = Duration::from_millis(10);
         let dir = temp.path().join("chan");
         std::fs::create_dir_all(&dir).unwrap();
-        let origin = HlsOrigin::new(dir, 6, 3);
+        let origin = HlsOrigin::new(dir, 6, 3, 6);
         let generation = origin.generation().await;
         let session = Arc::new(Session::new());
         let chunk = ChunkPlan {
@@ -2336,7 +2575,7 @@ mod tests {
             playout,
             None,
         ));
-        let first = pipeline.start("a", 0).await.unwrap();
+        let first = pipeline.start("a", 0, None).await.unwrap();
         let pids_path = pipeline.origin().dir().join("pids.log");
         let deadline = Instant::now() + Duration::from_secs(10);
         let mut first_pid = String::new();
@@ -2350,7 +2589,7 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
         assert!(!first_pid.is_empty(), "first worker must spawn its chunk");
-        let second = pipeline.start("a", 0).await.unwrap();
+        let second = pipeline.start("a", 0, None).await.unwrap();
         let proc_path = PathBuf::from(format!("/proc/{first_pid}"));
         let deadline = Instant::now() + Duration::from_secs(3);
         let mut first_reaped = proc_path.exists();
@@ -2407,7 +2646,7 @@ mod tests {
         let source = Arc::new(StaticTvVideoSource::new(vec![("a".to_string(), TvVideoInfo::new(media, "A", 4000))]));
         let pipeline =
             TvHlsPipeline::with_playout_source(settings, "input::Prime", source, Arc::new(EndlessPlayout), None);
-        let handle = pipeline.start("a", 0).await.unwrap();
+        let handle = pipeline.start("a", 0, None).await.unwrap();
         let origin = Arc::clone(pipeline.origin());
         let deadline = Instant::now() + Duration::from_secs(20);
         let mut records = Vec::new();
@@ -2426,6 +2665,125 @@ mod tests {
             calls.lines().any(|line| line.contains("color=") && line.contains("-t 3")),
             "slate cover call: {calls}"
         );
+    }
+
+    /// Every call writes one 1 s segment and then stalls. A file
+    /// chunk stalls after 1 s of its 4 s span and its 3 s slate
+    /// cover stalls after 1 s: the uncovered span must fail the
+    /// worker instead of leaving a timeline hole.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn slate_cover_stalling_mid_remainder_fails_the_worker() {
+        let temp = tempfile::tempdir().unwrap();
+        let media = temp.path().join("a.mkv");
+        std::fs::write(&media, b"x").unwrap();
+        let body = "#!/bin/sh\n\
+            last=\"\"\nstart=0\nprev=\"\"\n\
+            for a in \"$@\"; do\n\
+              if [ \"$prev\" = \"-start_number\" ]; then start=\"$a\"; fi\n\
+              prev=\"$a\"\nlast=\"$a\"\n\
+            done\n\
+            dir=$(dirname \"$last\")\n\
+            name=$(printf 'seg-%06d.ts' \"$start\")\n\
+            printf x > \"$dir/$name\"\n\
+            printf '#EXTM3U\\n#EXT-X-VERSION:3\\n#EXT-X-TARGETDURATION:4\\n#EXT-X-MEDIA-SEQUENCE:%s\\n#EXTINF:1.000000,\\n%s\\n' \"$start\" \"$name\" > \"$last\"\n\
+            sleep 30\n\
+            exit 0\n";
+        let script = write_script(temp.path(), body);
+        let mut settings = fast_settings(temp.path());
+        settings.ffmpeg_path = script;
+        settings.segment_ms = 1000;
+        settings.startup_timeout = Duration::from_millis(200);
+        settings.poll_interval = Duration::from_millis(10);
+        let source = Arc::new(StaticTvVideoSource::new(vec![("a".to_string(), TvVideoInfo::new(media, "A", 4000))]));
+        let pipeline =
+            TvHlsPipeline::with_playout_source(settings, "input::Prime", source, Arc::new(EndlessPlayout), None);
+        let handle = pipeline.start("a", 0, None).await.unwrap();
+        let origin = Arc::clone(pipeline.origin());
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while !handle.is_dead() && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let dead = handle.is_dead();
+        let durations: Vec<u64> = origin.records().await.iter().map(|record| record.duration_ms).collect();
+        pipeline.stop(handle).await;
+        assert!(dead, "a slate cover that stalls mid-remainder must fail the worker");
+        assert_eq!(durations, [1000, 1000], "file segment and partial slate segment only");
+    }
+
+    struct EndlessSlatePlayout;
+
+    impl TvPlayoutSource for EndlessSlatePlayout {
+        fn initial_item(
+            &self,
+            _start_id: &str,
+            _start_offset_ms: u64,
+            _start_utc_ms: Option<u64>,
+        ) -> Option<TvPlayoutItemPlan> {
+            Some(TvPlayoutItemPlan {
+                candidate_id: "slate".to_string(),
+                is_slate: true,
+                duration_ms: 4000,
+                offset_ms: 0,
+                end_utc_ms: Some(epoch_ms_now().saturating_add(4000)),
+                start_utc_ms: None,
+            })
+        }
+
+        fn item_after(&self, cursor_ms: u64) -> Option<TvPlayoutItemPlan> {
+            Some(TvPlayoutItemPlan {
+                candidate_id: "slate".to_string(),
+                is_slate: true,
+                duration_ms: 4000,
+                offset_ms: 0,
+                end_utc_ms: Some(cursor_ms.saturating_add(4000)),
+                start_utc_ms: None,
+            })
+        }
+    }
+
+    /// A planned slate chunk that stalls after 1 s of its 4 s span
+    /// must fail the worker instead of leaving a timeline hole.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn planned_slate_stalling_mid_chunk_fails_the_worker() {
+        let temp = tempfile::tempdir().unwrap();
+        let body = "#!/bin/sh\n\
+            last=\"\"\nstart=0\nprev=\"\"\n\
+            for a in \"$@\"; do\n\
+              if [ \"$prev\" = \"-start_number\" ]; then start=\"$a\"; fi\n\
+              prev=\"$a\"\nlast=\"$a\"\n\
+            done\n\
+            dir=$(dirname \"$last\")\n\
+            name=$(printf 'seg-%06d.ts' \"$start\")\n\
+            printf x > \"$dir/$name\"\n\
+            printf '#EXTM3U\\n#EXT-X-VERSION:3\\n#EXT-X-TARGETDURATION:4\\n#EXT-X-MEDIA-SEQUENCE:%s\\n#EXTINF:1.000000,\\n%s\\n' \"$start\" \"$name\" > \"$last\"\n\
+            sleep 30\n\
+            exit 0\n";
+        let script = write_script(temp.path(), body);
+        let mut settings = fast_settings(temp.path());
+        settings.ffmpeg_path = script;
+        settings.segment_ms = 1000;
+        settings.startup_timeout = Duration::from_millis(200);
+        settings.poll_interval = Duration::from_millis(10);
+        let pipeline = TvHlsPipeline::with_playout_source(
+            settings,
+            "input::Prime",
+            Arc::new(StaticTvVideoSource::default()),
+            Arc::new(EndlessSlatePlayout),
+            None,
+        );
+        let handle = pipeline.start("slate", 0, None).await.unwrap();
+        let origin = Arc::clone(pipeline.origin());
+        let deadline = Instant::now() + Duration::from_secs(12);
+        while !handle.is_dead() && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let dead = handle.is_dead();
+        let durations: Vec<u64> = origin.records().await.iter().map(|record| record.duration_ms).collect();
+        pipeline.stop(handle).await;
+        assert!(dead, "a planned slate that stalls mid-chunk must fail the worker");
+        assert_eq!(durations, [1000], "only the partial slate segment stands");
     }
 
     /// A start must not reuse the channel directory while the
@@ -2450,25 +2808,145 @@ mod tests {
             Arc::new(two_item_playout(epoch_ms_now())),
             None,
         ));
-        pipeline.set_transition_hook(Arc::new(move |_id, _offset| {
+        pipeline.set_transition_hook(Arc::new(move |_id, _offset, _start_utc_ms| {
             if hook_seen.fetch_add(1, Ordering::SeqCst) == 0 {
                 hook_entered_seen.store(true, Ordering::SeqCst);
                 std::thread::sleep(Duration::from_millis(1500));
             }
         }));
-        let first = pipeline.start("a", 0).await.unwrap();
+        let first = pipeline.start("a", 0, None).await.unwrap();
         let deadline = Instant::now() + Duration::from_secs(10);
         while !hook_entered.load(Ordering::SeqCst) {
             assert!(Instant::now() < deadline, "first worker must reach its transition hook");
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        let second = pipeline.start("a", 0).await;
+        let second = pipeline.start("a", 0, None).await;
         let second_failed = second.is_err();
         assert!(second_failed, "start must fail while the previous worker is still alive");
         // Joining the first handle waits for its actual task end
         // past the hook sleep; only then may a retry start succeed.
         pipeline.stop(first).await;
-        let retry = pipeline.start("a", 0).await.unwrap();
+        let retry = pipeline.start("a", 0, None).await.unwrap();
         pipeline.stop(retry).await;
+    }
+
+    /// The first worker past its stop timeout sits in a
+    /// cancellable await that ignores stop (reaping a chunk whose
+    /// stderr pipe a sleeping grandchild still holds). The abort
+    /// in start must free it so the second start proceeds well
+    /// before the reap would finish on its own.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn start_aborts_a_worker_stuck_past_the_stop_timeout() {
+        let temp = tempfile::tempdir().unwrap();
+        let body = format!("#!/bin/sh\n{WRITE_SEGMENT_SH}sleep 30\n");
+        let script = write_script(temp.path(), &body);
+        let mut settings = fast_settings(temp.path());
+        settings.ffmpeg_path = script;
+        settings.stop_timeout = Duration::from_millis(200);
+        settings.poll_interval = Duration::from_millis(10);
+        let pipeline = Arc::new(TvHlsPipeline::new(
+            settings,
+            "input::Prime",
+            Arc::new(StaticTvVideoSource::default()),
+            Arc::new(two_item_playout(epoch_ms_now())),
+            None,
+        ));
+        let first = pipeline.start("a", 0, None).await.unwrap();
+        let origin = Arc::clone(pipeline.origin());
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while origin.records().await.is_empty() {
+            assert!(Instant::now() < deadline, "first worker must register a segment");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let second = pipeline.start("a", 0, None).await;
+        let second_ok = second.is_ok();
+        assert!(second_ok, "start must proceed after aborting the stuck previous worker");
+        let second = second.unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while origin.records().await.is_empty() {
+            assert!(Instant::now() < deadline, "second worker must register a segment");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        pipeline.stop(second).await;
+        pipeline.stop(first).await;
+    }
+
+    /// Dropping the handle before the spawned worker ever polls
+    /// aborts it before its done guard exists. The next start
+    /// must still see the worker as done instead of waiting out
+    /// both stop timeouts and wedging the slot.
+    #[tokio::test]
+    async fn dropping_the_handle_before_the_worker_polls_still_signals_done() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut settings = fast_settings(temp.path());
+        settings.stop_timeout = Duration::from_millis(200);
+        let pipeline = Arc::new(TvHlsPipeline::new(
+            settings,
+            "input::Prime",
+            Arc::new(StaticTvVideoSource::default()),
+            Arc::new(two_item_playout(epoch_ms_now())),
+            None,
+        ));
+        let first = pipeline.start("a", 0, None).await.unwrap();
+        drop(first);
+        let second = pipeline.start("a", 0, None).await;
+        assert!(second.is_ok(), "start after abort-before-poll must not wedge on the old worker");
+        pipeline.stop(second.unwrap()).await;
+    }
+
+    /// Cancelling a start while it waits for the previous worker
+    /// must not drop the previous worker from its slot: the next
+    /// start would skip the wait and share the channel directory
+    /// with the old worker.
+    #[tokio::test]
+    async fn cancelling_a_start_during_the_previous_wait_keeps_the_previous_worker_slotted() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut settings = fast_settings(temp.path());
+        settings.stop_timeout = Duration::from_secs(3_600);
+        let pipeline = Arc::new(TvHlsPipeline::new(
+            settings,
+            "input::Prime",
+            Arc::new(StaticTvVideoSource::default()),
+            Arc::new(two_item_playout(epoch_ms_now())),
+            None,
+        ));
+        let previous = Arc::new(Session::new());
+        *pipeline.active_session.lock().unwrap_or_else(std::sync::PoisonError::into_inner) =
+            Some(Arc::clone(&previous));
+        let sleeper = tokio::spawn(async { tokio::time::sleep(Duration::from_secs(3_600)).await });
+        *pipeline.active_abort.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(sleeper.abort_handle());
+        let start_task = tokio::spawn({
+            let pipeline = Arc::clone(&pipeline);
+            async move { pipeline.start("a", 0, None).await }
+        });
+        // The start signals the previous worker right before it
+        // waits for its exit; spin until that point so the slot
+        // assertions below run inside the wait, not before it.
+        let mut reached_wait = false;
+        for _ in 0..100_000 {
+            if previous.stop_requested() {
+                reached_wait = true;
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(reached_wait, "start must reach the previous-worker wait");
+        let slotted_during = {
+            let slot = pipeline.active_session.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            slot.as_ref().is_some_and(|held| Arc::ptr_eq(held, &previous))
+        };
+        assert!(slotted_during, "previous worker must stay slotted while start waits for it");
+        start_task.abort();
+        let _ = start_task.await;
+        let slotted_after = {
+            let slot = pipeline.active_session.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            slot.as_ref().is_some_and(|held| Arc::ptr_eq(held, &previous))
+        };
+        assert!(slotted_after, "cancelling start must not drop the previous worker from its slot");
+        previous.mark_worker_done();
+        sleeper.abort();
+        let handle = pipeline.start("a", 0, None).await.unwrap();
+        pipeline.stop(handle).await;
     }
 }

@@ -538,11 +538,14 @@ async fn persist_locked_playlist_views(
         };
         let library_empty = options.library_empty.for_filtered_playlist(pl);
         let curation_empty_clusters = output_publication_plan.replacement_clusters();
-        let allows_empty_base =
-            library_empty.replaces_empty_target() || output_publication_plan.allows_empty_base_output();
+        let allows_empty_base = options.intentional_empty
+            || library_empty.replaces_empty_target()
+            || output_publication_plan.allows_empty_base_output();
 
-        let replace_empty_clusters =
-            options.accepted_empty_clusters | library_empty.replacement_clusters() | curation_empty_clusters;
+        let replace_empty_clusters = options.accepted_empty_clusters
+            | library_empty.replacement_clusters()
+            | curation_empty_clusters
+            | if options.intentional_empty { ClusterFlags::all() } else { ClusterFlags::empty() };
 
         // Guide index of the HDHomeRun lineup. It describes the playlist db of this output, so it
         // follows what the writer below does with that db:
@@ -658,7 +661,8 @@ async fn persist_locked_playlist_views(
                 }
                 let allows_empty_output = match output {
                     TargetOutput::Xtream(_) => {
-                        !curation_empty_clusters.is_empty()
+                        options.intentional_empty
+                            || !curation_empty_clusters.is_empty()
                             || !library_empty.replacement_clusters().is_empty()
                             || !options.accepted_empty_clusters.is_empty()
                     }

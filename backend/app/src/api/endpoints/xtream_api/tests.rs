@@ -1657,6 +1657,7 @@ fn tv_channel_xtream_config() -> crate::model::TvChannel {
             order: shared::model::TvOrder::Chronological,
             mode: crate::model::TvMode::Flood,
             start: crate::model::TvStart::Dynamic,
+            ..Default::default()
         }],
         ..crate::model::TvChannel::default()
     }

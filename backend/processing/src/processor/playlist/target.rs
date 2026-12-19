@@ -552,6 +552,10 @@ pub(crate) struct PreparedTarget {
     pub(crate) epg: Vec<Epg>,
     pub(crate) processing: PipelineStats,
     pub(crate) accepted_empty_clusters: ClusterFlags,
+    /// True when every input was empty or hid all of its items, so
+    /// the empty result is intentional and replaces the published
+    /// playlist instead of keeping the previous one.
+    pub(crate) intentional_empty: bool,
     pub(crate) analytics_input: TargetAnalyticsInput,
     pub(crate) overrides: Arc<TargetOverrideSet>,
 }
@@ -618,6 +622,8 @@ pub(crate) async fn prepare_playlist_for_target<
     let previous_error_count = errors.len();
     let mut has_empty_library = false;
     let mut all_inputs_empty = !playlists.is_empty();
+    let mut any_hidden_all = false;
+    let mut all_inputs_empty_or_hidden = !playlists.is_empty();
     let mut only_library_inputs = true;
     // The caller has already required Ready for every input. An empty foreign input
     // still needs its own Force contract; it cannot borrow Library's filter permission.
@@ -678,6 +684,8 @@ pub(crate) async fn prepare_playlist_for_target<
         .await
         .map_err(|err| vec![err])?;
         debug!("Target '{}' input '{}' pipeline outcome: {input_outcome:?}", target.name, provider_fpl.input.name);
+        any_hidden_all |= input_outcome.hidden_all;
+        all_inputs_empty_or_hidden &= input_is_empty || input_outcome.hidden_all;
         aggregate_outcome.merge(input_outcome);
         log_memory_snapshot(
             format!("target '{}' input '{}' after_pipe", target.name, provider_fpl.input.name).as_str(),
@@ -786,6 +794,7 @@ pub(crate) async fn prepare_playlist_for_target<
         epg: new_epg,
         processing: aggregate_outcome.to_stats(),
         accepted_empty_clusters,
+        intentional_empty: any_hidden_all && all_inputs_empty_or_hidden,
         analytics_input,
         overrides: target_overrides,
     })
@@ -1406,6 +1415,7 @@ async fn finalize_target_views<E: EventSink + Clone + 'static, M: MetadataUpdate
     if !ctx.replace_target_contents
         && new_playlist.is_empty()
         && prepared.accepted_empty_clusters.is_empty()
+        && !prepared.intentional_empty
         && !library_empty.replaces_empty_target()
     {
         step.stop("");
@@ -1439,6 +1449,7 @@ async fn finalize_target_views<E: EventSink + Clone + 'static, M: MetadataUpdate
         && views.xtream.is_none()
         && views.publication_plan == PlaylistPublicationPlan::Ordinary
         && prepared.accepted_empty_clusters.is_empty()
+        && !prepared.intentional_empty
         && !library_empty.replaces_empty_target()
     {
         step.stop("");
@@ -1567,6 +1578,7 @@ async fn finalize_target_views<E: EventSink + Clone + 'static, M: MetadataUpdate
         replace_target_contents: ctx.replace_target_contents,
         replacement_deadline: ctx.publication_deadline.clone().filter(|_| ctx.replace_target_contents),
         library_empty,
+        intentional_empty: prepared.intentional_empty,
         publication_plan: views.publication_plan,
         // The music catalog publishes inside the protected publication
         // below, never after it: cancellation cannot publish the

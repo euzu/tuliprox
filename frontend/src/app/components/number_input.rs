@@ -13,6 +13,7 @@ pub enum UnsignedInputError {
 pub(crate) enum I64InputDecision {
     Emit(Option<i64>),
     Restore,
+    Intermediate,
 }
 
 pub(crate) fn decide_i64_input(
@@ -29,6 +30,11 @@ pub(crate) fn decide_i64_input(
         } else {
             I64InputDecision::Emit(None)
         }
+    } else if raw == "-" && min.is_none_or(|min| min < 0) {
+        // A lone minus is the first keystroke of a negative value.
+        // Keep it in the field without emitting, so the digits
+        // that follow can complete the number.
+        I64InputDecision::Intermediate
     } else {
         match raw.parse::<i64>() {
             // With intermediates allowed the field is a free
@@ -194,6 +200,7 @@ pub fn NumberInput(props: &NumberInputProps) -> Html {
                         I64InputDecision::Restore => {
                             input.set_value(&int_value.map(|value| value.to_string()).unwrap_or_default());
                         }
+                        I64InputDecision::Intermediate => {}
                     }
                 }
             }
@@ -276,6 +283,24 @@ mod tests {
         assert_eq!(decide_i64_input("", true, true, Some(1), None), I64InputDecision::Emit(None));
         // Without the opt-in the range still restores the old value.
         assert_eq!(decide_i64_input("19", false, false, Some(64), Some(320)), I64InputDecision::Restore);
+    }
+
+    #[test]
+    fn decide_i64_input_keeps_lone_minus_as_intermediate_when_negative_values_are_allowed() {
+        let i8_min = Some(i64::from(i8::MIN));
+        let i8_max = Some(i64::from(i8::MAX));
+        let i16_min = Some(i64::from(i16::MIN));
+        let i16_max = Some(i64::from(i16::MAX));
+        // Typing -5 into an i8/i16 priority at 0 starts with a lone minus:
+        // it must stay in the field so the next digit can complete it.
+        assert_eq!(decide_i64_input("-", false, false, i8_min, i8_max), I64InputDecision::Intermediate);
+        assert_eq!(decide_i64_input("-", true, false, i16_min, i16_max), I64InputDecision::Intermediate);
+        assert_eq!(decide_i64_input("-", true, true, i8_min, i8_max), I64InputDecision::Intermediate);
+        assert_eq!(decide_i64_input("-", true, false, None, None), I64InputDecision::Intermediate);
+        assert_eq!(decide_i64_input("-5", false, false, i8_min, i8_max), I64InputDecision::Emit(Some(-5)));
+        // A field that cannot go negative still restores right away.
+        assert_eq!(decide_i64_input("-", true, false, Some(0), Some(255)), I64InputDecision::Restore);
+        assert_eq!(decide_i64_input("--", true, false, i8_min, i8_max), I64InputDecision::Restore);
     }
 
     #[test]

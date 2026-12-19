@@ -16,9 +16,10 @@ docker build --rm -f docker/Dockerfile -t tuliprox --target final --build-arg RU
 ```
 
 The `final` target installs the application under `/app`. Its base image `linuxserver/ffmpeg` exists only for
-`amd64` and `arm64`, so the image builds for these two architectures; `armv7` and macOS use the release binaries
-instead. The image starts the app under `tini`, which reaps orphaned `ffmpeg` processes. A custom image without an
-init process needs `init: true` in `docker-compose.yml`.
+`amd64` and `arm64`, so the image builds for these two architectures; `armv7` uses the release binaries
+instead, and macOS builds from source (see [Build & Deploy](../docs/src/build-and-deploy.md)). The image starts
+the app under `tini`, which reaps orphaned `ffmpeg` processes. A custom image without an init process needs
+`init: true` in `docker-compose.yml`.
 
 This will build the complete project and create a docker image.
 

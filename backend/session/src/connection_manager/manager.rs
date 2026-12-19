@@ -4,7 +4,10 @@ use super::{
     history::{build_history_writer, build_history_writer_async, emit_disconnect_record},
     BackpressureSender, ConnectionManager, SocketActivityTracker, CLEANUP_QUEUE_CAPACITY, CONTROL_CLEANUP_CAPACITY,
 };
-use crate::{ActiveProviderManager, ActiveUserManager, EventManager, ManagedProviderHandle, SharedStreamManager};
+use crate::{
+    ActiveProviderManager, ActiveUserManager, EventManager, ManagedProviderHandle, PlaceholderCleanupGuard,
+    SharedStreamManager,
+};
 use arc_swap::ArcSwapOption;
 use shared::model::{
     ActiveUserConnectionChange, ConnectFailureReason, DisconnectReason, EventMessage, FailureStage, StreamEndedReason,
@@ -296,6 +299,15 @@ impl ConnectionManager {
         activate_unbound_session: bool,
         placeholder: Option<crate::CreateUserSessionParams<'_>>,
     ) -> (crate::ConnectionAdmission, Option<(u64, crate::SessionIdentity)>) {
+        let guard_token = session_token
+            .map(str::to_string)
+            .or_else(|| placeholder.as_ref().map(|params| params.session_token.to_string()))
+            .unwrap_or_default();
+        // Only a placeholder created by this call may be ended by
+        // the guard: an identity for a session that already stood
+        // belongs to its owner.
+        let placeholder_existed =
+            !guard_token.is_empty() && self.user_manager.get_user_session(username, &guard_token).await.is_some();
         let (admission, effect, placeholder_info) = self
             .user_manager
             .replace_playback_id_and_connection_admission_with_placeholder(
@@ -310,9 +322,19 @@ impl ConnectionManager {
                 placeholder,
             )
             .await;
+        // The teardown below suspends before the placeholder info
+        // reaches the caller: guard it from here until ownership
+        // passes on, so a cancel removes this incarnation only.
+        let mut cleanup_guard = PlaceholderCleanupGuard::new(Arc::clone(&self.user_manager), username, &guard_token);
+        if !placeholder_existed {
+            if let Some((_, identity)) = placeholder_info {
+                cleanup_guard.arm(identity);
+            }
+        }
 
         let had_effect = !effect.removed_streams.is_empty() || !effect.ended_session_tokens.is_empty();
         if !had_effect {
+            cleanup_guard.disarm();
             return (admission, placeholder_info);
         }
 
@@ -363,6 +385,7 @@ impl ConnectionManager {
         }
         notify_capacity(self.capacity_notify.as_ref());
 
+        cleanup_guard.disarm();
         (admission, placeholder_info)
     }
 

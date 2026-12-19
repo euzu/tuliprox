@@ -72,8 +72,11 @@ fn video_filter(settings: &TvHlsSettings, hwaccel: TvHwaccel, slate: bool, slate
     } else if slate {
         format!("fps={fps}")
     } else {
+        // setsar first: an anamorphic source must land on square
+        // pixels before the fit scale measures its aspect, or the
+        // pad bars come out wrong.
         format!(
-            "scale={width}:{height}:force_original_aspect_ratio=decrease,pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps={fps}"
+            "setsar=1,scale={width}:{height}:force_original_aspect_ratio=decrease,pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,fps={fps}"
         )
     };
     match hwaccel {
@@ -298,7 +301,7 @@ mod tests {
                 "-ss", "61.500",
                 "-i", "/media/a.mkv",
                 "-filter_complex",
-                "[0:v]scale=1280:720:force_original_aspect_ratio=decrease,pad=1280:720:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=25,format=yuv420p[vout];[0:a]loudnorm=I=-16:TP=-1.5:LRA=11,aresample=48000:rematrix_maxval=1.0,aformat=sample_fmts=fltp:channel_layouts=stereo[aout]",
+                "[0:v]setsar=1,scale=1280:720:force_original_aspect_ratio=decrease,pad=1280:720:(ow-iw)/2:(oh-ih)/2,fps=25,format=yuv420p[vout];[0:a]loudnorm=I=-16:TP=-1.5:LRA=11,aresample=48000:rematrix_maxval=1.0,aformat=sample_fmts=fltp:channel_layouts=stereo[aout]",
                 "-map", "[vout]", "-map", "[aout]",
                 "-c:v", "libx264", "-preset", "veryfast", "-b:v", "4000k", "-maxrate", "4000k", "-bufsize", "8000k",
                 "-pix_fmt", "yuv420p", "-profile:v", "high", "-g", "50", "-keyint_min", "50", "-sc_threshold", "0",
@@ -317,11 +320,21 @@ mod tests {
         let args = build_ffmpeg_args(&s, &file_chunk(), Path::new("/chan"), 0, TvHwaccel::None);
         let filter = args.iter().find(|arg| arg.starts_with("[0:v]")).unwrap();
         assert!(
-            filter.starts_with("[0:v]scale=1920:1080:force_original_aspect_ratio=decrease,pad=1920:1080:"),
+            filter.starts_with("[0:v]setsar=1,scale=1920:1080:force_original_aspect_ratio=decrease,pad=1920:1080:"),
             "{filter}"
         );
         assert!(args.windows(2).any(|w| w == ["-b:v", "8000k"]));
         assert!(args.windows(2).any(|w| w == ["-b:a", "256k"]));
+    }
+
+    #[test]
+    fn file_filter_normalizes_sar_before_the_fit_scale() {
+        let args = build_ffmpeg_args(&settings(TvHwaccel::None), &file_chunk(), Path::new("/chan"), 0, TvHwaccel::None);
+        let filter = args.iter().find(|arg| arg.starts_with("[0:v]")).unwrap();
+        assert!(
+            filter.starts_with("[0:v]setsar=1,scale=1280:720:force_original_aspect_ratio=decrease,pad=1280:720:"),
+            "{filter}"
+        );
     }
 
     #[test]
@@ -451,7 +464,7 @@ mod tests {
         assert!(!args.iter().any(|arg| arg == "-hwaccel_output_format"), "{args:?}");
         assert!(args.windows(2).any(|w| w == ["-hwaccel", "cuda"]));
         let filter = args.iter().find(|arg| arg.starts_with("[0:v]")).unwrap();
-        assert!(filter.starts_with("[0:v]scale=1280:720:"), "{filter}");
+        assert!(filter.starts_with("[0:v]setsar=1,scale=1280:720:"), "{filter}");
         assert!(!filter.contains("hwdownload"), "{filter}");
     }
 
@@ -468,7 +481,7 @@ mod tests {
                 "-hwaccel", "vaapi",
                 "-i", "/media/a.mkv",
                 "-filter_complex",
-                "[0:v]scale=1280:720:force_original_aspect_ratio=decrease,pad=1280:720:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=25,format=nv12,hwupload[vout];[0:a]loudnorm=I=-16:TP=-1.5:LRA=11,aresample=48000:rematrix_maxval=1.0,aformat=sample_fmts=fltp:channel_layouts=stereo[aout]",
+                "[0:v]setsar=1,scale=1280:720:force_original_aspect_ratio=decrease,pad=1280:720:(ow-iw)/2:(oh-ih)/2,fps=25,format=nv12,hwupload[vout];[0:a]loudnorm=I=-16:TP=-1.5:LRA=11,aresample=48000:rematrix_maxval=1.0,aformat=sample_fmts=fltp:channel_layouts=stereo[aout]",
                 "-map", "[vout]", "-map", "[aout]",
                 "-c:v", "h264_vaapi", "-b:v", "4000k", "-maxrate", "4000k", "-bufsize", "8000k",
                 "-profile:v", "high", "-g", "50", "-keyint_min", "50", "-sc_threshold", "0",
@@ -487,7 +500,7 @@ mod tests {
         assert!(nvenc.windows(2).any(|w| w == ["-c:v", "h264_nvenc"]));
         assert!(nvenc.windows(2).any(|w| w == ["-preset", "p4"]));
         let nv_f = nvenc.iter().find(|a| a.starts_with("[0:v]")).unwrap();
-        assert!(nv_f.starts_with("[0:v]scale=1280:720:"), "{nv_f}");
+        assert!(nv_f.starts_with("[0:v]setsar=1,scale=1280:720:"), "{nv_f}");
         assert!(!nv_f.contains("hwdownload"), "{nv_f}");
 
         let mut qsv_settings = settings(TvHwaccel::Qsv);
@@ -519,7 +532,7 @@ mod tests {
         );
         let filter = args.iter().find(|a| a.starts_with("[0:v]")).unwrap();
         assert!(
-            filter.starts_with("[0:v]scale=1280:720:force_original_aspect_ratio=decrease,pad=1280:720:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=25,format=nv12,hwupload[vout]"),
+            filter.starts_with("[0:v]setsar=1,scale=1280:720:force_original_aspect_ratio=decrease,pad=1280:720:(ow-iw)/2:(oh-ih)/2,fps=25,format=nv12,hwupload[vout]"),
             "{filter}"
         );
     }
@@ -573,7 +586,7 @@ mod tests {
                 "-i", "/media/a.mkv",
                 "-f", "lavfi", "-i", "anullsrc=channel_layout=stereo:sample_rate=48000",
                 "-filter_complex",
-                "[0:v]scale=1280:720:force_original_aspect_ratio=decrease,pad=1280:720:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=25,format=yuv420p[vout];[1:a]loudnorm=I=-16:TP=-1.5:LRA=11,aresample=48000:rematrix_maxval=1.0,aformat=sample_fmts=fltp:channel_layouts=stereo[aout]",
+                "[0:v]setsar=1,scale=1280:720:force_original_aspect_ratio=decrease,pad=1280:720:(ow-iw)/2:(oh-ih)/2,fps=25,format=yuv420p[vout];[1:a]loudnorm=I=-16:TP=-1.5:LRA=11,aresample=48000:rematrix_maxval=1.0,aformat=sample_fmts=fltp:channel_layouts=stereo[aout]",
                 "-map", "[vout]", "-map", "[aout]",
                 "-c:v", "libx264", "-preset", "veryfast", "-b:v", "4000k", "-maxrate", "4000k", "-bufsize", "8000k",
                 "-pix_fmt", "yuv420p", "-profile:v", "high", "-g", "50", "-keyint_min", "50", "-sc_threshold", "0",

@@ -444,6 +444,12 @@ impl<E: EventSink + Clone + 'static, B: UpdateBootstrap, M: MetadataUpdateSink, 
                     self.library_update_mode = LibraryUpdateMode::Rescan { input_id: request.input_id };
                     self.input_refresh = None;
                 }
+                InputUpdateAction::Rebuild => {
+                    // Target rebuild from current input data only: no
+                    // library scan and no provider refresh.
+                    self.library_update_mode = LibraryUpdateMode::ExistingCatalog;
+                    self.input_refresh = None;
+                }
             }
         }
         self

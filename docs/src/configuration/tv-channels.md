@@ -31,10 +31,34 @@ inputs:
 ```
 
 Channel names are unique per input and required. `number` is the optional channel number (1 to
-99999). `time_zone` takes an IANA zone name for fixed schedule starts. Defaults: `idle: on_demand`,
+99999, unique within the input). `time_zone` takes an IANA zone name for fixed schedule starts. Defaults: `idle: on_demand`,
 `resolution: 1280x720`, `video_bitrate_kbps: 4000`, `audio_bitrate_kbps: 192`, `hwaccel: none`. The
 `channels:` block is only allowed on a `tv_channel` input, and such an input needs at least one
-channel.
+channel. A schedule `mode` or `start` mapping takes exactly one key (`multiple`, `duration` or
+`fixed`, or the bare word form); any extra key is rejected when the config loads. Rebuilding a TV
+channel from the Web UI rebuilds its targets from the current input data and does not rescan the
+library, so it also works while the local library is disabled.
+
+A fuller example with a fixed start, a duration block (in minutes), and gap filling:
+
+```yaml
+inputs:
+  - name: tv
+    type: tv_channel
+    channels:
+      - name: Prime
+        time_zone: Europe/Berlin
+        schedule:
+          - collection:
+              filter: 'Genre = "Drama"'
+            order: season_episode
+            mode: { multiple: 3 }
+            start: { fixed: "20:15" }
+          - mode: { duration: 60 }
+          - mode: flood
+            order: shuffled
+        filler: { filter: 'Year >= 2020', slate: error_slate }
+```
 
 ## Delivery
 
@@ -56,10 +80,11 @@ a short grace once the last TS viewer leaves. When no transcode slot is free
 `HEAD` requests answer with headers only after the channel, viewer session, and segment name are
 validated, and never start the encoder or touch the viewer session.
 
-With `idle: keep_running` the encoder runs permanently; the TS remuxer still stops when its last
-viewer leaves and starts again with the next one. Item boundaries in the schedule (discontinuities
-in the HLS playlist) do not break the TS stream: the encoder timeline stays monotonic and the
-remuxer preserves it.
+With `idle: keep_running`, the encoder still starts lazily on first viewer playback or preview
+(neither boot nor an admin restart before first playback starts it) and then keeps running
+permanently after viewers leave; the TS remuxer still stops when its last viewer leaves and starts
+again with the next one. Item boundaries in the schedule (discontinuities in the HLS playlist) do
+not break the TS stream: the encoder timeline stays monotonic and the remuxer preserves it.
 
 ## Hardware transcoding in Docker
 

@@ -24,6 +24,7 @@ pub struct PlaylistExplorerContext {
     pub playlist_request: UseStateHandle<Option<PlaylistRequest>>,
     pub error: UseStateHandle<Option<String>>,
     pub target_name: UseStateHandle<Option<String>>,
+    pub load_generation: UseStateHandle<u32>,
 }
 
 // Yew 0.22 changed UseStateHandle::PartialEq to compare by handle identity instead of value.

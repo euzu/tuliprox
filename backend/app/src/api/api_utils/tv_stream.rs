@@ -43,7 +43,7 @@ use std::{
     time::Duration,
 };
 use tokio_util::io::ReaderStream;
-use tuliprox_channels::{is_valid_segment_name, FanoutError};
+use tuliprox_channels::FanoutError;
 
 /// Resolves the channel id of a playlist item, when the item is a
 /// channel item. The decision never reads the mappable `url`: a
@@ -159,19 +159,23 @@ struct TvTsBody {
 /// guard disarms once the playlist answered or the TS listener owns
 /// the session.
 ///
-/// Until activation returns, the guard protects the token against a
-/// session created inside that window: on drop it ends the current
-/// session when its identity differs from the one recorded before
-/// activation. A session that already stood before activation (a
-/// follow-up poll of a shared session) stays untouched either way.
+/// Activation publishes the identity it created into the guard
+/// before its next suspension point. Until that publish, the guard
+/// owns nothing: a request cancelled before creating a session
+/// terminates nothing on drop, so it can never end the session of a
+/// same-token retry by inferring ownership from a later lookup. A
+/// session that already stood before activation (a follow-up poll
+/// of a shared session) stays untouched either way. The guard owns
+/// the playback transition guard: the drop task carries it through
+/// its termination, so a same-token retry can only be admitted
+/// after the session this request created ended.
 struct TvViewerSessionGuard {
     app_state: Arc<AppState>,
     username: String,
     session_token: String,
-    pre_existing: Option<tuliprox_session::SessionIdentity>,
     owned: Option<tuliprox_session::SessionIdentity>,
-    protect: bool,
     armed: bool,
+    transition_guard: Option<tokio::sync::OwnedMutexGuard<()>>,
 }
 
 impl TvViewerSessionGuard {
@@ -179,29 +183,24 @@ impl TvViewerSessionGuard {
         app_state: &Arc<AppState>,
         username: &str,
         session_token: &str,
-        identity: Option<tuliprox_session::SessionIdentity>,
-        created: bool,
+        transition_guard: Option<tokio::sync::OwnedMutexGuard<()>>,
     ) -> Self {
-        if created {
-            Self {
-                app_state: Arc::clone(app_state),
-                username: username.to_string(),
-                session_token: session_token.to_string(),
-                pre_existing: None,
-                owned: identity,
-                protect: false,
-                armed: identity.is_some(),
-            }
-        } else {
-            Self {
-                app_state: Arc::clone(app_state),
-                username: username.to_string(),
-                session_token: session_token.to_string(),
-                pre_existing: identity,
-                owned: None,
-                protect: true,
-                armed: false,
-            }
+        Self {
+            app_state: Arc::clone(app_state),
+            username: username.to_string(),
+            session_token: session_token.to_string(),
+            owned: None,
+            armed: false,
+            transition_guard,
+        }
+    }
+
+    /// Records the identity of the session this request created,
+    /// before any later suspension point of the activation.
+    fn note_created(&mut self, identity: Option<tuliprox_session::SessionIdentity>) {
+        if let Some(identity) = identity {
+            self.owned = Some(identity);
+            self.armed = true;
         }
     }
 
@@ -209,7 +208,6 @@ impl TvViewerSessionGuard {
     /// created stays armed by identity; a reused session disarms, so a
     /// cancelled follow-up poll never ends the shared session.
     fn activate_completed(&mut self, created: bool, identity: Option<tuliprox_session::SessionIdentity>) {
-        self.protect = false;
         if created {
             self.owned = identity;
             self.armed = identity.is_some();
@@ -221,57 +219,38 @@ impl TvViewerSessionGuard {
 
     fn disarm(&mut self) {
         self.armed = false;
-        self.protect = false;
         self.owned = None;
     }
 
     fn armed_identity(&self) -> Option<tuliprox_session::SessionIdentity> { self.armed.then_some(self.owned).flatten() }
 }
 
-/// Builds the viewer guard of one entry request, recording the session
-/// identity that stands under the token before activation runs. Without a
-/// playback token there is no session to protect and the guard stays off.
-async fn tv_viewer_guard(
+/// Builds the viewer guard of one entry request. Without a playback
+/// token there is no session to protect and the guard stays off.
+fn tv_viewer_guard(
     app_state: &Arc<AppState>,
     username: &str,
     session_token: Option<&str>,
+    transition_guard: Option<tokio::sync::OwnedMutexGuard<()>>,
 ) -> TvViewerSessionGuard {
-    let pre_existing = match session_token {
-        Some(token) => app_state.active_users.session_identity(username, token).await,
-        None => None,
-    };
-    let mut guard = TvViewerSessionGuard::new(app_state, username, session_token.unwrap_or(""), pre_existing, false);
-    if session_token.is_none() {
-        guard.disarm();
-    }
-    guard
+    TvViewerSessionGuard::new(app_state, username, session_token.unwrap_or(""), transition_guard)
 }
 
 impl Drop for TvViewerSessionGuard {
     fn drop(&mut self) {
-        if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            if let Some(identity) = self.armed_identity() {
+        // The transition guard moves into the termination task:
+        // it stays held until this request's session ended, so a
+        // same-token retry admitted right after this drop reads
+        // (and keeps) a session created after the termination.
+        let transition_guard = self.transition_guard.take();
+        if let Some(identity) = self.armed_identity() {
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
                 let app_state = Arc::clone(&self.app_state);
                 let username = self.username.clone();
                 let session_token = self.session_token.clone();
                 handle.spawn(async move {
+                    let _transition_guard = transition_guard;
                     app_state.active_users.terminate_session_if_identity(&username, &session_token, identity).await;
-                });
-            } else if self.protect {
-                let app_state = Arc::clone(&self.app_state);
-                let username = self.username.clone();
-                let session_token = self.session_token.clone();
-                let pre_existing = self.pre_existing;
-                handle.spawn(async move {
-                    let current = app_state.active_users.session_identity(&username, &session_token).await;
-                    if let Some(current) = current {
-                        if Some(current) != pre_existing {
-                            app_state
-                                .active_users
-                                .terminate_session_if_identity(&username, &session_token, current)
-                                .await;
-                        }
-                    }
                 });
             }
         }
@@ -318,7 +297,6 @@ async fn tv_ts_response_guarded(
     granted_grace_mode: Option<crate::api::model::GraceMode>,
     transition_guard: Option<tokio::sync::OwnedMutexGuard<()>>,
 ) -> Response<Body> {
-    let _transition_guard = transition_guard;
     let connection_permission = if connection_permission == UserConnectionPermission::Exhausted {
         if !exhausted_may_reopen(app_state, user, playback_session_token, input.name.as_ref(), pli.virtual_id).await {
             return unavailable_response(TV_RETRY_AFTER_SECS);
@@ -332,9 +310,9 @@ async fn tv_ts_response_guarded(
         None => format!("ts:{}:{}", pli.virtual_id, TS_TOKEN_COUNTER.fetch_add(1, Ordering::Relaxed)),
     };
     let guard_token = if playback_session_token.is_some() { Some(owned_token.as_str()) } else { None };
-    let mut session_guard = tv_viewer_guard(app_state, &user.username, guard_token).await;
+    let mut session_guard = tv_viewer_guard(app_state, &user.username, guard_token, transition_guard);
     if playback_session_token.is_some() {
-        match activate_tv_viewer_session(
+        if let Ok((created, identity)) = activate_tv_viewer_session(
             fingerprint,
             app_state,
             &pli,
@@ -346,13 +324,16 @@ async fn tv_ts_response_guarded(
             &owned_token,
             request_class,
             granted_grace_mode,
+            &mut session_guard,
         )
         .await
         {
-            Ok((created, identity)) => {
-                session_guard.activate_completed(created, identity);
-            }
-            Err(_) => return unavailable_response(TV_RETRY_AFTER_SECS),
+            session_guard.activate_completed(created, identity);
+        } else {
+            // Activation already cleaned up its own session:
+            // the guard must not fire for a later retry.
+            session_guard.disarm();
+            return unavailable_response(TV_RETRY_AFTER_SECS);
         }
     }
     let viewer_ttl = Duration::from_secs(get_hls_session_ttl_secs(app_state));
@@ -529,6 +510,7 @@ async fn activate_tv_viewer_session(
     session_token: &str,
     request_class: Option<super::PlaybackRequestClass>,
     granted_grace_mode: Option<crate::api::model::GraceMode>,
+    session_guard: &mut TvViewerSessionGuard,
 ) -> Result<(bool, Option<tuliprox_session::SessionIdentity>), Box<Response<Body>>> {
     let existing_session = app_state.active_users.get_and_update_user_session(&user.username, session_token).await;
     let existed_before = existing_session.is_some();
@@ -570,6 +552,7 @@ async fn activate_tv_viewer_session(
     .await;
     if activation.admission.permission() == UserConnectionPermission::Exhausted {
         if !existed_before {
+            session_guard.note_created(activation.placeholder_identity);
             match activation.placeholder_identity {
                 Some(identity) => {
                     app_state.active_users.terminate_session_if_identity(&user.username, session_token, identity).await;
@@ -605,6 +588,9 @@ async fn activate_tv_viewer_session(
         socket_bound,
     };
     let created_identity = if let Some(identity) = activation.placeholder_identity {
+        // Publish before the registration suspension: a cancel here
+        // ends exactly the placeholder this request created.
+        session_guard.note_created(Some(identity));
         // A rejected fenced registration means the placeholder
         // was evicted or superseded while activation ran. The
         // token may belong to a newer incarnation by now, so
@@ -630,8 +616,12 @@ async fn activate_tv_viewer_session(
         }
         registered.map(|(_, session_identity)| session_identity)
     } else {
-        let _created = app_state.active_users.create_user_session_with_playback_id(params, playback_id).await;
-        app_state.active_users.session_identity(&user.username, session_token).await
+        // Checked creation returns its identity: no lookup suspension before publishing.
+        let created =
+            app_state.active_users.create_user_session_checked_with_playback_id(params, None, playback_id).await;
+        let identity = created.map(|(_, identity)| identity);
+        session_guard.note_created(identity);
+        identity
     };
     apply_admission_activation(app_state, user, session_token, activation.admission.permission()).await;
     Ok((!existed_before, created_identity))
@@ -721,7 +711,6 @@ pub(crate) async fn tv_stream_response_guarded(
         )
         .await;
     }
-    let _transition_guard = transition_guard;
 
     // A session that may reopen past the limit continues as
     // Allowed, the same decision a fresh request would get.
@@ -743,7 +732,7 @@ pub(crate) async fn tv_stream_response_guarded(
         connection_permission
     };
 
-    let mut session_guard = tv_viewer_guard(app_state, &user.username, playback_session_token).await;
+    let mut session_guard = tv_viewer_guard(app_state, &user.username, playback_session_token, transition_guard);
     if let Some(session_token) = playback_session_token {
         match activate_tv_viewer_session(
             fingerprint,
@@ -757,13 +746,19 @@ pub(crate) async fn tv_stream_response_guarded(
             session_token,
             request_class,
             granted_grace_mode,
+            &mut session_guard,
         )
         .await
         {
             Ok((created, identity)) => {
                 session_guard.activate_completed(created, identity);
             }
-            Err(response) => return *response,
+            Err(response) => {
+                // Activation already cleaned up its own session:
+                // the guard must not fire for a later retry.
+                session_guard.disarm();
+                return *response;
+            }
         }
     }
 
@@ -855,13 +850,10 @@ pub(crate) async fn tv_token_response(
     };
     if let Some(segment_name) = segment_name {
         {
-            if !is_valid_segment_name(&segment_name) {
-                return StatusCode::NOT_FOUND.into_response();
-            }
             let Some(origin) = channel.current_origin().await else {
                 return StatusCode::NOT_FOUND.into_response();
             };
-            let Some(path) = origin.segment_path(&segment_name).await else {
+            let Some(path) = origin.bound_segment_path(&segment_name).await else {
                 return StatusCode::NOT_FOUND.into_response();
             };
             if is_head {
@@ -1012,6 +1004,7 @@ mod tests {
                 order: shared::model::TvOrder::Chronological,
                 mode: crate::model::TvMode::Flood,
                 start: crate::model::TvStart::Dynamic,
+                ..Default::default()
             }],
             ..crate::model::TvChannel::default()
         }
@@ -1197,7 +1190,11 @@ mod tests {
             &token,
         )
         .expect("segment token decodes");
-        assert_eq!(decoded.url, "tvchannel://test-tv::Prime/seg-000000.ts");
+        assert!(
+            decoded.url.starts_with("tvchannel://test-tv::Prime/r") && decoded.url.ends_with("-seg-000000.ts"),
+            "segment URL is bound to its encoder run: {}",
+            decoded.url
+        );
         let fp = fingerprint(55101);
         let segment =
             tv_token_response(&fp, &state, &Arc::new(user.clone()), &target, &tv_input, 42, &decoded, false).await;
@@ -2352,6 +2349,91 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn cancelled_viewer_guard_before_activation_keeps_retry_session() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let (state, _target, _tv_input) = tv_test_state(temp.path());
+        let user = test_user(2);
+        let token = "fp|tv-alice|42|retry";
+        let guard = TvViewerSessionGuard::new(&state, &user.username, token, None);
+        // A retry creates its session while the first request is cancelled
+        // before its activation ran.
+        let fp = fingerprint(55911);
+        state
+            .active_users
+            .create_user_session(crate::api::model::CreateUserSessionParams {
+                user: &user,
+                session_token: token,
+                virtual_id: 42,
+                provider: "test-tv",
+                stream_url: "tvchannel://test-tv::Prime",
+                addr: &fp.addr,
+                connection_permission: UserConnectionPermission::Allowed,
+                connection_kind: Some(crate::api::model::ConnectionKind::Normal),
+                socket_bound: true,
+            })
+            .await;
+        assert!(state.active_users.get_user_session(&user.username, token).await.is_some(), "retry session exists");
+        drop(guard);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(
+            state.active_users.get_user_session(&user.username, token).await.is_some(),
+            "the cancelled guard must not terminate the retry session"
+        );
+    }
+
+    #[tokio::test]
+    async fn segment_token_from_retired_encoder_run_is_refused() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let (state, target, tv_input) = tv_test_state(temp.path());
+        let instances = FakeTvInstances::new(temp.path().join("fake-origin"), 3);
+        state.tv.register_fake_channel_for_test("test-tv::Prime", "test-tv", tv_channel_config(), &instances).await;
+        let user = test_user(2);
+        let fp = fingerprint(55921);
+
+        let first =
+            entry_response(&state, &target, &tv_input, &user, &fp, UserConnectionPermission::Allowed, true).await;
+        assert_eq!(first.status(), StatusCode::OK);
+        let playlist = body_text(first).await;
+        let decoded = crate::processing::parser::hls::get_hls_session_token_and_url_from_token(
+            &state.get_encrypt_secret(),
+            &segment_token(&playlist),
+        )
+        .expect("segment token decodes");
+        let segment_name = decoded.url.rsplit('/').next().expect("segment name in sealed url");
+        assert!(
+            segment_name.starts_with('r') && segment_name.ends_with("-seg-000000.ts"),
+            "segment URL is bound to its encoder run: {segment_name}"
+        );
+        let current =
+            tv_token_response(&fp, &state, &Arc::new(user.clone()), &target, &tv_input, 42, &decoded, false).await;
+        assert_eq!(current.status(), StatusCode::OK);
+
+        // A restart reuses the segment names from zero under a new run.
+        state.tv.restart_channel(&state, "test-tv::Prime").await.expect("restart");
+        let retired =
+            tv_token_response(&fp, &state, &Arc::new(user.clone()), &target, &tv_input, 42, &decoded, false).await;
+        assert_eq!(
+            retired.status(),
+            StatusCode::NOT_FOUND,
+            "a segment URL of the retired run must not serve the new run file"
+        );
+
+        // A fresh playlist poll mints URLs of the current run again.
+        let poll =
+            entry_response(&state, &target, &tv_input, &user, &fp, UserConnectionPermission::Allowed, true).await;
+        assert_eq!(poll.status(), StatusCode::OK);
+        let playlist = body_text(poll).await;
+        let decoded = crate::processing::parser::hls::get_hls_session_token_and_url_from_token(
+            &state.get_encrypt_secret(),
+            &segment_token(&playlist),
+        )
+        .expect("fresh segment token decodes");
+        let current =
+            tv_token_response(&fp, &state, &Arc::new(user.clone()), &target, &tv_input, 42, &decoded, false).await;
+        assert_eq!(current.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
     async fn head_entry_starts_no_encoder_and_counts_no_session() {
         let temp = tempfile::tempdir().expect("tempdir");
         let (state, target, tv_input) = tv_test_state(temp.path());
@@ -2858,13 +2940,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn viewer_guard_dropped_before_activation_ends_a_new_session() {
+    async fn viewer_guard_dropped_after_publishing_created_identity_ends_that_session() {
         let temp = tempfile::tempdir().expect("tempdir");
         let (state, _target, _tv_input) = tv_test_state(temp.path());
         let user = test_user(2);
         let fp = fingerprint(55971);
         let token = crate::api::api_utils::create_session_fingerprint(&fp, &user.username, 42, false);
-        let guard = TvViewerSessionGuard::new(&state, &user.username, &token, None, false);
+        let mut guard = TvViewerSessionGuard::new(&state, &user.username, &token, None);
         state
             .active_users
             .create_user_session(crate::api::model::CreateUserSessionParams {
@@ -2879,6 +2961,8 @@ mod tests {
                 socket_bound: false,
             })
             .await;
+        let identity = state.active_users.session_identity(&user.username, &token).await.expect("session identity");
+        guard.note_created(Some(identity));
         drop(guard);
         let mut gone = false;
         for _ in 0..200 {
@@ -2888,7 +2972,7 @@ mod tests {
             }
             tokio::task::yield_now().await;
         }
-        assert!(gone, "dropping the guard before activation ends the session created in its window");
+        assert!(gone, "dropping the guard ends the session its activation published");
     }
 
     #[tokio::test]
@@ -2913,12 +2997,107 @@ mod tests {
             })
             .await;
         let identity = state.active_users.session_identity(&user.username, &token).await.expect("session identity");
-        let guard = TvViewerSessionGuard::new(&state, &user.username, &token, Some(identity), false);
+        let guard = TvViewerSessionGuard::new(&state, &user.username, &token, None);
         drop(guard);
         for _ in 0..20 {
             tokio::task::yield_now().await;
         }
         let session = state.active_users.get_user_session(&user.username, &token).await.expect("session stays");
         assert_eq!(session.identity(), identity, "a follow-up poll that is cancelled must not end the shared session");
+    }
+
+    #[tokio::test]
+    async fn viewer_guard_task_holds_the_transition_until_the_session_ends() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let (state, _target, _tv_input) = tv_test_state(temp.path());
+        let user = test_user(2);
+        let fp = fingerprint(55991);
+        let token = crate::api::api_utils::create_session_fingerprint(&fp, &user.username, 42, false);
+        let transition = state.active_users.acquire_playback_transition(&user.username, &token).await;
+        let mut guard = TvViewerSessionGuard::new(&state, &user.username, &token, Some(transition));
+        state
+            .active_users
+            .create_user_session(crate::api::model::CreateUserSessionParams {
+                user: &user,
+                session_token: &token,
+                virtual_id: 42,
+                provider: "test-tv",
+                stream_url: "tvchannel://test-tv::Prime",
+                addr: &fp.addr,
+                connection_permission: UserConnectionPermission::Allowed,
+                connection_kind: Some(crate::api::model::ConnectionKind::Normal),
+                socket_bound: false,
+            })
+            .await;
+        let identity = state.active_users.session_identity(&user.username, &token).await.expect("session identity");
+        guard.note_created(Some(identity));
+        drop(guard);
+        // The retry admission waits on the same transition: it
+        // may only proceed once the guard task ended the first
+        // session, so the session it creates cannot be the one
+        // the delayed task terminates.
+        let retry_transition = tokio::time::timeout(
+            Duration::from_secs(5),
+            state.active_users.acquire_playback_transition(&user.username, &token),
+        )
+        .await
+        .expect("the guard task releases the transition");
+        assert!(
+            state.active_users.session_identity(&user.username, &token).await.is_none(),
+            "the first session ends before the transition frees"
+        );
+        state
+            .active_users
+            .create_user_session(crate::api::model::CreateUserSessionParams {
+                user: &user,
+                session_token: &token,
+                virtual_id: 42,
+                provider: "test-tv",
+                stream_url: "tvchannel://test-tv::Prime",
+                addr: &fp.addr,
+                connection_permission: UserConnectionPermission::Allowed,
+                connection_kind: Some(crate::api::model::ConnectionKind::Normal),
+                socket_bound: false,
+            })
+            .await;
+        let retry_identity = state.active_users.session_identity(&user.username, &token).await.expect("retry session");
+        drop(retry_transition);
+        for _ in 0..20 {
+            tokio::task::yield_now().await;
+        }
+        let session = state.active_users.get_user_session(&user.username, &token).await.expect("retry session stays");
+        assert_eq!(session.identity(), retry_identity, "the delayed guard task must not end the retry session");
+    }
+
+    #[tokio::test]
+    async fn viewer_guard_disarmed_after_activation_error_keeps_a_later_session() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let (state, _target, _tv_input) = tv_test_state(temp.path());
+        let user = test_user(2);
+        let fp = fingerprint(56001);
+        let token = crate::api::api_utils::create_session_fingerprint(&fp, &user.username, 42, false);
+        let mut guard = TvViewerSessionGuard::new(&state, &user.username, &token, None);
+        guard.disarm();
+        drop(guard);
+        state
+            .active_users
+            .create_user_session(crate::api::model::CreateUserSessionParams {
+                user: &user,
+                session_token: &token,
+                virtual_id: 42,
+                provider: "test-tv",
+                stream_url: "tvchannel://test-tv::Prime",
+                addr: &fp.addr,
+                connection_permission: UserConnectionPermission::Allowed,
+                connection_kind: Some(crate::api::model::ConnectionKind::Normal),
+                socket_bound: false,
+            })
+            .await;
+        let identity = state.active_users.session_identity(&user.username, &token).await.expect("session identity");
+        for _ in 0..20 {
+            tokio::task::yield_now().await;
+        }
+        let session = state.active_users.get_user_session(&user.username, &token).await.expect("session stays");
+        assert_eq!(session.identity(), identity, "a disarmed guard must not end a later session");
     }
 }

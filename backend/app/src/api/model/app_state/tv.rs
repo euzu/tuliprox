@@ -127,6 +127,17 @@ pub(crate) trait TvRuntime: Send + Sync {
         candidate_id: &'a str,
         offset_ms: u64,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), SupervisorError>> + Send + 'a>>;
+    /// Subscribe with the scheduled occurrence start. The default
+    /// drops the occurrence (test fakes); production forwards it.
+    fn subscribe_at<'a>(
+        &'a self,
+        candidate_id: &'a str,
+        offset_ms: u64,
+        start_utc_ms: Option<u64>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), SupervisorError>> + Send + 'a>> {
+        let _ = start_utc_ms;
+        self.subscribe(candidate_id, offset_ms)
+    }
     fn unsubscribe(&self) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>>;
     fn is_running(&self) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send + '_>>;
     fn status(&self) -> std::pin::Pin<Box<dyn std::future::Future<Output = SupervisorStatus> + Send + '_>>;
@@ -136,6 +147,15 @@ pub(crate) trait TvRuntime: Send + Sync {
         candidate_id: &'a str,
         offset_ms: u64,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), SupervisorError>> + Send + 'a>>;
+    fn on_item_boundary_at<'a>(
+        &'a self,
+        candidate_id: &'a str,
+        offset_ms: u64,
+        start_utc_ms: Option<u64>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), SupervisorError>> + Send + 'a>> {
+        let _ = start_utc_ms;
+        self.on_item_boundary(candidate_id, offset_ms)
+    }
     fn origin(&self) -> Arc<HlsOrigin>;
     fn ts_subscribe<'a>(
         &'a self,
@@ -154,6 +174,15 @@ pub(crate) trait TvRuntime: Send + Sync {
         candidate_id: &'a str,
         offset_ms: u64,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), SupervisorError>> + Send + 'a>>;
+    fn start_boundary_at<'a>(
+        &'a self,
+        candidate_id: &'a str,
+        offset_ms: u64,
+        start_utc_ms: Option<u64>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), SupervisorError>> + Send + 'a>> {
+        let _ = start_utc_ms;
+        self.start_boundary(candidate_id, offset_ms)
+    }
 }
 
 struct ProdRuntime {
@@ -170,6 +199,15 @@ impl TvRuntime for ProdRuntime {
         offset_ms: u64,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), SupervisorError>> + Send + 'a>> {
         Box::pin(self.supervisor.subscribe(candidate_id, offset_ms))
+    }
+
+    fn subscribe_at<'a>(
+        &'a self,
+        candidate_id: &'a str,
+        offset_ms: u64,
+        start_utc_ms: Option<u64>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), SupervisorError>> + Send + 'a>> {
+        Box::pin(self.supervisor.subscribe_at(candidate_id, offset_ms, start_utc_ms))
     }
 
     fn unsubscribe(&self) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>> {
@@ -202,6 +240,15 @@ impl TvRuntime for ProdRuntime {
         offset_ms: u64,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), SupervisorError>> + Send + 'a>> {
         Box::pin(self.supervisor.on_item_boundary(candidate_id, offset_ms))
+    }
+
+    fn on_item_boundary_at<'a>(
+        &'a self,
+        candidate_id: &'a str,
+        offset_ms: u64,
+        start_utc_ms: Option<u64>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), SupervisorError>> + Send + 'a>> {
+        Box::pin(self.supervisor.on_item_boundary_at(candidate_id, offset_ms, start_utc_ms))
     }
 
     fn origin(&self) -> Arc<HlsOrigin> { Arc::clone(self.pipeline.origin()) }
@@ -240,6 +287,15 @@ impl TvRuntime for ProdRuntime {
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), SupervisorError>> + Send + 'a>> {
         Box::pin(self.supervisor.start_boundary(candidate_id, offset_ms))
     }
+
+    fn start_boundary_at<'a>(
+        &'a self,
+        candidate_id: &'a str,
+        offset_ms: u64,
+        start_utc_ms: Option<u64>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), SupervisorError>> + Send + 'a>> {
+        Box::pin(self.supervisor.start_boundary_at(candidate_id, offset_ms, start_utc_ms))
+    }
 }
 
 /// Builds one channel runtime from the current channel facts. The
@@ -268,7 +324,7 @@ impl Drop for TvTsGuard {
             handle.spawn(async move {
                 runtime.ts_unsubscribe().await;
                 let should_terminate = match channel.upgrade() {
-                    Some(channel) => channel.release_ts_holder(&session_token).await,
+                    Some(channel) => channel.release_ts_holder(&session_token, false).await,
                     None => true,
                 };
                 if should_terminate {
@@ -310,12 +366,15 @@ impl Drop for JoinGuard {
 }
 
 /// Releases the TS holder placeholder when a TS watch future is
-/// cancelled before its listener exists. The subscribe count lands
-/// only when the subscribe returns, which is also where the guard
-/// disarms, so the drop releases the holder without unsubscribing.
+/// cancelled before its listener exists. `subscribed` flips in the
+/// same synchronous step that observes the successful subscribe,
+/// before the next await, so a cancel after that point also drops
+/// the remuxer subscription the subscribe counted.
 struct TsJoinGuard {
     channel: std::sync::Weak<TvChannel>,
+    runtime: Option<Arc<dyn TvRuntime>>,
     session_token: String,
+    subscribed: bool,
     armed: bool,
 }
 
@@ -325,11 +384,18 @@ impl Drop for TsJoinGuard {
             return;
         }
         let channel = self.channel.clone();
+        let runtime = self.runtime.clone();
         let session_token = self.session_token.clone();
+        let subscribed = self.subscribed;
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             handle.spawn(async move {
+                if subscribed {
+                    if let Some(runtime) = runtime {
+                        runtime.ts_unsubscribe().await;
+                    }
+                }
                 if let Some(channel) = channel.upgrade() {
-                    channel.release_ts_holder(&session_token).await;
+                    channel.release_ts_holder(&session_token, true).await;
                 }
             });
         }
@@ -511,9 +577,9 @@ fn apply_pending_playout_edit(inner: &mut TvInner, channel_id: &str) {
 }
 
 /// The item on air in an installed playout, if it covers now.
-fn playout_position(playout: Option<&SharedTvPlayout>) -> Option<(String, u64)> {
+fn playout_position(playout: Option<&SharedTvPlayout>) -> Option<(String, u64, Option<u64>)> {
     let guard = playout?.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    guard.item_at(now_ms()).map(|(item, offset)| (item.candidate_id.clone(), offset))
+    guard.item_at(now_ms()).map(|(item, offset)| (item.candidate_id.clone(), offset, Some(item.start_utc_ms)))
 }
 
 /// Extends the horizon when it runs short and returns the dirty
@@ -583,10 +649,17 @@ where
         + "\n"
 }
 
-fn rewrite_playlist(text: &str, app_state: &AppState, target: &TvPlaylistTarget<'_>, channel_id: &str) -> String {
+fn rewrite_playlist(
+    text: &str,
+    run_id: u64,
+    app_state: &AppState,
+    target: &TvPlaylistTarget<'_>,
+    channel_id: &str,
+) -> String {
     let secret = app_state.get_encrypt_secret();
     rewrite_playlist_with(text, |line| {
-        let sealed_url = format!("tvchannel://{channel_id}/{line}");
+        let bound = tuliprox_channels::bound_segment_name(run_id, line).unwrap_or_else(|| line.to_string());
+        let sealed_url = format!("tvchannel://{channel_id}/{bound}");
         let token = create_hls_resource_token(
             &secret,
             Some(target.session_token),
@@ -606,8 +679,11 @@ fn rewrite_playlist(text: &str, app_state: &AppState, target: &TvPlaylistTarget<
     })
 }
 
-fn rewrite_preview_playlist(text: &str, segment_base_url: &str, preview_token: &str) -> String {
-    rewrite_playlist_with(text, |line| format!("{segment_base_url}/{line}?token={preview_token}"))
+fn rewrite_preview_playlist(text: &str, run_id: u64, segment_base_url: &str, preview_token: &str) -> String {
+    rewrite_playlist_with(text, |line| {
+        let bound = tuliprox_channels::bound_segment_name(run_id, line).unwrap_or_else(|| line.to_string());
+        format!("{segment_base_url}/{bound}?token={preview_token}")
+    })
 }
 
 fn map_item_kind(kind: TvItemKind) -> TvPlayoutItemKindDto {
@@ -623,6 +699,61 @@ fn resolve_item_title(item: &tuliprox_channels::TvPlayoutItem, videos: &HashMap<
         return SLATE_TITLE.to_string();
     }
     videos.get(&item.candidate_id).map_or_else(|| item.candidate_id.clone(), |info| info.title.clone())
+}
+
+fn slice_guide_items(
+    items: &[tuliprox_channels::TvPlayoutItem],
+    videos: &HashMap<String, TvVideoInfo>,
+    live_now: u64,
+    anchor_utc_ms: Option<u64>,
+    window_hours: u64,
+) -> Vec<TvGuideItemDto> {
+    let window_ms = window_hours.saturating_mul(3_600_000);
+    let window_start = anchor_utc_ms.unwrap_or(live_now);
+    let window_end = window_start.saturating_add(window_ms);
+    items
+        .iter()
+        .filter(|item| item.end_utc_ms() > window_start && item.start_utc_ms < window_end)
+        .map(|item| TvGuideItemDto {
+            title: resolve_item_title(item, videos),
+            kind: map_item_kind(item.kind),
+            start_utc_ms: item.start_utc_ms,
+            stop_utc_ms: item.end_utc_ms(),
+            duration_ms: item.duration_ms,
+            is_current: item.start_utc_ms <= live_now && live_now < item.end_utc_ms(),
+        })
+        .collect()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paginate_guide_items(
+    channel_id: &str,
+    channel_name: String,
+    time_zone: Option<&str>,
+    live_now: u64,
+    window_hours: u64,
+    offset: usize,
+    limit: usize,
+    since_utc_ms: Option<u64>,
+    all_items: &[TvGuideItemDto],
+) -> TvChannelGuidePageDto {
+    let total = all_items.len();
+    let start = match since_utc_ms {
+        Some(since) => all_items.partition_point(|item| item.start_utc_ms < since),
+        None => offset.min(total),
+    };
+    let end = start.saturating_add(limit).min(total);
+    TvChannelGuidePageDto {
+        channel_id: channel_id.to_string(),
+        channel_name,
+        time_zone: time_zone.map(str::to_string),
+        now_utc_ms: live_now,
+        window_hours,
+        offset: start,
+        limit,
+        total,
+        items: all_items[start..end].to_vec(),
+    }
 }
 
 type SharedTvPlayout = Arc<std::sync::Mutex<TvPlayout>>;
@@ -662,9 +793,14 @@ struct LiveTvPlayoutSource {
 }
 
 impl TvPlayoutSource for LiveTvPlayoutSource {
-    fn initial_item(&self, start_id: &str, start_offset_ms: u64) -> Option<TvPlayoutItemPlan> {
+    fn initial_item(
+        &self,
+        start_id: &str,
+        start_offset_ms: u64,
+        start_utc_ms: Option<u64>,
+    ) -> Option<TvPlayoutItemPlan> {
         let guard = self.playout.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.initial_item(start_id, start_offset_ms)
+        guard.initial_item(start_id, start_offset_ms, start_utc_ms)
     }
 
     fn item_after(&self, cursor_ms: u64) -> Option<TvPlayoutItemPlan> {
@@ -702,6 +838,10 @@ impl TvPlayoutSource for LiveTvPlayoutSource {
 struct TvViewer {
     last_seen: tokio::time::Instant,
     hls_joined: bool,
+    /// TS joins of this session still in startup. While one runs,
+    /// the pending join owns the encoder subscription, so neither
+    /// the idle timer nor a prune expires the viewer under it.
+    pending_ts: u32,
 }
 
 struct TvInner {
@@ -729,6 +869,14 @@ struct TvInner {
     /// Test gate parked after a TS join, before its holder registers.
     #[cfg(test)]
     ts_join_gate: Option<Arc<TestGate>>,
+    /// Test gate parked inside a TS holder release, between the
+    /// holder decision and the viewer removal.
+    #[cfg(test)]
+    ts_release_gate: Option<Arc<TestGate>>,
+    /// Test gate parked after a successful TS subscribe, before
+    /// the pending count transfers to the listener.
+    #[cfg(test)]
+    ts_transfer_gate: Option<Arc<TestGate>>,
     stopped: bool,
     storage_dir: String,
     viewers: HashMap<String, TvViewer>,
@@ -792,6 +940,10 @@ impl TvChannel {
                 playout_gate: None,
                 #[cfg(test)]
                 ts_join_gate: None,
+                #[cfg(test)]
+                ts_release_gate: None,
+                #[cfg(test)]
+                ts_transfer_gate: None,
                 stopped: false,
                 storage_dir: String::new(),
                 viewers: HashMap::new(),
@@ -898,15 +1050,19 @@ impl TvChannel {
         // start, and the channel applies a pending rebuild or persists
         // an extended playout there.
         let hook_channel = channel_ref.clone();
-        pipeline.set_transition_hook(Arc::new(move |candidate_id: String, offset_ms: u64| {
-            if let Some(channel) = hook_channel.upgrade() {
-                if tokio::runtime::Handle::try_current().is_ok() {
-                    tokio::spawn(async move {
-                        let _ = channel.on_item_boundary_for(runtime_generation, &candidate_id, offset_ms).await;
-                    });
+        pipeline.set_transition_hook(Arc::new(
+            move |candidate_id: String, offset_ms: u64, start_utc_ms: Option<u64>| {
+                if let Some(channel) = hook_channel.upgrade() {
+                    if tokio::runtime::Handle::try_current().is_ok() {
+                        tokio::spawn(async move {
+                            let _ = channel
+                                .on_item_boundary_for_at(runtime_generation, &candidate_id, offset_ms, start_utc_ms)
+                                .await;
+                        });
+                    }
                 }
-            }
-        }));
+            },
+        ));
         let supervisor = ChannelSupervisor::new(Arc::clone(&pipeline), Self::supervisor_config(channel));
         let hls_weak = Arc::downgrade(&supervisor);
         pipeline.set_failure_hook(Arc::new(move |session_id| {
@@ -993,7 +1149,7 @@ impl TvChannel {
         let mut filter_cache = TvFilterCache::new();
         let mut collections: Vec<Arc<[Arc<TvCandidate>]>> = Vec::with_capacity(channel.schedule.len());
         for item in &channel.schedule {
-            match filter_cache.collection(entries, item.filter.as_deref()) {
+            match filter_cache.collection_with_compiled(entries, item.filter.as_deref(), item.t_filter.as_ref()) {
                 Ok(collection) => collections.push(collection),
                 Err(err) => {
                     warn!("tv channel {} filter does not parse: {err}", self.id);
@@ -1003,13 +1159,16 @@ impl TvChannel {
         }
         let filler_collection = match channel.filler.as_ref() {
             None => Arc::from(Vec::new()),
-            Some(filler) => match filter_cache.collection(entries, filler.filter.as_deref()) {
-                Ok(collection) => collection,
-                Err(err) => {
-                    warn!("tv channel {} filler filter does not parse: {err}", self.id);
-                    Arc::from(Vec::new())
+            Some(filler) => {
+                match filter_cache.collection_with_compiled(entries, filler.filter.as_deref(), filler.t_filter.as_ref())
+                {
+                    Ok(collection) => collection,
+                    Err(err) => {
+                        warn!("tv channel {} filler filter does not parse: {err}", self.id);
+                        Arc::from(Vec::new())
+                    }
                 }
-            },
+            }
         };
         TvScheduleFacts {
             specs: tv_schedule_specs(channel),
@@ -1034,7 +1193,7 @@ impl TvChannel {
         videos: &Arc<HashMap<String, TvVideoInfo>>,
         force: bool,
         expected_generation: u64,
-    ) -> Option<(String, u64)> {
+    ) -> Option<(String, u64, Option<u64>)> {
         let (channel, shared_schedule, previous, generation) = {
             let inner = self.inner.lock().await;
             if inner.stopped {
@@ -1063,7 +1222,7 @@ impl TvChannel {
                 let shared = inner.playout.as_ref()?;
                 let guard = shared.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                 let (item, offset) = guard.item_at(now)?;
-                return Some((item.candidate_id.clone(), offset));
+                return Some((item.candidate_id.clone(), offset, Some(item.start_utc_ms)));
             }
             let previous = inner
                 .playout
@@ -1133,7 +1292,7 @@ impl TvChannel {
         }
         let guard = shared.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let (item, offset) = guard.item_at(now_ms())?;
-        Some((item.candidate_id.clone(), offset))
+        Some((item.candidate_id.clone(), offset, Some(item.start_utc_ms)))
     }
 
     /// Persists one playout snapshot under the file gate and marks
@@ -1151,6 +1310,16 @@ impl TvChannel {
         let _gate = self.playout_file_gate.lock().await;
         if self.inner.lock().await.stopped {
             return false;
+        }
+        // Reject a snapshot a newer save already superseded: writing
+        // it would put the older data back on disk after the newer
+        // one landed. Generation alone cannot tell snapshots apart
+        // (a replacement restarts at generation 1), so compare data.
+        {
+            let guard = shared.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if guard.mutation_generation() != generation || guard.data() != data {
+                return false;
+            }
         }
         match TvPlayout::save_data(directory, file_name, data).await {
             Ok(()) => {
@@ -1198,7 +1367,7 @@ impl TvChannel {
         let expired: Vec<String> = inner
             .viewers
             .iter()
-            .filter(|(_, viewer)| viewer.last_seen.elapsed() >= ttl)
+            .filter(|(_, viewer)| viewer.pending_ts == 0 && viewer.last_seen.elapsed() >= ttl)
             .map(|(token, _)| token.clone())
             .collect();
         for token in &expired {
@@ -1229,7 +1398,13 @@ impl TvChannel {
         if inner.stopped {
             return None;
         }
-        let last_seen = inner.viewers.get(session_token).map(|viewer| viewer.last_seen)?;
+        let (last_seen, pending_ts) =
+            inner.viewers.get(session_token).map(|viewer| (viewer.last_seen, viewer.pending_ts))?;
+        if pending_ts > 0 {
+            // A TS join still in startup owns the subscription:
+            // wake again after the TTL instead of expiring under it.
+            return Some(ttl);
+        }
         let elapsed = last_seen.elapsed();
         if elapsed >= ttl {
             inner.viewers.remove(session_token);
@@ -1257,6 +1432,7 @@ impl TvChannel {
         runtime: &Arc<dyn TvRuntime>,
         candidate_id: &str,
         offset_ms: u64,
+        start_utc_ms: Option<u64>,
     ) -> Result<Arc<dyn TvRuntime>, TvWatchError> {
         let mut target = Arc::clone(runtime);
         for _ in 0..3 {
@@ -1265,7 +1441,7 @@ impl TvChannel {
             // whole subscribes, never in the middle of one.
             let result = {
                 let _gate = self.handoff_gate.lock().await;
-                target.subscribe(candidate_id, offset_ms).await
+                target.subscribe_at(candidate_id, offset_ms, start_utc_ms).await
             };
             match result {
                 Ok(()) => return Ok(target),
@@ -1295,6 +1471,7 @@ impl TvChannel {
         existing: Arc<dyn TvRuntime>,
         candidate_id: &str,
         offset_ms: u64,
+        start_utc_ms: Option<u64>,
     ) -> Result<Arc<dyn TvRuntime>, TvWatchError> {
         let mut target = existing;
         for _ in 0..3 {
@@ -1310,7 +1487,7 @@ impl TvChannel {
                 let current = current.unwrap_or_else(|| Arc::clone(&target));
                 let status = current.status().await;
                 if matches!(status.state, SupervisorRuntimeState::Idle | SupervisorRuntimeState::Error) {
-                    match current.start_boundary(candidate_id, offset_ms).await {
+                    match current.start_boundary_at(candidate_id, offset_ms, start_utc_ms).await {
                         Ok(()) => Ok(Arc::clone(&current)),
                         Err(err) => Err(err),
                     }
@@ -1342,12 +1519,14 @@ impl TvChannel {
     /// last-seen time; when its pipeline died meanwhile, the poll
     /// restarts it (respecting supervisor backoff) instead of
     /// stranding the connected viewer on a dead origin.
+    #[allow(clippy::too_many_arguments)]
     async fn join_viewer(
         self: &Arc<Self>,
         runtime: &Arc<dyn TvRuntime>,
         session_token: &str,
         candidate_id: &str,
         offset_ms: u64,
+        start_utc_ms: Option<u64>,
         ttl: Duration,
         is_ts: bool,
     ) -> Result<(bool, Arc<dyn TvRuntime>), TvWatchError> {
@@ -1370,7 +1549,7 @@ impl TvChannel {
             }
         };
         if let Some(existing_runtime) = existing {
-            let current = self.restart_existing_viewer(existing_runtime, candidate_id, offset_ms).await?;
+            let current = self.restart_existing_viewer(existing_runtime, candidate_id, offset_ms, start_utc_ms).await?;
             return Ok((false, current));
         }
         {
@@ -1379,7 +1558,7 @@ impl TvChannel {
                 return Err(TvWatchError::UnknownChannel);
             }
         }
-        let joined = self.subscribe_current(runtime, candidate_id, offset_ms).await?;
+        let joined = self.subscribe_current(runtime, candidate_id, offset_ms, start_utc_ms).await?;
         let mut guard = JoinGuard { channel: Arc::downgrade(self), runtime: Arc::clone(&joined), armed: true };
         let already_joined = {
             let mut inner = self.inner.lock().await;
@@ -1411,7 +1590,7 @@ impl TvChannel {
             }
             inner.viewers.insert(
                 session_token.to_string(),
-                TvViewer { last_seen: tokio::time::Instant::now(), hls_joined: !is_ts },
+                TvViewer { last_seen: tokio::time::Instant::now(), hls_joined: !is_ts, pending_ts: 0 },
             );
             if !is_ts {
                 if let Some((_, inserted_viewer)) = inner.ts_holders.get_mut(session_token) {
@@ -1446,7 +1625,21 @@ impl TvChannel {
     async fn leave_viewer(&self, session_token: &str) {
         // Unsubscribe under the inner lock, like prune and expiry,
         // so a concurrent handoff sample never seeds a ghost count.
+        // An open TS holder owns the entry now: its own release
+        // removes it, so an HLS-side leave must not evict it. The
+        // leave still transfers ownership to the holder, so the
+        // last TS release removes the entry instead of stranding
+        // it until the TTL expiry.
         let mut inner = self.inner.lock().await;
+        if inner.ts_holders.contains_key(session_token) {
+            if let Some(viewer) = inner.viewers.get_mut(session_token) {
+                viewer.hls_joined = false;
+            }
+            if let Some((_, inserted_viewer)) = inner.ts_holders.get_mut(session_token) {
+                *inserted_viewer = true;
+            }
+            return;
+        }
         if inner.viewers.remove(session_token).is_some() {
             if let Some((_, inserted_viewer)) = inner.ts_holders.get_mut(session_token) {
                 *inserted_viewer = false;
@@ -1459,26 +1652,56 @@ impl TvChannel {
 
     /// Drops one TS stream holder of a session. The viewer entry
     /// leaves only when the last holder of a session that inserted
-    /// it closes; returns true when the session itself ended.
-    async fn release_ts_holder(&self, session_token: &str) -> bool {
-        let (should_leave, stopped) = {
+    /// it closes; returns true when the session itself ended. A
+    /// startup release (`startup`) also hands the pending-join
+    /// count back; a listener drop passes false because the count
+    /// transferred to the listener at startup completion.
+    ///
+    /// The ownership check and the viewer removal commit in one
+    /// lock section: an HLS join landing after the count decision
+    /// re-reads here as `hls_joined` and keeps its viewer entry
+    /// and subscription instead of losing them to this release.
+    async fn release_ts_holder(&self, session_token: &str, startup: bool) -> bool {
+        {
             let mut inner = self.inner.lock().await;
-            let stopped = inner.stopped;
-            let should_leave = match inner.ts_holders.get_mut(session_token) {
-                Some((holders, _)) if *holders > 1 => {
+            if startup {
+                if let Some(viewer) = inner.viewers.get_mut(session_token) {
+                    viewer.pending_ts = viewer.pending_ts.saturating_sub(1);
+                }
+            }
+            if let Some((holders, _)) = inner.ts_holders.get_mut(session_token) {
+                if *holders > 1 {
                     *holders -= 1;
-                    false
+                    return inner.stopped;
                 }
-                Some(_) => {
-                    let (_, inserted_viewer) = inner.ts_holders.remove(session_token).unwrap_or((0, false));
-                    inserted_viewer
-                }
-                None => false,
-            };
-            (should_leave, stopped)
+            }
+        }
+        #[cfg(test)]
+        {
+            let gate = self.inner.lock().await.ts_release_gate.clone();
+            if let Some(gate) = gate {
+                gate.pass_once().await;
+            }
+        }
+        let mut inner = self.inner.lock().await;
+        let stopped = inner.stopped;
+        let Some((holders, inserted_viewer)) = inner.ts_holders.get(session_token).copied() else {
+            return stopped;
         };
-        if should_leave {
-            self.leave_viewer(session_token).await;
+        if holders != 1 {
+            // A new holder registered in the gap: account this
+            // release against the count and keep the entry.
+            if let Some((count, _)) = inner.ts_holders.get_mut(session_token) {
+                *count -= 1;
+            }
+            return stopped;
+        }
+        inner.ts_holders.remove(session_token);
+        let should_leave = inserted_viewer && inner.viewers.get(session_token).is_none_or(|viewer| !viewer.hls_joined);
+        if should_leave && inner.viewers.remove(session_token).is_some() {
+            if let Some(runtime) = inner.runtime.clone() {
+                runtime.unsubscribe().await;
+            }
         }
         should_leave || stopped
     }
@@ -1492,7 +1715,7 @@ impl TvChannel {
     async fn ensure_runtime(
         self: &Arc<Self>,
         facts: &TvWatchFacts<'_>,
-    ) -> Result<(Arc<dyn TvRuntime>, String, u64), TvWatchError> {
+    ) -> Result<(Arc<dyn TvRuntime>, String, u64, Option<u64>), TvWatchError> {
         // The gate serializes every runtime replacement: the old
         // runtime stops (and removes its segment directory) before
         // the fresh one is returned for subscribing. The owned
@@ -1516,7 +1739,7 @@ impl TvChannel {
         };
         let position =
             self.ensure_playout(facts.storage_dir, facts.entries, &facts.videos, force, facts.config_generation).await;
-        let Some((candidate_id, offset_ms)) = position else {
+        let Some((candidate_id, offset_ms, start_utc_ms)) = position else {
             return Err(TvWatchError::Unavailable("tv playout unavailable".to_string()));
         };
         let (runtime, replaced_old) = {
@@ -1586,16 +1809,19 @@ impl TvChannel {
                 return Err(TvWatchError::Saturated);
             }
         }
-        Ok((runtime, candidate_id, offset_ms))
+        Ok((runtime, candidate_id, offset_ms, start_utc_ms))
     }
 
     /// Joins the viewer and reads the raw origin playlist once the
-    /// first segments landed. A timeout leaves a fresh viewer again.
-    async fn watch_raw_playlist(self: &Arc<Self>, facts: &TvWatchFacts<'_>) -> Result<String, TvWatchError> {
+    /// first segments landed, with the run id of the origin that
+    /// produced it so served segment URLs bind to that run. A
+    /// timeout leaves a fresh viewer again.
+    async fn watch_raw_playlist(self: &Arc<Self>, facts: &TvWatchFacts<'_>) -> Result<(u64, String), TvWatchError> {
         self.prune_viewers(facts.viewer_ttl).await;
-        let (runtime, candidate_id, offset_ms) = self.ensure_runtime(facts).await?;
-        let (inserted, _joined) =
-            self.join_viewer(&runtime, facts.session_token, &candidate_id, offset_ms, facts.viewer_ttl, false).await?;
+        let (runtime, candidate_id, offset_ms, start_utc_ms) = self.ensure_runtime(facts).await?;
+        let (inserted, _joined) = self
+            .join_viewer(&runtime, facts.session_token, &candidate_id, offset_ms, start_utc_ms, facts.viewer_ttl, false)
+            .await?;
 
         // The origin of the current runtime: a boundary rebuild may
         // have swapped it while this request waited to join.
@@ -1616,7 +1842,7 @@ impl TvChannel {
             }
             return Err(TvWatchError::Timeout);
         };
-        Ok(text)
+        Ok((origin.run_id(), text))
     }
 
     /// Opens one viewer session on the channel over an already
@@ -1630,8 +1856,103 @@ impl TvChannel {
         facts: &TvWatchFacts<'_>,
         target: &TvPlaylistTarget<'_>,
     ) -> Result<String, TvWatchError> {
-        let text = self.watch_raw_playlist(facts).await?;
-        Ok(rewrite_playlist(&text, app_state, target, &self.id))
+        let (run_id, text) = self.watch_raw_playlist(facts).await?;
+        Ok(rewrite_playlist(&text, run_id, app_state, target, &self.id))
+    }
+
+    /// Subscribes the remuxer on the joined runtime, retrying on
+    /// the replacement when a boundary handoff retired it. The
+    /// subscribe runs without the handoff gate: holding the gate
+    /// across it blocks every other watch and boundary for the
+    /// whole subscribe, and a subscribe parked on a retired
+    /// runtime strands the handoff behind it. A successful
+    /// subscribe instead verifies under the gate that its runtime
+    /// is still current; one that landed on a retired runtime
+    /// unsubscribes there and retries on the replacement, like a
+    /// subscribe that saw the retired runtime stopped. A
+    /// successful subscribe records itself on the guard before
+    /// the next await, so a cancel after it drops the remuxer
+    /// subscription with the holder.
+    async fn ts_subscribe_joined(
+        &self,
+        guard: &mut TsJoinGuard,
+        joined: Arc<dyn TvRuntime>,
+        candidate_id: &str,
+        offset_ms: u64,
+        session_token: &str,
+    ) -> Result<Arc<dyn TvRuntime>, TvWatchError> {
+        let mut target = joined;
+        let mut attempts = 0;
+        loop {
+            match target.ts_subscribe(candidate_id, offset_ms).await {
+                Ok(()) => {
+                    let (current, stopped_now) = {
+                        let _gate = self.handoff_gate.lock().await;
+                        let inner = self.inner.lock().await;
+                        (inner.runtime.clone(), inner.stopped)
+                    };
+                    if stopped_now {
+                        target.ts_unsubscribe().await;
+                        guard.armed = false;
+                        self.release_ts_holder(session_token, true).await;
+                        return Err(TvWatchError::UnknownChannel);
+                    }
+                    match current {
+                        Some(current) if Arc::ptr_eq(&current, &target) => {
+                            guard.subscribed = true;
+                            guard.runtime = Some(Arc::clone(&target));
+                            return Ok(target);
+                        }
+                        Some(current) => {
+                            target.ts_unsubscribe().await;
+                            if attempts >= 3 {
+                                guard.armed = false;
+                                self.release_ts_holder(session_token, true).await;
+                                return Err(TvWatchError::Unavailable(
+                                    "tv pipeline boundary handoff in progress".to_string(),
+                                ));
+                            }
+                            attempts += 1;
+                            target = current;
+                        }
+                        None => {
+                            target.ts_unsubscribe().await;
+                            guard.armed = false;
+                            self.release_ts_holder(session_token, true).await;
+                            return Err(TvWatchError::UnknownChannel);
+                        }
+                    }
+                }
+                Err(SupervisorError::Stopped) if attempts < 3 => {
+                    attempts += 1;
+                    let (current, stopped_now) = {
+                        let inner = self.inner.lock().await;
+                        (inner.runtime.clone(), inner.stopped)
+                    };
+                    if stopped_now {
+                        guard.armed = false;
+                        self.release_ts_holder(session_token, true).await;
+                        return Err(TvWatchError::UnknownChannel);
+                    }
+                    match current {
+                        Some(current) if !Arc::ptr_eq(&current, &target) => {
+                            target = current;
+                        }
+                        _ => {
+                            guard.armed = false;
+                            self.release_ts_holder(session_token, true).await;
+                            return Err(TvWatchError::UnknownChannel);
+                        }
+                    }
+                }
+                Err(error) => {
+                    let error = watch_error(error);
+                    guard.armed = false;
+                    self.release_ts_holder(session_token, true).await;
+                    return Err(error);
+                }
+            }
+        }
     }
 
     /// Opens one TS viewer on the channel over an already resolved
@@ -1642,9 +1963,10 @@ impl TvChannel {
     /// viewer join leaves the viewer again at once.
     async fn watch_ts_on_entries(self: &Arc<Self>, facts: &TvWatchFacts<'_>) -> Result<TvTsListener, TvWatchError> {
         self.prune_viewers(facts.viewer_ttl).await;
-        let (runtime, candidate_id, offset_ms) = self.ensure_runtime(facts).await?;
-        let (inserted, joined) =
-            self.join_viewer(&runtime, facts.session_token, &candidate_id, offset_ms, facts.viewer_ttl, true).await?;
+        let (runtime, candidate_id, offset_ms, start_utc_ms) = self.ensure_runtime(facts).await?;
+        let (inserted, joined) = self
+            .join_viewer(&runtime, facts.session_token, &candidate_id, offset_ms, start_utc_ms, facts.viewer_ttl, true)
+            .await?;
 
         #[cfg(test)]
         {
@@ -1660,62 +1982,57 @@ impl TvChannel {
         // holder and the last drop releases the right owner. An HLS
         // join landing between the TS join and this registration
         // marked the viewer entry, so the stale inserted flag does
-        // not claim ownership of a live HLS viewer here.
+        // not claim ownership of a live HLS viewer here. The
+        // pending count keeps this startup's encoder subscription
+        // past the viewer TTL until it transfers to the listener.
+        let stopped = {
+            let mut inner = self.inner.lock().await;
+            if let Some(viewer) = inner.viewers.get_mut(facts.session_token) {
+                viewer.pending_ts = viewer.pending_ts.saturating_add(1);
+            }
+            if inner.stopped {
+                true
+            } else {
+                let hls_joined = inner.viewers.get(facts.session_token).is_some_and(|viewer| viewer.hls_joined);
+                let owns_viewer = inserted && !hls_joined;
+                match inner.ts_holders.get_mut(facts.session_token) {
+                    Some((holders, inserted_viewer)) => {
+                        *holders += 1;
+                        *inserted_viewer |= owns_viewer;
+                    }
+                    None => {
+                        inner.ts_holders.insert(facts.session_token.to_string(), (1, owns_viewer));
+                    }
+                }
+                false
+            }
+        };
+        if stopped {
+            self.release_ts_holder(facts.session_token, true).await;
+            return Err(TvWatchError::UnknownChannel);
+        }
+        let mut guard = TsJoinGuard {
+            channel: Arc::downgrade(self),
+            runtime: None,
+            session_token: facts.session_token.to_string(),
+            subscribed: false,
+            armed: true,
+        };
+
+        let target =
+            self.ts_subscribe_joined(&mut guard, joined, &candidate_id, offset_ms, facts.session_token).await?;
+        // Transfer the subscription to the listener: the pending
+        // count drops and the idle clock restarts, so the TTL timer
+        // only expires a listener that stays silent from here on.
+        #[cfg(test)]
+        if let Some(gate) = self.inner.lock().await.ts_transfer_gate.clone() {
+            gate.pass_once().await;
+        }
         {
             let mut inner = self.inner.lock().await;
-            if inner.stopped {
-                return Err(TvWatchError::UnknownChannel);
-            }
-            let hls_joined = inner.viewers.get(facts.session_token).is_some_and(|viewer| viewer.hls_joined);
-            let owns_viewer = inserted && !hls_joined;
-            match inner.ts_holders.get_mut(facts.session_token) {
-                Some((holders, inserted_viewer)) => {
-                    *holders += 1;
-                    *inserted_viewer |= owns_viewer;
-                }
-                None => {
-                    inner.ts_holders.insert(facts.session_token.to_string(), (1, owns_viewer));
-                }
-            }
-        }
-        let mut guard =
-            TsJoinGuard { channel: Arc::downgrade(self), session_token: facts.session_token.to_string(), armed: true };
-
-        // Subscribe on the joined runtime; when a boundary handoff
-        // retired it meanwhile, retry on the replacement.
-        let mut target = joined;
-        let mut attempts = 0;
-        loop {
-            match target.ts_subscribe(&candidate_id, offset_ms).await {
-                Ok(()) => break,
-                Err(SupervisorError::Stopped) if attempts < 3 => {
-                    attempts += 1;
-                    let (current, stopped_now) = {
-                        let inner = self.inner.lock().await;
-                        (inner.runtime.clone(), inner.stopped)
-                    };
-                    if stopped_now {
-                        guard.armed = false;
-                        self.release_ts_holder(facts.session_token).await;
-                        return Err(TvWatchError::UnknownChannel);
-                    }
-                    match current {
-                        Some(current) if !Arc::ptr_eq(&current, &target) => {
-                            target = current;
-                        }
-                        _ => {
-                            guard.armed = false;
-                            self.release_ts_holder(facts.session_token).await;
-                            return Err(TvWatchError::UnknownChannel);
-                        }
-                    }
-                }
-                Err(error) => {
-                    let error = watch_error(error);
-                    guard.armed = false;
-                    self.release_ts_holder(facts.session_token).await;
-                    return Err(error);
-                }
+            if let Some(viewer) = inner.viewers.get_mut(facts.session_token) {
+                viewer.pending_ts = viewer.pending_ts.saturating_sub(1);
+                viewer.last_seen = tokio::time::Instant::now();
             }
         }
         guard.armed = false;
@@ -1802,6 +2119,16 @@ impl TvChannel {
         candidate_id: &str,
         offset_ms: u64,
     ) -> Result<(), SupervisorError> {
+        self.on_item_boundary_for_at(runtime_generation, candidate_id, offset_ms, None).await
+    }
+
+    pub async fn on_item_boundary_for_at(
+        self: &Arc<Self>,
+        runtime_generation: u64,
+        candidate_id: &str,
+        offset_ms: u64,
+        start_utc_ms: Option<u64>,
+    ) -> Result<(), SupervisorError> {
         if self.inner.lock().await.pending_playout {
             self.refresh_schedule_facts().await;
         }
@@ -1828,7 +2155,7 @@ impl TvChannel {
         }
         let Some(runtime) = runtime else { return Ok(()) };
         if !pending {
-            return runtime.on_item_boundary(candidate_id, offset_ms).await;
+            return runtime.on_item_boundary_at(candidate_id, offset_ms, start_utc_ms).await;
         }
         let running = runtime.is_running().await;
         // Hold the gate from the swap until the fresh runtime
@@ -1874,7 +2201,7 @@ impl TvChannel {
             BoundarySwapOutcome::Delegate(current) => {
                 drop(gate);
                 return match current {
-                    Some(current) => current.on_item_boundary(candidate_id, offset_ms).await,
+                    Some(current) => current.on_item_boundary_at(candidate_id, offset_ms, start_utc_ms).await,
                     None => Ok(()),
                 };
             }
@@ -1882,7 +2209,7 @@ impl TvChannel {
         };
         runtime.stop().await;
         if should_start {
-            fresh.start_boundary(candidate_id, offset_ms).await?;
+            fresh.start_boundary_at(candidate_id, offset_ms, start_utc_ms).await?;
         }
         Ok(())
     }
@@ -1953,8 +2280,8 @@ impl TvChannel {
         segment_base_url: &str,
         preview_token: &str,
     ) -> Result<String, TvWatchError> {
-        let text = self.watch_raw_playlist(facts).await?;
-        Ok(rewrite_preview_playlist(&text, segment_base_url, preview_token))
+        let (run_id, text) = self.watch_raw_playlist(facts).await?;
+        Ok(rewrite_preview_playlist(&text, run_id, segment_base_url, preview_token))
     }
 
     /// Ensures the playout is populated and returns a live status snapshot.
@@ -2039,49 +2366,63 @@ impl TvChannel {
         limit: usize,
         expected_generation: u64,
     ) -> TvChannelGuidePageDto {
-        let window_ms = window_hours.saturating_mul(3_600_000);
+        self.guide_page_anchored(
+            storage_dir,
+            entries,
+            videos,
+            now,
+            window_hours,
+            offset,
+            limit,
+            None,
+            None,
+            expected_generation,
+        )
+        .await
+    }
+
+    /// Returns one page of playout items anchored to `anchor_utc_ms` (default `live_now`)
+    /// and optionally positioned at the first item with `start_utc_ms >= since_utc_ms`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn guide_page_anchored(
+        &self,
+        storage_dir: &str,
+        entries: &[TvCatalogEntry],
+        videos: &Arc<HashMap<String, TvVideoInfo>>,
+        now: u64,
+        window_hours: u64,
+        offset: usize,
+        limit: usize,
+        anchor_utc_ms: Option<u64>,
+        since_utc_ms: Option<u64>,
+        expected_generation: u64,
+    ) -> TvChannelGuidePageDto {
         let _ = self.ensure_playout(storage_dir, entries, videos, false, expected_generation).await;
-        let (eval_now, channel_name, time_zone, all_items) = {
+        let (live_now, channel_name, time_zone, all_items) = {
             let inner = self.inner.lock().await;
-            let eval_now = now.max(now_ms());
-            let window_end = eval_now.saturating_add(window_ms);
+            let live_now = now.max(now_ms());
             let videos = inner.shared_videos.read().unwrap_or_else(std::sync::PoisonError::into_inner);
             let items = inner
                 .playout
                 .as_ref()
                 .map(|playout| {
                     let guard = playout.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                    guard
-                        .items()
-                        .iter()
-                        .filter(|item| item.end_utc_ms() > eval_now && item.start_utc_ms < window_end)
-                        .map(|item| TvGuideItemDto {
-                            title: resolve_item_title(item, &videos),
-                            kind: map_item_kind(item.kind),
-                            start_utc_ms: item.start_utc_ms,
-                            stop_utc_ms: item.end_utc_ms(),
-                            duration_ms: item.duration_ms,
-                            is_current: item.start_utc_ms <= eval_now && eval_now < item.end_utc_ms(),
-                        })
-                        .collect::<Vec<_>>()
+                    slice_guide_items(guard.items(), &videos, live_now, anchor_utc_ms, window_hours)
                 })
                 .unwrap_or_default();
-            (eval_now, inner.channel.name.to_string(), inner.channel.time_zone.clone(), items)
+            (live_now, inner.channel.name.to_string(), inner.channel.time_zone.clone(), items)
         };
-        let total = all_items.len();
-        let start = offset.min(total);
-        let end = start.saturating_add(limit).min(total);
-        TvChannelGuidePageDto {
-            channel_id: self.id.clone(),
+        paginate_guide_items(
+            &self.id,
             channel_name,
-            time_zone: time_zone.as_deref().map(str::to_string),
-            now_utc_ms: eval_now,
+            time_zone.as_deref(),
+            live_now,
             window_hours,
-            offset: start,
+            offset,
             limit,
-            total,
-            items: all_items[start..end].to_vec(),
-        }
+            since_utc_ms,
+            &all_items,
+        )
     }
 
     /// Rebuilds the playout keeping the current item and restarts any active
@@ -2122,6 +2463,14 @@ impl TvChannel {
             let mut inner = self.inner.lock().await;
             if inner.stopped {
                 return Err(TvWatchError::UnknownChannel);
+            }
+            // A restart or config change landed while this
+            // restart built its playout: the build came back
+            // fenced, so swapping now would undo the newer
+            // state. Report success without acting, like the
+            // entry fence above.
+            if inner.config_generation != generation {
+                return Ok(());
             }
             inner.pending_rebuild = false;
             // The replacement runtime is installed under the same lock
@@ -2169,8 +2518,9 @@ impl TvChannel {
             if let Some(old) = old_runtime.as_ref() {
                 old.stop().await;
             }
-            if let (true, Some(fresh), Some((candidate_id, offset_ms))) = (should_start, fresh, position) {
-                fresh.start_boundary(&candidate_id, offset_ms).await?;
+            if let (true, Some(fresh), Some((candidate_id, offset_ms, start_utc_ms))) = (should_start, fresh, position)
+            {
+                fresh.start_boundary_at(&candidate_id, offset_ms, start_utc_ms).await?;
             }
             Ok::<(), SupervisorError>(())
         });
@@ -2212,8 +2562,17 @@ fn tv_permits(config: &Config) -> usize {
 
 type CatalogVideos = (Arc<Vec<TvCatalogEntry>>, Arc<HashMap<String, TvVideoInfo>>);
 
+/// Cache identity of one catalog snapshot: the input name plus
+/// its directory selection. A selection change under the same
+/// name must never hit the previous selection's snapshot.
+type CatalogKey = (String, Vec<String>);
+
+fn catalog_key(input: &crate::model::ConfigInput) -> CatalogKey {
+    (input.name.to_string(), input.directories.iter().map(std::string::ToString::to_string).collect())
+}
+
 type CatalogCache =
-    HashMap<String, (tokio::time::Instant, Arc<Vec<TvCatalogEntry>>, Arc<HashMap<String, TvVideoInfo>>)>;
+    HashMap<CatalogKey, (tokio::time::Instant, Arc<Vec<TvCatalogEntry>>, Arc<HashMap<String, TvVideoInfo>>)>;
 
 /// Shared TV state of the server: the channel registry, the global
 /// transcode limiter, and per-input catalog snapshots.
@@ -2228,8 +2587,10 @@ pub struct TvRegistry {
     /// teardown cannot re-register drained channels.
     lifecycle_lock: Mutex<()>,
     shut_down: std::sync::atomic::AtomicBool,
-    /// Storage root of the last sync. A change cleans the stale
-    /// channel directories of the new root like a boot does.
+    /// Published storage root: the root watches and restarts place
+    /// writers below. A sync publishes a changed root only after
+    /// cleaning its stale channel directories, so cleanup can
+    /// never delete segments of a writer live under the new root.
     storage_dir: Mutex<String>,
 }
 
@@ -2246,9 +2607,28 @@ impl TvRegistry {
         }
     }
 
-    pub fn from_config(config: &Config) -> Self { Self::new(tv_permits(config)) }
+    pub fn from_config(config: &Config) -> Self {
+        let registry = Self::new(tv_permits(config));
+        if let Ok(mut published) = registry.storage_dir.try_lock() {
+            published.clone_from(&config.storage_dir);
+        }
+        registry
+    }
 
     async fn limiter(&self) -> TranscodeLimiter { self.limiter.lock().await.clone() }
+
+    /// The storage root placements use: the registry-published
+    /// root, or the config root before the first sync publishes
+    /// one. A config change alone never moves placement, so a
+    /// sync cleanup of the new root hits no live writer.
+    async fn placement_storage_dir(&self, state: &AppState) -> String {
+        let published = self.storage_dir.lock().await;
+        if published.is_empty() {
+            state.app_config.config.load().storage_dir.clone()
+        } else {
+            published.clone()
+        }
+    }
 
     /// The video catalog one input sees, refreshed outside its
     /// TTL. A disabled or unreadable library reads as an empty
@@ -2261,24 +2641,31 @@ impl TvRegistry {
     /// built once per catalog load, so a poll against an unchanged
     /// snapshot installs the same Arc instead of cloning every entry.
     pub async fn catalog_with_videos(&self, state: &AppState, input: &crate::model::ConfigInput) -> CatalogVideos {
+        let mut reloaded: Option<Arc<crate::model::ConfigInput>> = None;
         loop {
+            let effective: &crate::model::ConfigInput = reloaded.as_deref().unwrap_or(input);
+            let key = catalog_key(effective);
             {
                 let cached = self.catalogs.lock().await;
-                if let Some((at, entries, videos)) = cached.get(input.name.as_ref()) {
+                if let Some((at, entries, videos)) = cached.get(&key) {
                     if at.elapsed() < CATALOG_TTL {
                         return (Arc::clone(entries), Arc::clone(videos));
                     }
                 }
             }
             let generation = *self.catalog_generation.lock().await;
-            let loaded = load_tv_catalog(&state.app_config, input).await.unwrap_or_default();
+            let loaded = load_tv_catalog(&state.app_config, effective).await.unwrap_or_default();
             let entries = Arc::new(loaded);
             let videos = Arc::new(video_infos(&entries));
-            if self
-                .store_catalog_if_current(generation, input.name.to_string(), Arc::clone(&entries), Arc::clone(&videos))
-                .await
-            {
+            if self.store_catalog_if_current(generation, key, Arc::clone(&entries), Arc::clone(&videos)).await {
                 return (entries, videos);
+            }
+            // The scan lost its generation fence, so the input
+            // selection may have changed under it: reload the
+            // current input instead of rescanning the stale one
+            // into the cache under the new generation.
+            if let Some(current) = state.app_config.get_input_by_name(&input.name) {
+                reloaded = Some(current);
             }
         }
     }
@@ -2286,7 +2673,7 @@ impl TvRegistry {
     async fn store_catalog_if_current(
         &self,
         generation: u64,
-        input_name: String,
+        key: CatalogKey,
         entries: Arc<Vec<TvCatalogEntry>>,
         videos: Arc<HashMap<String, TvVideoInfo>>,
     ) -> bool {
@@ -2296,7 +2683,7 @@ impl TvRegistry {
         }
         let mut catalogs = self.catalogs.lock().await;
         catalogs.retain(|_, (at, _, _)| at.elapsed() < CATALOG_TTL);
-        catalogs.insert(input_name, (tokio::time::Instant::now(), entries, videos));
+        catalogs.insert(key, (tokio::time::Instant::now(), entries, videos));
         true
     }
 
@@ -2365,9 +2752,10 @@ impl TvRegistry {
         let storage_dir = state.app_config.config.load().storage_dir.clone();
         // A changed storage root starts clean like a boot: stale
         // segment directories of an earlier run under the new root
-        // would otherwise survive until the next restart. Running
-        // channels still write below the old root until their
-        // rebuild boundary, so the clean hits no active writer.
+        // would otherwise survive until the next restart. The new
+        // root publishes only after this clean: placements keep
+        // using the old root until then, so the clean hits no
+        // active writer.
         {
             let mut tracked = self.storage_dir.lock().await;
             if !tracked.is_empty() && *tracked != storage_dir {
@@ -2428,7 +2816,7 @@ impl TvRegistry {
         let config_generation = channel.config_generation_snapshot().await;
         let (entries, videos) = self.catalog_with_videos(state, &input).await;
         let limiter = self.limiter().await;
-        let storage_dir = state.app_config.config.load().storage_dir.clone();
+        let storage_dir = self.placement_storage_dir(state).await;
         channel
             .watch_on_entries(
                 state,
@@ -2463,7 +2851,7 @@ impl TvRegistry {
         let config_generation = channel.config_generation_snapshot().await;
         let (entries, videos) = self.catalog_with_videos(state, &input).await;
         let limiter = self.limiter().await;
-        let storage_dir = state.app_config.config.load().storage_dir.clone();
+        let storage_dir = self.placement_storage_dir(state).await;
         channel
             .watch_ts_on_entries(&TvWatchFacts {
                 entries: &entries,
@@ -2484,7 +2872,7 @@ impl TvRegistry {
             let map = self.channels.lock().await;
             map.values().cloned().collect()
         };
-        let storage_dir = state.app_config.config.load().storage_dir.clone();
+        let storage_dir = self.placement_storage_dir(state).await;
         let now = now_ms();
         let mut catalogs: HashMap<String, CatalogVideos> = HashMap::new();
         let mut statuses = Vec::with_capacity(channels.len());
@@ -2514,6 +2902,7 @@ impl TvRegistry {
     }
 
     /// Returns a paged guide timeline for one channel.
+    #[allow(clippy::too_many_arguments)]
     pub async fn channel_guide(
         &self,
         state: &AppState,
@@ -2521,6 +2910,8 @@ impl TvRegistry {
         window_hours: u64,
         offset: usize,
         limit: usize,
+        anchor_utc_ms: Option<u64>,
+        since_utc_ms: Option<u64>,
     ) -> Option<TvChannelGuidePageDto> {
         let channel = self.channel(channel_id).await?;
         let input_name = Arc::clone(channel.input_name());
@@ -2529,10 +2920,21 @@ impl TvRegistry {
             Some(input) => self.catalog_with_videos(state, &input).await,
             None => (Arc::new(Vec::new()), Arc::new(HashMap::new())),
         };
-        let storage_dir = state.app_config.config.load().storage_dir.clone();
+        let storage_dir = self.placement_storage_dir(state).await;
         Some(
             channel
-                .guide_page(&storage_dir, &entries, &videos, now_ms(), window_hours, offset, limit, config_generation)
+                .guide_page_anchored(
+                    &storage_dir,
+                    &entries,
+                    &videos,
+                    now_ms(),
+                    window_hours,
+                    offset,
+                    limit,
+                    anchor_utc_ms,
+                    since_utc_ms,
+                    config_generation,
+                )
                 .await,
         )
     }
@@ -2546,7 +2948,7 @@ impl TvRegistry {
         self.invalidate_catalogs().await;
         let (entries, videos) = self.catalog_with_videos(state, &input).await;
         let limiter = self.limiter().await;
-        let storage_dir = state.app_config.config.load().storage_dir.clone();
+        let storage_dir = self.placement_storage_dir(state).await;
         channel.restart(&storage_dir, &entries, &videos, limiter, config_generation).await
     }
 
@@ -2569,7 +2971,7 @@ impl TvRegistry {
         let config_generation = channel.config_generation_snapshot().await;
         let (entries, videos) = self.catalog_with_videos(state, &input).await;
         let limiter = self.limiter().await;
-        let storage_dir = state.app_config.config.load().storage_dir.clone();
+        let storage_dir = self.placement_storage_dir(state).await;
         channel
             .wait_and_read_preview_playlist(
                 &TvWatchFacts {
@@ -2623,13 +3025,16 @@ impl TestGate {
     fn open(&self) { self.release.notify_one(); }
 
     async fn wait_entered(&self) {
-        for _ in 0..10_000 {
-            if self.entered() {
-                return;
+        tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                if self.entered() {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
             }
-            tokio::time::sleep(Duration::from_millis(1)).await;
-        }
-        panic!("gate was never entered");
+        })
+        .await
+        .expect("gate was never entered");
     }
 }
 
@@ -2694,6 +3099,7 @@ impl tuliprox_channels::Pipeline for FakeTvPipeline {
         &self,
         _candidate_id: &str,
         _offset_ms: u64,
+        _start_utc_ms: Option<u64>,
     ) -> Result<Self::Handle, tuliprox_channels::PipelineError> {
         assert!(!self.panic_on_start.load(std::sync::atomic::Ordering::SeqCst), "fake pipeline start panic");
         let gate = self.start_gate.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
@@ -2766,6 +3172,7 @@ impl tuliprox_channels::Pipeline for FakeTvTsPipeline {
         &self,
         _candidate_id: &str,
         _offset_ms: u64,
+        _start_utc_ms: Option<u64>,
     ) -> Result<Self::Handle, tuliprox_channels::PipelineError> {
         tokio::task::yield_now().await;
         self.starts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -2856,6 +3263,15 @@ impl TvRuntime for FakeRuntime {
         Box::pin(self.supervisor.on_item_boundary(candidate_id, offset_ms))
     }
 
+    fn on_item_boundary_at<'a>(
+        &'a self,
+        candidate_id: &'a str,
+        offset_ms: u64,
+        start_utc_ms: Option<u64>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), SupervisorError>> + Send + 'a>> {
+        Box::pin(self.supervisor.on_item_boundary_at(candidate_id, offset_ms, start_utc_ms))
+    }
+
     fn origin(&self) -> Arc<HlsOrigin> { Arc::clone(&self.pipeline.origin) }
 
     fn ts_subscribe<'a>(
@@ -2896,6 +3312,15 @@ impl TvRuntime for FakeRuntime {
         offset_ms: u64,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), SupervisorError>> + Send + 'a>> {
         Box::pin(self.supervisor.start_boundary(candidate_id, offset_ms))
+    }
+
+    fn start_boundary_at<'a>(
+        &'a self,
+        candidate_id: &'a str,
+        offset_ms: u64,
+        start_utc_ms: Option<u64>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), SupervisorError>> + Send + 'a>> {
+        Box::pin(self.supervisor.start_boundary_at(candidate_id, offset_ms, start_utc_ms))
     }
 }
 
@@ -2961,7 +3386,7 @@ impl FakeTvInstances {
         Arc::new(move |channel, _playout, _limiter| {
             let index = instances.pipelines.lock().unwrap_or_else(std::sync::PoisonError::into_inner).len();
             let dir = instances.base_dir.join(format!("fake-{index}"));
-            let origin = Arc::new(HlsOrigin::new(dir, 6, 3));
+            let origin = Arc::new(HlsOrigin::new(dir, 6, 3, 6));
             let width = channel.profile.as_ref().map_or(1280, |profile| match profile.resolution {
                 shared::model::TvResolution::H1080 => 1920,
                 shared::model::TvResolution::H720 => 1280,
@@ -3083,6 +3508,7 @@ mod tests {
                 order: TvOrder::Chronological,
                 mode: TvMode::Flood,
                 start: TvStart::Dynamic,
+                ..Default::default()
             }],
             idle: TvIdle::OnDemand,
             ..TvChannelConfig::default()
@@ -3186,6 +3612,12 @@ mod tests {
         channel.on_item_boundary_for(generation, candidate_id, offset_ms).await
     }
 
+    /// Bounds a test handshake wait so a regression fails fast
+    /// instead of hanging the suite.
+    async fn bounded<F: std::future::Future>(future: F) -> F::Output {
+        tokio::time::timeout(Duration::from_secs(30), future).await.expect("timed out waiting for a tv test step")
+    }
+
     fn movie_entries(count: usize) -> Vec<TvCatalogEntry> {
         (0..count)
             .map(|index| fake_entry(&format!("movie-{index}"), &format!("/media/movie-{index}.mp4"), 600_000))
@@ -3277,7 +3709,11 @@ mod tests {
             )
             .expect("segment token decodes");
             assert_eq!(decoded.session_token.as_deref(), Some(token));
-            assert_eq!(decoded.url, "tvchannel://test-tv::Prime/seg-000000.ts");
+            assert!(
+                decoded.url.starts_with("tvchannel://test-tv::Prime/r") && decoded.url.ends_with("-seg-000000.ts"),
+                "segment URL is bound to its encoder run: {}",
+                decoded.url
+            );
         }
         assert_eq!(instances.pipeline(0).starts(), 1, "one pipeline start for three viewers");
         assert_eq!(instances.supervisor(0).subscriber_count().await, 3);
@@ -3391,7 +3827,7 @@ mod tests {
         assert_eq!(instances.pipeline(0).starts(), 0, "saturated limiter starts nothing");
 
         // A pipeline start that reports saturation maps the same way.
-        let origin = Arc::new(HlsOrigin::new(temp.path().join("saturated-origin"), 6, 3));
+        let origin = Arc::new(HlsOrigin::new(temp.path().join("saturated-origin"), 6, 3, 6));
         let pipeline = FakeTvPipeline::saturating(origin);
         let supervisor = ChannelSupervisor::new(Arc::clone(&pipeline), tuliprox_channels::SupervisorConfig::default());
         let ts_pipeline = FakeTvTsPipeline::new(0);
@@ -3685,11 +4121,11 @@ mod tests {
             viewer_ttl: Duration::from_secs(60),
             wait: Duration::from_secs(5),
         };
-        let (retired, candidate_id, offset_ms) = channel.ensure_runtime(&facts).await.unwrap();
+        let (retired, candidate_id, offset_ms, _start_utc) = channel.ensure_runtime(&facts).await.unwrap();
         // A boundary handoff retires the runtime between resolve and subscribe.
         channel.apply_config(channel_1080()).await;
         boundary(&channel, &candidate_id, offset_ms).await.unwrap();
-        let joined = channel.subscribe_current(&retired, &candidate_id, offset_ms).await.unwrap();
+        let joined = channel.subscribe_current(&retired, &candidate_id, offset_ms, None).await.unwrap();
         assert!(!Arc::ptr_eq(&joined, &retired), "subscribe lands on the replacement runtime");
         let last = instances.count() - 1;
         assert_eq!(instances.supervisor(last).subscriber_count().await, 1);
@@ -3721,8 +4157,8 @@ mod tests {
             viewer_ttl: Duration::from_secs(60),
             wait: Duration::from_secs(5),
         };
-        let (runtime, candidate_id, offset_ms) = channel.ensure_runtime(&facts).await.unwrap();
-        channel.subscribe_current(&runtime, &candidate_id, offset_ms).await.unwrap();
+        let (runtime, candidate_id, offset_ms, _start_utc) = channel.ensure_runtime(&facts).await.unwrap();
+        channel.subscribe_current(&runtime, &candidate_id, offset_ms, None).await.unwrap();
         let last = instances.count() - 1;
         assert!(instances.supervisor(last).is_running().await);
         let channel_dir = tv_channel_dir(temp.path(), "test-tv::Prime");
@@ -3850,8 +4286,8 @@ mod tests {
         assert_eq!(instances.count(), 1, "no fresh runtime while the leave is in flight");
 
         gate.open();
-        leaving.await.unwrap();
-        boundary.await.unwrap().unwrap();
+        bounded(leaving).await.unwrap();
+        bounded(boundary).await.unwrap().unwrap();
         assert_eq!(instances.count(), 2);
         assert_eq!(instances.supervisor(0).subscriber_count().await, 0);
         assert_eq!(instances.supervisor(1).subscriber_count().await, 0, "the fresh runtime inherits no ghost");
@@ -3922,8 +4358,8 @@ mod tests {
         assert_eq!(instances.count(), 1, "a starting runtime is active and must not be replaced");
 
         gate.open();
-        watch_a.await.unwrap().unwrap();
-        watch_b.await.unwrap().unwrap();
+        bounded(watch_a).await.unwrap().unwrap();
+        bounded(watch_b).await.unwrap().unwrap();
         assert_eq!(instances.count(), 1);
         assert_eq!(instances.pipeline(0).starts(), 1, "both viewers share the single start");
         assert_eq!(instances.pipeline(0).stops(), 0, "the starting pipeline is never stopped underneath");
@@ -3994,8 +4430,8 @@ mod tests {
         assert!(!watch_b.is_finished(), "the new viewer waits out the handoff");
 
         gate.open();
-        boundary.await.unwrap().unwrap();
-        watch_b.await.unwrap().unwrap();
+        bounded(boundary).await.unwrap().unwrap();
+        bounded(watch_b).await.unwrap().unwrap();
         assert_eq!(instances.pipeline(1).starts(), 1);
         assert_eq!(instances.supervisor(1).subscriber_count().await, 2, "seeded viewer plus the new viewer");
         assert_eq!(channel.viewer_count().await, 2);
@@ -4225,10 +4661,10 @@ mod tests {
         };
         gate.wait_entered().await;
         channel.apply_config(channel_1080()).await;
-        boundary(&channel, "movie-1", 0).await.unwrap();
+        bounded(boundary(&channel, "movie-1", 0)).await.unwrap();
         gate.open();
 
-        let listener = ts_watch.await.unwrap().expect("the TS watch lands on the replacement runtime");
+        let listener = bounded(ts_watch).await.unwrap().expect("the TS watch lands on the replacement runtime");
         assert_eq!(instances.ts_pipeline(1).starts(), 1, "the replacement remuxer started for the TS viewer");
         drop(listener);
     }
@@ -4259,12 +4695,17 @@ mod tests {
             })
         };
         gate.wait_entered().await;
-        let second = channel
-            .watch_ts_on_entries(&facts(&entries, &storage, "viewer-s1", Duration::from_secs(60), Duration::ZERO))
-            .await
-            .unwrap();
+        let second = bounded(channel.watch_ts_on_entries(&facts(
+            &entries,
+            &storage,
+            "viewer-s1",
+            Duration::from_secs(60),
+            Duration::ZERO,
+        )))
+        .await
+        .unwrap();
         gate.open();
-        let first = first.await.unwrap().unwrap();
+        let first = bounded(first).await.unwrap().unwrap();
 
         drop(first);
         drop(second);
@@ -4365,8 +4806,8 @@ mod tests {
         assert!(!syncing.is_finished(), "sync waits while shutdown runs");
 
         gate.open();
-        shutting.await.unwrap();
-        syncing.await.unwrap();
+        bounded(shutting).await.unwrap();
+        bounded(syncing).await.unwrap();
         assert_eq!(registry.channel_count().await, 0, "sync after shutdown must not re-register channels");
     }
 
@@ -4572,19 +5013,75 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn watch_uses_published_storage_root_until_sync_publishes_new_one() {
+        let temp_a = tempfile::tempdir().expect("tempdir");
+        let temp_b = tempfile::tempdir().expect("tempdir");
+        let stale_dir_b = temp_b.path().join("channels").join("tv").join("StaleChannel");
+        std::fs::create_dir_all(&stale_dir_b).expect("stale dir creates");
+        std::fs::write(stale_dir_b.join("segment.ts"), b"stale").expect("stale segment writes");
+
+        let state = test_state(temp_a.path());
+        state.app_config.sources.store(sources_with(flood_channel()));
+        state.tv.sync(&state).await;
+        let channel = state.tv.channel("test-tv::Prime").await.expect("channel registered");
+        let instances = FakeTvInstances::new(temp_a.path().join("fake-origin"), 2);
+        channel.inner.lock().await.builder = Some(instances.builder());
+        let root_a = temp_a.path().to_string_lossy().into_owned();
+        let root_b = temp_b.path().to_string_lossy().into_owned();
+
+        // The config points at the new root, but sync has not published it:
+        // watches keep placing writers below the published root.
+        let config_b = Config {
+            storage_dir: root_b.clone(),
+            backup_dir: Some(temp_b.path().join("backup").to_string_lossy().into_owned()),
+            ..Config::default()
+        };
+        state.app_config.config.store(Arc::new(config_b));
+        let user = target_user();
+        let target = TvPlaylistTarget {
+            base_url: "http://127.0.0.1:8080",
+            user: &user,
+            target_id: 1,
+            input_id: 7,
+            virtual_id: 42,
+            session_token: "viewer-s1",
+        };
+        state
+            .tv
+            .watch(&state, "test-tv::Prime", "viewer-s1", Duration::from_secs(60), Duration::from_secs(5), &target)
+            .await
+            .unwrap();
+        assert_eq!(channel.inner.lock().await.storage_dir, root_a, "pre-sync watches keep the published root");
+        assert!(stale_dir_b.exists(), "no cleanup runs before publish");
+
+        state.tv.sync(&state).await;
+        assert!(!stale_dir_b.exists(), "sync cleans the new root before publishing it");
+        let target = TvPlaylistTarget { session_token: "viewer-s2", ..target };
+        state
+            .tv
+            .watch(&state, "test-tv::Prime", "viewer-s2", Duration::from_secs(60), Duration::from_secs(5), &target)
+            .await
+            .unwrap();
+        assert_eq!(channel.inner.lock().await.storage_dir, root_b, "published watches use the new root");
+    }
+
+    #[tokio::test]
     async fn expired_catalog_entries_are_evicted_on_the_next_load() {
         let temp = tempfile::tempdir().expect("tempdir");
         let state = test_state(temp.path());
         let registry = TvRegistry::new(4);
         registry.catalogs.lock().await.insert(
-            "old-input".to_string(),
+            ("old-input".to_string(), Vec::new()),
             (tokio::time::Instant::now() - Duration::from_secs(120), Arc::new(Vec::new()), Arc::new(HashMap::new())),
         );
         let input = crate::model::ConfigInput { name: Arc::from("test-tv"), ..crate::model::ConfigInput::default() };
         registry.catalog(&state, &input).await;
         let catalogs = registry.catalogs.lock().await;
-        assert!(!catalogs.contains_key("old-input"), "expired catalog snapshots are evicted");
-        assert!(catalogs.contains_key("test-tv"), "the fresh snapshot stays cached");
+        assert!(
+            !catalogs.contains_key(&("old-input".to_string(), Vec::new())),
+            "expired catalog snapshots are evicted"
+        );
+        assert!(catalogs.contains_key(&("test-tv".to_string(), Vec::new())), "the fresh snapshot stays cached");
     }
 
     #[tokio::test]
@@ -4608,6 +5105,7 @@ mod tests {
             order: TvOrder::Chronological,
             mode: TvMode::Flood,
             start: TvStart::Dynamic,
+            ..Default::default()
         });
         channel.apply_config(two_slots).await;
         channel
@@ -4669,7 +5167,7 @@ mod tests {
         let joining = {
             let channel = Arc::clone(&channel);
             tokio::spawn(async move {
-                channel.join_viewer(&current, "viewer-s1", "movie-1", 0, Duration::from_secs(60), false).await
+                channel.join_viewer(&current, "viewer-s1", "movie-1", 0, None, Duration::from_secs(60), false).await
             })
         };
         tokio::time::sleep(Duration::from_millis(100)).await;
@@ -4681,8 +5179,8 @@ mod tests {
         assert!(!joining.is_finished(), "the existing viewer waits out the handoff");
 
         gate.open();
-        boundary.await.unwrap().unwrap();
-        joining.await.unwrap().unwrap();
+        bounded(boundary).await.unwrap().unwrap();
+        bounded(joining).await.unwrap().unwrap();
         assert_eq!(instances.pipeline(1).starts(), 1, "the fresh runtime starts once after the handoff");
     }
 
@@ -4698,7 +5196,13 @@ mod tests {
             .unwrap();
         assert_eq!(instances.ts_supervisor(0).subscriber_count().await, 1);
 
-        drop(TsJoinGuard { channel: Arc::downgrade(&channel), session_token: "viewer-b".to_string(), armed: true });
+        drop(TsJoinGuard {
+            channel: Arc::downgrade(&channel),
+            runtime: None,
+            session_token: "viewer-b".to_string(),
+            subscribed: false,
+            armed: true,
+        });
         tokio::time::sleep(Duration::from_millis(150)).await;
         assert_eq!(
             instances.ts_supervisor(0).subscriber_count().await,
@@ -4750,8 +5254,8 @@ mod tests {
         assert!(!stopping.is_finished(), "stop waits for the in-flight handoff to finish");
 
         gate.open();
-        boundary.await.unwrap().unwrap();
-        stopping.await.unwrap();
+        bounded(boundary).await.unwrap().unwrap();
+        bounded(stopping).await.unwrap();
         assert!(channel.inner.lock().await.runtime.is_none(), "stop leaves no runtime behind");
         assert_eq!(instances.pipeline(1).starts(), 1, "the handoff started the fresh runtime");
         assert_eq!(instances.pipeline(1).stops(), 1, "stop reaps the fresh runtime it waited for");
@@ -4886,7 +5390,7 @@ mod tests {
         assert!(position.is_some(), "the newer build installs its playout");
 
         gate.open();
-        stale.await.unwrap();
+        bounded(stale).await.unwrap();
 
         let inner = channel.inner.lock().await;
         let facts = inner.shared_schedule.read().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
@@ -4909,25 +5413,59 @@ mod tests {
         let stored = registry
             .store_catalog_if_current(
                 stale_generation,
-                "test-tv".to_string(),
+                ("test-tv".to_string(), Vec::new()),
                 Arc::new(vec![fake_entry("movie-1", "/media/movie.mp4", 3_600_000)]),
                 Arc::new(HashMap::new()),
             )
             .await;
         assert!(!stored, "a scan that finished after invalidation must not repopulate the cache");
-        assert!(!registry.catalogs.lock().await.contains_key("test-tv"));
+        assert!(!registry.catalogs.lock().await.contains_key(&("test-tv".to_string(), Vec::new())));
 
         let generation = *registry.catalog_generation.lock().await;
         let stored = registry
             .store_catalog_if_current(
                 generation,
-                "test-tv".to_string(),
+                ("test-tv".to_string(), Vec::new()),
                 Arc::new(vec![fake_entry("movie-1", "/media/movie.mp4", 3_600_000)]),
                 Arc::new(HashMap::new()),
             )
             .await;
         assert!(stored);
-        assert_eq!(registry.catalogs.lock().await.get("test-tv").unwrap().1.len(), 1);
+        assert_eq!(registry.catalogs.lock().await.get(&("test-tv".to_string(), Vec::new())).unwrap().1.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn catalog_cache_key_includes_input_directories() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let state = test_state(temp.path());
+        let registry = TvRegistry::new(4);
+        let input_a = crate::model::ConfigInput {
+            name: Arc::from("test-tv"),
+            directories: vec![Arc::from("/media-a")],
+            ..crate::model::ConfigInput::default()
+        };
+        let input_b = crate::model::ConfigInput {
+            name: Arc::from("test-tv"),
+            directories: vec![Arc::from("/media-b")],
+            ..crate::model::ConfigInput::default()
+        };
+        registry.catalogs.lock().await.insert(
+            ("test-tv".to_string(), vec!["/media-a".to_string()]),
+            (
+                tokio::time::Instant::now(),
+                Arc::new(vec![fake_entry("movie-a", "/media-a/movie.mp4", 3_600_000)]),
+                Arc::new(HashMap::new()),
+            ),
+        );
+
+        let (entries_a, _) = registry.catalog_with_videos(&state, &input_a).await;
+        assert_eq!(entries_a.len(), 1, "the unchanged selection hits its cached snapshot");
+        let (entries_b, _) = registry.catalog_with_videos(&state, &input_b).await;
+        assert!(
+            entries_b.is_empty(),
+            "a changed selection must not hit the previous selection cache, got {} entries",
+            entries_b.len()
+        );
     }
 
     #[tokio::test]
@@ -4983,7 +5521,7 @@ mod tests {
         };
         gate.wait_entered().await;
         task.abort();
-        assert!(task.await.is_err(), "the watch was cancelled inside the playout build");
+        assert!(bounded(task).await.is_err(), "the watch was cancelled inside the playout build");
         assert!(channel.inner.lock().await.pending_playout, "a cancelled build must keep the schedule edit pending");
 
         gate.open();
@@ -5044,9 +5582,9 @@ mod tests {
         edited.schedule[0].mode = TvMode::Multiple(3);
         channel.apply_config(edited).await;
         gate.open();
-        task.await.unwrap().unwrap();
+        bounded(task).await.unwrap().unwrap();
 
-        assert_eq!(instances.count(), 2, "restart installed the fresh runtime");
+        assert_eq!(instances.count(), 1, "the config edit fenced the restart out of the runtime swap");
         assert!(channel.inner.lock().await.pending_playout, "an edit landing during the restart build stays pending");
     }
 
@@ -5099,7 +5637,7 @@ mod tests {
         let storage = temp.path().to_string_lossy().into_owned();
         let entries = vec![fake_entry("movie-1", "/media/movie.mp4", 3_600_000)];
 
-        let (old_runtime, _candidate, _offset) = channel
+        let (old_runtime, _candidate, _offset, _start_utc) = channel
             .ensure_runtime(&facts(&entries, &storage, "viewer-a", Duration::from_secs(60), Duration::from_secs(5)))
             .await
             .unwrap();
@@ -5110,7 +5648,7 @@ mod tests {
         assert_eq!(channel.viewer_count().await, 0);
 
         channel.apply_config(channel_1080()).await;
-        let (fresh, candidate, offset) = channel
+        let (fresh, candidate, offset, _start_utc) = channel
             .ensure_runtime(&facts(&entries, &storage, "viewer-b", Duration::from_secs(60), Duration::from_secs(5)))
             .await
             .unwrap();
@@ -5130,7 +5668,7 @@ mod tests {
         }
         assert_eq!(instances.supervisor(1).subscriber_count().await, 0, "the cancelled join releases its count");
 
-        channel.subscribe_current(&fresh, &candidate, offset).await.unwrap();
+        channel.subscribe_current(&fresh, &candidate, offset, None).await.unwrap();
         assert_eq!(instances.supervisor(1).subscriber_count().await, 1, "viewer B keeps the channel on air");
         assert_eq!(instances.pipeline(1).starts(), 1);
     }
@@ -5336,7 +5874,10 @@ mod tests {
         assert_eq!(channel.viewer_count().await, 1);
         assert_eq!(instances.supervisor(0).subscriber_count().await, 1);
 
-        assert!(!channel.release_ts_holder("viewer-s1").await, "closing the paused TS stream keeps the HLS viewer");
+        assert!(
+            !channel.release_ts_holder("viewer-s1", false).await,
+            "closing the paused TS stream keeps the HLS viewer"
+        );
         assert_eq!(channel.viewer_count().await, 1, "the live HLS viewer stays joined");
         assert_eq!(instances.supervisor(0).subscriber_count().await, 1);
         drop(listener);
@@ -5365,6 +5906,98 @@ mod tests {
         let flag = { channel.inner.lock().await.ts_holders.get("viewer-s1").map(|(_, inserted)| *inserted) };
         assert_eq!(flag, Some(false), "pruning clears the TS inserted-viewer flag");
         drop(listener);
+    }
+
+    #[tokio::test]
+    async fn hls_leave_under_ts_holder_lets_last_ts_release_remove_viewer() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let (state, _registry, channel, instances) = fake_channel(temp.path(), 2).await;
+        let storage = temp.path().to_string_lossy().into_owned();
+        let entries = vec![fake_entry("movie-1", "/media/movie.mp4", 3_600_000)];
+        let user = target_user();
+        let target = TvPlaylistTarget {
+            base_url: "http://127.0.0.1:8080",
+            user: &user,
+            target_id: 1,
+            input_id: 7,
+            virtual_id: 42,
+            session_token: "viewer-s1",
+        };
+        channel
+            .watch_on_entries(
+                &state,
+                &facts(&entries, &storage, "viewer-s1", Duration::from_secs(60), Duration::from_secs(5)),
+                &target,
+            )
+            .await
+            .unwrap();
+        assert_eq!(channel.viewer_count().await, 1);
+        assert_eq!(instances.supervisor(0).subscriber_count().await, 1);
+
+        let listener = channel
+            .watch_ts_on_entries(&facts(&entries, &storage, "viewer-s1", Duration::from_secs(60), Duration::ZERO))
+            .await
+            .unwrap();
+        assert_eq!(instances.ts_supervisor(0).subscriber_count().await, 1);
+
+        channel.leave_viewer("viewer-s1").await;
+        assert_eq!(channel.viewer_count().await, 1, "the viewer entry stays while the TS stream plays");
+        assert_eq!(instances.supervisor(0).subscriber_count().await, 1);
+
+        drop(listener);
+        for _ in 0..200 {
+            if channel.viewer_count().await == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(channel.viewer_count().await, 0, "the last TS release removes the viewer after the HLS leave");
+        assert_eq!(instances.supervisor(0).subscriber_count().await, 0);
+        assert_eq!(instances.ts_supervisor(0).subscriber_count().await, 0);
+    }
+
+    #[tokio::test]
+    async fn ts_join_cancelled_after_subscribe_releases_remuxer_subscription() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let (_state, _registry, channel, instances) = fake_channel(temp.path(), 2).await;
+        let gate = TestGate::new();
+        channel.inner.lock().await.ts_transfer_gate = Some(Arc::clone(&gate));
+        let storage = temp.path().to_string_lossy().into_owned();
+        let ts_watch = {
+            let channel = Arc::clone(&channel);
+            tokio::spawn(async move {
+                let entries = vec![fake_entry("movie-1", "/media/movie.mp4", 3_600_000)];
+                channel
+                    .watch_ts_on_entries(&facts(
+                        &entries,
+                        &storage,
+                        "viewer-s1",
+                        Duration::from_secs(60),
+                        Duration::ZERO,
+                    ))
+                    .await
+            })
+        };
+        gate.wait_entered().await;
+        assert_eq!(instances.ts_supervisor(0).subscriber_count().await, 1, "the TS subscribe landed");
+
+        ts_watch.abort();
+        let _ = bounded(ts_watch).await;
+
+        for _ in 0..200 {
+            if instances.ts_supervisor(0).subscriber_count().await == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            instances.ts_supervisor(0).subscriber_count().await,
+            0,
+            "a cancel after the subscribe unsubscribes the remuxer"
+        );
+        assert_eq!(instances.supervisor(0).subscriber_count().await, 0, "the encoder subscription is released");
+        assert_eq!(channel.viewer_count().await, 0, "the viewer entry is released");
+        assert_eq!(channel.inner.lock().await.ts_holders.len(), 0, "the TS holder is released");
     }
 
     #[tokio::test]
@@ -5426,7 +6059,7 @@ mod tests {
         assert_eq!(instances.count(), 2);
 
         gate.open();
-        old_build.await.unwrap();
+        bounded(old_build).await.unwrap();
 
         assert_eq!(
             channel.inner.lock().await.config_generation,
@@ -5441,6 +6074,70 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn restart_fenced_out_during_ensure_does_not_swap_the_runtime() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let (state, _registry, channel, instances) = fake_channel(temp.path(), 2).await;
+        let storage = temp.path().to_string_lossy().into_owned();
+        let entries = movie_entries(3);
+        let user = target_user();
+        let target = TvPlaylistTarget {
+            base_url: "http://127.0.0.1:8080",
+            user: &user,
+            target_id: 1,
+            input_id: 7,
+            virtual_id: 42,
+            session_token: "viewer-s1",
+        };
+        channel
+            .watch_on_entries(
+                &state,
+                &facts(&entries, &storage, "viewer-s1", Duration::from_secs(60), Duration::from_secs(5)),
+                &target,
+            )
+            .await
+            .unwrap();
+        let runtime_before = channel.current_runtime().await.expect("watch installed a runtime");
+        let count_before = instances.count();
+        let generation_before = channel.inner.lock().await.config_generation;
+        let runtime_generation_before = channel.inner.lock().await.runtime_generation;
+
+        let gate = TestGate::new();
+        channel.inner.lock().await.playout_gate = Some(Arc::clone(&gate));
+        let restart_a = {
+            let channel = Arc::clone(&channel);
+            let storage = storage.clone();
+            tokio::spawn(async move {
+                channel
+                    .restart(
+                        &storage,
+                        &movie_entries(600),
+                        &Arc::new(video_infos(&movie_entries(600))),
+                        TranscodeLimiter::new(4),
+                        generation_before,
+                    )
+                    .await
+            })
+        };
+        gate.wait_entered().await;
+
+        // A config change lands while restart A builds its
+        // playout: it bumps the generation and waits for the
+        // next boundary to apply.
+        channel.apply_config(channel_1080()).await;
+        gate.open();
+        let result = bounded(restart_a).await.expect("restart task joins");
+        assert!(result.is_ok(), "a fenced-out restart reports success without acting: {result:?}");
+
+        assert_eq!(instances.count(), count_before, "the fenced restart must not build a runtime");
+        let runtime_after = channel.current_runtime().await.expect("runtime stays installed");
+        assert!(Arc::ptr_eq(&runtime_after, &runtime_before), "the fenced restart keeps the current runtime");
+        let inner = channel.inner.lock().await;
+        assert!(inner.pending_rebuild, "the config change stays pending for the next boundary");
+        assert_eq!(inner.runtime_generation, runtime_generation_before, "no runtime swap happened");
+        assert_eq!(inner.config_generation, generation_before + 2, "only the restart bump and the config bump landed");
+    }
+
+    #[tokio::test]
     async fn boundary_uses_storage_dir_noted_while_waiting_for_the_gate() {
         let temp = tempfile::tempdir().expect("tempdir");
         let old_root = temp.path().join("old-root");
@@ -5451,7 +6148,7 @@ mod tests {
         let new_storage = new_root.to_string_lossy().into_owned();
         let channel = Arc::new(TvChannel::new("test-tv::Prime".to_string(), Arc::from("test-tv"), flood_channel()));
         let entries = vec![fake_entry("movie-1", "/media/movie.mp4", 3_600_000)];
-        let (runtime0, _candidate, _offset) = channel
+        let (runtime0, _candidate, _offset, _start_utc) = channel
             .ensure_runtime(&TvWatchFacts {
                 config_generation: 0,
                 entries: &entries,
@@ -5476,7 +6173,7 @@ mod tests {
         assert!(!boundary.is_finished(), "the boundary waits for the handoff gate");
         channel.note_storage_dir(&new_storage).await;
         drop(gate);
-        boundary.await.unwrap().unwrap();
+        bounded(boundary).await.unwrap().unwrap();
 
         let runtime1 = channel.current_runtime().await.expect("boundary installed a fresh runtime");
         assert!(
@@ -5598,7 +6295,7 @@ mod tests {
         };
         gate.wait_entered().await;
         task.abort();
-        let _ = task.await;
+        let _ = bounded(task).await;
         assert!(
             channel.handoff_gate.try_lock().is_err(),
             "the handoff gate stays held by the detached stop after the caller is cancelled"
@@ -5661,7 +6358,7 @@ mod tests {
         };
         gate.wait_entered().await;
         task.abort();
-        let _ = task.await;
+        let _ = bounded(task).await;
         assert!(
             channel.handoff_gate.try_lock().is_err(),
             "the handoff gate stays held by the detached handoff after the caller is cancelled"
@@ -5764,7 +6461,7 @@ mod tests {
             .unwrap();
 
         gate.open();
-        let listener = ts_watch.await.unwrap().unwrap();
+        let listener = bounded(ts_watch).await.unwrap().unwrap();
         drop(listener);
         for _ in 0..200 {
             let holders_empty = channel.inner.lock().await.ts_holders.is_empty();
@@ -5776,6 +6473,163 @@ mod tests {
         assert_eq!(channel.inner.lock().await.ts_holders.len(), 0, "the TS holder released");
         assert_eq!(channel.viewer_count().await, 1, "the live HLS viewer survives the TS drop");
         assert_eq!(instances.supervisor(0).subscriber_count().await, 1);
+    }
+
+    #[tokio::test]
+    async fn ts_holder_release_racing_hls_join_keeps_hls_viewer() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let (state, _registry, channel, instances) = fake_channel(temp.path(), 2).await;
+        let gate = TestGate::new();
+        channel.inner.lock().await.ts_release_gate = Some(Arc::clone(&gate));
+        let storage = temp.path().to_string_lossy().into_owned();
+        let entries = vec![fake_entry("movie-1", "/media/movie.mp4", 3_600_000)];
+
+        let listener = channel
+            .watch_ts_on_entries(&facts(&entries, &storage, "viewer-s1", Duration::from_secs(60), Duration::ZERO))
+            .await
+            .unwrap();
+        drop(listener);
+        gate.wait_entered().await;
+
+        // An HLS poll joins the same session while the TS release is parked
+        // between its holder decision and the viewer removal.
+        let user = target_user();
+        let target = TvPlaylistTarget {
+            base_url: "http://127.0.0.1:8080",
+            user: &user,
+            target_id: 1,
+            input_id: 7,
+            virtual_id: 42,
+            session_token: "viewer-s1",
+        };
+        channel
+            .watch_on_entries(
+                &state,
+                &facts(&entries, &storage, "viewer-s1", Duration::from_secs(60), Duration::from_secs(5)),
+                &target,
+            )
+            .await
+            .unwrap();
+
+        gate.open();
+        // Settle: a wrongful leave unsubscribes the encoder supervisor.
+        for _ in 0..200 {
+            if instances.supervisor(0).subscriber_count().await == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(channel.inner.lock().await.ts_holders.len(), 0, "the TS holder released");
+        assert_eq!(channel.viewer_count().await, 1, "the HLS viewer that joined during the release survives");
+        assert_eq!(instances.supervisor(0).subscriber_count().await, 1, "the HLS subscription survives");
+    }
+
+    #[tokio::test]
+    async fn ts_subscribe_on_retired_runtime_retries_on_the_replacement() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let (_state, _registry, channel, instances) = fake_channel(temp.path(), 2).await;
+        let ts_join_gate = TestGate::new();
+        channel.inner.lock().await.ts_join_gate = Some(Arc::clone(&ts_join_gate));
+        let stop_gate = TestGate::new();
+        instances.set_stop_gate(Arc::clone(&stop_gate));
+        let ts_sub_gate = TestGate::new();
+        instances.set_ts_subscribe_gate(Arc::clone(&ts_sub_gate));
+        let storage = temp.path().to_string_lossy().into_owned();
+
+        let ts_watch = {
+            let channel = Arc::clone(&channel);
+            let storage = storage.clone();
+            tokio::spawn(async move {
+                let entries = vec![fake_entry("movie-1", "/media/movie.mp4", 3_600_000)];
+                channel
+                    .watch_ts_on_entries(&facts(
+                        &entries,
+                        &storage,
+                        "viewer-s1",
+                        Duration::from_secs(60),
+                        Duration::ZERO,
+                    ))
+                    .await
+            })
+        };
+        ts_join_gate.wait_entered().await;
+
+        // The boundary handoff swaps the runtime and parks while the old
+        // runtime stops, holding the handoff gate.
+        channel.inner.lock().await.pending_rebuild = true;
+        let boundary_task = {
+            let channel = Arc::clone(&channel);
+            tokio::spawn(async move { boundary(&channel, "movie-1", 0).await })
+        };
+        stop_gate.wait_entered().await;
+
+        ts_join_gate.open();
+        for _ in 0..50 {
+            if ts_sub_gate.entered() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(ts_sub_gate.entered(), "the TS subscribe runs while the handoff stop is parked");
+
+        stop_gate.open();
+        ts_sub_gate.open();
+        bounded(boundary_task).await.expect("boundary task").expect("boundary handoff");
+        let listener = bounded(ts_watch).await.expect("ts watch").expect("ts listener");
+        let current = channel.current_runtime().await.expect("current runtime");
+        assert!(Arc::ptr_eq(&listener.guard.runtime, &current), "TS listener lands on the replacement runtime");
+        assert_eq!(
+            instances.ts_supervisor(0).subscriber_count().await,
+            0,
+            "the retired runtime keeps no TS subscriber"
+        );
+        assert_eq!(instances.ts_supervisor(1).subscriber_count().await, 1, "the replacement carries the TS subscriber");
+        assert_eq!(instances.ts_pipeline(1).starts(), 1, "the replacement remuxer started for the TS viewer");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn ts_startup_keeps_encoder_subscription_past_viewer_ttl() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let (_state, _registry, channel, instances) = fake_channel(temp.path(), 2).await;
+        let gate = TestGate::new();
+        instances.set_ts_subscribe_gate(Arc::clone(&gate));
+        let storage = temp.path().to_string_lossy().into_owned();
+
+        let ts_watch = {
+            let channel = Arc::clone(&channel);
+            let storage = storage.clone();
+            tokio::spawn(async move {
+                let entries = vec![fake_entry("movie-1", "/media/movie.mp4", 3_600_000)];
+                channel
+                    .watch_ts_on_entries(&facts(
+                        &entries,
+                        &storage,
+                        "viewer-s1",
+                        Duration::from_secs(10),
+                        Duration::ZERO,
+                    ))
+                    .await
+            })
+        };
+        gate.wait_entered().await;
+
+        // Startup outlasts the viewer TTL: the pending join still owns
+        // the encoder subscription.
+        tokio::time::sleep(Duration::from_secs(11)).await;
+        tokio::task::yield_now().await;
+        assert_eq!(channel.viewer_count().await, 1, "pending TS startup is not expired");
+        assert_eq!(instances.supervisor(0).subscriber_count().await, 1);
+
+        gate.open();
+        let listener = bounded(ts_watch).await.expect("ts watch").expect("ts listener");
+        drop(listener);
+        for _ in 0..100 {
+            if channel.viewer_count().await == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(channel.viewer_count().await, 0, "the dropped listener releases the viewer");
     }
 
     #[tokio::test]
@@ -5822,7 +6676,10 @@ mod tests {
         assert_ne!(built.data(), &old_data);
         *shared.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = built;
 
-        assert!(channel.save_playout_file(&directory, &file_name, &shared, old_generation, &old_data).await);
+        assert!(
+            !channel.save_playout_file(&directory, &file_name, &shared, old_generation, &old_data).await,
+            "a stale snapshot is rejected before writing"
+        );
         assert!(
             shared.lock().unwrap_or_else(std::sync::PoisonError::into_inner).is_dirty(),
             "the older save must not mark the replaced playout clean"
@@ -5836,6 +6693,11 @@ mod tests {
         assert!(
             !shared.lock().unwrap_or_else(std::sync::PoisonError::into_inner).is_dirty(),
             "saving the current snapshot marks it clean"
+        );
+        assert_eq!(
+            TvPlayout::load(&directory, &file_name).await.expect("saved playout loads").as_ref(),
+            Some(&data),
+            "the current snapshot is the one on disk"
         );
     }
 
@@ -5860,7 +6722,7 @@ mod tests {
         let position = channel
             .ensure_playout(&storage, &old_entries, &Arc::new(video_infos(&old_entries)), true, stale_generation)
             .await;
-        assert_eq!(position.map(|(candidate, _)| candidate), Some("movie-new".to_string()));
+        assert_eq!(position.map(|(candidate, _, _)| candidate), Some("movie-new".to_string()));
         let inner = channel.inner.lock().await;
         let videos = inner.shared_videos.read().unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut keys: Vec<&str> = videos.keys().map(String::as_str).collect();
@@ -5888,5 +6750,55 @@ mod tests {
         watch_facts.config_generation = generation;
         let result = channel.ensure_runtime(&watch_facts).await;
         assert!(matches!(result, Err(TvWatchError::Unavailable(_))), "a panicked detached stop reports unavailable");
+    }
+
+    #[test]
+    fn anchored_guide_cursor_preserves_unseen_programmes_even_after_first_item_prunes() {
+        let items: Vec<tuliprox_channels::TvPlayoutItem> = (0..5)
+            .map(|i| tuliprox_channels::TvPlayoutItem {
+                candidate_id: format!("show-{i}"),
+                kind: TvItemKind::Scheduled,
+                start_utc_ms: 1_000_000 + i * 600_000,
+                duration_ms: 600_000,
+                schedule_index: Some(0),
+            })
+            .collect();
+        let videos = HashMap::new();
+        let anchor = 1_000_000;
+        let page1 = paginate_guide_items(
+            "tv::Prime",
+            "Prime".to_string(),
+            None,
+            anchor,
+            1,
+            0,
+            2,
+            None,
+            &slice_guide_items(&items, &videos, anchor, None, 1),
+        );
+        assert_eq!(page1.items.iter().map(|i| i.title.as_str()).collect::<Vec<_>>(), vec!["show-0", "show-1"]);
+        assert!(page1.items[0].is_current);
+
+        // show-0 ends and is pruned before the operator clicks Next.
+        let cursor = page1.items.last().expect("page1 last").stop_utc_ms;
+        let live_now = 1_650_000;
+        let page2 = paginate_guide_items(
+            "tv::Prime",
+            "Prime".to_string(),
+            None,
+            live_now,
+            1,
+            2,
+            2,
+            Some(cursor),
+            &slice_guide_items(&items[1..], &videos, live_now, Some(anchor), 1),
+        );
+        assert_eq!(
+            page2.items.iter().map(|i| i.title.as_str()).collect::<Vec<_>>(),
+            vec!["show-2", "show-3"],
+            "cursor paging must not skip show-2 when show-0 disappears"
+        );
+        assert_eq!(page2.offset, 1);
+        assert_eq!(page2.total, 4);
     }
 }

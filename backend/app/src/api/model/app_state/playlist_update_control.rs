@@ -255,6 +255,7 @@ fn input_action_label(action: shared::model::InputUpdateAction) -> &'static str 
     match action {
         shared::model::InputUpdateAction::Provider(_) => "provider refresh",
         shared::model::InputUpdateAction::Rescan => "library rescan",
+        shared::model::InputUpdateAction::Rebuild => "target rebuild",
     }
 }
 

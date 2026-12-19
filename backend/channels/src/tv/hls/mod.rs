@@ -51,6 +51,7 @@ pub use pipeline::{
     TvPlayoutSource, TvVideoInfo, TvVideoSource, SATURATED_MESSAGE,
 };
 use std::{
+    collections::HashSet,
     fmt::Write as _,
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
@@ -75,6 +76,31 @@ pub fn parse_segment_index(name: &str) -> Option<u64> {
 /// True when `name` is a plain segment file name, never a path.
 pub fn is_valid_segment_name(name: &str) -> bool { parse_segment_index(name).is_some() }
 
+/// Run-unique origin ids. Segment indexes restart at zero for
+/// every encoder run, so a served segment name carries the run id
+/// of the origin that produced it: a URL of a retired run then
+/// resolves nowhere instead of returning the new run's file of
+/// the same plain name.
+static ORIGIN_RUN_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+/// Binds a plain segment file name to the encoder run that
+/// produced it (`r<run>-seg-000000.ts`). Returns `None` for a
+/// name that is not a plain segment file name.
+pub fn bound_segment_name(run_id: u64, plain_name: &str) -> Option<String> {
+    is_valid_segment_name(plain_name).then(|| format!("r{run_id}-{plain_name}"))
+}
+
+/// Strict inverse of [`bound_segment_name`]: the run id and the
+/// plain segment file name. Anything else is rejected.
+pub fn parse_bound_segment_name(name: &str) -> Option<(u64, String)> {
+    let (digits, plain) = name.strip_prefix('r')?.split_once('-')?;
+    if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    let run_id = digits.parse().ok()?;
+    is_valid_segment_name(plain).then(|| (run_id, plain.to_string()))
+}
+
 /// Percent-encodes every byte outside the unreserved set. The
 /// channel id carries a colon separator, which most filesystems
 /// reject or mangle, so the directory name uses this encoding.
@@ -90,8 +116,35 @@ fn encode_dir_part(value: &str) -> String {
     out
 }
 
+/// Longest encoded directory name kept verbatim. Past the bound
+/// the storage key switches to a truncated prefix plus a digest:
+/// percent encoding grows unicode ids past the 255-byte
+/// component limit, and a legacy name that long never existed on
+/// disk (creation failed), so no free directory is renamed.
+const MAX_DIR_NAME_BYTES: usize = 180;
+const TRUNCATED_PREFIX_BYTES: usize = 120;
+
+fn fnv1a64(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in bytes {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
 /// Directory name of one channel inside the TV channel root.
-pub fn channel_dir_name(channel_id: &str) -> String { encode_dir_part(channel_id) }
+/// Bounded and stable: the plain percent encoding for short ids,
+/// a prefix plus digest past [`MAX_DIR_NAME_BYTES`].
+pub fn channel_dir_name(channel_id: &str) -> String {
+    let encoded = encode_dir_part(channel_id);
+    if encoded.len() <= MAX_DIR_NAME_BYTES {
+        return encoded;
+    }
+    // The encoded form is ASCII, so the prefix cut is safe.
+    let prefix = encoded.get(..TRUNCATED_PREFIX_BYTES).unwrap_or(&encoded);
+    format!("{prefix}-{:016x}", fnv1a64(channel_id.as_bytes()))
+}
 
 /// Channel directory: `<storage>/channels/tv/<channel_id>/`.
 pub fn tv_channel_dir(storage_dir: &Path, channel_id: &str) -> PathBuf {
@@ -279,6 +332,18 @@ impl TvHlsSettings {
     /// Channel directory this pipeline writes segments into.
     pub fn channel_dir(&self, channel_id: &str) -> PathBuf { tv_channel_dir(&self.storage_dir, channel_id) }
 
+    /// Fixed `#EXT-X-TARGETDURATION` of every playlist this run
+    /// writes: one second above the longest segment the segmenter
+    /// can close. A segment ends at the first keyframe at or
+    /// after `segment_ms`, keyframes land every 2 s GOP, so no
+    /// segment reaches `segment_ms + 2000` ms. The header must
+    /// not shrink when the sliding window holds only short item
+    /// tails (RFC 8216 section 6.2.1 keeps it fixed per run).
+    pub fn target_duration_secs(&self) -> u32 {
+        let bound_ms = self.segment_ms.max(1).saturating_add(2_000);
+        u32::try_from(bound_ms.div_ceil(1_000)).unwrap_or(u32::MAX)
+    }
+
     /// Segments kept on disk: the window plus grace, grown to cover
     /// the continuous TS remuxer lag. The remuxer reads segments at
     /// realtime pace while the encoder registers one chunk span in a
@@ -317,15 +382,33 @@ impl SegmentRecord {
 /// order). The window holds the last `window` records; the media
 /// sequence is the global index of its first segment. A
 /// discontinuity flag renders before its segment unless that
-/// segment opens the playlist.
-pub fn render_playlist(records: &[SegmentRecord], window: usize) -> String {
+/// segment opens the playlist. `target_duration_secs` is the
+/// run-fixed header value and `discontinuity_base` counts the
+/// discontinuities that already slid out of `records`.
+pub fn render_playlist(
+    records: &[SegmentRecord],
+    window: usize,
+    target_duration_secs: u32,
+    discontinuity_base: u64,
+) -> String {
     let window = window.max(1);
-    let shown: &[SegmentRecord] = if records.len() > window { &records[records.len() - window..] } else { records };
-    let target = shown.iter().map(|rec| rec.duration_ms.div_ceil(1000)).max().unwrap_or(0);
+    let shown_start = records.len().saturating_sub(window);
+    let shown: &[SegmentRecord] = &records[shown_start..];
     let sequence = shown.first().map_or(0, |rec| rec.index);
+    // Discontinuities before the first shown segment: the
+    // evicted base, the retained records ahead of the window,
+    // and the head segment's own flag (its marker is suppressed
+    // at position 0, so the sequence value carries it instead).
+    let head_flags = records[..shown_start].iter().filter(|rec| rec.discontinuity_before).count();
+    let head_flag = u64::from(shown.first().is_some_and(|rec| rec.discontinuity_before));
+    let disc_sequence =
+        discontinuity_base.saturating_add(u64::try_from(head_flags).unwrap_or(u64::MAX)).saturating_add(head_flag);
     let mut out = String::from("#EXTM3U\n#EXT-X-VERSION:3\n");
-    let _ = writeln!(out, "#EXT-X-TARGETDURATION:{target}");
+    let _ = writeln!(out, "#EXT-X-TARGETDURATION:{target_duration_secs}");
     let _ = writeln!(out, "#EXT-X-MEDIA-SEQUENCE:{sequence}");
+    if disc_sequence > 0 {
+        let _ = writeln!(out, "#EXT-X-DISCONTINUITY-SEQUENCE:{disc_sequence}");
+    }
     for (position, rec) in shown.iter().enumerate() {
         if rec.discontinuity_before && position > 0 {
             out.push_str("#EXT-X-DISCONTINUITY\n");
@@ -350,6 +433,29 @@ struct OriginState {
     records: Vec<SegmentRecord>,
     playlist_text: Option<String>,
     generation: u64,
+    /// Discontinuities carried by records that already slid out
+    /// of retention. They sit before every retained record, so
+    /// the renderer adds them to its sequence base.
+    discontinuity_base: u64,
+    /// Evicted segment files whose deletion waits for a
+    /// successful playlist publish.
+    pending_deletions: Vec<PathBuf>,
+}
+
+/// Bound for evicted segment files awaiting a playlist publish.
+/// Publishes that keep failing must not grow the list without
+/// limit; entries dropped at the bound leak their files until
+/// the next reset sweeps the directory.
+const MAX_PENDING_DELETIONS: usize = 4096;
+
+/// Appends one evicted segment file to the deletions waiting for
+/// a successful publish, dropping the oldest entries at the bound.
+fn push_pending_deletion(state: &mut OriginState, path: PathBuf) {
+    state.pending_deletions.push(path);
+    while state.pending_deletions.len() > MAX_PENDING_DELETIONS {
+        state.pending_deletions.remove(0);
+        log::warn!("tv hls pending segment deletions over bound; oldest entry dropped");
+    }
 }
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -358,9 +464,11 @@ static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 /// window playlist file, and segment file lookup for the viewer
 /// route. One origin is shared by all viewers of the channel.
 pub struct HlsOrigin {
+    run_id: u64,
     dir: PathBuf,
     window: usize,
     grace: usize,
+    target_duration_secs: u32,
     state: tokio::sync::Mutex<OriginState>,
     /// Serializes playlist writes and reset file removal, so a
     /// stale write cannot land after a reset cleared the files.
@@ -371,18 +479,31 @@ pub struct HlsOrigin {
 }
 
 impl HlsOrigin {
-    pub fn new(dir: PathBuf, window_segments: usize, grace_segments: usize) -> Self {
+    pub fn new(dir: PathBuf, window_segments: usize, grace_segments: usize, target_duration_secs: u32) -> Self {
         Self {
+            run_id: ORIGIN_RUN_COUNTER.fetch_add(1, Ordering::Relaxed),
             dir,
             window: window_segments.max(1),
             grace: grace_segments,
-            state: tokio::sync::Mutex::new(OriginState { records: Vec::new(), playlist_text: None, generation: 0 }),
+            target_duration_secs,
+            state: tokio::sync::Mutex::new(OriginState {
+                records: Vec::new(),
+                playlist_text: None,
+                generation: 0,
+                discontinuity_base: 0,
+                pending_deletions: Vec::new(),
+            }),
             write_lock: tokio::sync::Mutex::new(()),
             changed: tokio::sync::Notify::new(),
         }
     }
 
     pub fn dir(&self) -> &Path { &self.dir }
+
+    /// Run-unique id of this origin. Every encoder restart builds
+    /// a new origin, so segment URLs bound to a retired run id
+    /// never resolve against this origin.
+    pub fn run_id(&self) -> u64 { self.run_id }
 
     /// Playlist file path (`index.m3u8` inside the channel dir).
     pub fn playlist_path(&self) -> PathBuf { self.dir.join("index.m3u8") }
@@ -450,6 +571,18 @@ impl HlsOrigin {
         is_file.then_some(path)
     }
 
+    /// Resolves a run-bound segment name against this origin: the
+    /// run id must be this origin's, so a segment URL minted by a
+    /// retired run resolves nowhere even when the new run wrote a
+    /// file of the same plain name.
+    pub async fn bound_segment_path(&self, name: &str) -> Option<PathBuf> {
+        let (run_id, plain_name) = parse_bound_segment_name(name)?;
+        if run_id != self.run_id {
+            return None;
+        }
+        self.segment_path(&plain_name).await
+    }
+
     /// Registers one completed segment, rewrites the playlist
     /// atomically, and deletes segment files that fell out of the
     /// window plus grace. Records must arrive in index order;
@@ -464,8 +597,10 @@ impl HlsOrigin {
     /// is still current. A worker from an older run reports `false`
     /// here instead of mixing its segments into the new timeline.
     pub async fn register_as(&self, record: SegmentRecord, generation: u64) -> bool {
-        let mut stale_paths: Vec<PathBuf> = Vec::new();
-        let accepted_text: Option<String> = {
+        // Snapshot the pending deletions together with the
+        // playlist text, in the same critical section that commits
+        // this registration.
+        let accepted: Option<(String, Vec<PathBuf>)> = {
             let mut state = self.state.lock().await;
             if state.generation != generation {
                 return false;
@@ -476,15 +611,21 @@ impl HlsOrigin {
                 let keep = self.window.saturating_add(self.grace).max(1);
                 while state.records.len() > keep {
                     let dropped = state.records.remove(0);
-                    stale_paths.push(self.dir.join(dropped.name));
+                    if dropped.discontinuity_before {
+                        state.discontinuity_base = state.discontinuity_base.saturating_add(1);
+                    }
+                    push_pending_deletion(&mut state, self.dir.join(dropped.name));
                 }
-                state.playlist_text = Some(render_playlist(&state.records, self.window));
-                state.playlist_text.clone()
+                let base = state.discontinuity_base;
+                state.playlist_text =
+                    Some(render_playlist(&state.records, self.window, self.target_duration_secs, base));
+                let text = state.playlist_text.clone().unwrap_or_default();
+                Some((text, state.pending_deletions.clone()))
             } else {
                 None
             }
         };
-        let Some(_captured) = accepted_text else { return false };
+        let Some((_accepted_text, captured_deletions)) = accepted else { return false };
         self.changed.notify_waiters();
         let _write_guard = self.write_lock.lock().await;
         // Re-read under the write lock: a writer delayed since its
@@ -495,14 +636,30 @@ impl HlsOrigin {
         };
         if current_generation == generation {
             if let Some(text) = &current_text {
-                if let Err(error) = self.write_playlist_atomic(text).await {
-                    log::warn!("tv hls playlist write failed in {}: {error}", self.dir.display());
-                }
-            }
-            for path in stale_paths {
-                if let Err(error) = tokio::fs::remove_file(&path).await {
-                    if error.kind() != std::io::ErrorKind::NotFound {
-                        log::debug!("tv hls stale segment remove failed {}: {error}", path.display());
+                match self.write_playlist_atomic(text).await {
+                    Ok(()) => {
+                        // The disk playlist no longer references the
+                        // snapshotted evicted files; delete only
+                        // those. Deletions appended after the
+                        // snapshot stay pending for a later publish,
+                        // so this write can never delete a file its
+                        // own playlist still references. A failed
+                        // publish likewise keeps every entry pending.
+                        let captured: HashSet<PathBuf> = captured_deletions.iter().cloned().collect();
+                        {
+                            let mut state = self.state.lock().await;
+                            state.pending_deletions.retain(|path| !captured.contains(path));
+                        }
+                        for path in captured_deletions {
+                            if let Err(error) = tokio::fs::remove_file(&path).await {
+                                if error.kind() != std::io::ErrorKind::NotFound {
+                                    log::debug!("tv hls stale segment remove failed {}: {error}", path.display());
+                                }
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        log::warn!("tv hls playlist write failed in {}: {error}", self.dir.display());
                     }
                 }
             }
@@ -520,6 +677,8 @@ impl HlsOrigin {
             state.records.clear();
             state.playlist_text = None;
             state.generation = state.generation.saturating_add(1);
+            state.discontinuity_base = 0;
+            state.pending_deletions.clear();
         }
         self.changed.notify_waiters();
         let _write_guard = self.write_lock.lock().await;
@@ -619,7 +778,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let dir = temp.path().join("chan");
         tokio::fs::create_dir_all(&dir).await.unwrap();
-        let origin = std::sync::Arc::new(HlsOrigin::new(dir, 6, 2));
+        let origin = std::sync::Arc::new(HlsOrigin::new(dir, 6, 2, 6));
         let far = tokio::time::Instant::now() + Duration::from_secs(30);
         let waiter = {
             let origin = std::sync::Arc::clone(&origin);
@@ -647,7 +806,7 @@ mod tests {
     fn render_playlist_exact_text_with_discontinuity_and_sequence() {
         let records = vec![rec(0, 4000, false), rec(1, 4000, false), rec(2, 2000, true), rec(3, 4000, false)];
         assert_eq!(
-            render_playlist(&records, 6),
+            render_playlist(&records, 6, 4, 0),
             "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:4\n#EXT-X-MEDIA-SEQUENCE:0\n#EXTINF:4.000,\nseg-000000.ts\n#EXTINF:4.000,\nseg-000001.ts\n#EXT-X-DISCONTINUITY\n#EXTINF:2.000,\nseg-000002.ts\n#EXTINF:4.000,\nseg-000003.ts\n"
         );
     }
@@ -656,16 +815,62 @@ mod tests {
     fn render_playlist_slides_the_window_and_drops_a_head_discontinuity() {
         let records: Vec<SegmentRecord> = (0..10).map(|i| rec(i, 4300, i == 4 || i == 8)).collect();
         assert_eq!(
-            render_playlist(&records, 6),
-            "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:5\n#EXT-X-MEDIA-SEQUENCE:4\n#EXTINF:4.300,\nseg-000004.ts\n#EXTINF:4.300,\nseg-000005.ts\n#EXTINF:4.300,\nseg-000006.ts\n#EXTINF:4.300,\nseg-000007.ts\n#EXT-X-DISCONTINUITY\n#EXTINF:4.300,\nseg-000008.ts\n#EXTINF:4.300,\nseg-000009.ts\n"
+            render_playlist(&records, 6, 5, 0),
+            "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:5\n#EXT-X-MEDIA-SEQUENCE:4\n#EXT-X-DISCONTINUITY-SEQUENCE:1\n#EXTINF:4.300,\nseg-000004.ts\n#EXTINF:4.300,\nseg-000005.ts\n#EXTINF:4.300,\nseg-000006.ts\n#EXTINF:4.300,\nseg-000007.ts\n#EXT-X-DISCONTINUITY\n#EXTINF:4.300,\nseg-000008.ts\n#EXTINF:4.300,\nseg-000009.ts\n"
         );
+    }
+
+    #[test]
+    fn render_target_duration_stays_fixed_when_the_window_holds_only_tails() {
+        let records = vec![rec(0, 4000, false), rec(1, 2000, false), rec(2, 2000, false)];
+        assert_eq!(
+            render_playlist(&records, 2, 4, 0),
+            "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:4\n#EXT-X-MEDIA-SEQUENCE:1\n#EXTINF:2.000,\nseg-000001.ts\n#EXTINF:2.000,\nseg-000002.ts\n"
+        );
+    }
+
+    #[test]
+    fn render_discontinuity_sequence_counts_the_head_discontinuity() {
+        let records: Vec<SegmentRecord> = (0..10).map(|i| rec(i, 4300, i == 4 || i == 8)).collect();
+        let text = render_playlist(&records, 6, 5, 0);
+        assert!(text.contains("#EXT-X-MEDIA-SEQUENCE:4\n#EXT-X-DISCONTINUITY-SEQUENCE:1\n"), "{text}");
+        assert!(text.contains("#EXT-X-DISCONTINUITY\n#EXTINF:4.300,\nseg-000008.ts\n"), "{text}");
+    }
+
+    #[test]
+    fn render_discontinuity_sequence_adds_the_evicted_base() {
+        let records: Vec<SegmentRecord> = (4..10).map(|i| rec(i, 4300, i == 4 || i == 8)).collect();
+        let text = render_playlist(&records, 6, 5, 1);
+        assert!(text.contains("#EXT-X-DISCONTINUITY-SEQUENCE:2\n"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn origin_discontinuity_sequence_survives_retention_eviction() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("chan");
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let origin = HlsOrigin::new(dir.clone(), 6, 2, 6);
+        for index in 0..14u64 {
+            tokio::fs::write(dir.join(segment_file_name(index)), b"x").await.unwrap();
+            assert!(origin.register(rec(index, 4000, index == 2 || index == 8)).await);
+        }
+        let playlist = origin.playlist().await.unwrap();
+        assert!(playlist.contains("#EXT-X-MEDIA-SEQUENCE:8\n"), "{playlist}");
+        assert!(playlist.contains("#EXT-X-DISCONTINUITY-SEQUENCE:2\n"), "{playlist}");
+    }
+
+    #[test]
+    fn settings_target_duration_covers_segment_plus_gop() {
+        assert_eq!(TvHlsSettings::default().target_duration_secs(), 6);
+        let settings = TvHlsSettings { segment_ms: 6_000, ..TvHlsSettings::default() };
+        assert_eq!(settings.target_duration_secs(), 8);
     }
 
     #[test]
     fn render_playlist_empty_is_the_header_without_segments() {
         assert_eq!(
-            render_playlist(&[], 6),
-            "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:0\n#EXT-X-MEDIA-SEQUENCE:0\n"
+            render_playlist(&[], 6, 6, 0),
+            "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:6\n#EXT-X-MEDIA-SEQUENCE:0\n"
         );
     }
 
@@ -714,7 +919,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let dir = temp.path().join("chan");
         tokio::fs::create_dir_all(&dir).await.unwrap();
-        let origin = std::sync::Arc::new(HlsOrigin::new(dir.clone(), 6, 40));
+        let origin = std::sync::Arc::new(HlsOrigin::new(dir.clone(), 6, 40, 6));
         let generation = origin.generation().await;
         for index in 0..2u64 {
             tokio::fs::write(dir.join(segment_file_name(index)), b"x").await.unwrap();
@@ -734,7 +939,7 @@ mod tests {
         {
             let mut state = origin.state.lock().await;
             state.records.push(rec(1, 4000, false));
-            state.playlist_text = Some(render_playlist(&state.records, 6));
+            state.playlist_text = Some(render_playlist(&state.records, 6, 6, 0));
         }
         drop(write_guard);
         assert!(writer.await.unwrap());
@@ -742,6 +947,116 @@ mod tests {
         let disk_text = tokio::fs::read_to_string(origin.playlist_path()).await.unwrap();
         assert_eq!(disk_text, state_text, "the delayed writer must publish the current playlist");
         assert!(disk_text.contains("seg-000001.ts"), "{disk_text}");
+    }
+
+    #[test]
+    fn channel_dir_name_stays_within_component_limits_for_long_unicode_ids() {
+        let long_id = format!("tv::{}", "番".repeat(40));
+        let dir_name = channel_dir_name(&long_id);
+        assert!(dir_name.len() <= 180, "dir name {} bytes: {dir_name}", dir_name.len());
+        assert!(dir_name.is_ascii(), "{dir_name}");
+        assert_eq!(dir_name, channel_dir_name(&long_id), "storage key must be stable");
+        let file_name = tv_playout_file_name(&long_id);
+        assert!(file_name.len() <= 200, "playout file name {} bytes: {file_name}", file_name.len());
+        assert!(
+            std::path::Path::new(&file_name).extension().is_some_and(|ext| ext.eq_ignore_ascii_case("json")),
+            "{file_name}"
+        );
+        // Short ids keep the plain percent encoding.
+        assert_eq!(channel_dir_name("input::Prime"), "input%3A%3APrime");
+    }
+
+    #[tokio::test]
+    async fn failed_playlist_write_keeps_evicted_segment_files_until_a_publish_succeeds() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("chan");
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let origin = HlsOrigin::new(dir.clone(), 6, 2, 6);
+        for index in 0..9u64 {
+            tokio::fs::write(dir.join(segment_file_name(index)), b"x").await.unwrap();
+            assert!(origin.register(rec(index, 4000, false)).await);
+        }
+        // Keep is window + grace = 8, so seg-000000 fell out and
+        // its file is gone after the successful publish.
+        assert!(!dir.join("seg-000000.ts").exists());
+        // Sabotage the next publish: index.m3u8 as a directory makes
+        // the atomic rename fail.
+        tokio::fs::remove_file(origin.playlist_path()).await.unwrap();
+        tokio::fs::create_dir(origin.playlist_path()).await.unwrap();
+        tokio::fs::write(dir.join("seg-000009.ts"), b"x").await.unwrap();
+        assert!(origin.register(rec(9, 4000, false)).await);
+        assert!(dir.join("seg-000001.ts").exists(), "evicted segment must survive until a publish succeeds");
+        // Repair the publish path; the next successful write drains
+        // the pending deletions.
+        tokio::fs::remove_dir(origin.playlist_path()).await.unwrap();
+        tokio::fs::write(dir.join("seg-000010.ts"), b"x").await.unwrap();
+        assert!(origin.register(rec(10, 4000, false)).await);
+        assert!(!dir.join("seg-000001.ts").exists(), "pending deletion drains after publish");
+        assert!(!dir.join("seg-000002.ts").exists());
+        let on_disk = tokio::fs::read_to_string(origin.playlist_path()).await.unwrap();
+        assert_eq!(on_disk, origin.playlist().await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn delayed_writer_keeps_deletions_appended_after_its_snapshot_pending() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("chan");
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let origin = std::sync::Arc::new(HlsOrigin::new(dir.clone(), 2, 0, 6));
+        for index in 0..2u64 {
+            tokio::fs::write(dir.join(segment_file_name(index)), b"x").await.unwrap();
+            assert!(origin.register(rec(index, 4000, false)).await);
+        }
+        let generation = origin.generation().await;
+        // Hold the write lock so the writer captures its snapshot
+        // and blocks before publishing it.
+        let write_guard = origin.write_lock.lock().await;
+        let writer_origin = std::sync::Arc::clone(&origin);
+        let writer = tokio::spawn(async move { writer_origin.register_as(rec(2, 4000, false), generation).await });
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while origin.records().await.first().is_none_or(|first| first.index != 1) {
+            assert!(tokio::time::Instant::now() < deadline, "writer must commit its state");
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        // Another registration commits while the first writer is
+        // still unpublished: seg-000001 falls out of retention.
+        {
+            let mut state = origin.state.lock().await;
+            let dropped = state.records.remove(0);
+            assert_eq!(dropped.index, 1);
+            state.pending_deletions.push(dir.join(&dropped.name));
+            state.records.push(rec(3, 4000, false));
+            state.playlist_text = Some(render_playlist(&state.records, 2, 6, state.discontinuity_base));
+        }
+        drop(write_guard);
+        assert!(writer.await.unwrap());
+        assert!(!dir.join("seg-000000.ts").exists(), "the snapshotted deletion drains");
+        assert!(dir.join("seg-000001.ts").exists(), "a deletion appended after the snapshot must stay pending");
+        assert_eq!(
+            origin.state.lock().await.pending_deletions,
+            vec![dir.join("seg-000001.ts")],
+            "only the snapshotted deletions are drained"
+        );
+        let on_disk = tokio::fs::read_to_string(origin.playlist_path()).await.unwrap();
+        assert_eq!(on_disk, origin.playlist().await.unwrap());
+        // The next successful publish drains the kept deletion.
+        tokio::fs::write(dir.join("seg-000004.ts"), b"x").await.unwrap();
+        assert!(origin.register(rec(4, 4000, false)).await);
+        assert!(!dir.join("seg-000001.ts").exists(), "pending deletion drains on the next publish");
+    }
+
+    #[tokio::test]
+    async fn pending_deletions_stay_bounded_when_publishes_keep_failing() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("chan");
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let origin = HlsOrigin::new(dir.clone(), 2, 0, 6);
+        // A directory at the playlist path makes every publish fail.
+        tokio::fs::create_dir(origin.playlist_path()).await.unwrap();
+        for index in 0..(MAX_PENDING_DELETIONS as u64 + 64) {
+            assert!(origin.register(rec(index, 4000, false)).await);
+        }
+        assert_eq!(origin.state.lock().await.pending_deletions.len(), MAX_PENDING_DELETIONS);
     }
 
     #[test]
@@ -799,7 +1114,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let dir = temp.path().join("chan");
         tokio::fs::create_dir_all(&dir).await.unwrap();
-        let origin = HlsOrigin::new(dir.clone(), 6, 2);
+        let origin = HlsOrigin::new(dir.clone(), 6, 2, 6);
         assert_eq!(origin.playlist().await, None);
         for index in 0..10u64 {
             tokio::fs::write(dir.join(segment_file_name(index)), b"x").await.unwrap();
@@ -823,6 +1138,31 @@ mod tests {
         assert_eq!(origin.segment_path("../seg-000005.ts").await, None);
         assert_eq!(origin.segment_path("..%2fseg-000005.ts").await, None);
         assert_eq!(origin.segment_path("/etc/passwd").await, None);
+    }
+
+    #[tokio::test]
+    async fn bound_segment_names_resolve_only_for_their_own_run() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("chan");
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        tokio::fs::write(dir.join("seg-000005.ts"), b"x").await.unwrap();
+        let origin = HlsOrigin::new(dir.clone(), 6, 2, 6);
+        let restarted = HlsOrigin::new(dir.clone(), 6, 2, 6);
+        assert_ne!(origin.run_id(), restarted.run_id(), "each run gets a unique id");
+
+        let bound = bound_segment_name(origin.run_id(), "seg-000005.ts").expect("bound name");
+        assert_eq!(parse_bound_segment_name(&bound), Some((origin.run_id(), "seg-000005.ts".to_string())));
+        assert_eq!(origin.bound_segment_path(&bound).await, Some(dir.join("seg-000005.ts")));
+        assert_eq!(
+            restarted.bound_segment_path(&bound).await,
+            None,
+            "a retired run name must not resolve against the new run"
+        );
+        assert_eq!(origin.bound_segment_path("seg-000005.ts").await, None, "plain names never resolve bound");
+        assert_eq!(origin.bound_segment_path("../seg-000005.ts").await, None);
+        assert_eq!(bound_segment_name(origin.run_id(), "../seg-000005.ts"), None);
+        assert_eq!(parse_bound_segment_name("r-seg-000005.ts"), None);
+        assert_eq!(parse_bound_segment_name("rx-seg-000005.ts"), None);
     }
 
     #[test]
@@ -852,7 +1192,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let dir = temp.path().join("chan");
         tokio::fs::create_dir_all(&dir).await.unwrap();
-        let origin = HlsOrigin::new(dir.clone(), 6, 3);
+        let origin = HlsOrigin::new(dir.clone(), 6, 3, 6);
         let old_generation = origin.generation().await;
         assert_eq!(old_generation, 0);
         assert!(origin.register_as(rec(50, 4000, false), old_generation).await);
@@ -874,7 +1214,7 @@ mod tests {
         let storage = temp.path();
         let dir = tv_channel_dir(storage, "input::Prime");
         clean_channel_dir(&dir).await.unwrap();
-        let origin = HlsOrigin::new(dir.clone(), 6, 3);
+        let origin = HlsOrigin::new(dir.clone(), 6, 3, 6);
         tokio::fs::write(dir.join("seg-000000.ts"), b"x").await.unwrap();
         assert!(origin.register(rec(0, 4000, false)).await);
         origin.reset().await;
@@ -911,7 +1251,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let dir = temp.path().join("chan");
         clean_channel_dir(&dir).await.unwrap();
-        let origin = HlsOrigin::new(dir, 6, 3);
+        let origin = HlsOrigin::new(dir, 6, 3, 6);
         assert!(origin.register(rec(0, 4000, false)).await);
         let (generation, records) = origin.records_with_generation().await;
         assert_eq!(generation, origin.generation().await);

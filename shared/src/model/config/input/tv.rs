@@ -6,7 +6,8 @@
 
 use crate::{
     error::TuliproxError,
-    foundation::get_filter,
+    foundation::{get_filter, Filter},
+    model::PatternTemplate,
     utils::{get_trimmed_string, Internable},
 };
 use std::{collections::HashSet, sync::Arc};
@@ -157,12 +158,73 @@ pub enum TvScheduleModeSimple {
 }
 
 /// How many items one schedule item block plays.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 #[serde(untagged)]
 pub enum TvScheduleModeDto {
     Multiple { multiple: u32 },
     Duration { duration: u32 },
     Simple(TvScheduleModeSimple),
+}
+
+/// Fails when a schedule mapping carries any key after the first one.
+fn finish_schedule_map<'a, A>(map: &mut A) -> Result<(), A::Error>
+where
+    A: serde::de::MapAccess<'a>,
+{
+    if map.next_key::<String>()?.is_some() {
+        return Err(serde::de::Error::custom("unknown field in schedule mapping"));
+    }
+    Ok(())
+}
+
+impl<'de> serde::Deserialize<'de> for TvScheduleModeDto {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        use serde::de::Visitor;
+        struct ModeVisitor;
+        impl<'de> Visitor<'de> for ModeVisitor {
+            type Value = TvScheduleModeDto;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a schedule mode word or a single-key mode mapping")
+            }
+
+            fn visit_str<E>(self, value: &str) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                use serde::Deserialize as _;
+                TvScheduleModeSimple::deserialize(serde::de::value::StrDeserializer::<E>::new(value))
+                    .map(TvScheduleModeDto::Simple)
+            }
+
+            fn visit_string<E>(self, value: String) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                self.visit_str(&value)
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                let Some(key) = map.next_key::<String>()? else {
+                    return Err(serde::de::Error::custom("empty schedule mode mapping"));
+                };
+                let result = match key.as_str() {
+                    "multiple" => TvScheduleModeDto::Multiple { multiple: map.next_value()? },
+                    "duration" => TvScheduleModeDto::Duration { duration: map.next_value()? },
+                    other => return Err(serde::de::Error::custom(format!("unknown schedule mode field '{other}'"))),
+                };
+                finish_schedule_map(&mut map)?;
+                Ok(result)
+            }
+        }
+        deserializer.deserialize_any(ModeVisitor)
+    }
 }
 
 impl Default for TvScheduleModeDto {
@@ -182,11 +244,60 @@ pub enum TvScheduleStartSimple {
 }
 
 /// Block start written as a bare word or a fixed `HH:MM` time.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 #[serde(untagged)]
 pub enum TvScheduleStartDto {
     Fixed { fixed: String },
     Simple(TvScheduleStartSimple),
+}
+
+impl<'de> serde::Deserialize<'de> for TvScheduleStartDto {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        use serde::de::Visitor;
+        struct StartVisitor;
+        impl<'de> Visitor<'de> for StartVisitor {
+            type Value = TvScheduleStartDto;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a schedule start word or a fixed-start mapping")
+            }
+
+            fn visit_str<E>(self, value: &str) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                use serde::Deserialize as _;
+                TvScheduleStartSimple::deserialize(serde::de::value::StrDeserializer::<E>::new(value))
+                    .map(TvScheduleStartDto::Simple)
+            }
+
+            fn visit_string<E>(self, value: String) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                self.visit_str(&value)
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                let Some(key) = map.next_key::<String>()? else {
+                    return Err(serde::de::Error::custom("empty schedule start mapping"));
+                };
+                if key != "fixed" {
+                    return Err(serde::de::Error::custom(format!("unknown schedule start field '{key}'")));
+                }
+                let result = TvScheduleStartDto::Fixed { fixed: map.next_value()? };
+                finish_schedule_map(&mut map)?;
+                Ok(result)
+            }
+        }
+        deserializer.deserialize_any(StartVisitor)
+    }
 }
 
 impl Default for TvScheduleStartDto {
@@ -198,11 +309,17 @@ impl TvScheduleStartDto {
 }
 
 /// A schedule item collection: the video catalog entries a filter selects.
-#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Default, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TvCollectionDto {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub filter: Option<String>,
+    #[serde(skip)]
+    pub t_filter: Option<Filter>,
+}
+
+impl PartialEq for TvCollectionDto {
+    fn eq(&self, other: &Self) -> bool { self.filter == other.filter }
 }
 
 /// One ordered schedule item of a channel.
@@ -220,13 +337,19 @@ pub struct TvScheduleItemDto {
 }
 
 /// Gap filling of one channel.
-#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Default, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TvFillerDto {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub filter: Option<String>,
+    #[serde(skip)]
+    pub t_filter: Option<Filter>,
     #[serde(default, skip_serializing_if = "TvSlate::is_default")]
     pub slate: TvSlate,
+}
+
+impl PartialEq for TvFillerDto {
+    fn eq(&self, other: &Self) -> bool { self.filter == other.filter && self.slate == other.slate }
 }
 
 /// Highest channel number a tv channel may carry.
@@ -349,11 +472,14 @@ pub fn parse_tv_fixed_start(value: &str) -> Option<(u32, u32)> {
     Some((hour, minute))
 }
 
-fn prepare_tv_filter(filter: &Option<String>, message: String) -> Result<(), TuliproxError> {
-    if let Some(filter) = filter.as_deref() {
-        get_filter(filter, None).map_err(|err| TuliproxError::ConfigInput(format!("{message}: {err}")))?;
-    }
-    Ok(())
+fn prepare_tv_filter(
+    filter: Option<&str>,
+    templates: Option<&[PatternTemplate]>,
+    message: String,
+) -> Result<Option<Filter>, TuliproxError> {
+    filter
+        .map(|text| get_filter(text, templates).map_err(|err| TuliproxError::ConfigInput(format!("{message}: {err}"))))
+        .transpose()
 }
 
 impl super::ConfigInputDto {
@@ -361,7 +487,7 @@ impl super::ConfigInputDto {
     /// `tv_channel` input carries one, channel names and numbers are
     /// unique per input, every schedule is non-empty, and filter text
     /// parses with the shared filter DSL.
-    pub(crate) fn prepare_tv_channel(&mut self) -> Result<(), TuliproxError> {
+    pub(crate) fn prepare_tv_channel(&mut self, templates: Option<&[PatternTemplate]>) -> Result<(), TuliproxError> {
         use super::InputType;
         if self.input_type != InputType::TvChannel {
             if self.channels.is_some() {
@@ -433,8 +559,9 @@ impl super::ConfigInputDto {
             for (index, item) in channel.schedule.iter_mut().enumerate() {
                 let position = index + 1;
                 item.collection.filter = get_trimmed_string(item.collection.filter.as_deref());
-                prepare_tv_filter(
-                    &item.collection.filter,
+                item.collection.t_filter = prepare_tv_filter(
+                    item.collection.filter.as_deref(),
+                    templates,
                     format!(
                         "tv channel '{}' schedule item {position} has an invalid filter (input: {})",
                         channel.name, self.name
@@ -469,8 +596,9 @@ impl super::ConfigInputDto {
             }
             if let Some(filler) = channel.filler.as_mut() {
                 filler.filter = get_trimmed_string(filler.filter.as_deref());
-                prepare_tv_filter(
-                    &filler.filter,
+                filler.t_filter = prepare_tv_filter(
+                    filler.filter.as_deref(),
+                    templates,
                     format!("tv channel '{}' has an invalid filler filter (input: {})", channel.name, self.name),
                 )?;
             }
@@ -712,5 +840,51 @@ mod tests {
     fn decode_id_part_rejects_a_plus_sign_in_an_escape() {
         assert_eq!(parse_tv_channel_id("%+1::Prime"), None);
         assert_eq!(parse_tv_channel_id("%41::Prime"), Some(("A".to_string(), "Prime".to_string())));
+    }
+
+    #[test]
+    fn schedule_mode_and_start_reject_unknown_and_mixed_keys() {
+        for yaml in [
+            "name: tv\ntype: tv_channel\nchannels:\n  - name: A\n    schedule:\n      - mode: { multiple: 3, duration: 60 }\n",
+            "name: tv\ntype: tv_channel\nchannels:\n  - name: A\n    schedule:\n      - mode: { multiple: 3, typo: 1 }\n",
+            "name: tv\ntype: tv_channel\nchannels:\n  - name: A\n    schedule:\n      - start: { fixed: \"20:15\", typo: 1 }\n",
+        ] {
+            assert!(tv_input(yaml).is_err(), "yaml must be rejected: {yaml}");
+        }
+        assert!(serde_json::from_str::<TvScheduleModeDto>(r#"{"multiple":3,"duration":60}"#).is_err());
+        assert!(serde_json::from_str::<TvScheduleModeDto>(r#"{"multiple":3,"typo":1}"#).is_err());
+        assert!(serde_json::from_str::<TvScheduleStartDto>(r#"{"fixed":"20:15","typo":1}"#).is_err());
+        assert!(serde_json::from_str::<TvScheduleStartDto>(r#"{"fixed":"20:15","dynamic":true}"#).is_err());
+        assert_eq!(
+            serde_json::from_str::<TvScheduleModeDto>(r#"{"duration":60}"#).unwrap(),
+            TvScheduleModeDto::Duration { duration: 60 }
+        );
+        assert_eq!(
+            serde_json::from_str::<TvScheduleStartDto>(r#"{"fixed":"20:15"}"#).unwrap(),
+            TvScheduleStartDto::Fixed { fixed: "20:15".to_string() }
+        );
+        assert_eq!(
+            serde_json::from_str::<TvScheduleModeDto>(r#""flood""#).unwrap(),
+            TvScheduleModeDto::Simple(TvScheduleModeSimple::Flood)
+        );
+        assert_eq!(
+            serde_json::from_str::<TvScheduleStartDto>(r#""dynamic""#).unwrap(),
+            TvScheduleStartDto::Simple(TvScheduleStartSimple::Dynamic)
+        );
+    }
+
+    #[test]
+    fn tv_channel_filter_uses_config_templates() {
+        let mut templates = vec![crate::model::PatternTemplate {
+            name: "DRAMA".to_string(),
+            value: crate::model::TemplateValue::Single(r#"Genre = "Drama""#.to_string()),
+            placeholder: String::new(),
+        }];
+        let prepared = crate::foundation::prepare_templates(&mut templates).expect("templates prepare");
+        let mut dto: super::super::ConfigInputDto = serde_saphyr::from_str(
+            "name: tv\ntype: tv_channel\nchannels:\n  - name: Prime\n    schedule:\n      - collection: { filter: '!DRAMA!' }\n    filler: { filter: '!DRAMA!' }\n",
+        )
+        .expect("yaml parses");
+        dto.prepare(0, false, &HashSet::new(), Some(&prepared)).expect("templated channel filters prepare");
     }
 }

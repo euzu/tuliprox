@@ -21,6 +21,7 @@ pub const MAX_LYRICS_BYTES: usize = 64 * 1024;
 /// does not parse. `artist`, `album_artist`, and `genre` hold the first
 /// value of the matching multi-valued list.
 #[derive(Debug, Clone, Default, PartialEq)]
+#[allow(clippy::struct_excessive_bools)] // the explicit-tag presence flags are one provenance set
 pub struct MusicTags {
     pub title: Option<String>,
     pub artist: Option<String>,
@@ -32,6 +33,12 @@ pub struct MusicTags {
     pub genre: Option<String>,
     pub artists: Vec<String>,
     pub album_artists: Vec<String>,
+    /// True when a raw `artists` tag supplied the list, before any fallback.
+    pub artists_explicit: bool,
+    /// True when a raw album artist tag supplied the scalar, before the artist fallback.
+    pub album_artist_explicit: bool,
+    /// True when a raw `albumartists` tag supplied the list, before any fallback.
+    pub album_artists_explicit: bool,
     pub genres: Vec<String>,
     pub compilation: bool,
     pub title_sort: Option<String>,
@@ -360,6 +367,7 @@ fn is_audio_stream(stream: &Value) -> bool {
 /// `MUSICBRAINZ_RELEASETRACKID` is the release track id; in ID3 and MP4,
 /// `MusicBrainz Track Id` is the recording id and
 /// `MusicBrainz Release Track Id` is the release track id.
+#[allow(clippy::field_reassign_with_default)] // fields fill in tag order, some conditionally
 pub fn parse_music_probe(json: &Value) -> ParsedMusicProbe {
     let format = json.get("format");
     let streams = json.get("streams").and_then(Value::as_array);
@@ -372,16 +380,22 @@ pub fn parse_music_probe(json: &Value) -> ParsedMusicProbe {
     let mut tags = MusicTags::default();
     tags.title = get(&["title"]);
     tags.artist = get(&["artist"]);
-    tags.album_artist = get(&["album_artist", "albumartist"]).or_else(|| tags.artist.clone());
+    let raw_album_artist = get(&["album_artist", "albumartist"]);
+    tags.album_artist_explicit = raw_album_artist.is_some();
+    tags.album_artist = raw_album_artist.or_else(|| tags.artist.clone());
     tags.album = get(&["album"]);
     tags.track = lookup_parsed(&format_tags, &stream_tags, &["track"], parse_track_number);
     tags.disc = lookup_parsed(&format_tags, &stream_tags, &["disc", "discnumber", "disk"], parse_track_number);
     tags.year = lookup_parsed(&format_tags, &stream_tags, &["date", "year"], parse_year);
-    tags.artists = get(&["artists"]).map_or_else(Vec::new, |raw| split_multi(&raw));
+    let raw_artists = get(&["artists"]);
+    tags.artists_explicit = raw_artists.is_some();
+    tags.artists = raw_artists.map_or_else(Vec::new, |raw| split_multi(&raw));
     if tags.artists.is_empty() {
         tags.artists = tags.artist.clone().into_iter().collect();
     }
-    tags.album_artists = get(&["albumartists", "album_artists"]).map_or_else(Vec::new, |raw| split_multi(&raw));
+    let raw_album_artists = get(&["albumartists", "album_artists"]);
+    tags.album_artists_explicit = raw_album_artists.is_some();
+    tags.album_artists = raw_album_artists.map_or_else(Vec::new, |raw| split_multi(&raw));
     if tags.album_artists.is_empty() {
         tags.album_artists = tags.album_artist.clone().into_iter().collect();
     }
@@ -591,6 +605,42 @@ fn split_artist_title(rest: &str) -> (Option<String>, String) {
 /// get CamelCase word splitting for display.
 pub fn derive_music_names_from_components(folders: &[String], file_name: &str) -> DerivedMusicNames {
     derive_music_names_with_pattern(folders, file_name, None)
+}
+
+/// Derives names for one file path below the longest covering
+/// root of `roots` (`(root path, recursive, name_pattern)`
+/// triples; an empty pattern means no pattern). A path under no
+/// root derives from the file name alone. The covering root's
+/// pattern, when set, replaces the folder heuristics, so every
+/// caller derives the same names the scan stored.
+pub fn derive_music_names_for_path(path: &Path, roots: &[(PathBuf, bool, String)]) -> DerivedMusicNames {
+    let file_name = path.file_name().map_or_else(String::new, |name| name.to_string_lossy().into_owned());
+    let mut best: Option<(usize, &PathBuf, &String)> = None;
+    for (root, recursive, name_pattern) in roots {
+        if crate::library::scanner::root_covers_path(root, *recursive, path) {
+            let depth = root.components().count();
+            if best.is_none_or(|(current, _, _)| depth > current) {
+                best = Some((depth, root, name_pattern));
+            }
+        }
+    }
+    let (folders, name_pattern) = best.map_or_else(
+        || (Vec::new(), None),
+        |(_, root, name_pattern)| {
+            let folders =
+                path.parent().and_then(|parent| parent.strip_prefix(root).ok()).map_or_else(Vec::new, |relative| {
+                    relative
+                        .components()
+                        .filter_map(|component| match component {
+                            std::path::Component::Normal(part) => Some(part.to_string_lossy().into_owned()),
+                            _ => None,
+                        })
+                        .collect()
+                });
+            (folders, Some(name_pattern.as_str()))
+        },
+    );
+    derive_music_names_with_pattern(&folders, &file_name, name_pattern)
 }
 
 /// Derives names like [`derive_music_names_from_components`], but
@@ -835,9 +885,10 @@ pub fn find_cover_image_name(names: &[String]) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::{
-        album_directory, derive_music_names_from_components, derive_music_names_with_pattern, find_cover_image_name,
-        find_lyrics_file_name, parse_disc_folder, parse_music_probe, parse_track_number, parse_year, split_album_year,
-        ReplayGain, MAX_LYRICS_BYTES,
+        album_directory, derive_music_names_for_path, derive_music_names_from_components,
+        derive_music_names_with_pattern, find_cover_image_name, find_lyrics_file_name, parse_disc_folder,
+        parse_music_probe, parse_track_number, parse_year, split_album_year, ReplayGain, MAX_LYRICS_BYTES,
+        UNKNOWN_ARTIST,
     };
     use serde_json::json;
     use std::path::{Path, PathBuf};
@@ -1058,6 +1109,27 @@ mod tests {
             album_directory(Path::new("/mnt/disk2/CD1/01.flac"), &folders(&["CD1"])),
             PathBuf::from("/mnt/disk2")
         );
+    }
+
+    #[test]
+    fn derive_for_path_uses_longest_covering_root_folders() {
+        let roots =
+            vec![(PathBuf::from("/music"), false, String::new()), (PathBuf::from("/music/lib"), true, String::new())];
+        let derived = derive_music_names_for_path(Path::new("/music/lib/Folder Artist/Folder Album/Song.mp3"), &roots);
+        assert_eq!(derived.artist, "Folder Artist");
+        assert_eq!(derived.album, "Folder Album");
+        assert_eq!(derived.title, "Song");
+        let outside = derive_music_names_for_path(Path::new("/elsewhere/Song.mp3"), &roots);
+        assert_eq!(outside.artist, UNKNOWN_ARTIST);
+    }
+
+    #[test]
+    fn derive_for_path_uses_covering_root_name_pattern() {
+        let roots = vec![(PathBuf::from("/music/lib"), true, "{album}/{artist}/{title}".to_string())];
+        let derived = derive_music_names_for_path(Path::new("/music/lib/Album Folder/Artist Folder/Song.mp3"), &roots);
+        assert_eq!(derived.artist, "Artist Folder");
+        assert_eq!(derived.album, "Album Folder");
+        assert_eq!(derived.title, "Song");
     }
 
     fn tags_of(json: &serde_json::Value) -> super::MusicTags { parse_music_probe(json).tags }

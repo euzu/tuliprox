@@ -56,6 +56,14 @@ pub struct ExplorerPosterGridProps {
 #[must_use]
 fn current_unix_secs() -> u64 { (js_sys::Date::now() / 1000.0).max(0.0) as u64 }
 
+#[must_use]
+pub(crate) fn is_item_hidden(
+    item: &UiPlaylistItem,
+    hidden_ids: &std::collections::HashSet<(String, OverrideItemKind, String)>,
+) -> bool {
+    hidden_ids.contains(&item_override_key(item))
+}
+
 /// "New" for VOD and "updated" for series, driven by real provider timestamps only.
 /// The extractors yield `None` while the backend does not publish those fields, so no badge is
 /// shown instead of a fabricated one.
@@ -150,6 +158,7 @@ pub fn ExplorerPosterGrid(props: &ExplorerPosterGridProps) -> Html {
         let cluster = props.cluster;
         let translate_cell = translate.clone();
         let selected_ids = props.selected_ids.clone();
+        let hidden_ids = props.hidden_ids.clone();
         let on_toggle_select = props.on_toggle_select.clone();
 
         let render_data_cell = Callback::<(usize, usize, Rc<UiPlaylistItem>), Html>::from(
@@ -222,6 +231,13 @@ pub fn ExplorerPosterGrid(props: &ExplorerPosterGridProps) -> Html {
                             >
                                 <b>{ pli.title.as_ref() }</b>
                                 <small>{ pli.group.as_ref() }</small>
+                                {
+                                    if is_item_hidden(&pli, &hidden_ids) {
+                                        html! { <span class="hdn" title={translate_cell.t("LABEL.EXPLORER_HIDDEN")}>{ translate_cell.t("LABEL.EXPLORER_HIDDEN") }</span> }
+                                    } else {
+                                        html! {}
+                                    }
+                                }
                             </button>
                         }
                     }
@@ -395,7 +411,7 @@ pub fn ExplorerPosterGrid(props: &ExplorerPosterGridProps) -> Html {
                                     }
                                     <span class="post-markers">
                                         {
-                                            if props.hidden_ids.contains(&item_override_key(&pli)) {
+                                            if is_item_hidden(&pli, &props.hidden_ids) {
                                                 html! { <span class="hdn" title={translate.t("LABEL.EXPLORER_HIDDEN")}>{ translate.t("LABEL.EXPLORER_HIDDEN") }</span> }
                                             } else {
                                                 html! {}
@@ -485,5 +501,38 @@ pub fn ExplorerPosterGrid(props: &ExplorerPosterGridProps) -> Html {
                 }
             }
         </div>
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_item_hidden;
+    use shared::model::{OverrideItemKind, PlaylistItemType, UiItemExplorerMeta, UiPlaylistItem, XtreamCluster};
+    use std::{collections::HashSet, sync::Arc};
+
+    #[test]
+    fn vod_hidden_indicator_matches_item_override_key() {
+        let vod = UiPlaylistItem {
+            virtual_id: 10,
+            provider_id: Arc::from("99"),
+            name: Arc::from("Movie"),
+            title: Arc::from("Movie"),
+            group: Arc::from("Action"),
+            item_type: PlaylistItemType::Video,
+            xtream_cluster: XtreamCluster::Video,
+            input_name: Arc::from("vod-in"),
+            explorer_meta: Some(UiItemExplorerMeta { override_id: Some(Arc::from("ov-99")), ..Default::default() }),
+            ..Default::default()
+        };
+        let other = UiPlaylistItem {
+            virtual_id: 11,
+            provider_id: Arc::from("99"),
+            input_name: Arc::from("other-in"),
+            explorer_meta: Some(UiItemExplorerMeta { override_id: Some(Arc::from("ov-99")), ..Default::default() }),
+            ..vod.clone()
+        };
+        let hidden = HashSet::from([("vod-in".to_string(), OverrideItemKind::Vod, "ov-99".to_string())]);
+        assert!(is_item_hidden(&vod, &hidden));
+        assert!(!is_item_hidden(&other, &hidden));
     }
 }

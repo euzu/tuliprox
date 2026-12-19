@@ -208,6 +208,43 @@ pub(super) struct UserSessionParams<'a> {
     pub(super) socket_bound: bool,
 }
 
+/// Ends one placeholder session on drop unless ownership passed
+/// to the caller with [`PlaceholderCleanupGuard::disarm`]. Arm it
+/// synchronously with the identity a creation call returned,
+/// before the next await: a cancelled caller then removes exactly
+/// that incarnation and never a later session under the same
+/// token.
+pub struct PlaceholderCleanupGuard {
+    users: Arc<ActiveUserManager>,
+    username: String,
+    session_token: String,
+    identity: Option<SessionIdentity>,
+}
+
+impl PlaceholderCleanupGuard {
+    pub fn new(users: Arc<ActiveUserManager>, username: &str, session_token: &str) -> Self {
+        Self { users, username: username.to_string(), session_token: session_token.to_string(), identity: None }
+    }
+
+    pub fn arm(&mut self, identity: SessionIdentity) { self.identity = Some(identity); }
+
+    pub fn disarm(&mut self) { self.identity = None; }
+}
+
+impl Drop for PlaceholderCleanupGuard {
+    fn drop(&mut self) {
+        let Some(identity) = self.identity else { return };
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let users = Arc::clone(&self.users);
+            let username = self.username.clone();
+            let session_token = self.session_token.clone();
+            handle.spawn(async move {
+                users.terminate_session_if_identity(&username, &session_token, identity).await;
+            });
+        }
+    }
+}
+
 impl ActiveUserManager {
     pub async fn refresh_session_connection_kind_for_origin_policy(
         &self,
@@ -1062,6 +1099,9 @@ impl ActiveUserManager {
                     session.permission = UserConnectionPermission::Allowed;
                     session.lifecycle = PlaybackLifecycle::Active;
                     connection_data.increment_kind(decided_kind);
+                    // The pending slot was uncounted: taking it changes
+                    // the published connection total.
+                    connection_changed = true;
                 }
                 (GraceResolutionFence::PendingProvider(_), None) => {
                     let session = &mut connection_data.sessions[session_index];

@@ -32,6 +32,7 @@ pub fn normalize_station(station: &RadioStationDto) -> RadioStationDto {
         name: station.name.trim().intern(),
         logo: trimmed(&station.logo),
         filter: trimmed(&station.filter),
+        t_filter: None,
         order: station.order,
         format: station.format,
         bitrate_kbps: station.bitrate_kbps,
@@ -51,7 +52,7 @@ pub fn validate_station(station: &RadioStationDto, others: &[RadioStationDto]) -
     if name.is_empty() {
         return Some("MESSAGES.RADIO_STATION_NAME_REQUIRED");
     }
-    if others.iter().any(|other| other.name.trim() == name) {
+    if others.iter().any(|other| other.name.trim().to_lowercase() == name.to_lowercase()) {
         return Some("MESSAGES.RADIO_STATION_NAME_DUPLICATE");
     }
     if !(RADIO_BITRATE_MIN_KBPS..=RADIO_BITRATE_MAX_KBPS).contains(&station.bitrate_kbps) {
@@ -502,7 +503,7 @@ mod tests {
         assert_eq!(validate_station(&station("   ", 192), &others), Some("MESSAGES.RADIO_STATION_NAME_REQUIRED"));
         assert_eq!(validate_station(&station("Jazz", 192), &others), Some("MESSAGES.RADIO_STATION_NAME_DUPLICATE"));
         assert_eq!(validate_station(&station(" Jazz ", 192), &others), Some("MESSAGES.RADIO_STATION_NAME_DUPLICATE"));
-        assert_eq!(validate_station(&station("jazz", 192), &others), None);
+        assert_eq!(validate_station(&station("jazz", 192), &others), Some("MESSAGES.RADIO_STATION_NAME_DUPLICATE"));
         assert_eq!(validate_station(&station("Rock", 63), &others), Some("MESSAGES.RADIO_STATION_BITRATE_RANGE"));
         assert_eq!(validate_station(&station("Rock", 321), &others), Some("MESSAGES.RADIO_STATION_BITRATE_RANGE"));
         assert_eq!(validate_station(&station("Rock", 64), &others), None);

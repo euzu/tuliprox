@@ -184,7 +184,15 @@ pub fn ExplorerOrphansView(props: &ExplorerOrphansViewProps) -> Html {
             spawn_local(async move {
                 // Fetch file revision; without it the discard would be a blind write.
                 let rev = match services.playlist.get_overrides(entry.scope, &entry.file).await {
-                    Ok(Some(file)) => file.revision,
+                    Ok(Some(file)) => {
+                        if let Some(err) =
+                            crate::app::components::playlist::explorer::bulk_tools::override_file_dto_error(&file)
+                        {
+                            services.toastr.error(err);
+                            return;
+                        }
+                        file.revision
+                    }
                     Ok(None) => String::new(),
                     Err(err) => {
                         services.toastr.error(err.to_string());
@@ -250,7 +258,15 @@ pub fn ExplorerOrphansView(props: &ExplorerOrphansViewProps) -> Html {
                 let mut had_conflict = false;
                 for ((scope, file), items) in grouped {
                     let rev = match services.playlist.get_overrides(scope, &file).await {
-                        Ok(Some(f)) => f.revision,
+                        Ok(Some(f)) => {
+                            if let Some(err) =
+                                crate::app::components::playlist::explorer::bulk_tools::override_file_dto_error(&f)
+                            {
+                                services.toastr.error(err);
+                                continue;
+                            }
+                            f.revision
+                        }
                         Ok(None) => String::new(),
                         Err(err) => {
                             services.toastr.error(err.to_string());

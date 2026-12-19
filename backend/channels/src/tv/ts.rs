@@ -327,7 +327,8 @@ async fn open_current_segment(origin: &HlsOrigin, name: &str, generation: u64) -
 /// blocks on the pipe, so stdin pace follows remuxer consumption;
 /// between segments the feeder polls the origin at the settings
 /// cadence. A segment that vanished before its open (retention
-/// should prevent this) logs and skips ahead. When the origin
+/// should prevent this) ends the feeder instead of skipping
+/// ahead over the hole. When the origin
 /// generation changes (the encoder restarted its timeline), the
 /// feeder ends so the remuxer exits and the supervisor restarts
 /// it on the new timeline, even if the new segment indexes already
@@ -360,6 +361,22 @@ async fn run_feeder(
             sleep_poll(&session, &origin, poll_interval).await;
             continue;
         };
+        if let Some(next) = cursor {
+            if next < first.index {
+                // Retention evicted the segment this feeder was
+                // about to read (short segments shrink the retained
+                // span below the encoder lead). Ending here closes
+                // the remuxer stdin, so the supervisor restarts the
+                // pipeline on a fresh timeline instead of feeding a
+                // silent timestamp jump.
+                log::warn!(
+                    "tv ts feeder segment {next} evicted before feed at {} (oldest retained {})",
+                    origin.dir().display(),
+                    first.index
+                );
+                return;
+            }
+        }
         let start = cursor
             .map_or(first.index.max(records[records.len().saturating_sub(3)].index), |next| next.max(first.index));
         let pending: Vec<&SegmentRecord> = records.iter().filter(|record| record.index >= start).collect();
@@ -368,14 +385,31 @@ async fn run_feeder(
             continue;
         }
         for record in pending {
-            if origin.generation().await != generation {
+            // Re-read the retained window per record: the snapshot
+            // above may be stale by the time a long write unblocks.
+            let (current_generation, current_records) = origin.records_with_generation().await;
+            if current_generation != generation {
                 return;
             }
-            cursor = Some(record.index.saturating_add(1));
+            if let Some(first) = current_records.first() {
+                if record.index < first.index {
+                    log::warn!(
+                        "tv ts feeder segment {} evicted before feed at {} (oldest retained {})",
+                        record.index,
+                        origin.dir().display(),
+                        first.index
+                    );
+                    return;
+                }
+            }
             let Some(mut file) = open_current_segment(&origin, &record.name, generation).await else {
-                log::debug!("tv ts segment {} vanished before feed at {}", record.index, origin.dir().display());
-                continue;
+                // A segment that is gone while the generation is
+                // unchanged leaves a hole in the timeline; end the
+                // feeder so the supervisor restarts it cleanly.
+                log::warn!("tv ts segment {} vanished before feed at {}", record.index, origin.dir().display());
+                return;
             };
+            cursor = Some(record.index.saturating_add(1));
             loop {
                 if origin.generation().await != generation {
                     return;
@@ -532,6 +566,10 @@ impl TvTsHandle {
 
 impl Drop for TvTsHandle {
     fn drop(&mut self) {
+        // Close the ring here as well as in the reader guard: a
+        // drop before the reader task ever polls aborts it before
+        // the guard exists, and subscribers must still end.
+        self.fanout.close();
         self.session.signal_stop();
         if let Some(reader) = self.reader.take() {
             reader.abort();
@@ -610,7 +648,12 @@ impl TvTsPipeline {
 impl Pipeline for TvTsPipeline {
     type Handle = TvTsHandle;
 
-    async fn start(&self, _candidate_id: &str, _offset_ms: u64) -> Result<Self::Handle, PipelineError> {
+    async fn start(
+        &self,
+        _candidate_id: &str,
+        _offset_ms: u64,
+        _start_utc_ms: Option<u64>,
+    ) -> Result<Self::Handle, PipelineError> {
         self.wait_first_segment().await?;
         let args = build_remux_args();
         let session = Arc::new(Session::new());
@@ -905,7 +948,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let dir = temp.path().join("chan");
         tokio::fs::create_dir_all(&dir).await.unwrap();
-        let origin = Arc::new(HlsOrigin::new(dir.clone(), 6, 3));
+        let origin = Arc::new(HlsOrigin::new(dir.clone(), 6, 3, 6));
         write_segment_files(&dir, 0..3, |_| b'x').await;
         for index in 0..3u64 {
             assert!(origin.register(SegmentRecord::new(index, 4000, false)).await);
@@ -931,7 +974,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let dir = temp.path().join("chan");
         tokio::fs::create_dir_all(&dir).await.unwrap();
-        let origin = Arc::new(HlsOrigin::new(dir.clone(), 6, 23));
+        let origin = Arc::new(HlsOrigin::new(dir.clone(), 6, 23, 6));
         write_segment_files(&dir, 0..29, |index| u8::try_from(index).unwrap_or(u8::MAX)).await;
         for index in 0..29u64 {
             assert!(origin.register(SegmentRecord::new(index, 4000, false)).await);
@@ -1054,7 +1097,12 @@ mod tests {
         impl Pipeline for FakeRemux {
             type Handle = u64;
 
-            async fn start(&self, _candidate_id: &str, _offset_ms: u64) -> Result<Self::Handle, PipelineError> {
+            async fn start(
+                &self,
+                _candidate_id: &str,
+                _offset_ms: u64,
+                _start_utc_ms: Option<u64>,
+            ) -> Result<Self::Handle, PipelineError> {
                 if !self.start_delay.is_zero() {
                     tokio::time::sleep(self.start_delay).await;
                 }
@@ -1138,7 +1186,7 @@ mod tests {
     #[tokio::test]
     async fn start_without_segments_fails_with_the_no_segments_message() {
         let temp = tempfile::tempdir().unwrap();
-        let origin = Arc::new(HlsOrigin::new(temp.path().join("chan"), 6, 3));
+        let origin = Arc::new(HlsOrigin::new(temp.path().join("chan"), 6, 3, 6));
         let pipeline = Arc::new(TvTsPipeline::new(
             TvTsSettings { startup_timeout: Duration::from_millis(300), ..TvTsSettings::default() },
             "test::Prime",
@@ -1248,7 +1296,7 @@ mod tests {
             .unwrap();
         assert!(status.success(), "segment generation succeeded");
 
-        let origin = Arc::new(HlsOrigin::new(dir.clone(), 6, 3));
+        let origin = Arc::new(HlsOrigin::new(dir.clone(), 6, 3, 6));
         for index in 0..4u64 {
             assert!(origin.register(SegmentRecord::new(index, 4000, false)).await);
         }
@@ -1300,7 +1348,7 @@ mod tests {
         let dir = temp.path().join("chan");
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("seg-000000.ts"), vec![0x47u8; 376]).unwrap();
-        let origin = Arc::new(HlsOrigin::new(dir, 6, 3));
+        let origin = Arc::new(HlsOrigin::new(dir, 6, 3, 6));
         assert!(origin.register(SegmentRecord::new(0, 4000, false)).await);
         let pipeline = Arc::new(TvTsPipeline::new(
             TvTsSettings { startup_timeout: Duration::from_secs(5), ..TvTsSettings::default() },
@@ -1352,7 +1400,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let dir = temp.path().join("chan");
         tokio::fs::create_dir_all(&dir).await.unwrap();
-        let origin = Arc::new(HlsOrigin::new(dir.clone(), 32, 3));
+        let origin = Arc::new(HlsOrigin::new(dir.clone(), 32, 3, 6));
         // Large segments keep the feeder blocked writing to the cat
         // pipe (its stdout is not drained yet), so the reset and the
         // new-timeline burst land while it is mid-write, with no poll
@@ -1386,6 +1434,115 @@ mod tests {
         drain.abort();
         assert!(done.is_ok(), "feeder must end after the origin timeline resets, burst or not");
         let _ = cat.kill().await;
+    }
+
+    /// The feeder must end (and log) when retention evicted the
+    /// segment it was about to read, instead of silently jumping
+    /// to the oldest retained record and feeding a timestamp gap
+    /// into the remuxer.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn feeder_ends_when_its_next_segment_was_evicted() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("chan");
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let origin = Arc::new(HlsOrigin::new(dir.clone(), 6, 23, 6));
+        for index in 0..29u64 {
+            let size = if index == 26 { 1024 * 1024 } else { 376 };
+            let marker = u8::try_from(index).unwrap_or(u8::MAX);
+            tokio::fs::write(dir.join(crate::tv::hls::segment_file_name(index)), vec![marker; size]).await.unwrap();
+            assert!(origin.register(SegmentRecord::new(index, 4000, false)).await);
+        }
+        let mut cat = spawn_cat(true);
+        let stdin = cat.stdin.take().unwrap();
+        let mut stdout = cat.stdout.take().unwrap();
+        let session = Arc::new(Session::new());
+        let feeder =
+            tokio::spawn(run_feeder(stdin, Arc::clone(&origin), Arc::clone(&session), Duration::from_millis(10)));
+        // The feeder starts three behind the live edge (26) and
+        // blocks writing its megabyte file to the undrained pipe.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        // The encoder bursts ahead on the same timeline: retention
+        // (29 records) now starts at 41, past the feeder cursor.
+        write_segment_files(&dir, 29..70, |_| b'z').await;
+        for index in 29..70u64 {
+            assert!(origin.register(SegmentRecord::new(index, 4000, false)).await);
+        }
+        let drain = tokio::spawn(async move {
+            let mut buf = Vec::new();
+            let _ = stdout.read_to_end(&mut buf).await;
+        });
+        let done = tokio::time::timeout(Duration::from_secs(3), feeder).await;
+        session.signal_stop();
+        drain.abort();
+        assert!(done.is_ok(), "feeder must end when its next segment was evicted, not skip silently");
+        let _ = cat.kill().await;
+    }
+
+    /// Retention advances inside the feeder's pending batch while
+    /// it blocks writing the batch head: the next record falls out
+    /// of retention, so the feeder must end instead of skipping to
+    /// the oldest retained record inside the same batch.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn feeder_ends_when_retention_evicts_inside_its_pending_batch() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("chan");
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let origin = Arc::new(HlsOrigin::new(dir.clone(), 3, 0, 6));
+        for index in 26..29u64 {
+            let size = if index == 26 { 1024 * 1024 } else { 376 };
+            let marker = u8::try_from(index).unwrap_or(u8::MAX);
+            tokio::fs::write(dir.join(crate::tv::hls::segment_file_name(index)), vec![marker; size]).await.unwrap();
+            assert!(origin.register(SegmentRecord::new(index, 4000, false)).await);
+        }
+        let mut cat = spawn_cat(true);
+        let stdin = cat.stdin.take().unwrap();
+        let mut stdout = cat.stdout.take().unwrap();
+        let session = Arc::new(Session::new());
+        let feeder =
+            tokio::spawn(run_feeder(stdin, Arc::clone(&origin), Arc::clone(&session), Duration::from_millis(10)));
+        // The feeder starts at 26 and blocks writing its megabyte
+        // file to the undrained pipe.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        // Retention advances to 28 inside the pending batch; the
+        // publish deletes the files of 26 (already open) and 27.
+        for index in 29..31u64 {
+            tokio::fs::write(dir.join(crate::tv::hls::segment_file_name(index)), b"z").await.unwrap();
+            assert!(origin.register(SegmentRecord::new(index, 4000, false)).await);
+        }
+        assert_eq!(origin.records().await.first().unwrap().index, 28);
+        let drain = tokio::spawn(async move {
+            let mut buf = Vec::new();
+            let _ = stdout.read_to_end(&mut buf).await;
+            buf
+        });
+        let done = tokio::time::timeout(Duration::from_secs(3), feeder).await;
+        session.signal_stop();
+        let drained = tokio::time::timeout(Duration::from_secs(2), drain).await.unwrap().unwrap();
+        assert!(done.is_ok(), "feeder must end when retention evicts inside its pending batch");
+        assert_eq!(drained, vec![26u8; 1024 * 1024], "only the opened segment may be fed");
+        let _ = cat.kill().await;
+    }
+
+    /// Dropping the handle before the reader task ever polls must
+    /// still close the fresh fan-out: subscribers end instead of
+    /// waiting on a writer-less ring.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn dropping_the_ts_handle_before_the_reader_polls_closes_the_fanout() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("chan");
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let origin = Arc::new(HlsOrigin::new(dir.clone(), 6, 3, 6));
+        assert!(origin.register(SegmentRecord::new(0, 4000, false)).await);
+        let settings = TvTsSettings { ffmpeg_path: PathBuf::from("cat"), ..TvTsSettings::default() };
+        let pipeline = TvTsPipeline::new(settings, "input::Prime", origin);
+        let handle = pipeline.start("a", 0, None).await.unwrap();
+        let mut reader = pipeline.fanout().subscribe_live();
+        drop(handle);
+        let ended = tokio::time::timeout(Duration::from_secs(2), reader.recv()).await;
+        assert_eq!(ended.unwrap().unwrap(), None, "drop before the reader polls must close the fan-out");
     }
 
     #[tokio::test]
@@ -1437,7 +1594,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let dir = temp.path().join("chan");
         tokio::fs::create_dir_all(&dir).await.unwrap();
-        let origin = HlsOrigin::new(dir.clone(), 6, 3);
+        let origin = HlsOrigin::new(dir.clone(), 6, 3, 6);
         let stale_generation = origin.generation().await;
         origin.reset().await;
         let current_generation = origin.generation().await;
@@ -1459,7 +1616,7 @@ mod tests {
         let dir = temp.path().join("chan");
         tokio::fs::create_dir_all(&dir).await.unwrap();
         tokio::fs::write(dir.join("seg-000000.ts"), b"x").await.unwrap();
-        let origin = Arc::new(HlsOrigin::new(dir, 6, 3));
+        let origin = Arc::new(HlsOrigin::new(dir, 6, 3, 6));
         assert!(origin.register(SegmentRecord::new(0, 4000, false)).await);
         let settings = TvTsSettings {
             ffmpeg_path: PathBuf::from("/nonexistent/ffmpeg-missing-xyz"),
@@ -1469,7 +1626,7 @@ mod tests {
         let pipeline = TvTsPipeline::new(settings, "input::Prime", Arc::clone(&origin));
         let before = pipeline.fanout();
         assert_eq!(before.write(Bytes::from_static(b"a"), None), 0);
-        let error = pipeline.start("x", 0).await.err().unwrap();
+        let error = pipeline.start("x", 0, None).await.err().unwrap();
         assert!(error.0.contains("failed to start ffmpeg"), "{error}");
         let after = pipeline.fanout();
         assert_eq!(after.write(Bytes::from_static(b"b"), None), 1, "a failed start must not publish a fresh fanout");

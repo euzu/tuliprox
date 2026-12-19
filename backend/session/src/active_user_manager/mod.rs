@@ -350,4 +350,7 @@ use self::{
         uses_session_reentry_guard, UserSessionParams,
     },
 };
-pub use self::{observability::SharedStreamProviderProjection, session_lifecycle::next_session_incarnation};
+pub use self::{
+    observability::SharedStreamProviderProjection,
+    session_lifecycle::{next_session_incarnation, PlaceholderCleanupGuard},
+};

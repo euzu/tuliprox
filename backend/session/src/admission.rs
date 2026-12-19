@@ -12,7 +12,7 @@
 //! and connection managers next door.
 
 use crate::{
-    active_user_manager::{ActiveUserManager, UserSession},
+    active_user_manager::{ActiveUserManager, PlaceholderCleanupGuard, UserSession},
     admission_strategy::GraceResolutionContext,
     connection_manager::ConnectionManager,
 };
@@ -569,6 +569,36 @@ pub async fn resolve_admission_with_strategies_with_playback_id(
     resolve_admission_with_strategies_with_placeholder(adm, request, playback_id, None).await.0
 }
 
+/// Whether a session already stood under the token before a
+/// placeholder creation: only a placeholder this call created
+/// may be ended by its cleanup guard, never a session that
+/// already belonged to its owner.
+async fn placeholder_existed(adm: &AdmissionCtx, username: &str, session_token: Option<&str>) -> bool {
+    match session_token {
+        Some(token) => adm.active_users.get_user_session(username, token).await.is_some(),
+        None => false,
+    }
+}
+
+/// Guards a placeholder until ownership passes on with
+/// [`PlaceholderCleanupGuard::disarm`].
+fn placeholder_cleanup_guard(
+    adm: &AdmissionCtx,
+    username: &str,
+    session_token: Option<&str>,
+    placeholder_info: Option<(u64, crate::SessionIdentity)>,
+    existed: bool,
+) -> PlaceholderCleanupGuard {
+    let mut guard =
+        PlaceholderCleanupGuard::new(Arc::clone(&adm.active_users), username, session_token.unwrap_or_default());
+    if !existed {
+        if let Some((_, identity)) = placeholder_info {
+            guard.arm(identity);
+        }
+    }
+    guard
+}
+
 pub async fn resolve_admission_with_strategies_with_placeholder(
     adm: &AdmissionCtx,
     request: AdmissionRequest<'_>,
@@ -589,6 +619,7 @@ pub async fn resolve_admission_with_strategies_with_placeholder(
     }
 
     let _admission_guard = adm.active_users.acquire_user_admission(username).await;
+    let existed = placeholder_existed(adm, username, request.session_token).await;
 
     let (admission, placeholder_info) = if let Some(playback_id) = playback_id {
         if !pending_provider_release_ready(adm, username).await {
@@ -640,15 +671,20 @@ pub async fn resolve_admission_with_strategies_with_placeholder(
         // free.
         (get_admission_for_request(adm, &request).await, None)
     };
+    // The strategy walk below suspends before the placeholder info
+    // reaches the caller, so guard it until ownership passes on.
+    let mut cleanup_guard = placeholder_cleanup_guard(adm, username, request.session_token, placeholder_info, existed);
 
     if admission.permission() != UserConnectionPermission::Exhausted {
         debug!("Admission became available while waiting on the admission gate for user {username}");
+        cleanup_guard.disarm();
         return (AdmissionStrategyResolution { admission, grace_mode: None, grace_context: None }, placeholder_info);
     }
 
     let strategies = get_effective_admission_strategies(adm);
     if strategies.is_empty() {
         debug!("No admission strategies configured, denying request for user {username}");
+        cleanup_guard.disarm();
         return (
             AdmissionStrategyResolution {
                 admission: crate::ConnectionAdmission::exhausted(
@@ -680,6 +716,7 @@ pub async fn resolve_admission_with_strategies_with_placeholder(
                 }
             }
         };
+    cleanup_guard.disarm();
     (resolution, placeholder_info)
 }
 

@@ -829,6 +829,7 @@ fn get_unknown_fields(scope: OverrideScopeDto, provenance: Option<&OverrideProve
         "audio_track",
         "time_shift",
         "rec",
+        "catchup",
         "tmdb",
         "plot",
         "genre",
@@ -836,6 +837,7 @@ fn get_unknown_fields(scope: OverrideScopeDto, provenance: Option<&OverrideProve
         "director",
         "release_date",
         "rating",
+        "hidden",
     ];
 
     for (k, v) in fields {

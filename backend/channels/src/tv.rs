@@ -621,35 +621,43 @@ fn push_item(
     *cursor = cursor.saturating_add(duration_ms);
 }
 
-/// Pads `[cursor, target)` with filler items that fit whole, then
-/// one slate segment for whatever remains.
+/// Pads `[cursor, target)` with filler items that fit the real
+/// gap whole, then one slate segment for whatever remains. Fit
+/// is judged against the real gap end, not the horizon: a filler
+/// that starts before the horizon and ends before the gap end
+/// may cross the horizon, so a later extension does not lose
+/// the slot to slate. No new item starts at or past the horizon;
+/// slate fills only up to it.
+#[allow(clippy::too_many_arguments)]
 fn pad_gap<T: Borrow<TvCandidate>>(
     cursor: &mut u64,
     target_ms: u64,
+    horizon_end_ms: u64,
     schedule_index: usize,
     filler_collection: &[T],
     filler_pool: &[PlayoutCandidate],
     filler_enumerator: &mut AnyEnumerator,
     items: &mut Vec<TvPlayoutItem>,
 ) {
-    while *cursor < target_ms {
+    while *cursor < target_ms && *cursor < horizon_end_ms {
         let remaining = target_ms - *cursor;
+        let slate_ms = remaining.min(horizon_end_ms - *cursor);
         let fits = peek_next(filler_enumerator, filler_pool)
             .is_some_and(|index| filler_collection[index].borrow().duration_ms() <= remaining);
         if fits {
             let Some(index) = draw_next(filler_enumerator, filler_pool) else {
-                push_item(items, SLATE_CANDIDATE_ID, TvItemKind::Slate, Some(schedule_index), cursor, remaining);
+                push_item(items, SLATE_CANDIDATE_ID, TvItemKind::Slate, Some(schedule_index), cursor, slate_ms);
                 break;
             };
             let entry = filler_collection[index].borrow();
             let duration_ms = entry.duration_ms();
             if duration_ms > remaining {
-                push_item(items, SLATE_CANDIDATE_ID, TvItemKind::Slate, Some(schedule_index), cursor, remaining);
+                push_item(items, SLATE_CANDIDATE_ID, TvItemKind::Slate, Some(schedule_index), cursor, slate_ms);
                 break;
             }
             push_item(items, &entry.candidate.id, TvItemKind::Filler, Some(schedule_index), cursor, duration_ms);
         } else {
-            push_item(items, SLATE_CANDIDATE_ID, TvItemKind::Slate, Some(schedule_index), cursor, remaining);
+            push_item(items, SLATE_CANDIDATE_ID, TvItemKind::Slate, Some(schedule_index), cursor, slate_ms);
             break;
         }
     }
@@ -786,11 +794,15 @@ fn build_range<C: TvCandidateSlice>(
                             }
                         }
                         if cursor < block_end_utc_ms {
-                            let target = block_end_utc_ms.min(horizon_end_ms);
-                            if target > cursor {
+                            // Pad only when the block items are done
+                            // (cursor still inside the horizon); a
+                            // horizon cut mid-block resumes the items
+                            // themselves on the next extension.
+                            if cursor < horizon_end_ms {
                                 pad_gap(
                                     &mut cursor,
-                                    target,
+                                    block_end_utc_ms,
+                                    horizon_end_ms,
                                     (ci + 1) % specs.len(),
                                     filler_collection,
                                     &filler_pool,
@@ -825,9 +837,18 @@ fn build_range<C: TvCandidateSlice>(
             let next_index = (index + 1) % specs.len();
             if let TvStart::Fixed { hour, minute } = spec.start {
                 if !(first_block && resume_flood) {
-                    let target = next_fixed_occurrence(tz, cursor, hour, minute).min(horizon_end_ms);
+                    let target = next_fixed_occurrence(tz, cursor, hour, minute);
                     if target > cursor {
-                        pad_gap(&mut cursor, target, index, filler_collection, &filler_pool, filler_enumerator, items);
+                        pad_gap(
+                            &mut cursor,
+                            target,
+                            horizon_end_ms,
+                            index,
+                            filler_collection,
+                            &filler_pool,
+                            filler_enumerator,
+                            items,
+                        );
                     }
                 }
             }
@@ -866,25 +887,23 @@ fn build_range<C: TvCandidateSlice>(
                                 break;
                             }
                         }
-                        if cursor < block_end {
-                            let target = block_end.min(horizon_end_ms);
-                            if target > cursor {
-                                // Trailing padding belongs after this
-                                // block: stamp it with the next block so
-                                // a resume inside the padding continues
-                                // there instead of re-entering this one.
-                                pad_gap(
-                                    &mut cursor,
-                                    target,
-                                    next_index,
-                                    filler_collection,
-                                    &filler_pool,
-                                    filler_enumerator,
-                                    items,
-                                );
-                            } else {
-                                cursor = block_end.min(horizon_end_ms);
-                            }
+                        if cursor < block_end && cursor < horizon_end_ms {
+                            // Trailing padding belongs after this
+                            // block: stamp it with the next block so
+                            // a resume inside the padding continues
+                            // there instead of re-entering this one.
+                            // A horizon cut mid-block skips the pad;
+                            // the continuation resumes the items.
+                            pad_gap(
+                                &mut cursor,
+                                block_end,
+                                horizon_end_ms,
+                                next_index,
+                                filler_collection,
+                                &filler_pool,
+                                filler_enumerator,
+                                items,
+                            );
                         }
                         if cursor < block_end {
                             pending = Some(TvContinuation::Duration { index, block_end_utc_ms: block_end });
@@ -1253,6 +1272,80 @@ mod tests {
             .collect();
         assert_eq!(local_starts, vec!["18:00", "18:30", "19:15", "19:45", "20:15"]);
         assert_eq!(playout.items()[4].start_utc_ms, ms(2025, 1, 15, 19, 15));
+    }
+
+    #[test]
+    fn fixed_gap_filler_that_fits_the_real_gap_crosses_the_horizon() {
+        // The gap runs 10:00 to the 12:00 fixed start. A 90-minute
+        // filler fits that gap, so a build whose horizon ends at
+        // 11:00 still airs it instead of slate.
+        let collections = vec![vec![cand("m", 60)]];
+        let filler = vec![cand("f", 90)];
+        let specs = [TvScheduleSpec::fixed(TvMode::One, 12, 0)];
+        let mut enumerators = [AnyEnumerator::chronological()];
+        let mut filler_enumerator = AnyEnumerator::chronological();
+        let playout = build(
+            &specs,
+            &collections,
+            &filler,
+            &mut enumerators,
+            &mut filler_enumerator,
+            chrono_tz::UTC,
+            ms(2025, 1, 15, 10, 0),
+            60,
+        );
+        assert_eq!(ids(&playout), vec!["f"]);
+        assert_eq!(kinds(&playout), vec![TvItemKind::Filler]);
+        assert_eq!(playout.items()[0].end_utc_ms(), ms(2025, 1, 15, 11, 30));
+        assert_eq!(playout.horizon_end_ms(), Some(ms(2025, 1, 15, 11, 30)));
+    }
+
+    #[test]
+    fn fixed_gap_filler_crossing_the_real_gap_end_stays_slate_to_the_horizon() {
+        let collections = vec![vec![cand("m", 60)]];
+        let filler = vec![cand("f", 150)];
+        let specs = [TvScheduleSpec::fixed(TvMode::One, 12, 0)];
+        let mut enumerators = [AnyEnumerator::chronological()];
+        let mut filler_enumerator = AnyEnumerator::chronological();
+        let playout = build(
+            &specs,
+            &collections,
+            &filler,
+            &mut enumerators,
+            &mut filler_enumerator,
+            chrono_tz::UTC,
+            ms(2025, 1, 15, 10, 0),
+            60,
+        );
+        assert_eq!(ids(&playout), vec![SLATE_CANDIDATE_ID]);
+        assert_eq!(kinds(&playout), vec![TvItemKind::Slate]);
+        assert_eq!(playout.items()[0].end_utc_ms(), ms(2025, 1, 15, 11, 0));
+    }
+
+    #[test]
+    fn duration_trailing_filler_that_fits_the_block_crosses_the_horizon() {
+        // Block 10:00 to 12:00: a plays, b does not fit, so the
+        // trailing gap is 10:10 to 12:00. The 90-minute filler
+        // fits it and crosses the 11:00 horizon.
+        let collections = vec![vec![cand("a", 10), cand("b", 115)]];
+        let filler = vec![cand("f", 90)];
+        let specs = [TvScheduleSpec::dynamic(TvMode::Duration(120))];
+        let mut enumerators = [AnyEnumerator::chronological()];
+        let mut filler_enumerator = AnyEnumerator::chronological();
+        let playout = build(
+            &specs,
+            &collections,
+            &filler,
+            &mut enumerators,
+            &mut filler_enumerator,
+            chrono_tz::UTC,
+            ms(2025, 1, 15, 10, 0),
+            60,
+        );
+        assert_eq!(ids(&playout), vec!["a", "f"]);
+        assert_eq!(kinds(&playout), vec![TvItemKind::Scheduled, TvItemKind::Filler]);
+        assert_eq!(playout.items()[1].end_utc_ms(), ms(2025, 1, 15, 11, 40));
+        assert!(matches!(playout.data().continuation, Some(TvContinuation::Duration { .. })));
     }
 
     #[test]
