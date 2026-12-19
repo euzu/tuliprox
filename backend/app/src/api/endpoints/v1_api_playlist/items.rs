@@ -953,8 +953,9 @@ fn hidden_parents(
     (parents, aliases, inputs_by_parent)
 }
 
-/// Length and modification time of the stored input database `input` serves for `cluster`.
-async fn hidden_input_db_stamp(app_state: &AppState, input: &ConfigInput, cluster: XtreamCluster) -> (u64, u128) {
+/// Length and modification time of the stored input database `input` serves for `cluster`,
+/// plus the resolved catalog identity for Stalker inputs (0 otherwise).
+async fn hidden_input_db_stamp(app_state: &AppState, input: &ConfigInput, cluster: XtreamCluster) -> (u64, u128, u64) {
     let app_config = &app_state.app_config;
     let storage_dir = app_config.config.load().storage_dir.clone();
     let storage_path = get_input_storage_path(&input.name, &storage_dir).await.ok();
@@ -976,8 +977,17 @@ async fn hidden_input_db_stamp(app_state: &AppState, input: &ConfigInput, cluste
         }
         _ => None,
     };
+    // The same resolved identity the opener uses, so a portal or
+    // device change misses the cache even when the manifest stamp
+    // does not move.
+    let catalog_identity = if input.input_type.is_stalker() {
+        let portal_url = input.resolve_url(&input.url).map_or_else(|_| input.url.clone(), std::borrow::Cow::into_owned);
+        input.stalker.as_ref().map_or(0, |stalker| stalker.identity_fingerprint(&portal_url))
+    } else {
+        0
+    };
     let Some(path) = path else {
-        return (0, 0);
+        return (0, 0, catalog_identity);
     };
     match tokio::fs::metadata(&path).await {
         Ok(meta) => {
@@ -986,9 +996,9 @@ async fn hidden_input_db_stamp(app_state: &AppState, input: &ConfigInput, cluste
                 .ok()
                 .and_then(|modified| modified.duration_since(UNIX_EPOCH).ok())
                 .map_or(0, |duration| duration.as_nanos());
-            (meta.len(), nanos)
+            (meta.len(), nanos, catalog_identity)
         }
-        Err(_) => (0, 0),
+        Err(_) => (0, 0, catalog_identity),
     }
 }
 
@@ -1016,11 +1026,17 @@ async fn hidden_fingerprint(
             Ok(revision) => revision.to_string(),
             Err(_) => String::new(),
         };
-        let (db_len, db_mtime_nanos) = match inputs_by_parent.get(parent) {
+        let (db_len, db_mtime_nanos, catalog_identity) = match inputs_by_parent.get(parent) {
             Some(input) => hidden_input_db_stamp(app_state, input, cluster).await,
-            None => (0, 0),
+            None => (0, 0, 0),
         };
-        inputs.push(HiddenInputFingerprint { parent: parent.clone(), override_revision, db_len, db_mtime_nanos });
+        inputs.push(HiddenInputFingerprint {
+            parent: parent.clone(),
+            override_revision,
+            db_len,
+            db_mtime_nanos,
+            catalog_identity,
+        });
     }
     HiddenOverlayFingerprint { target_revision, inputs, aliases: aliases.parent_pairs() }
 }
@@ -1320,7 +1336,10 @@ async fn stalker_hidden_stream(
         XtreamCluster::Video => manifest.vod.as_ref().map(|files| files.data.clone()),
         XtreamCluster::Series => manifest.series.as_ref().map(|files| files.roots.clone()),
     }?;
-    let items = tuliprox_repository::load_stalker_items_at(app_config, &file).await.ok()?;
+    // A manifest-referenced file that cannot be read leaves the
+    // scan incomplete (no stream), so the empty result is never
+    // cached as a complete catalog.
+    let items = tuliprox_repository::load_stalker_items_at_existing(app_config, &file).await.ok()?;
     let input_name = Arc::clone(&input.name);
     Some(HiddenHeaderStream::new(
         <_ as futures::StreamExt>::boxed(futures::stream::iter(
@@ -1401,11 +1420,39 @@ pub(in crate::api::endpoints) async fn hidden_overlay_rows_for_explorer(
 /// parents and fingerprint are recomputed after the gate wait, so an edit that lands
 /// during the wait is resolved under its own fingerprint instead of the pre-edit one.
 #[cfg(test)]
-static PRE_GATE_ARMED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-#[cfg(test)]
 static PRE_GATE_REACHED: tokio::sync::Notify = tokio::sync::Notify::const_new();
+/// The armed pre-gate checkpoint, scoped to one target name: only a
+/// resolve for that target waits, so unrelated cold lookups in other
+/// tests never block on this test's release.
 #[cfg(test)]
-static PRE_GATE_RELEASE: tokio::sync::Notify = tokio::sync::Notify::const_new();
+static PRE_GATE: std::sync::Mutex<Option<(String, Arc<tokio::sync::Notify>)>> = std::sync::Mutex::new(None);
+
+/// Holds one armed pre-gate checkpoint. Dropping it (including on
+/// test panic unwind) disarms and releases any waiter, so no request
+/// can stay parked on a checkpoint its test already left.
+#[cfg(test)]
+pub(super) struct PreGateCheckpoint {
+    target_name: String,
+}
+
+#[cfg(test)]
+impl Drop for PreGateCheckpoint {
+    fn drop(&mut self) {
+        let mut gate = PRE_GATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if gate.as_ref().is_some_and(|(name, _)| name == &self.target_name) {
+            if let Some((_, release)) = gate.take() {
+                release.notify_waiters();
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+fn arm_pre_gate(target_name: &str) -> PreGateCheckpoint {
+    let mut gate = PRE_GATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    *gate = Some((target_name.to_string(), Arc::new(tokio::sync::Notify::new())));
+    PreGateCheckpoint { target_name: target_name.to_string() }
+}
 
 async fn hidden_overlay_rows_with_opener<O, Fut>(
     app_state: &Arc<AppState>,
@@ -1427,9 +1474,15 @@ where
         // before gate acquisition, so a test can edit overrides in
         // exactly the window the post-gate recheck must cover.
         #[cfg(test)]
-        if PRE_GATE_ARMED.load(std::sync::atomic::Ordering::SeqCst) {
-            PRE_GATE_REACHED.notify_one();
-            PRE_GATE_RELEASE.notified().await;
+        {
+            let release = {
+                let gate = PRE_GATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                gate.as_ref().filter(|(name, _)| name == &target.name).map(|(_, release)| Arc::clone(release))
+            };
+            if let Some(release) = release {
+                PRE_GATE_REACHED.notify_one();
+                release.notified().await;
+            }
         }
         let registration = app_state.hidden_overlay_gate(&key);
         let guard = registration.gate().lock().await;

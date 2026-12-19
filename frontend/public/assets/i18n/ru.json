@@ -3704,7 +3704,8 @@
     "SCROBBLING_DISCONNECT_FAILED": "Не удалось отключить Last.fm.",
     "SCROBBLING_DISCONNECTED": "Last.fm отключён.",
     "SUBSONIC_PASSWORD_GENERATE_FAILED": "Не удалось сгенерировать пароль для музыки. Безопасный генератор случайных чисел браузера недоступен; введите пароль вручную.",
-    "TV_CHANNEL_RESTARTED": "Запрошен перезапуск ТВ-канала"
+    "TV_CHANNEL_RESTARTED": "Запрошен перезапуск ТВ-канала",
+    "RADIO_STATION_REQUIRED": "Добавьте хотя бы одну радиостанцию перед применением."
   },
   "SETUP": {
     "DESC": {

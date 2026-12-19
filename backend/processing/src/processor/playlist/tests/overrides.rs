@@ -2089,3 +2089,192 @@ async fn hiding_last_output_filtered_item_publishes_empty_filtered_output() {
     assert!(!emptied.contains("AlphaName"), "hiding the last admitted item must empty the export: {emptied}");
     assert!(!emptied.contains("BetaName"), "filtered sibling must stay out of the export: {emptied}");
 }
+
+async fn xtream_live_count(ctx: &PlaylistProcessingContext<shared::model::NoopSink>, target: &ConfigTarget) -> usize {
+    use futures::StreamExt as _;
+
+    let mut records = tuliprox_repository::iter_raw_xtream_target_playlist(&ctx.config, target, XtreamCluster::Live)
+        .await
+        .expect("xtream live db");
+    let mut count = 0usize;
+    while records.next().await.is_some() {
+        count += 1;
+    }
+    count
+}
+
+fn group_rename(from: &str, to: &str) -> ConfigRename {
+    ConfigRename::from(&ConfigRenameDto {
+        field: ItemField::Group,
+        pattern: format!("^{from}$"),
+        new_name: to.to_string(),
+        t_pattern: None,
+    })
+}
+
+fn hidden_test_context(
+    storage_dir: &Path,
+    config_dir: &Path,
+) -> (PlaylistProcessingContext<shared::model::NoopSink>, Arc<ConfigInput>) {
+    let app_config = test_app_config(storage_dir, config_dir);
+    let ctx = test_processing_context(app_config, None);
+    let input = Arc::new(ConfigInput { name: "prov".intern(), ..ConfigInput::default() });
+    ctx.config.sources.store(Arc::new(tuliprox_core::model::SourcesConfig {
+        inputs: vec![Arc::clone(&input)],
+        ..Default::default()
+    }));
+    (ctx, input)
+}
+
+#[tokio::test]
+async fn hiding_renamed_last_output_item_publishes_empty_filtered_output() {
+    let temp = tempdir().expect("tempdir");
+    let storage_dir = temp.path().join("storage");
+    let config_dir = temp.path().join("config");
+    let override_dir = config_dir.join("overrides");
+    tokio::fs::create_dir_all(&storage_dir).await.unwrap();
+    tokio::fs::create_dir_all(&override_dir).await.unwrap();
+    let (ctx, input) = hidden_test_context(&storage_dir, &config_dir);
+
+    let mut target = ConfigTarget::from(&ConfigTargetDto {
+        name: "renamed-filtered-target".to_string(),
+        ..ConfigTargetDto::default()
+    });
+    target.rename = Some(vec![group_rename("RawGroup", "OnlyMine")]);
+    target.processing_order = shared::model::ProcessingOrder::Rfm;
+    target.execution_plan.transform_stages = vec![TransformStage::Rename, TransformStage::Filter, TransformStage::Map];
+    target.output = vec![tuliprox_core::model::TargetOutput::M3u(tuliprox_core::model::M3uTargetOutput {
+        filename: Some("output.m3u".into()),
+        include_type_in_url: false,
+        mask_redirect_url: false,
+        filter: Some(get_filter(r#"group = "OnlyMine""#, None).expect("output filter")),
+    })];
+
+    let make_items = || {
+        vec![
+            make_live_item("a1", "prov", "AlphaName", "RawGroup"),
+            make_live_item("b1", "prov", "BetaName", "OtherGroup"),
+        ]
+    };
+    prepare_and_finalize_items(&ctx, &input, &target, make_items()).await;
+    let m3u_path = storage_dir.join("output.m3u");
+    let published = std::fs::read_to_string(&m3u_path).expect("published m3u");
+    assert!(published.contains("AlphaName"), "seed rename must admit the item to the output: {published}");
+
+    write_input_hide(&override_dir, "prov", "a1").await;
+    prepare_and_finalize_items(&ctx, &input, &target, make_items()).await;
+    let emptied = std::fs::read_to_string(&m3u_path).expect("emptied m3u");
+    assert!(!emptied.contains("AlphaName"), "hide of the renamed item must empty the filtered export: {emptied}");
+}
+
+#[tokio::test]
+async fn hiding_item_renamed_out_of_filter_does_not_authorize_empty_publish() {
+    let temp = tempdir().expect("tempdir");
+    let storage_dir = temp.path().join("storage");
+    let config_dir = temp.path().join("config");
+    let override_dir = config_dir.join("overrides");
+    tokio::fs::create_dir_all(&storage_dir).await.unwrap();
+    tokio::fs::create_dir_all(&override_dir).await.unwrap();
+    let (ctx, input) = hidden_test_context(&storage_dir, &config_dir);
+
+    let mut target =
+        ConfigTarget::from(&ConfigTargetDto { name: "rename-out-target".to_string(), ..ConfigTargetDto::default() });
+    target.rename = Some(vec![group_rename("DropGroup", "RejectedGroup")]);
+    target.processing_order = shared::model::ProcessingOrder::Rfm;
+    target.execution_plan.transform_stages = vec![TransformStage::Rename, TransformStage::Filter, TransformStage::Map];
+    target.filter = get_filter(r#"group = "DropGroup" or group = "KeepGroup""#, None).expect("filter").into();
+    target.output = vec![tuliprox_core::model::TargetOutput::M3u(tuliprox_core::model::M3uTargetOutput::from(
+        &shared::model::M3uTargetOutputDto { filename: Some("output.m3u".into()), ..Default::default() },
+    ))];
+
+    prepare_and_finalize_items(&ctx, &input, &target, vec![make_live_item("seed1", "prov", "SeedName", "KeepGroup")])
+        .await;
+    let m3u_path = storage_dir.join("output.m3u");
+    assert!(std::fs::read_to_string(&m3u_path).expect("seeded").contains("SeedName"));
+
+    write_input_hide(&override_dir, "prov", "drop1").await;
+    let prepared = prepare_and_finalize_items(
+        &ctx,
+        &input,
+        &target,
+        vec![
+            make_live_item("drop1", "prov", "DropHidden", "DropGroup"),
+            make_live_item("drop2", "prov", "DropOther", "RejectedGroup"),
+        ],
+    )
+    .await;
+    assert!(!prepared.intentional_empty, "item renamed out of the filter must not authorize an empty publish");
+    assert_eq!(prepared.hidden_empty_clusters, ClusterFlags::empty());
+    let retained = std::fs::read_to_string(&m3u_path).expect("retained m3u");
+    assert!(retained.contains("SeedName"), "published playlist must be retained: {retained}");
+}
+
+#[tokio::test]
+async fn hiding_last_persist_filter_admitted_item_publishes_empty() {
+    let temp = tempdir().expect("tempdir");
+    let storage_dir = temp.path().join("storage");
+    let config_dir = temp.path().join("config");
+    let override_dir = config_dir.join("overrides");
+    tokio::fs::create_dir_all(&storage_dir).await.unwrap();
+    tokio::fs::create_dir_all(&override_dir).await.unwrap();
+    let (ctx, input) = hidden_test_context(&storage_dir, &config_dir);
+
+    let mut target = ConfigTarget::from(&ConfigTargetDto {
+        name: "persist-filter-target".to_string(),
+        ..ConfigTargetDto::default()
+    });
+    target.filter.persist = Some(get_filter(r#"group = "KeepGroup""#, None).expect("persist filter"));
+    target.output = vec![tuliprox_core::model::TargetOutput::M3u(tuliprox_core::model::M3uTargetOutput::from(
+        &shared::model::M3uTargetOutputDto { filename: Some("output.m3u".into()), ..Default::default() },
+    ))];
+
+    let make_items = || {
+        vec![
+            make_live_item("a1", "prov", "AlphaName", "KeepGroup"),
+            make_live_item("b1", "prov", "BetaName", "OtherGroup"),
+        ]
+    };
+    prepare_and_finalize_items(&ctx, &input, &target, make_items()).await;
+    let m3u_path = storage_dir.join("output.m3u");
+    let published = std::fs::read_to_string(&m3u_path).expect("seeded m3u");
+    assert!(published.contains("AlphaName"), "seed must contain the persist-admitted item: {published}");
+
+    write_input_hide(&override_dir, "prov", "a1").await;
+    prepare_and_finalize_items(&ctx, &input, &target, make_items()).await;
+    let emptied = std::fs::read_to_string(&m3u_path).expect("emptied m3u");
+    assert!(!emptied.contains("AlphaName"), "hide of last persist-admitted item must empty the export: {emptied}");
+}
+
+#[tokio::test]
+async fn hiding_last_xtream_output_filtered_live_item_clears_live_cluster() {
+    let temp = tempdir().expect("tempdir");
+    let storage_dir = temp.path().join("storage");
+    let config_dir = temp.path().join("config");
+    let override_dir = config_dir.join("overrides");
+    tokio::fs::create_dir_all(&storage_dir).await.unwrap();
+    tokio::fs::create_dir_all(&override_dir).await.unwrap();
+    let (ctx, input) = hidden_test_context(&storage_dir, &config_dir);
+
+    let mut xtream_output =
+        tuliprox_core::model::XtreamTargetOutput::from(&shared::model::XtreamTargetOutputDto::default());
+    xtream_output.filter = Some(get_filter(r#"group = "OnlyMine""#, None).expect("output filter"));
+    let mut target = ConfigTarget::from(&ConfigTargetDto {
+        name: "xtream-filtered-target".to_string(),
+        ..ConfigTargetDto::default()
+    });
+    target.output = vec![tuliprox_core::model::TargetOutput::Xtream(xtream_output)];
+
+    let make_items = || {
+        vec![
+            make_live_item("a1", "prov", "AlphaName", "OnlyMine"),
+            make_live_item("b1", "prov", "BetaName", "OtherGroup"),
+        ]
+    };
+    prepare_and_finalize_items(&ctx, &input, &target, make_items()).await;
+
+    assert_eq!(xtream_live_count(&ctx, &target).await, 1, "seed must publish exactly the admitted live item");
+
+    write_input_hide(&override_dir, "prov", "a1").await;
+    prepare_and_finalize_items(&ctx, &input, &target, make_items()).await;
+    assert_eq!(xtream_live_count(&ctx, &target).await, 0, "hide must clear the Xtream live cluster of this output");
+}

@@ -180,6 +180,16 @@ trait StationRuntime: Send + Sync {
     }
     fn subscriber_count(&self) -> std::pin::Pin<Box<dyn std::future::Future<Output = usize> + Send + '_>>;
     fn seed_subscribers(&self, count: usize) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>>;
+    /// Seeds the paused position on a fresh runtime. The default
+    /// ignores it (test fakes); production forwards it.
+    fn seed_paused_position<'a>(
+        &'a self,
+        _candidate_id: &'a str,
+        _offset_ms: u64,
+        _start_utc_ms: Option<u64>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
+        Box::pin(std::future::ready(()))
+    }
     fn start_boundary<'a>(
         &'a self,
         candidate_id: &'a str,
@@ -335,6 +345,15 @@ where
 
     fn paused_position(&self) -> StationPositionFuture<'_> { Box::pin(self.supervisor.paused_position()) }
 
+    fn seed_paused_position<'a>(
+        &'a self,
+        candidate_id: &'a str,
+        offset_ms: u64,
+        start_utc_ms: Option<u64>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
+        Box::pin(async move { self.supervisor.seed_paused_position(candidate_id, offset_ms, start_utc_ms).await })
+    }
+
     fn session_id(&self) -> StationSessionIdFuture<'_> { Box::pin(self.supervisor.handle_session_id()) }
 
     fn fanout(&self) -> RingFanout<Vec<u8>> { self.pipeline.fanout() }
@@ -367,6 +386,37 @@ pub struct ListenerGuard {
     station: std::sync::Weak<RadioStation>,
     runtime: Arc<dyn StationRuntime>,
     handle: tokio::runtime::Handle,
+}
+
+/// Cancellation-safe subscription reservation, recorded under the
+/// station lock before `subscribe_at` runs, so a handoff sees the
+/// joining listener in the predecessor chain before it can transfer
+/// the subscriber count to the fresh runtime. Dropping uncommitted
+/// rolls back only the joined count: `subscribe_at` increments the
+/// supervisor count only on the path that returns `Ok`, with no
+/// await after the increment, so a failed or cancelled subscribe
+/// never counted a subscriber to release.
+struct SubscriptionReservation {
+    station: std::sync::Weak<RadioStation>,
+    runtime: Arc<dyn StationRuntime>,
+    handle: tokio::runtime::Handle,
+    committed: bool,
+}
+
+impl Drop for SubscriptionReservation {
+    fn drop(&mut self) {
+        if self.committed {
+            return;
+        }
+        let station = self.station.clone();
+        let runtime = Arc::clone(&self.runtime);
+        self.handle.spawn(async move {
+            if let Some(station) = station.upgrade() {
+                let mut inner = station.inner.lock().await;
+                inner.note_listener_left(&runtime);
+            }
+        });
+    }
 }
 
 impl Drop for ListenerGuard {
@@ -1400,6 +1450,7 @@ impl RadioStation {
                     if filtered.is_empty() && !join_running_pending {
                         return Err(RadioListenError::EmptyCollection);
                     }
+                    let mut paused_cursor: Option<(String, u64, Option<u64>)> = None;
                     let (candidate_id, offset_ms, start_utc_ms) = if join_running_pending {
                         let current = inner.playout.as_ref().and_then(|playout| {
                             let guard = playout.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -1414,10 +1465,11 @@ impl RadioStation {
                             }
                         }
                     } else {
-                        let paused_start = match inner.runtime.as_ref() {
-                            Some(runtime) => runtime.paused_position().await.and_then(|(_, _, start)| start),
+                        paused_cursor = match inner.runtime.as_ref() {
+                            Some(runtime) => runtime.paused_position().await,
                             None => None,
                         };
+                        let paused_start = paused_cursor.as_ref().and_then(|(_, _, start)| *start);
                         let (current, _rebuilt) =
                             self.ensure_playout(&mut inner, storage_dir, &filtered, true, paused_start).await;
                         let Some(current) = current else {
@@ -1434,6 +1486,27 @@ impl RadioStation {
                     };
                     if inner.runtime.is_none() || (inner.pending_rebuild && !running) {
                         let fresh = Self::build_runtime_for(&inner, limiter.clone(), None, &Arc::downgrade(self));
+                        // Carry the paused cursor into the replacement
+                        // when the idle policy and the refreshed
+                        // schedule still contain that occurrence, so
+                        // the next subscribe resumes it instead of
+                        // joining the wall-clock position. An edit
+                        // that invalidates the cursor falls back to
+                        // the new schedule.
+                        if inner.station.idle == RadioIdle::PauseOnIdle {
+                            if let Some((paused_id, paused_offset, Some(paused_start))) = &paused_cursor {
+                                let still_valid = filtered.iter().any(|track| &track.candidate_id == paused_id)
+                                    && inner.playout.as_ref().is_some_and(|playout| {
+                                        let guard = playout.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                                        guard.item_at(*paused_start).is_some_and(|(item, _)| {
+                                            &item.candidate_id == paused_id && item.start_utc_ms == *paused_start
+                                        })
+                                    });
+                                if still_valid {
+                                    fresh.seed_paused_position(paused_id, *paused_offset, Some(*paused_start)).await;
+                                }
+                            }
+                        }
                         // A fresh rebuild seeds nobody: subscriptions
                         // of the replaced runtime keep releasing on
                         // that runtime alone.
@@ -1491,11 +1564,22 @@ impl RadioStation {
                 self.release_published_maps_on_failure(&runtime, publish_generation, expected_generation).await;
                 return Err(RadioListenError::Saturated);
             }
+            // Reserve before subscribing: the joined identity is
+            // visible to a racing handoff before the supervisor
+            // count can transfer, and the guard rolls it back when
+            // admission fails or this listen is cancelled.
+            self.inner.lock().await.note_listener_joined(&runtime);
+            let mut reservation = SubscriptionReservation {
+                station: Arc::downgrade(self),
+                runtime: Arc::clone(&runtime),
+                handle: tokio::runtime::Handle::current(),
+                committed: false,
+            };
             match runtime.subscribe_at(&candidate_id, offset_ms, start_utc_ms).await {
                 Ok(()) => {
+                    reservation.committed = true;
                     let codec = runtime.codec();
                     let reader = runtime.fanout().subscribe_live();
-                    self.inner.lock().await.note_listener_joined(&runtime);
                     return Ok(RadioListener {
                         reader,
                         guard: ListenerGuard {
@@ -1942,7 +2026,16 @@ impl RadioStation {
                 // old runtime in place lets the next boundary
                 // refresh under the new generation.
                 let generation_current = inner.config_generation == generation;
-                if still_current && generation_current {
+                // The refresh above released the lock: a runtime
+                // that failed and restarted on the same supervisor
+                // carries a different session id by now. Its boundary
+                // is not this emitter's to hand off; delegate to the
+                // current runtime and keep the rebuild pending.
+                let emitter_current = match emitter_session {
+                    None => true,
+                    Some(emitter) => runtime.session_id().await == emitter,
+                };
+                if still_current && generation_current && emitter_current {
                     // Install the staged snapshot only now that ownership
                     // and generation check out: the fresh runtime built
                     // below picks up the staged Arcs, while the old
@@ -2815,6 +2908,33 @@ mod tests {
             inner.builder = Some(instances.builder());
         }
         (Arc::new(station), supervisor)
+    }
+
+    #[tokio::test]
+    async fn uncommitted_subscription_reservation_rolls_back_the_joined_count() {
+        let pipeline = FakePipeline::new();
+        let (station, _supervisor) = fake_station(pipeline, 192).await;
+        let runtime = station.inner.lock().await.runtime.clone().expect("installed runtime");
+        station.inner.lock().await.note_listener_joined(&runtime);
+        assert_eq!(station.inner.lock().await.joined_listener_counts.values().sum::<usize>(), 1);
+        let reservation = SubscriptionReservation {
+            station: Arc::downgrade(&station),
+            runtime: Arc::clone(&runtime),
+            handle: tokio::runtime::Handle::current(),
+            committed: false,
+        };
+        drop(reservation);
+        // The rollback runs on a spawned task; yield until it lands.
+        for _ in 0..100 {
+            if station.inner.lock().await.joined_listener_counts.is_empty() {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            station.inner.lock().await.joined_listener_counts.is_empty(),
+            "uncommitted reservation must roll back its joined count"
+        );
     }
 
     /// A station whose runtimes come from its own fake instances

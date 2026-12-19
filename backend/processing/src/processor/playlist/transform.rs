@@ -789,50 +789,65 @@ pub(crate) async fn execute_pipe<'a, P: PluginHost>(
     .await
 }
 
-/// Whether a hidden item would have contributed without the hide:
-/// it passes the bouquet prefilter and the processing filter. A
-/// filter with plugin terms stays ineligible, because the term
-/// answers are only known when the filter stage runs them over the
-/// surviving items; guessing here could authorize an empty publish
-/// the filter never approved.
-fn hidden_item_eligible(
-    target: &ConfigTarget,
-    bouquet_filter: Option<&tuliprox_core::model::TargetBouquetFilter>,
-    item: &PlaylistItem,
-) -> bool {
-    if bouquet_filter.is_some_and(|filter| !filter.allows(item.header.xtream_cluster, &item.header.group)) {
-        return false;
-    }
-    match target.filter.processing.as_ref() {
-        None => true,
-        Some(filter) => {
-            filter.plugin_calls().next().is_none() && filter.filter(&ValueProvider { pli: item, match_as_ascii: false })
-        }
-    }
-}
-
-/// The eligible hidden items of one input (source items still in
-/// `items`, plus the managed clones dropped earlier) and the
-/// clusters they came from.
-fn collect_hidden_eligible(
+/// The hidden items of one input before the pipeline: the source
+/// items still in `items` plus the managed before-filter clones
+/// dropped earlier. Managed after-filter clones stay separate;
+/// they enter past the processing filter.
+fn collect_hidden_candidates(
     items: &[PlaylistItem],
     hidden_uuids: &std::collections::HashSet<UUIDType>,
-    target: &ConfigTarget,
-    bouquet_filter: Option<&tuliprox_core::model::TargetBouquetFilter>,
     managed_hidden_before: &[PlaylistItem],
-    managed_hidden_after: &[PlaylistItem],
-) -> (Vec<PlaylistItem>, ClusterFlags) {
-    let mut eligible: Vec<PlaylistItem> = items
+) -> Vec<PlaylistItem> {
+    let mut candidates: Vec<PlaylistItem> = items
         .iter()
-        .filter(|item| {
-            resolve_item_uuid(item).is_some_and(|uuid| hidden_uuids.contains(&uuid))
-                && hidden_item_eligible(target, bouquet_filter, item)
-        })
+        .filter(|item| resolve_item_uuid(item).is_some_and(|uuid| hidden_uuids.contains(&uuid)))
         .cloned()
         .collect();
-    eligible.extend(
-        managed_hidden_before.iter().filter(|item| hidden_item_eligible(target, bouquet_filter, item)).cloned(),
-    );
+    candidates.extend(managed_hidden_before.iter().cloned());
+    candidates
+}
+
+/// The hidden items that would have contributed without the hide,
+/// in their transformed form, and their clusters. The candidates
+/// run the same pipeline (bouquet prefilter, stages in configured
+/// order, plugin filter terms and stage hooks) as the survivors,
+/// so a rename or mapping before the filter decides eligibility
+/// with the values the filter stage sees. A shadow run that aborts
+/// authorizes nothing. Managed after-filter clones keep their
+/// bouquet-only eligibility.
+struct HiddenEligibilityRun<'a, P> {
+    pipe: &'a [TransformStage],
+    plugins: &'a P,
+    locked: Option<&'a HashMap<UUIDType, Arc<ItemOverride>>>,
+    imdb: &'a ImdbRatingRuntime,
+}
+
+async fn hidden_eligible_after_pipeline<P: PluginHost>(
+    candidates: Vec<PlaylistItem>,
+    managed_hidden_after: &[PlaylistItem],
+    target: &ConfigTarget,
+    bouquet_filter: Option<&tuliprox_core::model::TargetBouquetFilter>,
+    input_name: &str,
+    run: HiddenEligibilityRun<'_, P>,
+) -> (Vec<PlaylistItem>, ClusterFlags) {
+    let mut shadow: Vec<PlaylistItem> =
+        candidates.into_iter().filter(|item| bouquet_eligible(bouquet_filter, item)).collect();
+    let mut eligible: Vec<PlaylistItem> = Vec::new();
+    if !shadow.is_empty() {
+        run.imdb.ensure_open(&shadow).await;
+        run.imdb.apply(&mut shadow);
+        let ctx = HookCtx::new(&target.name).with_input(input_name);
+        let buffer = TransformBuffer::new(shadow, run.locked);
+        match run_stages(buffer, target, run.pipe, run.plugins, &ctx, true).await {
+            Ok((groups, _)) => eligible.extend(groups.into_iter().flat_map(|group| group.channels)),
+            Err(_) => {
+                warn!(
+                    "Target '{}' input '{}': hidden-item eligibility run aborted; no item authorizes an empty publish",
+                    target.name, input_name
+                );
+            }
+        }
+    }
     eligible.extend(managed_hidden_after.iter().filter(|item| bouquet_eligible(bouquet_filter, item)).cloned());
     let mut clusters = ClusterFlags::empty();
     for item in &eligible {
@@ -968,17 +983,10 @@ pub(crate) async fn execute_pipe_with_insertions<'a, P: PluginHost>(
     ) = apply_input_overrides(&mut items, &mut managed, overrides, fpl.input.name.as_ref());
     let hidden_count = hidden_carried_items;
     let managed_empty_after_hidden = managed.is_empty();
-    // Snapshot the eligible hidden items before the retain below
-    // drops the source items; managed clones arrived above.
-    let (hidden_eligible_items, eligible_hidden_clusters) = collect_hidden_eligible(
-        &items,
-        &hidden_uuids,
-        target,
-        bouquet_filter,
-        &managed_hidden_before,
-        &managed_hidden_after,
-    );
-    let hidden_eligible_removed = hidden_eligible_items.len();
+    // Snapshot the hidden candidates before the retain below drops
+    // the source items; eligibility runs after the pipeline below,
+    // over their transformed values.
+    let hidden_candidates = collect_hidden_candidates(&items, &hidden_uuids, &managed_hidden_before);
 
     items.retain_mut(|item| {
         // Hidden overrides drop the item here, before grouping, so no output type can carry it.
@@ -1042,6 +1050,16 @@ pub(crate) async fn execute_pipe_with_insertions<'a, P: PluginHost>(
         run_stages(buffer, target, pipe, plugins, &HookCtx::new(&target.name).with_input(&fpl.input.name), true).await
     };
     let (groups, mut outcome) = result.map_err(|abort| TuliproxError::Plugin(abort.to_string()))?;
+    let (hidden_eligible_items, eligible_hidden_clusters) = hidden_eligible_after_pipeline(
+        hidden_candidates,
+        &managed_hidden_after,
+        target,
+        bouquet_filter,
+        &fpl.input.name,
+        HiddenEligibilityRun { pipe, plugins, locked: locked_owned.as_ref(), imdb },
+    )
+    .await;
+    let hidden_eligible_removed = hidden_eligible_items.len();
     let carried_items = total_items + managed_total;
     outcome.hidden_all = carried_items > 0 && hidden_carried_items == carried_items && managed_empty_after_hidden;
     outcome.hidden_removed = hidden_count;

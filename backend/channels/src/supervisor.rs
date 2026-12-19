@@ -420,8 +420,40 @@ impl<P: Pipeline + 'static> ChannelSupervisor<P> {
         if let Some(dead) = dead_handle {
             self.pipeline.stop(dead).await;
         }
-        if let Some(retry_after) = backoff {
-            return Err(SupervisorError::Backoff { retry_after });
+        if backoff.is_some() {
+            // The backoff deadline was recorded before the dead
+            // handle cleanup above. Cleanup may have outlasted it:
+            // recompute the remaining delay now, and fall through
+            // to the normal start path when none remains.
+            let (remaining, start_at) = {
+                let mut state = self.state.lock().await;
+                if state.stopped {
+                    return Err(SupervisorError::Stopped);
+                }
+                let remaining = state
+                    .next_attempt_at
+                    .and_then(|at| at.checked_duration_since(Instant::now()))
+                    .filter(|delay| !delay.is_zero());
+                let start_at = if remaining.is_some() {
+                    None
+                } else if state.handle.is_some() {
+                    state.idle_generation += 1;
+                    state.subscribers += 1;
+                    return Ok(());
+                } else {
+                    let position = match (self.config.idle_policy, &state.paused_position) {
+                        (IdlePolicy::PauseOnIdle, Some(paused)) => paused.clone(),
+                        _ => (candidate_id.to_string(), offset_ms, start_utc_ms),
+                    };
+                    Some(position)
+                };
+                (remaining, start_at)
+            };
+            if let Some(retry_after) = remaining {
+                return Err(SupervisorError::Backoff { retry_after });
+            }
+            let Some((start_id, start_offset, start_utc)) = start_at else { return Ok(()) };
+            return self.start_and_install(&start_id, start_offset, start_utc, StartInstall::Subscribe).await;
         }
         if already_running {
             return Ok(());
@@ -500,6 +532,17 @@ impl<P: Pipeline + 'static> ChannelSupervisor<P> {
 
     /// Asks for a restart at the next item boundary. Nothing restarts now.
     pub async fn request_restart(&self) { self.state.lock().await.restart_requested = true; }
+
+    /// Seeds the paused position on a freshly constructed runtime
+    /// (an idle rebuild after a config edit), so the next subscribe
+    /// resumes there instead of at the wall-clock schedule position.
+    pub async fn seed_paused_position(&self, candidate_id: &str, offset_ms: u64, start_utc_ms: Option<u64>) {
+        if self.config.idle_policy != IdlePolicy::PauseOnIdle {
+            return;
+        }
+        let mut state = self.state.lock().await;
+        state.paused_position = Some((candidate_id.to_string(), offset_ms, start_utc_ms));
+    }
 
     /// Seeds the initial subscriber count on a freshly constructed boundary
     /// runtime before exposing it to listeners.
@@ -898,6 +941,16 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn seeded_paused_position_wins_over_subscribe_position() {
+        let pipeline = FakePipeline::new();
+        let supervisor =
+            ChannelSupervisor::new(pipeline.clone(), config(IdlePolicy::PauseOnIdle, Duration::from_secs(10)));
+        supervisor.seed_paused_position("track-a", 150, Some(1_234)).await;
+        supervisor.subscribe("track-b", 9_999).await.unwrap();
+        assert_eq!(pipeline.last_start(), ("track-a".to_string(), 150));
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn on_demand_resumes_at_the_live_position() {
         let pipeline = FakePipeline::new();
         let supervisor =
@@ -1248,6 +1301,30 @@ mod tests {
         assert_eq!(supervisor.subscriber_count().await, 1, "dead session gains no subscriber");
         assert!(!supervisor.is_running().await);
         assert_eq!(pipeline.stops(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn subscribe_after_slow_dead_stop_starts_when_backoff_already_passed() {
+        // Stop of the dead handle takes 2 s; the 1 s backoff expires
+        // during cleanup, so this subscribe starts immediately
+        // instead of reporting a stale full backoff.
+        let pipeline = Arc::new(FakePipeline { stop_delay: Duration::from_secs(2), ..FakePipeline::default() });
+        let supervisor = ChannelSupervisor::new(pipeline.clone(), SupervisorConfig::default());
+        supervisor.subscribe("a", 0).await.unwrap();
+        pipeline.dead_from_check.store(3, Ordering::SeqCst);
+        let sub = tokio::spawn({
+            let sup = Arc::clone(&supervisor);
+            async move { sup.subscribe("b", 0).await }
+        });
+        run_pending().await;
+        // Only the already-installed handle reads dead; the fresh
+        // start after cleanup installs normally.
+        pipeline.dead_from_check.store(u64::MAX, Ordering::SeqCst);
+        tokio::time::advance(Duration::from_secs(2)).await;
+        let result = sub.await.unwrap();
+        assert_eq!(result, Ok(()));
+        assert!(supervisor.is_running().await);
+        assert_eq!(pipeline.starts(), 2);
     }
 
     #[tokio::test(start_paused = true)]

@@ -33,6 +33,11 @@ pub struct HiddenInputFingerprint {
     pub db_len: u64,
     /// Database modification time as nanoseconds since the Unix epoch; 0 when absent or unknown.
     pub db_mtime_nanos: u128,
+    /// Resolved catalog identity for inputs whose stored database
+    /// belongs to a portal (Stalker); 0 for every other input. A
+    /// portal or device change misses the cache even when the
+    /// manifest file stamp does not move.
+    pub catalog_identity: u64,
 }
 
 /// Everything the resolved hidden rows depend on for one target request.
@@ -173,6 +178,7 @@ mod tests {
                 override_revision: "in-1".to_string(),
                 db_len: 10,
                 db_mtime_nanos: 42,
+                catalog_identity: 0,
             }],
         }
     }

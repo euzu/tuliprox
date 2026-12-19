@@ -43,7 +43,16 @@ pub fn normalize_station(station: &RadioStationDto) -> RadioStationDto {
 /// The draft bitrate for one number input event. Empty or
 /// out-of-range text stores `0`, so submit validation rejects
 /// it instead of silently keeping the previous value on screen.
-fn bitrate_kbps_from_input(value: Option<i64>) -> u16 { value.and_then(|value| u16::try_from(value).ok()).unwrap_or(0) }
+fn bitrate_kbps_from_input(value: Option<i64>) -> Option<u16> { value.and_then(|value| u16::try_from(value).ok()) }
+
+/// The apply-time error key for a station list, if it cannot save.
+pub fn radio_stations_apply_error(stations: &[RadioStationDto]) -> Option<&'static str> {
+    if stations.is_empty() {
+        Some("MESSAGES.RADIO_STATION_REQUIRED")
+    } else {
+        None
+    }
+}
 
 /// Client mirror of the backend station rules. Returns the i18n
 /// key of the first violation, or none for a valid station.
@@ -105,6 +114,9 @@ pub(super) fn RadioInputForm(props: &RadioInputFormProps) -> Html {
     let dialog_open = use_state(|| false);
     let edit_index = use_state(|| None::<usize>);
     let draft = use_state(RadioStationDto::default);
+    // The bitrate field keeps its cleared state instead of
+    // bouncing back to 0; confirmation requires an in-range value.
+    let bitrate_draft = use_state(|| None::<u16>);
     let draft_error = use_state(|| None::<&'static str>);
 
     let columns = use_memo(allow_write, |allow_write| {
@@ -119,9 +131,11 @@ pub(super) fn RadioInputForm(props: &RadioInputFormProps) -> Html {
         let dialog_open = dialog_open.clone();
         let edit_index = edit_index.clone();
         let draft = draft.clone();
+        let bitrate_draft = bitrate_draft.clone();
         let draft_error = draft_error.clone();
         Callback::from(move |(index, station): (Option<usize>, RadioStationDto)| {
             edit_index.set(index);
+            bitrate_draft.set(Some(station.bitrate_kbps));
             draft.set(station);
             draft_error.set(None);
             dialog_open.set(true);
@@ -179,6 +193,7 @@ pub(super) fn RadioInputForm(props: &RadioInputFormProps) -> Html {
         let dialog_open = dialog_open.clone();
         let edit_index = edit_index.clone();
         let draft = draft.clone();
+        let bitrate_draft = bitrate_draft.clone();
         let draft_error = draft_error.clone();
         let state = state.clone();
         Callback::from(move |result: DialogResult| {
@@ -187,7 +202,8 @@ pub(super) fn RadioInputForm(props: &RadioInputFormProps) -> Html {
                 return;
             }
             let stations = stations_of(&state);
-            let candidate = normalize_station(&draft);
+            let mut candidate = normalize_station(&draft);
+            candidate.bitrate_kbps = (*bitrate_draft).unwrap_or(0);
             let others: Vec<RadioStationDto> = stations
                 .iter()
                 .enumerate()
@@ -206,6 +222,15 @@ pub(super) fn RadioInputForm(props: &RadioInputFormProps) -> Html {
             state.dispatch(ConfigInputFormAction::Radio(Some(RadioInputConfigDto { stations })));
             dialog_open.set(false);
         })
+    };
+
+    let stations_hint = {
+        let translate = translate.clone();
+        let state = state.clone();
+        match radio_stations_apply_error(&stations_of(&state)) {
+            Some(key) => html! { <p class="tp__radio-station-dialog__error">{ translate.t(key) }</p> },
+            None => html! {},
+        }
     };
 
     let items: Rc<Vec<Rc<RadioStationDto>>> = Rc::new(stations_of(&state).into_iter().map(Rc::new).collect());
@@ -256,6 +281,7 @@ pub(super) fn RadioInputForm(props: &RadioInputFormProps) -> Html {
 
     let table = html! {
         <div class="tp__form-list">
+            { stations_hint }
             <crate::app::components::Table::<RadioStationDto> definition={definition} />
             <PopupMenu is_open={*popup_is_open} anchor_ref={(*popup_anchor_ref).clone()} on_close={handle_popup_close}>
                 <MenuItem icon="Edit" name="edit" label={translate.t("LABEL.EDIT")} onclick={&menu_click}></MenuItem>
@@ -300,7 +326,7 @@ pub(super) fn RadioInputForm(props: &RadioInputFormProps) -> Html {
         let content = html! {
             <div class="tp__radio-station-dialog">
                 <h2>{ heading }</h2>
-                { station_fields(&draft, &draft_error, &translate) }
+                { station_fields(&draft, &bitrate_draft, &draft_error, &translate) }
             </div>
         };
         html! {
@@ -348,6 +374,7 @@ fn set_draft<F: FnOnce(&mut RadioStationDto)>(draft: &UseStateHandle<RadioStatio
 
 fn station_fields(
     draft: &UseStateHandle<RadioStationDto>,
+    bitrate_draft: &UseStateHandle<Option<u16>>,
     draft_error: &UseStateHandle<Option<&'static str>>,
     translate: &crate::i18n::YewI18n,
 ) -> Html {
@@ -432,17 +459,15 @@ fn station_fields(
     };
 
     let bitrate_input = {
-        let draft = draft.clone();
+        let bitrate_draft = bitrate_draft.clone();
         config_field_child!(translate.t("LABEL.RADIO_BITRATE"), "INPUT_FORM.RADIO_STATION_BITRATE", {
             html! {
-                <NumberInput name="station_bitrate" value={Some(i64::from(station.bitrate_kbps))}
+                <NumberInput name="station_bitrate" value={(*bitrate_draft).map(i64::from)}
                     min_i64={Some(i64::from(RADIO_BITRATE_MIN_KBPS))}
                     max_i64={Some(i64::from(RADIO_BITRATE_MAX_KBPS))}
                     allow_empty_i64={true} allow_intermediate_i64={true}
                     on_change={Callback::from(move |value: Option<i64>| {
-                        let mut next = (*draft).clone();
-                        next.bitrate_kbps = bitrate_kbps_from_input(value);
-                        draft.set(next);
+                        bitrate_draft.set(bitrate_kbps_from_input(value));
                     })} />
             }
         })
@@ -511,6 +536,15 @@ mod tests {
     }
 
     #[test]
+    fn cleared_bitrate_stays_empty_until_confirmed() {
+        assert_eq!(bitrate_kbps_from_input(None), None);
+        assert_eq!(bitrate_kbps_from_input(Some(192)), Some(192));
+        assert_eq!(bitrate_kbps_from_input(Some(-5)), None);
+        assert_eq!(radio_stations_apply_error(&[]), Some("MESSAGES.RADIO_STATION_REQUIRED"));
+        assert_eq!(radio_stations_apply_error(&[station("Jazz", 192)]), None);
+    }
+
+    #[test]
     fn normalization_trims_text_and_clears_empty_optionals() {
         let mut station = station("  Jazz  ", 128);
         station.logo = Some("  https://example.invalid/logo.png  ".to_string());
@@ -532,13 +566,13 @@ mod tests {
     }
 
     #[test]
-    fn invalid_bitrate_input_stores_zero_so_validation_rejects_it() {
-        assert_eq!(bitrate_kbps_from_input(Some(192)), 192);
-        assert_eq!(bitrate_kbps_from_input(None), 0);
-        assert_eq!(bitrate_kbps_from_input(Some(-5)), 0);
-        assert_eq!(bitrate_kbps_from_input(Some(99999)), 0);
+    fn invalid_bitrate_input_stays_empty_so_validation_rejects_it() {
+        assert_eq!(bitrate_kbps_from_input(Some(192)), Some(192));
+        assert_eq!(bitrate_kbps_from_input(None), None);
+        assert_eq!(bitrate_kbps_from_input(Some(-5)), None);
+        assert_eq!(bitrate_kbps_from_input(Some(99999)), None);
         assert_eq!(
-            validate_station(&station("Rock", bitrate_kbps_from_input(None)), &[]),
+            validate_station(&station("Rock", bitrate_kbps_from_input(None).unwrap_or(0)), &[]),
             Some("MESSAGES.RADIO_STATION_BITRATE_RANGE")
         );
     }
