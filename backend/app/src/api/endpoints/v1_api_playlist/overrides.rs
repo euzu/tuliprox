@@ -17,7 +17,7 @@ use super::{
 };
 use crate::{
     api::{
-        endpoints::xmltv_api::get_epg_path_for_target_by_type,
+        endpoints::xmltv_api::get_epg_path_for_target_by_type_checked,
         model::{check_scan_cancelled, AppState},
     },
     model::{ConfigInput, ConfigTarget},
@@ -251,6 +251,44 @@ fn stored_item<'a>(
     id: &str,
 ) -> Option<&'a ItemOverride> {
     section(sections_of(file, input)?, kind).get(id)
+}
+
+/// The effective target-layer entry for one parent input: sections
+/// are normalized to their parent (an alias section counts for its
+/// parent) and the later section in file order wins, exactly as
+/// processing resolves the target lookup.
+fn stored_item_effective<'a>(
+    file: &'a ParsedOverrideFile,
+    parent: &str,
+    aliases: &InputAliasMap,
+    kind: OverrideItemKind,
+    id: &str,
+) -> Option<&'a ItemOverride> {
+    let ParsedOverrideFile::Target(target_file) = file else {
+        return stored_item(file, None, kind, id);
+    };
+    let mut found = None;
+    for (section_name, sections) in &target_file.inputs {
+        let normalized = aliases.parent_of(section_name).unwrap_or(section_name.as_str());
+        if normalized == parent {
+            if let Some(item) = section(sections, kind).get(id) {
+                found = Some(item);
+            }
+        }
+    }
+    found
+}
+
+/// Whether `current` still equals the revision a save started from.
+fn revision_unchanged(base: &str, current: &str) -> Result<(), OverrideApiError> {
+    if current == base {
+        Ok(())
+    } else {
+        Err(OverrideApiError::Conflict {
+            current_revision: current.to_string(),
+            message: Some("The override file changed since it was loaded; reload and repeat the change".to_string()),
+        })
+    }
 }
 
 /// Stored deltas as the wire form: every set field with its value, `null` for a cleared field.
@@ -1102,7 +1140,7 @@ async fn verify_rewrite_patches(
                 .map(fields_of),
             target_override: target_file
                 .as_ref()
-                .and_then(|file| stored_item(file, Some(&data.parent_name), patch.kind, &patch.id))
+                .and_then(|file| stored_item_effective(file, &data.parent_name, &aliases, patch.kind, &patch.id))
                 .map(fields_of),
             processed: processed.get(&(data.parent_name.clone(), key.clone())).cloned(),
             pending_per_target: Vec::new(),
@@ -1158,8 +1196,16 @@ async fn save_overrides(
     }
     if let Some(spec) = &rewrite {
         verify_rewrite_patches(app_state, &scope, &patches, spec).await?;
+        // Verification reads the override files over several awaits.
+        // A revision change in that window must answer as a conflict,
+        // not as a rewrite mismatch against the newer file.
+        let current_after_verify = current_revision_checked(app_state, &scope).await?;
+        revision_unchanged(&base.to_string(), &current_after_verify)?;
     }
-    let patch_items = build_patch_items(app_state, &aliases, &scope, patches).await;
+    let mut patch_items = build_patch_items(app_state, &aliases, &scope, patches).await;
+    if rewrite.is_some() {
+        patch_items.extend(masking_discard_items(app_state, &aliases, &scope, &patch_items).await?);
+    }
     match app_state.override_repository().apply_patches(&scope, &base, patch_items).await {
         Ok(revision) => Ok(OverrideRevisionDto { revision: revision.to_string() }),
         Err(err) => Err(write_error(app_state, &scope, err).await),
@@ -1278,7 +1324,7 @@ async fn item_provenance(
         let target_scope = OverrideScope::Target(target.name.clone());
         let target_file = load_scope(app_state, &target_scope).await?;
         if let OverrideParseResult::Valid { file, .. } = &target_file.parsed {
-            target_override = stored_item(file, Some(&parent), kind, &id).map(fields_of);
+            target_override = stored_item_effective(file, &parent, &aliases, kind, &id).map(fields_of);
         }
         processed = scan_target_item(app_state, target, &aliases, &parent, kind, &id).await?;
         loaded_target = Some((target.name.clone(), target_file.revision));
@@ -1483,6 +1529,48 @@ pub(super) async fn playlist_overrides_orphans(
 // ---------------------------------------------------------------------------------------------
 
 /// A patch resetting every field, so the entry disappears once nothing is left to keep.
+/// Discard patches for alias-section entries that would mask a
+/// rewrite saved to the parent section: sections normalize to the
+/// parent and the later section wins in processing, so an alias
+/// entry for the same key must go in the same write. Target scope
+/// only; other scopes have no per-input sections to mask through.
+async fn masking_discard_items(
+    app_state: &Arc<AppState>,
+    aliases: &InputAliasMap,
+    scope: &OverrideScope,
+    patch_items: &[OverridePatchItem],
+) -> Result<Vec<OverridePatchItem>, OverrideApiError> {
+    if !matches!(scope, OverrideScope::Target(_)) {
+        return Ok(Vec::new());
+    }
+    let loaded = load_scope(app_state, scope).await?;
+    let OverrideParseResult::Valid { file: ParsedOverrideFile::Target(file), .. } = &loaded.parsed else {
+        return Ok(Vec::new());
+    };
+    let mut discards = Vec::new();
+    for item in patch_items {
+        let parent = item.input.clone().unwrap_or_else(|| scope.name().to_string());
+        for (section_name, sections) in &file.inputs {
+            if section_name == &parent {
+                continue;
+            }
+            if aliases.parent_of(section_name) != Some(parent.as_str()) {
+                continue;
+            }
+            if let Some(existing) = section(sections, item.kind).get(&item.id) {
+                discards.push(OverridePatchItem {
+                    kind: item.kind,
+                    input: Some(section_name.clone()),
+                    id: item.id.clone(),
+                    patch: discard_patch(Some(existing)),
+                    hint: String::new(),
+                });
+            }
+        }
+    }
+    Ok(discards)
+}
+
 fn discard_patch(existing: Option<&ItemOverride>) -> ItemOverridePatch {
     ItemOverridePatch {
         audio_track: Some(OverrideFieldOp::Reset),
@@ -1694,21 +1782,43 @@ fn collect_match(matches: &mut Vec<ChannelMatch>, needle: &SearchNeedle, id: &st
 }
 
 /// The channels of a target's EPG database, filtered by `text`.
+/// The target guide path: the Xtream guide when present, else the
+/// M3U guide. Confirmed absence is `None`; a lookup error is an error.
+fn target_epg_path_checked(
+    config: &crate::model::Config,
+    target: &ConfigTarget,
+) -> Result<Option<std::path::PathBuf>, OverrideApiError> {
+    let locate = |path: Result<Option<std::path::PathBuf>, TuliproxError>| {
+        path.map_err(|err| OverrideApiError::internal(format!("Failed to locate the EPG database: {err}")))
+    };
+    match locate(get_epg_path_for_target_by_type_checked(config, target, TargetType::Xtream))? {
+        Some(path) => Ok(Some(path)),
+        None => locate(get_epg_path_for_target_by_type_checked(config, target, TargetType::M3u)),
+    }
+}
+
+/// Whether the guide file exists: confirmed absence is `false`, a
+/// metadata error is reported instead of looking like absence.
+async fn epg_path_exists(path: &std::path::Path) -> Result<bool, OverrideApiError> {
+    tokio::fs::try_exists(path).await.map_err(|err| {
+        OverrideApiError::internal(format!("Failed to locate the EPG database {}: {err}", path.display()))
+    })
+}
+
 async fn target_epg_matches(
     app_state: &Arc<AppState>,
     target: &ConfigTarget,
     text: &str,
 ) -> Result<Vec<ChannelMatch>, OverrideApiError> {
     let config = app_state.app_config.config.load();
-    let epg_path = get_epg_path_for_target_by_type(&config, target, TargetType::Xtream)
-        .or_else(|| get_epg_path_for_target_by_type(&config, target, TargetType::M3u));
+    let epg_path = target_epg_path_checked(&config, target)?;
     drop(config);
     let Some(epg_path) = epg_path else {
         // A target that has produced no EPG database yet has nothing to match; it is not an error.
         return Ok(Vec::new());
     };
     // A configured target that has not produced an EPG database yet has nothing to match.
-    if !tokio::fs::try_exists(&epg_path).await.unwrap_or(false) {
+    if !epg_path_exists(&epg_path).await? {
         return Ok(Vec::new());
     }
 
@@ -1829,13 +1939,12 @@ async fn target_guide_channels(
     target: &ConfigTarget,
 ) -> Result<(Vec<(String, String)>, bool), OverrideApiError> {
     let config = app_state.app_config.config.load();
-    let epg_path = get_epg_path_for_target_by_type(&config, target, TargetType::Xtream)
-        .or_else(|| get_epg_path_for_target_by_type(&config, target, TargetType::M3u));
+    let epg_path = target_epg_path_checked(&config, target)?;
     drop(config);
     let Some(epg_path) = epg_path else {
         return Ok((Vec::new(), false));
     };
-    if !tokio::fs::try_exists(&epg_path).await.unwrap_or(false) {
+    if !epg_path_exists(&epg_path).await? {
         return Ok((Vec::new(), false));
     }
     let channels = with_epg_query(

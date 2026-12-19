@@ -957,6 +957,7 @@ struct RebuildFlightState {
     active: bool,
     dirty: bool,
     generation: u64,
+    completed_generation: u64,
     retry_pending: bool,
     retry_id: u64,
 }
@@ -1075,12 +1076,22 @@ impl MusicIndexHolder {
         true
     }
 
-    /// Invalidates the pending retry timer, if any. A successful
+    /// Invalidates the pending retry timer, if any, but only for
+    /// the rebuild generation that just completed. A successful
     /// rebuild makes the timer unnecessary; bumping the claim id
     /// keeps the sleeping timer from firing a second rebuild when
-    /// it wakes, and frees the claim for the next failure.
-    pub fn invalidate_rebuild_retry(&self) {
+    /// it wakes, and frees the claim for the next failure. A
+    /// newer rebuild that already completed (or is still running
+    /// past this generation) owns the retry decision, so a late
+    /// invalidation from an older success leaves its claim intact.
+    pub fn invalidate_rebuild_retry_for_generation(&self, generation: u64) {
         let mut state = self.rebuild_state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.completed_generation != generation {
+            return;
+        }
+        if state.active && state.generation > generation {
+            return;
+        }
         state.retry_pending = false;
         state.retry_id = state.retry_id.wrapping_add(1);
     }
@@ -1094,6 +1105,7 @@ impl MusicIndexHolder {
         if !state.active || state.generation != generation {
             return None;
         }
+        state.completed_generation = generation;
         if state.dirty {
             state.dirty = false;
             state.active = true;

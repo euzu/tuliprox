@@ -199,7 +199,11 @@ impl Playout {
             // idle on-demand station nobody polled), the fill walks
             // the elapsed slots without retaining them, keeping the
             // slot covering the cursor with its true start.
-            let retain_after = (start < cursor_ms).then_some(cursor_ms);
+            // Keep refill slots after the prune cutoff, not the live
+            // cursor: a retained paused schedule stays contiguous
+            // with the refill. The on-demand path prunes at the live
+            // cursor, so it still skips elapsed slots.
+            let retain_after = (start < cursor_ms).then_some(prune_before_ms.min(cursor_ms));
             let advanced = fill(&mut self.enumerator, collection, start, target, &mut self.data.items, retain_after);
             if advanced || self.data.items.len() != len_before {
                 changed = true;
@@ -333,6 +337,26 @@ mod tests {
         let (item, offset) = playout.item_at(299).unwrap();
         assert_eq!((item.candidate_id.as_str(), offset), ("c", 99));
         assert_eq!(playout.item_at(300), None);
+    }
+
+    #[test]
+    fn pruned_before_refill_stays_contiguous_with_retained_schedule() {
+        let mut playout = Playout::build_with_horizon(&tracks(), AnyEnumerator::chronological(), 0, 300);
+        // Paused at the first occurrence (start 0), reconnected at
+        // 5000: the retained schedule (0..300) must stay contiguous
+        // with the refill, with no jump from 300 to the live cursor.
+        playout.ensure_horizon_pruned_before(&tracks(), 5_000, 0);
+        let items = playout.items();
+        assert!(items.len() > 10, "refill must extend past the retained schedule: {}", items.len());
+        for pair in items.windows(2) {
+            assert_eq!(
+                pair[1].start_utc_ms,
+                pair[0].end_utc_ms(),
+                "schedule must be contiguous at {:?}",
+                pair[0].candidate_id
+            );
+        }
+        assert_eq!(items[3].start_utc_ms, 300);
     }
 
     #[test]

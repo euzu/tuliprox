@@ -533,6 +533,7 @@ pub fn ConfigInputView(props: &ConfigInputViewProps) -> Html {
     let headers_state = use_state(HashMap::<String, String>::new);
     let providers_state = use_state(Vec::<ConfigProviderDto>::new);
     let providers_dirty_state = use_state(|| false);
+    let apply_error = use_state(|| None::<&'static str>);
     let stalker_config_state = use_state(StalkerInputConfigDto::default);
     let stalker_device_state: UseReducerHandle<StalkerDeviceFormState> = use_reducer(empty_device_form_state);
 
@@ -1353,6 +1354,7 @@ pub fn ConfigInputView(props: &ConfigInputViewProps) -> Html {
         let aliases_state = aliases_state.clone();
         let providers_state = providers_state.clone();
         let providers_dirty_state = providers_dirty_state.clone();
+        let apply_error = apply_error.clone();
         let stalker_config_state = stalker_config_state.clone();
         let stalker_device_state = stalker_device_state.clone();
         let original_input = props.input.clone();
@@ -1406,7 +1408,11 @@ pub fn ConfigInputView(props: &ConfigInputViewProps) -> Html {
 
             if !input.input_type.is_music_radio() {
                 input.radio = None;
+            } else if input.radio.as_ref().is_none_or(|radio| radio.stations.is_empty()) {
+                apply_error.set(Some("MESSAGES.RADIO_STATION_REQUIRED"));
+                return;
             }
+            apply_error.set(None);
             if !input.input_type.is_tv_channel() {
                 input.channels = None;
             }
@@ -1536,6 +1542,9 @@ pub fn ConfigInputView(props: &ConfigInputViewProps) -> Html {
     html! {
         <div class="tp__source-editor-form tp__config-view-page">
           <div class="tp__source-editor-form__toolbar tp__form-page__toolbar">
+             if let Some(error_key) = *apply_error {
+                 <p class="tp__radio-station-dialog__error">{ translate.t(error_key) }</p>
+             }
              <TextButton class={concat_string!("secondary", if button_disabled {" disabled"} else {""} )} name="cancel_input"
                 icon="Cancel"
                 title={ translate.t("LABEL.CANCEL")}

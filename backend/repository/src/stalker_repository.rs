@@ -260,6 +260,20 @@ pub async fn load_stalker_items_at(
     load_stalker_items_after(app_config, file_path, None, usize::MAX).await
 }
 
+/// Like [`load_stalker_items_at`], but a missing generation file is
+/// an error instead of an empty catalog: the caller referenced the
+/// file from the active manifest, so its absence means the scan is
+/// incomplete, not that the catalog is empty.
+pub async fn load_stalker_items_at_existing(
+    app_config: &Arc<AppConfig>,
+    file_path: &Path,
+) -> Result<Vec<StalkerPlaylistItem>, TuliproxError> {
+    if !stalker_path_exists(file_path).await {
+        return Err(repo_err!("stalker generation file {} does not exist", file_path.display()));
+    }
+    load_stalker_items_at(app_config, file_path).await
+}
+
 /// Counts one Stalker generation file without materializing its records.
 ///
 /// The read lock is acquired before opening the tree, so a missing file is a

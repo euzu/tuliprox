@@ -107,6 +107,7 @@ async fn target_force_empty_failures_restore_database_index_and_categories() -> 
             failure,
         )
         .await
+        .1
         .expect_err("injected empty replacement must fail");
 
         assert!(error.to_string().contains("target cluster failed"));

@@ -93,7 +93,7 @@ fn hidden_ids_come_from_stored_entries() {
         },
     ];
     assert_eq!(
-        hidden_item_keys(&entries, "src"),
+        hidden_item_keys(&entries, "src", &HashMap::new()),
         HashSet::from([("src".to_string(), OverrideItemKind::Live, "a".to_string())])
     );
     // A target-file entry carries its own parent input.
@@ -105,7 +105,7 @@ fn hidden_ids_come_from_stored_entries() {
         fields: BTreeMap::from([("hidden".to_string(), serde_json::Value::Bool(true))]),
     }];
     assert_eq!(
-        hidden_item_keys(&target_entries, "src"),
+        hidden_item_keys(&target_entries, "src", &HashMap::new()),
         HashSet::from([("other".to_string(), OverrideItemKind::Live, "a".to_string())])
     );
 }
@@ -360,6 +360,7 @@ fn hidden_overlay_unhides_after_the_input_layer() {
             entry("c", Some(serde_json::Value::Bool(true))),
         ],
         "src",
+        &HashMap::new(),
     );
     apply_hidden_overlay(
         &mut keys,
@@ -370,6 +371,7 @@ fn hidden_overlay_unhides_after_the_input_layer() {
             entry("d", Some(serde_json::Value::Bool(true))),
         ],
         "src",
+        &HashMap::new(),
     );
     assert_eq!(
         keys,
@@ -953,9 +955,9 @@ fn epg_preselection_uses_each_proposals_own_threshold() {
         threshold,
     };
     let strict_first = vec![proposal("a", 95), proposal("b", 70)];
-    assert_eq!(epg_preselected(&strict_first), vec![false, true]);
+    assert_eq!(epg_preselected(&strict_first, false), vec![false, true]);
     let lenient_first = vec![proposal("b", 70), proposal("a", 95)];
-    assert_eq!(epg_preselected(&lenient_first), vec![true, false], "order must not change preselection");
+    assert_eq!(epg_preselected(&lenient_first, false), vec![true, false], "order must not change preselection");
 }
 
 #[test]
@@ -1057,25 +1059,25 @@ fn retry_restore_keeps_first_values_unless_another_editor_intervened() {
         patch: ItemOverridePatch { chno: Some(OverrideFieldOp::Set(chno)), ..Default::default() },
         hint: None,
     };
-    let intended = vec![patch(5)];
     let first_restore = vec![patch(3)];
 
-    // Silent commit of the first attempt: fresh reads the intended
-    // value, so the restore point stays the pre-attempt value.
-    let merged = retry_restore_patches(&first_restore, &[patch(5)], &intended);
+    // Fresh reads the intended value: that proves nothing (the
+    // first write may have missed and another editor set the same
+    // value), so the fresh value is the restore point.
+    let merged = retry_restore_patches(&first_restore, &[patch(5)]);
     assert_eq!(
         merged[0].patch.chno,
-        Some(OverrideFieldOp::Set(3)),
-        "own unacknowledged commit keeps the first restore"
+        Some(OverrideFieldOp::Set(5)),
+        "an intended-value capture must not resurrect the first restore"
     );
 
     // No commit yet: fresh still reads the restore value.
-    let merged = retry_restore_patches(&first_restore, &[patch(3)], &intended);
+    let merged = retry_restore_patches(&first_restore, &[patch(3)]);
     assert_eq!(merged[0].patch.chno, Some(OverrideFieldOp::Set(3)));
 
     // Another editor changed the number in between: Undo must
     // restore the value the retry displaced, not the first one.
-    let merged = retry_restore_patches(&first_restore, &[patch(99)], &intended);
+    let merged = retry_restore_patches(&first_restore, &[patch(99)]);
     assert_eq!(merged[0].patch.chno, Some(OverrideFieldOp::Set(99)), "the intervening edit is the restore point");
 }
 
@@ -1115,5 +1117,42 @@ fn epg_proposal_batches_combine_in_request_order_by_identity() {
         vec![Some("ch-1"), Some("ch-2"), Some("ch-3")],
         "proposals land in request order regardless of batch order"
     );
-    assert_eq!(epg_preselected(&combined.proposals), vec![true, true, true]);
+    assert_eq!(epg_preselected(&combined.proposals, false), vec![true, true, true]);
+}
+
+#[test]
+fn truncated_guide_preselects_nothing() {
+    let proposals = vec![EpgProposalDto {
+        input: "src".to_string(),
+        kind: OverrideItemKind::Live,
+        id: "1".to_string(),
+        name: "name-1".to_string(),
+        epg_channel_id: Some("guide-1".to_string()),
+        score: Some(90),
+        exact: false,
+        threshold: 0,
+    }];
+    assert_eq!(epg_preselected(&proposals, true), vec![false]);
+    assert_eq!(epg_preselected(&proposals, false), vec![true]);
+}
+
+#[test]
+fn hidden_overlay_under_parent_clears_alias_scoped_keys() {
+    let entry = |input: &str, hidden: serde_json::Value| OverrideEntryDto {
+        input: Some(input.to_string()),
+        kind: OverrideItemKind::Live,
+        id: "a".to_string(),
+        hint: None,
+        fields: BTreeMap::from([("hidden".to_string(), hidden)]),
+    };
+    let classes = HashMap::from([
+        ("parent-src".to_string(), vec!["parent-src".to_string(), "alias-src".to_string()]),
+        ("alias-src".to_string(), vec!["parent-src".to_string(), "alias-src".to_string()]),
+    ]);
+    // Input layer fetched under the runtime (alias) name.
+    let mut keys = hidden_item_keys(&[entry("alias-src", serde_json::Value::Bool(true))], "alias-src", &classes);
+    assert!(keys.contains(&("parent-src".to_string(), OverrideItemKind::Live, "a".to_string())));
+    // Target layer scoped to the parent clears every member key.
+    apply_hidden_overlay(&mut keys, &[entry("parent-src", serde_json::Value::Bool(false))], "parent-src", &classes);
+    assert!(keys.is_empty(), "parent-scoped clear must remove the alias-scoped key: {keys:?}");
 }

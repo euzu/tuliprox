@@ -723,6 +723,7 @@ impl ActiveUserManager {
             promotions,
             divergence_snapshot,
             placeholder_info,
+            placeholder_pending_generation,
         ) = {
             let mut user_connections = self.write_connections().await;
             let mut matched_session_tokens: Vec<String> = Vec::new();
@@ -808,19 +809,20 @@ impl ActiveUserManager {
                 user_connections.mark_sessions_ended(matched_session_tokens.iter().cloned());
             }
 
-            let placeholder_info = if let Some(ref placeholder_params) = placeholder {
-                let (version, identity, placeholder_divergence, created) = self
-                    .ensure_user_session_placeholder_in_data(
-                        &mut user_connections,
-                        placeholder_params,
-                        Some(playback_id),
-                        true,
-                    );
-                divergence_snapshot = placeholder_divergence;
-                Some((version, identity, created))
-            } else {
-                None
-            };
+            let (mut placeholder_info, placeholder_pending_generation) =
+                if let Some(ref placeholder_params) = placeholder {
+                    let (version, identity, placeholder_divergence, created, pending_generation) = self
+                        .ensure_user_session_placeholder_in_data(
+                            &mut user_connections,
+                            placeholder_params,
+                            Some(playback_id),
+                            true,
+                        );
+                    divergence_snapshot = placeholder_divergence;
+                    (Some((version, identity, created)), pending_generation)
+                } else {
+                    (None, None)
+                };
 
             if let Some(connection_data) = user_connections.by_key.get_mut(username) {
                 divergence_snapshot = Self::collect_divergence_snapshot(connection_data, username);
@@ -855,6 +857,20 @@ impl ActiveUserManager {
                     if let Some(kind) = reserved_kind {
                         connection_data.decrement_kind(kind);
                     }
+                }
+            }
+
+            // Admission and promotion writes above may have
+            // advanced the inserted placeholder's version: report
+            // the version as committed, so every guard armed from
+            // this info fences the session as it now stands.
+            if let Some((version, _, true)) = placeholder_info.as_mut() {
+                if let Some(session) = user_connections
+                    .by_key
+                    .get(username)
+                    .and_then(|data| data.sessions.iter().find(|session| session.token == guard_token))
+                {
+                    *version = session.transition_version;
                 }
             }
 
@@ -901,6 +917,7 @@ impl ActiveUserManager {
                 promotions,
                 divergence_snapshot,
                 placeholder_info,
+                placeholder_pending_generation,
             )
         };
 
@@ -911,7 +928,7 @@ impl ActiveUserManager {
         let mut cleanup_guard =
             super::session_lifecycle::PlaceholderCleanupGuard::new(Arc::clone(self), username, &guard_token);
         if let Some((version, identity, true)) = placeholder_info {
-            cleanup_guard.arm(identity, version);
+            cleanup_guard.arm_with_pending_generation(identity, version, placeholder_pending_generation);
         }
         let _ = disconnected_addrs;
         self.log_divergence_snapshot(divergence_snapshot).await;
@@ -939,15 +956,20 @@ impl ActiveUserManager {
     ) {
         let (connection_changed, user_removed, promotions, divergence_snapshot) = {
             let mut user_connections = self.write_connections().await;
-            // Without the user or the session the binding has no
-            // owner left: it goes now. A live stream or a stale
-            // transition version below keeps it, behind the fence.
+            // Without the user or the session only an unfenced
+            // release may remove the binding: a versioned release
+            // cannot prove the standing binding is not a newer
+            // same-token staging, so it preserves it (it expires
+            // on its own). A live stream or a stale transition
+            // version below keeps it, behind the fence.
             let session_missing = user_connections
                 .by_key
                 .get(username)
                 .is_none_or(|data| !data.sessions.iter().any(|session| session.token == session_token));
             if session_missing {
-                user_connections.pending_member_bindings.remove(session_token);
+                if expected_transition_version.is_none() {
+                    user_connections.pending_member_bindings.remove(session_token);
+                }
                 return;
             }
             let (connection_changed, user_removed, promotions, divergence_snapshot, clear_pending_binding) = {

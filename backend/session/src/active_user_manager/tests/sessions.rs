@@ -2085,7 +2085,7 @@ async fn stale_identity_termination_keeps_pending_binding_and_session() {
     assert!(current_identity.binding_generation > stale_identity.binding_generation);
     {
         let connections = manager.connections.read().await;
-        let (_, pending) = connections
+        let (_, pending, _) = connections
             .pending_member_bindings
             .get("tok-stale-binding")
             .expect("pending binding stored for the new incarnation");
@@ -2096,7 +2096,7 @@ async fn stale_identity_termination_keeps_pending_binding_and_session() {
     assert!(!terminated, "stale incarnation must not terminate the current session");
     {
         let connections = manager.connections.read().await;
-        let (_, pending) = connections
+        let (_, pending, _) = connections
             .pending_member_bindings
             .get("tok-stale-binding")
             .expect("stale termination must keep the pending binding");
@@ -2152,7 +2152,7 @@ async fn stale_version_release_keeps_pending_binding() {
         .await;
     {
         let connections = manager.connections.read().await;
-        let (_, pending) = connections
+        let (_, pending, _) = connections
             .pending_member_bindings
             .get("tok-stale-release")
             .expect("stale release must keep the pending binding");
@@ -2187,7 +2187,7 @@ async fn insert_pending_binding(manager: &ActiveUserManager, token: &str) {
         .write()
         .await
         .pending_member_bindings
-        .insert(token.to_string(), (std::time::Instant::now() + Duration::from_secs(60), pending_binding()));
+        .insert(token.to_string(), (std::time::Instant::now() + Duration::from_secs(60), pending_binding(), 0));
 }
 
 #[tokio::test]
@@ -2364,6 +2364,80 @@ async fn placeholder_guard_cleanup_spares_session_adopted_by_a_retry() {
         "the current version terminates the incarnation"
     );
     assert_eq!(session_identity(&manager, &user.username, "tok-host").await, None);
+}
+
+#[tokio::test]
+async fn placeholder_guard_rearmed_after_own_pending_mark_removes_the_session() {
+    let manager = Arc::new(provider_header_test_manager());
+    let mut user = ProxyUserCredentials::default();
+    user.username = "guard-rearm-user".to_string();
+    create_provider_header_session(&manager, &user, "http://cdn.example/a/video.m3u8").await;
+    let identity = session_identity(&manager, &user.username, "tok-host").await.expect("session identity");
+    let version =
+        manager.get_user_session(&user.username, "tok-host").await.expect("session present").transition_version;
+
+    let mut guard = PlaceholderCleanupGuard::new(Arc::clone(&manager), &user.username, "tok-host");
+    guard.arm(identity, version);
+    // The activation's own grace materialization advances the
+    // transition version; the guard must follow it so a cancel
+    // after the mark still ends the placeholder it created.
+    let (_, transition_version) = manager
+        .mark_pending_provider_with_transition_version(
+            &user.username,
+            "tok-host",
+            PendingProviderReason::GraceHold,
+            current_time_secs() + 60,
+        )
+        .await
+        .expect("pending mark applies");
+    assert!(transition_version > version, "the own mark advanced the version");
+    guard.rearm_version(transition_version);
+    drop(guard);
+    for _ in 0..200 {
+        if manager.get_user_session(&user.username, "tok-host").await.is_none() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        manager.get_user_session(&user.username, "tok-host").await.is_none(),
+        "a guard rearmed after its own mark ends the counted placeholder"
+    );
+}
+
+#[tokio::test]
+async fn stale_fenced_terminate_keeps_newer_pending_binding_without_session() {
+    let manager = Arc::new(provider_header_test_manager());
+    let mut user = ProxyUserCredentials::default();
+    user.username = "guard-binding-user".to_string();
+    create_provider_header_session(&manager, &user, "http://cdn.example/a/video.m3u8").await;
+    let identity = session_identity(&manager, &user.username, "tok-host").await.expect("session identity");
+    let version =
+        manager.get_user_session(&user.username, "tok-host").await.expect("session present").transition_version;
+
+    // The placeholder goes away through another path, then a
+    // newer same-token request stages its member binding before
+    // any session exists again.
+    assert!(manager.terminate_session(&user.username, "tok-host").await, "first session ends");
+    let binding = pending_binding();
+    manager.bind_member(&user.username, "tok-host", binding.clone()).await;
+    assert!(
+        manager.connections.read().await.pending_member_bindings.contains_key("tok-host"),
+        "newer binding staged without a session"
+    );
+
+    // The stale fenced cleanup finds no session: it must not
+    // delete the newer binding it never owned.
+    assert!(
+        !manager.terminate_session_if_identity_and_version(&user.username, "tok-host", identity, version).await,
+        "stale cleanup terminates nothing"
+    );
+    let connections = manager.connections.read().await;
+    let (_, pending, _) = connections
+        .pending_member_bindings
+        .get("tok-host")
+        .expect("newer pending binding survives stale cleanup without a session");
+    assert_eq!(*pending, binding);
 }
 
 #[tokio::test]

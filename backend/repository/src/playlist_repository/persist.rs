@@ -546,6 +546,7 @@ async fn persist_locked_playlist_views(
         let replace_empty_clusters = options.accepted_empty_clusters
             | library_empty.replacement_clusters()
             | curation_empty_clusters
+            | options.hidden_emptied_output_clusters.get(output_index).copied().unwrap_or_else(ClusterFlags::empty)
             | if options.intentional_empty { ClusterFlags::all() } else { ClusterFlags::empty() };
 
         // Guide index of the HDHomeRun lineup. It describes the playlist db of this output, so it
@@ -595,7 +596,7 @@ async fn persist_locked_playlist_views(
         // committed database sets the publication flag below.
         let result: Result<bool, TuliproxError> = match output {
             TargetOutput::Xtream(_xtream_output) => {
-                persist_xtream_target_playlist(
+                let (written, xtream_result) = persist_xtream_target_playlist(
                     app_config,
                     target,
                     pl,
@@ -603,7 +604,11 @@ async fn persist_locked_playlist_views(
                     persistence_mode.clone(),
                     publication,
                 )
-                .await
+                .await;
+                // A committed lineup stays reported even when a
+                // later cluster failed the write.
+                playlist_written |= written;
+                xtream_result.map(|()| written)
             }
             TargetOutput::M3u(m3u_output) => {
                 m3u_write_playlist_tracked(

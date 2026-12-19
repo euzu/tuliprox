@@ -3712,7 +3712,8 @@
     "SCROBBLING_DISCONNECT_FAILED": "Last.fm bağlantısı kesilemedi.",
     "SCROBBLING_DISCONNECTED": "Last.fm bağlantısı kesildi.",
     "SUBSONIC_PASSWORD_GENERATE_FAILED": "Müzik parolası oluşturulamadı. Tarayıcının güvenli rastgele üreteci kullanılamıyor; parolayı el ile yazın.",
-    "TV_CHANNEL_RESTARTED": "TV kanalı yeniden başlatma istendi"
+    "TV_CHANNEL_RESTARTED": "TV kanalı yeniden başlatma istendi",
+    "RADIO_STATION_REQUIRED": "Uygulamadan önce en az bir radyo istasyonu ekleyin."
   },
   "SETUP": {
     "DESC": {

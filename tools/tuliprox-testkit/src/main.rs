@@ -3600,7 +3600,12 @@ struct TvPlayback {
 struct RadioPlayback {
     task: tokio::task::JoinHandle<()>,
     buffer: Arc<std::sync::Mutex<Vec<u8>>>,
+    /// The `icy-metaint` the response advertised, if any.
+    icy_metaint: Option<u64>,
 }
+
+/// The documented ICY metadata interval.
+const DOCUMENTED_ICY_METAINT: u64 = 16_000;
 
 /// One held TV TS listen: the reader task draining the continuous
 /// stream and the buffered head (capped at 1 MiB, enough for the
@@ -3612,14 +3617,14 @@ struct TvTsPlayback {
 }
 
 /// Extracts the `StreamTitle` of the ICY metadata block that
-/// starts at byte 16000. Returns none while the block is incomplete.
-fn parse_icy_stream_title(bytes: &[u8]) -> Option<String> {
-    const METAINIT: usize = 16_000;
-    let length_units = *bytes.get(METAINIT)? as usize;
+/// starts at the advertised interval. Returns none while the
+/// block is incomplete.
+fn parse_icy_stream_title(bytes: &[u8], metaint: usize) -> Option<String> {
+    let length_units = *bytes.get(metaint)? as usize;
     if length_units == 0 {
         return None;
     }
-    let start = METAINIT + 1;
+    let start = metaint + 1;
     let end = start.checked_add(length_units.checked_mul(16)?)?;
     let block = bytes.get(start..end)?;
     let text = String::from_utf8_lossy(block);
@@ -3912,11 +3917,16 @@ fn force_extension(url: &str, extension: &str) -> String {
 /// Probes one downloaded segment with ffprobe when it is
 /// available. `None` means ffprobe is missing (skipped), `Some`
 /// carries the video codec name it reported.
-fn ffprobe_video_codec(bytes: &[u8], _marker: &str) -> Option<String> {
+fn ffprobe_video_codec(bytes: &[u8], marker: &str) -> Option<String> {
+    ffprobe_video_codec_in(bytes, marker, &std::env::temp_dir())
+}
+
+fn ffprobe_video_codec_in(bytes: &[u8], _marker: &str, dir: &std::path::Path) -> Option<String> {
     // A unique temp file per probe: concurrent runs never share
     // one path, and the drop removes it on every exit path,
     // including a missing ffprobe binary.
-    let mut probe_file = tempfile::Builder::new().prefix("tuliprox-testkit-segment-").suffix(".ts").tempfile().ok()?;
+    let mut probe_file =
+        tempfile::Builder::new().prefix("tuliprox-testkit-segment-").suffix(".ts").tempfile_in(dir).ok()?;
     if std::io::Write::write_all(&mut probe_file, bytes).is_err() {
         return None;
     }
@@ -4135,6 +4145,7 @@ async fn execute_scenario_steps<'a>(
                         api_req.expect_status_any.contains(&status)
                     }
                 };
+                let mut succeeded = false;
                 let mut status;
                 loop {
                     let mut request_builder = match api_req.method.to_uppercase().as_str() {
@@ -4211,6 +4222,7 @@ async fn execute_scenario_steps<'a>(
                         last_body = text;
                     }
                     if matches {
+                        succeeded = true;
                         break;
                     }
                     if tokio::time::Instant::now() >= deadline {
@@ -4243,7 +4255,9 @@ async fn execute_scenario_steps<'a>(
                         expected_terminations.insert(pid.clone());
                     }
                 }
-                events.push((step.command_id.as_str(), "api_request_success"));
+                if succeeded {
+                    events.push((step.command_id.as_str(), "api_request_success"));
+                }
 
                 if let Some(expected_manifest) = &step.assert_manifest_contains {
                     let target_url = actor_playbacks
@@ -4566,7 +4580,21 @@ async fn execute_scenario_steps<'a>(
                 };
                 match resolved {
                     Ok(url) => {
-                        match http_client.get(&url).header("Icy-MetaData", "1").header("User-Agent", &user_agent).send().await {
+                        let mut listen_request = http_client.get(&url);
+                        match actor_request_headers(actor, false) {
+                            Ok(identity_headers) => {
+                                for (name, value) in identity_headers {
+                                    listen_request = listen_request.header(name, value);
+                                }
+                            }
+                            Err(error) => {
+                                eprintln!("radio_listen step {} failed: {error}", step.command_id);
+                                any_failed = true;
+                                events.push((step.command_id.as_str(), "radio_listen_failed"));
+                                continue;
+                            }
+                        }
+                        match listen_request.header("Icy-MetaData", "1").header("User-Agent", &user_agent).send().await {
                             // Admission failures stream the error video
                             // with HTTP 200; only a non-video success
                             // counts as accepted audio here. A rejection
@@ -4602,10 +4630,17 @@ async fn execute_scenario_steps<'a>(
                                             .and_then(|value| value.to_str().ok()),
                                     ) =>
                             {
+                                let icy_metaint = response
+                                    .headers()
+                                    .get("icy-metaint")
+                                    .and_then(|value| value.to_str().ok())
+                                    .and_then(|value| value.parse().ok());
                                 let buffer = Arc::new(std::sync::Mutex::new(Vec::new()));
                                 let task = spawn_playback_reader(response, Arc::clone(&buffer), None);
-                                radio_playbacks
-                                    .insert(listen.playback_id.clone(), RadioPlayback { task, buffer });
+                                radio_playbacks.insert(
+                                    listen.playback_id.clone(),
+                                    RadioPlayback { task, buffer, icy_metaint },
+                                );
                                 events.push((step.command_id.as_str(), "radio_listen_started"));
                             }
                             Ok(response) => {
@@ -4645,10 +4680,19 @@ async fn execute_scenario_steps<'a>(
                 let buffer = Arc::clone(&playback.buffer);
                 let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
                 let mut title: Option<String> = None;
+                if playback.icy_metaint != Some(DOCUMENTED_ICY_METAINT) {
+                    eprintln!(
+                        "assert_icy step {} failed: advertised icy-metaint {:?} is not the documented {DOCUMENTED_ICY_METAINT}",
+                        step.command_id, playback.icy_metaint
+                    );
+                    any_failed = true;
+                    events.push((step.command_id.as_str(), "assert_icy_mismatch"));
+                    continue;
+                }
                 while tokio::time::Instant::now() < deadline {
                     title = {
                         let guard = buffer.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                        parse_icy_stream_title(&guard)
+                        parse_icy_stream_title(&guard, usize::try_from(DOCUMENTED_ICY_METAINT).unwrap_or(usize::MAX))
                     };
                     if title.is_some() {
                         break;
@@ -4683,6 +4727,12 @@ async fn execute_scenario_steps<'a>(
                     // A max-only check also passes at zero before the
                     // encoder starts; scenarios order an ICY assertion
                     // first, so flowing audio already proves a run.
+                    // An exact check above zero fails on any observed
+                    // excess instead of converging into a pass.
+                    if assert_encoders.equals.is_some_and(|expected| expected >= 1 && count > expected) {
+                        last_count = Some(count);
+                        break;
+                    }
                     let ok = count_matches(count, assert_encoders.equals, assert_encoders.max);
                     if ok {
                         matched = true;
@@ -5670,11 +5720,17 @@ mod tests {
 
     #[test]
     fn ffprobe_probe_leaves_no_temp_file() {
-        let marker = "leak-check-7f3a";
-        let legacy = std::env::temp_dir().join(format!("tuliprox-testkit-segment-{marker}.ts"));
-        let _ = std::fs::remove_file(&legacy);
-        assert_eq!(ffprobe_video_codec(b"not a ts segment", marker), None);
-        assert!(!legacy.exists(), "probe temp file must not survive the call");
+        // The probe file uses a random name inside the given
+        // directory: after the helper returns, that directory must
+        // hold no probe file at all.
+        let dir = tempfile::tempdir().expect("probe dir");
+        assert_eq!(ffprobe_video_codec_in(b"not a ts segment", "leak-check-7f3a", dir.path()), None);
+        let leftovers: Vec<_> = std::fs::read_dir(dir.path())
+            .expect("probe dir readable")
+            .filter_map(Result::ok)
+            .map(|entry| entry.file_name())
+            .collect();
+        assert!(leftovers.is_empty(), "probe temp file must not survive the call: {leftovers:?}");
     }
 
     #[test]
@@ -5983,12 +6039,17 @@ mod tests {
         let mut block = title_text.as_bytes().to_vec();
         block.resize(units * 16, 0);
         bytes.extend_from_slice(&block);
-        assert_eq!(parse_icy_stream_title(&bytes).as_deref(), Some("Testkit Artist - Test Tone"),);
-        assert_eq!(parse_icy_stream_title(&bytes[..16_000]), None, "no length byte yet");
-        assert_eq!(parse_icy_stream_title(&bytes[..16_010]), None, "block incomplete");
+        assert_eq!(parse_icy_stream_title(&bytes, 16_000).as_deref(), Some("Testkit Artist - Test Tone"),);
+        assert_eq!(parse_icy_stream_title(&bytes[..16_000], 16_000), None, "no length byte yet");
+        assert_eq!(parse_icy_stream_title(&bytes[..16_010], 16_000), None, "block incomplete");
         let mut silent = vec![0xFFu8; 16_001];
         silent[16_000] = 0;
-        assert_eq!(parse_icy_stream_title(&silent), None, "a zero length carries no block");
+        assert_eq!(parse_icy_stream_title(&silent, 16_000), None, "a zero length carries no block");
+        assert_eq!(
+            parse_icy_stream_title(&bytes, 8_000),
+            None,
+            "the block is parsed at the advertised offset, not a fixed one"
+        );
     }
 
     #[test]
@@ -7245,7 +7306,7 @@ mod tests {
         let elapsed = started.elapsed();
         assert!(elapsed < Duration::from_secs(1), "poll sleep escaped timeout bound: {elapsed:?}");
         assert!(any_failed);
-        assert_eq!(events, vec![("poll", "api_status_mismatch"), ("poll", "api_request_success")]);
+        assert_eq!(events, vec![("poll", "api_status_mismatch")], "a failed poll must not report success");
         server.abort();
     }
 

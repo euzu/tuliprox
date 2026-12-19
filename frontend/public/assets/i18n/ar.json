@@ -3704,7 +3704,8 @@
     "SCROBBLING_DISCONNECT_FAILED": "تعذر قطع اتصال Last.fm.",
     "SCROBBLING_DISCONNECTED": "تم قطع اتصال Last.fm.",
     "SUBSONIC_PASSWORD_GENERATE_FAILED": "تعذر إنشاء كلمة مرور الموسيقى. مولد الأرقام العشوائية الآمن في المتصفح غير متاح؛ اكتب كلمة المرور يدويًا.",
-    "TV_CHANNEL_RESTARTED": "تم طلب إعادة تشغيل القناة التلفزيونية"
+    "TV_CHANNEL_RESTARTED": "تم طلب إعادة تشغيل القناة التلفزيونية",
+    "RADIO_STATION_REQUIRED": "أضف محطة راديو واحدة على الأقل قبل التطبيق."
   },
   "SETUP": {
     "DESC": {

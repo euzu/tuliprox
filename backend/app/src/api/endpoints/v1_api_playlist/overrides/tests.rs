@@ -1672,6 +1672,42 @@ async fn target_rewrite_verification_uses_the_patches_own_input() {
 }
 
 #[tokio::test]
+async fn target_rewrite_uses_alias_scoped_base_and_clears_masking_entry() {
+    let fixture = fixture();
+    fixture.install_sources(
+        vec![alias_input(1, CONFIG_INPUT, "zzz-alias")],
+        vec![ConfigSource { inputs: vec![CONFIG_INPUT.intern()], targets: vec![target(1, M3U_TARGET, m3u_output())] }],
+    );
+    fixture.write_input_playlist(CONFIG_INPUT, vec![m3u_record("p1", "Alpha [HD]", "G", PlaylistItemType::Live)]);
+    // Target sections iterate in name order and processing lets the
+    // later section win, so the zzz-alias entry is the effective base.
+    write_override_file(
+        &fixture.target_file(M3U_TARGET),
+        "schema_version: 1\ninputs:\n  m3u-input:\n    live:\n      p1:\n        name: Parent [HD]\n  zzz-alias:\n    live:\n      p1:\n        name: Alias [HD]\n",
+    );
+
+    let (status, body) =
+        fixture.get(&format!("/playlist/overrides/item?input={CONFIG_INPUT}&kind=live&id=p1&target_id=1")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["target_override"]["name"], "Alias [HD]", "effective alias entry is the rewrite base: {body}");
+
+    let base = fixture.revision("target", M3U_TARGET).await;
+    let mut body = save_body(
+        "target",
+        M3U_TARGET,
+        &base,
+        json!([patch(Some(CONFIG_INPUT), "live", "p1", json!({ "name": set("Alias") }))]),
+    );
+    body["rewrite"] = json!({ "mode": "regex", "pattern": "^(.*) \\[HD\\]$", "replacement": "$1" });
+    let (status, body) = fixture.post("/playlist/overrides", body).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let stored = std::fs::read_to_string(fixture.target_file(M3U_TARGET)).expect("target override file");
+    assert!(!stored.contains("Alias [HD]"), "the masking alias entry must not survive the rewrite save: {stored}");
+    assert!(stored.contains("name: Alias"), "the rewritten parent entry is stored: {stored}");
+}
+
+#[tokio::test]
 async fn rewrite_save_rejects_item_without_current_value() {
     let fixture = fixture();
     fixture.write_input_playlist(CONFIG_INPUT, vec![m3u_record("p1", "Alpha", "G", PlaylistItemType::Live)]);
@@ -1922,4 +1958,33 @@ async fn provenance_processed_row_comes_from_the_requested_input() {
         fixture.get(&format!("/playlist/overrides/item?target_id=1&input={OTHER_INPUT}&kind=live&id=42")).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["processed"]["name"], "B Processed", "the processed layer is the requested input's record: {body}");
+}
+
+#[test]
+fn revision_unchanged_distinguishes_conflict_from_match() {
+    assert!(super::revision_unchanged("r1", "r1").is_ok());
+    let err = super::revision_unchanged("r1", "r2").expect_err("changed revision must conflict");
+    match err {
+        super::OverrideApiError::Conflict { current_revision, .. } => assert_eq!(current_revision, "r2"),
+        other => panic!("expected conflict, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn stored_item_effective_picks_later_alias_section() {
+    let fixture = fixture();
+    fixture.install_sources(
+        vec![alias_input(1, CONFIG_INPUT, "zzz-alias")],
+        vec![ConfigSource { inputs: vec![CONFIG_INPUT.intern()], targets: vec![target(1, M3U_TARGET, m3u_output())] }],
+    );
+    let sources = fixture.app_state.app_config.sources.load();
+    let aliases = tuliprox_core::model::InputAliasMap::from_inputs(&sources.inputs);
+    assert_eq!(aliases.parent_of("zzz-alias"), Some(CONFIG_INPUT), "alias resolves to parent");
+    let yaml = "schema_version: 1\ninputs:\n  m3u-input:\n    live:\n      p1:\n        name: Parent [HD]\n  zzz-alias:\n    live:\n      p1:\n        name: Alias [HD]\n";
+    let (target_file, _) = shared::model::parse_target_override_file(yaml).expect("parse target file");
+    let parsed = crate::repository::ParsedOverrideFile::Target(target_file);
+    let item =
+        super::stored_item_effective(&parsed, CONFIG_INPUT, &aliases, shared::model::OverrideItemKind::Live, "p1")
+            .expect("effective item");
+    assert_eq!(item.name, shared::model::FieldDelta::Set("Alias [HD]".to_string()));
 }

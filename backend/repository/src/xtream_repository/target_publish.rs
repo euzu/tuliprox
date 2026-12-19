@@ -899,7 +899,7 @@ async fn replace_target_xtream_cluster_with_empty(
     cluster: XtreamCluster,
     mode: TargetEmptyReplacementMode,
     publication: Option<&OrdinaryPublication>,
-) -> Result<(), TuliproxError> {
+) -> (bool, Result<(), TuliproxError>) {
     #[cfg(not(test))]
     let _ = &mode;
     let paths = TargetEmptyClusterPaths::new(storage_path, cluster);
@@ -910,11 +910,18 @@ async fn replace_target_xtream_cluster_with_empty(
     for path in lock_paths {
         file_locks.push(app_config.file_locks.write_lock(path).await);
     }
-    OrdinaryPublication::begin(publication)?;
-    let staging_artifacts = BPlusTreeStagingArtifacts::new(&paths.published_database, &paths.staging_database)
-        .map_err(|error| {
-            TuliproxError::RepositoryXtream(format!("Failed to prepare empty {cluster} target: {error}"))
-        })?;
+    if let Err(err) = OrdinaryPublication::begin(publication) {
+        return (false, Err(err));
+    }
+    let staging_artifacts = match BPlusTreeStagingArtifacts::new(&paths.published_database, &paths.staging_database) {
+        Ok(artifacts) => artifacts,
+        Err(error) => {
+            return (
+                false,
+                Err(TuliproxError::RepositoryXtream(format!("Failed to prepare empty {cluster} target: {error}"))),
+            );
+        }
+    };
 
     let operation = async {
         #[cfg(test)]
@@ -977,14 +984,18 @@ async fn replace_target_xtream_cluster_with_empty(
 
     let cleanup = cleanup_target_empty_staging(&staging_artifacts, &paths.staging_categories);
     match (operation, cleanup) {
-        (Ok(()), Ok(())) => Ok(()),
-        (Err(error), Ok(())) => Err(error),
-        (Ok(()), Err(cleanup_error)) => Err(TuliproxError::RepositoryXtream(format!(
-            "Empty {cluster} target cluster was published, but staging cleanup failed: {cleanup_error}"
-        ))),
-        (Err(error), Err(cleanup_error)) => {
-            Err(TuliproxError::RepositoryXtream(format!("{error}; staging cleanup also failed: {cleanup_error}")))
-        }
+        (Ok(()), Ok(())) => (true, Ok(())),
+        (Err(error), Ok(())) => (false, Err(error)),
+        (Ok(()), Err(cleanup_error)) => (
+            true,
+            Err(TuliproxError::RepositoryXtream(format!(
+                "Empty {cluster} target cluster was published, but staging cleanup failed: {cleanup_error}"
+            ))),
+        ),
+        (Err(error), Err(cleanup_error)) => (
+            false,
+            Err(TuliproxError::RepositoryXtream(format!("{error}; staging cleanup also failed: {cleanup_error}"))),
+        ),
     }
 }
 
@@ -1134,7 +1145,7 @@ pub async fn xtream_write_playlist(
         None,
     )
     .await
-    .map(|_| ())
+    .1
 }
 
 #[cfg(test)]
@@ -1144,7 +1155,7 @@ pub(crate) async fn xtream_write_playlist_with_injected_empty_replacement_failur
     playlist: &mut [PlaylistGroup],
     replace_empty_clusters: ClusterFlags,
     failure: TargetEmptyReplacementFailure,
-) -> Result<(), TuliproxError> {
+) -> (bool, Result<(), TuliproxError>) {
     xtream_write_playlist_with_mode(
         app_cfg,
         target,
@@ -1154,13 +1165,14 @@ pub(crate) async fn xtream_write_playlist_with_injected_empty_replacement_failur
         None,
     )
     .await
-    .map(|_| ())
 }
 
 /// Writes the target clusters and reports whether any lineup
-/// database was committed. Clusters kept because they carry no
-/// items and no empty replacement was accepted write nothing and
-/// report `false` for that cluster.
+/// database was committed, separately from any publication error:
+/// a cluster committed before a later failure still reports `true`
+/// alongside the error. Clusters kept because they carry no items
+/// and no empty replacement was accepted write nothing and report
+/// `false` for that cluster.
 pub(crate) async fn xtream_write_playlist_with_mode(
     app_cfg: &Arc<AppConfig>,
     target: &ConfigTarget,
@@ -1168,14 +1180,21 @@ pub(crate) async fn xtream_write_playlist_with_mode(
     replace_empty_clusters: ClusterFlags,
     empty_replacement_mode: TargetEmptyReplacementMode,
     publication: Option<&OrdinaryPublication>,
-) -> Result<bool, TuliproxError> {
+) -> (bool, Result<(), TuliproxError>) {
     let path = {
         let config = app_cfg.config.load();
-        ensure_xtream_storage_path(&config, target.name.as_str()).await?
+        match ensure_xtream_storage_path(&config, target.name.as_str()).await {
+            Ok(path) => path,
+            Err(err) => return (false, Err(err)),
+        }
     };
     let _category_view = app_cfg.file_locks.write_lock(&super::xtream_category_view_lock_path(&path)).await;
     let TargetPlaylistRows { mut streams, categories } = TargetPlaylistRows::prepare(playlist, &path).await;
-    let mut errors = persist_target_categories(app_cfg, &path, categories, replace_empty_clusters, publication).await?;
+    let mut errors =
+        match persist_target_categories(app_cfg, &path, categories, replace_empty_clusters, publication).await {
+            Ok(errors) => errors,
+            Err(err) => return (false, Err(err)),
+        };
     let mut lineup_written = false;
 
     // Process each cluster sequentially to avoid holding multiple fully
@@ -1183,17 +1202,17 @@ pub(crate) async fn xtream_write_playlist_with_mode(
     for cluster in XTREAM_CLUSTER {
         let items = streams.take(cluster);
         if items.is_empty() && replace_empty_clusters.contains(cluster_flag(cluster)) {
-            match replace_target_xtream_cluster_with_empty(
+            let (committed, result) = replace_target_xtream_cluster_with_empty(
                 app_cfg,
                 &path,
                 cluster,
                 empty_replacement_mode.clone(),
                 publication,
             )
-            .await
-            {
-                Ok(()) => lineup_written = true,
-                Err(error) => errors.push(format!("Persisting empty {cluster} target cluster failed: {error}")),
+            .await;
+            lineup_written |= committed;
+            if let Err(error) = result {
+                errors.push(format!("Persisting empty {cluster} target cluster failed: {error}"));
             }
             continue;
         }
@@ -1218,10 +1237,10 @@ pub(crate) async fn xtream_write_playlist_with_mode(
     }
 
     if !errors.is_empty() {
-        return Err(TuliproxError::Config(errors.join("\n")));
+        return (lineup_written, Err(TuliproxError::Config(errors.join("\n"))));
     }
 
-    Ok(lineup_written)
+    (lineup_written, Ok(()))
 }
 
 /// Write ordinary category collections under the caller's category-view lock.

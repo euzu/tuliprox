@@ -538,6 +538,32 @@ struct MergedOverrideEntry {
     pending: bool,
 }
 
+/// The winning target-layer entry per (parent, key): sections are
+/// normalized to their parent and the later section in file order
+/// wins wholesale, exactly as processing resolves the target
+/// lookup. Fields of a discarded colliding entry never leak into
+/// the winner.
+fn target_override_winners(
+    file: &shared::model::TargetOverrideFile,
+    aliases: &InputAliasMap,
+) -> HashMap<(Arc<str>, OverrideKey), ItemOverride> {
+    let mut winners: HashMap<(Arc<str>, OverrideKey), ItemOverride> = HashMap::new();
+    for (section_name, sections) in &file.inputs {
+        let normalized = aliases.parent_of(section_name).unwrap_or(section_name.as_str());
+        let parent_arc: Arc<str> = Arc::from(normalized);
+        for (kind, section) in [
+            (OverrideItemKind::Live, &sections.live),
+            (OverrideItemKind::Vod, &sections.vod),
+            (OverrideItemKind::Series, &sections.series),
+        ] {
+            for (id, ov) in section {
+                winners.insert((Arc::clone(&parent_arc), OverrideKey::new(kind, id.as_str())), ov.clone());
+            }
+        }
+    }
+    winners
+}
+
 /// Merges saved override values into target playlist items with ONE lookup per item,
 /// assigns `override_state` and computes `epg_state` for live items.
 pub async fn apply_overlay_target(items: &mut [UiPlaylistItem], target: &ConfigTarget, app_state: &Arc<AppState>) {
@@ -581,30 +607,18 @@ pub async fn apply_overlay_target(items: &mut [UiPlaylistItem], target: &ConfigT
         }
     }
 
-    // 2. Overlay target overrides
+    // 2. Overlay target overrides: select the winner per key
+    // first, then merge that single entry over the input layer.
     if let Some(loaded) = &target_file {
         if let OverrideParseResult::Valid { file: ParsedOverrideFile::Target(file), .. } = &loaded.parsed {
-            for (parent_name, sections) in &file.inputs {
-                // Target sections may be scoped to an alias; the
-                // lookup keys parents, like hidden-row resolution.
-                let normalized = aliases.parent_of(parent_name.as_str()).unwrap_or(parent_name.as_str());
-                let parent_arc: Arc<str> = Arc::from(normalized);
-                for (kind, section) in [
-                    (OverrideItemKind::Live, &sections.live),
-                    (OverrideItemKind::Vod, &sections.vod),
-                    (OverrideItemKind::Series, &sections.series),
-                ] {
-                    for (id, ov) in section {
-                        let key = OverrideKey::new(kind, id.as_str());
-                        merged_lookup
-                            .entry((Arc::clone(&parent_arc), key))
-                            .and_modify(|existing| {
-                                merge_item_override(&mut existing.ov, ov);
-                                existing.pending = existing.pending || target_pending;
-                            })
-                            .or_insert_with(|| MergedOverrideEntry { ov: ov.clone(), pending: target_pending });
-                    }
-                }
+            for (key, ov) in target_override_winners(file, &aliases) {
+                merged_lookup
+                    .entry(key)
+                    .and_modify(|existing| {
+                        merge_item_override(&mut existing.ov, &ov);
+                        existing.pending = existing.pending || target_pending;
+                    })
+                    .or_insert_with(|| MergedOverrideEntry { ov: ov.clone(), pending: target_pending });
             }
         }
     }
@@ -1716,5 +1730,60 @@ mod tests {
         assert_eq!(items[0].title.as_ref(), "Edited Title", "the alias-scoped override applies to the parent row");
         let meta = items[0].explorer_meta.as_ref().expect("explorer meta");
         assert!(meta.override_state.edited, "the restored row must report edited");
+    }
+}
+
+#[cfg(test)]
+mod winner_tests {
+    use super::*;
+    use crate::model::ConfigInputAlias;
+    use shared::model::InputOverrideSections;
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn target_winners_keep_only_the_winning_sections_fields() {
+        let alias = ConfigInputAlias {
+            id: 0,
+            name: Arc::from("zzz-alias"),
+            url: "http://alias.example/live".to_string(),
+            username: None,
+            password: None,
+            priority: 0,
+            max_connections: 1,
+            exp_date: None,
+            enabled: true,
+            stalker: None,
+            account_disabled_reason: None,
+        };
+        let parent = Arc::new(ConfigInput {
+            id: 1,
+            enabled: true,
+            name: Arc::from("parent-a"),
+            aliases: Some(vec![alias]),
+            ..ConfigInput::default()
+        });
+        let aliases = InputAliasMap::from_inputs(&[parent]);
+
+        let entry = |ov: ItemOverride| {
+            let mut live = BTreeMap::new();
+            live.insert("1".to_string(), ov);
+            InputOverrideSections { live, vod: BTreeMap::new(), series: BTreeMap::new() }
+        };
+        let mut inputs = BTreeMap::new();
+        inputs.insert(
+            "parent-a".to_string(),
+            entry(ItemOverride { name: FieldDelta::Set("ParentName".to_string()), ..Default::default() }),
+        );
+        inputs.insert(
+            "zzz-alias".to_string(),
+            entry(ItemOverride { epg_channel_id: FieldDelta::Set("epg-1".to_string()), ..Default::default() }),
+        );
+        let file = shared::model::TargetOverrideFile { schema_version: 1, inputs };
+
+        let winners = target_override_winners(&file, &aliases);
+        let winner =
+            winners.get(&(Arc::from("parent-a"), OverrideKey::new(OverrideItemKind::Live, "1"))).expect("winner entry");
+        assert!(winner.name.is_keep(), "discarded parent entry fields must not leak: {:?}", winner.name);
+        assert_eq!(winner.epg_channel_id, FieldDelta::Set("epg-1".to_string()));
     }
 }

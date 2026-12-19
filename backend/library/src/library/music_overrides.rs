@@ -834,11 +834,25 @@ impl MusicOverrideStore {
         let paths: Vec<String> = map.keys().cloned().collect();
         for path in paths {
             let Some(entry) = map.get_mut(&path) else { continue };
-            if live_paths.contains(&path) || Path::new(&path).exists() {
+            if live_paths.contains(&path) {
                 if entry.missing_since_ms.take().is_some() {
                     changed = true;
                 }
                 continue;
+            }
+            // A lookup error (for example a directory without
+            // search permission) proves nothing about the file:
+            // keep the override and its stamp untouched. Only a
+            // confirmed missing file starts or advances retention.
+            match Path::new(&path).try_exists() {
+                Ok(true) => {
+                    if entry.missing_since_ms.take().is_some() {
+                        changed = true;
+                    }
+                    continue;
+                }
+                Err(_) => continue,
+                Ok(false) => {}
             }
             match entry.missing_since_ms {
                 None => {
@@ -1109,6 +1123,35 @@ mod tests {
         let other = store.get("/music/b.mp3").await.expect("load b").expect("kept b");
         assert_eq!(other.missing_since_ms, Some(1000), "a non-live path keeps its stamp");
         assert_eq!(store.clear_live_stamps(&live).await.expect("clear again"), 0);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn prune_preserves_overrides_behind_an_inaccessible_directory() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().expect("temp dir");
+        let album_dir = dir.path().join("Artist").join("Album");
+        tokio::fs::create_dir_all(&album_dir).await.expect("album dir creates");
+        let track_file = album_dir.join("01 - Song.mp3");
+        tokio::fs::write(&track_file, b"audio").await.expect("track file writes");
+        let store = MusicOverrideStore::new(dir.path().join("storage"), Arc::new(Mutex::new(())));
+        let patch = TrackMetadataPatch { title: Some(Some("Kept".to_string())), ..TrackMetadataPatch::default() };
+        let track_path = track_file.to_string_lossy().into_owned();
+        store.apply(&track_path, &patch, 0).await.expect("apply");
+        let empty: HashSet<String> = HashSet::new();
+        let day = 24 * 60 * 60 * 1000_i64;
+
+        std::fs::set_permissions(&album_dir, std::fs::Permissions::from_mode(0o000)).expect("album dir locked");
+        let locked_prune = store.prune_orphans(&empty, 1000 + 31 * day).await;
+        std::fs::set_permissions(&album_dir, std::fs::Permissions::from_mode(0o755)).expect("album dir restored");
+        assert_eq!(locked_prune.expect("locked prune"), 0, "an inaccessible file must not be pruned");
+        let entry = store.get(&track_path).await.expect("load").expect("override kept while inaccessible");
+        assert_eq!(entry.missing_since_ms, None, "an inaccessible file must not be stamped missing");
+
+        assert_eq!(store.prune_orphans(&empty, 1000 + 31 * day).await.expect("accessible prune"), 0);
+        let entry = store.get(&track_path).await.expect("load").expect("kept");
+        assert_eq!(entry.missing_since_ms, None, "an existing file is never stamped missing");
     }
 
     #[tokio::test]

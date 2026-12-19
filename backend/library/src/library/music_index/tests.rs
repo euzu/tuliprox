@@ -1366,6 +1366,29 @@ fn rebuild_flight_coalesces_triggers_into_one_follow_up() {
 }
 
 #[test]
+fn older_success_invalidation_preserves_newer_rebuild_retry() {
+    // Losing order: the older rebuild finishes and releases the
+    // flight, a newer rebuild begins and fails and claims the
+    // retry, and only then does the older success invalidate.
+    // The newer retry must survive the older invalidation.
+    let holder = MusicIndexHolder::new();
+    let first = holder.try_begin_rebuild().expect("first flight claims the slot");
+    let first_generation = first.generation();
+    assert!(first.finish().is_none(), "clean first flight releases the slot");
+
+    let second = holder.try_begin_rebuild().expect("newer flight claims the slot");
+    assert!(second.generation() > first_generation);
+    assert!(second.finish().is_none(), "clean newer flight releases the slot");
+    let retry_claim = holder.claim_rebuild_retry().expect("newer failure claims the retry");
+
+    holder.invalidate_rebuild_retry_for_generation(first_generation);
+    assert!(
+        holder.release_rebuild_retry(retry_claim),
+        "an older success must not cancel a retry a newer rebuild scheduled"
+    );
+}
+
+#[test]
 fn rebuild_retry_claim_coalesces_to_one_pending_timer() {
     let holder = MusicIndexHolder::new();
     let first = holder.claim_rebuild_retry().expect("first failure claims the retry");
@@ -1374,7 +1397,10 @@ fn rebuild_retry_claim_coalesces_to_one_pending_timer() {
     assert!(holder.release_rebuild_retry(first), "the owning timer releases its claim when it fires");
     let second = holder.claim_rebuild_retry().expect("a later failure claims the retry again");
     assert!(second > first);
-    holder.invalidate_rebuild_retry();
+    let flight = holder.try_begin_rebuild().expect("a successful rebuild claims the flight");
+    let generation = flight.generation();
+    assert!(flight.finish().is_none(), "clean flight releases the slot");
+    holder.invalidate_rebuild_retry_for_generation(generation);
     assert!(!holder.release_rebuild_retry(second), "a successful rebuild invalidates the pending timer");
     assert!(holder.claim_rebuild_retry().is_some(), "invalidation frees the claim for the next failure");
 }

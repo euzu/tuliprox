@@ -1624,13 +1624,70 @@ async fn finalize_target_views<E: EventSink + Clone + 'static, M: MetadataUpdate
             hidden_eligible_items.iter().any(|item| filter.filter(&ValueProvider { pli: item, match_as_ascii: false }))
         })
         .collect();
+    // Per-output cluster authority for Xtream: a cluster the output
+    // filter admits no surviving item of, whose last admitted item a
+    // hide removed, may publish empty for this output alone.
+    let hidden_emptied_output_clusters: Vec<ClusterFlags> = target
+        .output
+        .iter()
+        .map(|output| {
+            if !matches!(output, tuliprox_core::model::TargetOutput::Xtream(_)) {
+                return ClusterFlags::empty();
+            }
+            let source: &[PlaylistGroup] = finalized_xtream.as_deref().unwrap_or(&finalized_base);
+            let filtered = output.filter().map(|filter| tuliprox_core::model::apply_filter_to_playlist(source, filter));
+            let surviving: &[PlaylistGroup] = filtered.as_deref().unwrap_or(source);
+            let mut surviving_clusters = ClusterFlags::empty();
+            for group in surviving {
+                if !group.channels.is_empty() {
+                    surviving_clusters.insert(match group.xtream_cluster {
+                        XtreamCluster::Live => ClusterFlags::Live,
+                        XtreamCluster::Video => ClusterFlags::Vod,
+                        XtreamCluster::Series => ClusterFlags::Series,
+                    });
+                }
+            }
+            let mut emptied = ClusterFlags::empty();
+            for item in &hidden_eligible_items {
+                let passes = output
+                    .filter()
+                    .is_none_or(|filter| filter.filter(&ValueProvider { pli: item, match_as_ascii: false }));
+                if passes {
+                    emptied.insert(match item.header.xtream_cluster {
+                        XtreamCluster::Live => ClusterFlags::Live,
+                        XtreamCluster::Video => ClusterFlags::Vod,
+                        XtreamCluster::Series => ClusterFlags::Series,
+                    });
+                }
+            }
+            emptied.remove(surviving_clusters);
+            emptied
+        })
+        .collect();
+    // The persist filter runs during finalization, after the
+    // prepare-time empty decision. A hide whose last
+    // persist-admitted item is gone authorizes the empty result
+    // even when a persist-rejected sibling survived the pipeline.
+    let finalized_empty = !finalized_base.iter().any(|group| !group.channels.is_empty())
+        && finalized_xtream.as_deref().is_none_or(|xtream| !xtream.iter().any(|group| !group.channels.is_empty()));
+    let intentional_empty = prepared.intentional_empty
+        || (finalized_empty
+            && target.filter.persist.is_some()
+            && hidden_eligible_items.iter().any(|item| {
+                target
+                    .filter
+                    .persist
+                    .as_ref()
+                    .is_none_or(|filter| filter.filter(&ValueProvider { pli: item, match_as_ascii: false }))
+            }));
     let options = TargetPlaylistPersistOptions {
         accepted_empty_clusters: prepared.accepted_empty_clusters | prepared.hidden_empty_clusters,
         replace_target_contents: ctx.replace_target_contents,
         replacement_deadline: ctx.publication_deadline.clone().filter(|_| ctx.replace_target_contents),
         library_empty,
-        intentional_empty: prepared.intentional_empty,
+        intentional_empty,
         hidden_emptied_outputs,
+        hidden_emptied_output_clusters,
         publication_plan: views.publication_plan,
         // The music catalog publishes inside the protected publication
         // below, never after it: cancellation cannot publish the

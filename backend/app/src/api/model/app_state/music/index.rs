@@ -65,12 +65,13 @@ impl AppState {
             return;
         };
         loop {
-            let completed = self.rebuild_music_index_once(guard.generation()).await;
+            let generation = guard.generation();
+            let completed = self.rebuild_music_index_once(generation).await;
             if let Some(next) = guard.finish() {
                 guard = next;
             } else {
                 if completed {
-                    self.music_index.invalidate_rebuild_retry();
+                    self.music_index.invalidate_rebuild_retry_for_generation(generation);
                 } else {
                     self.schedule_music_index_rebuild_retry();
                 }
@@ -162,7 +163,13 @@ impl AppState {
         let live_paths: std::collections::HashSet<String> =
             entries.iter().map(|entry| entry.file_path.clone()).collect();
         if let Err(err) = overrides_store.clear_live_stamps(&live_paths).await {
+            // A failed reset leaves the old durable stamp in place.
+            // Publishing anyway would let a later complete prune
+            // count a short absence from that old stamp, so fail
+            // the rebuild and let the retry reset it once storage
+            // recovers. Pruning stays gated on catalog_complete.
             error!("Music override stamp reset failed: {err}");
+            return false;
         }
         if catalog_complete {
             let now_ms = std::time::SystemTime::now()
@@ -585,6 +592,76 @@ mod tests {
         assert_eq!(live.missing_since_ms, None, "a readable track clears its stamp on every rebuild");
         let gone = store.get("/music/Gone.mp3").await.expect("gone override loads").expect("gone override kept");
         assert_eq!(gone.missing_since_ms, stamped.missing_since_ms, "an unknown path keeps its stamp untouched");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn rebuild_with_a_failed_stamp_reset_keeps_the_previous_index_for_retry() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let music_root = dir.path().join("music");
+        tokio::fs::create_dir_all(&music_root).await.expect("music root creates");
+        let config = music_test_config(dir.path(), &music_root);
+        let state = crate::api::model::create_test_app_state(config);
+        state.app_config.sources.store(Arc::new(music_target_sources(true)));
+        let storage_path =
+            crate::library::resolve_metadata_storage_path(None, dir.path().to_str().expect("utf8 temp path"));
+        let storage = crate::library::MetadataStorage::new(storage_path.clone());
+        storage.initialize().await.expect("storage initializes");
+        let track_path = music_root.join("Artist").join("Album").join("01 - Song.mp3");
+        let track_path = track_path.to_string_lossy().into_owned();
+        let store = state.music_override_store();
+        let patch =
+            crate::library::TrackMetadataPatch { title: Some(Some("Edited Song".to_string())), ..Default::default() };
+        store.apply(&track_path, &patch, 1000).await.expect("live override applies");
+
+        // A complete rebuild over an empty catalog stamps the override.
+        state.rebuild_music_index().await;
+        let stamped = store.get(&track_path).await.expect("live override loads").expect("live override kept");
+        let stamp = stamped.missing_since_ms.expect("complete rebuild stamps a missing override");
+        let published_before = state.music_index.built_at_ms();
+
+        // The track row returns while another row is unreadable, so
+        // pruning is skipped and only the stamp reset can clear the
+        // old stamp. The override directory stays readable but
+        // rejects the save, so the reset fails.
+        let entry = crate::library::MetadataCacheEntry::new(
+            track_path.clone(),
+            10,
+            1,
+            crate::library::MediaMetadata::Music(crate::library::MusicMetadata {
+                title: "Song".to_string(),
+                artist: "Artist".to_string(),
+                album: "Album".to_string(),
+                ..crate::library::MusicMetadata::default()
+            }),
+        );
+        storage.store(&entry).await.expect("valid entry stores");
+        tokio::fs::write(storage_path.join("library").join("broken.json"), "not json")
+            .await
+            .expect("broken catalog writes");
+        std::fs::set_permissions(&storage_path, std::fs::Permissions::from_mode(0o500))
+            .expect("override directory locked");
+        let locked_rebuild = state.rebuild_music_index_once(state.music_index.begin_rebuild()).await;
+        std::fs::set_permissions(&storage_path, std::fs::Permissions::from_mode(0o700))
+            .expect("override directory restored");
+
+        assert!(!locked_rebuild, "a failed stamp reset must report the rebuild as failed for retry");
+        assert_eq!(
+            state.music_index.built_at_ms(),
+            published_before,
+            "a failed stamp reset must not publish over the previous index"
+        );
+        assert_eq!(state.music_index.track_count(), 0, "the previous empty index stays live");
+
+        // After storage recovers, the retry clears the stamp.
+        tokio::fs::remove_file(storage_path.join("library").join("broken.json")).await.expect("broken row removed");
+        state.rebuild_music_index().await;
+        assert_eq!(state.music_index.track_count(), 1);
+        let cleared = store.get(&track_path).await.expect("live override loads").expect("live override kept");
+        assert_eq!(cleared.missing_since_ms, None, "the retried rebuild clears the stamp");
+        let _ = stamp;
     }
 
     #[tokio::test]

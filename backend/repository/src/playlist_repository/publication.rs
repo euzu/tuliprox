@@ -185,6 +185,11 @@ pub struct TargetPlaylistPersistOptions {
     /// eligible item, so this output publishes empty while the
     /// target itself stays non-empty.
     pub hidden_emptied_outputs: Vec<bool>,
+    /// Per-output hide-driven empty clusters, aligned with
+    /// `target.output`: a cluster this output admits no surviving
+    /// item of, whose last admitted item a hide removed. Only
+    /// Xtream outputs consume these flags.
+    pub hidden_emptied_output_clusters: Vec<ClusterFlags>,
     pub publication_plan: PlaylistPublicationPlan,
     /// The target music catalog to publish with the outputs. `None`
     /// leaves the stored catalog untouched; `Some` replaces it in the
@@ -202,6 +207,7 @@ impl Default for TargetPlaylistPersistOptions {
             library_empty: LibraryEmptyPublication::None,
             intentional_empty: false,
             hidden_emptied_outputs: Vec::new(),
+            hidden_emptied_output_clusters: Vec::new(),
             publication_plan: PlaylistPublicationPlan::Ordinary,
             music_track_ids: None,
         }
@@ -301,7 +307,7 @@ pub(super) async fn persist_xtream_target_playlist(
     accepted_empty_clusters: ClusterFlags,
     mode: TargetPersistenceMode,
     publication: Option<&OrdinaryPublication>,
-) -> Result<bool, TuliproxError> {
+) -> (bool, Result<(), TuliproxError>) {
     #[cfg(test)]
     if let TargetPersistenceMode::FailEmptyReplacementAt(failure) = mode {
         return crate::xtream_write_playlist_with_injected_empty_replacement_failure(
@@ -311,8 +317,7 @@ pub(super) async fn persist_xtream_target_playlist(
             accepted_empty_clusters,
             failure,
         )
-        .await
-        .map(|()| true);
+        .await;
     }
     #[cfg(not(test))]
     let _ = mode;

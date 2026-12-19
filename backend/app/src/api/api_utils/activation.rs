@@ -131,88 +131,107 @@ pub(super) async fn activate_session_before_stream_open_with_playback_id(
     };
 
     if connection_permission == UserConnectionPermission::GracePeriod {
-        let mut placeholder_identity =
-            loaded_session.as_ref().and_then(|s| s.as_ref().map(tuliprox_session::UserSession::identity));
-        if loaded_session.as_ref().is_none_or(Option::is_none) {
-            let (version, identity, created) = app_state
-                .active_users
-                .ensure_user_session_placeholder_with_identity(placeholder_params, playback_id, true)
-                .await;
-            if created {
-                cleanup_guard.arm(identity, version);
-            }
-            placeholder_identity = Some(identity);
+        // Always ensure: inserting arms this call's cleanup, and
+        // adopting advances the transition version under the
+        // write lock, so a racing creator's late cleanup (fenced
+        // by the insertion version) cannot end this retry.
+        let (version, identity, created) = app_state
+            .active_users
+            .ensure_user_session_placeholder_with_identity(placeholder_params, playback_id, true)
+            .await;
+        if created {
+            cleanup_guard.arm(identity, version);
         }
-        // Materialize grace lifecycle under the guard so the session state is consistent.
-        let current_session = match loaded_session {
-            Some(Some(session)) => Some(session),
-            _ => app_state.active_users.get_and_update_user_session(&user.username, session_token).await,
-        };
-        let (_, resolved_grace) = match current_session.as_ref().map(|s| &s.lifecycle) {
+        let placeholder_identity = Some(identity);
+        let mut transition_version = Some(version);
+        // Materialize grace lifecycle under the guard so the
+        // session state is consistent. Only a snapshot of the
+        // ensured incarnation may drive the match, and a mark
+        // that finds no session reports no grace success.
+        let current_session = app_state
+            .active_users
+            .get_and_update_user_session(&user.username, session_token)
+            .await
+            .filter(|session| session.identity() == identity);
+        let (resolved_grace, materialized) = match current_session.as_ref().map(|s| &s.lifecycle) {
             Some(crate::api::model::PlaybackLifecycle::PendingProvider { .. }) => {
-                // Session already in PendingProvider — refresh deadline.
+                // Session already in PendingProvider - refresh deadline.
                 let deadline = current_time_secs().saturating_add(app_state.get_grace_options().timeout_secs);
-                let _ = app_state
+                match app_state
                     .active_users
-                    .mark_pending_provider(&user.username, session_token, PendingProviderReason::GraceHold, deadline)
-                    .await;
-                (
-                    crate::api::model::PlaybackLifecycle::PendingProvider {
-                        data: crate::api::model::PendingProviderState {
-                            reason_code: PendingProviderReason::GraceHold,
-                            created_at: current_time_secs(),
-                            deadline,
-                            version: current_session.as_ref().map_or(0, |s| {
-                                if let crate::api::model::PlaybackLifecycle::PendingProvider { data } = &s.lifecycle {
-                                    data.version
-                                } else {
-                                    0
-                                }
-                            }),
-                            wake_source: None,
-                        },
-                    },
-                    Some(crate::api::model::GraceMode::Hold),
-                )
+                    .mark_pending_provider_with_transition_version(
+                        &user.username,
+                        session_token,
+                        PendingProviderReason::GraceHold,
+                        deadline,
+                    )
+                    .await
+                {
+                    Some((_, committed_version)) => {
+                        cleanup_guard.rearm_version(committed_version);
+                        transition_version = Some(committed_version);
+                        (Some(crate::api::model::GraceMode::Hold), true)
+                    }
+                    None => (None, false),
+                }
             }
             Some(crate::api::model::PlaybackLifecycle::GraceActive) => {
-                (crate::api::model::PlaybackLifecycle::GraceActive, Some(crate::api::model::GraceMode::Instant))
+                (Some(crate::api::model::GraceMode::Instant), true)
             }
-            _ => {
+            Some(_) => {
                 let hold_stream = granted_grace_mode.map_or_else(
                     || item_type.is_live() || item_type.is_live_adaptive(),
                     |mode| matches!(mode, crate::api::model::GraceMode::Hold),
                 );
                 if hold_stream {
                     let deadline = current_time_secs().saturating_add(app_state.get_grace_options().timeout_secs);
-                    let _ = app_state
+                    match app_state
                         .active_users
-                        .mark_pending_provider(
+                        .mark_pending_provider_with_transition_version(
                             &user.username,
                             session_token,
                             PendingProviderReason::GraceHold,
                             deadline,
                         )
-                        .await;
-                    (
-                        crate::api::model::PlaybackLifecycle::PendingProvider {
-                            data: crate::api::model::PendingProviderState {
-                                reason_code: PendingProviderReason::GraceHold,
-                                created_at: current_time_secs(),
-                                deadline,
-                                version: 1,
-                                wake_source: None,
-                            },
-                        },
-                        Some(crate::api::model::GraceMode::Hold),
-                    )
+                        .await
+                    {
+                        Some((_, committed_version)) => {
+                            cleanup_guard.rearm_version(committed_version);
+                            transition_version = Some(committed_version);
+                            (Some(crate::api::model::GraceMode::Hold), true)
+                        }
+                        None => (None, false),
+                    }
                 } else {
-                    app_state.active_users.mark_grace_active(&user.username, session_token).await;
-                    (crate::api::model::PlaybackLifecycle::GraceActive, Some(crate::api::model::GraceMode::Instant))
+                    match app_state
+                        .active_users
+                        .mark_grace_active_with_transition_version(&user.username, session_token)
+                        .await
+                    {
+                        Some(committed_version) => {
+                            cleanup_guard.rearm_version(committed_version);
+                            transition_version = Some(committed_version);
+                            (Some(crate::api::model::GraceMode::Instant), true)
+                        }
+                        None => (None, false),
+                    }
                 }
             }
+            None => (None, false),
         };
         cleanup_guard.disarm();
+        if !materialized {
+            return PlaybackActivationResult {
+                admission: crate::api::model::ConnectionAdmission::exhausted(
+                    tuliprox_session::AdmissionRejectionReason::UserConnectionsExhausted,
+                    Some(connection_kind),
+                ),
+                grace_mode: None,
+                grace_context: None,
+                placeholder_transition_version: transition_version,
+                placeholder_identity,
+            };
+        }
         return PlaybackActivationResult {
             admission: crate::api::model::ConnectionAdmission::from_permission(
                 connection_permission,
@@ -220,7 +239,7 @@ pub(super) async fn activate_session_before_stream_open_with_playback_id(
             ),
             grace_mode: resolved_grace,
             grace_context: None,
-            placeholder_transition_version: None,
+            placeholder_transition_version: transition_version,
             placeholder_identity,
         };
     }
@@ -328,22 +347,54 @@ pub(super) async fn activate_session_before_stream_open_with_playback_id(
         .await;
         (result, Some(version), Some(identity))
     };
-    let admission = result.admission;
-    let grace_mode = result.grace_mode;
-    let grace_context = result.grace_context;
+    let mut admission = result.admission;
+    let mut grace_mode = result.grace_mode;
+    let mut grace_context = result.grace_context;
+    let mut placeholder_transition_version = placeholder_transition_version;
 
     if admission.permission() == UserConnectionPermission::GracePeriod {
-        if matches!(grace_mode, Some(crate::api::model::GraceMode::Hold)) {
+        // Each mark advances the transition version this
+        // activation's own guard fences by: follow it so a
+        // cancel still ends the placeholder, and report the
+        // committed version to the caller. A mark that finds
+        // no session materialized nothing, so the grace
+        // success must not stand.
+        let committed_version = if matches!(grace_mode, Some(crate::api::model::GraceMode::Hold)) {
             // Hold: session waits for provider slot. Does not count until provider is acquired.
             let deadline = current_time_secs().saturating_add(app_state.get_grace_options().timeout_secs);
-            let _ = app_state
-                .active_users
-                .mark_pending_provider(&user.username, session_token, PendingProviderReason::GraceHold, deadline)
-                .await;
+            Some(
+                app_state
+                    .active_users
+                    .mark_pending_provider_with_transition_version(
+                        &user.username,
+                        session_token,
+                        PendingProviderReason::GraceHold,
+                        deadline,
+                    )
+                    .await
+                    .map(|(_, committed_version)| committed_version),
+            )
         } else if matches!(grace_mode, Some(crate::api::model::GraceMode::Instant)) {
             // Instant: session is provisionally active immediately. Counts against admission limits
             // until the grace window resolves (success -> Active, failure -> Expired).
-            app_state.active_users.mark_grace_active(&user.username, session_token).await;
+            Some(app_state.active_users.mark_grace_active_with_transition_version(&user.username, session_token).await)
+        } else {
+            None
+        };
+        match committed_version {
+            Some(Some(committed_version)) => {
+                cleanup_guard.rearm_version(committed_version);
+                placeholder_transition_version = Some(committed_version);
+            }
+            Some(None) => {
+                admission = crate::api::model::ConnectionAdmission::exhausted(
+                    tuliprox_session::AdmissionRejectionReason::UserConnectionsExhausted,
+                    admission.kind(),
+                );
+                grace_mode = None;
+                grace_context = None;
+            }
+            None => {}
         }
     }
 

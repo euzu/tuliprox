@@ -3712,7 +3712,8 @@
     "SCROBBLING_DISCONNECT_FAILED": "Could not disconnect Last.fm.",
     "SCROBBLING_DISCONNECTED": "Last.fm disconnected.",
     "SUBSONIC_PASSWORD_GENERATE_FAILED": "Could not generate the music password. The browser secure random generator is unavailable; type a password manually.",
-    "TV_CHANNEL_RESTARTED": "TV channel restart requested"
+    "TV_CHANNEL_RESTARTED": "TV channel restart requested",
+    "RADIO_STATION_REQUIRED": "Add at least one radio station before applying."
   },
   "SETUP": {
     "DESC": {

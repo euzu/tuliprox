@@ -645,12 +645,31 @@ fn spawn_ffmpeg(
 
 /// Kills a child and waits for it, joining the stderr drain after the
 /// pipe closes. The drain join is bounded so a wedged pipe cannot hang
-/// the feeder; the child itself is always reaped here.
-async fn reap(role: &str, mut spawned: Spawned) {
+/// the feeder. The child wait itself has no give-up path: a timeout
+/// re-sends the kill and waits again, so this returns only after the
+/// child was actually reaped (task abort still drops the child, and
+/// tokio reaps it in the background, as the handle drop path notes).
+async fn reap(role: &str, spawned: Spawned) { reap_with_timeout(role, spawned, Duration::from_secs(2)).await; }
+
+async fn reap_with_timeout(role: &str, mut spawned: Spawned, wait_timeout: Duration) {
     // start_kill only sends the signal; kill().await would wait without
     // a bound and make the timeout below unreachable.
     let _ = spawned.child.start_kill();
-    let _ = tokio::time::timeout(Duration::from_secs(2), spawned.child.wait()).await;
+    loop {
+        match tokio::time::timeout(wait_timeout, spawned.child.wait()).await {
+            Ok(Ok(_)) => break,
+            Ok(Err(err)) => {
+                log::warn!("audio {role} child wait failed: {err}");
+                break;
+            }
+            Err(_) => {
+                log::warn!("audio {role} child did not exit within {wait_timeout:?}; killing again and waiting");
+                if tokio::time::timeout(wait_timeout, spawned.child.kill()).await.is_ok() {
+                    break;
+                }
+            }
+        }
+    }
     if tokio::time::timeout(Duration::from_secs(1), &mut spawned.stderr_task).await.is_err() {
         spawned.stderr_task.abort();
     }
@@ -1250,6 +1269,20 @@ mod tests {
         let path = PathBuf::from(UnixOsString::from_vec(raw.clone()));
         let args = decoder_args(&path, 0);
         assert_eq!(args[4], UnixOsString::from_vec(raw));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn reap_with_expired_wait_still_reaps_the_child() {
+        let spawned_pids: SharedVec<u32> = shared_vec();
+        let session = Session::with_spawned_pids(spawned_pids);
+        let settings = AudioSettings { ffmpeg_path: PathBuf::from("sleep"), ..AudioSettings::default() };
+        let spawned = spawn_ffmpeg(&settings, &[OsString::from("60")], false, &session).unwrap();
+        let pid = spawned.child.id().expect("sleeping child pid");
+        // A 1 ms wait budget expires before the kill lands; reap must
+        // keep waiting instead of reporting cleanup with the child alive.
+        reap_with_timeout("sleep", spawned, Duration::from_millis(1)).await;
+        assert!(!std::path::Path::new(&format!("/proc/{pid}")).exists(), "child {pid} must be reaped");
     }
 
     #[cfg(unix)]
@@ -1860,12 +1893,22 @@ mod tests {
         assert!(!supervisor.is_running().await, "dead encoder must notify supervisor");
         let end = tokio::time::timeout(Duration::from_secs(2), reader.recv()).await.expect("fanout must not hang");
         assert_eq!(end, Ok(None), "dead encoder must close fanout for connected listeners");
-        assert!(matches!(supervisor.subscribe("a", 0).await, Err(crate::supervisor::SupervisorError::Backoff { .. })));
 
-        // After backoff expires, a new subscribe reopens with a fresh fanout.
-        tokio::time::sleep(Duration::from_millis(30)).await;
+        // Exact retry timing is covered by the paused-clock supervisor
+        // tests. Remove the gate before the retry can start another
+        // encoder, then subscribe until the retry succeeds (bounded
+        // polling, no fixed-interval assumption), reopening the fanout.
         std::fs::remove_file(&gate).unwrap();
-        supervisor.subscribe("a", 0).await.unwrap();
+        let retry_deadline = StdInstant::now() + Duration::from_secs(2);
+        loop {
+            match supervisor.subscribe("a", 0).await {
+                Ok(()) => break,
+                Err(crate::supervisor::SupervisorError::Backoff { .. }) if StdInstant::now() < retry_deadline => {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                Err(error) => panic!("retry subscribe must succeed within the deadline: {error:?}"),
+            }
+        }
         assert!(supervisor.is_running().await, "second session is installed and running");
         let mut next_reader = pipeline.fanout().subscribe_live();
         assert!(

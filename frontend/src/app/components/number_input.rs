@@ -46,15 +46,41 @@ pub(crate) fn decide_i64_input(
             {
                 I64InputDecision::Emit(Some(value))
             }
-            _ => {
-                if allow_intermediate || (min.is_none() && max.is_none()) {
-                    I64InputDecision::Emit(None)
-                } else {
-                    I64InputDecision::Restore
-                }
-            }
+            // Unparseable text is not an intentional empty
+            // value: pasting letters must restore the saved
+            // value, never emit None and clear the setting.
+            // An intentional empty input still emits None above.
+            _ => I64InputDecision::Restore,
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum FloatInputDecision {
+    Emit(Option<f64>),
+    Restore,
+}
+
+/// Decides one float field edit. Pasted text may carry letters
+/// the keydown filter never sees: scientific notation such as
+/// `1e2` would otherwise collapse to its digits inside the
+/// localized parser (12) instead of being rejected. Only
+/// digits, grouping underscores, decimal separators and one
+/// leading sign reach the parser; anything else restores.
+pub(crate) fn decide_float_input(raw: &str) -> FloatInputDecision {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return FloatInputDecision::Emit(None);
+    }
+    let body = raw.strip_prefix(['-', '+']).unwrap_or(raw);
+    if body.is_empty() {
+        // A lone sign is an intermediate keystroke.
+        return FloatInputDecision::Emit(None);
+    }
+    if !body.chars().all(|c| c.is_ascii_digit() || matches!(c, ',' | '.' | '_')) {
+        return FloatInputDecision::Restore;
+    }
+    FloatInputDecision::Emit(parse_localized_float(raw))
 }
 
 /// Whether a keydown may reach the number field. Modified keys
@@ -164,6 +190,7 @@ pub fn NumberInput(props: &NumberInputProps) -> Html {
         let onchange_u64 = props.on_change_u64.clone();
         let on_invalid_u64 = props.on_invalid_u64.clone();
         let int_value = props.value;
+        let float_value = props.float_value;
         let min_i64 = props.min_i64;
         let max_i64 = props.max_i64;
         let allow_empty_i64 = props.allow_empty_i64;
@@ -197,13 +224,17 @@ pub fn NumberInput(props: &NumberInputProps) -> Html {
                 }
 
                 if prefers_float {
-                    if raw.is_empty() {
-                        if let Some(cb) = onchange_float.as_ref() {
-                            cb.emit(None);
+                    match decide_float_input(&raw) {
+                        FloatInputDecision::Emit(value) => {
+                            if let Some(cb) = onchange_float.as_ref() {
+                                cb.emit(value);
+                            }
                         }
-                    } else if let Some(cb) = onchange_float.as_ref() {
-                        let parsed = parse_localized_float(&raw);
-                        cb.emit(parsed);
+                        FloatInputDecision::Restore => {
+                            input.set_value(
+                                &float_value.map(|value| format_float_localized(value, 4, true)).unwrap_or_default(),
+                            );
+                        }
                     }
                 } else {
                     match decide_i64_input(&raw, allow_empty_i64, allow_intermediate_i64, min_i64, max_i64) {
@@ -351,6 +382,28 @@ mod tests {
 
         // Without bounds, empty emits None
         assert_eq!(decide_i64_input("", false, false, None, None), I64InputDecision::Emit(None));
+
+        // Pasted invalid text is not an intentional empty value: it
+        // restores instead of emitting None.
+        assert_eq!(decide_i64_input("abc", false, false, None, None), I64InputDecision::Restore);
+        assert_eq!(decide_i64_input("12a3", true, true, None, None), I64InputDecision::Restore);
+        assert_eq!(decide_i64_input("abc", true, true, Some(1), None), I64InputDecision::Restore);
+    }
+
+    #[test]
+    fn decide_float_input_rejects_scientific_notation_and_letters() {
+        // Scientific notation must not collapse to its digits.
+        assert_eq!(decide_float_input("1e2"), FloatInputDecision::Restore);
+        assert_eq!(decide_float_input("1E2"), FloatInputDecision::Restore);
+        assert_eq!(decide_float_input("abc"), FloatInputDecision::Restore);
+        assert_eq!(decide_float_input("1.5x"), FloatInputDecision::Restore);
+        assert_eq!(decide_float_input("--1"), FloatInputDecision::Restore);
+        // Localized values and a lone sign keep their behavior.
+        assert_eq!(decide_float_input("1_000,23"), FloatInputDecision::Emit(Some(1000.23)));
+        assert_eq!(decide_float_input("-5,5"), FloatInputDecision::Emit(Some(-5.5)));
+        assert_eq!(decide_float_input("5"), FloatInputDecision::Emit(Some(5.0)));
+        assert_eq!(decide_float_input("-"), FloatInputDecision::Emit(None));
+        assert_eq!(decide_float_input(""), FloatInputDecision::Emit(None));
     }
 }
 

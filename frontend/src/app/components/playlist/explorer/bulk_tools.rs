@@ -273,15 +273,27 @@ pub fn group_vids(items: &[Rc<UiPlaylistItem>], group: &str) -> Vec<u32> {
 /// The override keys whose stored entry hides the item, under
 /// the parent input of the file they came from (entries of a
 /// target file carry their own parent input).
+/// Every input name that shares one effective (parent) identity:
+/// the parent itself and its aliases. An entry scoped to any member
+/// hides the item under every member name, so it matches restored
+/// rows under their resolved parent input as well as runtime rows.
+fn hidden_input_class(classes: &HashMap<String, Vec<String>>, name: &str) -> Vec<String> {
+    classes.get(name).cloned().unwrap_or_else(|| vec![name.to_string()])
+}
+
 pub fn hidden_item_keys(
     entries: &[OverrideEntryDto],
     parent_input: &str,
+    classes: &HashMap<String, Vec<String>>,
 ) -> HashSet<(String, OverrideItemKind, String)> {
-    entries
-        .iter()
-        .filter(|entry| entry.fields.get("hidden") == Some(&serde_json::Value::Bool(true)))
-        .map(|entry| (entry.input.clone().unwrap_or_else(|| parent_input.to_string()), entry.kind, entry.id.clone()))
-        .collect()
+    let mut keys = HashSet::new();
+    for entry in entries.iter().filter(|entry| entry.fields.get("hidden") == Some(&serde_json::Value::Bool(true))) {
+        let base = entry.input.clone().unwrap_or_else(|| parent_input.to_string());
+        for member in hidden_input_class(classes, &base) {
+            keys.insert((member, entry.kind, entry.id.clone()));
+        }
+    }
+    keys
 }
 
 /// Overlays one override file on the hidden keys collected from
@@ -293,17 +305,21 @@ pub fn apply_hidden_overlay(
     keys: &mut HashSet<(String, OverrideItemKind, String)>,
     entries: &[OverrideEntryDto],
     parent_input: &str,
+    classes: &HashMap<String, Vec<String>>,
 ) {
     for entry in entries {
-        let key = (entry.input.clone().unwrap_or_else(|| parent_input.to_string()), entry.kind, entry.id.clone());
-        match entry.fields.get("hidden") {
-            Some(serde_json::Value::Bool(true)) => {
-                keys.insert(key);
+        let base = entry.input.clone().unwrap_or_else(|| parent_input.to_string());
+        for member in hidden_input_class(classes, &base) {
+            let key = (member, entry.kind, entry.id.clone());
+            match entry.fields.get("hidden") {
+                Some(serde_json::Value::Bool(true)) => {
+                    keys.insert(key);
+                }
+                Some(serde_json::Value::Bool(false) | serde_json::Value::Null) => {
+                    keys.remove(&key);
+                }
+                _ => {}
             }
-            Some(serde_json::Value::Bool(false) | serde_json::Value::Null) => {
-                keys.remove(&key);
-            }
-            _ => {}
         }
     }
 }
@@ -1335,7 +1351,12 @@ pub fn combine_epg_proposal_batches(
     }
 }
 
-pub fn epg_preselected(proposals: &[EpgProposalDto]) -> Vec<bool> {
+pub fn epg_preselected(proposals: &[EpgProposalDto], guide_truncated: bool) -> Vec<bool> {
+    // A truncated guide never saw every channel: preselecting from
+    // it could accept a lesser match unseen. Manual selection stays.
+    if guide_truncated {
+        return vec![false; proposals.len()];
+    }
     proposals
         .iter()
         .map(|proposal| {
@@ -1382,17 +1403,13 @@ fn epg_apply_disabled(
 
 #[allow(clippy::too_many_arguments)]
 /// Restore patches of a retry: per patch field, the first
-/// attempt's restore value wins when the fresh capture reads the
-/// first attempt's intended value (its unacknowledged commit) or
-/// still the restore value itself. A fresh value from another
-/// editor wins, so Undo restores what the retry displaced instead
-/// of the state from before the first attempt.
+/// attempt's restore value wins only while the fresh capture still
+/// reads that restore value. A fresh capture reading the intended
+/// value proves nothing: the first write may not have landed and
+/// another editor may have set the same value, so the fresh value
+/// wins and Undo restores what this retry displaced.
 #[must_use]
-pub fn retry_restore_patches(
-    first_restore: &[ItemPatchDto],
-    fresh_restore: &[ItemPatchDto],
-    intended: &[ItemPatchDto],
-) -> Vec<ItemPatchDto> {
+pub fn retry_restore_patches(first_restore: &[ItemPatchDto], fresh_restore: &[ItemPatchDto]) -> Vec<ItemPatchDto> {
     fn fields_of(patch: &ItemPatchDto) -> serde_json::Map<String, serde_json::Value> {
         serde_json::to_value(&patch.patch).ok().and_then(|value| value.as_object().cloned()).unwrap_or_default()
     }
@@ -1405,11 +1422,10 @@ pub fn retry_restore_patches(
         .iter()
         .map(|first| {
             let fresh_fields = find_patch(fresh_restore, first).map_or_else(|| fields_of(first), fields_of);
-            let intended_fields = find_patch(intended, first).map_or_else(serde_json::Map::new, fields_of);
             let mut merged = serde_json::Map::new();
             for (field, first_value) in fields_of(first) {
                 let fresh_value = fresh_fields.get(&field);
-                let keep_first = fresh_value == intended_fields.get(&field) || fresh_value == Some(&first_value);
+                let keep_first = fresh_value == Some(&first_value);
                 let value = if keep_first { first_value } else { fresh_value.cloned().unwrap_or(first_value) };
                 merged.insert(field, value);
             }
@@ -1450,8 +1466,11 @@ async fn apply_and_patch(
     let known_revisions = captured.as_ref().map(|c| c.revisions.clone()).unwrap_or_default();
     let cached_entries = captured.as_ref().map(|c| c.entries_by_file.clone());
     let captured_patches = match (&reuse_undo_patches, &captured) {
-        (Some(reused), Some(fresh)) => Some(retry_restore_patches(reused, &fresh.patches, &patches)),
-        (Some(reused), None) => Some(reused.clone()),
+        (Some(reused), Some(fresh)) => Some(retry_restore_patches(reused, &fresh.patches)),
+        // Without a fresh capture the reused restore patch is
+        // unverified: another editor may have changed the value
+        // since the first attempt. Offer no Undo for this save.
+        (Some(_reused), None) => None,
         (None, Some(fresh)) => Some(fresh.patches.clone()),
         (None, None) => None,
     };
@@ -1548,7 +1567,7 @@ pub fn BulkTools(props: &BulkToolsProps) -> Html {
     let is_saving = use_state(|| false);
     // Bumped on every save start and dialog close: a save completion
     // may only touch dialog state while its operation is current.
-    let save_operation = use_state(|| 0u64);
+    let save_operation = use_mut_ref(|| 0u64);
     let error_message = use_state(|| None::<String>);
     let pending_retry = use_state(BulkToolRetryState::default);
     let number_start = use_state(|| "1".to_string());
@@ -1580,7 +1599,7 @@ pub fn BulkTools(props: &BulkToolsProps) -> Html {
         pending_retry.set(BulkToolRetryState::default());
         error_message.set(None);
         tool.set(None);
-        save_operation.set(*save_operation + 1);
+        *save_operation.borrow_mut() += 1;
         is_saving.set(false);
         rewrite_provenances.set(Vec::new());
         rewrite_loading.set(false);
@@ -1601,7 +1620,7 @@ pub fn BulkTools(props: &BulkToolsProps) -> Html {
         let rewrite_loading = rewrite_loading.clone();
         let epg_loading = epg_loading.clone();
         Callback::from(move |_: String| {
-            save_operation.set(*save_operation + 1);
+            *save_operation.borrow_mut() += 1;
             is_saving.set(false);
             tool.set(None);
             error_message.set(None);
@@ -1641,8 +1660,8 @@ pub fn BulkTools(props: &BulkToolsProps) -> Html {
             )| {
                 let (active_tool, raw_patches, rewrite, apply_items, params) = prepared;
                 let current_retry = (*pending_retry).clone();
-                let operation = *save_operation + 1;
-                save_operation.set(operation);
+                let operation = *save_operation.borrow() + 1;
+                *save_operation.borrow_mut() = operation;
                 let services = services.clone();
                 let translate = translate.clone();
                 let tool_state = tool_state.clone();
@@ -1660,7 +1679,7 @@ pub fn BulkTools(props: &BulkToolsProps) -> Html {
                 is_saving.set(true);
                 error_message.set(None);
                 spawn_local(async move {
-                    let dialog_current = || *save_operation == operation;
+                    let dialog_current = || *save_operation.borrow() == operation;
                     let (patches, effective_items) = if current_retry.is_active_for(active_tool) {
                         let apply_provenances = if rewrite.is_some() {
                             // A rewrite retry must not rebuild patches from
@@ -1909,7 +1928,7 @@ pub fn BulkTools(props: &BulkToolsProps) -> Html {
                             services.toastr.error(err.to_string());
                         } else {
                             let response = combine_epg_proposal_batches(&request_items, batches);
-                            let accepted = epg_preselected(&response.proposals);
+                            let accepted = epg_preselected(&response.proposals, response.guide_truncated);
                             epg_accepted.set(accepted);
                             epg_response.set(Some(response));
                         }

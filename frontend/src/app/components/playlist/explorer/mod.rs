@@ -460,11 +460,29 @@ fn finish_undo_snapshot(
     }
 }
 
+/// Maps every input name (parent or alias) to its full identity
+/// class, so hidden keys match items under any member name.
+fn hidden_input_classes(sources: Option<&shared::model::SourcesConfigDto>) -> HashMap<String, Vec<String>> {
+    let mut classes = HashMap::new();
+    let Some(sources) = sources else { return classes };
+    for input in &sources.inputs {
+        let mut class = vec![input.name.to_string()];
+        if let Some(aliases) = &input.aliases {
+            class.extend(aliases.iter().map(|alias| alias.name.to_string()));
+        }
+        for member in &class {
+            classes.insert(member.clone(), class.clone());
+        }
+    }
+    classes
+}
+
 fn merge_hidden_layer(
     keys: &mut HashSet<(String, shared::model::OverrideItemKind, String)>,
     result: Result<Option<&shared::model::OverrideFileDto>, ()>,
     name: &str,
     overlay: bool,
+    classes: &HashMap<String, Vec<String>>,
 ) -> Result<(), ()> {
     let file = result?;
     if let Some(file) = file {
@@ -472,9 +490,9 @@ fn merge_hidden_layer(
             return Err(());
         }
         if overlay {
-            apply_hidden_overlay(keys, &file.entries, name);
+            apply_hidden_overlay(keys, &file.entries, name, classes);
         } else {
-            keys.extend(hidden_item_keys(&file.entries, name));
+            keys.extend(hidden_item_keys(&file.entries, name, classes));
         }
     }
     Ok(())
@@ -487,6 +505,7 @@ async fn refresh_hidden_override_ids<FOv, FutOv, S>(
     fetch_generation: std::rc::Rc<std::cell::RefCell<u64>>,
     fetch_overrides: FOv,
     set_hidden: S,
+    classes: &HashMap<String, Vec<String>>,
 ) where
     FOv: Fn(OverrideScopeDto, String) -> FutOv,
     FutOv: std::future::Future<Output = Result<Option<shared::model::OverrideFileDto>, String>>,
@@ -507,8 +526,14 @@ async fn refresh_hidden_override_ids<FOv, FutOv, S>(
             }
             Ok(None) => {}
         }
-        if merge_hidden_layer(&mut keys, result.as_ref().map(|opt| opt.as_ref()).map_err(|_| ()), &name, overlay)
-            .is_err()
+        if merge_hidden_layer(
+            &mut keys,
+            result.as_ref().map(|opt| opt.as_ref()).map_err(|_| ()),
+            &name,
+            overlay,
+            classes,
+        )
+        .is_err()
         {
             // A same-view refetch keeps the previous complete set.
             // After a view target change that set belongs to the old
@@ -668,6 +693,10 @@ pub fn PlaylistExplorer(props: &PlaylistExplorerProps) -> Html {
     let active_undo_id = use_mut_ref(|| None::<u64>);
     let show_hidden = use_state(|| true);
     let hidden_override_ids = use_state(HiddenOverrideState::default);
+    // Bumped when the orphan cleanup dialog closes, so discarded
+    // hidden overrides drop out of the badge/filter set.
+    let hidden_refresh_seq = use_state(|| 0u32);
+    let hidden_classes = hidden_input_classes(config_ctx.config.as_ref().map(|app_config| &app_config.sources));
     let current_hidden_binding =
         HiddenSourceBinding { request: (*context.playlist_request).clone(), target_name: target_name.clone() };
     // Generation of the current hidden-ids fetch: a late answer
@@ -1561,6 +1590,7 @@ pub fn PlaylistExplorer(props: &PlaylistExplorerProps) -> Html {
                 }
             }
             let service_ctx = service_ctx.clone();
+            let hidden_classes = hidden_classes.clone();
             let hidden_override_ids = hidden_override_ids.clone();
             let fetch_generation = hidden_fetch_generation.clone();
             let cleanup_generation = hidden_fetch_generation.clone();
@@ -1583,6 +1613,7 @@ pub fn PlaylistExplorer(props: &PlaylistExplorerProps) -> Html {
                             keys,
                         });
                     },
+                    &hidden_classes,
                 )
                 .await;
             });
@@ -2646,7 +2677,11 @@ pub fn PlaylistExplorer(props: &PlaylistExplorerProps) -> Html {
                 if can_write && *is_orphans_open {
                     let close_orphans = {
                         let is_orphans_open = is_orphans_open.clone();
-                        Callback::from(move |()| is_orphans_open.set(false))
+                        let hidden_refresh_seq = hidden_refresh_seq.clone();
+                        Callback::from(move |()| {
+                            is_orphans_open.set(false);
+                            hidden_refresh_seq.set(*hidden_refresh_seq + 1);
+                        })
                     };
                     let initial_input = context.playlist_request.as_ref().and_then(|r| match r {
                         PlaylistRequest::Input(ref inp) => Some(inp.clone()),
@@ -3286,22 +3321,28 @@ mod tests {
             parse_error: None,
             schema_error: None,
         };
-        assert_eq!(merge_hidden_layer(&mut keys, Ok(Some(&file)), "input-a", false), Ok(()));
-        assert_eq!(merge_hidden_layer(&mut keys, Err(()), "input-b", false), Err(()));
+        assert_eq!(merge_hidden_layer(&mut keys, Ok(Some(&file)), "input-a", false, &HashMap::new()), Ok(()));
+        assert_eq!(merge_hidden_layer(&mut keys, Err(()), "input-b", false, &HashMap::new()), Err(()));
 
         let parse_err_file = shared::model::OverrideFileDto {
             parse_error: Some("bad yaml".to_string()),
             ..shared::model::OverrideFileDto::default()
         };
-        assert_eq!(merge_hidden_layer(&mut keys, Ok(Some(&parse_err_file)), "target-a", true), Err(()));
+        assert_eq!(
+            merge_hidden_layer(&mut keys, Ok(Some(&parse_err_file)), "target-a", true, &HashMap::new()),
+            Err(())
+        );
 
         let schema_err_file =
             shared::model::OverrideFileDto { schema_error: Some(99), ..shared::model::OverrideFileDto::default() };
-        assert_eq!(merge_hidden_layer(&mut keys, Ok(Some(&schema_err_file)), "target-a", true), Err(()));
+        assert_eq!(
+            merge_hidden_layer(&mut keys, Ok(Some(&schema_err_file)), "target-a", true, &HashMap::new()),
+            Err(())
+        );
 
         // A valid empty target file must still clear keys hidden by the input layer.
         let valid_empty = shared::model::OverrideFileDto::default();
-        assert_eq!(merge_hidden_layer(&mut keys, Ok(Some(&valid_empty)), "target-a", true), Ok(()));
+        assert_eq!(merge_hidden_layer(&mut keys, Ok(Some(&valid_empty)), "target-a", true, &HashMap::new()), Ok(()));
     }
 
     #[test]
@@ -3312,6 +3353,7 @@ mod tests {
         let generation_cell = Rc::new(RefCell::new(1u64));
 
         // While a fetch is still pending, the previous complete hidden set must stay intact.
+        let empty_classes: HashMap<String, Vec<String>> = HashMap::new();
         let mut pending_fut = std::pin::pin!(refresh_hidden_override_ids(
             vec![(OverrideScopeDto::Input, "input-a".to_string(), false)],
             1,
@@ -3322,6 +3364,7 @@ mod tests {
                 let installed = Rc::clone(&installed);
                 move |next| *installed.borrow_mut() = next
             },
+            &empty_classes,
         ));
         let waker = std::task::Waker::noop();
         let mut cx = std::task::Context::from_waker(waker);
@@ -3343,6 +3386,7 @@ mod tests {
                 let installed = Rc::clone(&installed);
                 move |next| *installed.borrow_mut() = next
             },
+            &HashMap::new(),
         ));
         assert_eq!(
             *installed.borrow(),
@@ -3381,6 +3425,7 @@ mod tests {
                 let installed = Rc::clone(&installed);
                 move |next| *installed.borrow_mut() = next
             },
+            &HashMap::new(),
         ));
         assert_eq!(*installed.borrow(), HashSet::from([initial_key]));
 
@@ -3398,6 +3443,7 @@ mod tests {
                 let installed = Rc::clone(&installed);
                 move |next| *installed.borrow_mut() = next
             },
+            &HashMap::new(),
         ));
         assert_eq!(
             *installed.borrow(),
@@ -3423,6 +3469,7 @@ mod tests {
                 let installed = Rc::clone(&installed);
                 move |next| *installed.borrow_mut() = next
             },
+            &HashMap::new(),
         ));
         assert_eq!(
             *installed.borrow(),
@@ -3444,6 +3491,7 @@ mod tests {
                 let installed = Rc::clone(&installed);
                 move |next| *installed.borrow_mut() = next
             },
+            &HashMap::new(),
         ));
         assert_eq!(*installed.borrow(), HashSet::from([newer_key]));
     }
