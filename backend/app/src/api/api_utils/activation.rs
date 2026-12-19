@@ -134,12 +134,12 @@ pub(super) async fn activate_session_before_stream_open_with_playback_id(
         let mut placeholder_identity =
             loaded_session.as_ref().and_then(|s| s.as_ref().map(tuliprox_session::UserSession::identity));
         if loaded_session.as_ref().is_none_or(Option::is_none) {
-            let (_, identity) = app_state
+            let (version, identity) = app_state
                 .active_users
                 .ensure_user_session_placeholder_with_identity(placeholder_params, playback_id, true)
                 .await;
             if created_placeholder_armed {
-                cleanup_guard.arm(identity);
+                cleanup_guard.arm(identity, version);
             }
             placeholder_identity = Some(identity);
         }
@@ -307,7 +307,9 @@ pub(super) async fn activate_session_before_stream_open_with_playback_id(
         };
         if created_placeholder_armed {
             if let Some(identity) = identity {
-                cleanup_guard.arm(identity);
+                if let Some(version) = version {
+                    cleanup_guard.arm(identity, version);
+                }
             }
         }
         (result, version, identity)
@@ -315,7 +317,7 @@ pub(super) async fn activate_session_before_stream_open_with_playback_id(
         let (version, identity) =
             app_state.active_users.ensure_user_session_placeholder_with_identity(placeholder_params, None, true).await;
         if created_placeholder_armed {
-            cleanup_guard.arm(identity);
+            cleanup_guard.arm(identity, version);
         }
         let (result, _) = resolve_admission_with_strategies_with_placeholder(
             &app_state.admission_ctx(),

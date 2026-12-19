@@ -365,6 +365,34 @@ impl Drop for JoinGuard {
     }
 }
 
+/// Releases a viewer this request inserted when the request is
+/// cancelled before its playlist answers. The explicit timeout
+/// branches leave the viewer themselves and disarm the guard, so
+/// the release stays exactly once. A viewer that already stood
+/// is never armed.
+struct FreshViewerGuard {
+    channel: std::sync::Weak<TvChannel>,
+    session_token: String,
+    armed: bool,
+}
+
+impl Drop for FreshViewerGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let channel = self.channel.clone();
+        let session_token = self.session_token.clone();
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                if let Some(channel) = channel.upgrade() {
+                    channel.leave_viewer(&session_token).await;
+                }
+            });
+        }
+    }
+}
+
 /// Releases the TS holder placeholder when a TS watch future is
 /// cancelled before its listener exists. `subscribed` flips in the
 /// same synchronous step that observes the successful subscribe,
@@ -877,8 +905,16 @@ struct TvInner {
     /// the pending count transfers to the listener.
     #[cfg(test)]
     ts_transfer_gate: Option<Arc<TestGate>>,
+    /// Test gate parked after a successful TS subscribe, before
+    /// the handoff-gate validation of the subscribed runtime.
+    #[cfg(test)]
+    ts_validation_gate: Option<Arc<TestGate>>,
     stopped: bool,
     storage_dir: String,
+    /// Directory selection of the channel's input as of the last
+    /// sync. A change rebuilds the playout over the new catalog
+    /// even when the child channel config is unchanged.
+    directories: Vec<String>,
     viewers: HashMap<String, TvViewer>,
     /// Open TS streams per viewer session token, with whether the
     /// first holder inserted the viewer entry. The entry is stored
@@ -944,8 +980,11 @@ impl TvChannel {
                 ts_release_gate: None,
                 #[cfg(test)]
                 ts_transfer_gate: None,
+                #[cfg(test)]
+                ts_validation_gate: None,
                 stopped: false,
                 storage_dir: String::new(),
+                directories: Vec::new(),
                 viewers: HashMap::new(),
                 ts_holders: HashMap::new(),
             }),
@@ -1324,13 +1363,21 @@ impl TvChannel {
         match TvPlayout::save_data(directory, file_name, data).await {
             Ok(()) => {
                 // Mark saved only when the shared playout still is
-                // the snapshot just written. A replacement landing
+                // the snapshot just written and this directory is
+                // still the channel root: a root change landing
+                // during the save dirties the snapshot for the new
+                // root, and marking it clean here would lose the
+                // checkpoint transfer. A replacement landing
                 // during the save restarts at generation 1, so the
                 // generation alone cannot tell the snapshots apart;
                 // the data can. Marking the replacement clean would
                 // lose its dirty state with the old snapshot on disk.
+                let current_root = self.inner.lock().await.storage_dir.clone();
                 let mut guard = shared.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                if guard.mutation_generation() == generation && guard.data() == data {
+                if guard.mutation_generation() == generation
+                    && guard.data() == data
+                    && Self::playout_directory(&current_root) == directory
+                {
                     guard.mark_saved(generation);
                 }
                 true
@@ -1728,17 +1775,26 @@ impl TvChannel {
                 return Err(TvWatchError::UnknownChannel);
             }
             inner.limiter = Some(facts.limiter.clone());
-            inner.storage_dir = facts.storage_dir.to_string();
+            // Placement follows the latest noted root (a reload
+            // publishes through note_storage_dir), never the
+            // snapshot this watch took before waiting for the
+            // gate: writing the snapshot back would undo a
+            // root-only reload that landed in between and build
+            // the encoder under the retired root.
+            if inner.storage_dir.is_empty() {
+                inner.storage_dir = facts.storage_dir.to_string();
+            }
             // A schedule edit rebuilds the playout on the next watch even
             // when an item boundary already swapped the pipeline. A
             // pending rebuild alone never forces a playout rebuild: it
             // applies at the next boundary instead. The flag clears only
             // when the generation-matched build installs, so a cancelled
             // or superseded build leaves the edit pending.
-            inner.pending_playout
+            (inner.pending_playout, inner.storage_dir.clone())
         };
+        let (force, placement_dir) = force;
         let position =
-            self.ensure_playout(facts.storage_dir, facts.entries, &facts.videos, force, facts.config_generation).await;
+            self.ensure_playout(&placement_dir, facts.entries, &facts.videos, force, facts.config_generation).await;
         let Some((candidate_id, offset_ms, start_utc_ms)) = position else {
             return Err(TvWatchError::Unavailable("tv playout unavailable".to_string()));
         };
@@ -1756,12 +1812,16 @@ impl TvChannel {
             };
             if inner.runtime.is_none() || (inner.pending_rebuild && !active) {
                 let generation = inner.runtime_generation.saturating_add(1);
+                // Build under the root noted latest, read here
+                // under the gate like the boundary handoff.
+                let build_root =
+                    if inner.storage_dir.is_empty() { placement_dir.clone() } else { inner.storage_dir.clone() };
                 let fresh = Self::build_runtime_for(
                     &Arc::downgrade(self),
                     &self.id,
                     &inner,
                     facts.limiter.clone(),
-                    facts.storage_dir,
+                    &build_root,
                     generation,
                 );
                 if let Some(old) = inner.runtime.clone() {
@@ -1822,6 +1882,14 @@ impl TvChannel {
         let (inserted, _joined) = self
             .join_viewer(&runtime, facts.session_token, &candidate_id, offset_ms, start_utc_ms, facts.viewer_ttl, false)
             .await?;
+        // A cancel while waiting for records must release a
+        // viewer this request inserted; the timeout branches
+        // below leave explicitly and disarm.
+        let mut fresh_guard = FreshViewerGuard {
+            channel: Arc::downgrade(self),
+            session_token: facts.session_token.to_string(),
+            armed: inserted,
+        };
 
         // The origin of the current runtime: a boundary rebuild may
         // have swapped it while this request waited to join.
@@ -1833,16 +1901,20 @@ impl TvChannel {
         if !origin.wait_records(TV_MIN_SEGMENTS, deadline).await {
             if inserted {
                 self.leave_viewer(facts.session_token).await;
+                fresh_guard.armed = false;
             }
             return Err(TvWatchError::Timeout);
         }
-        let Some(text) = origin.playlist().await else {
+        let (run_id, _generation, text) = origin.playlist_with_run_id().await;
+        let Some(text) = text else {
             if inserted {
                 self.leave_viewer(facts.session_token).await;
+                fresh_guard.armed = false;
             }
             return Err(TvWatchError::Timeout);
         };
-        Ok((origin.run_id(), text))
+        fresh_guard.armed = false;
+        Ok((run_id, text))
     }
 
     /// Opens one viewer session on the channel over an already
@@ -1886,6 +1958,19 @@ impl TvChannel {
         loop {
             match target.ts_subscribe(candidate_id, offset_ms).await {
                 Ok(()) => {
+                    // Record the counted subscription on the guard
+                    // before the next await: a cancel while
+                    // waiting for the gate must still drop it via
+                    // the guard instead of leaking the count.
+                    guard.subscribed = true;
+                    guard.runtime = Some(Arc::clone(&target));
+                    #[cfg(test)]
+                    {
+                        let gate = self.inner.lock().await.ts_validation_gate.clone();
+                        if let Some(gate) = gate {
+                            gate.pass_once().await;
+                        }
+                    }
                     let (current, stopped_now) = {
                         let _gate = self.handoff_gate.lock().await;
                         let inner = self.inner.lock().await;
@@ -1961,6 +2046,7 @@ impl TvChannel {
     /// exist), subscribes to the remuxer supervisor, and joins the
     /// fan-out with the TS lead. A remuxer failure after a fresh
     /// viewer join leaves the viewer again at once.
+    #[allow(clippy::too_many_lines)]
     async fn watch_ts_on_entries(self: &Arc<Self>, facts: &TvWatchFacts<'_>) -> Result<TvTsListener, TvWatchError> {
         self.prune_viewers(facts.viewer_ttl).await;
         let (runtime, candidate_id, offset_ms, start_utc_ms) = self.ensure_runtime(facts).await?;
@@ -2018,25 +2104,61 @@ impl TvChannel {
             subscribed: false,
             armed: true,
         };
-
-        let target =
+        let mut target =
             self.ts_subscribe_joined(&mut guard, joined, &candidate_id, offset_ms, facts.session_token).await?;
         // Transfer the subscription to the listener: the pending
         // count drops and the idle clock restarts, so the TTL timer
         // only expires a listener that stays silent from here on.
         #[cfg(test)]
-        if let Some(gate) = self.inner.lock().await.ts_transfer_gate.clone() {
-            gate.pass_once().await;
-        }
         {
-            let mut inner = self.inner.lock().await;
-            if let Some(viewer) = inner.viewers.get_mut(facts.session_token) {
-                viewer.pending_ts = viewer.pending_ts.saturating_sub(1);
-                viewer.last_seen = tokio::time::Instant::now();
+            let gate = self.inner.lock().await.ts_transfer_gate.clone();
+            if let Some(gate) = gate {
+                gate.pass_once().await;
             }
         }
+        // Attach the fan-out reader under the handoff gate with
+        // the runtime identity rechecked in the same step: a
+        // boundary swap between the subscribe validation and the
+        // attach must not hand back a reader of the retired
+        // runtime. A changed runtime releases the old
+        // subscription and retries the subscribe on the
+        // replacement (remuxer startup stays outside the gate).
+        let mut attach_attempts = 0u32;
+        let reader = loop {
+            let (attached, current, _stopped_now) = {
+                let _gate = self.handoff_gate.lock().await;
+                let mut inner = self.inner.lock().await;
+                if inner.stopped {
+                    (None, None, true)
+                } else if inner.runtime.as_ref().is_some_and(|current| Arc::ptr_eq(current, &target)) {
+                    if let Some(viewer) = inner.viewers.get_mut(facts.session_token) {
+                        viewer.pending_ts = viewer.pending_ts.saturating_sub(1);
+                        viewer.last_seen = tokio::time::Instant::now();
+                    }
+                    (Some(target.ts_fanout().subscribe(tuliprox_channels::TS_LEAD_CHUNKS)), None, false)
+                } else {
+                    (None, inner.runtime.clone(), false)
+                }
+            };
+            if let Some(reader) = attached {
+                break reader;
+            }
+            target.ts_unsubscribe().await;
+            let Some(current) = current else {
+                guard.armed = false;
+                self.release_ts_holder(facts.session_token, true).await;
+                return Err(TvWatchError::UnknownChannel);
+            };
+            if attach_attempts >= 3 {
+                guard.armed = false;
+                self.release_ts_holder(facts.session_token, true).await;
+                return Err(TvWatchError::Unavailable("tv pipeline boundary handoff in progress".to_string()));
+            }
+            attach_attempts += 1;
+            target =
+                self.ts_subscribe_joined(&mut guard, current, &candidate_id, offset_ms, facts.session_token).await?;
+        };
         guard.armed = false;
-        let reader = target.ts_fanout().subscribe(tuliprox_channels::TS_LEAD_CHUNKS);
         Ok(TvTsListener {
             reader,
             guard: TvTsGuard {
@@ -2098,13 +2220,33 @@ impl TvChannel {
 
     /// Tracks the configured storage directory. A change marks the
     /// channel for a runtime rebuild so the next boundary (or watch
-    /// on an idle pipeline) builds the runtime under the new root.
+    /// on an idle pipeline) builds the runtime under the new root,
+    /// and dirties the playout snapshot so the next boundary save
+    /// carries the checkpoint to the new root before the encoder
+    /// starts there.
     async fn note_storage_dir(&self, storage_dir: &str) {
         let mut inner = self.inner.lock().await;
         if !inner.storage_dir.is_empty() && inner.storage_dir != storage_dir {
             inner.pending_rebuild = true;
+            if let Some(shared) = inner.playout.as_ref() {
+                shared.lock().unwrap_or_else(std::sync::PoisonError::into_inner).mark_dirty();
+            }
         }
         inner.storage_dir = storage_dir.to_string();
+    }
+
+    /// Tracks the input directory selection. A change invalidates
+    /// the playout (and fences in-flight builds over the old
+    /// catalog) so the next watch rebuilds schedule and
+    /// collections from the new selection; an unchanged selection
+    /// keeps the fast path.
+    async fn note_directories(&self, directories: &[String]) {
+        let mut inner = self.inner.lock().await;
+        if inner.directories != directories {
+            inner.directories = directories.to_vec();
+            inner.pending_playout = true;
+            inner.config_generation = inner.config_generation.saturating_add(1);
+        }
     }
 
     /// Item boundary hook. A pending rebuild swaps in a new
@@ -2535,8 +2677,10 @@ impl TvChannel {
     }
 }
 
-/// The channels of the loaded sources, keyed by stable channel id.
-fn desired_channels(state: &AppState) -> HashMap<String, (Arc<str>, TvChannelConfig)> {
+/// The channels of the loaded sources, keyed by stable channel
+/// id. Carries the input directory selection so a selection
+/// change invalidates the channel playout in sync.
+fn desired_channels(state: &AppState) -> HashMap<String, (Arc<str>, TvChannelConfig, Vec<String>)> {
     let sources = state.app_config.sources.load();
     let mut desired = HashMap::new();
     for input in &sources.inputs {
@@ -2544,13 +2688,20 @@ fn desired_channels(state: &AppState) -> HashMap<String, (Arc<str>, TvChannelCon
             continue;
         }
         if let Some(tv) = input.channels.as_ref() {
+            let directories: Vec<String> = input.directories.iter().map(std::string::ToString::to_string).collect();
             for channel in &tv.channels {
                 let id = shared::model::tv_channel_id(&input.name, &channel.name);
-                desired.insert(id, (Arc::clone(&input.name), channel.clone()));
+                desired.insert(id, (Arc::clone(&input.name), channel.clone(), directories.clone()));
             }
         }
     }
     desired
+}
+
+/// Whether an active runtime origin directory sits under the
+/// storage root (origin dirs are `<root>/channels/tv/<key>`).
+fn origin_dir_is_under(dir: &Path, storage_dir: &str) -> bool {
+    dir.ancestors().nth(3).is_some_and(|root| root == Path::new(storage_dir))
 }
 
 fn tv_permits(config: &Config) -> usize {
@@ -2750,15 +2901,36 @@ impl TvRegistry {
         }
         self.invalidate_catalogs().await;
         let storage_dir = state.app_config.config.load().storage_dir.clone();
+        // Roots an active encoder still writes under. Publishing
+        // a new root does not move a running encoder out of the
+        // old one until its next item boundary, so changing the
+        // root back before that boundary must not clean the root
+        // the writer never left.
+        let live_roots: Vec<PathBuf> = {
+            let channels = self.channels.lock().await;
+            let mut roots = Vec::new();
+            for channel in channels.values() {
+                let runtime = channel.inner.lock().await.runtime.clone();
+                if let Some(runtime) = runtime {
+                    let status = runtime.status().await;
+                    if matches!(status.state, SupervisorRuntimeState::Running | SupervisorRuntimeState::Starting) {
+                        roots.push(runtime.origin().dir().to_path_buf());
+                    }
+                }
+            }
+            roots
+        };
+        let target_is_live = live_roots.iter().any(|dir| origin_dir_is_under(dir, &storage_dir));
         // A changed storage root starts clean like a boot: stale
         // segment directories of an earlier run under the new root
         // would otherwise survive until the next restart. The new
         // root publishes only after this clean: placements keep
         // using the old root until then, so the clean hits no
-        // active writer.
+        // active writer. A root a live writer still occupies is
+        // skipped instead of deleting its segment directory.
         {
             let mut tracked = self.storage_dir.lock().await;
-            if !tracked.is_empty() && *tracked != storage_dir {
+            if !tracked.is_empty() && *tracked != storage_dir && !target_is_live {
                 if let Err(err) = clean_tv_channel_dirs(Path::new(&storage_dir)).await {
                     warn!("TV channel dir cleanup after storage_dir change failed: {err}");
                 }
@@ -2782,12 +2954,13 @@ impl TvRegistry {
         futures::future::join_all(removed.iter().map(|channel| channel.stop(&storage_dir))).await;
         futures::future::join_all(removed.iter().map(|channel| channel.remove_playout_file(&storage_dir))).await;
         let mut channels = self.channels.lock().await;
-        for (id, (input_name, config)) in desired {
+        for (id, (input_name, config, directories)) in desired {
             match channels.get(&id) {
                 Some(existing) => {
                     let existing = Arc::clone(existing);
                     drop(channels);
                     existing.apply_config(config).await;
+                    existing.note_directories(&directories).await;
                     existing.note_storage_dir(&storage_dir).await;
                     channels = self.channels.lock().await;
                 }
@@ -4047,6 +4220,62 @@ mod tests {
         assert!(!channel_dir.exists(), "removed channel directory is cleaned");
     }
 
+    fn sources_with_dirs(directories: &[&str]) -> Arc<tuliprox_core::model::SourcesConfig> {
+        Arc::new(tuliprox_core::model::SourcesConfig {
+            inputs: vec![Arc::new(crate::model::ConfigInput {
+                name: Arc::from("test-tv"),
+                input_type: shared::model::InputType::TvChannel,
+                enabled: true,
+                directories: directories.iter().map(|dir| Arc::from(*dir)).collect(),
+                channels: Some(TvInputConfig { channels: vec![flood_channel()] }),
+                ..crate::model::ConfigInput::default()
+            })],
+            ..tuliprox_core::model::SourcesConfig::default()
+        })
+    }
+
+    #[tokio::test]
+    async fn directory_selection_change_invalidates_playout_in_sync() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let state = test_state(temp.path());
+        state.app_config.sources.store(sources_with_dirs(&["/media/a"]));
+        state.tv.sync(&state).await;
+        let channel = state.tv.channel("test-tv::Prime").await.expect("channel registered");
+        // Settle the directory baseline, then prove an unchanged
+        // selection keeps the fast path.
+        state.tv.sync(&state).await;
+        let (generation, pending) = {
+            let inner = channel.inner.lock().await;
+            (inner.config_generation, inner.pending_playout)
+        };
+        state.tv.sync(&state).await;
+        {
+            let inner = channel.inner.lock().await;
+            assert_eq!(inner.config_generation, generation, "unchanged selection must not bump the generation");
+            assert_eq!(inner.pending_playout, pending, "unchanged selection must not invalidate the playout");
+        }
+        // Consume any pending state from settling, then change
+        // only the directory selection (child config unchanged).
+        channel.inner.lock().await.pending_playout = false;
+        let generation = channel.inner.lock().await.config_generation;
+        state.app_config.sources.store(sources_with_dirs(&["/media/b"]));
+        state.tv.sync(&state).await;
+        let inner = channel.inner.lock().await;
+        assert_eq!(inner.config_generation, generation + 1, "a selection change fences older builds");
+        assert!(inner.pending_playout, "a selection change invalidates the playout for rebuild");
+        assert_eq!(inner.directories, vec!["/media/b".to_string()]);
+    }
+
+    #[test]
+    fn origin_dir_is_under_only_the_exact_storage_root() {
+        let dir = Path::new("/data").join("channels").join("tv").join("test-tv%3A%3APrime");
+        assert!(origin_dir_is_under(&dir, "/data"));
+        assert!(!origin_dir_is_under(&dir, "/other"));
+        assert!(!origin_dir_is_under(&dir, "/dat"));
+        let other = Path::new("/data-other").join("channels").join("tv").join("k");
+        assert!(!origin_dir_is_under(&other, "/data"));
+    }
+
     #[tokio::test]
     async fn boundary_rebuild_keeps_every_viewer_and_a_leave_does_not_stop_the_rest() {
         let temp = tempfile::tempdir().expect("tempdir");
@@ -4754,6 +4983,140 @@ mod tests {
         }
         assert_eq!(channel.viewer_count().await, 0, "a cancelled TS watch leaves no viewer entry");
         assert_eq!(instances.supervisor(0).subscriber_count().await, 0, "a cancelled TS watch leaks no subscription");
+    }
+
+    #[tokio::test]
+    async fn cancelled_ts_watch_at_validation_gate_releases_remuxer_subscription() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let (_state, _registry, channel, instances) = fake_channel(temp.path(), 2).await;
+        let gate = TestGate::new();
+        channel.inner.lock().await.ts_validation_gate = Some(Arc::clone(&gate));
+        let storage = temp.path().to_string_lossy().into_owned();
+
+        let watch = {
+            let channel = Arc::clone(&channel);
+            let storage = storage.clone();
+            tokio::spawn(async move {
+                let entries = vec![fake_entry("movie-1", "/media/movie.mp4", 3_600_000)];
+                channel
+                    .watch_ts_on_entries(&facts(
+                        &entries,
+                        &storage,
+                        "viewer-s1",
+                        Duration::from_secs(60),
+                        Duration::ZERO,
+                    ))
+                    .await
+            })
+        };
+        // Parked after the subscribe succeeded and recorded on
+        // the guard, before the handoff-gate validation.
+        gate.wait_entered().await;
+        watch.abort();
+        gate.open();
+        for _ in 0..200 {
+            if channel.viewer_count().await == 0 && instances.ts_supervisor(0).subscriber_count().await == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            instances.ts_supervisor(0).subscriber_count().await,
+            0,
+            "a cancel at the validation gate must drop the counted remuxer subscription"
+        );
+        assert_eq!(channel.viewer_count().await, 0, "a cancelled TS watch leaves no viewer entry");
+        assert_eq!(instances.supervisor(0).subscriber_count().await, 0);
+    }
+
+    #[tokio::test]
+    async fn ts_attach_after_boundary_uses_replacement_runtime() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let (_state, _registry, channel, instances) = fake_channel(temp.path(), 2).await;
+        let gate = TestGate::new();
+        channel.inner.lock().await.ts_transfer_gate = Some(Arc::clone(&gate));
+        let storage = temp.path().to_string_lossy().into_owned();
+
+        let ts_watch = {
+            let channel = Arc::clone(&channel);
+            let storage = storage.clone();
+            tokio::spawn(async move {
+                let entries = vec![fake_entry("movie-1", "/media/movie.mp4", 3_600_000)];
+                channel
+                    .watch_ts_on_entries(&facts(
+                        &entries,
+                        &storage,
+                        "viewer-b",
+                        Duration::from_secs(60),
+                        Duration::ZERO,
+                    ))
+                    .await
+            })
+        };
+        // Parked after the subscribe validated on runtime 0,
+        // before the fan-out reader attaches.
+        gate.wait_entered().await;
+        channel.apply_config(channel_1080()).await;
+        bounded(boundary(&channel, "movie-1", 0)).await.unwrap();
+        gate.open();
+
+        let mut listener = bounded(ts_watch).await.unwrap().expect("the TS watch lands on the replacement runtime");
+        assert_eq!(instances.ts_pipeline(1).starts(), 1, "the replacement remuxer started for the TS viewer");
+        let first = tokio::time::timeout(Duration::from_secs(2), listener.reader.recv()).await;
+        assert!(
+            first.is_ok_and(|chunk| chunk.is_ok_and(|chunk| chunk.is_some())),
+            "listener reads from the replacement"
+        );
+        drop(listener);
+    }
+
+    #[tokio::test]
+    async fn cancelled_playlist_wait_releases_fresh_viewer() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let (state, _registry, channel, instances) = fake_channel(temp.path(), 0).await;
+        let storage = temp.path().to_string_lossy().into_owned();
+        let watch = {
+            let channel = Arc::clone(&channel);
+            let state = Arc::clone(&state);
+            let storage = storage.clone();
+            tokio::spawn(async move {
+                let user = target_user();
+                let target = TvPlaylistTarget {
+                    base_url: "http://127.0.0.1:8080",
+                    user: &user,
+                    target_id: 1,
+                    input_id: 7,
+                    virtual_id: 42,
+                    session_token: "viewer-s1",
+                };
+                let entries = vec![fake_entry("movie-1", "/media/movie.mp4", 3_600_000)];
+                channel
+                    .watch_on_entries(
+                        &state,
+                        &facts(&entries, &storage, "viewer-s1", Duration::from_secs(60), Duration::from_secs(60)),
+                        &target,
+                    )
+                    .await
+            })
+        };
+        // The fresh viewer joined and waits for records that
+        // never land (seed 0): parked in the startup wait.
+        for _ in 0..200 {
+            if channel.viewer_count().await == 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(channel.viewer_count().await, 1, "the fresh viewer joined before the wait");
+        watch.abort();
+        for _ in 0..200 {
+            if channel.viewer_count().await == 0 && instances.supervisor(0).subscriber_count().await == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(channel.viewer_count().await, 0, "a cancelled playlist wait releases the fresh viewer at once");
+        assert_eq!(instances.supervisor(0).subscriber_count().await, 0);
     }
 
     #[tokio::test]
@@ -6185,6 +6548,64 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn watch_uses_storage_dir_noted_while_waiting_for_the_gate() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let old_root = temp.path().join("old-root");
+        let new_root = temp.path().join("new-root");
+        tokio::fs::create_dir_all(&old_root).await.unwrap();
+        tokio::fs::create_dir_all(&new_root).await.unwrap();
+        let old_storage = old_root.to_string_lossy().into_owned();
+        let new_storage = new_root.to_string_lossy().into_owned();
+        let channel = Arc::new(TvChannel::new("test-tv::Prime".to_string(), Arc::from("test-tv"), flood_channel()));
+        let entries = vec![fake_entry("movie-1", "/media/movie.mp4", 3_600_000)];
+        let (runtime0, _candidate, _offset, _start_utc) = channel
+            .ensure_runtime(&facts(&entries, &old_storage, "viewer-s1", Duration::from_secs(60), Duration::ZERO))
+            .await
+            .unwrap();
+        assert!(runtime0.origin().dir().starts_with(&old_root), "dir={:?}", runtime0.origin().dir());
+
+        // The watch snapshots the old root, then waits for the
+        // handoff gate. A root-only reload landing in between
+        // must govern the rebuild, not the stale snapshot.
+        let gate = channel.handoff_gate.lock().await;
+        let watch = {
+            let channel = Arc::clone(&channel);
+            let old_storage = old_storage.clone();
+            tokio::spawn(async move {
+                let entries = vec![fake_entry("movie-1", "/media/movie.mp4", 3_600_000)];
+                channel
+                    .ensure_runtime(&TvWatchFacts {
+                        config_generation: 0,
+                        entries: &entries,
+                        videos: Arc::new(video_infos(&entries)),
+                        limiter: TranscodeLimiter::new(4),
+                        storage_dir: &old_storage,
+                        session_token: "viewer-s1",
+                        viewer_ttl: Duration::from_secs(60),
+                        wait: Duration::ZERO,
+                    })
+                    .await
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert!(!watch.is_finished(), "the watch waits for the handoff gate");
+        channel.note_storage_dir(&new_storage).await;
+        drop(gate);
+
+        let (runtime1, _candidate, _offset, _start_utc) = bounded(watch).await.unwrap().unwrap();
+        assert!(
+            runtime1.origin().dir().starts_with(&new_root),
+            "the rebuild must build under the noted root: dir={:?}",
+            runtime1.origin().dir()
+        );
+        assert_eq!(
+            channel.inner.lock().await.storage_dir,
+            new_storage,
+            "the stale snapshot must not overwrite the noted root"
+        );
+    }
+
+    #[tokio::test]
     async fn save_playout_file_after_stop_does_not_recreate_deleted_file() {
         let temp = tempfile::tempdir().expect("tempdir");
         let (state, _registry, channel, _instances) = fake_channel(temp.path(), 2).await;
@@ -6422,7 +6843,6 @@ mod tests {
         let gate = TestGate::new();
         channel.inner.lock().await.ts_join_gate = Some(Arc::clone(&gate));
         let storage = temp.path().to_string_lossy().into_owned();
-        let entries = vec![fake_entry("movie-1", "/media/movie.mp4", 3_600_000)];
 
         let ts_watch = {
             let channel = Arc::clone(&channel);
@@ -6443,6 +6863,7 @@ mod tests {
         gate.wait_entered().await;
 
         let user = target_user();
+        let entries = vec![fake_entry("movie-1", "/media/movie.mp4", 3_600_000)];
         let target = TvPlaylistTarget {
             base_url: "http://127.0.0.1:8080",
             user: &user,
@@ -6699,6 +7120,66 @@ mod tests {
             Some(&data),
             "the current snapshot is the one on disk"
         );
+    }
+
+    #[tokio::test]
+    async fn root_change_dirties_playout_and_save_to_old_root_stays_dirty() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let (state, _registry, channel, _instances) = fake_channel(temp.path(), 2).await;
+        let storage = temp.path().to_string_lossy().into_owned();
+        let entries = vec![fake_entry("movie-1", "/media/movie.mp4", 3_600_000)];
+        let user = target_user();
+        let target = TvPlaylistTarget {
+            base_url: "http://127.0.0.1:8080",
+            user: &user,
+            target_id: 1,
+            input_id: 7,
+            virtual_id: 42,
+            session_token: "viewer-s1",
+        };
+        channel
+            .watch_on_entries(
+                &state,
+                &facts(&entries, &storage, "viewer-s1", Duration::from_secs(60), Duration::from_secs(5)),
+                &target,
+            )
+            .await
+            .unwrap();
+        let shared = channel.inner.lock().await.playout.clone().expect("playout installed");
+        assert!(
+            !shared.lock().unwrap_or_else(std::sync::PoisonError::into_inner).is_dirty(),
+            "the watch saved the snapshot clean"
+        );
+
+        let new_root = temp.path().join("new-root");
+        let new_storage = new_root.to_string_lossy().into_owned();
+        channel.note_storage_dir(&new_storage).await;
+        assert!(
+            shared.lock().unwrap_or_else(std::sync::PoisonError::into_inner).is_dirty(),
+            "a root change dirties the checkpoint for transfer to the new root"
+        );
+
+        // A save landing under the old root (captured before the
+        // move) writes there but must not mark the snapshot clean.
+        let (generation, data) = {
+            let guard = shared.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            (guard.mutation_generation(), guard.data().clone())
+        };
+        let old_directory = TvChannel::playout_directory(&storage);
+        let file_name = channel.playout_file_name();
+        assert!(channel.save_playout_file(&old_directory, &file_name, &shared, generation, &data).await);
+        assert!(
+            shared.lock().unwrap_or_else(std::sync::PoisonError::into_inner).is_dirty(),
+            "saving to the retired root must not mark the snapshot clean"
+        );
+
+        let new_directory = TvChannel::playout_directory(&new_storage);
+        assert!(channel.save_playout_file(&new_directory, &file_name, &shared, generation, &data).await);
+        assert!(
+            !shared.lock().unwrap_or_else(std::sync::PoisonError::into_inner).is_dirty(),
+            "saving to the current root marks the snapshot clean"
+        );
+        assert!(new_directory.join(&file_name).exists(), "the checkpoint landed under the new root");
     }
 
     #[tokio::test]

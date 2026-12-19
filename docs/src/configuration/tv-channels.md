@@ -28,7 +28,20 @@ inputs:
           video_bitrate_kbps: 4000
           audio_bitrate_kbps: 192
         idle: on_demand
+sources:
+  - inputs:
+      - tv
+    targets:
+      - name: tv
+        output:
+          - type: m3u
+            filename: tv.m3u
 ```
+
+The `sources:` entry attaches the input to a target; without it
+the file does not load. The examples below are input fragments:
+keep the target wiring from the example above when you copy
+them.
 
 Channel names are unique per input and required. `number` is the optional channel number (1 to
 99999, unique within the input). `time_zone` takes an IANA zone name for fixed schedule starts. Defaults: `idle: on_demand`,
@@ -37,7 +50,11 @@ Channel names are unique per input and required. `number` is the optional channe
 channel. A schedule `mode` or `start` mapping takes exactly one key (`multiple`, `duration` or
 `fixed`, or the bare word form); any extra key is rejected when the config loads. Rebuilding a TV
 channel from the Web UI rebuilds its targets from the current input data and does not rescan the
-library, so it also works while the local library is disabled.
+library, so it also works while the local library is disabled. Fixed starts are strict: a
+`one`, `multiple` or `duration` block plays its committed items whole even when they overrun
+the next fixed start, and that fixed block then takes its next wall-clock occurrence (the
+following day for a daily start) instead of starting late. Only `flood` stops at the next
+fixed start.
 
 A fuller example with a fixed start, a duration block (in minutes), and gap filling:
 

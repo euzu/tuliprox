@@ -1899,7 +1899,7 @@ async fn epg_proposals(
             None => groups.push((parent, vec![index])),
         }
     }
-    let mut proposals: Vec<Option<(String, u16, bool)>> = vec![None; request.items.len()];
+    let mut proposals: Vec<Option<(String, u16, bool, u16)>> = vec![None; request.items.len()];
     let mut threshold: Option<u16> = None;
     for (parent, indices) in &groups {
         let smart_match = smart_match_for_input(app_state, &aliases, parent);
@@ -1916,7 +1916,7 @@ async fn epg_proposals(
             threshold = Some(group_threshold);
         }
         for (index, proposal) in indices.iter().zip(group_proposals) {
-            proposals[*index] = proposal;
+            proposals[*index] = proposal.map(|(id, score, exact)| (id, score, exact, group_threshold));
         }
     }
     let threshold = threshold.unwrap_or_else(|| default_smart_match().match_threshold);
@@ -1925,9 +1925,9 @@ async fn epg_proposals(
         .into_iter()
         .zip(proposals)
         .map(|(item, proposal)| {
-            let (epg_channel_id, score, exact) = match proposal {
-                Some((id, score, exact)) => (Some(id), Some(score), exact),
-                None => (None, None, false),
+            let (epg_channel_id, score, exact, proposal_threshold) = match proposal {
+                Some((id, score, exact, threshold)) => (Some(id), Some(score), exact, threshold),
+                None => (None, None, false, 0),
             };
             EpgProposalDto {
                 input: item.input,
@@ -1937,6 +1937,7 @@ async fn epg_proposals(
                 epg_channel_id,
                 score,
                 exact,
+                threshold: proposal_threshold,
             }
         })
         .collect();

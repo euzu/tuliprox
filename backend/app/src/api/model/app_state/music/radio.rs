@@ -39,8 +39,8 @@ use tuliprox_channels::{
 use tuliprox_core::model::ConfigTarget;
 use tuliprox_library::library::{
     apply_override_to_entry_with_derived, apply_resolutions_to_entry, derive_music_names_for_path,
-    load_music_overrides_best_effort, resolve_metadata_storage_path, root_covers_path, DeezerCache, MediaMetadata,
-    MetadataAsyncIter, MusicScanDir,
+    load_folder_decisions, load_music_overrides_best_effort, resolve_metadata_storage_path, root_covers_path,
+    MediaMetadata, MetadataAsyncIter, MusicScanDir,
 };
 
 /// Retry hint carried by every unavailable radio answer.
@@ -371,6 +371,19 @@ pub struct RadioListener {
 
 type SharedPlayout = Arc<std::sync::Mutex<Playout>>;
 
+/// Replacement schedule and maps built by a boundary refresh before
+/// the handoff installs them. The running runtime keeps its previous
+/// maps and playout object until the install swaps them under the
+/// station lock.
+struct StagedPlayout {
+    candidates: Vec<PlayoutCandidate>,
+    tracks: std::collections::HashMap<String, TrackInfo>,
+    #[cfg(test)]
+    tracks_test: std::collections::HashMap<String, RadioTrack>,
+    playout: SharedPlayout,
+    current: Option<(String, u64, Option<u64>)>,
+}
+
 enum ListenStep {
     WaitHandoff,
     Subscribe {
@@ -442,6 +455,10 @@ pub struct RadioStation {
     inner: Mutex<StationInner>,
     app_state_ref: std::sync::Mutex<Option<std::sync::Weak<AppState>>>,
     handoff_notify: Arc<tokio::sync::Notify>,
+    #[cfg(test)]
+    boundary_gate: std::sync::Mutex<Option<Arc<tokio::sync::Notify>>>,
+    #[cfg(test)]
+    boundary_reached: Arc<tokio::sync::Notify>,
 }
 
 impl RadioStation {
@@ -469,6 +486,10 @@ impl RadioStation {
             }),
             app_state_ref: std::sync::Mutex::new(None),
             handoff_notify: Arc::new(tokio::sync::Notify::new()),
+            #[cfg(test)]
+            boundary_gate: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            boundary_reached: Arc::new(tokio::sync::Notify::new()),
         }
     }
 
@@ -589,6 +610,93 @@ impl RadioStation {
                 }
             }
             Err(err) => warn!("radio station {} playout save failed: {err}", self.id),
+        }
+    }
+
+    /// Builds the replacement schedule and track maps without touching
+    /// the live runtime's inputs. The boundary refresh stages through
+    /// here so the running feeder keeps reading its own snapshot until
+    /// the handoff preparation validates ownership and installs the
+    /// staged maps and playout for the fresh runtime.
+    async fn stage_playout(
+        &self,
+        station_config: &RadioStationConfig,
+        storage_dir: &str,
+        filtered: &[RadioTrack],
+        current_playout: Option<SharedPlayout>,
+    ) -> StagedPlayout {
+        let candidates: Vec<PlayoutCandidate> = filtered
+            .iter()
+            .map(|track| {
+                let mut candidate =
+                    PlayoutCandidate::new(track.candidate_id.clone(), track.duration_ms, track.title.clone())
+                        .with_group(track.album_artist.clone());
+                if let Some(number) = track.track_no {
+                    candidate =
+                        candidate.with_order_key(tuliprox_channels::OrderKey::track(number, track.title.clone()));
+                }
+                candidate
+            })
+            .collect();
+        let resolver = StaticResolver::new(candidates.clone());
+        let resolved_candidates = resolver.resolve();
+        let now = now_ms();
+        let directory = Self::playout_directory(storage_dir);
+        let file_name = self.playout_file_name();
+        let mut playout = match current_playout {
+            Some(shared) => shared.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone(),
+            None => match Playout::load_playout(&directory, &file_name, &resolved_candidates).await {
+                Ok(Some(playout)) => playout,
+                Ok(None) => {
+                    Playout::build(&resolver, enumerator_for(station_config.order, station_seed(&self.id)), now)
+                }
+                Err(err) => {
+                    warn!("radio station {} playout load failed: {err}", self.id);
+                    Playout::build(&resolver, enumerator_for(station_config.order, station_seed(&self.id)), now)
+                }
+            },
+        };
+        if !enumerator_kind_matches(station_config.order, &playout.data().enumerator) {
+            playout = Playout::build(&resolver, enumerator_for(station_config.order, station_seed(&self.id)), now);
+        }
+        let known_ids: std::collections::HashSet<&str> =
+            filtered.iter().map(|track| track.candidate_id.as_str()).collect();
+        playout.ensure_horizon(&resolver, now);
+        if let Some((item, _)) = playout.item_at(now) {
+            if !known_ids.contains(item.candidate_id.as_str()) {
+                playout = Playout::build(&resolver, enumerator_for(station_config.order, station_seed(&self.id)), now);
+                playout.ensure_horizon(&resolver, now);
+            }
+        }
+        let current =
+            playout.item_at(now).map(|(item, offset)| (item.candidate_id.clone(), offset, Some(item.start_utc_ms)));
+        let shared = Arc::new(std::sync::Mutex::new(playout));
+        let save_info = {
+            let guard = shared.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.is_dirty().then(|| (guard.mutation_generation(), guard.data()))
+        };
+        if let Some((gen, data)) = save_info {
+            self.save_playout_snapshot(storage_dir, &shared, gen, &data).await;
+        }
+        StagedPlayout {
+            candidates,
+            tracks: filtered
+                .iter()
+                .map(|track| {
+                    (
+                        track.candidate_id.clone(),
+                        TrackInfo::new(
+                            track.path.clone(),
+                            tuliprox_channels::audio::pipeline::format_track_title(&track.artist, &track.title),
+                            track.duration_ms,
+                        ),
+                    )
+                })
+                .collect(),
+            #[cfg(test)]
+            tracks_test: filtered.iter().map(|track| (track.candidate_id.clone(), track.clone())).collect(),
+            playout: shared,
+            current,
         }
     }
 
@@ -1193,7 +1301,7 @@ impl RadioStation {
                     inner.handoff_predecessors.clear();
                     inner.limiter = Some(limiter.clone());
                     let running = match inner.runtime.as_ref() {
-                        Some(runtime) => runtime.is_running().await,
+                        Some(runtime) => runtime.is_running().await || runtime.is_starting().await,
                         None => false,
                     };
                     // While a rebuild is pending on a running
@@ -1371,9 +1479,6 @@ impl RadioStation {
                 (inner.station.clone(), inner.config_generation)
             };
             let filtered = self.filtered_tracks(registry, state, &station_config).await;
-            if filtered.is_empty() {
-                return None;
-            }
             let mut inner = self.inner.lock().await;
             if inner.stopped || inner.config_generation != generation {
                 if inner.stopped {
@@ -1433,6 +1538,11 @@ impl RadioStation {
                         duration,
                     }
                 });
+            }
+            // No active runtime supplied the track above: an empty
+            // pending collection has nothing to report or rebuild.
+            if filtered.is_empty() {
+                return None;
             }
             let storage_dir = state.app_config.config.load().storage_dir.clone();
             let (current, _rebuilt) = self.ensure_playout(&mut inner, &storage_dir, &filtered, false).await;
@@ -1540,6 +1650,7 @@ impl RadioStation {
         // runtime from the older snapshot.
         let mut collection_empty = false;
         let mut boundary_start = (candidate_id.to_string(), offset_ms, start_utc_ms);
+        let mut staged_playout: Option<StagedPlayout> = None;
         if let Some(state) = self.app_state() {
             let mut refreshed = false;
             for _attempt in 0..3 {
@@ -1549,7 +1660,7 @@ impl RadioStation {
                 };
                 let filtered = self.filtered_tracks(&state.radio, &state, &station_config).await;
                 let storage_dir = state.app_config.config.load().storage_dir.clone();
-                let mut inner = self.inner.lock().await;
+                let inner = self.inner.lock().await;
                 if inner.stopped {
                     return Err(SupervisorError::Stopped);
                 }
@@ -1564,13 +1675,16 @@ impl RadioStation {
                 }
                 generation = attempt_generation;
                 if filtered.is_empty() {
-                    #[cfg(test)]
-                    inner.tracks.clear();
-                    inner.shared_tracks.write().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
-                    inner.shared_candidates.write().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
+                    // Stage nothing and mutate nothing: the retirement
+                    // below clears the live maps only while this
+                    // refresh still owns the runtime and generation.
                     collection_empty = true;
                 } else {
-                    let (current, _rebuilt) = self.ensure_playout(&mut inner, &storage_dir, &filtered, true).await;
+                    let staged =
+                        self.stage_playout(&station_config, &storage_dir, &filtered, inner.playout.clone()).await;
+                    let current = staged.current.clone();
+                    let staged_arc = Arc::clone(&staged.playout);
+                    staged_playout = Some(staged);
                     match current {
                         Some(current) => {
                             // The refresh fetch can outlast the hook
@@ -1589,12 +1703,13 @@ impl RadioStation {
                             let same_position = (current.0.as_str(), current.1) == (candidate_id, offset_ms);
                             let adopt = match (start_utc_ms, current.2) {
                                 (Some(hook_start), Some(current_start)) if current_start < hook_start => {
-                                    let contained = inner.playout.as_ref().is_some_and(|playout| {
-                                        let guard = playout.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                                    let contained = {
+                                        let guard =
+                                            staged_arc.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                                         guard.item_at(hook_start).is_some_and(|(item, _)| {
                                             item.candidate_id == candidate_id && item.start_utc_ms == hook_start
                                         })
-                                    });
+                                    };
                                     !contained
                                 }
                                 (Some(hook_start), Some(current_start)) => {
@@ -1615,6 +1730,13 @@ impl RadioStation {
             if !refreshed {
                 return runtime.on_item_boundary_at(candidate_id, offset_ms, start_utc_ms).await;
             }
+        }
+        #[cfg(test)]
+        let boundary_gate = { self.boundary_gate.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone() };
+        #[cfg(test)]
+        if let Some(gate) = boundary_gate {
+            self.boundary_reached.notify_one();
+            gate.notified().await;
         }
         if collection_empty {
             // The edited filter matches nothing: end the connected
@@ -1655,6 +1777,20 @@ impl RadioStation {
                 // refresh under the new generation.
                 let generation_current = inner.config_generation == generation;
                 if still_current && generation_current {
+                    // Install the staged snapshot only now that ownership
+                    // and generation check out: the fresh runtime built
+                    // below picks up the staged Arcs, while the old
+                    // runtime keeps its own snapshot until it stops.
+                    if let Some(staged) = staged_playout.take() {
+                        inner.shared_candidates = Arc::new(std::sync::RwLock::new(staged.candidates));
+                        inner.shared_tracks = Arc::new(std::sync::RwLock::new(staged.tracks));
+                        #[cfg(test)]
+                        {
+                            inner.tracks = staged.tracks_test;
+                        }
+                        inner.playout = Some(staged.playout);
+                        inner.publish_generation = inner.publish_generation.saturating_add(1);
+                    }
                     let running = runtime.is_running().await;
                     // Freeze `runtime` before sampling subscribers so a concurrent
                     // `listen_on_tracks` either lands before the snapshot or retries
@@ -1878,7 +2014,8 @@ async fn load_music_catalog(config: &Config) -> Vec<RadioTrack> {
     ))
     .await;
     let deezer_dir = resolve_metadata_storage_path(config.metadata_update.as_ref(), &config.storage_dir).join("deezer");
-    let folder_decisions = DeezerCache::load(&deezer_dir).await.folders;
+    let deezer_enabled = config.metadata_update.as_ref().is_some_and(|update| update.deezer.enabled);
+    let folder_decisions = load_folder_decisions(&deezer_dir, deezer_enabled).await;
     let scan_dirs: Vec<MusicScanDir> = library
         .scan_directories
         .iter()
@@ -2084,7 +2221,12 @@ pub async fn visible_radio_stations(app_config: &AppConfig, target: &ConfigTarge
             }
         }
     }
-    if !has_iptv_playlist {
+    // The configuration fallback serves a target that was never
+    // published. Once a lineup was published, a missing database
+    // fails closed instead of resurrecting excluded stations.
+    let lineup_was_published =
+        !has_iptv_playlist && tuliprox_repository::radio_lineup_was_published(app_config, target).await;
+    if !has_iptv_playlist && !lineup_was_published {
         let sources = app_config.sources.load();
         if let Some(input_names) = sources.get_source_inputs_by_target_by_name(&target.name) {
             for input in &sources.inputs {
@@ -3091,8 +3233,8 @@ mod tests {
     async fn catalog_applies_the_stored_folder_resolution_and_tags_win() {
         use std::collections::BTreeMap;
         use tuliprox_library::library::{
-            folder_cache_key, FolderDecision, FolderRole, MetadataCacheEntry, MetadataStorage, MusicMetadata,
-            UNKNOWN_ARTIST,
+            folder_cache_key, DeezerCache, FolderDecision, FolderRole, MetadataCacheEntry, MetadataStorage,
+            MusicMetadata, UNKNOWN_ARTIST,
         };
 
         let dir = tempfile::tempdir().expect("tempdir");
@@ -3138,6 +3280,10 @@ mod tests {
         let config = Config {
             storage_dir: storage_dir.to_string_lossy().into_owned(),
             backup_dir: Some(dir.path().join("backup").to_string_lossy().into_owned()),
+            metadata_update: Some(tuliprox_core::model::MetadataUpdateConfig {
+                deezer: tuliprox_core::model::DeezerConfig { enabled: true, ..Default::default() },
+                ..Default::default()
+            }),
             library: Some(crate::model::LibraryConfig {
                 enabled: true,
                 scan_directories: vec![crate::model::LibraryScanDirectory {
@@ -3572,6 +3718,16 @@ mod tests {
         persist(vec![(8, radio_item(8, "http://example.invalid/other", "Other"))]);
         let visible = visible_radio_stations(&state.app_config, &target).await;
         assert_eq!(visible.len(), 0, "existing empty database keeps the config fallback off");
+
+        // Losing the database after a publication fails closed: the
+        // marker keeps the configuration fallback off.
+        let target_path =
+            tuliprox_repository::get_target_storage_path(&state.app_config.config.load(), "subsonic-only")
+                .expect("target storage path");
+        tuliprox_repository::write_radio_lineup_marker(&target_path).expect("marker written");
+        std::fs::remove_file(tuliprox_repository::m3u_get_file_path_for_db(&target_path)).expect("database removed");
+        let visible = visible_radio_stations(&state.app_config, &target).await;
+        assert_eq!(visible.len(), 0, "missing database after publication must not resurrect excluded stations");
     }
 
     #[tokio::test]
@@ -3668,23 +3824,24 @@ mod tests {
         state.radio.seed_catalog_for_test(vec![fake_track()]).await;
 
         let _listener = station.listen_on_tracks(vec![fake_track()], TranscodeLimiter::new(4), &storage).await.unwrap();
-        let published_at_listen = station.inner.lock().await.publish_generation;
 
-        // Order change: the boundary refresh rebuilds the playout
-        // (and saves it) under the station lock.
+        // Order change: the boundary refresh stages a replacement
+        // snapshot, then preparation installs it only while the
+        // refresh generation still owns the station.
         station.apply_config(RadioStationConfig { order: RadioOrder::Sequential, ..station_config(192) }).await;
+        let gate = Arc::new(tokio::sync::Notify::new());
+        *station.boundary_gate.lock().unwrap() = Some(Arc::clone(&gate));
         let station_ref = Arc::clone(&station);
         let boundary = tokio::spawn(async move { station_ref.on_item_boundary("track-1", 0).await });
 
-        // Wait until the refresh published its snapshot under the
-        // lock, then land the next reload before preparation.
-        for _ in 0..10_000 {
-            if station.inner.lock().await.publish_generation > published_at_listen {
-                break;
-            }
-            tokio::task::yield_now().await;
-        }
+        // Wait until the refresh finished staging and reached the
+        // gate, then land the next reload before preparation can
+        // reacquire the station lock and install anything.
+        tokio::time::timeout(std::time::Duration::from_secs(5), station.boundary_reached.notified())
+            .await
+            .expect("boundary refresh reaches the gate");
         station.apply_config(RadioStationConfig { order: RadioOrder::Sequential, ..station_config(128) }).await;
+        gate.notify_one();
         boundary.await.expect("boundary task").unwrap();
 
         assert_eq!(instances.count(), 1, "no fresh pipeline is built from the stale refresh");

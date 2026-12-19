@@ -989,6 +989,7 @@ async fn hidden_fingerprint(
     cluster: XtreamCluster,
     parents: &[String],
     inputs_by_parent: &HashMap<String, Arc<ConfigInput>>,
+    aliases: &InputAliasMap,
 ) -> HiddenOverlayFingerprint {
     let repository = app_state.override_repository();
     let target_revision = match repository.revision(&OverrideScope::Target(target.name.clone())).await {
@@ -1010,7 +1011,7 @@ async fn hidden_fingerprint(
         };
         inputs.push(HiddenInputFingerprint { parent: parent.clone(), override_revision, db_len, db_mtime_nanos });
     }
-    HiddenOverlayFingerprint { target_revision, inputs }
+    HiddenOverlayFingerprint { target_revision, inputs, aliases: aliases.parent_pairs() }
 }
 
 /// Loads the target and input override files and collects the effectively hidden items
@@ -1135,12 +1136,13 @@ async fn resolve_hidden_rows<O, Fut>(
     cluster: XtreamCluster,
     aliases: &InputAliasMap,
     opener: &mut O,
-) -> (Vec<PlaylistItemHeader>, bool)
+) -> (Vec<PlaylistItemHeader>, bool, Vec<(String, HiddenWanted)>)
 where
     O: FnMut(Arc<ConfigInput>, XtreamCluster) -> Fut,
     Fut: Future<Output = Option<HiddenHeaderStream>> + Send,
 {
     let mut resolved: Vec<(String, &'static str, String, PlaylistItemHeader)> = Vec::new();
+    let mut unresolved: Vec<(String, HiddenWanted)> = Vec::new();
     // A stream error or a missing input stream leaves the rows partial: the
     // caller serves them once but must not cache them under a fingerprint
     // that a later successful read would still match.
@@ -1154,6 +1156,7 @@ where
             if !pending.is_empty() {
                 complete = false;
             }
+            unresolved.extend(pending.into_values().flatten().map(|wanted| (group.parent.clone(), wanted)));
             continue;
         };
         while let Some(entry) = records.next().await {
@@ -1201,9 +1204,80 @@ where
         if records.skipped_records() > 0 {
             complete = false;
         }
+        unresolved.extend(pending.into_values().flatten().map(|wanted| (group.parent.clone(), wanted)));
     }
     resolved.sort_by(|left, right| (&left.0, left.1, &left.2).cmp(&(&right.0, right.1, &right.2)));
-    (resolved.into_iter().map(|(_, _, _, header)| header).collect(), complete)
+    (resolved.into_iter().map(|(_, _, _, header)| header).collect(), complete, unresolved)
+}
+
+/// Resolves hidden ids that no raw input row matched against the
+/// published target playlist. Target-managed channels (plugin
+/// insertions) can exist only there: without this fallback a hide on
+/// such a channel would leave no row to show again. Rows resolved
+/// here are served once and never cached, because the fingerprint
+/// does not cover the target database.
+async fn resolve_hidden_from_target(
+    app_state: &Arc<AppState>,
+    target: &ConfigTarget,
+    cluster: XtreamCluster,
+    aliases: &InputAliasMap,
+    unresolved: Vec<(String, HiddenWanted)>,
+) -> Vec<PlaylistItemHeader> {
+    let mut pending: HashMap<(String, &'static str, String), Vec<HiddenWanted>> = HashMap::new();
+    for (parent, wanted) in unresolved {
+        pending.entry((parent, wanted.kind_name, wanted.id.clone())).or_default().push(wanted);
+    }
+    if pending.is_empty() {
+        return Vec::new();
+    }
+    let wanted_total: usize = pending.values().map(Vec::len).sum();
+    let mut found: Vec<PlaylistItemHeader> = Vec::new();
+    let mut visit = |header: PlaylistItemHeader, found: &mut Vec<PlaylistItemHeader>| {
+        if found.len() >= wanted_total || !visible_in_target_listing(cluster, &header) {
+            return;
+        }
+        let Some(key) = stored_item_key(&header, aliases) else { return };
+        let Some(candidates) = pending.get_mut(&key) else { return };
+        let kind = OverrideItemKind::from(header.item_type);
+        let Some(position) = candidates.iter().position(|wanted| wanted.kind == kind) else { return };
+        let wanted = candidates.remove(position);
+        let mut header = header;
+        if let Some(override_item) = &wanted.input_override {
+            apply_override(&mut header, override_item);
+        }
+        if let Some(override_item) = &wanted.target_override {
+            apply_override(&mut header, override_item);
+        }
+        found.push(header);
+    };
+    if target.has_output(TargetType::Xtream) {
+        if let Some(mut records) =
+            tuliprox_repository::iter_raw_xtream_target_playlist(&app_state.app_config, target, cluster).await
+        {
+            while let Some(entry) = records.next().await {
+                if let Ok(item) = entry {
+                    visit(PlaylistItem::from(&item).header, &mut found);
+                }
+                if found.len() >= wanted_total {
+                    break;
+                }
+            }
+        }
+    } else if target.has_output(TargetType::M3u) || target.has_output(TargetType::Subsonic) {
+        if let Some(mut records) =
+            tuliprox_repository::iter_raw_m3u_target_playlist(&app_state.app_config, target, Some(cluster)).await
+        {
+            while let Some(entry) = records.next().await {
+                if let Ok(item) = entry {
+                    visit(PlaylistItem::from(&item).header, &mut found);
+                }
+                if found.len() >= wanted_total {
+                    break;
+                }
+            }
+        }
+    }
+    found
 }
 
 /// The production opener: one header stream over the raw input records of one parent.
@@ -1286,7 +1360,7 @@ where
     Fut: Future<Output = Option<HiddenHeaderStream>> + Send,
 {
     let (mut parents, mut aliases, mut inputs_by_parent) = hidden_parents(app_state, target);
-    let mut fingerprint = hidden_fingerprint(app_state, target, cluster, &parents, &inputs_by_parent).await;
+    let mut fingerprint = hidden_fingerprint(app_state, target, cluster, &parents, &inputs_by_parent, &aliases).await;
     let key = HiddenOverlayKey { target: target.name.clone(), cluster };
     let rows = if let Some(rows) = app_state.hidden_overlay_cached(&key, &fingerprint) {
         rows
@@ -1297,7 +1371,7 @@ where
         // override files are only read after the wait: parents and fingerprint
         // must describe the files this resolve is about to read.
         (parents, aliases, inputs_by_parent) = hidden_parents(app_state, target);
-        fingerprint = hidden_fingerprint(app_state, target, cluster, &parents, &inputs_by_parent).await;
+        fingerprint = hidden_fingerprint(app_state, target, cluster, &parents, &inputs_by_parent, &aliases).await;
         let rows = if let Some(rows) = app_state.hidden_overlay_cached(&key, &fingerprint) {
             rows
         } else {
@@ -1314,6 +1388,7 @@ where
                         cluster,
                         &parents,
                         &inputs_by_parent,
+                        &aliases,
                         Vec::new(),
                     )
                     .await;
@@ -1321,8 +1396,12 @@ where
                 rows
             } else {
                 let groups = group_hidden_keys(&collected.keys, &inputs_by_parent);
-                let (resolved, complete) = resolve_hidden_rows(groups, cluster, &aliases, opener).await;
-                if complete && read_revisions_match {
+                let (mut resolved, complete, unresolved) = resolve_hidden_rows(groups, cluster, &aliases, opener).await;
+                let target_resolved =
+                    resolve_hidden_from_target(app_state, target, cluster, &aliases, unresolved).await;
+                let cacheable = complete && target_resolved.is_empty();
+                resolved.extend(target_resolved);
+                if cacheable && read_revisions_match {
                     store_hidden_overlay_if_unchanged(
                         app_state,
                         &key,
@@ -1331,6 +1410,7 @@ where
                         cluster,
                         &parents,
                         &inputs_by_parent,
+                        &aliases,
                         resolved.clone(),
                     )
                     .await;
@@ -1372,9 +1452,10 @@ async fn store_hidden_overlay_if_unchanged(
     cluster: XtreamCluster,
     parents: &[String],
     inputs_by_parent: &HashMap<String, Arc<ConfigInput>>,
+    aliases: &InputAliasMap,
     rows: Vec<PlaylistItemHeader>,
 ) {
-    let current = hidden_fingerprint(app_state, target, cluster, parents, inputs_by_parent).await;
+    let current = hidden_fingerprint(app_state, target, cluster, parents, inputs_by_parent, aliases).await;
     if current == *fingerprint {
         app_state.store_hidden_overlay(key.clone(), fingerprint.clone(), rows);
     }

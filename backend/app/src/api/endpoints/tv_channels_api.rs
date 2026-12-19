@@ -3,14 +3,14 @@ use crate::{
     api::{
         api_utils::{
             get_hls_session_ttl_secs, json_or_bin_response, mark_response_as_uncompressed, playlist_response,
-            serve_segment_file, stream_json_or_bin_response_stream, tv_ts_body_stream, unavailable_response,
+            serve_segment_handle, stream_json_or_bin_response_stream, tv_ts_body_stream_until, unavailable_response,
             watch_failure_response,
         },
         auth_middleware::permission_layer,
         endpoints::mcp_api::encode_path_segment,
         model::{AppState, TV_PLAYLIST_WAIT},
     },
-    auth::{create_bound_access_token, scope, verify_bound_access_token},
+    auth::{access_token_expires_at_unix, create_bound_access_token, scope, verify_bound_access_token},
     model::ConfigInput,
 };
 use axum::{
@@ -282,7 +282,7 @@ async fn preview_stream_segment(
     let Some(origin) = channel.current_origin().await else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    let Some(path) = origin.bound_segment_path(&segment_name).await else {
+    let Some(file) = origin.bound_segment_handle(&segment_name).await else {
         return StatusCode::NOT_FOUND.into_response();
     };
     if method == Method::HEAD {
@@ -292,7 +292,7 @@ async fn preview_stream_segment(
         );
     }
     channel.touch_viewer(&preview_session_token(token)).await;
-    with_private_cache(serve_segment_file(&path).await, "private, no-store")
+    with_private_cache(serve_segment_handle(file), "private, no-store")
 }
 
 /// Token-authenticated MPEG-TS stream for admin channel preview.
@@ -302,7 +302,7 @@ async fn preview_stream_ts(
     Query(query): Query<TvPreviewTokenQuery>,
     method: Method,
 ) -> Response {
-    let Some(_token) = verify_preview_token(&app_state, &channel_id, query.token.as_deref()) else {
+    let Some(token) = verify_preview_token(&app_state, &channel_id, query.token.as_deref()) else {
         return StatusCode::UNAUTHORIZED.into_response();
     };
     if app_state.tv.channel(&channel_id).await.is_none() {
@@ -320,7 +320,13 @@ async fn preview_stream_ts(
         Ok(listener) => listener,
         Err(err) => return watch_failure_response(&err),
     };
-    let stream = tv_ts_body_stream(listener);
+    // The grant bounds this established connection too: delivery
+    // stops at the token expiry instead of only refusing new
+    // requests after it.
+    let deadline = access_token_expires_at_unix(token)
+        .and_then(|expires_at| u64::try_from(expires_at.saturating_sub(chrono::Utc::now().timestamp())).ok())
+        .map(|remaining| tokio::time::Instant::now() + Duration::from_secs(remaining));
+    let stream = tv_ts_body_stream_until(listener, deadline);
     let mut response = Response::new(Body::from_stream(stream));
     *response.status_mut() = StatusCode::OK;
     response.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("video/mp2t"));
@@ -745,7 +751,7 @@ mod tests {
         assert_eq!(res.status(), StatusCode::OK);
         let body =
             String::from_utf8(axum::body::to_bytes(res.into_body(), usize::MAX).await.unwrap().to_vec()).unwrap();
-        let run_id = channel.current_origin().await.expect("origin after preview start").run_id();
+        let run_id = channel.current_origin().await.expect("origin after preview start").run_id().await;
         assert!(
             body.contains(&format!("/tv-channels/preview/tv%3A%3APrime/seg/r{run_id}-seg-000000.ts?token=")),
             "{body}"

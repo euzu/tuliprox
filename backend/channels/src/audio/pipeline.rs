@@ -219,6 +219,11 @@ struct Session {
     /// the live position from it when an idle stop pauses the
     /// channel mid-track.
     current_item: std::sync::Mutex<Option<CurrentItem>>,
+    /// Recent item starts in feed order. The feeder runs ahead of
+    /// playback by the pacer lead, so the live position selects the
+    /// item containing the lead-adjusted sample position, which can
+    /// be the previous item while the feeder already feeds the next.
+    item_history: std::sync::Mutex<Vec<CurrentItem>>,
     fed_samples: AtomicU64,
     lead_samples: AtomicU64,
     #[cfg(test)]
@@ -248,6 +253,7 @@ impl Session {
             encoder_done: AtomicBool::new(false),
             transitions: shared_vec(),
             current_item: std::sync::Mutex::new(None),
+            item_history: std::sync::Mutex::new(Vec::new()),
             fed_samples: AtomicU64::new(0),
             lead_samples: AtomicU64::new(0),
             #[cfg(test)]
@@ -284,19 +290,31 @@ impl Session {
         duration_ms: u64,
         start_utc_ms: Option<u64>,
     ) {
-        let mut current = self.current_item.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        *current = Some(CurrentItem {
+        let item = CurrentItem {
             candidate_id: candidate_id.to_string(),
             offset_ms,
             start_samples: samples,
             duration_ms,
             start_utc_ms,
+        };
+        {
+            let mut current = self.current_item.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            *current = Some(item.clone());
+        }
+        let adjusted = self.fed_samples.load(Ordering::SeqCst).saturating_sub(self.lead_samples.load(Ordering::SeqCst));
+        let mut history = self.item_history.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        history.retain(|previous| {
+            previous.start_samples.saturating_add(previous.duration_ms.saturating_mul(u64::from(SAMPLE_RATE / 1000)))
+                > adjusted
         });
+        history.push(item);
     }
 
     fn clear_current_item(&self) {
         let mut current = self.current_item.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         *current = None;
+        drop(current);
+        self.item_history.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
     }
 
     fn set_fed_samples(&self, samples: u64) { self.fed_samples.store(samples, Ordering::SeqCst); }
@@ -308,12 +326,18 @@ impl Session {
     /// feeder writes that far ahead of real time). Capped at the
     /// item end; `None` outside an item (silence spans).
     fn position(&self) -> Option<(String, u64, Option<u64>)> {
-        let current = self.current_item.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()?;
+        let history = self.item_history.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let latest = self.current_item.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()?;
         let fed = self.fed_samples.load(Ordering::SeqCst);
         let lead = self.lead_samples.load(Ordering::SeqCst);
-        let elapsed_ms = fed.saturating_sub(current.start_samples).saturating_sub(lead) / u64::from(SAMPLE_RATE / 1000);
+        let adjusted = fed.saturating_sub(lead);
+        // The item containing the lead-adjusted position wins; only
+        // before the first item starts does the latest item (at its
+        // start offset) stand in.
+        let current = history.iter().rev().find(|item| item.start_samples <= adjusted).unwrap_or(&latest);
+        let elapsed_ms = adjusted.saturating_sub(current.start_samples) / u64::from(SAMPLE_RATE / 1000);
         let position_ms = current.offset_ms.saturating_add(elapsed_ms).min(current.duration_ms);
-        Some((current.candidate_id, position_ms, current.start_utc_ms))
+        Some((current.candidate_id.clone(), position_ms, current.start_utc_ms))
     }
 
     fn title_at(&self, start: u64, end: u64) -> Option<String> {
@@ -891,12 +915,17 @@ impl AudioHandle {
         if let Some(task) = self.feeder.as_mut() {
             if tokio::time::timeout(self.stop_timeout, &mut *task).await.is_err() {
                 task.abort();
+                // An abort only schedules cancellation: wait for the
+                // task to exit so its ffmpeg child is dropped before
+                // the permit frees and a replacement can start.
+                let _ = (&mut *task).await;
             }
         }
         self.feeder.take();
         if let Some(task) = self.reader.as_mut() {
             if tokio::time::timeout(self.stop_timeout, &mut *task).await.is_err() {
                 task.abort();
+                let _ = (&mut *task).await;
             }
         }
         self.reader.take();
@@ -1750,6 +1779,25 @@ mod tests {
         assert_eq!(session.position(), Some(("a".to_string(), 3_000, Some(1_700_000_000_000))));
         session.set_fed_samples(4_800 + 96_000 + 48 * 200_000);
         assert_eq!(session.position(), Some(("a".to_string(), 100_000, Some(1_700_000_000_000))));
+    }
+
+    #[test]
+    fn session_position_selects_item_containing_lead_adjusted_position() {
+        let session = Session::new();
+        session.set_lead_samples(96_000);
+        session.record_item_start(4_800, "a", 1_000, 100_000, Some(1_700_000_000_000));
+        let b_start = 4_800 + 48 * 100_000;
+        session.record_item_start(b_start, "b", 500, 200_000, Some(1_700_000_100_000));
+        // Feeder is 1 s into B, but playback (fed - lead) is still 1 s before A's end.
+        session.set_fed_samples(b_start + 48 * 1_000);
+        assert_eq!(
+            session.position(),
+            Some(("a".to_string(), 101_000 - 1_000, Some(1_700_000_000_000))),
+            "lead-adjusted position still belongs to A"
+        );
+        // Once playback reaches B, B reports as usual.
+        session.set_fed_samples(b_start + 96_000 + 48 * 2_000);
+        assert_eq!(session.position(), Some(("b".to_string(), 2_500, Some(1_700_000_100_000))));
     }
 
     #[test]

@@ -260,6 +260,7 @@ fn epg_and_hidden_patches_are_exact() {
             epg_channel_id: Some("alpha.tv".to_string()),
             score: Some(100),
             exact: true,
+            threshold: 0,
         },
         EpgProposalDto {
             input: "src".to_string(),
@@ -269,6 +270,7 @@ fn epg_and_hidden_patches_are_exact() {
             epg_channel_id: None,
             score: None,
             exact: false,
+            threshold: 0,
         },
     ];
     let patches = build_epg_patches(&items, &proposals, &[true, true]);
@@ -294,6 +296,7 @@ fn epg_patches_match_proposals_by_item_key_not_position() {
         epg_channel_id: epg.map(str::to_string),
         score: Some(90),
         exact: false,
+        threshold: 0,
     };
     // Reversed proposal order: each item must get its own proposal.
     let proposals = vec![proposal("src", "b", Some("beta.tv")), proposal("src", "a", Some("alpha.tv"))];
@@ -762,7 +765,7 @@ fn retry_keeps_completed_inputs_separate_revalidates_failed_items_and_retains_un
     assert_eq!(remaining_1, vec![p_b.clone()]);
 
     let mut retry = BulkToolRetryState::default();
-    retry.record_attempt(BulkTool::Rewrite, &saved_1, remaining_1, undo_1, RetryParamSnapshot::Other);
+    retry.record_attempt(BulkTool::Rewrite, &saved_1, remaining_1, undo_1, None, RetryParamSnapshot::Other);
 
     // After input-a saved locally, item_a now carries "DE: Alpha" in the catalog.
     let mut item_a_updated = (*item_a).clone();
@@ -827,6 +830,7 @@ fn epg_confirm_is_disabled_unless_at_least_one_accepted_proposal_matches_selecti
             epg_channel_id: None,
             score: None,
             exact: false,
+            threshold: 0,
         }],
         guide_truncated: false,
     };
@@ -842,6 +846,7 @@ fn epg_confirm_is_disabled_unless_at_least_one_accepted_proposal_matches_selecti
             epg_channel_id: Some("alpha.tv".to_string()),
             score: Some(95),
             exact: true,
+            threshold: 0,
         }],
         guide_truncated: false,
     };
@@ -859,6 +864,7 @@ fn epg_confirm_is_disabled_unless_at_least_one_accepted_proposal_matches_selecti
             epg_channel_id: Some("alpha.tv".to_string()),
             score: Some(95),
             exact: true,
+            threshold: 0,
         }],
         guide_truncated: false,
     };
@@ -932,4 +938,90 @@ fn undo_uses_committed_revisions_and_keeps_conflicts_without_rebasing() {
     assert_eq!(outcome.patched[0].name.as_ref(), "OldA");
     assert_eq!(outcome.remaining_patches, vec![u_b]);
     assert_eq!(outcome.error.as_deref(), Some("MESSAGES.PLAYLIST_EXPLORER.STALE_REVISION"));
+}
+
+#[test]
+fn epg_preselection_uses_each_proposals_own_threshold() {
+    let proposal = |id: &str, threshold: u16| EpgProposalDto {
+        input: "src".to_string(),
+        kind: OverrideItemKind::Live,
+        id: id.to_string(),
+        name: id.to_string(),
+        epg_channel_id: Some("guide.tv".to_string()),
+        score: Some(90),
+        exact: false,
+        threshold,
+    };
+    let strict_first = vec![proposal("a", 95), proposal("b", 70)];
+    assert_eq!(epg_preselected(&strict_first), vec![false, true]);
+    let lenient_first = vec![proposal("b", 70), proposal("a", 95)];
+    assert_eq!(epg_preselected(&lenient_first), vec![true, false], "order must not change preselection");
+}
+
+#[test]
+fn undo_merge_keeps_newer_bulk_title_for_hidden_only_patch() {
+    let captured = live(1, "a", "Alpha");
+    let patched = (*captured).clone();
+    let mut newer_item = (*live(1, "a", "Alpha")).clone();
+    newer_item.name = Arc::from("BulkSaved");
+    newer_item.title = Arc::from("BulkSaved");
+    let newer = Rc::new(newer_item);
+    let merged = merge_undo_patched_onto_current(
+        std::slice::from_ref(&captured),
+        std::slice::from_ref(&patched),
+        std::slice::from_ref(&newer),
+    );
+    assert_eq!(merged.len(), 1);
+    assert_eq!(merged[0].title.as_ref(), "BulkSaved", "hidden-only undo must not revert the newer title");
+}
+
+#[test]
+fn undo_merge_applies_fields_the_undo_patch_changed() {
+    let captured = live(1, "a", "Alpha");
+    let mut patched = (*captured).clone();
+    patched.name = Arc::from("Restored");
+    let mut newer_item = (*live(1, "a", "Alpha")).clone();
+    newer_item.title = Arc::from("BulkSaved");
+    let newer = Rc::new(newer_item);
+    let merged = merge_undo_patched_onto_current(
+        std::slice::from_ref(&captured),
+        std::slice::from_ref(&patched),
+        std::slice::from_ref(&newer),
+    );
+    assert_eq!(merged[0].name.as_ref(), "Restored");
+    assert_eq!(merged[0].title.as_ref(), "BulkSaved");
+}
+
+#[test]
+fn retry_reuses_first_attempt_undo_baseline_for_failed_items() {
+    let original = ItemPatchDto {
+        input: Some("src".to_string()),
+        kind: OverrideItemKind::Live,
+        id: "b".to_string(),
+        patch: ItemOverridePatch { name: Some(OverrideFieldOp::Set("Original".to_string())), ..Default::default() },
+        hint: None,
+    };
+    let mut retry = BulkToolRetryState::default();
+    retry.record_attempt(
+        BulkTool::Number,
+        &[],
+        vec![ItemPatchDto {
+            input: Some("src".to_string()),
+            kind: OverrideItemKind::Live,
+            id: "b".to_string(),
+            patch: ItemOverridePatch::default(),
+            hint: None,
+        }],
+        None,
+        Some(vec![original.clone()]),
+        RetryParamSnapshot::Other,
+    );
+    let failed = vec![ItemPatchDto {
+        input: Some("src".to_string()),
+        kind: OverrideItemKind::Live,
+        id: "b".to_string(),
+        patch: ItemOverridePatch::default(),
+        hint: None,
+    }];
+    assert_eq!(retry.undo_patches_for_patches(&failed), Some(vec![original]));
 }

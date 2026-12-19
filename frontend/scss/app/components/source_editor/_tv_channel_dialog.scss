@@ -1,3 +1,16 @@
+@use '../../../size';
+
+// The outer content dialog keeps a 400px minimum width before
+// padding, which overflows narrow viewports even though the
+// fieldset shrinks. Bound the outer box by the viewport
+// (padding included) for this dialog only; desktop sizing and
+// the scrolling body stay unchanged.
+.tp__content-dialog:has(.tp__tv-channel-dialog) {
+  min-width: min(size.$content-dialog-min-width, calc(100vw - 2 * var(--dialog-padding, var(--padding-default))));
+  max-width: calc(100vw - 2 * var(--dialog-padding, var(--padding-default)));
+  box-sizing: border-box;
+}
+
 .tp__tv-channels-form__header {
   display: flex;
   align-items: center;

@@ -66,6 +66,28 @@ impl MetadataStorage {
         Ok(entries)
     }
 
+    /// Best-effort load that also reports whether every listed row
+    /// decoded. Consumers that treat a missing row as a removed
+    /// file (override pruning) must skip that reading while the
+    /// flag is false: an unreadable row is unknown state, not a
+    /// confirmed removal. A failed listing stays an error.
+    pub async fn load_all_best_effort_with_completeness(&self) -> std::io::Result<(Vec<MetadataCacheEntry>, bool)> {
+        let mut iter = super::MetadataAsyncIter::try_new(&self.storage_dir.join(LIBRARY_PATH)).await?;
+        let mut entries = Vec::new();
+        let mut complete = true;
+        loop {
+            match iter.try_next().await {
+                Ok(Some(entry)) => entries.push(entry),
+                Ok(None) => break,
+                Err(err) => {
+                    complete = false;
+                    error!("Failed to read library metadata: {err}");
+                }
+            }
+        }
+        Ok((entries, complete))
+    }
+
     // Creates a new metadata storage instance
     pub fn new(storage_dir: PathBuf) -> Self {
         Self {

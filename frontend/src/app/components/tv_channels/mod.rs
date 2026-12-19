@@ -135,9 +135,39 @@ fn selection_after_status_refresh(current: &Option<String>, list: &[TvChannelSta
     }
 }
 
-/// Whether a preview completion may open its dialog: only while
-/// the TV channels view is still the active tab.
-fn preview_completion_should_open(is_active: bool) -> bool { is_active }
+/// Whether a preview completion may open its dialog: only
+/// while the TV channels view is still the active tab and the
+/// request is still the latest one (a newer Preview action, or
+/// leaving the tab, invalidates older completions).
+fn preview_completion_should_open(is_active: bool, is_current: bool) -> bool { is_active && is_current }
+
+/// Whether a manual Refresh may supersede a pending status
+/// poll: interval ticks never do (a slow poll keeps its slot),
+/// but an operator refresh invalidates the stalled generation
+/// and starts a fresh poll instead of refreshing nothing.
+fn status_poll_should_supersede(in_flight: bool, manual_refresh: bool) -> bool { in_flight && manual_refresh }
+
+/// The guide page kept after a failed fetch: the last
+/// successful page of the requested channel stays (with its
+/// cursor) so paging remains usable; a page of another channel
+/// never survives a channel switch.
+fn guide_page_after_error(
+    page: Option<TvChannelGuidePageDto>,
+    requested_channel_id: &str,
+) -> Option<TvChannelGuidePageDto> {
+    page.filter(|page| page.channel_id == requested_channel_id)
+}
+
+/// The sibling channels the editor dialog validates against:
+/// re-resolved from the latest sources on every render, so a
+/// change made while the dialog is open is reflected. Falls
+/// back to the snapshot taken at open when the channel no
+/// longer resolves. The draft and its conflict baseline (the
+/// target channel itself) are untouched by the refresh.
+fn live_edit_siblings(sources: &SourcesConfigDto, target: &EditChannelTarget) -> Vec<TvChannelDto> {
+    find_edit_target(sources, &target.input_name, &target.original_channel_name)
+        .map_or_else(|| target.siblings.clone(), |(_, _, siblings)| siblings)
+}
 
 /// Whether a finished edit save may close the dialog: only the
 /// exact draft session it submitted, never a dialog opened for
@@ -358,6 +388,7 @@ pub fn TvChannelsView(props: &TvChannelsViewProps) -> Html {
     let guide_page = use_state(|| None::<TvChannelGuidePageDto>);
     let guide_loading = use_state(|| false);
     let preview_modal = use_state(|| None::<PreviewModalState>);
+    let preview_generation = use_mut_ref(|| 0u64);
     let edit_target = use_state(|| None::<EditChannelTarget>);
     let popup_anchor_ref = use_state(|| None::<Element>);
     let popup_is_open = use_state(|| false);
@@ -393,8 +424,15 @@ pub fn TvChannelsView(props: &TvChannelsViewProps) -> Html {
         Callback::from(move |show_spinner: bool| {
             // One poll at a time: while a request is pending the
             // tick is skipped instead of invalidating the pending
-            // result with a newer generation.
-            if status_in_flight.borrow().is_some() {
+            // result with a newer generation. A manual refresh
+            // supersedes a stalled poll instead: bump the
+            // generation so its late answer is ignored, release
+            // the slot (its finish is generation-fenced), and
+            // poll again at once.
+            if status_poll_should_supersede(status_in_flight.borrow().is_some(), show_spinner) {
+                *status_generation.borrow_mut() += 1;
+                *status_in_flight.borrow_mut() = None;
+            } else if status_in_flight.borrow().is_some() {
                 return;
             }
             let services = services.clone();
@@ -454,6 +492,7 @@ pub fn TvChannelsView(props: &TvChannelsViewProps) -> Html {
         let refresh_statuses = refresh_statuses.clone();
         let status_generation = status_generation.clone();
         let status_in_flight = status_in_flight.clone();
+        let preview_generation = preview_generation.clone();
         use_effect_with(props.active, move |active| {
             let interval = if *active {
                 refresh_statuses.emit(true);
@@ -470,6 +509,7 @@ pub fn TvChannelsView(props: &TvChannelsViewProps) -> Html {
                 drop(interval);
                 *status_generation.borrow_mut() += 1;
                 *status_in_flight.borrow_mut() = None;
+                *preview_generation.borrow_mut() += 1;
             }
         });
     }
@@ -544,7 +584,12 @@ pub fn TvChannelsView(props: &TvChannelsViewProps) -> Html {
                                 Ok(None) => guide_page.set(None),
                                 Err(err) => {
                                     services.toastr.error(err.to_string());
-                                    guide_page.set(None);
+                                    // Keep the last successful page
+                                    // of this channel (and its
+                                    // cursor) so paging stays
+                                    // usable; another channel's
+                                    // page never survives.
+                                    guide_page.set(guide_page_after_error((*guide_page).clone(), &id));
                                 }
                             }
                             guide_loading.set(false);
@@ -739,6 +784,7 @@ pub fn TvChannelsView(props: &TvChannelsViewProps) -> Html {
         let guide_revision = guide_revision.clone();
         let guide_revision_counter = guide_revision_counter.clone();
         let preview_modal = preview_modal.clone();
+        let preview_generation = preview_generation.clone();
         let active_ref = active_ref.clone();
         let edit_open_counter = edit_open_counter.clone();
         let edit_target = edit_target.clone();
@@ -758,23 +804,39 @@ pub fn TvChannelsView(props: &TvChannelsViewProps) -> Html {
                 "preview" => {
                     let services = services.clone();
                     let preview_modal = preview_modal.clone();
+                    let preview_generation = preview_generation.clone();
                     let active_ref = active_ref.clone();
                     let channel_name = status.name.clone();
                     let channel_id = status.id.clone();
                     let unavailable = translate.t("LABEL.TV_CHANNEL_PREVIEW_UNAVAILABLE");
+                    let generation = {
+                        let mut gen = preview_generation.borrow_mut();
+                        *gen += 1;
+                        *gen
+                    };
                     yew::platform::spawn_local(async move {
+                        // Only the latest Preview request may
+                        // apply: an earlier completion arriving
+                        // after a newer one must not replace its
+                        // result, and leaving the tab invalidates
+                        // every pending generation.
+                        let is_current = || generation_is_current(generation, *preview_generation.borrow());
                         match services.tv_channels.get_preview_urls(&channel_id).await {
                             Ok(Some(urls)) => {
-                                // The view stays mounted while another
-                                // tab is shown; a completion arriving
-                                // then must not open the dialog on
-                                // return without a new action.
-                                if preview_completion_should_open(*active_ref.borrow()) {
+                                if preview_completion_should_open(*active_ref.borrow(), is_current()) {
                                     preview_modal.set(Some(PreviewModalState { channel_name, urls }));
                                 }
                             }
-                            Ok(None) => services.toastr.error(unavailable),
-                            Err(err) => services.toastr.error(err.to_string()),
+                            Ok(None) => {
+                                if is_current() {
+                                    services.toastr.error(unavailable);
+                                }
+                            }
+                            Err(err) => {
+                                if is_current() {
+                                    services.toastr.error(err.to_string());
+                                }
+                            }
                         }
                     });
                 }
@@ -977,10 +1039,14 @@ pub fn TvChannelsView(props: &TvChannelsViewProps) -> Html {
     let edit_dialog = if let Some(target) = (*edit_target).clone() {
         let edit_target_close = edit_target.clone();
         let edit_saving_close = edit_saving.clone();
+        let live_siblings = config_ctx
+            .as_ref()
+            .and_then(|ctx| ctx.config.as_ref())
+            .map_or_else(|| target.siblings.clone(), |cfg| live_edit_siblings(&cfg.sources, &target));
         html! {
             <TvChannelDialog
                 initial={Some(target.channel)}
-                siblings={target.siblings}
+                siblings={live_siblings}
                 directories={target.directories}
                 saving={*edit_saving}
                 on_save={on_edit_save}
@@ -1181,12 +1247,18 @@ fn render_guide_panel(
                     <IconButton
                         name="tv_guide_prev"
                         icon="ChevronLeft"
+                        hint={translate.t("LABEL.PREVIOUS_PAGE")}
+                        aria_label={translate.t("LABEL.PREVIOUS_PAGE")}
+                        aria_disabled={Some(!has_prev)}
                         class={if has_prev { "" } else { "disabled" }}
                         onclick={on_prev}
                     />
                     <IconButton
                         name="tv_guide_next"
                         icon="ChevronRight"
+                        hint={translate.t("LABEL.NEXT_PAGE")}
+                        aria_label={translate.t("LABEL.NEXT_PAGE")}
+                        aria_disabled={Some(!has_next)}
                         class={if has_next { "" } else { "disabled" }}
                         onclick={on_next}
                     />
@@ -1498,8 +1570,88 @@ mod tests {
 
     #[test]
     fn preview_completion_opens_only_while_the_view_is_active() {
-        assert!(preview_completion_should_open(true));
-        assert!(!preview_completion_should_open(false));
+        assert!(preview_completion_should_open(true, true));
+        assert!(!preview_completion_should_open(false, true));
+        assert!(!preview_completion_should_open(true, false), "a superseded preview must not open");
+        assert!(!preview_completion_should_open(false, false));
+    }
+
+    #[test]
+    fn manual_refresh_supersedes_a_stalled_poll_but_ticks_never_do() {
+        assert!(status_poll_should_supersede(true, true));
+        assert!(!status_poll_should_supersede(true, false), "interval ticks keep skipping a slow poll");
+        assert!(!status_poll_should_supersede(false, true));
+        // The supersede sequence: invalidate the stalled
+        // generation, release the slot, claim it for the fresh
+        // poll; the stalled completion then cannot release it.
+        let mut in_flight = Some(1u64);
+        let mut generation = 1u64;
+        if status_poll_should_supersede(in_flight.is_some(), true) {
+            generation += 1;
+            in_flight = None;
+        }
+        generation += 1;
+        assert!(begin_status_poll(&mut in_flight, generation));
+        finish_status_poll(&mut in_flight, 1);
+        assert_eq!(in_flight, Some(generation), "the stalled poll must not release the fresh poll's slot");
+        assert!(!generation_is_current(1, generation), "the stalled result is fenced out");
+    }
+
+    #[test]
+    fn guide_error_keeps_only_the_requested_channels_page() {
+        let page = TvChannelGuidePageDto {
+            channel_id: "ch-a".to_string(),
+            channel_name: "A".to_string(),
+            time_zone: None,
+            now_utc_ms: 0,
+            window_hours: 12,
+            offset: 20,
+            limit: 20,
+            total: 45,
+            items: vec![],
+        };
+        assert_eq!(
+            guide_page_after_error(Some(page.clone()), "ch-a").map(|kept| kept.channel_id),
+            Some("ch-a".to_string()),
+            "the last successful page of the channel survives a failed fetch"
+        );
+        assert_eq!(guide_page_after_error(Some(page), "ch-b"), None, "another channel's page never survives");
+        assert_eq!(guide_page_after_error(None, "ch-a"), None);
+    }
+
+    #[test]
+    fn live_siblings_reflect_changes_made_while_the_dialog_is_open() {
+        let ch_b = TvChannelDto { name: "B".intern(), number: Some(2), schedule: vec![], ..TvChannelDto::default() };
+        let mut input = ConfigInputDto::new_with_type(InputType::TvChannel);
+        input.name = "tv_in".intern();
+        input.channels = Some(vec![
+            TvChannelDto { name: "A".intern(), number: Some(1), schedule: vec![], ..TvChannelDto::default() },
+            ch_b,
+        ]);
+        let mut sources = SourcesConfigDto { inputs: vec![input], ..SourcesConfigDto::default() };
+        let target = EditChannelTarget {
+            input_name: "tv_in".to_string(),
+            original_channel_name: "A".to_string(),
+            directories: vec![],
+            channel: TvChannelDto::default(),
+            siblings: vec![TvChannelDto {
+                name: "B".intern(),
+                number: Some(2),
+                schedule: vec![],
+                ..TvChannelDto::default()
+            }],
+            open_id: 1,
+        };
+        // Another administrator renumbers B while A's dialog is
+        // open: validation must see the current number.
+        sources.inputs[0].channels.as_mut().unwrap()[1].number = Some(3);
+        let siblings = live_edit_siblings(&sources, &target);
+        assert_eq!(siblings.len(), 1);
+        assert_eq!(siblings[0].number, Some(3), "the live sibling list carries the newer edit");
+        // A channel that no longer resolves falls back to the
+        // snapshot taken at open.
+        sources.inputs[0].channels.as_mut().unwrap().remove(0);
+        assert_eq!(live_edit_siblings(&sources, &target), target.siblings);
     }
 
     #[test]

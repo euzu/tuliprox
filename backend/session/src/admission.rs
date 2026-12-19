@@ -592,8 +592,8 @@ fn placeholder_cleanup_guard(
     let mut guard =
         PlaceholderCleanupGuard::new(Arc::clone(&adm.active_users), username, session_token.unwrap_or_default());
     if !existed {
-        if let Some((_, identity)) = placeholder_info {
-            guard.arm(identity);
+        if let Some((version, identity)) = placeholder_info {
+            guard.arm(identity, version);
         }
     }
     guard

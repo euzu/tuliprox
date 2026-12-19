@@ -63,7 +63,7 @@ pub struct RenameOutcome {
     pub changed_fields: usize,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct PipelineOutcome {
     pub filter: Option<FilterOutcome>,
     pub rename: Option<RenameOutcome>,
@@ -73,11 +73,52 @@ pub struct PipelineOutcome {
     /// every one of them (managed insertions included), so an empty
     /// result is intentional and may replace the published playlist.
     pub hidden_all: bool,
+    /// Items hidden overrides removed from this input, managed
+    /// insertions included.
+    pub hidden_removed: usize,
+    /// Clusters that lost at least one item to a hidden override.
+    pub hidden_empty_clusters: ClusterFlags,
+}
+
+impl Default for PipelineOutcome {
+    fn default() -> Self {
+        Self {
+            filter: None,
+            rename: None,
+            mapping: None,
+            plugins: PluginRunReport::default(),
+            hidden_all: false,
+            hidden_removed: 0,
+            hidden_empty_clusters: ClusterFlags::empty(),
+        }
+    }
+}
+
+fn hidden_source_clusters(items: &[PlaylistItem], hidden_uuids: &std::collections::HashSet<UUIDType>) -> ClusterFlags {
+    let mut clusters = ClusterFlags::empty();
+    if !hidden_uuids.is_empty() {
+        for item in items {
+            if resolve_item_uuid(item).is_some_and(|uuid| hidden_uuids.contains(&uuid)) {
+                clusters.insert(cluster_flag(item.header.xtream_cluster));
+            }
+        }
+    }
+    clusters
+}
+
+fn cluster_flag(cluster: XtreamCluster) -> ClusterFlags {
+    match cluster {
+        XtreamCluster::Live => ClusterFlags::Live,
+        XtreamCluster::Video => ClusterFlags::Vod,
+        XtreamCluster::Series => ClusterFlags::Series,
+    }
 }
 
 impl PipelineOutcome {
     pub(crate) fn merge(&mut self, other: Self) {
         self.hidden_all = self.hidden_all && other.hidden_all;
+        self.hidden_removed += other.hidden_removed;
+        self.hidden_empty_clusters.insert(other.hidden_empty_clusters);
         self.plugins.merge(other.plugins);
         if let Some(value) = other.filter {
             let outcome = self.filter.get_or_insert_with(FilterOutcome::default);
@@ -757,9 +798,9 @@ fn apply_input_overrides(
     managed: &mut ManagedStageItems,
     overrides: Option<&TargetOverrideSet>,
     input_name: &str,
-) -> (usize, usize, std::collections::HashSet<UUIDType>, usize) {
+) -> (usize, usize, std::collections::HashSet<UUIDType>, usize, ClusterFlags) {
     let Some(set) = overrides.filter(|set| set.has_overrides_for(input_name)) else {
-        return (0, 0, std::collections::HashSet::new(), 0);
+        return (0, 0, std::collections::HashSet::new(), 0, ClusterFlags::empty());
     };
     let outcome = apply_overrides(items, set);
     set.target_locked.lock().extend(outcome.target_locked);
@@ -767,12 +808,24 @@ fn apply_input_overrides(
     let source_hidden = outcome.hidden_uuids.len();
     let mut hidden = outcome.hidden_uuids;
     let (managed_applied, managed_ambiguous) = apply_managed_overrides(managed, set, &mut hidden);
+    let mut managed_clusters = ClusterFlags::empty();
     if !hidden.is_empty() {
         let drop_hidden = |item: &PlaylistItem| resolve_item_uuid(item).is_some_and(|uuid| hidden.contains(&uuid));
+        for item in managed.before.iter().chain(managed.after.iter()) {
+            if drop_hidden(item) {
+                managed_clusters.insert(cluster_flag(item.header.xtream_cluster));
+            }
+        }
         managed.before.retain(|item| !drop_hidden(item));
         managed.after.retain(|item| !drop_hidden(item));
     }
-    (outcome.applied + managed_applied, outcome.ambiguous.len() + managed_ambiguous, hidden, source_hidden)
+    (
+        outcome.applied + managed_applied,
+        outcome.ambiguous.len() + managed_ambiguous,
+        hidden,
+        source_hidden,
+        managed_clusters,
+    )
 }
 
 /// Applies the override set to the target-managed before/after
@@ -839,10 +892,11 @@ pub(crate) async fn execute_pipe_with_insertions<'a, P: PluginHost>(
     let mut items: Vec<PlaylistItem> = source.into_items().collect();
     let total_items = items.len();
 
-    let (applied_count, ambiguous_count, hidden_uuids, source_hidden_count) =
+    let (applied_count, ambiguous_count, hidden_uuids, source_hidden_count, managed_hidden_clusters) =
         apply_input_overrides(&mut items, &mut managed, overrides, fpl.input.name.as_ref());
     let hidden_count = hidden_uuids.len();
     let managed_empty_after_hidden = managed.is_empty();
+    let source_hidden_clusters = hidden_source_clusters(&items, &hidden_uuids);
 
     items.retain_mut(|item| {
         // Hidden overrides drop the item here, before grouping, so no output type can carry it.
@@ -907,6 +961,8 @@ pub(crate) async fn execute_pipe_with_insertions<'a, P: PluginHost>(
     };
     let (groups, mut outcome) = result.map_err(|abort| TuliproxError::Plugin(abort.to_string()))?;
     outcome.hidden_all = total_items > 0 && source_hidden_count == total_items && managed_empty_after_hidden;
+    outcome.hidden_removed = hidden_count;
+    outcome.hidden_empty_clusters = managed_hidden_clusters | source_hidden_clusters;
     let new_fpl = FetchedPlaylist {
         input: fpl.input,
         source: MemoryPlaylistSource::new(groups).into_source(),

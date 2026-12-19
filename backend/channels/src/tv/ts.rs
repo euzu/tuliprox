@@ -239,9 +239,14 @@ static NEXT_SESSION_ID: AtomicU64 = AtomicU64::new(1);
 
 /// One spawned remuxer child. Dropping the child kills it
 /// (`kill_on_drop`); the reader still waits on every exit path so
-/// no zombie is left behind.
+/// no zombie is left behind. A drop before the exit was
+/// confirmed (shutdown abort path) hands the child to a
+/// retention task that kills and waits it, so ownership
+/// survives the drop and replacement never treats the remuxer
+/// as reaped while its exit is unconfirmed.
 struct Spawned {
-    child: Child,
+    child: Option<Child>,
+    exit_confirmed: bool,
     stdin: Option<tokio::process::ChildStdin>,
     stdout: Option<tokio::process::ChildStdout>,
     stderr_tail: SharedVec<u8>,
@@ -249,7 +254,19 @@ struct Spawned {
 }
 
 impl Drop for Spawned {
-    fn drop(&mut self) { self.stderr_task.abort(); }
+    fn drop(&mut self) {
+        self.stderr_task.abort();
+        if !self.exit_confirmed {
+            if let Some(mut child) = self.child.take() {
+                let _ = child.start_kill();
+                if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                    handle.spawn(async move {
+                        let _ = child.wait().await;
+                    });
+                }
+            }
+        }
+    }
 }
 
 fn spawn_remuxer(
@@ -277,22 +294,35 @@ fn spawn_remuxer(
     let (stderr_tail, stderr_task) = spawn_stderr_drain(stderr);
     let stdin = child.stdin.take();
     let stdout = child.stdout.take();
-    Ok(Spawned { child, stdin, stdout, stderr_tail, stderr_task })
+    Ok(Spawned { child: Some(child), exit_confirmed: false, stdin, stdout, stderr_tail, stderr_task })
 }
 
 /// Kills a child when it still runs, waits for it, and joins the
 /// stderr drain. The drain join is bounded so a wedged pipe cannot
-/// hang the reader; the child itself is always reaped here.
-async fn reap(mut spawned: Spawned) {
-    let still_running = spawned.child.try_wait().is_ok_and(|status| status.is_none());
-    if still_running {
-        let _ = spawned.child.start_kill();
+/// hang the reader. Returns whether the child exit was confirmed
+/// by a successful wait; an unconfirmed exit stays with the
+/// retention task from the Drop impl instead of being treated
+/// as reaped.
+async fn reap(mut spawned: Spawned) -> bool {
+    let mut confirmed = spawned.child.as_mut().is_some_and(|child| matches!(child.try_wait(), Ok(Some(_))));
+    if !confirmed {
+        if let Some(child) = spawned.child.as_mut() {
+            if matches!(child.try_wait(), Ok(None)) {
+                let _ = child.start_kill();
+            }
+        }
+        if let Some(child) = spawned.child.as_mut() {
+            if let Ok(Ok(_)) = tokio::time::timeout(Duration::from_secs(2), child.wait()).await {
+                confirmed = true;
+            }
+        }
     }
-    let _ = tokio::time::timeout(Duration::from_secs(2), spawned.child.wait()).await;
+    spawned.exit_confirmed = confirmed;
     if tokio::time::timeout(Duration::from_secs(1), &mut spawned.stderr_task).await.is_err() {
         spawned.stderr_task.abort();
     }
     log_stderr_tail("tv ts", "remuxer", &spawned.stderr_tail);
+    confirmed
 }
 
 /// Sleeps one feeder poll interval or until the stop signal or
@@ -333,6 +363,7 @@ async fn open_current_segment(origin: &HlsOrigin, name: &str, generation: u64) -
 /// feeder ends so the remuxer exits and the supervisor restarts
 /// it on the new timeline, even if the new segment indexes already
 /// ran past the feeder cursor.
+#[allow(clippy::too_many_lines)]
 async fn run_feeder(
     mut stdin: tokio::process::ChildStdin,
     origin: Arc<HlsOrigin>,
@@ -415,17 +446,44 @@ async fn run_feeder(
                     return;
                 }
                 match file.read(&mut buffer).await {
-                    Ok(0) | Err(_) => break,
+                    Ok(0) => break,
+                    Err(error) => {
+                        // A truncated segment must end the feed:
+                        // continuing with the next segment would
+                        // splice new bytes onto a partial segment
+                        // in the same remuxer timeline.
+                        log::warn!(
+                            "tv ts feeder segment {} read failed at {}: {error}",
+                            record.index,
+                            origin.dir().display()
+                        );
+                        return;
+                    }
                     Ok(count) => {
-                        let written = tokio::select! {
-                            biased;
-                            () = session.wait_stop() => None,
-                            () = session.wait_done() => None,
-                            result = stdin.write_all(&buffer[..count]) => Some(result),
-                        };
-                        match written {
-                            Some(Ok(())) => {}
-                            None | Some(Err(_)) => return,
+                        // Write in slices so an origin reset can
+                        // interrupt a blocked write: a remuxer
+                        // that stays alive without consuming
+                        // stdin must not pin the feeder on the
+                        // retired timeline until stop.
+                        let mut written = 0usize;
+                        while written < count {
+                            let slice = &buffer[written..count];
+                            let result = tokio::select! {
+                                biased;
+                                () = session.wait_stop() => None,
+                                () = session.wait_done() => None,
+                                () = tokio::time::sleep(poll_interval) => {
+                                    if origin.generation().await != generation {
+                                        return;
+                                    }
+                                    continue;
+                                }
+                                result = stdin.write(slice) => Some(result),
+                            };
+                            match result {
+                                Some(Ok(n)) if n > 0 => written += n,
+                                _ => return,
+                            }
                         }
                     }
                 }
@@ -470,7 +528,9 @@ async fn run_reader(
     let _close_guard = FanoutCloseGuard { fanout: fanout.clone() };
     let Some(mut stdout) = spawned.stdout.take() else {
         session.mark_reader_done();
-        reap(spawned).await;
+        if !reap(spawned).await {
+            log::warn!("tv ts remuxer exit unconfirmed after reader end; retention task owns the child");
+        }
         if !session.stop_requested() {
             if let Some(hook) = &failure_hook {
                 hook(session_id);
@@ -510,7 +570,9 @@ async fn run_reader(
         fanout.write(Bytes::from(chunk), None);
     }
     fanout.close();
-    reap(spawned).await;
+    if !reap(spawned).await {
+        log::warn!("tv ts remuxer exit unconfirmed at reader end; retention task owns the child");
+    }
     if failed && !session.stop_requested() {
         if let Some(hook) = &failure_hook {
             hook(session_id);
@@ -1424,16 +1486,118 @@ mod tests {
         for index in 0..32u64 {
             assert!(origin.register(SegmentRecord::new(index, 4000, false)).await);
         }
+        // The reset must interrupt the blocked write itself: the
+        // cat stdout stays undrained, so only the generation
+        // check inside the write loop can end the feeder here.
+        let done = tokio::time::timeout(Duration::from_secs(2), feeder).await;
+        assert!(done.is_ok(), "feeder must end after the origin timeline resets, burst or not");
         let drain = tokio::spawn(async move {
             let mut buf = Vec::new();
             let _ = stdout.read_to_end(&mut buf).await;
             buf
         });
-        let done = tokio::time::timeout(Duration::from_secs(2), feeder).await;
         session.signal_stop();
         drain.abort();
-        assert!(done.is_ok(), "feeder must end after the origin timeline resets, burst or not");
         let _ = cat.kill().await;
+    }
+
+    /// A segment whose read fails mid-feed ends the feeder so
+    /// the remuxer sees EOF after the truncated segment instead
+    /// of the next segment spliced onto it. A symlink to
+    /// /proc/self/mem opens like a file but fails every read.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn feeder_ends_on_a_segment_read_error() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("chan");
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let origin = Arc::new(HlsOrigin::new(dir.clone(), 6, 3, 6));
+        std::os::unix::fs::symlink("/proc/self/mem", dir.join(crate::tv::hls::segment_file_name(0))).unwrap();
+        assert!(origin.register(SegmentRecord::new(0, 4000, false)).await);
+        let mut cat = spawn_cat(true);
+        let stdin = cat.stdin.take().unwrap();
+        let session = Arc::new(Session::new());
+        let feeder =
+            tokio::spawn(run_feeder(stdin, Arc::clone(&origin), Arc::clone(&session), Duration::from_millis(10)));
+        let done = tokio::time::timeout(Duration::from_secs(2), feeder).await;
+        session.signal_stop();
+        assert!(done.is_ok(), "feeder must end on a segment read error, not continue to the next segment");
+        let _ = cat.kill().await;
+    }
+
+    #[tokio::test]
+    async fn reap_confirms_only_a_successful_wait() {
+        let mut drain_child = tokio::process::Command::new("true")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("true spawns");
+        let (tail, task) = spawn_stderr_drain(drain_child.stderr.take().expect("piped stderr"));
+        drop(drain_child);
+        let spawned = Spawned {
+            child: None,
+            exit_confirmed: false,
+            stdin: None,
+            stdout: None,
+            stderr_tail: tail,
+            stderr_task: task,
+        };
+        assert!(!reap(spawned).await, "a missing child cannot confirm exit");
+
+        let mut child = tokio::process::Command::new("true")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .expect("true spawns");
+        let stderr = child.stderr.take().expect("piped stderr");
+        let (tail, task) = spawn_stderr_drain(stderr);
+        let spawned = Spawned {
+            child: Some(child),
+            exit_confirmed: false,
+            stdin: None,
+            stdout: None,
+            stderr_tail: tail,
+            stderr_task: task,
+        };
+        assert!(reap(spawned).await, "a successful wait confirms the exit");
+    }
+
+    /// Dropping an unconfirmed remuxer child (the shutdown
+    /// abort path) hands it to the retention task, which kills
+    /// and waits it: the pid leaves /proc instead of lingering
+    /// as a zombie replacement never confirmed.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn dropped_unconfirmed_remuxer_child_is_reaped_by_retention() {
+        let mut command = tokio::process::Command::new("sleep");
+        command
+            .arg("30")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true);
+        let mut child = command.spawn().expect("sleep spawns");
+        let pid = child.id().expect("sleep pid");
+        let stderr = child.stderr.take().expect("piped stderr");
+        let (stderr_tail, stderr_task) = spawn_stderr_drain(stderr);
+        drop(Spawned {
+            child: Some(child),
+            exit_confirmed: false,
+            stdin: None,
+            stdout: None,
+            stderr_tail,
+            stderr_task,
+        });
+        let proc_dir = format!("/proc/{pid}");
+        let proc_entry = std::path::Path::new(&proc_dir);
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while proc_entry.exists() {
+            assert!(std::time::Instant::now() < deadline, "retention must reap the dropped remuxer child");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
     }
 
     /// The feeder must end (and log) when retention evicted the

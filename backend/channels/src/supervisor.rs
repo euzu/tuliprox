@@ -349,15 +349,27 @@ impl<P: Pipeline + 'static> ChannelSupervisor<P> {
         start_utc_ms: Option<u64>,
     ) -> Result<(), SupervisorError> {
         let _start_guard = self.start_lock.lock().await;
-        let (start_at, already_running) = {
+        let (start_at, already_running, dead_handle, backoff) = {
             let mut state = self.state.lock().await;
             if state.stopped {
                 return Err(SupervisorError::Stopped);
             }
             state.idle_generation += 1;
-            if state.handle.is_some() {
+            if state.handle.as_ref().is_some_and(|handle| self.pipeline.is_dead(handle)) {
+                // The installed session already ended but its failure
+                // report has not reaped it yet. Record that failure
+                // once here (the late report then finds no handle and
+                // stays a no-op) and back off instead of joining a
+                // dead fan-out.
+                state.failures += 1;
+                state.last_error = Some("pipeline stopped unexpectedly".to_string());
+                let delay = backoff_delay(self.config.backoff_base, self.config.backoff_cap, state.failures);
+                state.next_attempt_at = Some(Instant::now() + delay);
+                let dead = state.handle.take();
+                (None, false, dead, Some(delay))
+            } else if state.handle.is_some() {
                 state.subscribers += 1;
-                (None, true)
+                (None, true, None, None)
             } else {
                 if let Some(at) = state.next_attempt_at {
                     let now = Instant::now();
@@ -369,9 +381,15 @@ impl<P: Pipeline + 'static> ChannelSupervisor<P> {
                     (IdlePolicy::PauseOnIdle, Some(paused)) => paused.clone(),
                     _ => (candidate_id.to_string(), offset_ms, start_utc_ms),
                 };
-                (Some(position), false)
+                (Some(position), false, None, None)
             }
         };
+        if let Some(dead) = dead_handle {
+            self.pipeline.stop(dead).await;
+        }
+        if let Some(retry_after) = backoff {
+            return Err(SupervisorError::Backoff { retry_after });
+        }
         if already_running {
             return Ok(());
         }
@@ -1153,6 +1171,21 @@ mod tests {
             supervisor.subscribe("a", 0).await,
             Err(SupervisorError::Backoff { retry_after: Duration::from_secs(1) })
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn subscribe_at_dead_installed_handle_backs_off_without_counting_subscriber() {
+        let pipeline = FakePipeline::new();
+        let supervisor = ChannelSupervisor::new(pipeline.clone(), SupervisorConfig::default());
+        supervisor.subscribe("a", 0).await.unwrap();
+        assert_eq!(supervisor.subscriber_count().await, 1);
+        // Checks 1-2 ran for the first install; the installed handle is dead from check 3.
+        pipeline.dead_from_check.store(3, Ordering::SeqCst);
+        let result = supervisor.subscribe("b", 0).await;
+        assert_eq!(result, Err(SupervisorError::Backoff { retry_after: Duration::from_secs(1) }));
+        assert_eq!(supervisor.subscriber_count().await, 1, "dead session gains no subscriber");
+        assert!(!supervisor.is_running().await);
+        assert_eq!(pipeline.stops(), 1);
     }
 
     #[tokio::test(start_paused = true)]

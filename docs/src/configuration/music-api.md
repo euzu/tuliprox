@@ -110,9 +110,9 @@ A user may use the `/rest` music API only when all of these hold:
   plan value; off only when neither the user nor the plan sets it.
 * The account passes the normal proxy-user checks (active, not expired, plan resolvable, filter valid) and has a
   target.
-* The user's target contains a `music_library` input (for the catalog; a `music_radio`-only target
-  serves stations only) and has run at least once. Without a `music_library` input, the user gets an
-  empty catalog in every list answer.
+* The user's target has run at least once. For the track catalog it must also contain a
+  `music_library` input; without one the user gets an empty catalog in every list answer, while a
+  `music_radio`-only target still serves stations only.
 * The user's `network_access` rules allow the client address (see Authentication).
 
 Optionally set a per-user `subsonic_password` on the user (`user[].credentials[].subsonic_password` in
@@ -895,8 +895,9 @@ write. Edits are stored as overrides inside Tuliprox (`music_overrides.json` bel
 atomically and owner-only); the audio files are never modified. A rescan keeps the overrides. Precedence is
 override over tag over derived file name. Overrides apply when the music index is built, before target filters
 run, so a filter such as `Genre = "Jazz"` and radio station filters already see the edited values. Saving an
-edit rebuilds the index at once; the per-target music sets refresh at their next run, so run the targets after
-bulk corrections that should change target membership.
+edit triggers an index rebuild at once; if that rebuild fails, it retries until the edit is published. The
+per-target music sets refresh at their next run, so run the targets after bulk corrections that should change
+target membership.
 
 | Route | Permission | Body and answer |
 | :--- | :--- | :--- |
@@ -916,7 +917,8 @@ nothing. Bulk set fields apply to every selected track; `clear` names fields who
 limit answers `413` with `cover_too_large`, and a form whose id fields list more than 5000 ids answers `400`
 with `too_many_ids`. A custom cover wins over embedded,
 folder and Deezer artwork everywhere it is served. When a track file is removed, its override is kept for
-30 days and then pruned on the next scan-driven index rebuild.
+30 days and then pruned on the next scan-driven index rebuild whose catalog read completely; an unreadable
+catalog row starts no missing timer.
 
 ## Web UI music tab and player
 

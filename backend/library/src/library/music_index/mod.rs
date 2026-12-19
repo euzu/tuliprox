@@ -392,6 +392,29 @@ impl MusicIndex {
     #[must_use]
     pub fn track_count(&self) -> usize { self.tracks.len() }
 
+    /// Custom cover file names this snapshot references. Cover
+    /// retirement after a publication reads this set so a file
+    /// leaves storage only once no live snapshot points at it.
+    #[must_use]
+    pub fn custom_cover_files(&self) -> HashSet<String> {
+        fn collect(cover: Option<&MusicCover>, into: &mut HashSet<String>) {
+            if let Some(MusicCover::Custom(file_name)) = cover {
+                into.insert(file_name.to_string());
+            }
+        }
+        let mut files = HashSet::new();
+        for track in &self.tracks {
+            collect(track.cover.as_ref(), &mut files);
+        }
+        for album in &self.albums {
+            collect(album.cover.as_ref(), &mut files);
+        }
+        for artist in &self.artists {
+            collect(artist.cover.as_ref(), &mut files);
+        }
+        files
+    }
+
     #[must_use]
     pub fn track(&self, id: &str) -> Option<&MusicTrack> { self.track_by_id.get(id).map(|index| &self.tracks[*index]) }
 

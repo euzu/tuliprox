@@ -367,6 +367,31 @@ pub fn get_target_storage_path(cfg: &Config, target_name: &str) -> Option<PathBu
     )
 }
 
+/// Marker file recording that a lineup database was published for a
+/// target at least once. The radio station resolver falls back to
+/// the configured stations only before the first publication: a
+/// missing database after publication must not resurrect stations
+/// the published lineup excluded.
+pub fn radio_lineup_marker_path(target_path: &Path) -> PathBuf { target_path.join("radio-lineup.published") }
+
+/// Writes the radio lineup publication marker inside `target_path`.
+pub fn write_radio_lineup_marker(target_path: &Path) -> Result<(), TuliproxError> {
+    let marker = radio_lineup_marker_path(target_path);
+    if let Some(parent) = marker.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|err| TuliproxError::RepositoryPlaylist(format!("radio lineup marker dir: {err}")))?;
+    }
+    std::fs::write(&marker, b"").map_err(|err| TuliproxError::RepositoryPlaylist(format!("radio lineup marker: {err}")))
+}
+
+/// Whether a published lineup marker exists for `target`.
+pub async fn radio_lineup_was_published(app_config: &AppConfig, target: &tuliprox_core::model::ConfigTarget) -> bool {
+    let Some(target_path) = get_target_storage_path(&app_config.config.load(), target.name.as_str()) else {
+        return false;
+    };
+    tokio::fs::try_exists(radio_lineup_marker_path(&target_path)).await.unwrap_or(false)
+}
+
 pub fn sanitize_name(name: &str) -> String { name.chars().map(|c| if c.is_alphanumeric() { c } else { '_' }).collect() }
 
 pub fn build_input_storage_path(input_name: &str, storage_dir: &str) -> PathBuf {

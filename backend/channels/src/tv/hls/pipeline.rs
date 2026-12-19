@@ -457,15 +457,30 @@ impl Drop for WorkerDoneGuard {
 
 /// One chunk ffmpeg child. Dropping the child kills it
 /// (`kill_on_drop`); the worker still waits on every exit path so
-/// no zombie is left behind.
+/// no zombie is left behind. A drop before the exit was
+/// confirmed (abort path) hands the child to a retention task
+/// that kills and waits it, so ownership survives the drop.
 struct SpawnedChunk {
-    child: Child,
+    child: Option<Child>,
+    exit_confirmed: bool,
     stderr_tail: SharedVec<u8>,
     stderr_task: JoinHandle<()>,
 }
 
 impl Drop for SpawnedChunk {
-    fn drop(&mut self) { self.stderr_task.abort(); }
+    fn drop(&mut self) {
+        self.stderr_task.abort();
+        if !self.exit_confirmed {
+            if let Some(mut child) = self.child.take() {
+                let _ = child.start_kill();
+                if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                    handle.spawn(async move {
+                        let _ = child.wait().await;
+                    });
+                }
+            }
+        }
+    }
 }
 
 fn spawn_chunk(
@@ -493,7 +508,7 @@ fn spawn_chunk(
         return Err(PipelineError::new("ffmpeg stderr unavailable"));
     };
     let (stderr_tail, stderr_task) = spawn_stderr_drain(stderr);
-    Ok(SpawnedChunk { child, stderr_tail, stderr_task })
+    Ok(SpawnedChunk { child: Some(child), exit_confirmed: false, stderr_tail, stderr_task })
 }
 
 fn stderr_has_missing_audio(tail: &SharedVec<u8>) -> bool {
@@ -507,19 +522,33 @@ fn stderr_has_missing_audio(tail: &SharedVec<u8>) -> bool {
 
 /// Kills a child when it still runs, waits for it, and joins the
 /// stderr drain. The drain join is bounded so a wedged pipe cannot
-/// hang the worker; the child itself is always reaped here.
-/// Returns whether ffmpeg failed because the input has no audio stream.
-async fn reap_chunk(role: &str, mut spawned: SpawnedChunk) -> bool {
-    let still_running = spawned.child.try_wait().is_ok_and(|status| status.is_none());
-    if still_running {
-        let _ = spawned.child.start_kill();
+/// hang the worker. Returns whether ffmpeg failed because the
+/// input has no audio stream, plus whether the child exit was
+/// confirmed by a successful wait. An unconfirmed exit keeps the
+/// child under a retention task (see the Drop impl) and reports
+/// false, so the caller fences directory reuse instead of
+/// starting the next chunk beside a possibly live child.
+async fn reap_chunk(role: &str, mut spawned: SpawnedChunk) -> (bool, bool) {
+    let mut confirmed = spawned.child.as_mut().is_some_and(|child| matches!(child.try_wait(), Ok(Some(_))));
+    if !confirmed {
+        if let Some(child) = spawned.child.as_mut() {
+            let still_running = matches!(child.try_wait(), Ok(None));
+            if still_running {
+                let _ = child.start_kill();
+            }
+        }
+        if let Some(child) = spawned.child.as_mut() {
+            if let Ok(Ok(_)) = tokio::time::timeout(Duration::from_secs(2), child.wait()).await {
+                confirmed = true;
+            }
+        }
     }
-    let _ = tokio::time::timeout(Duration::from_secs(2), spawned.child.wait()).await;
+    spawned.exit_confirmed = confirmed;
     if tokio::time::timeout(Duration::from_secs(1), &mut spawned.stderr_task).await.is_err() {
         spawned.stderr_task.abort();
     }
     log_stderr_tail("tv", role, &spawned.stderr_tail);
-    stderr_has_missing_audio(&spawned.stderr_tail)
+    (stderr_has_missing_audio(&spawned.stderr_tail), confirmed)
 }
 
 /// Reads the segmenter playlist and registers every segment the
@@ -585,6 +614,9 @@ struct ChunkOutcome {
     registered: usize,
     covered_ms: u64,
     missing_audio: bool,
+    /// False when the chunk child exit was not confirmed; the
+    /// worker must not reuse the directory for another chunk.
+    reap_confirmed: bool,
 }
 
 /// Covered media span of one chunk after all fallback
@@ -592,6 +624,9 @@ struct ChunkOutcome {
 /// segments do not reach with a slate.
 struct ChunkRunResult {
     covered_ms: u64,
+    /// False when a chunk child exit stayed unconfirmed; the
+    /// worker fails instead of reusing the directory.
+    reap_confirmed: bool,
 }
 
 /// Media span of a chunk that still needs a slate cover: the
@@ -643,7 +678,7 @@ async fn run_chunk(
             // A spawn failure of a hardware attempt retries as
             // software in the caller; a software spawn failure is
             // final for this chunk. Zero segments marks both.
-            return ChunkOutcome { registered: 0, covered_ms: 0, missing_audio: false };
+            return ChunkOutcome { registered: 0, covered_ms: 0, missing_audio: false, reap_confirmed: true };
         }
     };
     let mut next_index = first_segment;
@@ -664,31 +699,35 @@ async fn run_chunk(
             last_progress = Instant::now();
         }
         if session.stop_requested() {
-            let _ = reap_chunk("chunk", spawned).await;
-            return ChunkOutcome { registered, covered_ms, missing_audio: false };
+            let (_, reap_confirmed) = reap_chunk("chunk", spawned).await;
+            return ChunkOutcome { registered, covered_ms, missing_audio: false, reap_confirmed };
         }
-        match spawned.child.try_wait() {
+        match spawned
+            .child
+            .as_mut()
+            .map_or_else(|| Err(std::io::Error::from(std::io::ErrorKind::BrokenPipe)), Child::try_wait)
+        {
             Ok(Some(_status)) => {
                 let (count, covered) =
                     register_new_segments(origin, dir, chunk, generation, &mut next_index, &mut first_in_chunk).await;
                 registered += count;
                 covered_ms = covered_ms.saturating_add(covered);
-                let missing_audio = reap_chunk("chunk", spawned).await;
-                return ChunkOutcome { registered, covered_ms, missing_audio };
+                let (missing_audio, reap_confirmed) = reap_chunk("chunk", spawned).await;
+                return ChunkOutcome { registered, covered_ms, missing_audio, reap_confirmed };
             }
             Ok(None) => {
                 if registered == 0 && started.elapsed() > settings.startup_timeout {
-                    let missing_audio = reap_chunk("chunk", spawned).await;
-                    return ChunkOutcome { registered, covered_ms, missing_audio };
+                    let (missing_audio, reap_confirmed) = reap_chunk("chunk", spawned).await;
+                    return ChunkOutcome { registered, covered_ms, missing_audio, reap_confirmed };
                 }
                 if registered > 0 && last_progress.elapsed() > stall_bound {
-                    let missing_audio = reap_chunk("chunk", spawned).await;
-                    return ChunkOutcome { registered, covered_ms, missing_audio };
+                    let (missing_audio, reap_confirmed) = reap_chunk("chunk", spawned).await;
+                    return ChunkOutcome { registered, covered_ms, missing_audio, reap_confirmed };
                 }
             }
             Err(_) => {
-                let missing_audio = reap_chunk("chunk", spawned).await;
-                return ChunkOutcome { registered, covered_ms, missing_audio };
+                let (missing_audio, reap_confirmed) = reap_chunk("chunk", spawned).await;
+                return ChunkOutcome { registered, covered_ms, missing_audio, reap_confirmed };
             }
         }
         tokio::select! {
@@ -757,7 +796,7 @@ impl WorkerEncodeState {
         let mut slate_text_fell_back = false;
         loop {
             if origin.generation().await != generation {
-                return ChunkRunResult { covered_ms: covered_total };
+                return ChunkRunResult { covered_ms: covered_total, reap_confirmed: true };
             }
             let outcome = run_chunk(
                 settings,
@@ -772,6 +811,14 @@ impl WorkerEncodeState {
             .await;
             covered_total = covered_total.saturating_add(outcome.covered_ms);
             self.next_segment = self.next_segment.saturating_add(outcome.registered as u64);
+            if !outcome.reap_confirmed {
+                // The child exit stayed unconfirmed: no fallback
+                // attempt may reuse the directory while it may
+                // still write there. The retention task owns the
+                // child until its exit lands.
+                log::warn!("tv chunk child exit unconfirmed for {} in {}", chunk.candidate_id, origin.dir().display());
+                return ChunkRunResult { covered_ms: covered_total, reap_confirmed: false };
+            }
             if outcome.registered > 0 || session.stop_requested() {
                 if outcome.registered > 0 {
                     if hwaccel_fell_back {
@@ -795,7 +842,7 @@ impl WorkerEncodeState {
                         self.no_audio_paths.insert(path);
                     }
                 }
-                return ChunkRunResult { covered_ms: covered_total };
+                return ChunkRunResult { covered_ms: covered_total, reap_confirmed: true };
             }
             if attempt_has_audio && outcome.missing_audio {
                 if let Some(path) = &chunk.source_path {
@@ -834,12 +881,13 @@ impl WorkerEncodeState {
                 continue;
             }
             log::debug!("tv chunk produced no segments for {} in {}", chunk.candidate_id, origin.dir().display());
-            return ChunkRunResult { covered_ms: covered_total };
+            return ChunkRunResult { covered_ms: covered_total, reap_confirmed: true };
         }
     }
 }
 
 #[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_lines)]
 async fn run_worker(
     start_id: String,
     start_offset_ms: u64,
@@ -902,7 +950,14 @@ async fn run_worker(
             let result =
                 encode.run_chunk_with_retries(&settings, chunk, generation, &origin, &session, &spawned_pids).await;
             let covered_ms = result.covered_ms.min(chunk.take_ms);
-            if covered_ms < chunk.take_ms && !session.stop_requested() && origin.generation().await == generation {
+            if !result.reap_confirmed {
+                failed = true;
+            }
+            if covered_ms < chunk.take_ms
+                && result.reap_confirmed
+                && !session.stop_requested()
+                && origin.generation().await == generation
+            {
                 // A file chunk that produced nothing (or stalled
                 // after its first segments) plays the slate for
                 // the uncovered span instead of silently advancing
@@ -936,6 +991,9 @@ async fn run_worker(
                         // of its span leaves the rest uncovered:
                         // fail the worker instead of letting the
                         // next chunk jump over the hole.
+                        if !slate_result.reap_confirmed {
+                            failed = true;
+                        }
                         let slate_covered_ms = slate_result.covered_ms.min(slate_take_ms);
                         if partial_remainder_ms(slate_take_ms, slate_covered_ms, settings.profile.fps).is_some()
                             && !session.stop_requested()
@@ -2412,12 +2470,10 @@ mod tests {
         // Each chunk call covers its 60 s span with fifteen 4 s
         // segments; the second chunk stalls inside its encoding so
         // the test can read the live position mid-chunk.
+        let count_quoted = format!("'{}'", count_file.display());
+        let calls_quoted = format!("'{}'", calls_file.display());
         let body = format!(
-            "#!/bin/sh\nn=0\n[ -f {} ] && n=$(cat {})\nn=$((n+1))\nprintf %s \"$n\" > {}\necho call >> {}\nif [ \"$n\" = \"2\" ]; then sleep 30; fi\nlast=\"\"\nstart=0\nprev=\"\"\nfor a in \"$@\"; do if [ \"$prev\" = \"-start_number\" ]; then start=\"$a\"; fi; prev=\"$a\"; last=\"$a\"; done\ndir=$(dirname \"$last\")\nprintf '#EXTM3U\\n#EXT-X-VERSION:3\\n#EXT-X-TARGETDURATION:4\\n#EXT-X-MEDIA-SEQUENCE:%s\\n' \"$start\" > \"$last\"\ni=0\nwhile [ \"$i\" -lt 15 ]; do\nidx=$((start+i))\nname=$(printf 'seg-%06d.ts' \"$idx\")\nprintf x > \"$dir/$name\"\nprintf '#EXTINF:4.000000,\\n%s\\n' \"$name\" >> \"$last\"\ni=$((i+1))\ndone\nexit 0\n",
-            count_file.display(),
-            count_file.display(),
-            count_file.display(),
-            calls_file.display()
+            "#!/bin/sh\nn=0\n[ -f {count_quoted} ] && n=$(cat {count_quoted})\nn=$((n+1))\nprintf %s \"$n\" > {count_quoted}\necho call >> {calls_quoted}\nif [ \"$n\" = \"2\" ]; then sleep 30; fi\nlast=\"\"\nstart=0\nprev=\"\"\nfor a in \"$@\"; do if [ \"$prev\" = \"-start_number\" ]; then start=\"$a\"; fi; prev=\"$a\"; last=\"$a\"; done\ndir=$(dirname \"$last\")\nprintf '#EXTM3U\\n#EXT-X-VERSION:3\\n#EXT-X-TARGETDURATION:4\\n#EXT-X-MEDIA-SEQUENCE:%s\\n' \"$start\" > \"$last\"\ni=0\nwhile [ \"$i\" -lt 15 ]; do\nidx=$((start+i))\nname=$(printf 'seg-%06d.ts' \"$idx\")\nprintf x > \"$dir/$name\"\nprintf '#EXTINF:4.000000,\\n%s\\n' \"$name\" >> \"$last\"\ni=$((i+1))\ndone\nexit 0\n",
         );
         let script = write_script(temp.path(), &body);
         let mut settings = fast_settings(temp.path());
@@ -2442,6 +2498,66 @@ mod tests {
             (60_000..120_000).contains(&position_ms),
             "position {position_ms} must be inside the second chunk span"
         );
+    }
+
+    #[tokio::test]
+    async fn reap_chunk_confirms_only_a_successful_wait() {
+        // No child to wait on: the exit stays unconfirmed, which
+        // fences the worker from reusing the directory.
+        let mut drain_child = tokio::process::Command::new("true")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("true spawns");
+        let (tail, task) = spawn_stderr_drain(drain_child.stderr.take().expect("piped stderr"));
+        drop(drain_child);
+        let spawned = SpawnedChunk { child: None, exit_confirmed: false, stderr_tail: tail, stderr_task: task };
+        let (missing_audio, confirmed) = reap_chunk("chunk", spawned).await;
+        assert!(!missing_audio);
+        assert!(!confirmed, "a missing child cannot confirm exit");
+
+        // An exited child confirms on the fast path.
+        let mut child = tokio::process::Command::new("true")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .expect("true spawns");
+        let stderr = child.stderr.take().expect("piped stderr");
+        let (tail, task) = spawn_stderr_drain(stderr);
+        let spawned = SpawnedChunk { child: Some(child), exit_confirmed: false, stderr_tail: tail, stderr_task: task };
+        let (_, confirmed) = reap_chunk("chunk", spawned).await;
+        assert!(confirmed, "a successful wait confirms the exit");
+    }
+
+    /// Dropping an unconfirmed chunk child (the forced-abort
+    /// path) hands it to the retention task, which kills and
+    /// waits it: the pid leaves /proc instead of lingering as a
+    /// zombie the worker never reaped.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn dropped_unconfirmed_chunk_child_is_reaped_by_retention() {
+        let mut command = tokio::process::Command::new("sleep");
+        command
+            .arg("30")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true);
+        let mut child = command.spawn().expect("sleep spawns");
+        let pid = child.id().expect("sleep pid");
+        let stderr = child.stderr.take().expect("piped stderr");
+        let (stderr_tail, stderr_task) = spawn_stderr_drain(stderr);
+        drop(SpawnedChunk { child: Some(child), exit_confirmed: false, stderr_tail, stderr_task });
+        let proc_dir = format!("/proc/{pid}");
+        let proc_entry = std::path::Path::new(&proc_dir);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while proc_entry.exists() {
+            assert!(Instant::now() < deadline, "retention must reap the dropped chunk child");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
     }
 
     #[cfg(unix)]

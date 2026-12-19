@@ -34,8 +34,9 @@ use futures::stream::{unfold, StreamExt};
 use shared::model::{
     tv_channel_id_from_url, ConnectFailureReason, PlaylistItemType, StreamChannel, UserConnectionPermission,
 };
+#[cfg(test)]
+use std::path::Path;
 use std::{
-    path::Path,
     sync::{
         atomic::{AtomicU64, Ordering},
         Arc,
@@ -149,6 +150,7 @@ async fn exhausted_may_reopen(
 /// idle expiry that releases silent HLS sessions.
 struct TvTsBody {
     listener: TvTsListener,
+    deadline: Option<tokio::time::Instant>,
 }
 
 /// Releases the viewer session this request created when the request
@@ -258,8 +260,29 @@ impl Drop for TvViewerSessionGuard {
 }
 
 pub(crate) fn tv_ts_body_stream(listener: TvTsListener) -> BoxedProviderStream {
-    unfold(TvTsBody { listener }, |mut body| async move {
-        match body.listener.reader.recv().await {
+    tv_ts_body_stream_until(listener, None)
+}
+
+/// TS body with a hard delivery deadline: the stream ends when
+/// the deadline passes, even between chunks. Used by the admin
+/// preview, whose signed grant bounds one connection's lifetime
+/// exactly like it bounds new requests.
+pub(crate) fn tv_ts_body_stream_until(
+    listener: TvTsListener,
+    deadline: Option<tokio::time::Instant>,
+) -> BoxedProviderStream {
+    unfold(TvTsBody { listener, deadline }, |mut body| async move {
+        if body.deadline.is_some_and(|deadline| tokio::time::Instant::now() >= deadline) {
+            return None;
+        }
+        let received = match body.deadline {
+            Some(deadline) => match tokio::time::timeout_at(deadline, body.listener.reader.recv()).await {
+                Ok(received) => received,
+                Err(_) => return None,
+            },
+            None => body.listener.reader.recv().await,
+        };
+        match received {
             Ok(Some(chunk)) => {
                 if !body.listener.touch().await {
                     return None;
@@ -377,21 +400,20 @@ pub(crate) fn watch_failure_response(error: &TvWatchError) -> Response<Body> {
     }
 }
 
-pub(crate) async fn serve_segment_file(path: &Path) -> Response<Body> {
-    match tokio::fs::File::open(path).await {
-        Ok(file) => {
-            let mut response = Response::new(Body::from_stream(ReaderStream::new(file)));
-            *response.status_mut() = StatusCode::OK;
-            let headers = response.headers_mut();
-            headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("video/mp2t"));
-            // A segment index restarts with the channel directory
-            // on every server start, so a cached copy must never
-            // be replayed as the new run segment of the same name.
-            headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("private, no-store"));
-            response
-        }
-        Err(_) => StatusCode::NOT_FOUND.into_response(),
-    }
+/// Serves an already-open segment handle. Opening under the
+/// origin run check (see `bound_segment_handle`) makes the
+/// streamed bytes belong to the validated run even when a
+/// restart replaces the directory entry afterwards.
+pub(crate) fn serve_segment_handle(file: tokio::fs::File) -> Response<Body> {
+    let mut response = Response::new(Body::from_stream(ReaderStream::new(file)));
+    *response.status_mut() = StatusCode::OK;
+    let headers = response.headers_mut();
+    headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("video/mp2t"));
+    // A segment index restarts with the channel directory
+    // on every server start, so a cached copy must never
+    // be replayed as the new run segment of the same name.
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("private, no-store"));
+    response
 }
 
 /// Applies the post-registration activation of an admitted TV
@@ -853,14 +875,14 @@ pub(crate) async fn tv_token_response(
             let Some(origin) = channel.current_origin().await else {
                 return StatusCode::NOT_FOUND.into_response();
             };
-            let Some(path) = origin.bound_segment_path(&segment_name).await else {
+            let Some(file) = origin.bound_segment_handle(&segment_name).await else {
                 return StatusCode::NOT_FOUND.into_response();
             };
             if is_head {
                 return tv_head_response(false);
             }
             channel.touch_viewer(session_token).await;
-            serve_segment_file(&path).await
+            serve_segment_handle(file)
         }
     } else if is_head {
         tv_head_response(true)
@@ -1629,6 +1651,44 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         assert_eq!(state.active_users.user_connections(&user.username).await, 0);
+    }
+
+    #[tokio::test]
+    async fn ts_body_deadline_ends_delivery_at_the_grant_expiry() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let config = Config { storage_dir: temp.path().to_string_lossy().into_owned(), ..Config::default() };
+        let state = crate::api::model::create_test_app_state(config);
+        let tv_input = Arc::new(ConfigInput {
+            name: Arc::from("test-tv"),
+            input_type: InputType::TvChannel,
+            enabled: true,
+            channels: Some(crate::model::TvInputConfig { channels: vec![tv_channel_config()] }),
+            ..ConfigInput::default()
+        });
+        state.app_config.sources.store(Arc::new(tuliprox_core::model::SourcesConfig {
+            inputs: vec![Arc::clone(&tv_input)],
+            ..tuliprox_core::model::SourcesConfig::default()
+        }));
+        let instances = FakeTvInstances::new(temp.path().join("fake-origin"), 2);
+        let _channel =
+            state.tv.register_fake_channel_for_test("test-tv::Prime", "test-tv", tv_channel_config(), &instances).await;
+
+        let listener = state
+            .tv
+            .watch_ts(&state, "test-tv::Prime", "viewer-deadline", Duration::from_secs(60))
+            .await
+            .expect("ts listener joins");
+        let body = tv_ts_body_stream_until(listener, Some(tokio::time::Instant::now()));
+        let collected =
+            tokio::time::timeout(Duration::from_secs(2), body.collect::<Vec<_>>()).await.expect("body ends at once");
+        assert!(collected.is_empty(), "no chunk may be delivered after the grant deadline");
+        for _ in 0..200 {
+            if instances.ts_supervisor(0).subscriber_count().await == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(instances.ts_supervisor(0).subscriber_count().await, 0, "ending the body releases the remuxer");
     }
 
     #[tokio::test]
@@ -2824,7 +2884,7 @@ mod tests {
         let temp = tempfile::tempdir().expect("tempdir");
         let path = temp.path().join("seg-000000.ts");
         std::fs::write(&path, b"segment-bytes").expect("segment fixture");
-        let segment = serve_segment_file(&path).await;
+        let segment = serve_segment_handle(tokio::fs::File::open(&path).await.expect("segment opens"));
         assert_eq!(segment.status(), StatusCode::OK);
         assert_eq!(segment.headers().get("cache-control").expect("cc").to_str().expect("cc text"), "private, no-store");
 

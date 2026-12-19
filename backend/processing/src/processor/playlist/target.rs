@@ -552,9 +552,14 @@ pub(crate) struct PreparedTarget {
     pub(crate) epg: Vec<Epg>,
     pub(crate) processing: PipelineStats,
     pub(crate) accepted_empty_clusters: ClusterFlags,
-    /// True when every input was empty or hid all of its items, so
-    /// the empty result is intentional and replaces the published
-    /// playlist instead of keeping the previous one.
+    /// Clusters emptied by hidden overrides: no item of the cluster
+    /// survived, but a hide removed items of it, so an empty cluster
+    /// may replace the published one.
+    pub(crate) hidden_empty_clusters: ClusterFlags,
+    /// True when the candidate is empty because hidden overrides
+    /// removed items and no input contributed anything else, so the
+    /// empty result replaces the published playlist instead of
+    /// keeping the previous one.
     pub(crate) intentional_empty: bool,
     pub(crate) analytics_input: TargetAnalyticsInput,
     pub(crate) overrides: Arc<TargetOverrideSet>,
@@ -622,8 +627,9 @@ pub(crate) async fn prepare_playlist_for_target<
     let previous_error_count = errors.len();
     let mut has_empty_library = false;
     let mut all_inputs_empty = !playlists.is_empty();
-    let mut any_hidden_all = false;
-    let mut all_inputs_empty_or_hidden = !playlists.is_empty();
+    let mut any_hidden_removed = false;
+    let mut hidden_clusters_seen = ClusterFlags::empty();
+    let mut all_inputs_post_empty = !playlists.is_empty();
     let mut only_library_inputs = true;
     // The caller has already required Ready for every input. An empty foreign input
     // still needs its own Force contract; it cannot borrow Library's filter permission.
@@ -684,8 +690,9 @@ pub(crate) async fn prepare_playlist_for_target<
         .await
         .map_err(|err| vec![err])?;
         debug!("Target '{}' input '{}' pipeline outcome: {input_outcome:?}", target.name, provider_fpl.input.name);
-        any_hidden_all |= input_outcome.hidden_all;
-        all_inputs_empty_or_hidden &= input_is_empty || input_outcome.hidden_all;
+        any_hidden_removed |= input_outcome.hidden_removed > 0;
+        hidden_clusters_seen.insert(input_outcome.hidden_empty_clusters);
+        all_inputs_post_empty &= processed_fpl.source.is_empty();
         aggregate_outcome.merge(input_outcome);
         log_memory_snapshot(
             format!("target '{}' input '{}' after_pipe", target.name, provider_fpl.input.name).as_str(),
@@ -780,6 +787,21 @@ pub(crate) async fn prepare_playlist_for_target<
             return Err(vec![TuliproxError::Plugin("A target processing plugin failed".to_string())]);
         }
     }
+    let hidden_empty_clusters = {
+        let mut surviving = ClusterFlags::empty();
+        for group in &new_playlist {
+            for item in &group.channels {
+                surviving.insert(match item.header.xtream_cluster {
+                    XtreamCluster::Live => ClusterFlags::Live,
+                    XtreamCluster::Video => ClusterFlags::Vod,
+                    XtreamCluster::Series => ClusterFlags::Series,
+                });
+            }
+        }
+        let mut emptied = hidden_clusters_seen;
+        emptied.remove(surviving);
+        emptied
+    };
     Ok(PreparedTarget {
         library_empty: match (has_empty_library, all_inputs_empty && only_library_inputs) {
             (true, true) => tuliprox_repository::LibraryEmptyPublication::CompleteTarget,
@@ -794,7 +816,8 @@ pub(crate) async fn prepare_playlist_for_target<
         epg: new_epg,
         processing: aggregate_outcome.to_stats(),
         accepted_empty_clusters,
-        intentional_empty: any_hidden_all && all_inputs_empty_or_hidden,
+        hidden_empty_clusters,
+        intentional_empty: any_hidden_removed && all_inputs_post_empty,
         analytics_input,
         overrides: target_overrides,
     })
@@ -1574,7 +1597,7 @@ async fn finalize_target_views<E: EventSink + Clone + 'static, M: MetadataUpdate
             ))
         };
     let options = TargetPlaylistPersistOptions {
-        accepted_empty_clusters: prepared.accepted_empty_clusters,
+        accepted_empty_clusters: prepared.accepted_empty_clusters | prepared.hidden_empty_clusters,
         replace_target_contents: ctx.replace_target_contents,
         replacement_deadline: ctx.publication_deadline.clone().filter(|_| ctx.replace_target_contents),
         library_empty,

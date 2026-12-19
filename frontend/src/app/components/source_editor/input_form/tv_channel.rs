@@ -736,6 +736,11 @@ pub(crate) fn TvChannelDialog(props: &TvChannelDialogProps) -> Html {
     };
 
     let heading = if is_edit { translate.t(LABEL_EDIT_CHANNEL) } else { translate.t(LABEL_ADD_CHANNEL) };
+    // Both actions stay disabled while a save is pending: the
+    // disabled fieldset does not cover the toolbar, and a cancel
+    // landing mid-save would hide the dialog before the save
+    // outcome is known. They re-enable when the save ends,
+    // including after a failure, so the operator can retry.
     let actions = DialogActions {
         left: Some(vec![DialogAction::new(
             "close",
@@ -743,14 +748,16 @@ pub(crate) fn TvChannelDialog(props: &TvChannelDialogProps) -> Html {
             DialogResult::Cancel,
             Some("Close".to_owned()),
             Some("secondary".to_string()),
-        )]),
+        )
+        .with_disabled(props.saving)]),
         right: vec![DialogAction::new_focused(
             "save",
             "LABEL.SAVE",
             DialogResult::Ok,
             Some("Accept".to_owned()),
             Some("primary".to_string()),
-        )],
+        )
+        .with_disabled(props.saving)],
     };
 
     let channel = (*channel_draft).clone();
@@ -1061,6 +1068,7 @@ pub(crate) fn TvChannelDialog(props: &TvChannelDialogProps) -> Html {
                                 name={format!("up_{row_id}")}
                                 icon="ArrowUp"
                                 hint={up_hint.clone()}
+                                aria_disabled={Some(index == 0)}
                                 class={if index == 0 { "disabled" } else { "" }}
                                 onclick={Callback::from(move |_| move_up.emit(()))}
                             />
@@ -1068,6 +1076,7 @@ pub(crate) fn TvChannelDialog(props: &TvChannelDialogProps) -> Html {
                                 name={format!("down_{row_id}")}
                                 icon="ArrowDown"
                                 hint={down_hint.clone()}
+                                aria_disabled={Some(index + 1 >= row_count)}
                                 class={if index + 1 >= row_count { "disabled" } else { "" }}
                                 onclick={Callback::from(move |_| move_down.emit(()))}
                             />

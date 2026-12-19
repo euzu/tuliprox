@@ -43,10 +43,16 @@ impl OverrideState {
     }
 
     /// Removes the gate of `key` from the map when it is still the
-    /// mapped gate, so later resolves of the key register a fresh one.
+    /// mapped gate and no other caller holds it, so later resolves of
+    /// the key register a fresh one. A waiter that already fetched
+    /// this gate keeps resolving on it: removing the mapping while a
+    /// waiter holds or awaits the gate would let a new request create
+    /// a second gate and scan the same input concurrently. The strong
+    /// count is map reference plus the releasing caller's reference;
+    /// any waiter adds one more.
     pub fn release_hidden_gate(&self, key: &HiddenOverlayKey, gate: &Arc<tokio::sync::Mutex<()>>) {
         let mut gates = self.hidden_gates.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if gates.get(key).is_some_and(|mapped| Arc::ptr_eq(mapped, gate)) {
+        if gates.get(key).is_some_and(|mapped| Arc::ptr_eq(mapped, gate)) && Arc::strong_count(gate) <= 2 {
             gates.remove(key);
         }
     }

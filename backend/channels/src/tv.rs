@@ -39,7 +39,7 @@ pub mod ts;
 
 use crate::{
     collection::PlayoutCandidate,
-    enumerator::{AnyEnumerator, EnumeratorState},
+    enumerator::{collection_fingerprint, AnyEnumerator, EnumeratorState},
     fs_util::write_atomic,
 };
 use chrono::{DateTime, LocalResult, NaiveDateTime, TimeZone, Utc};
@@ -424,6 +424,10 @@ impl TvPlayout {
         self.saved_generation = self.saved_generation.max(generation).min(self.mutation_generation);
     }
 
+    /// Marks the snapshot unsaved without changing its data, so
+    /// the next save persists it to the current destination.
+    pub fn mark_dirty(&mut self) { self.mutation_generation = self.mutation_generation.saturating_add(1); }
+
     pub fn data(&self) -> &TvPlayoutData { &self.data }
 
     pub fn items(&self) -> &[TvPlayoutItem] { &self.data.items }
@@ -575,8 +579,9 @@ fn peek_next(enumerator: &AnyEnumerator, pool: &[PlayoutCandidate]) -> Option<us
         return None;
     }
     let mut probe = enumerator.clone();
+    let fingerprint = collection_fingerprint(pool);
     for _ in 0..zero_skip_cap(pool.len()) {
-        let index = probe.next_index(pool)?;
+        let index = probe.next_index_with_fingerprint(pool, fingerprint)?;
         if pool[index].duration_ms > 0 {
             return Some(index);
         }
@@ -593,8 +598,9 @@ fn draw_next(enumerator: &mut AnyEnumerator, pool: &[PlayoutCandidate]) -> Optio
         return None;
     }
     let mut probe = enumerator.clone();
+    let fingerprint = collection_fingerprint(pool);
     for _ in 0..zero_skip_cap(pool.len()) {
-        let index = probe.next_index(pool)?;
+        let index = probe.next_index_with_fingerprint(pool, fingerprint)?;
         if pool[index].duration_ms > 0 {
             *enumerator = probe;
             return Some(index);
@@ -2069,6 +2075,44 @@ mod tests {
         );
         assert_eq!(ids(&playout), vec!["a", "a", "a", "a"]);
         assert!(playout.items().iter().all(|item| item.kind == TvItemKind::Scheduled));
+    }
+
+    #[test]
+    fn peek_and_draw_compute_the_pool_fingerprint_once() {
+        let mut pool: Vec<PlayoutCandidate> = (0..50).map(|i| cand(&format!("z{i}"), 0).candidate.clone()).collect();
+        pool.push(cand("zzzz-playable", 30).candidate.clone());
+        let mut enumerator = AnyEnumerator::chronological();
+        crate::enumerator::reset_fingerprint_calls();
+        assert_eq!(peek_next(&enumerator, &pool), Some(50));
+        assert_eq!(crate::enumerator::fingerprint_calls(), 1, "peek fingerprints the pool once");
+        crate::enumerator::reset_fingerprint_calls();
+        assert_eq!(draw_next(&mut enumerator, &pool), Some(50));
+        assert_eq!(crate::enumerator::fingerprint_calls(), 1, "draw fingerprints the pool once");
+    }
+
+    #[test]
+    fn fixed_start_after_an_overrunning_block_waits_for_its_next_occurrence() {
+        // Strict fixed starts: a One block commits its whole
+        // programme even when it overruns the next fixed start,
+        // and the fixed block then takes its next wall-clock
+        // occurrence instead of starting late on the same day.
+        let collections = vec![vec![cand("long", 180)], vec![cand("noon", 60)]];
+        let specs = [TvScheduleSpec::dynamic(TvMode::One), TvScheduleSpec::fixed(TvMode::One, 12, 0)];
+        let mut enumerators = [AnyEnumerator::chronological(), AnyEnumerator::chronological()];
+        let mut filler_enumerator = AnyEnumerator::chronological();
+        let playout = build(
+            &specs,
+            &collections,
+            &[],
+            &mut enumerators,
+            &mut filler_enumerator,
+            chrono_tz::UTC,
+            ms(2025, 1, 15, 10, 0),
+            1800,
+        );
+        assert_eq!(ids(&playout), vec!["long", SLATE_CANDIDATE_ID, "noon", "long"]);
+        assert_eq!(playout.items()[0].duration_ms, mins(180), "the overrunning programme plays whole");
+        assert_eq!(playout.items()[2].start_utc_ms, ms(2025, 1, 16, 12, 0), "fixed block waits for the next noon");
     }
 
     #[test]

@@ -327,8 +327,8 @@ impl ConnectionManager {
         // passes on, so a cancel removes this incarnation only.
         let mut cleanup_guard = PlaceholderCleanupGuard::new(Arc::clone(&self.user_manager), username, &guard_token);
         if !placeholder_existed {
-            if let Some((_, identity)) = placeholder_info {
-                cleanup_guard.arm(identity);
+            if let Some((version, identity)) = placeholder_info {
+                cleanup_guard.arm(identity, version);
             }
         }
 

@@ -445,8 +445,9 @@ impl<E: EventSink + Clone + 'static, B: UpdateBootstrap, M: MetadataUpdateSink, 
                     self.input_refresh = None;
                 }
                 InputUpdateAction::Rebuild => {
-                    // Target rebuild from current input data only: no
-                    // library scan and no provider refresh.
+                    // Target rebuild: no library scan. The selected input
+                    // reuses a valid cache; other enabled inputs use NORMAL
+                    // acquisition and fetch only when their cache is invalid.
                     self.library_update_mode = LibraryUpdateMode::ExistingCatalog;
                     self.input_refresh = None;
                 }

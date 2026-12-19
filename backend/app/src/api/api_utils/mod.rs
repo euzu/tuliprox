@@ -386,8 +386,9 @@ pub(crate) use self::{
         stream_response, terminate_session_token,
     },
     tv_stream::{
-        playlist_response, serve_segment_file, tv_channel_from_sealed_url, tv_channel_id_for, tv_entry_head_response,
-        tv_stream_response_guarded, tv_token_response, tv_ts_body_stream, unavailable_response, watch_failure_response,
+        playlist_response, serve_segment_handle, tv_channel_from_sealed_url, tv_channel_id_for, tv_entry_head_response,
+        tv_stream_response_guarded, tv_token_response, tv_ts_body_stream_until, unavailable_response,
+        watch_failure_response,
     },
 };
 #[cfg(test)]
