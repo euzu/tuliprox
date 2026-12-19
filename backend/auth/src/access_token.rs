@@ -200,6 +200,26 @@ fn verify_bound_access_token_at(
     verify_access_token_inner(token_str, secret, scope, Some((subject, resource)), current_timestamp)
 }
 
+/// Expiry (unix seconds) carried by a token. Parsing only: the
+/// caller must have verified the signature first, so the minted
+/// timestamp and TTL can be trusted to bound a long-lived
+/// response the token opened.
+pub fn access_token_expires_at_unix(token_str: &str) -> Option<i64> {
+    const TIMESTAMP_END: usize = 16;
+    const TTL_END: usize = 20;
+    if token_str.len() != 84 || !token_str.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return None;
+    }
+    let timestamp_bytes = hex_decode(&token_str[..TIMESTAMP_END]).ok()?;
+    let ttl_bytes = hex_decode(&token_str[TIMESTAMP_END..TTL_END]).ok()?;
+    if timestamp_bytes.len() != 8 || ttl_bytes.len() != 2 {
+        return None;
+    }
+    let timestamp = i64::from_le_bytes(timestamp_bytes.as_slice().try_into().ok()?);
+    let ttl_secs = u16::from_le_bytes(ttl_bytes.as_slice().try_into().ok()?);
+    (timestamp != 0).then(|| timestamp.saturating_add(i64::from(ttl_secs)))
+}
+
 fn verify_access_token_inner(
     token_str: &str,
     secret: &[u8; 32],
@@ -250,8 +270,9 @@ fn verify_access_token_inner(
 #[cfg(test)]
 mod tests {
     use crate::access_token::{
-        cover_bucket_start, create_access_token_at, create_bound_access_token_at, create_cover_access_token_at,
-        music_stream_ttl_secs, scope, verify_access_token, verify_access_token_at, verify_bound_access_token_at,
+        access_token_expires_at_unix, cover_bucket_start, create_access_token_at, create_bound_access_token_at,
+        create_cover_access_token_at, music_stream_ttl_secs, scope, verify_access_token, verify_access_token_at,
+        verify_bound_access_token_at,
     };
     use std::panic::catch_unwind;
 
@@ -335,6 +356,14 @@ mod tests {
         assert!(verify_bound_access_token_at(&token, SECRET, scope::MUSIC_STREAM, "ab", "c", 1_700_000_010));
         assert!(!verify_bound_access_token_at(&token, SECRET, scope::MUSIC_STREAM, "a", "bc", 1_700_000_010));
         assert!(!verify_bound_access_token_at(&shifted, SECRET, scope::MUSIC_STREAM, "ab", "c", 1_700_000_010));
+    }
+
+    #[test]
+    fn token_expiry_parses_minted_timestamp_plus_ttl() {
+        let token = create_bound_access_token_at(SECRET, 30, scope::MUSIC_STREAM, "alice", "track-1", 1_700_000_000);
+        assert_eq!(access_token_expires_at_unix(&token), Some(1_700_000_030));
+        assert_eq!(access_token_expires_at_unix("not-a-token"), None);
+        assert_eq!(access_token_expires_at_unix(&token[..40]), None);
     }
 
     #[test]

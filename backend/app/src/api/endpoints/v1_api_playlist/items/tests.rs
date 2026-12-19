@@ -23,9 +23,9 @@ use shared::{
     model::{
         CatchupAttribute, CatchupProperties, ConfigPaths, ConfigTargetOptions, EpisodeStreamProperties, FieldDelta,
         InputType, ItemOverride, ItemOverridePatch, LiveStreamProperties, M3uPlaylistItem, OverrideFieldOp,
-        OverrideItemKind, PlaylistItemHeader, PlaylistItemType, ProcessingOrder, SeriesStreamDetailEpisodeProperties,
-        SeriesStreamDetailProperties, SeriesStreamProperties, StreamProperties, UUIDType, VideoStreamDetailProperties,
-        VideoStreamProperties, VirtualId, XtreamCluster, XtreamPlaylistItem,
+        OverrideItemKind, PlaylistItem, PlaylistItemHeader, PlaylistItemType, ProcessingOrder,
+        SeriesStreamDetailEpisodeProperties, SeriesStreamDetailProperties, SeriesStreamProperties, StreamProperties,
+        UUIDType, VideoStreamDetailProperties, VideoStreamProperties, VirtualId, XtreamCluster, XtreamPlaylistItem,
     },
     utils::{extract_id_from_url, Internable},
 };
@@ -1849,7 +1849,7 @@ async fn hidden_resolve_error_with_nothing_pending_stays_complete() {
             None,
         )))
     };
-    let (rows, complete) =
+    let (rows, complete, _unresolved) =
         resolve_hidden_rows(vec![group], XtreamCluster::Live, &aliases_for(HIDDEN_INPUT, InputType::M3u), &mut opener)
             .await;
     assert!(rows.is_empty());
@@ -1863,6 +1863,7 @@ fn read_revisions_match_requires_every_supplying_file_revision() {
 
     let fingerprint = HiddenOverlayFingerprint {
         target_revision: "target-r1".to_string(),
+        aliases: Vec::new(),
         inputs: vec![HiddenInputFingerprint {
             parent: HIDDEN_INPUT.to_string(),
             override_revision: "input-r1".to_string(),
@@ -1922,11 +1923,72 @@ async fn hidden_resolve_with_skipped_records_is_incomplete() {
             Some(Arc::clone(&counter)),
         )))
     };
-    let (rows, complete) =
+    let (rows, complete, _unresolved) =
         resolve_hidden_rows(vec![group], XtreamCluster::Live, &aliases_for(HIDDEN_INPUT, InputType::M3u), &mut opener)
             .await;
     assert_eq!(rows.len(), 1, "the found row is still served once");
     assert!(!complete, "a pass that skipped records must not be cached as complete");
+}
+
+#[tokio::test]
+async fn hidden_target_managed_row_resolves_from_the_published_target_playlist() {
+    let fixture = hidden_fixture();
+    set_hidden(&fixture, "103", true).await;
+    // The managed channel exists only in the published target
+    // database; the raw input pass cannot resolve its hide.
+    let managed = hidden_header("103", "Managed One", "News");
+    let item = M3uPlaylistItem::from(&PlaylistItem { header: managed });
+    let target_path =
+        crate::repository::get_target_storage_path(&fixture.app_state.app_config.config.load(), HIDDEN_TARGET)
+            .expect("target storage path");
+    let db_path = crate::repository::m3u_get_file_path_for_db(&target_path);
+    std::fs::create_dir_all(db_path.parent().expect("db parent")).expect("target dir");
+    let mut tree = crate::repository::BPlusTree::<u32, M3uPlaylistItem>::new();
+    tree.insert(103, item);
+    tree.store(&db_path).expect("target db persists");
+
+    let passes = Arc::new(AtomicUsize::new(0));
+    let make_opener = |passes: Arc<AtomicUsize>| {
+        move |_input: Arc<ConfigInput>, _cluster: XtreamCluster| {
+            passes.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async move {
+                let items: Vec<Result<PlaylistItemHeader, TuliproxError>> =
+                    vec![Ok(hidden_header("101", "Hidden One", "News"))];
+                Some(super::HiddenHeaderStream::new(
+                    <_ as futures::StreamExt>::boxed(futures::stream::iter(items)),
+                    None,
+                ))
+            })
+                as std::pin::Pin<Box<dyn std::future::Future<Output = Option<super::HiddenHeaderStream>> + Send>>
+        }
+    };
+    let filter = no_filter();
+    let mut opener = make_opener(Arc::clone(&passes));
+    let rows = hidden_overlay_items_with_opener(
+        &fixture.app_state,
+        &fixture.target,
+        XtreamCluster::Live,
+        &filter,
+        &[ItemField::Name],
+        &mut opener,
+        &std::collections::HashSet::new(),
+    )
+    .await;
+    assert_eq!(hidden_row_names(&rows), vec!["Managed One"], "managed hidden row stays recoverable");
+    // Target-resolved rows are not cached under the input fingerprint.
+    let mut opener = make_opener(Arc::clone(&passes));
+    let rows = hidden_overlay_items_with_opener(
+        &fixture.app_state,
+        &fixture.target,
+        XtreamCluster::Live,
+        &filter,
+        &[ItemField::Name],
+        &mut opener,
+        &std::collections::HashSet::new(),
+    )
+    .await;
+    assert_eq!(hidden_row_names(&rows), vec!["Managed One"]);
+    assert_eq!(passes.load(Ordering::SeqCst), 2, "uncached target fallback rescans");
 }
 
 #[tokio::test]
@@ -2176,12 +2238,32 @@ async fn hidden_overlay_waiter_uses_fingerprint_from_after_the_gate_wait() {
     })
     .await
     .expect("first resolve reaches the opener");
-    let second = spawn_call(
-        Arc::clone(&fixture.app_state),
-        Arc::clone(&fixture.target),
-        make_opener(Arc::clone(&passes), Arc::clone(&release)),
-    );
-    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    // Signal the moment the second caller starts: it cannot finish
+    // before the release below because the first resolve holds the
+    // gate, and its fingerprint is recomputed after the gate wait in
+    // every interleaving, so the edit below lands while it waits.
+    let second_started = Arc::new(tokio::sync::Notify::new());
+    let second = {
+        let started = Arc::clone(&second_started);
+        let fixture_state = Arc::clone(&fixture.app_state);
+        let target = Arc::clone(&fixture.target);
+        let mut opener = make_opener(Arc::clone(&passes), Arc::clone(&release));
+        tokio::spawn(async move {
+            started.notify_one();
+            let filter = no_filter();
+            hidden_overlay_items_with_opener(
+                &fixture_state,
+                &target,
+                XtreamCluster::Live,
+                &filter,
+                &[ItemField::Name],
+                &mut opener,
+                &std::collections::HashSet::new(),
+            )
+            .await
+        })
+    };
+    second_started.notified().await;
     // Hide a second item while the second resolve waits on the gate: its
     // pre-wait fingerprint no longer describes the override files.
     set_hidden(&fixture, "102", true).await;
@@ -2195,4 +2277,20 @@ async fn hidden_overlay_waiter_uses_fingerprint_from_after_the_gate_wait() {
         "the waiter resolves the edited overrides"
     );
     assert_eq!(passes.load(Ordering::SeqCst), 2, "the waiter takes its own pass for the new fingerprint");
+
+    // The waiter cached its result under the refreshed fingerprint: a
+    // third request returns both rows without another input pass.
+    let mut third_opener = make_opener(Arc::clone(&passes), Arc::clone(&release));
+    let third_rows = hidden_overlay_items_with_opener(
+        &fixture.app_state,
+        &fixture.target,
+        XtreamCluster::Live,
+        &no_filter(),
+        &[ItemField::Name],
+        &mut third_opener,
+        &std::collections::HashSet::new(),
+    )
+    .await;
+    assert_eq!(hidden_row_names(&third_rows), vec!["Hidden One", "Hidden Two"], "third request serves the cache");
+    assert_eq!(passes.load(Ordering::SeqCst), 2, "third request must not scan the input again");
 }

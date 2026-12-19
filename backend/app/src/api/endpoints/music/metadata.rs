@@ -24,10 +24,10 @@ use std::{
 };
 use tuliprox_library::library::{
     apply_resolutions_to_entry, derive_music_names_for_path, derive_music_names_with_pattern, effective_metadata,
-    music_index::MusicCover, override_field_from_name, resolve_metadata_storage_path, sanitize_genres, sanitize_text,
-    track_id, validate_cover_bytes, validate_track_or_disc, validate_year, DeezerCache, DerivedMusicNames,
-    MediaMetadata, MetadataCacheEntry, MetadataStorage, MusicOverrideStore, MusicScanDir, TrackMetadataOverride,
-    TrackMetadataPatch, MAX_GENRES, MAX_TEXT_CHARS,
+    load_folder_decisions, music_index::MusicCover, override_field_from_name, resolve_metadata_storage_path,
+    sanitize_genres, sanitize_text, track_id, validate_cover_bytes, validate_track_or_disc, validate_year,
+    DerivedMusicNames, MediaMetadata, MetadataCacheEntry, MetadataStorage, MusicOverrideStore, MusicScanDir,
+    TrackMetadataOverride, TrackMetadataPatch, MAX_GENRES, MAX_TEXT_CHARS,
 };
 
 /// Largest accepted bulk edit id count.
@@ -192,7 +192,8 @@ async fn effective_dto(
 ) -> Option<MusicTrackMetadataDto> {
     let config = state.app_config.config.load_full();
     let deezer_dir = resolve_metadata_storage_path(config.metadata_update.as_ref(), &config.storage_dir).join("deezer");
-    let folder_decisions = DeezerCache::load(&deezer_dir).await.folders;
+    let deezer_enabled = config.metadata_update.as_ref().is_some_and(|update| update.deezer.enabled);
+    let folder_decisions = load_folder_decisions(&deezer_dir, deezer_enabled).await;
     let resolved = apply_resolutions_to_entry(entry, &scan_dirs(state), &folder_decisions);
     let MediaMetadata::Music(stored) = &resolved.metadata else { return None };
     let derived = derived_names(state, &entry.file_path);
@@ -1604,6 +1605,14 @@ mod tests {
         let stored = store.get(&env.paths[&env.one]).await.expect("load").expect("override stored");
         assert_eq!(stored.cover_file.as_deref(), Some(cover_file_name(&jpg, "jpg").as_str()));
         assert!(store.cover_path(&cover_file_name(&jpg, "jpg")).exists(), "jpg cover stored");
+        // The superseded file retires after the spawned rebuild
+        // publishes the replacement cover.
+        for _ in 0..500 {
+            if !png_path.exists() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
         assert!(!png_path.exists(), "superseded png cover removed");
     }
 
@@ -1631,6 +1640,14 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(body["updated"], 1);
+        // The cleared file retires after the spawned rebuild
+        // publishes the index without it.
+        for _ in 0..500 {
+            if !cover_path.exists() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
         assert!(!cover_path.exists(), "bulk clear removed the cover file");
         let stored = store.get(&env.paths[&env.one]).await.expect("load");
         assert!(stored.as_ref().is_none_or(|entry| entry.cover_file.is_none()), "override cover cleared: {stored:?}");

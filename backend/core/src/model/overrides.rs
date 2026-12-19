@@ -157,6 +157,18 @@ impl InputAliasMap {
         Self { runtime_to_parent }
     }
 
+    /// Every (runtime name, parent name) pair in sorted order: the
+    /// shape of the map as a cache fingerprint component.
+    pub fn parent_pairs(&self) -> Vec<(String, String)> {
+        let mut pairs: Vec<(String, String)> = self
+            .runtime_to_parent
+            .iter()
+            .map(|(runtime, info)| (runtime.to_string(), info.parent_name.to_string()))
+            .collect();
+        pairs.sort();
+        pairs
+    }
+
     pub fn parent_of(&self, runtime: &str) -> Option<&str> {
         self.runtime_to_parent.get(runtime).map(|info| info.parent_name.as_ref())
     }

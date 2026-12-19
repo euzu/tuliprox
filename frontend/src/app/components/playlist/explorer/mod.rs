@@ -43,7 +43,8 @@ const RATING_FILTER_STEPS: [u8; 9] = [1, 2, 3, 4, 5, 6, 7, 8, 9];
 pub use bulk_edit::BulkEditPanel;
 use bulk_tools::{
     apply_hidden_overlay, apply_undo_snapshot, group_vids, hidden_item_keys, item_override_key,
-    override_file_dto_error, range_vids, translate_bulk_error, BulkUndoEmission, UndoSnapshot,
+    merge_undo_patched_onto_current, override_file_dto_error, range_vids, translate_bulk_error, BulkUndoEmission,
+    UndoSnapshot,
 };
 pub use detail_panel::*;
 use identity::{use_identity_revision, CatalogGeneration, GroupOrderUpdate, Id};
@@ -1635,10 +1636,11 @@ pub fn PlaylistExplorer(props: &PlaylistExplorerProps) -> Html {
             let undo_target_name = undo_target_name.clone();
             let undo_in_flight = undo_in_flight.clone();
             spawn_local(async move {
+                let captured_items: Vec<Rc<UiPlaylistItem>> = (*catalog_items).clone();
                 let outcome = apply_undo_snapshot(
                     &services,
                     &snapshot,
-                    &catalog_items,
+                    &captured_items,
                     undo_target_id,
                     undo_target_name.as_deref(),
                     rating_source,
@@ -1646,7 +1648,9 @@ pub fn PlaylistExplorer(props: &PlaylistExplorerProps) -> Html {
                 .await;
                 *undo_in_flight.borrow_mut() = false;
                 if !outcome.patched.is_empty() {
-                    on_bulk_updated.emit((generation.clone(), outcome.patched));
+                    let current_items: Vec<Rc<UiPlaylistItem>> = (*catalog_items).clone();
+                    let merged = merge_undo_patched_onto_current(&captured_items, &outcome.patched, &current_items);
+                    on_bulk_updated.emit((generation.clone(), merged));
                 }
                 let mut active_id = active_undo_id.borrow_mut();
                 if let Some(next_undo) = finish_undo_snapshot(
@@ -1719,11 +1723,13 @@ pub fn PlaylistExplorer(props: &PlaylistExplorerProps) -> Html {
         let set_selected_ids = selected_ids.clone();
         let set_selection_anchor = selection_anchor.clone();
         let set_bulk_edit_open = is_bulk_edit_open.clone();
+        let set_show_hidden = show_hidden.clone();
 
         Callback::from(move |()| {
             filter_rating.set(false);
             filter_without_epg.set(false);
             filter_edited.set(false);
+            set_show_hidden.set(true);
             let source = current_source_catalog.borrow().clone();
             *current_visible_catalog.borrow_mut() = source.clone();
             set_playlist.set(source.clone());

@@ -374,6 +374,16 @@ pub async fn load_artwork(dir: &Path) -> DeezerArtwork {
     artwork
 }
 
+/// The stored folder decisions for catalog consumers. A disabled
+/// Deezer config adopts none of them, so names stay file-derived
+/// and filters see those names in every consumer alike.
+pub async fn load_folder_decisions(dir: &Path, enabled: bool) -> std::collections::BTreeMap<String, FolderDecision> {
+    if !enabled {
+        return std::collections::BTreeMap::new();
+    }
+    DeezerCache::load(dir).await.folders
+}
+
 /// One album without artwork that the lookup job may resolve.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AlbumCandidate {

@@ -18,7 +18,7 @@ use crate::{
     m3u_repository::m3u_write_playlist_tracked,
     persist_input_library_playlist,
     strm_repository::write_strm_playlist_tracked,
-    xtream_get_file_path, xtream_get_storage_path, xtream_lineup_guide_index_path,
+    write_radio_lineup_marker, xtream_get_file_path, xtream_get_storage_path, xtream_lineup_guide_index_path,
     xtream_repository::target_publish::TargetEmptyReplacementMode,
     FailoverGroupBatch, FailoverGroupRecord, FailoverGroupStore, GroupMember, LineupGuideCarryOver, LineupGuideView,
     MemberArchive, PendingFailoverGroup, TargetIdMapping,
@@ -641,7 +641,12 @@ async fn persist_locked_playlist_views(
         match result {
             Ok(()) => {
                 // The playlist a reader loads is new from here on, whatever a later step reports.
-                playlist_written |= matches!(output, TargetOutput::Xtream(_) | TargetOutput::M3u(_));
+                // A Subsonic-only target writes that database through its
+                // M3U branch, so it counts as written here too.
+                playlist_written |= matches!(output, TargetOutput::Xtream(_) | TargetOutput::M3u(_))
+                    || (matches!(output, TargetOutput::Subsonic(_))
+                        && !target.has_output(TargetType::M3u)
+                        && !target.has_output(TargetType::Xtream));
                 if let Some((view, path, GuideIndexAction::Rebuild(carry_over))) = &mut guide_index {
                     if let Err(err) = lineup_guide_index_write_tracked(
                         &app_config.file_locks,
@@ -688,6 +693,12 @@ async fn persist_locked_playlist_views(
                 }
             }
             Err(err) => errors.push(err),
+        }
+    }
+
+    if playlist_written {
+        if let Err(err) = write_radio_lineup_marker(&target_path) {
+            errors.push(err);
         }
     }
 

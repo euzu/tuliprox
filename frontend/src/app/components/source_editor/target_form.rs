@@ -690,8 +690,7 @@ pub fn ConfigTargetView(props: &ConfigTargetViewProps) -> Html {
                        }
                 }) }
 
-                { html_if!(!props.music_only, {
-                config_field_child!(translate.t(LABEL_PROCESSING_ORDER), "TARGET_FORM.PROCESSING_ORDER", {
+                { config_field_child!(translate.t(LABEL_PROCESSING_ORDER), "TARGET_FORM.PROCESSING_ORDER", {
                        html! {
                            <Select
                             name={"processing_order"}
@@ -704,7 +703,7 @@ pub fn ConfigTargetView(props: &ConfigTargetViewProps) -> Html {
                             })}
                             options={processing_orders.clone()}
                         />
-                   }}) }) }
+                   }}) }
                 </Card>
             }
         } else {
@@ -729,12 +728,11 @@ pub fn ConfigTargetView(props: &ConfigTargetViewProps) -> Html {
                     ) }
                     { render_bouquet_input() }
                     { render_failover_groups_link() }
-                    { html_if!(!props.music_only, {
-                    config_field_child!(
+                    { config_field_child!(
                         translate.t(LABEL_PROCESSING_ORDER),
                         "TARGET_FORM.PROCESSING_ORDER",
                         { html! { <span class="tp__form-field__value">{target_form_state.form.processing_order.to_string()}</span> } }
-                    ) }) }
+                    ) }
                 </Card>
             }
         }

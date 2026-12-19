@@ -1441,6 +1441,19 @@ fn validate_step_kind_exclusivity(step: &Step) -> Result<(), TestkitError> {
 }
 
 fn reject_unsupported_media_step_modifiers(step: &Step, kind: &str, allow_expect: bool) -> Result<(), TestkitError> {
+    // The media listen executors only distinguish streaming from
+    // rejected: detailed variants (exact status, quiet suppression)
+    // would silently degrade to a plain rejection check.
+    if matches!(kind, "radio_listen" | "tv_listen")
+        && matches!(
+            step.expect,
+            ExpectedPlayback::Suppressed | ExpectedPlayback::RejectedWith(_) | ExpectedPlayback::HttpError(_)
+        )
+    {
+        return Err(TestkitError::Configuration(format!(
+            "{kind} does not support detailed expect variants; use streaming or rejected"
+        )));
+    }
     if (!allow_expect && !step.expect.is_streaming())
         || step.await_frames.is_some()
         || step.await_condition.is_some()
@@ -2413,6 +2426,24 @@ tuliprox:
             let scenario: Scenario = serde_saphyr::from_str(invalid).unwrap();
             assert!(scenario.validate().is_err(), "combined step must be rejected: {invalid}");
         }
+    }
+
+    #[test]
+    fn media_listen_rejects_detailed_expectation_variants() {
+        for invalid in [
+            "schema_version: 1\nname: x\ntuliprox: { base_url: http://example.invalid, execution_mode: existing_instance }\nactors: [{ id: a, agent: local }]\nradio: {}\nsteps:\n  - command_id: l\n    radio_listen: { actor: a, playback_id: pb-1 }\n    expect: suppressed\n",
+            "schema_version: 1\nname: x\ntuliprox: { base_url: http://example.invalid, execution_mode: existing_instance }\nactors: [{ id: a, agent: local }]\nradio: {}\nsteps:\n  - command_id: l\n    radio_listen: { actor: a, playback_id: pb-1 }\n    expect:\n      rejected_with:\n        http_status: 429\n",
+            "schema_version: 1\nname: x\ntuliprox: { base_url: http://example.invalid, execution_mode: existing_instance }\nactors: [{ id: a, agent: local }]\ntv: {}\nsteps:\n  - command_id: l\n    tv_listen: { actor: a, playback_id: pb-1 }\n    expect:\n      http_error: 429\n",
+        ] {
+            let scenario: Scenario = serde_saphyr::from_str(invalid).unwrap();
+            assert!(scenario.validate().is_err(), "detailed listen expect must be rejected: {invalid}");
+        }
+        // Plain streaming and rejected listens stay valid.
+        let valid: Scenario = serde_saphyr::from_str(
+            "schema_version: 1\nname: x\ntuliprox: { base_url: http://example.invalid, execution_mode: existing_instance }\nactors: [{ id: a, agent: local }]\nradio: {}\nsteps:\n  - command_id: l\n    radio_listen: { actor: a, playback_id: pb-1 }\n    expect: rejected\n",
+        )
+        .unwrap();
+        assert!(valid.validate().is_ok(), "{:?}", valid.validate());
     }
 
     #[test]

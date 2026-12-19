@@ -1187,6 +1187,11 @@ pub struct EpgProposalDto {
     pub score: Option<u16>,
     #[serde(default)]
     pub exact: bool,
+    /// The smart-match threshold of the proposal's own input. Items
+    /// of one request can come from inputs with different thresholds,
+    /// so preselection compares each score against this value.
+    #[serde(default)]
+    pub threshold: u16,
 }
 
 /// Body of a successful EPG proposal request; `threshold` is the configured smart-match threshold.

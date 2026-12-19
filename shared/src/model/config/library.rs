@@ -405,7 +405,7 @@ pub enum LibraryContentType {
     Music,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct LibraryMetadataConfigDto {
     #[serde(default)]
@@ -416,6 +416,12 @@ pub struct LibraryMetadataConfigDto {
     pub formats: Vec<LibraryMetadataFormat>,
 }
 
+impl Default for LibraryMetadataConfigDto {
+    fn default() -> Self {
+        Self { read_existing: LibraryMetadataReadConfigDto::default(), fallback_to_filename: true, formats: Vec::new() }
+    }
+}
+
 impl LibraryMetadataConfigDto {
     pub fn is_empty(&self) -> bool {
         self.fallback_to_filename && self.read_existing.is_empty() && self.formats.is_empty()
@@ -423,7 +429,7 @@ impl LibraryMetadataConfigDto {
     pub fn clean(&mut self) {}
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct LibraryMetadataReadConfigDto {
     #[serde(default = "default_as_true")]
@@ -432,6 +438,10 @@ pub struct LibraryMetadataReadConfigDto {
     pub jellyfin: bool,
     #[serde(default = "default_as_true")]
     pub plex: bool,
+}
+
+impl Default for LibraryMetadataReadConfigDto {
+    fn default() -> Self { Self { kodi: true, jellyfin: true, plex: true } }
 }
 
 impl LibraryMetadataReadConfigDto {
@@ -591,6 +601,22 @@ mod tests {
             serde_json::from_value(serde_json::json!({ "movie_category": "Films" })).expect("parse playlist");
         assert_eq!(parsed.movie_category, "Films");
         assert_eq!(parsed.music_category, "Music");
+    }
+
+    #[test]
+    fn metadata_defaults_match_the_documented_true_defaults_when_blocks_are_omitted() {
+        let parsed: LibraryConfigDto =
+            serde_json::from_value(serde_json::json!({ "enabled": true })).expect("parse library");
+        assert!(parsed.metadata.fallback_to_filename);
+        assert!(parsed.metadata.read_existing.kodi);
+        assert!(parsed.metadata.read_existing.plex);
+        assert!(parsed.metadata.read_existing.jellyfin);
+
+        let defaulted = LibraryConfigDto::default();
+        assert!(defaulted.metadata.fallback_to_filename);
+        assert!(defaulted.metadata.read_existing.kodi);
+        assert!(defaulted.metadata.read_existing.plex);
+        assert!(defaulted.metadata.read_existing.jellyfin);
     }
 
     /// The DTO default follows symlinks.

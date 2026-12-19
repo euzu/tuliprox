@@ -81,13 +81,18 @@ where
     items
 }
 
-/// Gives every explorer row with `virtual_id == 0` (raw input records) a unique explorer-local id above the
+/// Gives every explorer row with `virtual_id == 0` (raw input records) and every later row whose nonzero id duplicates an earlier row a unique explorer-local id above the
 /// largest existing one. The ids are unique only within one response, which covers one cluster.
 fn assign_explorer_virtual_ids(items: &mut [UiPlaylistItem]) {
     let mut next_id = items.iter().map(|item| item.virtual_id).max().unwrap_or(0).saturating_add(1);
+    let mut seen: HashSet<u32> = HashSet::new();
     for item in items.iter_mut() {
-        if item.virtual_id == 0 {
+        if item.virtual_id == 0 || !seen.insert(item.virtual_id) {
+            while seen.contains(&next_id) {
+                next_id = next_id.saturating_add(1);
+            }
             item.virtual_id = next_id;
+            seen.insert(next_id);
             next_id = next_id.saturating_add(1);
         }
     }
@@ -710,6 +715,22 @@ mod tests {
         assert_eq!(items[1].virtual_id, 26);
         assert_eq!(items[2].virtual_id, 25);
         assert_eq!(items[3].virtual_id, 27);
+    }
+
+    #[test]
+    fn test_assign_explorer_virtual_ids_reassigns_duplicate_nonzero_ids() {
+        // A published row and a restored hidden row can carry the same
+        // raw virtual id; the later row must not share the selection id.
+        let mut published = sample_item("http://example.com/published.png");
+        published.virtual_id = 100;
+        let mut hidden = sample_item("http://example.com/hidden.png");
+        hidden.virtual_id = 100;
+
+        let mut items = vec![published, hidden];
+        super::assign_explorer_virtual_ids(&mut items);
+
+        assert_eq!(items[0].virtual_id, 100, "published row keeps its id");
+        assert_eq!(items[1].virtual_id, 101, "duplicate hidden row gets a fresh id");
     }
 
     #[tokio::test]

@@ -40,6 +40,10 @@ pub struct HiddenInputFingerprint {
 pub struct HiddenOverlayFingerprint {
     pub target_revision: String,
     pub inputs: Vec<HiddenInputFingerprint>,
+    /// Alias resolution the hidden rows were collected under: removing
+    /// an alias changes which override sections map to a parent, so a
+    /// standing fingerprint must not serve rows resolved with it.
+    pub aliases: Vec<(String, String)>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -169,6 +173,7 @@ mod tests {
     fn fingerprint(revision: &str) -> HiddenOverlayFingerprint {
         HiddenOverlayFingerprint {
             target_revision: revision.to_string(),
+            aliases: Vec::new(),
             inputs: vec![HiddenInputFingerprint {
                 parent: "input-a".to_string(),
                 override_revision: "in-1".to_string(),

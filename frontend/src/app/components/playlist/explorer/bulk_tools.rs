@@ -586,6 +586,11 @@ pub struct ApplyBulkResult {
     pub saved_patches: Vec<ItemPatchDto>,
     pub remaining_patches: Vec<ItemPatchDto>,
     pub undo_emission: Option<Option<UndoCapturePayload>>,
+    /// Restore patches captured before this save attempt, before any
+    /// outcome filtering. A retry reuses them as its undo baseline:
+    /// a write whose response was lost after commit must not capture
+    /// the already-edited values as the restore point.
+    pub captured_patches: Option<Vec<ItemPatchDto>>,
     pub error: Option<String>,
     pub warning: Option<String>,
 }
@@ -1151,6 +1156,9 @@ struct BulkToolRetryState {
     /// `Some(Some(payload))` retains the original undo patches and committed revisions for
     /// items already saved.
     retained_undo: Option<Option<UndoCapturePayload>>,
+    /// Restore patches captured before the first attempt of this
+    /// dialog, kept even for items whose save was never acknowledged.
+    first_undo_patches: Option<Vec<ItemPatchDto>>,
     params: Option<RetryParamSnapshot>,
 }
 
@@ -1171,6 +1179,7 @@ impl BulkToolRetryState {
         saved_patches: &[ItemPatchDto],
         remaining_patches: Vec<ItemPatchDto>,
         merged_undo: Option<Option<UndoCapturePayload>>,
+        captured_patches: Option<Vec<ItemPatchDto>>,
         params: RetryParamSnapshot,
     ) {
         self.tool = Some(tool);
@@ -1181,7 +1190,28 @@ impl BulkToolRetryState {
         if let Some(undo) = merged_undo {
             self.retained_undo = Some(undo);
         }
+        if self.first_undo_patches.is_none() {
+            self.first_undo_patches = captured_patches;
+        }
         self.params = Some(params);
+    }
+
+    /// First-attempt restore patches for the patches a retry is about
+    /// to save. Reusing them keeps Undo pointed at the values from
+    /// before the dialog's first save, even when that save committed
+    /// without its response arriving.
+    fn undo_patches_for_patches(&self, patches: &[ItemPatchDto]) -> Option<Vec<ItemPatchDto>> {
+        let first = self.first_undo_patches.as_ref()?;
+        let reused: Vec<ItemPatchDto> = first
+            .iter()
+            .filter(|original| {
+                patches.iter().any(|patch| {
+                    patch.input == original.input && patch.kind == original.kind && patch.id == original.id
+                })
+            })
+            .cloned()
+            .collect();
+        (!reused.is_empty()).then_some(reused)
     }
 }
 
@@ -1253,6 +1283,17 @@ fn revalidate_retry_patches(
     Ok((final_patches, matched_items))
 }
 
+/// Preselects each proposal against its own input's threshold, so
+/// selection order across inputs never changes the preselection.
+pub fn epg_preselected(proposals: &[EpgProposalDto]) -> Vec<bool> {
+    proposals
+        .iter()
+        .map(|proposal| {
+            proposal.epg_channel_id.is_some() && proposal.score.is_some_and(|score| score >= proposal.threshold.max(1))
+        })
+        .collect()
+}
+
 fn epg_apply_disabled(
     epg_response: Option<&EpgProposalsResponseDto>,
     live_items: &[Rc<UiPlaylistItem>],
@@ -1279,10 +1320,14 @@ async fn apply_and_patch(
     target_id: Option<u16>,
     rating_source: ImdbRatingSource,
     capture_undo: bool,
+    reuse_undo_patches: Option<Vec<ItemPatchDto>>,
 ) -> ApplyBulkResult {
     // The undo snapshot reads the pre-save state, but it only
     // becomes visible once at least one save succeeded; a failed capture
     // clears the previous snapshot instead of letting it revert this save.
+    // A retry reuses the first attempt's restore patches instead: the
+    // fresh capture would read values an unacknowledged first write
+    // already committed.
     let captured = if capture_undo {
         capture_undo_state(services, scope, target_name.as_deref(), &patches).await.ok()
     } else {
@@ -1290,12 +1335,12 @@ async fn apply_and_patch(
     };
     let known_revisions = captured.as_ref().map(|c| c.revisions.clone()).unwrap_or_default();
     let cached_entries = captured.as_ref().map(|c| c.entries_by_file.clone());
-    let captured_patches = captured.map(|c| c.patches);
+    let captured_patches = reuse_undo_patches.or_else(|| captured.as_ref().map(|c| c.patches.clone()));
 
     let save_outcome =
         save_patch_sets(services, scope, target_name.as_deref(), patches.clone(), rewrite, &known_revisions).await;
     let (saved_patches, undo_emission, save_error) =
-        reconcile_bulk_apply_outcome(scope, &patches, captured_patches, &save_outcome);
+        reconcile_bulk_apply_outcome(scope, &patches, captured_patches.clone(), &save_outcome);
     let remaining_patches = save_outcome.remaining_patches(scope, &patches);
 
     let (patched, prov_warning) = patch_items_with_own_patches(
@@ -1314,6 +1359,7 @@ async fn apply_and_patch(
         saved_patches,
         remaining_patches,
         undo_emission,
+        captured_patches,
         error: save_error,
         warning: prov_warning,
     }
@@ -1381,6 +1427,9 @@ pub fn BulkTools(props: &BulkToolsProps) -> Html {
 
     let tool = use_state(|| None::<BulkTool>);
     let is_saving = use_state(|| false);
+    // Bumped on every save start and dialog close: a save completion
+    // may only touch dialog state while its operation is current.
+    let save_operation = use_state(|| 0u64);
     let error_message = use_state(|| None::<String>);
     let pending_retry = use_state(BulkToolRetryState::default);
     let number_start = use_state(|| "1".to_string());
@@ -1419,10 +1468,12 @@ pub fn BulkTools(props: &BulkToolsProps) -> Html {
         let tool = tool.clone();
         let error_message = error_message.clone();
         let pending_retry = pending_retry.clone();
+        let save_operation = save_operation.clone();
         let epg_generation = epg_generation.clone();
         let rewrite_generation = rewrite_generation.clone();
         let epg_loading = epg_loading.clone();
         Callback::from(move |_: String| {
+            save_operation.set(*save_operation + 1);
             tool.set(None);
             error_message.set(None);
             pending_retry.set(BulkToolRetryState::default());
@@ -1439,6 +1490,7 @@ pub fn BulkTools(props: &BulkToolsProps) -> Html {
         let is_saving = is_saving.clone();
         let error_message = error_message.clone();
         let pending_retry = pending_retry.clone();
+        let save_operation = save_operation.clone();
         let on_saved = props.on_saved.clone();
         let generation = props.generation.clone();
         let latest_generation = latest_generation.clone();
@@ -1458,41 +1510,93 @@ pub fn BulkTools(props: &BulkToolsProps) -> Html {
             )| {
                 let (active_tool, raw_patches, rewrite, apply_items, params) = prepared;
                 let current_retry = (*pending_retry).clone();
-                let (patches, effective_items) = if current_retry.is_active_for(active_tool) {
-                    let apply_provenances = align_provenances(&items, &rewrite_provenances, &apply_items);
-                    match revalidate_retry_patches(
-                        &raw_patches,
-                        &apply_items,
-                        rewrite.as_ref(),
-                        scope,
-                        &apply_provenances,
-                    ) {
-                        Ok(validated) => validated,
-                        Err(err_key) => {
-                            error_message.set(Some(err_key));
-                            return;
-                        }
-                    }
-                } else {
-                    (raw_patches, apply_items)
-                };
-                if patches.is_empty() {
-                    return;
-                }
+                let operation = *save_operation + 1;
+                save_operation.set(operation);
                 let services = services.clone();
                 let translate = translate.clone();
                 let tool_state = tool_state.clone();
                 let is_saving = is_saving.clone();
                 let error_message = error_message.clone();
                 let pending_retry = pending_retry.clone();
+                let save_operation = save_operation.clone();
                 let on_saved = on_saved.clone();
                 let generation = generation.clone();
                 let latest_generation = latest_generation.clone();
                 let on_capture_undo = on_capture_undo.clone();
                 let target_name = target_name.clone();
+                let rewrite_provenances = rewrite_provenances.clone();
+                let items = items.clone();
                 is_saving.set(true);
                 error_message.set(None);
                 spawn_local(async move {
+                    let dialog_current = || *save_operation == operation;
+                    let (patches, effective_items) = if current_retry.is_active_for(active_tool) {
+                        let apply_provenances = if rewrite.is_some() {
+                            // A rewrite retry must not rebuild patches from
+                            // the provenances fetched when the dialog
+                            // opened: an intervening edit changed the base
+                            // values, so fetch current provenance for the
+                            // failed items and refresh the preview state.
+                            let fetched = crate::utils::join_bounded(
+                                apply_items.iter().map(|item| {
+                                    let services = services.clone();
+                                    let input = item.input_name.to_string();
+                                    let kind = OverrideItemKind::from(item.item_type);
+                                    let id = item_override_id(item).to_string();
+                                    async move {
+                                        services
+                                            .playlist
+                                            .get_override_item(&input, kind, &id, target_id)
+                                            .await
+                                            .ok()
+                                            .flatten()
+                                    }
+                                }),
+                                12,
+                            )
+                            .await;
+                            let mut aligned: Vec<Option<OverrideProvenanceDto>> = vec![None; items.len()];
+                            for (source, provenance) in items.iter().zip(aligned.iter_mut()) {
+                                if let Some(position) =
+                                    apply_items.iter().position(|candidate| Rc::ptr_eq(candidate, source))
+                                {
+                                    *provenance = fetched[position].clone();
+                                }
+                            }
+                            if dialog_current() {
+                                rewrite_provenances.set(aligned.clone());
+                            }
+                            align_provenances(&items, &aligned, &apply_items)
+                        } else {
+                            align_provenances(&items, &rewrite_provenances, &apply_items)
+                        };
+                        match revalidate_retry_patches(
+                            &raw_patches,
+                            &apply_items,
+                            rewrite.as_ref(),
+                            scope,
+                            &apply_provenances,
+                        ) {
+                            Ok(validated) => validated,
+                            Err(err_key) => {
+                                if dialog_current() {
+                                    is_saving.set(false);
+                                    error_message.set(Some(err_key));
+                                }
+                                return;
+                            }
+                        }
+                    } else {
+                        (raw_patches, apply_items)
+                    };
+                    if patches.is_empty() {
+                        if dialog_current() {
+                            is_saving.set(false);
+                        }
+                        return;
+                    }
+                    let reuse_undo_patches =
+                        if on_capture_undo.is_some() { current_retry.undo_patches_for_patches(&patches) } else { None };
                     let result = apply_and_patch(
                         &services,
                         scope,
@@ -1503,19 +1607,19 @@ pub fn BulkTools(props: &BulkToolsProps) -> Html {
                         target_id,
                         rating_source,
                         on_capture_undo.is_some(),
+                        reuse_undo_patches,
                     )
                     .await;
                     if !generation.matches_source(&latest_generation.borrow()) {
                         return;
                     }
-                    is_saving.set(false);
-                    if let Some(warning) = result.warning {
+                    if let Some(warning) = result.warning.clone() {
                         services.toastr.warning(translate_bulk_error(&translate, &warning));
                     }
                     let merged_undo = if result.saved_patches.is_empty() {
                         None
                     } else {
-                        merge_undo_payloads(current_retry.retained_undo.clone(), result.undo_emission)
+                        merge_undo_payloads(current_retry.retained_undo.clone(), result.undo_emission.clone())
                     };
                     if let (Some(callback), Some(payload_opt)) = (&on_capture_undo, &merged_undo) {
                         callback.emit(BulkUndoEmission {
@@ -1526,8 +1630,16 @@ pub fn BulkTools(props: &BulkToolsProps) -> Html {
                         });
                     }
                     if !result.patched.is_empty() {
-                        on_saved.emit((generation, result.patched));
+                        on_saved.emit((generation, result.patched.clone()));
                     }
+                    // Committed-row and undo reconciliation above stay
+                    // independent of the dialog. Only dialog state is
+                    // fenced by the save operation: a completion of an
+                    // older save must not close or rewrite a newer dialog.
+                    if !dialog_current() {
+                        return;
+                    }
+                    is_saving.set(false);
                     if result.error.is_none() && result.remaining_patches.is_empty() {
                         pending_retry.set(BulkToolRetryState::default());
                         tool_state.set(None);
@@ -1536,12 +1648,13 @@ pub fn BulkTools(props: &BulkToolsProps) -> Html {
                         next_retry.record_attempt(
                             active_tool,
                             &result.saved_patches,
-                            result.remaining_patches,
+                            result.remaining_patches.clone(),
                             merged_undo,
+                            result.captured_patches.clone(),
                             params,
                         );
                         pending_retry.set(next_retry);
-                        error_message.set(result.error);
+                        error_message.set(result.error.clone());
                     }
                 });
             },
@@ -1638,14 +1751,7 @@ pub fn BulkTools(props: &BulkToolsProps) -> Html {
                         }
                         match result {
                             Ok(response) => {
-                                let accepted = response
-                                    .proposals
-                                    .iter()
-                                    .map(|proposal| {
-                                        proposal.epg_channel_id.is_some()
-                                            && proposal.score.is_some_and(|score| score >= response.threshold.max(1))
-                                    })
-                                    .collect();
+                                let accepted = epg_preselected(&response.proposals);
                                 epg_accepted.set(accepted);
                                 epg_response.set(Some(response));
                             }
@@ -2040,6 +2146,63 @@ pub fn BulkTools(props: &BulkToolsProps) -> Html {
             { hide_dialog }
         </>
     }
+}
+
+/// Merges undo-patched rows onto the current catalog items: fields the
+/// undo patch changed (patched differs from the item captured before
+/// the save) come from the patched row, everything else stays at the
+/// current catalog value. A bulk save that landed while the undo ran
+/// therefore keeps its newer values instead of reverting to the
+/// captured snapshot.
+pub fn merge_undo_patched_onto_current(
+    captured: &[Rc<UiPlaylistItem>],
+    patched: &[UiPlaylistItem],
+    current: &[Rc<UiPlaylistItem>],
+) -> Vec<UiPlaylistItem> {
+    patched
+        .iter()
+        .map(|patched_item| {
+            let key = (patched_item.xtream_cluster, patched_item.virtual_id);
+            let captured_item = captured.iter().find(|item| (item.xtream_cluster, item.virtual_id) == key);
+            let Some(current_item) = current.iter().find(|item| (item.xtream_cluster, item.virtual_id) == key) else {
+                return patched_item.clone();
+            };
+            let Some(captured_item) = captured_item else {
+                return patched_item.clone();
+            };
+            let mut merged = (**current_item).clone();
+            if patched_item.name != captured_item.name {
+                merged.name = patched_item.name.clone();
+            }
+            if patched_item.title != captured_item.title {
+                merged.title = patched_item.title.clone();
+            }
+            if patched_item.group != captured_item.group {
+                merged.group = patched_item.group.clone();
+            }
+            if patched_item.logo != captured_item.logo {
+                merged.logo = patched_item.logo.clone();
+            }
+            if patched_item.url != captured_item.url {
+                merged.url = patched_item.url.clone();
+            }
+            if patched_item.epg_channel_id != captured_item.epg_channel_id {
+                merged.epg_channel_id = patched_item.epg_channel_id.clone();
+            }
+            if patched_item.rating != captured_item.rating {
+                merged.rating = patched_item.rating;
+                merged.effective_rating = patched_item.effective_rating;
+                merged.imdb_rating = patched_item.imdb_rating;
+                merged.imdb_votes = patched_item.imdb_votes;
+                merged.rating_origin = patched_item.rating_origin;
+                merged.tmdb_rating = patched_item.tmdb_rating;
+            }
+            if patched_item.explorer_meta != captured_item.explorer_meta {
+                merged.explorer_meta = patched_item.explorer_meta.clone();
+            }
+            merged
+        })
+        .collect()
 }
 
 /// Runs one undo snapshot end to end using its captured post-save file revisions so
