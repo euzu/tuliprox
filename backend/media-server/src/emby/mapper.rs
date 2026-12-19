@@ -19,6 +19,9 @@ const TICKS_PER_SECOND: u64 = 10_000_000;
 const PRIMARY_IMAGE_KIND: &str = "Primary";
 /// Shared by every image reference, so mapping a large library only bumps a refcount.
 static PRIMARY_IMAGE_KIND_ARC: LazyLock<Arc<str>> = LazyLock::new(|| Arc::from(PRIMARY_IMAGE_KIND));
+const BACKDROP_IMAGE_KIND: &str = "Backdrop";
+/// Shared by every backdrop reference, for the same reason as the primary kind.
+static BACKDROP_IMAGE_KIND_ARC: LazyLock<Arc<str>> = LazyLock::new(|| Arc::from(BACKDROP_IMAGE_KIND));
 
 /// Identity of the library a page of items was requested from.
 pub struct EmbyMapContext<'a> {
@@ -50,6 +53,7 @@ pub fn emby_item_to_movie<F: EmbyFamilyFlavor>(
         descriptive_facts: descriptive_facts(item, false),
         technical_facts: technical_facts(source, item.run_time_ticks),
         image_ref: base.image_ref,
+        backdrop_refs: base.backdrop_refs,
     })
 }
 
@@ -72,6 +76,7 @@ pub fn emby_item_to_series<F: EmbyFamilyFlavor>(
         child_count: item.child_count,
         episode_count: item.recursive_item_count,
         image_ref: base.image_ref,
+        backdrop_refs: base.backdrop_refs,
     })
 }
 
@@ -165,6 +170,7 @@ struct ItemBase {
     source_version_hint: Option<Arc<str>>,
     provider_hints: Vec<MediaServerProviderIdHint>,
     image_ref: Option<MediaServerImageRef>,
+    backdrop_refs: Vec<MediaServerImageRef>,
 }
 
 impl ItemBase {
@@ -172,17 +178,42 @@ impl ItemBase {
         let item_id = non_blank_arc(Some(&item.id))?;
         let title = non_blank_arc(item.name.as_deref()).unwrap_or_else(|| fallback_title::<F>(noun));
         let image_ref = item.image_tags.get(PRIMARY_IMAGE_KIND).and_then(|tag| non_blank_arc(Some(tag))).map(|tag| {
-            F::image_ref(ctx.input_name, ctx.server_id, &item_id, Arc::clone(&PRIMARY_IMAGE_KIND_ARC), Some(tag))
+            F::image_ref(ctx.input_name, ctx.server_id, &item_id, Arc::clone(&PRIMARY_IMAGE_KIND_ARC), Some(tag), None)
         });
         Some(Self {
             title,
             release_date: release_date(item.premiere_date.as_deref()),
             source_version_hint: source_version_hint(item.date_created.as_deref()),
             provider_hints: provider_hints(&item.provider_ids),
+            backdrop_refs: backdrop_refs::<F>(ctx, item, &item_id),
             image_ref,
             item_id,
         })
     }
+}
+
+/// Backdrop tags keep the server order; the index selects the image on the server.
+fn backdrop_refs<F: EmbyFamilyFlavor>(
+    ctx: &EmbyMapContext<'_>,
+    item: &EmbyItemDto,
+    item_id: &Arc<str>,
+) -> Vec<MediaServerImageRef> {
+    item.backdrop_image_tags
+        .iter()
+        .enumerate()
+        .filter_map(|(index, tag)| {
+            let tag = non_blank_arc(Some(tag))?;
+            let image_index = u32::try_from(index).ok()?;
+            Some(F::image_ref(
+                ctx.input_name,
+                ctx.server_id,
+                item_id,
+                Arc::clone(&BACKDROP_IMAGE_KIND_ARC),
+                Some(tag),
+                Some(image_index),
+            ))
+        })
+        .collect()
 }
 
 fn fallback_title<F: EmbyFamilyFlavor>(noun: &str) -> Arc<str> {
@@ -432,8 +463,30 @@ mod tests {
                 &server_id(),
                 &movie.item_id,
                 "Primary".into(),
-                Some("image-tag-redacted".into())
+                Some("image-tag-redacted".into()),
+                None
             ))
+        );
+        assert_eq!(
+            movie.backdrop_refs,
+            vec![
+                F::image_ref(
+                    &input_name(),
+                    &server_id(),
+                    &movie.item_id,
+                    "Backdrop".into(),
+                    Some("backdrop-tag-redacted".into()),
+                    Some(0)
+                ),
+                F::image_ref(
+                    &input_name(),
+                    &server_id(),
+                    &movie.item_id,
+                    "Backdrop".into(),
+                    Some("backdrop-tag-redacted-two".into()),
+                    Some(1)
+                ),
+            ]
         );
         assert!(!format!("{movie:?}").contains("/redacted/upstream/path"));
     }
@@ -470,7 +523,21 @@ mod tests {
         assert!(Emby::stream_ref_parts(&stream_ref).is_none());
         assert!(Emby::image_ref_parts(&image_ref).is_none());
         let image_parts = Jellyfin::image_ref_parts(&image_ref).expect("image parts");
-        assert_eq!((image_parts.image_kind, image_parts.tag), ("Primary", Some("image-tag-redacted")));
+        assert_eq!(
+            (image_parts.image_kind, image_parts.tag, image_parts.image_index),
+            ("Primary", Some("image-tag-redacted"), None)
+        );
+
+        assert_eq!(movie.backdrop_refs.len(), 2);
+        for (position, backdrop) in movie.backdrop_refs.iter().enumerate() {
+            let parts = Jellyfin::image_ref_parts(backdrop).expect("backdrop parts");
+            assert_eq!(parts.image_kind, "Backdrop");
+            assert_eq!(parts.image_index, Some(u32::try_from(position).expect("index fits")));
+            assert_eq!(
+                parse_media_server_image_ref(&media_server_image_ref_to_internal_url(backdrop)).expect("parses"),
+                *backdrop
+            );
+        }
     }
 
     fn check_series_season_episode<F: EmbyFamilyFlavor>() {
@@ -491,6 +558,27 @@ mod tests {
                 vec!["tmdb", "tvdb"]
             );
             assert!(series.image_ref.is_some());
+            assert_eq!(
+                series.backdrop_refs,
+                vec![
+                    F::image_ref(
+                        &input_name(),
+                        &server_id(),
+                        &series.item_id,
+                        "Backdrop".into(),
+                        Some("series-backdrop-tag-1".into()),
+                        Some(0)
+                    ),
+                    F::image_ref(
+                        &input_name(),
+                        &server_id(),
+                        &series.item_id,
+                        "Backdrop".into(),
+                        Some("series-backdrop-tag-2".into()),
+                        Some(1)
+                    ),
+                ]
+            );
 
             let seasons = items(EMBY_SEASONS_PAGE_JSON);
             let season = emby_item_to_season::<F>(ctx, &seasons[0]).expect("season maps");
@@ -501,7 +589,17 @@ mod tests {
             assert_eq!(season.season, Some(1));
             assert_eq!(season.episode_count, Some(8));
             assert_eq!(season.release_date.as_deref(), Some("2020-01-10"));
-            assert!(season.image_ref.is_some());
+            assert_eq!(
+                season.image_ref,
+                Some(F::image_ref(
+                    &input_name(),
+                    &server_id(),
+                    &season.item_id,
+                    "Primary".into(),
+                    Some("season-image-tag-redacted".into()),
+                    None
+                ))
+            );
             let season_two = emby_item_to_season::<F>(ctx, &seasons[1]).expect("season maps");
             assert_eq!(season_two.season, Some(2));
             assert!(season_two.image_ref.is_none());
@@ -533,6 +631,35 @@ mod tests {
     fn maps_series_season_episode_links() {
         check_series_season_episode::<Emby>();
         check_series_season_episode::<Jellyfin>();
+    }
+
+    #[test]
+    fn blank_backdrop_tags_are_skipped_without_shifting_server_indexes() {
+        let item: EmbyItemDto = serde_json::from_value(serde_json::json!({
+            "Id": "item-1",
+            "BackdropImageTags": ["", " backdrop-one ", "  ", "backdrop-three"]
+        }))
+        .expect("item parses");
+
+        with_ctx(true, |ctx| {
+            let movie = emby_item_to_movie::<Emby>(ctx, &item).expect("movie maps");
+            assert_eq!(movie.backdrop_refs.len(), 2);
+            let first = Emby::image_ref_parts(&movie.backdrop_refs[0]).expect("emby backdrop parts");
+            assert_eq!((first.image_kind, first.tag, first.image_index), ("Backdrop", Some("backdrop-one"), Some(1)));
+            let second = Emby::image_ref_parts(&movie.backdrop_refs[1]).expect("emby backdrop parts");
+            assert_eq!(
+                (second.image_kind, second.tag, second.image_index),
+                ("Backdrop", Some("backdrop-three"), Some(3))
+            );
+
+            let series_item: EmbyItemDto =
+                serde_json::from_value(serde_json::json!({ "Id": "series-1" })).expect("series parses");
+            let series = emby_item_to_series::<Jellyfin>(ctx, &series_item).expect("series maps");
+            assert_eq!(series.backdrop_refs, Vec::new());
+            let jellyfin_movie = emby_item_to_movie::<Jellyfin>(ctx, &item).expect("jellyfin movie maps");
+            assert_eq!(jellyfin_movie.backdrop_refs.len(), 2);
+            assert!(matches!(jellyfin_movie.backdrop_refs[0], MediaServerImageRef::Jellyfin { .. }));
+        });
     }
 
     fn check_remote_source<F: EmbyFamilyFlavor>() {

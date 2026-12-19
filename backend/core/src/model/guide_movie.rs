@@ -133,3 +133,88 @@ impl GuideMovieEdition {
 
     pub fn tmdb(&self) -> u32 { self.tmdb }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use shared::{
+        model::{
+            PlaylistItemType, StreamProperties, VideoStreamDetailProperties, VideoStreamProperties, VirtualId,
+            XtreamCluster,
+        },
+        utils::Internable,
+    };
+
+    const POSTER_URL: &str = "media-server://image/emby/media_server/server/movie?image_kind=Primary&tag=poster-tag";
+    const BACKDROP_0_URL: &str =
+        "media-server://image/emby/media_server/server/movie?image_kind=Backdrop&tag=backdrop-0&image_index=0";
+    const BACKDROP_1_URL: &str =
+        "media-server://image/emby/media_server/server/movie?image_kind=Backdrop&tag=backdrop-1&image_index=1";
+
+    fn movie_item(backdrops: Option<Vec<Arc<str>>>) -> XtreamPlaylistItem {
+        XtreamPlaylistItem {
+            virtual_id: VirtualId::new(4711),
+            provider_id: 0,
+            name: "Movie".intern(),
+            logo: POSTER_URL.intern(),
+            logo_small: "".intern(),
+            group: "Movies".intern(),
+            title: "Movie".intern(),
+            parent_code: "".intern(),
+            rec: "".intern(),
+            url: "media-server://emby/server/movie".intern(),
+            epg_channel_id: None,
+            xtream_cluster: XtreamCluster::Video,
+            additional_properties: Some(StreamProperties::Video(Box::new(VideoStreamProperties {
+                name: "Movie".intern(),
+                tmdb: Some(12345),
+                stream_icon: POSTER_URL.intern(),
+                details: Some(VideoStreamDetailProperties { backdrop_path: backdrops, ..Default::default() }),
+                ..Default::default()
+            }))),
+            item_type: PlaylistItemType::Video,
+            category_id: 1,
+            input_name: "media_server".intern(),
+            channel_no: 1,
+            source_ordinal: 0,
+            input_stream_id: "media-server:server:movies:movie:movie".intern(),
+            upstream_user_agent: None,
+            input_url: "".intern(),
+        }
+    }
+
+    #[test]
+    fn edition_exposes_stored_backdrops_in_order_with_their_resource_slots() {
+        let item = movie_item(Some(vec![BACKDROP_0_URL.intern(), BACKDROP_1_URL.intern()]));
+
+        let edition = GuideMovieEdition::from_published(&item, false).expect("edition");
+        assert_eq!(edition.tmdb(), 12345);
+        assert_eq!(edition.poster().map(shared::model::XtreamArtwork::locator), Some(POSTER_URL));
+
+        let backdrops: Vec<(&str, VirtualId, String)> = edition
+            .backdrops()
+            .iter()
+            .map(|backdrop| {
+                let (virtual_id, field) = backdrop.resource_slot();
+                (backdrop.locator(), virtual_id, field.into_owned())
+            })
+            .collect();
+        assert_eq!(
+            backdrops,
+            vec![
+                (BACKDROP_0_URL, VirtualId::new(4711), "nfo_backdrop_path_0".to_string()),
+                (BACKDROP_1_URL, VirtualId::new(4711), "nfo_backdrop_path_1".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn edition_without_backdrops_exposes_none() {
+        let item = movie_item(None);
+
+        let edition = GuideMovieEdition::from_published(&item, false).expect("edition");
+
+        assert!(edition.backdrops().is_empty());
+        assert_eq!(edition.poster().map(shared::model::XtreamArtwork::locator), Some(POSTER_URL));
+    }
+}

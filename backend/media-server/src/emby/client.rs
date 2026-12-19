@@ -641,7 +641,13 @@ impl<F: EmbyFamilyFlavor> MediaServerCatalogClient for EmbyFamilyCatalogClient<F
 
         let tag = parts.tag.map(str::trim).filter(|tag| !tag.is_empty());
         let query: &[(&str, &str)] = if let Some(tag) = tag { &[("tag", tag)] } else { &[] };
-        let url = self.url(&["Items", parts.item_id, "Images", parts.image_kind], query)?;
+        // An index selects one backdrop of several; without it the server returns the first.
+        let index = parts.image_index.map(|index| index.to_string());
+        let mut segments = vec!["Items", parts.item_id, "Images", parts.image_kind];
+        if let Some(index) = index.as_deref() {
+            segments.push(index);
+        }
+        let url = self.url(&segments, query)?;
         let response = self.send_authenticated(MediaServerOperation::Playback, Method::GET, &url, None).await?;
         let status = response.status();
         let headers = response.headers().clone();
@@ -872,7 +878,7 @@ mod tests {
                     let status = if ranged { StatusCode::PARTIAL_CONTENT } else { StatusCode::OK };
                     respond_with(status, "data", &headers)
                 }
-                ("GET", ["Items", _, "Images", _]) => {
+                ("GET", ["Items", _, "Images", ..]) => {
                     respond_with(StatusCode::OK, "image-bytes", &[("content-type", "image/jpeg")])
                 }
                 _ => respond(StatusCode::NOT_FOUND, "{}"),
@@ -1369,6 +1375,7 @@ mod tests {
         item_id: &str,
         image_kind: &str,
         tag: Option<&str>,
+        image_index: Option<u32>,
     ) -> MediaServerImageRef {
         F::image_ref(
             &Arc::from(input_name),
@@ -1376,6 +1383,7 @@ mod tests {
             &Arc::from(item_id),
             Arc::from(image_kind),
             tag.map(Arc::from),
+            image_index,
         )
     }
 
@@ -1546,7 +1554,7 @@ mod tests {
         let (base_url, server) = serve(&state).await;
         let client = client::<F>(input_name, &base_url, &token_settings("secret"));
 
-        let tagged = image_ref_for::<F>(input_name, SERVER_ID, ITEM_ID, "Primary", Some("image tag"));
+        let tagged = image_ref_for::<F>(input_name, SERVER_ID, ITEM_ID, "Primary", Some("image tag"), None);
         let response = client.open_image(&tagged).await.expect("image opens");
 
         assert_eq!(response.status, StatusCode::OK);
@@ -1559,9 +1567,16 @@ mod tests {
         );
         assert_eq!(state.log().last().map(String::as_str), Some("GET /Items/movie%201/Images/Primary?tag=image+tag"));
 
-        let untagged = image_ref_for::<F>(input_name, SERVER_ID, ITEM_ID, "Backdrop", None);
+        let untagged = image_ref_for::<F>(input_name, SERVER_ID, ITEM_ID, "Backdrop", None, None);
         client.open_image(&untagged).await.expect("untagged image opens");
         assert_eq!(state.log().last().map(String::as_str), Some("GET /Items/movie%201/Images/Backdrop"));
+
+        let indexed = image_ref_for::<F>(input_name, SERVER_ID, ITEM_ID, "Backdrop", Some("backdrop tag"), Some(2));
+        client.open_image(&indexed).await.expect("indexed image opens");
+        assert_eq!(
+            state.log().last().map(String::as_str),
+            Some("GET /Items/movie%201/Images/Backdrop/2?tag=backdrop+tag")
+        );
         assert_eq!(state.legacy_auth_violations.load(Ordering::SeqCst), 0);
         server.abort();
     }
@@ -1579,7 +1594,7 @@ mod tests {
         let client = client::<Emby>("image-kind", &base_url, &token_settings("secret"));
 
         for kind in ["primary", "Chapter", "Primary/../Users", "", "Primary?x=1"] {
-            let image_ref = image_ref_for::<Emby>("image-kind", SERVER_ID, "movie-1", kind, None);
+            let image_ref = image_ref_for::<Emby>("image-kind", SERVER_ID, "movie-1", kind, None, None);
 
             let error = client.open_image(&image_ref).await.expect_err("kind is not served");
 
@@ -1588,13 +1603,13 @@ mod tests {
         for (input, server_id, item) in
             [("other", SERVER_ID, "movie-1"), ("image-kind", "other-server", "movie-1"), ("image-kind", SERVER_ID, " ")]
         {
-            let image_ref = image_ref_for::<Emby>(input, server_id, item, "Primary", None);
+            let image_ref = image_ref_for::<Emby>(input, server_id, item, "Primary", None, None);
 
             let error = client.open_image(&image_ref).await.expect_err("ref is rejected");
 
             assert_eq!(error.kind, MediaServerErrorKind::MediaServerItemNotFound);
         }
-        let foreign = image_ref_for::<Jellyfin>("image-kind", SERVER_ID, "movie-1", "Primary", None);
+        let foreign = image_ref_for::<Jellyfin>("image-kind", SERVER_ID, "movie-1", "Primary", None, None);
         assert_eq!(
             client.open_image(&foreign).await.expect_err("flavor mismatch").kind,
             MediaServerErrorKind::MediaServerStreamOpenFailed
@@ -1616,7 +1631,7 @@ mod tests {
                 let stream_ref = stream_ref_for::<Jellyfin>(&name, SERVER_ID, "movie-1", None);
                 let stream =
                     media_server_stream_response(&client, &stream_ref, Some("bytes=5-8")).await.expect("proxy");
-                let image_ref = image_ref_for::<Jellyfin>(&name, SERVER_ID, "movie-1", "Primary", None);
+                let image_ref = image_ref_for::<Jellyfin>(&name, SERVER_ID, "movie-1", "Primary", None, None);
                 let image = media_server_image_response(&client, &image_ref).await.expect("image proxy");
                 (stream.headers, stream.status, image.headers)
             } else {
@@ -1624,7 +1639,7 @@ mod tests {
                 let stream_ref = stream_ref_for::<Emby>(&name, SERVER_ID, "movie-1", None);
                 let stream =
                     media_server_stream_response(&client, &stream_ref, Some("bytes=5-8")).await.expect("proxy");
-                let image_ref = image_ref_for::<Emby>(&name, SERVER_ID, "movie-1", "Primary", None);
+                let image_ref = image_ref_for::<Emby>(&name, SERVER_ID, "movie-1", "Primary", None, None);
                 let image = media_server_image_response(&client, &image_ref).await.expect("image proxy");
                 (stream.headers, stream.status, image.headers)
             };

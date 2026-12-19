@@ -256,7 +256,8 @@ fn media_server_series_to_playlist_item(series: &MediaServerSeries, seasons: &[&
                 tmdb_rating: None,
                 series_id: 0,
                 cover: logo,
-                backdrop_path: None,
+                // An empty list declares no backdrops; an unset value would publish the poster as a backdrop.
+                backdrop_path: Some(backdrop_urls(&series.backdrop_refs)),
                 category_id: 0,
                 cast: joined_values(series.descriptive_facts.as_ref().map(|facts| facts.cast.as_slice()))
                     .unwrap_or_else(|| "".intern()),
@@ -349,6 +350,8 @@ fn movie_details(
     let bitrate = technical.and_then(|facts| facts.bitrate).unwrap_or_default();
     let summary = descriptive.and_then(|facts| facts.summary.clone());
     let age = descriptive.and_then(|facts| facts.parental_age.map(|age| Arc::<str>::from(age.to_string())));
+    let backdrops = backdrop_urls(&movie.backdrop_refs);
+    let backdrop_path = (!backdrops.is_empty()).then_some(backdrops);
 
     let details = VideoStreamDetailProperties {
         kinopoisk_url: None,
@@ -368,7 +371,7 @@ fn movie_details(
         rating_count_kinopoisk: 0,
         country: joined_values(descriptive.map(|facts| facts.countries.as_slice())),
         genre: joined_values(descriptive.map(|facts| facts.genres.as_slice())),
-        backdrop_path: None,
+        backdrop_path,
         duration_secs,
         duration: technical.and_then(|facts| facts.duration_secs.map(duration_secs_to_xtream_duration)),
         video,
@@ -388,16 +391,21 @@ fn series_details(series: &MediaServerSeries, seasons: &[&MediaServerSeason]) ->
 
     let season_details = seasons
         .iter()
-        .map(|season| SeriesStreamDetailSeasonProperties {
-            name: season.title.clone(),
-            season_number: season.season.unwrap_or_default(),
-            episode_count: season.episode_count.unwrap_or_default(),
-            overview: season.descriptive_facts.as_ref().and_then(|facts| facts.summary.clone()),
-            air_date: season.release_date.clone().or_else(|| release_date_from_year(season.year)),
-            cover: None,
-            cover_tmdb: None,
-            cover_big: None,
-            duration: None,
+        .map(|season| {
+            // The season item carries its own primary image; a missing one stays unset.
+            let cover =
+                season.image_ref.as_ref().map(|image| Arc::<str>::from(media_server_image_ref_to_internal_url(image)));
+            SeriesStreamDetailSeasonProperties {
+                name: season.title.clone(),
+                season_number: season.season.unwrap_or_default(),
+                episode_count: season.episode_count.unwrap_or_default(),
+                overview: season.descriptive_facts.as_ref().and_then(|facts| facts.summary.clone()),
+                air_date: season.release_date.clone().or_else(|| release_date_from_year(season.year)),
+                cover_big: cover.clone(),
+                cover,
+                cover_tmdb: None,
+                duration: None,
+            }
         })
         .collect::<Vec<_>>();
 
@@ -585,31 +593,42 @@ pub fn media_server_stream_ref_to_internal_url(stream_ref: &MediaServerStreamRef
     }
 }
 
+fn backdrop_urls(refs: &[MediaServerImageRef]) -> Vec<Arc<str>> {
+    refs.iter().map(|image| Arc::<str>::from(media_server_image_ref_to_internal_url(image))).collect()
+}
+
+fn image_index_suffix(image_index: Option<u32>) -> String {
+    image_index.map(|index| format!("&image_index={index}")).unwrap_or_default()
+}
+
 pub fn media_server_image_ref_to_internal_url(image_ref: &MediaServerImageRef) -> String {
     match image_ref {
-        MediaServerImageRef::Emby { input_name, server_id, item_id, image_kind, tag } => format!(
-            "media-server://image/emby/{}/{}/{}?image_kind={}{}",
+        MediaServerImageRef::Emby { input_name, server_id, item_id, image_kind, tag, image_index } => format!(
+            "media-server://image/emby/{}/{}/{}?image_kind={}{}{}",
             encode_url_path_segment(input_name),
             encode_url_path_segment(server_id),
             encode_url_path_segment(item_id),
             encode_url_path_segment(image_kind),
-            tag.as_ref().map(|tag| format!("&tag={}", encode_url_path_segment(tag))).unwrap_or_default()
+            tag.as_ref().map(|tag| format!("&tag={}", encode_url_path_segment(tag))).unwrap_or_default(),
+            image_index_suffix(*image_index)
         ),
-        MediaServerImageRef::Jellyfin { input_name, server_id, item_id, image_kind, tag } => format!(
-            "media-server://image/jellyfin/{}/{}/{}?image_kind={}{}",
+        MediaServerImageRef::Jellyfin { input_name, server_id, item_id, image_kind, tag, image_index } => format!(
+            "media-server://image/jellyfin/{}/{}/{}?image_kind={}{}{}",
             encode_url_path_segment(input_name),
             encode_url_path_segment(server_id),
             encode_url_path_segment(item_id),
             encode_url_path_segment(image_kind),
-            tag.as_ref().map(|tag| format!("&tag={}", encode_url_path_segment(tag))).unwrap_or_default()
+            tag.as_ref().map(|tag| format!("&tag={}", encode_url_path_segment(tag))).unwrap_or_default(),
+            image_index_suffix(*image_index)
         ),
-        MediaServerImageRef::Silo { input_name, server_id, item_id, image_kind, tag } => format!(
-            "media-server://image/silo/{}/{}/{}?image_kind={}{}",
+        MediaServerImageRef::Silo { input_name, server_id, item_id, image_kind, tag, image_index } => format!(
+            "media-server://image/silo/{}/{}/{}?image_kind={}{}{}",
             encode_url_path_segment(input_name),
             encode_url_path_segment(server_id),
             encode_url_path_segment(item_id),
             encode_url_path_segment(image_kind),
-            tag.as_ref().map(|tag| format!("&tag={}", encode_url_path_segment(tag))).unwrap_or_default()
+            tag.as_ref().map(|tag| format!("&tag={}", encode_url_path_segment(tag))).unwrap_or_default(),
+            image_index_suffix(*image_index)
         ),
         MediaServerImageRef::Plex { input_name, server_id, rating_key, image_path } => format!(
             "media-server://image/plex/{}/{}/{}?image_path={}",
@@ -654,6 +673,7 @@ mod tests {
                 media_source_id: Some("media/source".into()),
             }),
             image_ref: None,
+            backdrop_refs: Vec::new(),
         }
     }
 
@@ -706,6 +726,7 @@ mod tests {
             child_count: Some(1),
             episode_count: Some(2),
             image_ref: None,
+            backdrop_refs: Vec::new(),
         }
     }
 
@@ -832,7 +853,7 @@ mod tests {
         };
         assert_eq!(series.tmdb, Some(222));
         assert_eq!(series.cover.as_ref(), "");
-        assert!(series.backdrop_path.is_none());
+        assert_eq!(series.backdrop_path, Some(Vec::new()));
         assert_eq!(series.plot.as_deref(), Some("show summary"));
         assert_eq!(series.genre.as_deref(), Some("Drama, Mystery"));
         assert_eq!(series.cast.as_ref(), "Actor One, Actor Two");
@@ -847,6 +868,160 @@ mod tests {
         assert_eq!(seasons[0].episode_count, 2);
         assert!(seasons[0].cover.is_none());
         assert!(details.episodes.is_none());
+    }
+
+    #[test]
+    fn media_server_series_without_backdrops_declares_an_empty_backdrop_path() {
+        let mut show = series();
+        show.image_ref = Some(MediaServerImageRef::Emby {
+            input_name: "media_server".into(),
+            server_id: "server".into(),
+            item_id: "series".into(),
+            image_kind: "Primary".into(),
+            tag: Some("poster-tag".into()),
+            image_index: None,
+        });
+
+        let groups = media_server_catalog_snapshot_to_playlist(&MediaServerCatalogSnapshot {
+            series: vec![show],
+            ..MediaServerCatalogSnapshot::default()
+        });
+
+        let Some(StreamProperties::Series(series)) = &groups[0].channels[0].header.additional_properties else {
+            panic!("expected series properties");
+        };
+        assert_eq!(series.backdrop_path, Some(Vec::new()));
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn maps_movie_backdrops_series_backdrops_and_season_covers_as_internal_urls() {
+        let mut movie = movie();
+        movie.server_id = "server".into();
+        movie.library_id = "movies".into();
+        movie.item_id = "movie".into();
+        movie.image_ref = Some(MediaServerImageRef::Emby {
+            input_name: "media_server".into(),
+            server_id: "server".into(),
+            item_id: "movie".into(),
+            image_kind: "Primary".into(),
+            tag: Some("poster-tag".into()),
+            image_index: None,
+        });
+        movie.backdrop_refs = vec![
+            MediaServerImageRef::Emby {
+                input_name: "media_server".into(),
+                server_id: "server".into(),
+                item_id: "movie".into(),
+                image_kind: "Backdrop".into(),
+                tag: Some("backdrop-0".into()),
+                image_index: Some(0),
+            },
+            MediaServerImageRef::Emby {
+                input_name: "media_server".into(),
+                server_id: "server".into(),
+                item_id: "movie".into(),
+                image_kind: "Backdrop".into(),
+                tag: Some("backdrop-1".into()),
+                image_index: Some(1),
+            },
+        ];
+
+        let mut show = series();
+        show.image_ref = Some(MediaServerImageRef::Jellyfin {
+            input_name: "media_server".into(),
+            server_id: "server".into(),
+            item_id: "series".into(),
+            image_kind: "Primary".into(),
+            tag: Some("poster-tag".into()),
+            image_index: None,
+        });
+        show.backdrop_refs = vec![
+            MediaServerImageRef::Jellyfin {
+                input_name: "media_server".into(),
+                server_id: "server".into(),
+                item_id: "series".into(),
+                image_kind: "Backdrop".into(),
+                tag: Some("series-backdrop-0".into()),
+                image_index: Some(0),
+            },
+            MediaServerImageRef::Jellyfin {
+                input_name: "media_server".into(),
+                server_id: "server".into(),
+                item_id: "series".into(),
+                image_kind: "Backdrop".into(),
+                tag: Some("series-backdrop-1".into()),
+                image_index: Some(1),
+            },
+        ];
+
+        let mut season_one = season();
+        season_one.image_ref = Some(MediaServerImageRef::Jellyfin {
+            input_name: "media_server".into(),
+            server_id: "server".into(),
+            item_id: "season".into(),
+            image_kind: "Primary".into(),
+            tag: Some("season-tag".into()),
+            image_index: None,
+        });
+        let mut season_two = season();
+        season_two.item_id = "season-2".into();
+        season_two.title = "Season 2".into();
+        season_two.season = Some(2);
+
+        let groups = media_server_catalog_snapshot_to_playlist(&MediaServerCatalogSnapshot {
+            movies: vec![movie],
+            series: vec![show],
+            seasons: vec![season_two, season_one],
+            ..MediaServerCatalogSnapshot::default()
+        });
+
+        let Some(StreamProperties::Video(video)) = &groups[0].channels[0].header.additional_properties else {
+            panic!("expected video properties");
+        };
+        let details = video.details.as_ref().expect("movie details");
+        assert_eq!(
+            details.cover_big.as_deref(),
+            Some("media-server://image/emby/media_server/server/movie?image_kind=Primary&tag=poster-tag")
+        );
+        assert_eq!(
+            details.backdrop_path,
+            Some(vec![
+                Arc::<str>::from(
+                    "media-server://image/emby/media_server/server/movie?image_kind=Backdrop&tag=backdrop-0&image_index=0"
+                ),
+                Arc::<str>::from(
+                    "media-server://image/emby/media_server/server/movie?image_kind=Backdrop&tag=backdrop-1&image_index=1"
+                ),
+            ])
+        );
+
+        let Some(StreamProperties::Series(series)) = &groups[1].channels[0].header.additional_properties else {
+            panic!("expected series properties");
+        };
+        assert_eq!(
+            series.cover.as_ref(),
+            "media-server://image/jellyfin/media_server/server/series?image_kind=Primary&tag=poster-tag"
+        );
+        assert_eq!(
+            series.backdrop_path,
+            Some(vec![
+                Arc::<str>::from(
+                    "media-server://image/jellyfin/media_server/server/series?image_kind=Backdrop&tag=series-backdrop-0&image_index=0"
+                ),
+                Arc::<str>::from(
+                    "media-server://image/jellyfin/media_server/server/series?image_kind=Backdrop&tag=series-backdrop-1&image_index=1"
+                ),
+            ])
+        );
+        let seasons = series.details.as_ref().expect("series details").seasons.as_ref().expect("seasons");
+        assert_eq!(
+            seasons[0].cover.as_deref(),
+            Some("media-server://image/jellyfin/media_server/server/season?image_kind=Primary&tag=season-tag")
+        );
+        assert_eq!(seasons[0].cover_big, seasons[0].cover);
+        assert_eq!(seasons[1].cover, None);
+        assert_eq!(seasons[1].cover_big, None);
     }
 
     #[test]
@@ -995,6 +1170,7 @@ mod tests {
             item_id: "episode".into(),
             image_kind: "Primary".into(),
             tag: Some("tag-redacted".into()),
+            image_index: None,
         });
         let mut series = series();
         series.image_ref = Some(MediaServerImageRef::Jellyfin {
@@ -1003,6 +1179,7 @@ mod tests {
             item_id: "series".into(),
             image_kind: "Primary".into(),
             tag: Some("tag-redacted".into()),
+            image_index: None,
         });
 
         let groups = media_server_catalog_snapshot_to_playlist(&MediaServerCatalogSnapshot {
@@ -1046,7 +1223,7 @@ mod tests {
             series.cover.as_ref(),
             "media-server://image/jellyfin/media_server/server/series?image_kind=Primary&tag=tag-redacted"
         );
-        assert!(series.backdrop_path.is_none());
+        assert_eq!(series.backdrop_path, Some(Vec::new()));
 
         let Some(StreamProperties::Episode(episode)) = &groups[1].channels[1].header.additional_properties else {
             panic!("expected episode properties");

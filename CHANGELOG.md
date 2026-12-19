@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- **Emby and Jellyfin movie and series backdrops and season covers in Xtream output.** Movies now publish their
+  server backdrops in `info.backdrop_path` in server order through the resource proxy, and a matched catalogue
+  airing in `xmltv.php` lists the same images as `<image type="backdrop">`; a movie without backdrops publishes
+  an empty list and no backdrop element. Series publish the show backdrops in both `get_series` and
+  `get_series_info` (an empty list when the show has none, never the poster), and each season carries its own
+  primary image as `cover` and `cover_big`, left unset when the season has none. Episode artwork is unchanged.
+  All image URLs stay on the Tuliprox resource proxy, so no media server credentials reach clients.
+
 - **Music Web player now-playing sharing, browser Forward, and playlist edit fixes.** The Web player now reports
   under its own fixed client name (`tuliprox-web`), separate from REST clients by report origin, even a REST
   client that uses the same name, so neither replaces the other's now-playing row. The music documentation now states that Web playback appears in
