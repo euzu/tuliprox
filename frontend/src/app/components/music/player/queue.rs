@@ -1053,6 +1053,15 @@ impl MusicQueue {
     #[must_use]
     pub fn has_pending_edits(&self) -> bool { !self.pending_edits.is_empty() }
 
+    /// Drops queued source edits without touching plain track edits.
+    /// Entering live mode retires them: a source play or append the
+    /// user queued before the station started must not land in the
+    /// queue after the radio session ends.
+    pub fn retire_source_edits(&mut self) {
+        self.pending_edits
+            .retain(|edit| !matches!(edit, PendingEdit::PlaySource { .. } | PendingEdit::AppendSource { .. }));
+    }
+
     /// Records the server entry ids an acknowledged edit
     /// created, by their mount-local keys. Only the matching
     /// creation remaps an optimistic row key: the row takes

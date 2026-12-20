@@ -138,7 +138,7 @@ reverse_proxy:
     provider_affinity_ttl_secs: 120
     hls_wrap_media_playlist: true
     shared_burst_buffer_mb: 12
-    shared_burst_secs: 3
+    shared_burst_secs: 10
     cleanup_queue_capacity: 4096
     recent_eviction_reentry_ttl_ms: 3000
     metrics_enabled: false
@@ -163,7 +163,7 @@ reverse_proxy:
 | `provider_affinity_ttl_secs` | Int | `120` | How long a reconnect-capable playback (HLS, DASH, Catchup, VOD) keeps returning to its last provider account after the reconnect window has ended. It holds no connection slot and never causes a grace over-allocation. `0` ends the preference together with the reconnect window; the maximum is `86400`. See [Session TTLs for HLS & Catchup](#session-ttls-for-hls-m3u8--catchup). |
 | `hls_wrap_media_playlist` | Bool | `true` | With the shared HLS cache off, a proxied live HLS entry request whose provider returns a media playlist is answered with a single-variant master playlist. The player then refreshes a sealed token URL instead of the entry URL, so the playback keeps its owner, lease and provider account when the client IP changes. Disable it for players that mishandle a master playlist. See [Playlist refreshes and client IP changes](#playlist-refreshes-and-client-ip-changes). |
 | `shared_burst_buffer_mb` | Int | `12` | Minimum size (in MB) of the burst ring buffer and lag reserve for slow subscribers on shared live streams. A larger channel buffer can raise the ring size, and a single chunk larger than the ring is kept whole. See notes on section [Shared Live Streams](#shared-live-streams) for details. |
-| `shared_burst_secs` | Int | `3` | Minimum seconds a new subscriber of a shared live stream starts behind live, aligned to the newest keyframe arriving at least this many seconds ago. Also the start point of a shared live MPEG-TS stream and of a failover group stream with `playback.failover.enabled: true`, item type `Live` and an MPEG-TS payload (first member and after a switch): the provider's start-up burst is held back and playback starts at the newest keyframe that is at least this many seconds of media behind the newest media, when the held media contains one. A direct live stream (not shared, and not a group stream with runtime failover) starts at once and keeps the provider burst; this includes a group member that is opened without runtime failover. The value is a target, not a maximum: keyframe alignment adds up to one keyframe interval, and the fallbacks (no keyframe detected, hold limit reached) can start farther behind. `0` sends the whole burst buffer and turns the start trim off. See [Shared Live Streams](#shared-live-streams). |
+| `shared_burst_secs` | Int | `10` | Minimum seconds a new subscriber of a shared live stream starts behind live, aligned to the newest keyframe arriving at least this many seconds ago. Also the start point of a shared live MPEG-TS stream and of a failover group stream with `playback.failover.enabled: true`, item type `Live` and an MPEG-TS payload (first member and after a switch): the provider's start-up burst is held back and playback starts at the newest keyframe that is at least this many seconds of media behind the newest media, when the held media contains one. A direct live stream (not shared, and not a group stream with runtime failover) starts at once and keeps the provider burst; this includes a group member that is opened without runtime failover. The value is a target, not a maximum: keyframe alignment adds up to one keyframe interval, and the fallbacks (no keyframe detected, hold limit reached) can start farther behind. `0` sends the whole burst buffer and turns the start trim off. See [Shared Live Streams](#shared-live-streams). |
 | `cleanup_queue_capacity` | Int | `4096` | Maximum number of concurrent cleanup permits available to active response bodies and shared subscribers. Must be at least `1`. If all permits remain held, new stream admission waits for a bounded interval and then returns `503 Service Unavailable` instead of growing memory without limit. |
 | `recent_eviction_reentry_ttl_ms` | Int | `3000` | Time window after an eviction during which a retry of the evicted playback must not evict its replacement. The guard is scoped to the user, client address and channel, so unrelated clients are not blocked. Suppressed retries end quietly (no `user_connections_exhausted` video and no `ConnectionDenied` event), since they are not a real connection-limit refusal. Raise this for players with slow automatic retries; `0` disables the guard. The cumulative suppression count is exposed as `reentry_suppressed_total` in the server status (`GET /api/v1/status`). |
 
@@ -737,10 +737,10 @@ Tuliprox keeps an in-memory ring buffer of the recent stream (`shared_burst_buff
 This ring buffer is the lag reserve for slow subscribers. The value is a minimum: a larger channel buffer raises the
 ring size (12 KiB per channel buffer slot), and a single chunk larger than the ring is kept whole.
 
-When a new viewer connects, Tuliprox determines the start point using `shared_burst_secs` (default `3`).
+When a new viewer connects, Tuliprox determines the start point using `shared_burst_secs` (default `10`).
 The viewer starts at the newest keyframe (PAT/PMT followed by a video keyframe) that arrived at least this many seconds ago.
 The decoder can synchronize immediately while retaining a small prebuffer.
-Typical join delay is 3-5 seconds behind live instead of buffer size divided by bitrate (for example, 21 seconds at 12 MB HD).
+Typical join delay is about 10-12 seconds behind live instead of buffer size divided by bitrate (for example, 21 seconds at 12 MB HD).
 
 If no keyframe is that old, Tuliprox starts at the oldest buffered keyframe, so the viewer can start less than
 `shared_burst_secs` behind live.
@@ -748,6 +748,10 @@ If no keyframes are detected (such as non-TS or scrambled streams), the start po
 The same fallback applies when the newest suitable keyframe is more than 10 seconds older than the requested start,
 so a stream whose keyframes stop being detected does not fall back to a long delay.
 Setting `shared_burst_secs: 0` sends the whole burst buffer from its oldest byte.
+
+Raise `shared_burst_secs` when the stream keeps buffering (bursty delivery, VPN); lower it for a shorter delay on a
+steady connection. At high bitrates the 12 MB ring may hold less than 10 s, then the viewer starts at the oldest
+buffered keyframe (raise `shared_burst_buffer_mb` if needed).
 
 #### Start-up burst of the provider
 

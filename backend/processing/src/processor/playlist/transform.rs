@@ -63,16 +63,76 @@ pub struct RenameOutcome {
     pub changed_fields: usize,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct PipelineOutcome {
     pub filter: Option<FilterOutcome>,
     pub rename: Option<RenameOutcome>,
     pub mapping: Option<MappingStageOutcome>,
     pub plugins: PluginRunReport,
+    /// True when the input carried items and hidden overrides hid
+    /// every one of them (managed insertions included), so an empty
+    /// result is intentional and may replace the published playlist.
+    pub hidden_all: bool,
+    /// Items hidden overrides removed from this input, managed
+    /// insertions included.
+    pub hidden_removed: usize,
+    /// Hidden items that would otherwise have passed the bouquet
+    /// prefilter and the processing filter. Only these can prove a
+    /// hide caused an empty result, so only they authorize empty
+    /// publication.
+    pub hidden_eligible_removed: usize,
+    /// Clones of the eligible hidden items of this input, kept so
+    /// the target can tell which filtered outputs a hide emptied.
+    pub hidden_eligible_items: Vec<PlaylistItem>,
+    /// The eligible hidden items in their groups, kept so the
+    /// target can replay the post-pipeline stages on them and read
+    /// the same final values the output filters see for survivors.
+    pub hidden_eligible_groups: Vec<PlaylistGroup>,
+    /// Clusters that lost at least one eligible item to a hidden
+    /// override.
+    pub hidden_empty_clusters: ClusterFlags,
+}
+
+impl Default for PipelineOutcome {
+    fn default() -> Self {
+        Self {
+            filter: None,
+            rename: None,
+            mapping: None,
+            plugins: PluginRunReport::default(),
+            hidden_all: false,
+            hidden_removed: 0,
+            hidden_eligible_removed: 0,
+            hidden_eligible_items: Vec::new(),
+            hidden_eligible_groups: Vec::new(),
+            hidden_empty_clusters: ClusterFlags::empty(),
+        }
+    }
+}
+
+fn cluster_flag(cluster: XtreamCluster) -> ClusterFlags {
+    match cluster {
+        XtreamCluster::Live => ClusterFlags::Live,
+        XtreamCluster::Video => ClusterFlags::Vod,
+        XtreamCluster::Series => ClusterFlags::Series,
+    }
 }
 
 impl PipelineOutcome {
+    /// The merge identity for `hidden_all`: merging every input
+    /// into a fresh aggregate keeps an all-hidden target true
+    /// only when the aggregate starts true, because `merge`
+    /// ANDs the flag per input.
+    pub(crate) fn hidden_aggregate() -> Self { Self { hidden_all: true, ..Self::default() } }
+
     pub(crate) fn merge(&mut self, other: Self) {
+        self.hidden_all = self.hidden_all && other.hidden_all;
+        self.hidden_removed += other.hidden_removed;
+        self.hidden_eligible_removed += other.hidden_eligible_removed;
+        // Eligible items and groups do not merge: the target takes
+        // the per-input groups out before merging and accumulates
+        // the post-stage values itself.
+        self.hidden_empty_clusters.insert(other.hidden_empty_clusters);
         self.plugins.merge(other.plugins);
         if let Some(value) = other.filter {
             let outcome = self.filter.get_or_insert_with(FilterOutcome::default);
@@ -94,6 +154,7 @@ impl PipelineOutcome {
             outcome.changed_fields.extend(value.changed_fields);
             outcome.diagnostics += value.diagnostics;
             outcome.reported_diagnostics += value.reported_diagnostics;
+            outcome.virtual_origins.extend(value.virtual_origins);
         }
     }
 
@@ -152,6 +213,10 @@ pub struct MappingStageOutcome {
     pub changed_fields: HashSet<String>,
     pub diagnostics: usize,
     pub reported_diagnostics: usize,
+    /// `(source, emitted)` uuids of every virtual item (favourite
+    /// rows) in emission order, so a hide of the source also hides
+    /// the rows it emitted, also through chained emissions.
+    pub(crate) virtual_origins: Vec<(UUIDType, UUIDType)>,
 }
 
 impl MappingStageOutcome {
@@ -289,8 +354,14 @@ fn map_items_with_mappings_at_stage(
     for mapping in valid_mappings {
         let mut next_items = Vec::with_capacity(mapped_items.len());
         for channel in mapped_items {
+            let source = resolve_item_uuid(&channel);
             let outcome = map_channel(channel, mapping);
             stage_outcome.record(&mapping.id, &outcome);
+            if let Some(source) = source {
+                stage_outcome.virtual_origins.extend(
+                    outcome.virtual_items.iter().filter_map(resolve_item_uuid).map(|emitted| (source, emitted)),
+                );
+            }
             if let Some(channel) = outcome.channel {
                 next_items.push(channel);
             }
@@ -742,7 +813,123 @@ pub(crate) async fn execute_pipe<'a, P: PluginHost>(
     .await
 }
 
+fn is_hidden_item(item: &PlaylistItem, hidden_uuids: &std::collections::HashSet<UUIDType>) -> bool {
+    !hidden_uuids.is_empty() && resolve_item_uuid(item).is_some_and(|uuid| hidden_uuids.contains(&uuid))
+}
+
+/// Splits the hidden survivors out of the pipeline groups. Hidden
+/// items ride the one real pipeline run (in their original batch
+/// and at their managed insertion points, with hooks firing once),
+/// and this partition is the evidence that they would have been
+/// published without the hide. Item uuids are minted at ingest and
+/// never regenerated by a stage, so membership stays stable
+/// through rename and mapping.
+fn with_hidden_descendants(
+    mut hidden_uuids: std::collections::HashSet<UUIDType>,
+    mapping: Option<&MappingStageOutcome>,
+) -> std::collections::HashSet<UUIDType> {
+    if hidden_uuids.is_empty() {
+        return hidden_uuids;
+    }
+    // Emission order lists a parent before the rows its own rows
+    // emit, so one pass follows chains.
+    for (source, emitted) in mapping.map_or(&[][..], |outcome| outcome.virtual_origins.as_slice()) {
+        if hidden_uuids.contains(source) {
+            hidden_uuids.insert(*emitted);
+        }
+    }
+    hidden_uuids
+}
+
+fn partition_hidden_eligible(
+    groups: &mut Vec<PlaylistGroup>,
+    hidden_uuids: &std::collections::HashSet<UUIDType>,
+) -> (Vec<PlaylistItem>, Vec<PlaylistGroup>, ClusterFlags) {
+    let mut eligible: Vec<PlaylistItem> = Vec::new();
+    let mut eligible_groups: Vec<PlaylistGroup> = Vec::new();
+    let mut clusters = ClusterFlags::empty();
+    if hidden_uuids.is_empty() {
+        return (eligible, eligible_groups, clusters);
+    }
+    for group in groups.iter_mut() {
+        let channels = std::mem::take(&mut group.channels);
+        let mut visible: Vec<PlaylistItem> = Vec::with_capacity(channels.len());
+        let mut hidden_channels: Vec<PlaylistItem> = Vec::new();
+        for item in channels {
+            if is_hidden_item(&item, hidden_uuids) {
+                clusters.insert(cluster_flag(item.header.xtream_cluster));
+                eligible.push(item.clone());
+                hidden_channels.push(item);
+            } else {
+                visible.push(item);
+            }
+        }
+        group.channels = visible;
+        if !hidden_channels.is_empty() {
+            eligible_groups.push(PlaylistGroup {
+                id: group.id,
+                title: group.title.clone(),
+                xtream_cluster: group.xtream_cluster,
+                channels: hidden_channels,
+            });
+        }
+    }
+    groups.retain(|group| !group.channels.is_empty());
+    (eligible, eligible_groups, clusters)
+}
+
+/// Applies the input override set to the source items and to the
+/// target-managed before/after vectors (they enter the buffer after
+/// the source pass). Returns applied and ambiguous counts, the
+/// hidden uuids of both vectors, and the number of hidden items
+/// over both vectors (duplicate uuids count per item). Hidden
+/// items stay in their vectors: they ride the pipeline and are
+/// partitioned out of its groups afterwards.
+fn apply_input_overrides(
+    items: &mut [PlaylistItem],
+    managed: &mut ManagedStageItems,
+    overrides: Option<&TargetOverrideSet>,
+    input_name: &str,
+) -> (usize, usize, std::collections::HashSet<UUIDType>, usize) {
+    let Some(set) = overrides.filter(|set| set.has_overrides_for(input_name)) else {
+        return (0, 0, std::collections::HashSet::new(), 0);
+    };
+    let outcome = apply_overrides(items, set);
+    set.target_locked.lock().extend(outcome.target_locked);
+    set.record_ambiguous_keys(outcome.ambiguous.len());
+    let mut hidden = outcome.hidden_uuids;
+    let (managed_applied, managed_ambiguous) = apply_managed_overrides(managed, set, &mut hidden);
+    // Count hidden items, not unique uuids: duplicate playlist
+    // lines sharing one uuid are hidden per item.
+    let is_hidden = |item: &PlaylistItem| resolve_item_uuid(item).is_some_and(|uuid| hidden.contains(&uuid));
+    let hidden_items = items.iter().filter(|item| is_hidden(item)).count()
+        + managed.before.iter().chain(&managed.after).filter(|item| is_hidden(item)).count();
+    (outcome.applied + managed_applied, outcome.ambiguous.len() + managed_ambiguous, hidden, hidden_items)
+}
+
+/// Applies the override set to the target-managed before/after
+/// vectors and collects their hidden uuids. Returns the applied
+/// and ambiguous counts for the caller's totals.
+fn apply_managed_overrides(
+    managed: &mut ManagedStageItems,
+    set: &TargetOverrideSet,
+    hidden: &mut std::collections::HashSet<UUIDType>,
+) -> (usize, usize) {
+    let mut applied = 0usize;
+    let mut ambiguous = 0usize;
+    for managed_items in [&mut managed.before, &mut managed.after] {
+        let outcome = apply_overrides(managed_items, set);
+        set.target_locked.lock().extend(outcome.target_locked);
+        set.record_ambiguous_keys(outcome.ambiguous.len());
+        applied += outcome.applied;
+        ambiguous += outcome.ambiguous.len();
+        hidden.extend(outcome.hidden_uuids);
+    }
+    (applied, ambiguous)
+}
+
 #[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_lines)]
 pub(crate) async fn execute_pipe_with_insertions<'a, P: PluginHost>(
     target: &ConfigTarget,
     pipe: &ProcessingPipe,
@@ -785,17 +972,30 @@ pub(crate) async fn execute_pipe_with_insertions<'a, P: PluginHost>(
     let mut items: Vec<PlaylistItem> = source.into_items().collect();
     let total_items = items.len();
 
-    let (applied_count, ambiguous_count) =
-        if let Some(set) = overrides.filter(|set| set.has_overrides_for(fpl.input.name.as_ref())) {
-            let outcome = apply_overrides(&mut items, set);
-            set.target_locked.lock().extend(outcome.target_locked);
-            set.record_ambiguous_keys(outcome.ambiguous.len());
-            (outcome.applied, outcome.ambiguous.len())
-        } else {
-            (0, 0)
-        };
+    let managed_total = managed.before.len() + managed.after.len();
+    let (applied_count, ambiguous_count, hidden_uuids, hidden_carried_items) =
+        apply_input_overrides(&mut items, &mut managed, overrides, fpl.input.name.as_ref());
+    let hidden_count = hidden_carried_items;
+    // Hidden managed items ride their insertion points below; only
+    // a visible managed item keeps the input from counting as
+    // hidden-all once the partition removes the hidden survivors.
+    let managed_empty_after_hidden =
+        managed.before.iter().chain(managed.after.iter()).all(|item| is_hidden_item(item, &hidden_uuids));
+    // Managed insertions already passed the bouquet gate in
+    // reconcile_target_managed, before overrides moved any group.
+    // Visible managed items publish in their overridden group, so
+    // hidden ones ride the same pipeline and are partitioned out
+    // below instead of being gated a second time here.
 
     items.retain_mut(|item| {
+        // Hidden items ride the pipeline like visible ones and are
+        // partitioned out of the groups afterwards, so eligibility
+        // sees the original batch. They still pass the bouquet
+        // gate, but they never claim a dedup slot: a visible
+        // duplicate later in the batch keeps its place.
+        if is_hidden_item(item, &hidden_uuids) {
+            return bouquet_filter.is_none_or(|filter| filter.allows(item.header.xtream_cluster, &item.header.group));
+        }
         if bouquet_filter.is_some_and(|filter| !filter.allows(item.header.xtream_cluster, &item.header.group)) {
             rejected += 1;
             return false;
@@ -819,6 +1019,12 @@ pub(crate) async fn execute_pipe_with_insertions<'a, P: PluginHost>(
         debug!(
             "Target '{}' input '{}': applied {} override(s), {} ambiguous item(s)",
             target.name, fpl.input.name, applied_count, ambiguous_count
+        );
+    }
+    if hidden_count > 0 {
+        debug!(
+            "Target '{}' input '{}': {} hidden item(s) ride the pipeline",
+            target.name, fpl.input.name, hidden_count
         );
     }
     if rejected > 0 {
@@ -849,7 +1055,23 @@ pub(crate) async fn execute_pipe_with_insertions<'a, P: PluginHost>(
         buffer.managed = managed;
         run_stages(buffer, target, pipe, plugins, &HookCtx::new(&target.name).with_input(&fpl.input.name), true).await
     };
-    let (groups, outcome) = result.map_err(|abort| TuliproxError::Plugin(abort.to_string()))?;
+    let (mut groups, mut outcome) = result.map_err(|abort| TuliproxError::Plugin(abort.to_string()))?;
+    // Rows a hidden item emitted while mapping (favourites) carry
+    // their own uuid; they leave with their source.
+    let hidden_uuids = with_hidden_descendants(hidden_uuids, outcome.mapping.as_ref());
+    if let Some(mapping) = outcome.mapping.as_mut() {
+        mapping.virtual_origins = Vec::new();
+    }
+    let (hidden_eligible_items, hidden_eligible_groups, eligible_hidden_clusters) =
+        partition_hidden_eligible(&mut groups, &hidden_uuids);
+    let hidden_eligible_removed = hidden_eligible_items.len();
+    let carried_items = total_items + managed_total;
+    outcome.hidden_all = carried_items > 0 && hidden_carried_items == carried_items && managed_empty_after_hidden;
+    outcome.hidden_removed = hidden_count;
+    outcome.hidden_eligible_removed = hidden_eligible_removed;
+    outcome.hidden_eligible_items = hidden_eligible_items;
+    outcome.hidden_eligible_groups = hidden_eligible_groups;
+    outcome.hidden_empty_clusters = eligible_hidden_clusters;
     let new_fpl = FetchedPlaylist {
         input: fpl.input,
         source: MemoryPlaylistSource::new(groups).into_source(),
@@ -887,4 +1109,21 @@ pub(crate) fn flatten_groups(playlistgroups: Vec<PlaylistGroup>) -> Vec<Playlist
         }
     }
     sort_order
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hidden_aggregate_stays_true_only_when_every_input_is_all_hidden() {
+        let all_hidden = |hidden_all: bool| PipelineOutcome { hidden_all, ..PipelineOutcome::default() };
+        let mut aggregate = PipelineOutcome::hidden_aggregate();
+        aggregate.merge(all_hidden(true));
+        assert!(aggregate.hidden_all, "one all-hidden input keeps the aggregate true");
+        aggregate.merge(all_hidden(true));
+        assert!(aggregate.hidden_all, "a second all-hidden input keeps the aggregate true");
+        aggregate.merge(all_hidden(false));
+        assert!(!aggregate.hidden_all, "one input with visible items clears the aggregate");
+    }
 }

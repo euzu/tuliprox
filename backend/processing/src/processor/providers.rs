@@ -6,7 +6,10 @@
 //! sits below both. The trait is what lets them keep that dependency direction and still
 //! answer the dispatcher in one shape.
 use super::{
-    library::{download_library_playlist, download_music_library_playlist},
+    library::{
+        download_library_playlist, download_music_library_playlist, download_radio_playlist,
+        download_tv_channel_playlist,
+    },
     stalker::download_stalker_playlist,
     stalker_refresh::StalkerRefreshMode,
 };
@@ -82,6 +85,32 @@ impl PlaylistProvider for MusicLibraryProvider {
 
     async fn fetch(&self, request: &PlaylistFetchRequest<'_>) -> PlaylistFetch {
         let (groups, errors) = download_music_library_playlist(request.client, request.app_config, request.input).await;
+        PlaylistFetch::groups(groups).with_errors(errors)
+    }
+}
+
+/// Radio station live items synthesized from the input configuration.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct MusicRadioProvider;
+
+impl PlaylistProvider for MusicRadioProvider {
+    fn name(&self) -> &'static str { "music_radio" }
+
+    async fn fetch(&self, request: &PlaylistFetchRequest<'_>) -> PlaylistFetch {
+        let (groups, errors) = download_radio_playlist(request.input).await;
+        PlaylistFetch::groups(groups).with_errors(errors)
+    }
+}
+
+/// TV channel live items synthesized from the input configuration.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct TvChannelProvider;
+
+impl PlaylistProvider for TvChannelProvider {
+    fn name(&self) -> &'static str { "tv_channel" }
+
+    async fn fetch(&self, request: &PlaylistFetchRequest<'_>) -> PlaylistFetch {
+        let (groups, errors) = download_tv_channel_playlist(request.input).await;
         PlaylistFetch::groups(groups).with_errors(errors)
     }
 }

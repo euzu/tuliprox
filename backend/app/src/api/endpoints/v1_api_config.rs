@@ -2190,6 +2190,7 @@ mod tests {
             name: Arc::from("musicin"),
             input_type: InputType::MusicLibrary,
             directories: vec![Arc::from("music")],
+            radio: None,
             ..crate::model::ConfigInput::default()
         });
         app.app_config
@@ -2307,6 +2308,7 @@ mod tests {
                 name: Arc::from("musicin"),
                 input_type: InputType::MusicLibrary,
                 directories: vec!["music".to_string()],
+                radio: None,
                 ..ConfigInputDto::default()
             }],
             ..SourcesConfigDto::default()
@@ -2902,19 +2904,36 @@ mod tests {
         tokio::fs::write(&config_file, serde_saphyr::to_string(&persisted_dto).unwrap()).await.unwrap();
 
         let initial_sources = SourcesConfigDto {
-            inputs: vec![ConfigInputDto {
-                name: Arc::from("input1"),
-                input_type: InputType::Library,
-                ..ConfigInputDto::default()
-            }],
+            inputs: vec![
+                ConfigInputDto {
+                    name: Arc::from("musicin"),
+                    input_type: InputType::MusicLibrary,
+                    ..ConfigInputDto::default()
+                },
+                ConfigInputDto {
+                    name: Arc::from("input1"),
+                    input_type: InputType::Library,
+                    ..ConfigInputDto::default()
+                },
+            ],
             sources: vec![shared::model::ConfigSourceDto {
-                inputs: vec![Arc::from("input1")],
-                targets: vec![shared::model::ConfigTargetDto {
-                    id: 1,
-                    name: "target_1".to_string(),
-                    output: vec![shared::model::TargetOutputDto::M3u(shared::model::M3uTargetOutputDto::default())],
-                    ..Default::default()
-                }],
+                inputs: vec![Arc::from("musicin"), Arc::from("input1")],
+                targets: vec![
+                    shared::model::ConfigTargetDto {
+                        id: 1,
+                        name: "target_1".to_string(),
+                        output: vec![shared::model::TargetOutputDto::M3u(shared::model::M3uTargetOutputDto::default())],
+                        ..Default::default()
+                    },
+                    shared::model::ConfigTargetDto {
+                        id: 2,
+                        name: "musictarget".to_string(),
+                        output: vec![shared::model::TargetOutputDto::Subsonic(
+                            shared::model::SubsonicTargetOutputDto::default(),
+                        )],
+                        ..Default::default()
+                    },
+                ],
             }],
             ..SourcesConfigDto::default()
         };
@@ -2923,8 +2942,8 @@ mod tests {
         let original_sources = tokio::fs::read(&sources_file).await.unwrap();
 
         // A regular file at the bouquet dir makes the bouquet
-        // mutation fail after the reload, when the save removes the
-        // only target.
+        // mutation fail after the reload, when the save removes
+        // target_1 (the music target stays, so the index gate is open).
         let bouquet_dir = temp.path().join("bouquets");
         tokio::fs::write(&bouquet_dir, b"blocked").await.unwrap();
 
@@ -2936,7 +2955,17 @@ mod tests {
         };
         let mut updated_sources = initial_sources;
         updated_sources.inputs[0].directories = vec!["jazz".to_string()];
-        updated_sources.sources = Vec::new();
+        updated_sources.sources = vec![shared::model::ConfigSourceDto {
+            inputs: vec![Arc::from("musicin")],
+            targets: vec![shared::model::ConfigTargetDto {
+                id: 2,
+                name: "musictarget".to_string(),
+                output: vec![shared::model::TargetOutputDto::Subsonic(
+                    shared::model::SubsonicTargetOutputDto::default(),
+                )],
+                ..Default::default()
+            }],
+        }];
         let save = |app: Arc<crate::api::model::AppState>,
                     sources_file: std::path::PathBuf,
                     payload: SourcesConfigDto| async move {
@@ -3379,6 +3408,7 @@ mod tests {
                 name: Arc::from("musicin"),
                 input_type: InputType::MusicLibrary,
                 directories: vec!["${env:TULIPROX_TEST_CR6_MAIN_DIR}".to_string()],
+                radio: None,
                 ..ConfigInputDto::default()
             }],
             ..SourcesConfigDto::default()
@@ -3504,6 +3534,7 @@ mod tests {
                 name: Arc::from("musicin"),
                 input_type: InputType::MusicLibrary,
                 directories: vec![selection.to_string()],
+                radio: None,
                 ..ConfigInputDto::default()
             }],
             ..SourcesConfigDto::default()
@@ -3584,6 +3615,7 @@ mod tests {
                 name: Arc::from("musicin"),
                 input_type: InputType::MusicLibrary,
                 directories: vec![" ${env:TULIPROX_TEST_CR9_DIR} ".to_string()],
+                radio: None,
                 ..ConfigInputDto::default()
             }],
             ..SourcesConfigDto::default()
@@ -3626,6 +3658,7 @@ mod tests {
                 name: Arc::from("musicin"),
                 input_type: InputType::MusicLibrary,
                 directories: vec!["music".to_string(), "media".to_string()],
+                radio: None,
                 ..ConfigInputDto::default()
             }],
             ..SourcesConfigDto::default()
@@ -3716,6 +3749,7 @@ mod tests {
                 name: Arc::from("musicin"),
                 input_type: InputType::MusicLibrary,
                 directories: vec![" music ".to_string(), String::new()],
+                radio: None,
                 ..ConfigInputDto::default()
             }],
             ..SourcesConfigDto::default()

@@ -12,8 +12,8 @@ use super::{
         persist_finalized_cluster_snapshots,
     },
     CacheStatusScope, InputDownloadResult, InputRunOutcome, LibraryProvider, MediaServerProvider, MusicLibraryProvider,
-    PendingInputStatusUpdate, PlaylistDownloadResult, PlaylistProcessingContext, PlaylistUpdateExecutionRef,
-    StalkerProvider, PIPELINE_TRANSPARENCY_CLUSTERS,
+    MusicRadioProvider, PendingInputStatusUpdate, PlaylistDownloadResult, PlaylistProcessingContext,
+    PlaylistUpdateExecutionRef, StalkerProvider, TvChannelProvider, PIPELINE_TRANSPARENCY_CLUSTERS,
 };
 use crate::{input_cache, metadata_sink::MetadataUpdateSink, processor::StalkerRefreshMode};
 use log::{debug, warn};
@@ -99,6 +99,11 @@ async fn playlist_download_from_input<E: EventSink, P: PluginHost>(
     }
 
     let download_input_type = input.get_download_input_type();
+    // Music radio inputs are synthesized from the current station
+    // configuration, so a cached copy only ever serves stale
+    // stations until the cache lapses. Fetching them is local and
+    // free, so they always bypass the input cache.
+    let synthesized_from_config = download_input_type == InputType::MusicRadio;
     // Use per-cluster cache for effective Xtream downloads.
     let use_per_cluster_cache = download_input_type.is_xtream();
 
@@ -108,14 +113,19 @@ async fn playlist_download_from_input<E: EventSink, P: PluginHost>(
         let xtream_cache_candidates = xtream::requested_clusters(None, &skip_cluster);
 
         for cluster in xtream_cache_candidates {
-            if acquisition.bypasses_cache() || !input_cache::is_cache_valid(&status, cluster.as_ref(), cache_duration) {
+            if acquisition.bypasses_cache()
+                || synthesized_from_config
+                || !input_cache::is_cache_valid(&status, cluster.as_ref(), cache_duration)
+            {
                 xtream_clusters_to_download.push(cluster);
             }
         }
 
         xtream_clusters_to_download.is_empty()
     } else {
-        !acquisition.bypasses_cache() && input_cache::is_cache_valid(&status, "default", cache_duration)
+        !acquisition.bypasses_cache()
+            && !synthesized_from_config
+            && input_cache::is_cache_valid(&status, "default", cache_duration)
     };
     let cluster_status_source = if use_per_cluster_cache || download_input_type == InputType::M3u {
         ClusterStatusSource::PerCluster
@@ -176,6 +186,8 @@ async fn playlist_download_from_input<E: EventSink, P: PluginHost>(
         }
         InputType::Library => LibraryProvider.fetch(&request).await,
         InputType::MusicLibrary => MusicLibraryProvider.fetch(&request).await,
+        InputType::MusicRadio => MusicRadioProvider.fetch(&request).await,
+        InputType::TvChannel => TvChannelProvider.fetch(&request).await,
         InputType::Plex | InputType::Emby | InputType::Jellyfin | InputType::Silo => {
             MediaServerProvider.fetch(&request).await
         }
@@ -1582,5 +1594,63 @@ mod tests {
         assert!(result.download_err.is_empty(), "download failed: {:?}", result.download_err);
         assert_eq!(proxy_requests.load(Ordering::SeqCst), 0, "the alias must not use the input's proxy");
         assert_eq!(origin_requests.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn music_radio_acquisition_ignores_the_input_cache_after_a_station_edit() {
+        use tuliprox_core::model::{RadioInputConfig, RadioStation as RadioStationConfig};
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let app_config = test_app_config(temp.path());
+        let make_input = |station: &str| {
+            Arc::new(ConfigInput {
+                id: 1,
+                enabled: true,
+                name: Arc::from("radio-input"),
+                input_type: InputType::MusicRadio,
+                cache_duration_seconds: 3600,
+                radio: Some(RadioInputConfig {
+                    stations: vec![RadioStationConfig { name: Arc::from(station), ..RadioStationConfig::default() }],
+                }),
+                ..ConfigInput::default()
+            })
+        };
+        let channel_names = |result: &mut InputDownloadResult| {
+            result
+                .source
+                .take_groups()
+                .iter()
+                .flat_map(|group| &group.channels)
+                .map(|item| item.header.name.to_string())
+                .collect::<Vec<_>>()
+        };
+
+        let old_input = make_input("Old Station");
+        app_config.sources.store(Arc::new(tuliprox_core::model::SourcesConfig {
+            inputs: vec![Arc::clone(&old_input)],
+            ..Default::default()
+        }));
+        let ctx = PlaylistProcessingContext::for_epg_test(Arc::clone(&app_config), reqwest::Client::new());
+        let mut first = download_input(&ctx, &old_input, false).await;
+        assert_eq!(
+            channel_names(&mut first),
+            vec!["Old Station".to_string()],
+            "first acquisition synthesizes the stations"
+        );
+
+        // The operator edits the station config; the input cache is
+        // still valid, but a rebuild must serve the edited stations.
+        let new_input = make_input("New Station");
+        app_config.sources.store(Arc::new(tuliprox_core::model::SourcesConfig {
+            inputs: vec![Arc::clone(&new_input)],
+            ..Default::default()
+        }));
+        let ctx = PlaylistProcessingContext::for_epg_test(Arc::clone(&app_config), reqwest::Client::new());
+        let mut second = download_input(&ctx, &new_input, false).await;
+        assert_eq!(
+            channel_names(&mut second),
+            vec!["New Station".to_string()],
+            "a synthesized radio input must not serve the cached station list"
+        );
     }
 }

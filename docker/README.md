@@ -4,20 +4,22 @@
 
 Targets are:
 
-- `scratch-final`
-- `alpine-final`
+- `final` (default production image, Ubuntu-based with hardware-capable FFmpeg)
+- `debug` (Alpine-based remote debugging image)
 
 Change into the root directory and run:
 
 ```shell
 # Build for a specific architecture
-docker build --rm -f docker/Dockerfile -t tuliprox --target scratch-final --build-arg RUST_TARGET=x86_64-unknown-linux-musl .
-docker build --rm -f docker/Dockerfile -t tuliprox --target scratch-final --build-arg RUST_TARGET=aarch64-unknown-linux-musl .
-docker build --rm -f docker/Dockerfile -t tuliprox --target scratch-final --build-arg RUST_TARGET=armv7-unknown-linux-musleabihf .
-docker build --rm -f docker/Dockerfile -t tuliprox --target scratch-final --build-arg RUST_TARGET=x86_64-apple-darwin .
+docker build --rm -f docker/Dockerfile -t tuliprox --target final --build-arg RUST_TARGET=x86_64-unknown-linux-musl .
+docker build --rm -f docker/Dockerfile -t tuliprox --target final --build-arg RUST_TARGET=aarch64-unknown-linux-musl .
 ```
 
-Both targets have the path prefix: `/app`
+The `final` target installs the application under `/app`. Its base image `linuxserver/ffmpeg` exists only for
+`amd64` and `arm64`, so the image builds for these two architectures; `armv7` uses the release binaries
+instead, and macOS builds from source (see [Build & Deploy](../docs/src/build-and-deploy.md)). The image starts
+the app under `tini`, which reaps orphaned `ffmpeg` processes. A custom image without an init process needs
+`init: true` in `docker-compose.yml`.
 
 This will build the complete project and create a docker image.
 

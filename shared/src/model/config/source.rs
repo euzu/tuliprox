@@ -2,7 +2,8 @@ use crate::{
     error::TuliproxError,
     foundation::prepare_templates,
     model::{
-        config::target::ConfigTargetDto, ConfigInputDto, ConfigProviderDto, HdHomeRunDeviceOverview, PatternTemplate,
+        config::target::ConfigTargetDto, output_media_violation, ConfigInputDto, ConfigProviderDto,
+        HdHomeRunDeviceOverview, InputType, OutputMediaViolation, PatternTemplate,
     },
     utils::{arc_str_vec_serde, is_sanitize_sensitive_info_enabled, Internable},
 };
@@ -19,6 +20,39 @@ struct CredentialOwner<'a> {
     kind: &'static str,
     name: &'a str,
     url: &'a str,
+}
+
+/// The input types one source connects to its targets, in source order.
+/// Unknown names were already rejected by the caller.
+fn source_input_types(inputs: &[ConfigInputDto], source_inputs: &[Arc<str>]) -> Vec<InputType> {
+    source_inputs
+        .iter()
+        .filter_map(|name| inputs.iter().find(|input| &input.name == name).map(|input| input.input_type))
+        .collect()
+}
+
+/// The media fit of one target: a `subsonic` output needs an input that
+/// feeds Subsonic (`music_library` or `music_radio`), an IPTV output needs
+/// an input that feeds IPTV (any input except a lone `music_library`), and
+/// at most one `subsonic` output may sit on a target. Plugin outputs fit
+/// every target.
+fn validate_target_output_media(target: &ConfigTargetDto, input_types: &[InputType]) -> Result<(), TuliproxError> {
+    match output_media_violation(input_types, &target.output) {
+        Some(OutputMediaViolation::SubsonicWithoutMusicInput) => Err(TuliproxError::ConfigTarget(format!(
+            "subsonic output requires a music input (music_library or music_radio): {}",
+            target.name
+        ))),
+        Some(OutputMediaViolation::IptvOutputOnMusicOnly(output_type)) => Err(TuliproxError::ConfigTarget(format!(
+            "{} output is not allowed on a music-only target, only subsonic and plugin outputs are allowed: {}",
+            output_type.as_str(),
+            target.name
+        ))),
+        Some(OutputMediaViolation::MultipleSubsonicOutputs) => Err(TuliproxError::ConfigTarget(format!(
+            "multiple subsonic outputs are not allowed on one target: {}",
+            target.name
+        ))),
+        None => Ok(()),
+    }
 }
 
 fn sensitive_url_for_log(url: &str, sanitize: bool) -> &str {
@@ -192,6 +226,7 @@ impl SourcesConfigDto {
             for target in &mut source.targets {
                 target.prepare(target_index, prepared_templates, hdhr_config)?;
                 target_index += 1;
+                validate_target_output_media(target, &source_input_types(&self.inputs, &source.inputs))?;
             }
         }
         Ok(())
@@ -350,7 +385,7 @@ mod tests {
             persist: persist.map(str::to_string),
             ..Default::default()
         };
-        let inputs = [
+        let inputs: Box<[_]> = vec![
             input("a", Some("shared.m3u")),
             input("b", Some("own.m3u")),
             input("c", Some(" shared.m3u ")),
@@ -361,7 +396,8 @@ mod tests {
             input("h", Some("playlist_{}.m3u")),
             input("i", Some("./own.m3u")),
             input("j", Some("x/../own.m3u")),
-        ];
+        ]
+        .into_boxed_slice();
         assert_eq!(
             shared_persist_paths(&inputs),
             [("c", "a", "shared.m3u"), ("i", "b", "./own.m3u"), ("j", "i", "x/../own.m3u")]
@@ -733,5 +769,136 @@ sources: []
 
         let err = sources.prepare(false, None, None).expect_err("sources must not reference staged inputs directly");
         assert!(err.to_string().contains("Source references staged input 'staged'"), "Error: {err}");
+    }
+
+    fn sources_yaml(input_block: &str, source_inputs: &str, outputs: &str, target_name: &str) -> String {
+        format!(
+            "inputs:\n{input_block}sources:\n  - inputs: [{source_inputs}]\n    targets:\n      - name: {target_name}\n        output:\n{outputs}"
+        )
+    }
+
+    fn prepare_sources_yaml(yaml: &str) -> Result<SourcesConfigDto, TuliproxError> {
+        let mut dto: SourcesConfigDto = serde_saphyr::from_str(yaml).unwrap();
+        dto.prepare(false, None, None)?;
+        Ok(dto)
+    }
+
+    const MUSIC_LIBRARY_INPUT: &str = "  - name: musicin\n    type: music_library\n";
+    const MUSIC_RADIO_INPUT: &str =
+        "  - name: radioin\n    type: music_radio\n    radio:\n      stations:\n        - name: Jazz\n";
+    const IPTV_INPUT: &str =
+        "  - name: iptvin\n    type: xtream\n    url: \"http://example.com\"\n    username: user\n    password: pass\n";
+
+    #[test]
+    fn music_only_target_accepts_the_subsonic_output() {
+        let yaml = sources_yaml(MUSIC_LIBRARY_INPUT, "musicin", "          - type: subsonic\n", "music-target");
+        assert!(prepare_sources_yaml(&yaml).is_ok());
+    }
+
+    #[test]
+    fn radio_only_target_accepts_the_subsonic_output() {
+        let yaml = sources_yaml(MUSIC_RADIO_INPUT, "radioin", "          - type: subsonic\n", "radio-target");
+        assert!(prepare_sources_yaml(&yaml).is_ok());
+    }
+
+    #[test]
+    fn music_only_target_rejects_an_iptv_output_with_the_exact_message() {
+        let yaml = sources_yaml(MUSIC_LIBRARY_INPUT, "musicin", "          - type: m3u\n", "music-target");
+        let err = prepare_sources_yaml(&yaml).unwrap_err().to_string();
+        assert_eq!(
+            err,
+            "config target error: m3u output is not allowed on a music-only target, \
+             only subsonic and plugin outputs are allowed: music-target"
+        );
+    }
+
+    #[test]
+    fn iptv_only_target_rejects_the_subsonic_output_with_the_exact_message() {
+        let yaml = sources_yaml(IPTV_INPUT, "iptvin", "          - type: subsonic\n", "iptv-target");
+        let err = prepare_sources_yaml(&yaml).unwrap_err().to_string();
+        assert_eq!(
+            err,
+            "config target error: subsonic output requires a music input (music_library or music_radio): iptv-target"
+        );
+    }
+
+    #[test]
+    fn mixed_target_accepts_every_output_kind() {
+        let inputs = format!("{MUSIC_LIBRARY_INPUT}{IPTV_INPUT}");
+        let outputs = "          - type: xtream\n          - type: m3u\n          - type: subsonic\n          - type: plugin\n            plugin: my-plugin\n";
+        let yaml = sources_yaml(&inputs, "musicin, iptvin", outputs, "mixed-target");
+        assert!(prepare_sources_yaml(&yaml).is_ok());
+    }
+
+    #[test]
+    fn music_only_target_accepts_a_plugin_output() {
+        let yaml = sources_yaml(
+            MUSIC_LIBRARY_INPUT,
+            "musicin",
+            "          - type: plugin\n            plugin: my-plugin\n",
+            "music-target",
+        );
+        assert!(prepare_sources_yaml(&yaml).is_ok());
+    }
+
+    #[test]
+    fn radio_only_target_accepts_an_iptv_output() {
+        let yaml = sources_yaml(MUSIC_RADIO_INPUT, "radioin", "          - type: m3u\n", "radio-target");
+        assert!(prepare_sources_yaml(&yaml).is_ok());
+    }
+
+    #[test]
+    fn radio_only_target_accepts_subsonic_and_iptv_outputs() {
+        let outputs = "          - type: xtream\n          - type: m3u\n          - type: subsonic\n";
+        let yaml = sources_yaml(MUSIC_RADIO_INPUT, "radioin", outputs, "radio-target");
+        assert!(prepare_sources_yaml(&yaml).is_ok());
+    }
+
+    #[test]
+    fn two_subsonic_outputs_are_rejected_with_the_exact_message() {
+        let outputs = "          - type: subsonic\n          - type: subsonic\n";
+        let yaml = sources_yaml(MUSIC_LIBRARY_INPUT, "musicin", outputs, "music-target");
+        let err = prepare_sources_yaml(&yaml).unwrap_err().to_string();
+        assert_eq!(err, "config target error: Multiple output formats with same type : music-target");
+    }
+
+    #[test]
+    fn media_validation_names_a_video_only_subsonic_target_with_the_exact_message() {
+        let target = ConfigTargetDto {
+            name: "video-target".to_string(),
+            output: vec![TargetOutputDto::Subsonic(crate::model::SubsonicTargetOutputDto {})],
+            ..Default::default()
+        };
+        let err = validate_target_output_media(&target, &[InputType::Library]).unwrap_err().to_string();
+        assert_eq!(
+            err,
+            "config target error: subsonic output requires a music input (music_library or music_radio): video-target"
+        );
+    }
+
+    #[test]
+    fn media_validation_names_multiple_subsonic_outputs_with_the_exact_message() {
+        let subsonic = TargetOutputDto::Subsonic(crate::model::SubsonicTargetOutputDto {});
+        let target = ConfigTargetDto {
+            name: "music-target".to_string(),
+            output: vec![subsonic.clone(), subsonic],
+            ..Default::default()
+        };
+        let err = validate_target_output_media(&target, &[InputType::MusicLibrary]).unwrap_err().to_string();
+        assert_eq!(err, "config target error: multiple subsonic outputs are not allowed on one target: music-target");
+    }
+
+    #[test]
+    fn media_validation_accepts_a_radio_only_target_with_every_output_kind() {
+        let target = ConfigTargetDto {
+            name: "radio-target".to_string(),
+            output: vec![
+                TargetOutputDto::M3u(M3uTargetOutputDto::default()),
+                TargetOutputDto::Subsonic(crate::model::SubsonicTargetOutputDto {}),
+            ],
+            ..Default::default()
+        };
+        assert!(validate_target_output_media(&target, &[InputType::MusicRadio]).is_ok());
+        assert!(validate_target_output_media(&target, &[InputType::MusicLibrary]).is_err());
     }
 }

@@ -10,12 +10,19 @@ pub enum UnsignedInputError {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum I64InputDecision {
+pub(crate) enum I64InputDecision {
     Emit(Option<i64>),
     Restore,
+    Intermediate,
 }
 
-fn decide_i64_input(raw: &str, allow_empty: bool, min: Option<i64>, max: Option<i64>) -> I64InputDecision {
+pub(crate) fn decide_i64_input(
+    raw: &str,
+    allow_empty: bool,
+    allow_intermediate: bool,
+    min: Option<i64>,
+    max: Option<i64>,
+) -> I64InputDecision {
     let raw = raw.trim();
     if raw.is_empty() {
         if (min.is_some() || max.is_some()) && !allow_empty {
@@ -23,23 +30,91 @@ fn decide_i64_input(raw: &str, allow_empty: bool, min: Option<i64>, max: Option<
         } else {
             I64InputDecision::Emit(None)
         }
+    } else if raw == "-" && min.is_none_or(|min| min < 0) {
+        // A lone minus is the first keystroke of a negative value.
+        // Keep it in the field without emitting, so the digits
+        // that follow can complete the number.
+        I64InputDecision::Intermediate
     } else {
         match raw.parse::<i64>() {
-            Ok(value) if min.is_none_or(|min| value >= min) && max.is_none_or(|max| value <= max) => {
+            // With intermediates allowed the field is a free
+            // edit: every parseable value goes to the caller,
+            // which validates the final value. Restoring each
+            // keystroke would make most values untypeable.
+            Ok(value)
+                if allow_intermediate || (min.is_none_or(|min| value >= min) && max.is_none_or(|max| value <= max)) =>
+            {
                 I64InputDecision::Emit(Some(value))
             }
-            _ => {
-                if min.is_some() || max.is_some() {
-                    I64InputDecision::Restore
-                } else {
-                    I64InputDecision::Emit(None)
-                }
-            }
+            // Unparseable text is not an intentional empty
+            // value: pasting letters must restore the saved
+            // value, never emit None and clear the setting.
+            // An intentional empty input still emits None above.
+            _ => I64InputDecision::Restore,
         }
     }
 }
 
-fn parse_unsigned_input(
+/// Whether leaving the field must restore the saved value: an
+/// intermediate edit (a lone minus) never emitted, so the model
+/// still holds the old value while the field shows the fragment.
+#[must_use]
+pub(crate) fn blur_restores_intermediate(
+    raw: &str,
+    allow_empty: bool,
+    allow_intermediate: bool,
+    min: Option<i64>,
+    max: Option<i64>,
+) -> bool {
+    decide_i64_input(raw, allow_empty, allow_intermediate, min, max) == I64InputDecision::Intermediate
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum FloatInputDecision {
+    Emit(Option<f64>),
+    Restore,
+}
+
+/// Decides one float field edit. Pasted text may carry letters
+/// the keydown filter never sees: scientific notation such as
+/// `1e2` would otherwise collapse to its digits inside the
+/// localized parser (12) instead of being rejected. Only
+/// digits, grouping underscores, decimal separators and one
+/// leading sign reach the parser; anything else restores.
+pub(crate) fn decide_float_input(raw: &str) -> FloatInputDecision {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return FloatInputDecision::Emit(None);
+    }
+    let body = raw.strip_prefix(['-', '+']).unwrap_or(raw);
+    if body.is_empty() {
+        // A lone sign is an intermediate keystroke.
+        return FloatInputDecision::Emit(None);
+    }
+    if !body.chars().all(|c| c.is_ascii_digit() || matches!(c, ',' | '.' | '_')) {
+        return FloatInputDecision::Restore;
+    }
+    // Nonempty text that parses to nothing (for example a pasted
+    // grouping underscore) restores the saved value: emitting None
+    // would clear the setting as if the user had emptied the field.
+    match parse_localized_float(raw) {
+        Some(value) => FloatInputDecision::Emit(Some(value)),
+        None => FloatInputDecision::Restore,
+    }
+}
+
+/// Whether a keydown may reach the number field. Modified keys
+/// pass through so browser shortcuts (select all, paste, copy)
+/// keep working; pasted text still runs the input validation.
+fn number_key_allowed(key: &str, ctrl: bool, meta: bool) -> bool {
+    if ctrl || meta {
+        return true;
+    }
+    key.chars().all(|c| c.is_ascii_digit())
+        || matches!(key, "Backspace" | "Delete" | "ArrowLeft" | "ArrowRight" | "Tab" | "Enter" | "." | "," | "-")
+}
+
+pub(crate) fn parse_unsigned_input(
     raw: &str,
     allow_empty: bool,
     min: Option<u64>,
@@ -84,6 +159,8 @@ pub struct NumberInputProps {
     pub max_i64: Option<i64>,
     #[prop_or_default]
     pub allow_empty_i64: bool,
+    #[prop_or_default]
+    pub allow_intermediate_i64: bool,
     #[prop_or_default]
     pub u64_value: Option<u64>,
     #[prop_or_default]
@@ -133,9 +210,11 @@ pub fn NumberInput(props: &NumberInputProps) -> Html {
         let onchange_u64 = props.on_change_u64.clone();
         let on_invalid_u64 = props.on_invalid_u64.clone();
         let int_value = props.value;
+        let float_value = props.float_value;
         let min_i64 = props.min_i64;
         let max_i64 = props.max_i64;
         let allow_empty_i64 = props.allow_empty_i64;
+        let allow_intermediate_i64 = props.allow_intermediate_i64;
         let u64_value = props.u64_value;
         let min_u64 = props.min_u64;
         let max_u64 = props.max_u64;
@@ -165,20 +244,25 @@ pub fn NumberInput(props: &NumberInputProps) -> Html {
                 }
 
                 if prefers_float {
-                    if raw.is_empty() {
-                        if let Some(cb) = onchange_float.as_ref() {
-                            cb.emit(None);
+                    match decide_float_input(&raw) {
+                        FloatInputDecision::Emit(value) => {
+                            if let Some(cb) = onchange_float.as_ref() {
+                                cb.emit(value);
+                            }
                         }
-                    } else if let Some(cb) = onchange_float.as_ref() {
-                        let parsed = parse_localized_float(&raw);
-                        cb.emit(parsed);
+                        FloatInputDecision::Restore => {
+                            input.set_value(
+                                &float_value.map(|value| format_float_localized(value, 4, true)).unwrap_or_default(),
+                            );
+                        }
                     }
                 } else {
-                    match decide_i64_input(&raw, allow_empty_i64, min_i64, max_i64) {
+                    match decide_i64_input(&raw, allow_empty_i64, allow_intermediate_i64, min_i64, max_i64) {
                         I64InputDecision::Emit(val) => onchange_int.emit(val),
                         I64InputDecision::Restore => {
                             input.set_value(&int_value.map(|value| value.to_string()).unwrap_or_default());
                         }
+                        I64InputDecision::Intermediate => {}
                     }
                 }
             }
@@ -192,20 +276,31 @@ pub fn NumberInput(props: &NumberInputProps) -> Html {
                 return;
             }
             let key = e.key();
-            let allowed = key.chars().all(|c| c.is_ascii_digit())
-                || key == "Backspace"
-                || key == "Delete"
-                || key == "ArrowLeft"
-                || key == "ArrowRight"
-                || key == "Tab"
-                || key == "Enter"
-                || key == "."
-                || key == ","
-                || key == "-";
+            let allowed = number_key_allowed(&key, e.ctrl_key(), e.meta_key());
 
             if !allowed {
                 e.prevent_default();
                 e.stop_propagation();
+            }
+        })
+    };
+
+    let on_blur = {
+        let int_value = props.value;
+        let min_i64 = props.min_i64;
+        let max_i64 = props.max_i64;
+        let allow_empty_i64 = props.allow_empty_i64;
+        let allow_intermediate_i64 = props.allow_intermediate_i64;
+        let readonly = props.readonly;
+        Callback::from(move |e: FocusEvent| {
+            if readonly || prefers_float || prefers_u64 {
+                return;
+            }
+            if let Some(input) = e.target_dyn_into::<HtmlInputElement>() {
+                if blur_restores_intermediate(&input.value(), allow_empty_i64, allow_intermediate_i64, min_i64, max_i64)
+                {
+                    input.set_value(&int_value.map(|value| value.to_string()).unwrap_or_default());
+                }
             }
         })
     };
@@ -221,6 +316,7 @@ pub fn NumberInput(props: &NumberInputProps) -> Html {
                 readonly={props.readonly}
                 onkeydown={handle_keydown.clone()}
                 oninput={on_input.clone()}
+                onblur={on_blur}
             />
         </FieldWrapper>
     }
@@ -234,6 +330,18 @@ mod tests {
     fn parse_unsigned_input_handles_empty_values() {
         assert_eq!(parse_unsigned_input("", true, None, None), Ok(None));
         assert_eq!(parse_unsigned_input("", false, None, None), Err(UnsignedInputError::SyntaxOrOverflow));
+    }
+
+    #[test]
+    fn modified_shortcut_keys_pass_the_number_filter() {
+        assert!(number_key_allowed("a", true, false), "ctrl+a selects all");
+        assert!(number_key_allowed("v", true, false), "ctrl+v pastes");
+        assert!(number_key_allowed("v", false, true), "cmd+v pastes");
+        assert!(number_key_allowed("c", false, true), "cmd+c copies");
+        assert!(!number_key_allowed("a", false, false), "a bare letter stays blocked");
+        assert!(!number_key_allowed("v", false, false), "a bare v stays blocked");
+        assert!(number_key_allowed("5", false, false));
+        assert!(number_key_allowed("Backspace", false, false));
     }
 
     #[test]
@@ -252,6 +360,49 @@ mod tests {
     }
 
     #[test]
+    fn decide_i64_input_emits_intermediate_values_when_empty_is_allowed() {
+        // Typing towards a value in range passes through out-of-range
+        // intermediates; the caller validates the final value.
+        assert_eq!(decide_i64_input("19", true, true, Some(64), Some(320)), I64InputDecision::Emit(Some(19)));
+        assert_eq!(decide_i64_input("321", true, true, Some(64), Some(320)), I64InputDecision::Emit(Some(321)));
+        assert_eq!(decide_i64_input("2", true, true, Some(1), None), I64InputDecision::Emit(Some(2)));
+        assert_eq!(decide_i64_input("", true, true, Some(1), None), I64InputDecision::Emit(None));
+        // Without the opt-in the range still restores the old value.
+        assert_eq!(decide_i64_input("19", false, false, Some(64), Some(320)), I64InputDecision::Restore);
+    }
+
+    #[test]
+    fn decide_i64_input_keeps_lone_minus_as_intermediate_when_negative_values_are_allowed() {
+        let i8_min = Some(i64::from(i8::MIN));
+        let i8_max = Some(i64::from(i8::MAX));
+        let i16_min = Some(i64::from(i16::MIN));
+        let i16_max = Some(i64::from(i16::MAX));
+        // Typing -5 into an i8/i16 priority at 0 starts with a lone minus:
+        // it must stay in the field so the next digit can complete it.
+        assert_eq!(decide_i64_input("-", false, false, i8_min, i8_max), I64InputDecision::Intermediate);
+        assert_eq!(decide_i64_input("-", true, false, i16_min, i16_max), I64InputDecision::Intermediate);
+        assert_eq!(decide_i64_input("-", true, true, i8_min, i8_max), I64InputDecision::Intermediate);
+        assert_eq!(decide_i64_input("-", true, false, None, None), I64InputDecision::Intermediate);
+        assert_eq!(decide_i64_input("-5", false, false, i8_min, i8_max), I64InputDecision::Emit(Some(-5)));
+        // A field that cannot go negative still restores right away.
+        assert_eq!(decide_i64_input("-", true, false, Some(0), Some(255)), I64InputDecision::Restore);
+        assert_eq!(decide_i64_input("--", true, false, i8_min, i8_max), I64InputDecision::Restore);
+    }
+
+    #[test]
+    fn blur_restores_a_lone_minus_that_never_emitted() {
+        let i8_min = Some(i64::from(i8::MIN));
+        let i8_max = Some(i64::from(i8::MAX));
+        // A lone minus stays in the field while typing, but on blur the
+        // saved value must come back: the model never received it.
+        assert!(blur_restores_intermediate("-", false, false, i8_min, i8_max));
+        assert!(blur_restores_intermediate("-", true, true, i8_min, i8_max));
+        assert!(!blur_restores_intermediate("-5", false, false, i8_min, i8_max), "an emitted value stays");
+        assert!(!blur_restores_intermediate("3", false, false, i8_min, i8_max));
+        assert!(!blur_restores_intermediate("-", true, false, Some(0), Some(255)), "already restored while typing");
+    }
+
+    #[test]
     fn parse_unsigned_input_enforces_inclusive_range() {
         assert_eq!(parse_unsigned_input("9", false, Some(10), None), Err(UnsignedInputError::Range));
         assert_eq!(parse_unsigned_input("101", false, None, Some(100)), Err(UnsignedInputError::Range));
@@ -264,27 +415,53 @@ mod tests {
         let max = Some(i64::from(u32::MAX));
 
         // When allow_empty is true, empty input emits None instead of restoring
-        assert_eq!(decide_i64_input("", true, min, max), I64InputDecision::Emit(None));
-        assert_eq!(decide_i64_input("   ", true, min, max), I64InputDecision::Emit(None));
+        assert_eq!(decide_i64_input("", true, false, min, max), I64InputDecision::Emit(None));
+        assert_eq!(decide_i64_input("   ", true, false, min, max), I64InputDecision::Emit(None));
 
         // When allow_empty is false, empty input with bounds restores
-        assert_eq!(decide_i64_input("", false, min, max), I64InputDecision::Restore);
+        assert_eq!(decide_i64_input("", false, false, min, max), I64InputDecision::Restore);
 
         // Valid values within bounds emit value
-        assert_eq!(decide_i64_input("0", true, min, max), I64InputDecision::Emit(Some(0)));
-        assert_eq!(decide_i64_input("42", true, min, max), I64InputDecision::Emit(Some(42)));
+        assert_eq!(decide_i64_input("0", true, false, min, max), I64InputDecision::Emit(Some(0)));
+        assert_eq!(decide_i64_input("42", true, false, min, max), I64InputDecision::Emit(Some(42)));
         assert_eq!(
-            decide_i64_input(&u32::MAX.to_string(), true, min, max),
+            decide_i64_input(&u32::MAX.to_string(), true, false, min, max),
             I64InputDecision::Emit(Some(i64::from(u32::MAX)))
         );
 
         // Rejected values (negative, overflow, non-number) restore saved value
-        assert_eq!(decide_i64_input("-1", true, min, max), I64InputDecision::Restore);
-        assert_eq!(decide_i64_input("4294967296", true, min, max), I64InputDecision::Restore);
-        assert_eq!(decide_i64_input("abc", true, min, max), I64InputDecision::Restore);
+        assert_eq!(decide_i64_input("-1", true, false, min, max), I64InputDecision::Restore);
+        assert_eq!(decide_i64_input("4294967296", true, false, min, max), I64InputDecision::Restore);
+        assert_eq!(decide_i64_input("abc", true, false, min, max), I64InputDecision::Restore);
 
         // Without bounds, empty emits None
-        assert_eq!(decide_i64_input("", false, None, None), I64InputDecision::Emit(None));
+        assert_eq!(decide_i64_input("", false, false, None, None), I64InputDecision::Emit(None));
+
+        // Pasted invalid text is not an intentional empty value: it
+        // restores instead of emitting None.
+        assert_eq!(decide_i64_input("abc", false, false, None, None), I64InputDecision::Restore);
+        assert_eq!(decide_i64_input("12a3", true, true, None, None), I64InputDecision::Restore);
+        assert_eq!(decide_i64_input("abc", true, true, Some(1), None), I64InputDecision::Restore);
+    }
+
+    #[test]
+    fn decide_float_input_rejects_scientific_notation_and_letters() {
+        // Scientific notation must not collapse to its digits.
+        assert_eq!(decide_float_input("1e2"), FloatInputDecision::Restore);
+        assert_eq!(decide_float_input("1E2"), FloatInputDecision::Restore);
+        assert_eq!(decide_float_input("abc"), FloatInputDecision::Restore);
+        assert_eq!(decide_float_input("1.5x"), FloatInputDecision::Restore);
+        assert_eq!(decide_float_input("--1"), FloatInputDecision::Restore);
+        // Grouping-only text passes the character check but parses to
+        // nothing: it must restore, never emit an intentional clear.
+        assert_eq!(decide_float_input("_"), FloatInputDecision::Restore);
+        assert_eq!(decide_float_input("-_"), FloatInputDecision::Restore);
+        // Localized values and a lone sign keep their behavior.
+        assert_eq!(decide_float_input("1_000,23"), FloatInputDecision::Emit(Some(1000.23)));
+        assert_eq!(decide_float_input("-5,5"), FloatInputDecision::Emit(Some(-5.5)));
+        assert_eq!(decide_float_input("5"), FloatInputDecision::Emit(Some(5.0)));
+        assert_eq!(decide_float_input("-"), FloatInputDecision::Emit(None));
+        assert_eq!(decide_float_input(""), FloatInputDecision::Emit(None));
     }
 }
 

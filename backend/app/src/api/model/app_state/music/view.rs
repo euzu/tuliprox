@@ -892,9 +892,28 @@ impl MusicViewCache {
     #[must_use]
     pub fn cached_views(&self) -> usize { self.entries.lock().unwrap_or_else(std::sync::PoisonError::into_inner).len() }
 
-    /// Drops one target's cached view. Unknown targets are ignored.
+    /// Drops one target's cached view and its build-lock entry.
+    /// Unknown targets are ignored. A build lock a running builder
+    /// still holds stays registered: dropping it would let a later
+    /// builder for the same target run on a second lock beside the
+    /// holder; the holder prunes it when its build ends.
     pub fn remove(&self, target: &str) {
         self.entries.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(target);
+        let mut locks = self.build_locks.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if locks.get(target).is_some_and(|lock| Arc::strong_count(lock) == 1) {
+            locks.remove(target);
+        }
+    }
+
+    /// Prunes one build-lock entry a finished build no longer
+    /// needs. The entry goes only while this build is its sole
+    /// remaining holder besides the map and no later build has
+    /// registered a different lock for the target.
+    fn prune_build_lock(&self, target: &str, lock: &Arc<tokio::sync::Mutex<()>>) {
+        let mut locks = self.build_locks.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if locks.get(target).is_some_and(|registered| Arc::ptr_eq(registered, lock)) && Arc::strong_count(lock) == 2 {
+            locks.remove(target);
+        }
     }
 
     fn cached(&self, target: &str, index: &Arc<MusicIndex>, set: &Arc<TargetMusicSet>) -> Option<Arc<MusicView>> {
@@ -983,24 +1002,35 @@ impl MusicViewCache {
             let mut locks = self.build_locks.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             Arc::clone(locks.entry(target.to_string()).or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))))
         };
-        let _guard = build_lock.lock().await;
-        if let Some(view) = self.cached(target, &index, &set) {
-            return view;
-        }
-        let stored_index = Arc::clone(&index);
-        let stored_set = Arc::clone(&set);
-        let revision = self.next_revision(&index, &set);
-        let view = match tokio::task::spawn_blocking(move || MusicView::build_with_revision(index, set, revision)).await
-        {
-            Ok(view) => view,
-            Err(err) => {
-                log::warn!(
-                    "Music view build for target '{target}' failed on a blocking thread, rebuilding inline: {err}"
-                );
-                MusicView::build_with_revision(Arc::clone(&stored_index), Arc::clone(&stored_set), revision)
+        let view = {
+            let _guard = build_lock.lock().await;
+            if let Some(view) = self.cached(target, &index, &set) {
+                view
+            } else {
+                let stored_index = Arc::clone(&index);
+                let stored_set = Arc::clone(&set);
+                let revision = self.next_revision(&index, &set);
+                let built = match tokio::task::spawn_blocking(move || {
+                    MusicView::build_with_revision(index, set, revision)
+                })
+                .await
+                {
+                    Ok(view) => view,
+                    Err(err) => {
+                        log::warn!(
+                            "Music view build for target '{target}' failed on a blocking thread, rebuilding inline: {err}"
+                        );
+                        MusicView::build_with_revision(Arc::clone(&stored_index), Arc::clone(&stored_set), revision)
+                    }
+                };
+                self.insert_view(target, stored_index, stored_set, built)
             }
         };
-        self.insert_view(target, stored_index, stored_set, view)
+        // The guard is released; prune the lock entry when no
+        // queued builder still shares it, so build locks do not
+        // accumulate one entry per target for the process lifetime.
+        self.prune_build_lock(target, &build_lock);
+        view
     }
 
     /// The view of a request without a user: every catalog list and
@@ -1027,11 +1057,23 @@ impl AppState {
     /// of answering from the older restriction. A substituted
     /// newer view stays valid; its index travels with the view.
     pub async fn music_view(&self, target_name: &str, index: Arc<MusicIndex>) -> Arc<MusicView> {
+        // One gate for every music surface: without a `subsonic` output
+        // next to a music input the target has no visible music.
+        if !self.app_config.target_has_music(target_name) {
+            self.evict_music_target_caches(target_name);
+            return self.music_views.empty_view_async(index).await;
+        }
         let mut index = index;
         for _ in 0..3 {
             let set = self.target_music_set(target_name).await;
             let loaded_stamp = set.stamp_ms();
             let view = self.music_views.get_or_build_async(target_name, Arc::clone(&index), set).await;
+            // A reload that removed the music gate while this build
+            // ran must not leave its fresh entry pinned in the caches.
+            if !self.app_config.target_has_music(target_name) {
+                self.evict_music_target_caches(target_name);
+                return self.music_views.empty_view_async(index).await;
+            }
             if view.set_stamp_ms() >= loaded_stamp {
                 return view;
             }
@@ -1040,7 +1082,19 @@ impl AppState {
         // Continuous publication outran three loads; serve the
         // last pair instead of looping on the request path.
         let set = self.target_music_set(target_name).await;
-        self.music_views.get_or_build_async(target_name, index, set).await
+        let view = self.music_views.get_or_build_async(target_name, Arc::clone(&index), set).await;
+        if !self.app_config.target_has_music(target_name) {
+            self.evict_music_target_caches(target_name);
+            return self.music_views.empty_view_async(index).await;
+        }
+        view
+    }
+
+    /// Drops the cached catalog and view of one target so a target
+    /// without music pins no index or catalog in memory.
+    fn evict_music_target_caches(&self, target_name: &str) {
+        self.music_views.remove(target_name);
+        self.music_target_catalogs.remove(target_name);
     }
 
     /// The empty music view of a request without a user.
@@ -1097,12 +1151,14 @@ mod tests {
                 name: "one".to_string(),
                 content_type: shared::model::LibraryContentType::Music,
                 recursive: true,
+                name_pattern: String::new(),
             },
             MusicScanDir {
                 path: "/two".to_string(),
                 name: "two".to_string(),
                 content_type: shared::model::LibraryContentType::Music,
                 recursive: true,
+                name_pattern: String::new(),
             },
         ];
         Arc::new(MusicIndex::build(&entries, &dirs, ""))
@@ -1351,6 +1407,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn build_lock_entries_do_not_outlive_their_target() {
+        let index = fixture_index();
+        let cache = MusicViewCache::new();
+        let set_one = Arc::new(TargetMusicSet::new([track_id(&index, "One")]));
+        let _view = cache.get_or_build_async("target1", Arc::clone(&index), Arc::clone(&set_one)).await;
+        assert_eq!(cache.cached_views(), 1);
+        assert_eq!(cache.build_locks.lock().unwrap().len(), 0, "a finished build leaves no build lock entry");
+
+        // A builder holding the build lock keeps its entry: removing
+        // it would let a later builder for the same target run on a
+        // second lock beside the holder.
+        let held_lock = Arc::new(tokio::sync::Mutex::new(()));
+        cache.build_locks.lock().unwrap().insert("target1".to_string(), Arc::clone(&held_lock));
+        let held_guard = held_lock.lock().await;
+        cache.remove("target1");
+        assert_eq!(cache.cached_views(), 0, "remove drops the cached view");
+        assert_eq!(cache.build_locks.lock().unwrap().len(), 1, "the build lock of a running builder survives removal");
+        drop(held_guard);
+        drop(held_lock);
+
+        cache.remove("target1");
+        assert_eq!(cache.build_locks.lock().unwrap().len(), 0, "remove prunes the idle build lock entry");
+    }
+
+    #[tokio::test]
     async fn async_builds_for_one_target_coalesce_to_one_view() {
         let index = fixture_index();
         let cache = Arc::new(MusicViewCache::new());
@@ -1418,12 +1499,14 @@ mod tests {
                 name: "one".to_string(),
                 content_type: shared::model::LibraryContentType::Music,
                 recursive: true,
+                name_pattern: String::new(),
             },
             MusicScanDir {
                 path: "/two".to_string(),
                 name: "two".to_string(),
                 content_type: shared::model::LibraryContentType::Music,
                 recursive: true,
+                name_pattern: String::new(),
             },
         ];
         Arc::new(MusicIndex::build(&entries, &dirs, ""))

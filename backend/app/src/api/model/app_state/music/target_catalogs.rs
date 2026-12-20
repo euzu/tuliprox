@@ -8,10 +8,14 @@
 //! an empty set. The playlist update event drops the cached entries
 //! of the published targets, so a new run is visible at once even
 //! when the rewritten file keeps its size and modification time.
-//! Each target carries a generation that invalidation bumps: a load
-//! captures the generation before it reads and stores its result
-//! only while the generation stands, so a load that started before
-//! a rewrite never installs the old set after the invalidation.
+//! Each load captures the target generation registered at its
+//! start and stores its result only while that exact generation
+//! stands; invalidation drops the entry, and the next load
+//! registers a fresh one from a monotonic counter, so a load that
+//! started before a rewrite (or before the target was removed and
+//! recreated) never installs the old set afterwards. Dropping the
+//! entry on invalidation also keeps the generation map bounded by
+//! the targets with a load in flight or a cached entry.
 //! Every load also stamps its set with a strictly increasing time,
 //! which the music view exposes as part of its change stamp.
 
@@ -77,6 +81,10 @@ struct CachedCatalog {
 struct CatalogState {
     entries: HashMap<String, CachedCatalog>,
     generations: HashMap<String, u64>,
+    /// Source of fresh generation values, advanced on every
+    /// registration so a recreated target never reuses the
+    /// generation a stale load captured before its removal.
+    next_generation: u64,
 }
 
 /// Lazy per-target music catalogs with a file-stamp cache. The lock is
@@ -98,32 +106,40 @@ impl MusicTargetCatalogs {
         self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).entries.len()
     }
 
-    /// Drops one target's cached entry and bumps its generation, so
-    /// a load that started earlier cannot install its old result.
-    /// Unknown targets are ignored apart from the generation bump.
+    /// Drops one target's cached entry and its generation, so a
+    /// load that started earlier cannot install its old result.
+    /// Unknown targets are ignored and register nothing.
     pub fn remove(&self, target_name: &str) { self.invalidate(Some(target_name)); }
 
-    /// Drops cached entries and bumps the generation of every
-    /// dropped target. `None` drops every target.
+    /// Drops cached entries and the generations of the dropped
+    /// targets. `None` drops every target. A load in flight finds
+    /// its captured generation gone (or replaced by the fresh one
+    /// a later load registered) and is refused at store time.
     pub fn invalidate(&self, target_name: Option<&str>) {
         let mut state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(name) = target_name {
             state.entries.remove(name);
-            bump_generation(&mut state.generations, name);
+            state.generations.remove(name);
         } else {
             state.entries.clear();
-            for generation in state.generations.values_mut() {
-                *generation = generation.wrapping_add(1);
-            }
+            state.generations.clear();
         }
     }
 
     /// The generation of one target and its cached set when the
-    /// file stamp still matches. Capturing registers the target,
-    /// so a later invalidation bumps even a load in flight.
+    /// file stamp still matches. Capturing registers the target
+    /// with a fresh generation when none stands, so a later
+    /// invalidation refuses even a load in flight.
     fn capture_generation(&self, target_name: &str, key: Option<&CatalogKey>) -> (u64, Option<Arc<TargetMusicSet>>) {
         let mut state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let generation = *state.generations.entry(target_name.to_string()).or_insert(0);
+        let generation = if let Some(generation) = state.generations.get(target_name) {
+            *generation
+        } else {
+            let generation = state.next_generation;
+            state.next_generation = state.next_generation.wrapping_add(1);
+            state.generations.insert(target_name.to_string(), generation);
+            generation
+        };
         let hit = state
             .entries
             .get(target_name)
@@ -172,7 +188,7 @@ impl MusicTargetCatalogs {
         set: Arc<TargetMusicSet>,
     ) -> bool {
         let mut state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if state.generations.get(target_name).copied().unwrap_or(0) != generation {
+        if state.generations.get(target_name).copied() != Some(generation) {
             return false;
         }
         state.entries.insert(target_name.to_string(), CachedCatalog { key, set });
@@ -256,11 +272,6 @@ impl MusicTargetCatalogs {
         }
         Arc::new(TargetMusicSet::empty_stamped(self.next_stamp()))
     }
-}
-
-fn bump_generation(generations: &mut HashMap<String, u64>, target_name: &str) {
-    let generation = generations.entry(target_name.to_string()).or_insert(0);
-    *generation = generation.wrapping_add(1);
 }
 
 fn now_ms() -> i64 {
@@ -462,6 +473,54 @@ mod tests {
         let set = catalogs.get(&config, "music-target").await;
         assert_eq!(set.len(), 2);
         assert!(set.contains("tr-a"));
+    }
+
+    #[tokio::test]
+    async fn remove_and_invalidate_prune_the_generation_entry() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let config = test_config(dir.path());
+        let catalogs = MusicTargetCatalogs::new();
+        save_ids(dir.path(), &["tr-a"]).await;
+        assert!(catalogs.get(&config, "music-target").await.contains("tr-a"));
+        assert_eq!(catalogs.state.lock().unwrap().generations.len(), 1, "a load registers one generation");
+
+        catalogs.remove("music-target");
+        assert_eq!(catalogs.state.lock().unwrap().generations.len(), 0, "remove drops the generation entry");
+
+        catalogs.remove("never-loaded");
+        assert_eq!(
+            catalogs.state.lock().unwrap().generations.len(),
+            0,
+            "removing an unknown target registers no generation"
+        );
+
+        assert!(catalogs.get(&config, "music-target").await.contains("tr-a"));
+        catalogs.invalidate(Some("music-target"));
+        assert_eq!(catalogs.state.lock().unwrap().generations.len(), 0, "invalidate drops the generation entry");
+    }
+
+    #[tokio::test]
+    async fn a_stale_load_never_installs_after_the_target_is_recreated() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let config = test_config(dir.path());
+        let catalogs = MusicTargetCatalogs::new();
+        save_ids(dir.path(), &["tr-old"]).await;
+        let (generation, _) = catalogs.capture_generation("music-target", tracks_key(dir.path()).as_ref());
+
+        // The target goes away and comes back under the same name; a
+        // load for the new incarnation registers a fresh generation.
+        catalogs.remove("music-target");
+        save_ids(dir.path(), &["tr-new"]).await;
+        assert!(catalogs.get(&config, "music-target").await.contains("tr-new"));
+
+        // The load from before the removal must not install its old
+        // set over the recreated target's entry.
+        let old_set = Arc::new(TargetMusicSet::new(["tr-old".to_string()]));
+        assert!(!catalogs.store_if_current("music-target", generation, tracks_key(dir.path()), old_set));
+        let set = catalogs.get(&config, "music-target").await;
+        assert_eq!(set.len(), 1);
+        assert!(set.contains("tr-new"), "the recreated target keeps its own set");
+        assert!(!set.contains("tr-old"));
     }
 
     #[tokio::test]

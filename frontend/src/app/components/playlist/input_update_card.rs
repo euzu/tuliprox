@@ -858,6 +858,9 @@ fn policy_options(
         InputUpdateCapabilities::Rescan => {
             return Rc::new(vec![DropDownOption::new("rescan", Html::from(label("LABEL.RESCAN")), true)]);
         }
+        InputUpdateCapabilities::Rebuild => {
+            return Rc::new(vec![DropDownOption::new("rebuild", Html::from(label("LABEL.REBUILD")), true)]);
+        }
         InputUpdateCapabilities::Disabled => {
             return Rc::new(vec![DropDownOption::new(
                 policy_id(InputRefreshPolicy::NORMAL),
@@ -1249,6 +1252,8 @@ pub fn InputUpdateCard(props: &InputUpdateCardProps) -> Html {
 
                 let action = translate.t(if model.capabilities == InputUpdateCapabilities::Rescan {
                     "LABEL.RESCAN"
+                } else if model.capabilities == InputUpdateCapabilities::Rebuild {
+                    "LABEL.REBUILD"
                 } else {
                     policy_label_key(request_policy)
                 });
@@ -1278,6 +1283,8 @@ pub fn InputUpdateCard(props: &InputUpdateCardProps) -> Html {
         "LABEL.DISABLED"
     } else if model.capabilities == InputUpdateCapabilities::Rescan {
         "LABEL.START_RESCAN"
+    } else if model.capabilities == InputUpdateCapabilities::Rebuild {
+        "LABEL.START_REBUILD"
     } else {
         start_button_label_key(effective_policy)
     });

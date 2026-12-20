@@ -62,6 +62,7 @@ pub fn NowPlaying(props: &NowPlayingProps) -> Html {
     let _render_version = *version;
     let snapshot = engine.snapshot();
     let track = snapshot.current_track.clone();
+    let read_only = super::super::model::use_music_read_only();
 
     let tab = use_state(|| NowPlayingTab::NowPlaying);
     let lyrics = use_state(|| None::<Rc<MusicLyricsDto>>);
@@ -273,14 +274,16 @@ pub fn NowPlaying(props: &NowPlayingProps) -> Html {
             let meta = track_meta_line(&track, &translate.t("LABEL.MUSIC_BROWSE_TRACK_COUNT"));
             html! {
                 <div class="tp__music-now-playing__panel" role="tabpanel" id={panel_id} aria-label={translate.t("LABEL.MUSIC_NOW_PLAYING")}>
-                    <super::super::cards::CoverImage cover_url={track.cover_url.clone()} size={super::super::model::COVER_SIZE_LARGE} class="tp__music-now-playing__cover" />
+                    <super::super::cards::CoverImage cover_url={track.cover_url.clone()} size={super::super::model::COVER_SIZE_LARGE} class="tp__music-now-playing__cover" generated_id={track.id.clone()} generated_name={track.title.clone()} />
                     <h2 class="tp__music-now-playing__title" title={track.title.clone()}>{ &track.title }</h2>
                     <div class="tp__music-now-playing__links">{ artist_link }{ album_link }</div>
                     if !meta.is_empty() { <p class="tp__music-now-playing__meta">{ meta }</p> }
-                    <SeekBar engine={engine.clone()} position_secs={snapshot.position_secs} duration_secs={duration} aria_value_text={snapshot.seek_aria_value_text()} class="tp__music-now-playing__seek" />
+                    <SeekBar engine={engine.clone()} position_secs={snapshot.position_secs} duration_secs={duration} aria_value_text={snapshot.seek_aria_value_text()} live={snapshot.live.is_some()} class="tp__music-now-playing__seek" />
                     <div class="tp__music-now-playing__controls-row">
-                        <TransportButtons engine={engine.clone()} playing={snapshot.playing} shuffle={snapshot.shuffle} />
-                        <IconButton name="music-now-playing-star" icon={if track.starred { "Star" } else { "StarOutline" }} class={if track.starred { "active" } else { "" }} hint={star_label.clone()} aria_label={star_label} onclick={toggle_star} />
+                        <TransportButtons engine={engine.clone()} playing={snapshot.playing} shuffle={snapshot.shuffle} live={snapshot.live.is_some()} />
+                        if !read_only {
+                            <IconButton name="music-now-playing-star" icon={if track.starred { "Star" } else { "StarOutline" }} class={if track.starred { "active" } else { "" }} hint={star_label.clone()} aria_label={star_label} onclick={toggle_star} />
+                        }
                         <span class="tp__music-now-playing__volume-wrap">
                             <VolumeControl engine={engine.clone()} volume={snapshot.volume} muted={snapshot.muted} />
                         </span>

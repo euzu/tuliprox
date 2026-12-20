@@ -228,6 +228,8 @@ async fn prepare_generic_stream_metadata<E: EventSink>(
         | InputType::Stalker
         | InputType::StalkerBatch
         // A plugin input has no provider connection to probe through, same as capabilities() says.
+        | InputType::MusicRadio
+        | InputType::TvChannel
         | InputType::Staged
         | InputType::Plugin => return Ok(PreparedGenericProbeOutcome::Noop),
     };

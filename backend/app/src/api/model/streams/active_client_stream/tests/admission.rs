@@ -95,9 +95,13 @@ pub(in crate::api::model::streams::active_client_stream::tests) fn create_test_a
         geoip,
         metadata_manager,
         music_index: Arc::new(tuliprox_library::library::MusicIndexHolder::new()),
+        music_override_lock: Arc::new(tokio::sync::Mutex::new(())),
+        music_pending_stamp_resets: Arc::new(std::sync::Mutex::new(std::collections::HashMap::default())),
         music_target_catalogs: Arc::new(crate::api::model::MusicTargetCatalogs::new()),
         music_views: Arc::new(crate::api::model::MusicViewCache::new()),
         subsonic_transcodes: Arc::new(crate::api::model::TranscodeGate::new()),
+        radio: Arc::new(crate::api::model::RadioRegistry::new(4)),
+        tv: Arc::new(crate::api::model::TvRegistry::new(4)),
         subsonic_users,
         auth: crate::api::model::AuthState::for_tests(),
         jobs: tuliprox_jobs::JobRegistry::new(),
@@ -108,6 +112,7 @@ pub(in crate::api::model::streams::active_client_stream::tests) fn create_test_a
         member_health: Arc::new(tuliprox_session::MemberHealthIndex::default()),
         failover_switch_registry: Arc::default(),
         plugins: crate::api::model::AppPlugins::default(),
+        shutdown_once: tokio::sync::OnceCell::new(),
     })
 }
 
@@ -153,8 +158,8 @@ pub(in crate::api::model::streams::active_client_stream::tests) async fn start_d
         .expect("deferred provider handle must be retained during grace");
     let test_user = create_test_user("grace-user");
     let test_fingerprint = create_test_fingerprint(deferred_addr);
-    let pending_provider_version = if let Some(token) = session_token {
-        app_state.active_users.pending_provider_version(&test_user.username, token).await
+    let pending_provider_fence = if let Some(token) = session_token {
+        app_state.active_users.pending_provider_fence(&test_user.username, token).await
     } else {
         None
     };
@@ -170,7 +175,7 @@ pub(in crate::api::model::streams::active_client_stream::tests) async fn start_d
         waker: None,
         hold_stream: true,
         capacity_notify: app_state.connection_manager.capacity_notified(),
-        pending_provider_version,
+        pending_provider_fence,
         grace_active_version: None,
         grace_resolution_context: None,
         grace_kind: None,
@@ -820,7 +825,7 @@ async fn test_user_grace_failure_preserves_soft_kind_on_exhausted() {
 
     let pending_version = app_state
         .active_users
-        .pending_provider_version("grace-soft-user", "tok-second")
+        .pending_provider_fence("grace-soft-user", "tok-second")
         .await
         .expect("pending version must be created for tok-second");
 
@@ -857,7 +862,7 @@ async fn test_user_grace_failure_preserves_soft_kind_on_exhausted() {
         waker: None,
         hold_stream: true,
         capacity_notify: app_state.connection_manager.capacity_notified(),
-        pending_provider_version: Some(pending_version),
+        pending_provider_fence: Some(pending_version),
         grace_active_version: None,
         grace_resolution_context: Some(grace_context),
         grace_kind: Some(crate::api::model::ConnectionKind::Soft),
@@ -1073,7 +1078,7 @@ async fn test_user_grace_failure_reentry_suppression_terminates_quietly() {
     };
     let pending_version = app_state
         .active_users
-        .pending_provider_version("grace-reentry-user", "tok-second")
+        .pending_provider_fence("grace-reentry-user", "tok-second")
         .await
         .expect("pending version must be created for tok-second");
 
@@ -1110,7 +1115,7 @@ async fn test_user_grace_failure_reentry_suppression_terminates_quietly() {
         waker: None,
         hold_stream: true,
         capacity_notify: app_state.connection_manager.capacity_notified(),
-        pending_provider_version: Some(pending_version),
+        pending_provider_fence: Some(pending_version),
         grace_active_version: None,
         grace_resolution_context: Some(grace_context),
         grace_kind: Some(crate::api::model::ConnectionKind::Soft),
@@ -1156,7 +1161,7 @@ async fn shared_cleanup_registration_with_stale_identity_is_rejected() {
     let stream_url = "http://provider-1.example/live/shared_stale.ts";
 
     app_state.active_users.add_connection(&addr).await;
-    let (_, stale_identity) = app_state
+    let (_, stale_identity, _) = app_state
         .active_users
         .ensure_user_session_placeholder_with_identity(
             CreateUserSessionParams {

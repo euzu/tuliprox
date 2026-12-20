@@ -55,6 +55,7 @@ async fn stable_recording_route_rejects_target_and_input_from_different_sources(
 
     let response = super::super::playlist_recording_stream(
         fingerprint,
+        axum::http::Method::HEAD,
         AxumPath((token, "live".to_string(), 42)),
         Query(super::super::RecordingStreamQuery {
             target_name: "stable-target".to_string(),

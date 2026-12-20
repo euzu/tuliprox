@@ -249,6 +249,70 @@ async fn activate_session_before_stream_open_pre_resolved_grace_period_materiali
 }
 
 #[tokio::test]
+async fn pre_resolved_grace_activation_returns_the_materialized_transition_version() {
+    let app_state = create_test_app_state_with_stream_config(crate::model::StreamConfig {
+        retry: true,
+        metrics_enabled: true,
+        buffer: None,
+        grace_period_millis: 2_000,
+        grace_period_timeout_secs: 8,
+        grace_period_hold_stream: true,
+        hls_session_ttl_secs: 10,
+        catchup_session_ttl_secs: 10,
+        provider_affinity_ttl_secs: 120,
+        hls_wrap_media_playlist: true,
+        throttle_str: None,
+        throttle_kbps: 0,
+        shared_burst_buffer_mb: 1,
+        shared_burst_secs: 3,
+        shared_subscriber_idle_timeout_secs: 300,
+        cleanup_queue_capacity: 4096,
+        recent_eviction_reentry_ttl: std::time::Duration::from_millis(1500),
+        admission_strategies: Some(vec![AdmissionStrategy::GraceHoldStream]),
+    });
+    let addr: SocketAddr = "127.0.0.1:55237".parse().unwrap_or_else(|_| unreachable!());
+    let fingerprint = create_test_fingerprint(addr);
+    let input = app_state.app_config.sources.load().inputs[0].clone();
+    let mut user = ProxyUserCredentials::default();
+    user.username = "grace-version-user".to_string();
+    user.max_connections = 1;
+    let mut channel = create_test_live_channel("http://provider-1.example/live/55237.m3u8");
+    channel.item_type = PlaylistItemType::LiveHls;
+    channel.virtual_id = 55237;
+
+    let activation = activate_session_before_stream_open(
+        &app_state,
+        SessionActivationRequest {
+            fingerprint: &fingerprint,
+            input: input.as_ref(),
+            user: &user,
+            session_token: "tok-grace-version",
+            request_class: None,
+            virtual_id: VirtualId::new(channel.virtual_id),
+            item_type: PlaylistItemType::LiveHls,
+            stream_url: channel.url.as_ref(),
+            connection_permission: UserConnectionPermission::GracePeriod,
+            connection_kind: crate::api::model::ConnectionKind::Normal,
+            granted_grace_mode: Some(crate::api::model::GraceMode::Hold),
+            socket_bound: true,
+        },
+    )
+    .await;
+
+    let session = app_state
+        .active_users
+        .get_user_session(&user.username, "tok-grace-version")
+        .await
+        .expect("grace session materialized");
+    assert_eq!(
+        activation.placeholder_transition_version,
+        Some(session.transition_version),
+        "the returned version must fence the session as materialized, not as created"
+    );
+    assert_eq!(activation.placeholder_identity, Some(session.identity()));
+}
+
+#[tokio::test]
 async fn pre_resolved_instant_grace_creates_counted_live_session() {
     let app_state = create_test_app_state();
     let addr: SocketAddr = "127.0.0.1:55233".parse().unwrap_or_else(|_| unreachable!());

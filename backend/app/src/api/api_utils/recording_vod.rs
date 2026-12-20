@@ -338,7 +338,7 @@ pub(crate) async fn serve_recording_vod(
     let user_session =
         app_state.active_users.get_and_update_user_session(&user.username, &playback_session_token).await;
     let playback_id = effective_playback_id_for_user(&app_state.app_config.config.load(), user, req_headers);
-    let (admission, _grace_mode, request_class) = resolve_playback_request_admission_with_playback_id(
+    let (admission, grace_mode, request_class) = resolve_playback_request_admission_with_playback_id(
         &app_state.admission_ctx(),
         user,
         fingerprint,
@@ -395,6 +395,7 @@ pub(crate) async fn serve_recording_vod(
         crate::api::model::ConnectionKind::Normal,
         Some(playback_session_token.as_str()),
         Some(request_class),
+        grace_mode,
         stream,
     )
     .await

@@ -1,6 +1,7 @@
 use crate::{
     app::components::{
         playlist::explorer::{
+            bulk_tools::item_override_key,
             identity::Id,
             sort::{epg_badge_label_key, is_edited, item_chno},
         },
@@ -9,7 +10,7 @@ use crate::{
     },
     i18n::use_translation,
 };
-use shared::model::UiPlaylistItem;
+use shared::model::{OverrideItemKind, UiPlaylistItem};
 use std::rc::Rc;
 use wasm_bindgen::JsCast;
 use yew::prelude::*;
@@ -50,6 +51,8 @@ pub struct ExplorerLiveViewProps {
     pub on_popup_menu: Callback<(Rc<UiPlaylistItem>, MouseEvent)>,
     #[prop_or_default]
     pub selected_ids: Rc<std::collections::HashSet<u32>>,
+    #[prop_or_default]
+    pub hidden_ids: Rc<std::collections::HashSet<(String, OverrideItemKind, String)>>,
     #[prop_or_default]
     pub on_toggle_select: Callback<u32>,
     #[prop_or_default]
@@ -112,6 +115,7 @@ pub fn ExplorerLiveView(props: &ExplorerLiveViewProps) -> Html {
         let on_popup_menu = props.on_popup_menu.clone();
         let on_select_item = props.on_select_item.clone();
         let selected_ids = props.selected_ids.clone();
+        let hidden_ids = props.hidden_ids.clone();
         let on_toggle_select = props.on_toggle_select.clone();
 
         Callback::<(usize, usize, Rc<UiPlaylistItem>), Html>::from(
@@ -213,6 +217,13 @@ pub fn ExplorerLiveView(props: &ExplorerLiveViewProps) -> Html {
                     Some(LiveTableColumn::Badges) => {
                         html! {
                             <span class="row-cell-badges badges">
+                                {
+                                    if hidden_ids.contains(&item_override_key(&pli)) {
+                                        html! { <span class="hidden">{ translate.t("LABEL.EXPLORER_HIDDEN") }</span> }
+                                    } else {
+                                        html! {}
+                                    }
+                                }
                                 {
                                     if is_edited(&pli) {
                                         html! { <span class="ed">{ "✎ " }{ translate.t("LABEL.EXPLORER_EDITED_BADGE") }</span> }

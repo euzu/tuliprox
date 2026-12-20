@@ -13,7 +13,19 @@ pub struct CatalogGeneration {
     pub catalog_revision: u32,
     pub target_name: Option<String>,
     pub cluster: XtreamCluster,
+    /// Incremented on every cluster switch, including returning to
+    /// a cluster already visited: a save dispatched in an earlier
+    /// visit to the same cluster must not publish its undo snapshot
+    /// into the later visit.
+    pub cluster_visit: u64,
 }
+
+/// Payload of a bulk save completion: the dispatch generation, the
+/// save-start rows the patched rows were derived from (`None` for
+/// captures that already merged onto the current rows), and the
+/// patched rows themselves.
+pub type BulkSavedRows =
+    (CatalogGeneration, Option<Vec<Rc<shared::model::UiPlaylistItem>>>, Vec<shared::model::UiPlaylistItem>);
 
 impl CatalogGeneration {
     /// Returns `true` when `current` still belongs to the same source reload, target, and cluster.
@@ -194,6 +206,7 @@ mod tests {
             catalog_revision: 3,
             target_name: Some("main".to_string()),
             cluster: XtreamCluster::Live,
+            cluster_visit: 0,
         };
         let after_local_edit = CatalogGeneration { catalog_revision: 4, ..base.clone() };
         let after_reload = CatalogGeneration { source_revision: 2, catalog_revision: 4, ..base.clone() };

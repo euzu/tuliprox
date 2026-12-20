@@ -31,6 +31,7 @@ fn scan_dir(path: &str) -> MusicScanDir {
         name: String::new(),
         content_type: LibraryContentType::Music,
         recursive: true,
+        name_pattern: String::new(),
     }
 }
 
@@ -491,6 +492,7 @@ fn overlapping_folders_keep_separate_directory_nodes() {
             name: String::new(),
             content_type: LibraryContentType::Music,
             recursive: false,
+            name_pattern: String::new(),
         },
     ];
     let index = build(&entries, &dirs);
@@ -521,6 +523,7 @@ fn overlapping_folder_dir_id_stays_stable_when_sibling_gains_a_track() {
             name: String::new(),
             content_type: LibraryContentType::Music,
             recursive: false,
+            name_pattern: String::new(),
         },
     ];
     let deep_only = build(&[track("/music/archive/sub/Deep.mp3", "Deep", "Artist", "Album")], &dirs);
@@ -886,6 +889,164 @@ fn embedded_cover_prefers_thumbnail_and_folder_cover_keeps_path() {
 }
 
 #[test]
+fn deezer_artwork_fills_uncovered_album_track_and_artist_only() {
+    use crate::library::{album_cache_key, artist_cache_key, DeezerArtwork};
+    use std::collections::HashMap;
+
+    let plain = track("/lib/a/01.mp3", "Song", "Artist", "Album");
+    let mut embedded = track("/lib/b/01.mp3", "Embedded", "Other", "EmbeddedAlbum");
+    embedded.thumbnail_hash = Some("hash123".to_string());
+    if let MediaMetadata::Music(metadata) = &mut embedded.metadata {
+        metadata.cover_path = Some("/metadata/thumbnails/hash123.jpg".to_string());
+    }
+    let solo = track("/lib/c/01.mp3", "Tune", "Solo", "Bare");
+
+    let deezer = DeezerArtwork {
+        albums: HashMap::from([
+            (album_cache_key("Artist", "Album"), "dz-album.jpg".to_string()),
+            (album_cache_key("Other", "EmbeddedAlbum"), "dz-other.jpg".to_string()),
+        ]),
+        artists: HashMap::from([(artist_cache_key("Solo"), "dz-solo.jpg".to_string())]),
+        folders: HashMap::new(),
+    };
+
+    let index = MusicIndex::build_with_deezer(&[plain, embedded, solo], &[scan_dir("/lib")], ARTICLES, &deezer);
+    assert_eq!(index.tracks().len(), 3);
+    assert_eq!(
+        index.tracks()[0].cover,
+        Some(super::MusicCover::Deezer(Arc::from("dz-album.jpg"))),
+        "track without art gets the Deezer album cover"
+    );
+    assert_eq!(
+        index.tracks()[1].cover,
+        Some(super::MusicCover::Thumbnail(Arc::from("hash123"))),
+        "embedded art always wins over Deezer"
+    );
+    assert_eq!(index.tracks()[2].cover, None, "no Deezer entry means no cover");
+
+    let album = index.albums().iter().find(|album| album.name.as_ref() == "Album").expect("album fixture");
+    assert_eq!(album.cover, Some(super::MusicCover::Deezer(Arc::from("dz-album.jpg"))));
+    let embedded_album =
+        index.albums().iter().find(|album| album.name.as_ref() == "EmbeddedAlbum").expect("embedded album fixture");
+    assert_eq!(embedded_album.cover, Some(super::MusicCover::Thumbnail(Arc::from("hash123"))));
+
+    assert_eq!(artist_named(&index, "Artist").cover, Some(super::MusicCover::Deezer(Arc::from("dz-album.jpg"))));
+    assert_eq!(artist_named(&index, "Solo").cover, Some(super::MusicCover::Deezer(Arc::from("dz-solo.jpg"))));
+}
+
+fn rule_c_track(path: &str, title: &str, album: &str) -> MetadataCacheEntry {
+    use crate::library::UNKNOWN_ARTIST;
+    entry(
+        path,
+        MusicMetadata {
+            title: title.to_string(),
+            artist: UNKNOWN_ARTIST.to_string(),
+            album_artist: Some(UNKNOWN_ARTIST.to_string()),
+            album: album.to_string(),
+            artists: vec![UNKNOWN_ARTIST.to_string()],
+            album_artists: vec![UNKNOWN_ARTIST.to_string()],
+            ..MusicMetadata::default()
+        },
+    )
+}
+
+#[test]
+fn resolved_artist_folder_groups_tracks_under_the_folder_artist_and_hit_albums() {
+    use crate::library::{folder_cache_key, FolderDecision, FolderRole};
+    use std::{
+        collections::{BTreeMap, HashMap},
+        path::Path,
+    };
+
+    let entries = vec![
+        rule_c_track("/lib/DarioMoreno/Away.mp3", "Away", "Dario Moreno"),
+        rule_c_track("/lib/DarioMoreno/Canim.mp3", "Canim", "Dario Moreno"),
+    ];
+    let decision = FolderDecision {
+        role: FolderRole::Artist,
+        artist: Some("Dario Moreno".to_string()),
+        track_albums: BTreeMap::from([
+            ("Away.mp3".to_string(), "First Album".to_string()),
+            ("Canim.mp3".to_string(), "Second Album".to_string()),
+        ]),
+        fingerprint: "fp".to_string(),
+        updated_at: 1,
+    };
+    let deezer = crate::library::DeezerArtwork {
+        folders: HashMap::from([(folder_cache_key(Path::new("/lib"), Path::new("DarioMoreno")), decision)]),
+        ..Default::default()
+    };
+    let index = MusicIndex::build_with_deezer(&entries, &[scan_dir("/lib")], ARTICLES, &deezer);
+    assert_eq!(index.artists().len(), 1);
+    assert_eq!(index.artists()[0].name.as_ref(), "Dario Moreno");
+    let mut album_names: Vec<&str> = index.albums().iter().map(|album| album.name.as_ref()).collect();
+    album_names.sort_unstable();
+    assert_eq!(album_names, vec!["First Album", "Second Album"]);
+    let away = index.tracks().iter().find(|track| track.title.as_ref() == "Away").expect("away track");
+    assert_eq!(away.album_name.as_ref(), "First Album");
+    let album = index.albums().iter().find(|album| album.name.as_ref() == "First Album").expect("first album");
+    assert_eq!(index.artists()[album.album_artist_id].name.as_ref(), "Dario Moreno");
+}
+
+#[test]
+fn resolved_album_folder_keeps_the_album_and_takes_the_hit_album_artist() {
+    use crate::library::{folder_cache_key, FolderDecision, FolderRole, UNKNOWN_ARTIST};
+    use std::{collections::HashMap, path::Path};
+
+    let entries = vec![rule_c_track("/lib/Derleme/Alpha.mp3", "Alpha", "Derleme")];
+    let decision = FolderDecision {
+        role: FolderRole::Album,
+        artist: Some("Various Artists".to_string()),
+        track_albums: std::collections::BTreeMap::new(),
+        fingerprint: "fp".to_string(),
+        updated_at: 1,
+    };
+    let deezer = crate::library::DeezerArtwork {
+        folders: HashMap::from([(folder_cache_key(Path::new("/lib"), Path::new("Derleme")), decision)]),
+        ..Default::default()
+    };
+    let index = MusicIndex::build_with_deezer(&entries, &[scan_dir("/lib")], ARTICLES, &deezer);
+    assert_eq!(index.albums().len(), 1);
+    assert_eq!(index.albums()[0].name.as_ref(), "Derleme");
+    assert_eq!(index.artists()[index.albums()[0].album_artist_id].name.as_ref(), "Various Artists");
+    assert!(index.artists().iter().any(|artist| artist.name.as_ref() == UNKNOWN_ARTIST));
+    assert_eq!(index.tracks()[0].album_name.as_ref(), "Derleme");
+}
+
+#[test]
+fn pattern_root_keeps_pattern_names_even_with_a_stored_folder_decision() {
+    use crate::library::{folder_cache_key, FolderDecision, FolderRole, UNKNOWN_ARTIST};
+    use std::{collections::HashMap, path::Path};
+
+    let entries = vec![
+        rule_c_track("/pattern/DarioMoreno/Away.mp3", "Away", "Dario Moreno"),
+        rule_c_track("/pattern/DarioMoreno/Canim.mp3", "Canim", "Dario Moreno"),
+    ];
+    let decision = FolderDecision {
+        role: FolderRole::Artist,
+        artist: Some("Dario Moreno".to_string()),
+        track_albums: std::collections::BTreeMap::from([
+            ("Away.mp3".to_string(), "First Album".to_string()),
+            ("Canim.mp3".to_string(), "Second Album".to_string()),
+        ]),
+        fingerprint: "fp".to_string(),
+        updated_at: 1,
+    };
+    let deezer = crate::library::DeezerArtwork {
+        folders: HashMap::from([(folder_cache_key(Path::new("/pattern"), Path::new("DarioMoreno")), decision)]),
+        ..Default::default()
+    };
+    let pattern_dir = MusicScanDir { name_pattern: "{artist}/{album}/{title}".to_string(), ..scan_dir("/pattern") };
+    let index = MusicIndex::build_with_deezer(&entries, &[pattern_dir], ARTICLES, &deezer);
+    assert_eq!(index.artists().len(), 1);
+    assert_eq!(index.artists()[0].name.as_ref(), UNKNOWN_ARTIST);
+    assert_eq!(index.albums().len(), 1);
+    assert_eq!(index.albums()[0].name.as_ref(), "Dario Moreno");
+    assert_eq!(index.tracks()[0].album_name.as_ref(), "Dario Moreno");
+    assert_eq!(index.tracks()[1].album_name.as_ref(), "Dario Moreno");
+}
+
+#[test]
 fn native_pathbuf_paths_build_tree_and_title_fallback() {
     let root = std::env::temp_dir().join("tuliprox-music-index-test");
     let album_dir = root.join("Artist").join("Album");
@@ -1029,6 +1190,7 @@ fn folder_names_come_from_the_directory_names_and_ids_stay_position_based() {
         name: name.to_string(),
         content_type: LibraryContentType::Music,
         recursive: true,
+        name_pattern: String::new(),
     };
     // Without names the folders carry the last path component.
     let unnamed = build(&entries, &[scan_dir("/one"), scan_dir("/two")]);
@@ -1183,6 +1345,7 @@ fn non_recursive_music_root_excludes_subdirectory_tracks_from_index() {
         name: String::new(),
         content_type: LibraryContentType::Music,
         recursive: false,
+        name_pattern: String::new(),
     }];
     let index = build(&entries, &dirs);
     let paths: Vec<&str> = index.tracks().iter().map(|track| track.path.as_ref()).collect();
@@ -1200,6 +1363,46 @@ fn rebuild_flight_coalesces_triggers_into_one_follow_up() {
     assert!(follow_up.generation() > first_generation);
     assert!(follow_up.finish().is_none(), "clean flight releases the slot");
     assert!(holder.try_begin_rebuild().is_some(), "slot is free for the next trigger");
+}
+
+#[test]
+fn older_success_invalidation_preserves_newer_rebuild_retry() {
+    // Losing order: the older rebuild finishes and releases the
+    // flight, a newer rebuild begins and fails and claims the
+    // retry, and only then does the older success invalidate.
+    // The newer retry must survive the older invalidation.
+    let holder = MusicIndexHolder::new();
+    let first = holder.try_begin_rebuild().expect("first flight claims the slot");
+    let first_generation = first.generation();
+    assert!(first.finish().is_none(), "clean first flight releases the slot");
+
+    let second = holder.try_begin_rebuild().expect("newer flight claims the slot");
+    assert!(second.generation() > first_generation);
+    assert!(second.finish().is_none(), "clean newer flight releases the slot");
+    let retry_claim = holder.claim_rebuild_retry().expect("newer failure claims the retry");
+
+    holder.invalidate_rebuild_retry_for_generation(first_generation);
+    assert!(
+        holder.release_rebuild_retry(retry_claim),
+        "an older success must not cancel a retry a newer rebuild scheduled"
+    );
+}
+
+#[test]
+fn rebuild_retry_claim_coalesces_to_one_pending_timer() {
+    let holder = MusicIndexHolder::new();
+    let first = holder.claim_rebuild_retry().expect("first failure claims the retry");
+    assert_eq!(holder.claim_rebuild_retry(), None, "a second failure must not claim a second timer");
+    assert!(!holder.release_rebuild_retry(first + 999), "a foreign retry id cannot release the claim");
+    assert!(holder.release_rebuild_retry(first), "the owning timer releases its claim when it fires");
+    let second = holder.claim_rebuild_retry().expect("a later failure claims the retry again");
+    assert!(second > first);
+    let flight = holder.try_begin_rebuild().expect("a successful rebuild claims the flight");
+    let generation = flight.generation();
+    assert!(flight.finish().is_none(), "clean flight releases the slot");
+    holder.invalidate_rebuild_retry_for_generation(generation);
+    assert!(!holder.release_rebuild_retry(second), "a successful rebuild invalidates the pending timer");
+    assert!(holder.claim_rebuild_retry().is_some(), "invalidation frees the claim for the next failure");
 }
 
 #[test]
@@ -1253,6 +1456,52 @@ fn rebuild_flight_slot_frees_when_the_worker_future_is_dropped_without_finish() 
 }
 
 #[test]
+fn deezer_job_slot_frees_when_its_guard_drops() {
+    let holder = MusicIndexHolder::new();
+    assert!(!holder.deezer_job_running(), "no deezer job at rest");
+    {
+        let guard = holder.try_begin_deezer_job().expect("first job claims the slot");
+        assert!(holder.deezer_job_running(), "claimed slot reads as running");
+        assert!(holder.try_begin_deezer_job().is_none(), "overlapping trigger skips while a job runs");
+        drop(guard);
+    }
+    assert!(!holder.deezer_job_running(), "dropped guard releases the slot");
+    let guard = holder.try_begin_deezer_job().expect("slot is free after the guard dropped");
+    drop(guard);
+    let other = MusicIndexHolder::new();
+    let held = other.try_begin_deezer_job().expect("a second holder claims its own slot");
+    assert!(holder.try_begin_deezer_job().is_some(), "holders do not contend on one slot");
+    drop(held);
+}
+
+#[test]
+fn deezer_job_coalesces_triggers_into_one_follow_up() {
+    let holder = MusicIndexHolder::new();
+    let first = holder.try_begin_deezer_job().expect("first job claims the slot");
+    assert!(holder.try_begin_deezer_job().is_none(), "trigger during a job marks dirty only");
+    assert!(holder.try_begin_deezer_job().is_none(), "repeated triggers still coalesce");
+    let follow_up = first.finish().expect("dirty job hands out one follow-up");
+    assert!(holder.deezer_job_running(), "the follow-up job holds the slot");
+    assert!(follow_up.finish().is_none(), "clean job releases the slot");
+    assert!(!holder.deezer_job_running(), "released slot reads as idle");
+    let guard = holder.try_begin_deezer_job().expect("slot is free for the next trigger");
+    drop(guard);
+}
+
+#[test]
+fn deezer_job_slot_frees_when_the_guard_drops_without_finish() {
+    let holder = MusicIndexHolder::new();
+    {
+        let guard = holder.try_begin_deezer_job().expect("first job claims the slot");
+        assert!(holder.try_begin_deezer_job().is_none(), "trigger during the job marks dirty only");
+        drop(guard);
+    }
+    assert!(!holder.deezer_job_running(), "dropped guard releases the slot");
+    let guard = holder.try_begin_deezer_job().expect("slot is free after the dirty job was dropped");
+    assert!(guard.finish().is_none(), "a dropped dirty flag must not hand out a stale follow-up");
+}
+
+#[test]
 fn rebuild_flight_never_strands_dirty_without_a_worker() {
     for _round in 0..3000 {
         let holder = Arc::new(MusicIndexHolder::new());
@@ -1302,4 +1551,253 @@ fn keyed_listener_scans_finish_exactly_once_per_run() {
     assert!(holder.listener_scan_started_key("run-c:3"));
     holder.reset_listener_scans();
     assert!(!holder.is_scanning(), "reset drops keyed listener scans");
+}
+
+#[test]
+fn overrides_win_over_tags_and_custom_cover_wins_over_embedded_art() {
+    use crate::library::TrackMetadataOverride;
+    use std::collections::BTreeMap;
+
+    let mut embedded = track("/lib/Band/Album/01 - One.mp3", "Tag One", "Tag Artist", "Tag Album");
+    embedded.thumbnail_hash = Some("hash123".to_string());
+    let folder_art = entry(
+        "/lib/Band/Album/02 - Two.mp3",
+        MusicMetadata {
+            title: "Tag Two".to_string(),
+            artist: "Tag Artist".to_string(),
+            album: "Tag Album".to_string(),
+            album_artist: Some("Tag Artist".to_string()),
+            cover_path: Some("/lib/Band/Album/cover.jpg".to_string()),
+            ..MusicMetadata::default()
+        },
+    );
+    let overrides: BTreeMap<String, TrackMetadataOverride> = BTreeMap::from([
+        (
+            "/lib/Band/Album/01 - One.mp3".to_string(),
+            TrackMetadataOverride {
+                title: Some("Override One".to_string()),
+                genres: Some(vec!["Jazz".to_string()]),
+                cover_file: Some("tr-custom.jpg".to_string()),
+                ..TrackMetadataOverride::default()
+            },
+        ),
+        (
+            "/lib/Band/Album/02 - Two.mp3".to_string(),
+            TrackMetadataOverride { title: Some("Override Two".to_string()), ..TrackMetadataOverride::default() },
+        ),
+    ]);
+    let index = MusicIndex::build_with_deezer_and_overrides(
+        &[embedded, folder_art],
+        &[scan_dir("/lib")],
+        ARTICLES,
+        &crate::library::DeezerArtwork::default(),
+        &overrides,
+    );
+    let one = index.tracks().iter().find(|t| t.path.as_ref() == "/lib/Band/Album/01 - One.mp3").expect("one");
+    assert_eq!(one.title.as_ref(), "Override One");
+    assert_eq!(
+        one.cover,
+        Some(super::MusicCover::Custom(Arc::from("tr-custom.jpg"))),
+        "custom cover wins over embedded"
+    );
+    let genre_names: Vec<String> = one.genre_ids.iter().map(|id| index.genres()[*id].name.to_string()).collect();
+    assert_eq!(genre_names, vec!["Jazz".to_string()]);
+    let two = index.tracks().iter().find(|t| t.path.as_ref() == "/lib/Band/Album/02 - Two.mp3").expect("two");
+    assert_eq!(two.title.as_ref(), "Override Two");
+    assert_eq!(
+        two.cover,
+        Some(super::MusicCover::Path(Arc::from("/lib/Band/Album/cover.jpg"))),
+        "folder art stays when no custom cover exists"
+    );
+}
+
+#[test]
+fn album_cover_prefers_thumbnail_over_deezer_and_custom_over_thumbnail() {
+    let deezer_track = entry(
+        "/lib/Artist/Album/01.mp3",
+        MusicMetadata {
+            title: "First".to_string(),
+            artist: "Artist".to_string(),
+            album_artist: Some("Artist".to_string()),
+            album: "Album".to_string(),
+            track: Some(1),
+            ..MusicMetadata::default()
+        },
+    );
+    let mut thumb_track = entry(
+        "/lib/Artist/Album/02.mp3",
+        MusicMetadata {
+            title: "Second".to_string(),
+            artist: "Artist".to_string(),
+            album_artist: Some("Artist".to_string()),
+            album: "Album".to_string(),
+            track: Some(2),
+            ..MusicMetadata::default()
+        },
+    );
+    thumb_track.thumbnail_hash = Some("thumb-02".to_string());
+    let entries = vec![deezer_track, thumb_track];
+    let deezer = crate::library::DeezerArtwork {
+        albums: std::collections::HashMap::from([(
+            crate::library::track_cache_key("Artist", "First"),
+            "deezer.jpg".to_string(),
+        )]),
+        artists: std::collections::HashMap::new(),
+        folders: std::collections::HashMap::new(),
+    };
+    let dirs = vec![scan_dir("/lib")];
+    let index = MusicIndex::build_with_deezer(&entries, &dirs, ARTICLES, &deezer);
+    assert_eq!(index.albums().len(), 1);
+    assert_eq!(
+        index.albums()[0].cover,
+        Some(super::MusicCover::Thumbnail(Arc::from("thumb-02"))),
+        "embedded art of a later track wins over Deezer art of the first track"
+    );
+
+    let overrides = std::collections::BTreeMap::from([(
+        "/lib/Artist/Album/02.mp3".to_string(),
+        crate::library::TrackMetadataOverride {
+            cover_file: Some("custom.png".to_string()),
+            ..crate::library::TrackMetadataOverride::default()
+        },
+    )]);
+    let index = MusicIndex::build_with_deezer_and_overrides(&entries, &dirs, ARTICLES, &deezer, &overrides);
+    assert_eq!(index.albums().len(), 1);
+    assert_eq!(
+        index.albums()[0].cover,
+        Some(super::MusicCover::Custom(Arc::from("custom.png"))),
+        "a custom cover wins over embedded and Deezer art"
+    );
+}
+
+#[test]
+fn artist_cover_prefers_custom_of_later_album_over_deezer_of_earlier_album() {
+    let deezer_entry = entry(
+        "/lib/Artist/Alpha/01.mp3",
+        MusicMetadata {
+            title: "Alpha Song".to_string(),
+            artist: "Artist".to_string(),
+            album_artist: Some("Artist".to_string()),
+            album: "Alpha".to_string(),
+            track: Some(1),
+            year: Some(2000),
+            ..MusicMetadata::default()
+        },
+    );
+    let custom_entry = entry(
+        "/lib/Artist/Beta/01.mp3",
+        MusicMetadata {
+            title: "Beta Song".to_string(),
+            artist: "Artist".to_string(),
+            album_artist: Some("Artist".to_string()),
+            album: "Beta".to_string(),
+            track: Some(1),
+            year: Some(2001),
+            ..MusicMetadata::default()
+        },
+    );
+    let entries = vec![deezer_entry, custom_entry];
+    let deezer = crate::library::DeezerArtwork {
+        albums: std::collections::HashMap::from([(
+            crate::library::album_cache_key("Artist", "Alpha"),
+            "deezer.jpg".to_string(),
+        )]),
+        artists: std::collections::HashMap::new(),
+        folders: std::collections::HashMap::new(),
+    };
+    let overrides = std::collections::BTreeMap::from([(
+        "/lib/Artist/Beta/01.mp3".to_string(),
+        crate::library::TrackMetadataOverride {
+            cover_file: Some("custom.png".to_string()),
+            ..crate::library::TrackMetadataOverride::default()
+        },
+    )]);
+    let index =
+        MusicIndex::build_with_deezer_and_overrides(&entries, &[scan_dir("/lib")], ARTICLES, &deezer, &overrides);
+    let artist = artist_named(&index, "Artist");
+    assert_eq!(
+        artist.cover,
+        Some(super::MusicCover::Custom(Arc::from("custom.png"))),
+        "the custom cover of the later album wins over Deezer art of the earlier album"
+    );
+}
+
+#[test]
+fn artist_override_moves_untagged_album_out_of_unknown_artist() {
+    use crate::library::UNKNOWN_ARTIST;
+    let entries = vec![rule_c_track("/lib/DarioMoreno/Canim.mp3", "Canim", "Dario Moreno")];
+    let overrides = std::collections::BTreeMap::from([(
+        "/lib/DarioMoreno/Canim.mp3".to_string(),
+        crate::library::TrackMetadataOverride {
+            artist: Some("Dario Moreno".to_string()),
+            ..crate::library::TrackMetadataOverride::default()
+        },
+    )]);
+    let index = MusicIndex::build_with_deezer_and_overrides(
+        &entries,
+        &[scan_dir("/lib")],
+        ARTICLES,
+        &crate::library::DeezerArtwork::default(),
+        &overrides,
+    );
+    let dario = artist_named(&index, "Dario Moreno");
+    assert_eq!(dario.album_count, 1);
+    assert!(dario.is_album_artist);
+    assert!(!index.artists().iter().any(|artist| artist.name.as_ref() == UNKNOWN_ARTIST));
+}
+
+#[test]
+fn artist_override_follows_pattern_derived_album_artist() {
+    let path = "/pattern/Album Folder/Artist Folder/Song.mp3";
+    let entries = vec![entry(
+        path,
+        MusicMetadata {
+            title: "Song".to_string(),
+            artist: "Artist Folder".to_string(),
+            album_artist: Some("Artist Folder".to_string()),
+            album: "Album Folder".to_string(),
+            artists: vec!["Artist Folder".to_string()],
+            album_artists: vec!["Artist Folder".to_string()],
+            source: crate::library::MetadataSource::EmbeddedTags,
+            ..MusicMetadata::default()
+        },
+    )];
+    let overrides = std::collections::BTreeMap::from([(
+        path.to_string(),
+        crate::library::TrackMetadataOverride {
+            artist: Some("Override Artist".to_string()),
+            ..crate::library::TrackMetadataOverride::default()
+        },
+    )]);
+    let dir = MusicScanDir { name_pattern: "{album}/{artist}/{title}".to_string(), ..scan_dir("/pattern") };
+    let index = MusicIndex::build_with_deezer_and_overrides(
+        &entries,
+        &[dir],
+        ARTICLES,
+        &crate::library::DeezerArtwork::default(),
+        &overrides,
+    );
+    assert_eq!(index.tracks().len(), 1);
+    assert_eq!(index.tracks()[0].album_artist_ids.len(), 1);
+    assert_eq!(
+        index.artists()[index.tracks()[0].album_artist_ids[0]].name.as_ref(),
+        "Override Artist",
+        "an artist override follows the pattern-derived album artist"
+    );
+}
+
+#[test]
+fn unknown_artist_never_receives_deezer_artist_cover() {
+    use crate::library::UNKNOWN_ARTIST;
+    let entries = vec![rule_c_track("/lib/Mix/Song.mp3", "Song", "Mix")];
+    let deezer = crate::library::DeezerArtwork {
+        artists: std::collections::HashMap::from([(
+            crate::library::artist_cache_key(UNKNOWN_ARTIST),
+            "bogus.jpg".to_string(),
+        )]),
+        ..Default::default()
+    };
+    let index = MusicIndex::build_with_deezer(&entries, &[scan_dir("/lib")], ARTICLES, &deezer);
+    let unknown = artist_named(&index, UNKNOWN_ARTIST);
+    assert_eq!(unknown.cover, None);
 }

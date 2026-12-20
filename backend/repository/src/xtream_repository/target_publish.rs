@@ -59,6 +59,10 @@ use uuid::Uuid;
 /// `StorageKey` enum matched per item used to be the only thing recording which.
 /// Both keys are `#[serde(transparent)]` over `u32`, so the on-disk encoding is
 /// unchanged either way (see the codec test in `backend/btree`).
+/// Writes every collection and reports, next to the first write
+/// error, whether any lineup database was renamed into place: a
+/// cluster that committed before a later step failed (for example
+/// its sorted-index publish) still counts as written.
 pub(super) async fn write_playlists_to_file<K, F>(
     app_config: &Arc<AppConfig>,
     storage_path: &Path,
@@ -67,11 +71,13 @@ pub(super) async fn write_playlists_to_file<K, F>(
     collections: Vec<(XtreamCluster, Vec<XtreamPlaylistItem>)>,
     replace_empty_clusters: ClusterFlags,
     publication: Option<&OrdinaryPublication>,
-) -> Result<(), TuliproxError>
+) -> (bool, Result<(), TuliproxError>)
 where
     K: PlaylistKey,
     F: Fn(&XtreamPlaylistItem) -> K + Copy + Send + 'static,
 {
+    let mut committed_any = false;
+    let mut first_error: Option<TuliproxError> = None;
     for (cluster, playlist) in collections {
         if playlist.is_empty() && !replace_empty_clusters.contains(cluster_flag(cluster)) {
             continue;
@@ -80,12 +86,17 @@ where
 
         // Acquire FileLockManager lock (async, in-process coordination)
         let file_lock = app_config.file_locks.write_lock(&xtream_path).await;
-        OrdinaryPublication::begin(publication)?;
+        if let Err(err) = OrdinaryPublication::begin(publication) {
+            if first_error.is_none() {
+                first_error = Some(err);
+            }
+            continue;
+        }
 
         // Move all B+Tree building and I/O to spawn_blocking
         // We take ownership of `playlist` here (no cloning needed)
         let path_clone = xtream_path.clone();
-        tokio::task::spawn_blocking(move || -> Result<(), std::io::Error> {
+        let outcome = tokio::task::spawn_blocking(move || -> (bool, std::io::Result<()>) {
             let _guard = file_lock;
             let mut playlist = playlist;
             playlist.sort_by_key(key_of);
@@ -99,22 +110,46 @@ where
             });
             let entries = playlist.into_iter().map(|item| (key_of(&item), item));
             if with_index {
-                BPlusTree::<K, XtreamPlaylistItem>::store_sorted_with_index(
+                let (committed, result) = BPlusTree::<K, XtreamPlaylistItem>::store_sorted_with_index_published(
                     &path_clone,
                     BPlusTreeMetadata::Empty,
                     entries,
                     |pli| pli.source_ordinal,
-                )?;
+                );
+                (committed, result.map(|_| ()))
             } else {
-                BPlusTree::<K, XtreamPlaylistItem>::store_sorted(&path_clone, BPlusTreeMetadata::Empty, entries)?;
+                let (committed, result) = BPlusTree::<K, XtreamPlaylistItem>::store_sorted_published(
+                    &path_clone,
+                    BPlusTreeMetadata::Empty,
+                    entries,
+                );
+                (committed, result.map(|_| ()))
             }
-            Ok(())
         })
-        .await
-        .map_err(|e| TuliproxError::RepositoryXtream(format!("Blocking task failed: {e}")))?
-        .map_err(|err| cant_write_result!(RepositoryXtream, "xtream", &xtream_path, err))?;
+        .await;
+        match outcome {
+            Ok((committed, result)) => {
+                committed_any |= committed;
+                if let Err(err) = result {
+                    if first_error.is_none() {
+                        first_error = Some(cant_write_result!(RepositoryXtream, "xtream", &xtream_path, err));
+                    }
+                }
+            }
+            Err(join_error) => {
+                if first_error.is_none() {
+                    first_error = Some(TuliproxError::RepositoryXtream(format!("Blocking task failed: {join_error}")));
+                }
+            }
+        }
     }
-    Ok(())
+    (
+        committed_any,
+        match first_error {
+            Some(error) => Err(error),
+            None => Ok(()),
+        },
+    )
 }
 
 #[derive(Debug, Clone, Default)]
@@ -464,13 +499,21 @@ fn rollback_target_file_replacements(
     }
 }
 
-pub(crate) fn publish_target_file_replacements(
+/// Reports whether
+/// the replacement database remains at the live path after a failed
+/// publication. False for failures before installation and for a
+/// successful rollback.
+pub(crate) fn publish_target_file_replacements_tracked(
     replacements: &mut [TargetFileReplacement],
     mode: &TargetEmptyReplacementMode,
-) -> io::Result<()> {
-    sync_staged_target_files(replacements)?;
-    prepare_target_file_replacements(replacements)?;
-    publish_prepared_target_file_replacements(replacements, mode)
+) -> (bool, io::Result<()>) {
+    if let Err(err) = sync_staged_target_files(replacements) {
+        return (false, Err(err));
+    }
+    if let Err(err) = prepare_target_file_replacements(replacements) {
+        return (false, Err(err));
+    }
+    publish_prepared_target_file_replacements_tracked(replacements, mode)
 }
 
 pub(crate) fn publish_ordinary_m3u_exports(replacements: &mut [TargetFileReplacement]) -> io::Result<()> {
@@ -543,7 +586,7 @@ mod file_move_checks {
 
         // Simulate a writer that generated a staged file with the normal umask.
         fs::set_permissions(file.staging_path(), fs::Permissions::from_mode(0o644)).unwrap();
-        publish_target_file_replacements(&mut [file], &TargetEmptyReplacementMode::Persist).unwrap();
+        publish_target_file_replacements_tracked(&mut [file], &TargetEmptyReplacementMode::Persist).1.unwrap();
         assert_eq!(fs::read_to_string(&published).unwrap(), "replacement");
         assert_eq!(fs::metadata(published).unwrap().permissions().mode() & 0o777, 0o600);
     }
@@ -598,6 +641,65 @@ mod file_move_checks {
             assert_eq!(fs::read_to_string(&second).unwrap(), "foreign replacement");
             assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 2);
         }
+    }
+
+    fn database_replacement(directory: &std::path::Path) -> TargetFileReplacement {
+        let published = directory.join("live.db");
+        let staging = directory.join(".live.force-empty-test.db");
+        fs::write(&published, "original").unwrap();
+        let file = TargetFileReplacement::database(&published, &staging, Uuid::new_v4().simple()).unwrap();
+        fs::write(file.staging_path(), "empty replacement").unwrap();
+        file
+    }
+
+    #[test]
+    fn tracked_publication_reports_a_database_left_by_a_failed_rollback() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut files = [database_replacement(directory.path())];
+        prepare_target_file_replacements(&mut files).unwrap();
+        // A directory at the backup path makes the rollback move fail,
+        // leaving the installed empty database at the live path.
+        fs::remove_file(&files[0].backup).unwrap();
+        fs::create_dir(&files[0].backup).unwrap();
+        let published = files[0].published.clone();
+        let (remains, result) = publish_prepared_target_file_replacements_tracked(
+            &mut files,
+            &TargetEmptyReplacementMode::FailAt(TargetEmptyReplacementFailure::Publication),
+        );
+        assert!(result.is_err(), "the publication failure is preserved");
+        assert!(remains, "the replacement database remains at the live path");
+        assert_eq!(fs::read_to_string(&published).unwrap(), "empty replacement");
+    }
+
+    #[test]
+    fn tracked_publication_reports_no_database_after_a_successful_rollback() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut files = [database_replacement(directory.path())];
+        prepare_target_file_replacements(&mut files).unwrap();
+        let published = files[0].published.clone();
+        let (remains, result) = publish_prepared_target_file_replacements_tracked(
+            &mut files,
+            &TargetEmptyReplacementMode::FailAt(TargetEmptyReplacementFailure::Publication),
+        );
+        assert!(result.is_err(), "the publication failure is preserved");
+        assert!(!remains, "a successful rollback leaves no replacement at the live path");
+        assert_eq!(fs::read_to_string(&published).unwrap(), "original");
+    }
+
+    #[test]
+    fn tracked_publication_reports_no_database_when_installation_never_happened() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut files = [database_replacement(directory.path())];
+        prepare_target_file_replacements(&mut files).unwrap();
+        let published = files[0].published.clone();
+        let foreign = directory.path().join("foreign");
+        fs::write(&foreign, "foreign").unwrap();
+        fs::rename(&foreign, &published).unwrap();
+        let (remains, result) =
+            publish_prepared_target_file_replacements_tracked(&mut files, &TargetEmptyReplacementMode::Persist);
+        assert!(result.is_err(), "the changed destination is preserved as an error");
+        assert!(!remains, "nothing was installed, so no replacement remains");
+        assert_eq!(fs::read_to_string(&published).unwrap(), "foreign");
     }
 
     #[test]
@@ -698,7 +800,14 @@ pub(crate) fn publish_prepared_target_file_replacements(
     replacements: &mut [TargetFileReplacement],
     mode: &TargetEmptyReplacementMode,
 ) -> io::Result<()> {
-    publish_target_files(replacements, mode, TargetFileMoveMode::PreserveDestination)
+    publish_prepared_target_file_replacements_tracked(replacements, mode).1
+}
+
+pub(crate) fn publish_prepared_target_file_replacements_tracked(
+    replacements: &mut [TargetFileReplacement],
+    mode: &TargetEmptyReplacementMode,
+) -> (bool, io::Result<()>) {
+    publish_target_files_tracked(replacements, mode, TargetFileMoveMode::PreserveDestination)
 }
 
 fn validate_target_file_replacements(replacements: &mut [TargetFileReplacement]) -> io::Result<()> {
@@ -729,11 +838,32 @@ fn validate_target_file_replacements(replacements: &mut [TargetFileReplacement])
     Ok(())
 }
 
+/// Whether the first replacement (the cluster database, by the
+/// `cluster_replacements` order) is still the installed file at its
+/// live path. Checked while the caller still holds the publication
+/// locks, after rollback ran: true only when rollback failed to
+/// withdraw the installed replacement.
+fn database_replacement_remains(replacements: &[TargetFileReplacement]) -> bool {
+    replacements.first().is_some_and(|replacement| {
+        replacement.published_changed
+            && replacement.installed.is_some()
+            && replacement.revalidate_installed_file().is_ok()
+    })
+}
+
 fn publish_target_files(
     replacements: &mut [TargetFileReplacement],
     mode: &TargetEmptyReplacementMode,
     move_mode: TargetFileMoveMode,
 ) -> io::Result<()> {
+    publish_target_files_tracked(replacements, mode, move_mode).1
+}
+
+fn publish_target_files_tracked(
+    replacements: &mut [TargetFileReplacement],
+    mode: &TargetEmptyReplacementMode,
+    move_mode: TargetFileMoveMode,
+) -> (bool, io::Result<()>) {
     #[cfg(not(test))]
     let _ = &mode;
     // Keep owned paths for directory sync after publication or rollback.
@@ -793,16 +923,20 @@ fn publish_target_files(
     if let Err(publication_error) = publication {
         let rollback_result = rollback_target_file_replacements(replacements, move_mode);
         let durability_result = sync_parents();
+        let remains = database_replacement_remains(replacements);
         return match (rollback_result, durability_result) {
-            (Ok(()), Ok(())) => Err(publication_error),
-            (rollback, durability) => Err(io::Error::new(
-                publication_error.kind(),
-                format!(
-                    "{publication_error}; rollback result: {}; rollback directory sync result: {}",
-                    rollback.map_or_else(|error| error.to_string(), |()| "ok".to_string()),
-                    durability.map_or_else(|error| error.to_string(), |()| "ok".to_string())
-                ),
-            )),
+            (Ok(()), Ok(())) => (remains, Err(publication_error)),
+            (rollback, durability) => (
+                remains,
+                Err(io::Error::new(
+                    publication_error.kind(),
+                    format!(
+                        "{publication_error}; rollback result: {}; rollback directory sync result: {}",
+                        rollback.map_or_else(|error| error.to_string(), |()| "ok".to_string()),
+                        durability.map_or_else(|error| error.to_string(), |()| "ok".to_string())
+                    ),
+                )),
+            ),
         };
     }
 
@@ -811,7 +945,7 @@ fn publish_target_files(
             replacement.remove_backup();
         }
     }
-    Ok(())
+    (false, Ok(()))
 }
 
 fn cluster_replacements(paths: &TargetEmptyClusterPaths, token: uuid::fmt::Simple) -> [TargetFileReplacement; 3] {
@@ -893,13 +1027,53 @@ pub(crate) async fn stage_complete_xtream_playlist(
     })
 }
 
+/// Stages the empty categories document and the empty stream tree
+/// for one cluster replacement. Failures here happen before any
+/// installation, so the caller reports no database remaining.
+async fn stage_empty_cluster(
+    paths: &TargetEmptyClusterPaths,
+    cluster: XtreamCluster,
+    mode: &TargetEmptyReplacementMode,
+) -> Result<(), TuliproxError> {
+    #[cfg(not(test))]
+    let _ = mode;
+    #[cfg(test)]
+    if matches!(mode, TargetEmptyReplacementMode::FailAt(TargetEmptyReplacementFailure::CategoryPersistence)) {
+        return Err(TuliproxError::RepositoryXtream("injected target category persistence failure".to_string()));
+    }
+    json_write_documents_to_file(&paths.staging_categories, &Vec::<CategoryEntry>::new()).await.map_err(|error| {
+        TuliproxError::RepositoryXtream(format!(
+            "Failed to prepare empty {cluster} target categories {}: {error}",
+            paths.staging_categories.display()
+        ))
+    })?;
+
+    #[cfg(test)]
+    if matches!(mode, TargetEmptyReplacementMode::FailAt(TargetEmptyReplacementFailure::BTreePersistence)) {
+        return Err(TuliproxError::RepositoryXtream("injected target BTree/index persistence failure".to_string()));
+    }
+    let staging_database = paths.staging_database.clone();
+    tokio::task::spawn_blocking(move || {
+        BPlusTree::<u32, XtreamPlaylistItem>::new().store_with_index(&staging_database, |item| item.source_ordinal)
+    })
+    .await
+    .map_err(|error| TuliproxError::RepositoryXtream(format!("Empty target BTree task failed: {error}")))?
+    .map_err(|error| {
+        TuliproxError::RepositoryXtream(format!(
+            "Failed to prepare empty {cluster} target BTree/index {}: {error}",
+            paths.staging_database.display()
+        ))
+    })?;
+    Ok(())
+}
+
 async fn replace_target_xtream_cluster_with_empty(
     app_config: &Arc<AppConfig>,
     storage_path: &Path,
     cluster: XtreamCluster,
     mode: TargetEmptyReplacementMode,
     publication: Option<&OrdinaryPublication>,
-) -> Result<(), TuliproxError> {
+) -> (bool, Result<(), TuliproxError>) {
     #[cfg(not(test))]
     let _ = &mode;
     let paths = TargetEmptyClusterPaths::new(storage_path, cluster);
@@ -910,42 +1084,26 @@ async fn replace_target_xtream_cluster_with_empty(
     for path in lock_paths {
         file_locks.push(app_config.file_locks.write_lock(path).await);
     }
-    OrdinaryPublication::begin(publication)?;
-    let staging_artifacts = BPlusTreeStagingArtifacts::new(&paths.published_database, &paths.staging_database)
-        .map_err(|error| {
-            TuliproxError::RepositoryXtream(format!("Failed to prepare empty {cluster} target: {error}"))
-        })?;
+    if let Err(err) = OrdinaryPublication::begin(publication) {
+        return (false, Err(err));
+    }
+    let staging_artifacts = match BPlusTreeStagingArtifacts::new(&paths.published_database, &paths.staging_database) {
+        Ok(artifacts) => artifacts,
+        Err(error) => {
+            return (
+                false,
+                Err(TuliproxError::RepositoryXtream(format!("Failed to prepare empty {cluster} target: {error}"))),
+            );
+        }
+    };
 
+    // The bool reports whether the replacement database remains at
+    // the live path: false before installation and after a successful
+    // rollback, true only when a failed rollback left it installed.
     let operation = async {
-        #[cfg(test)]
-        if matches!(&mode, TargetEmptyReplacementMode::FailAt(TargetEmptyReplacementFailure::CategoryPersistence)) {
-            return Err(TuliproxError::RepositoryXtream("injected target category persistence failure".to_string()));
+        if let Err(error) = stage_empty_cluster(&paths, cluster, &mode).await {
+            return (false, Err(error));
         }
-        json_write_documents_to_file(&paths.staging_categories, &Vec::<CategoryEntry>::new()).await.map_err(
-            |error| {
-                TuliproxError::RepositoryXtream(format!(
-                    "Failed to prepare empty {cluster} target categories {}: {error}",
-                    paths.staging_categories.display()
-                ))
-            },
-        )?;
-
-        #[cfg(test)]
-        if matches!(&mode, TargetEmptyReplacementMode::FailAt(TargetEmptyReplacementFailure::BTreePersistence)) {
-            return Err(TuliproxError::RepositoryXtream("injected target BTree/index persistence failure".to_string()));
-        }
-        let staging_database = paths.staging_database.clone();
-        tokio::task::spawn_blocking(move || {
-            BPlusTree::<u32, XtreamPlaylistItem>::new().store_with_index(&staging_database, |item| item.source_ordinal)
-        })
-        .await
-        .map_err(|error| TuliproxError::RepositoryXtream(format!("Empty target BTree task failed: {error}")))?
-        .map_err(|error| {
-            TuliproxError::RepositoryXtream(format!(
-                "Failed to prepare empty {cluster} target BTree/index {}: {error}",
-                paths.staging_database.display()
-            ))
-        })?;
 
         let publication_paths = TargetEmptyClusterPaths {
             published_database: paths.published_database.clone(),
@@ -956,35 +1114,47 @@ async fn replace_target_xtream_cluster_with_empty(
             staging_categories: paths.staging_categories.clone(),
         };
         let publication_mode = mode.clone();
-        tokio::task::spawn_blocking(move || {
+        // The tracked outcome is read inside the blocking task, before
+        // it drops the publication locks.
+        match tokio::task::spawn_blocking(move || {
             let token = Uuid::new_v4().simple();
-            let result = publish_target_file_replacements(
+            let outcome = publish_target_file_replacements_tracked(
                 &mut cluster_replacements(&publication_paths, token),
                 &publication_mode,
             );
             drop(file_locks);
-            result
+            outcome
         })
         .await
-        .map_err(|error| TuliproxError::RepositoryXtream(format!("Empty target publish task failed: {error}")))?
-        .map_err(|error| {
-            TuliproxError::RepositoryXtream(format!(
-                "Failed to publish empty {cluster} target cluster atomically: {error}"
-            ))
-        })
+        {
+            Err(error) => {
+                (false, Err(TuliproxError::RepositoryXtream(format!("Empty target publish task failed: {error}"))))
+            }
+            Ok((_, Ok(()))) => (true, Ok(())),
+            Ok((remains, Err(error))) => (
+                remains,
+                Err(TuliproxError::RepositoryXtream(format!(
+                    "Failed to publish empty {cluster} target cluster atomically: {error}"
+                ))),
+            ),
+        }
     }
     .await;
 
     let cleanup = cleanup_target_empty_staging(&staging_artifacts, &paths.staging_categories);
     match (operation, cleanup) {
-        (Ok(()), Ok(())) => Ok(()),
-        (Err(error), Ok(())) => Err(error),
-        (Ok(()), Err(cleanup_error)) => Err(TuliproxError::RepositoryXtream(format!(
-            "Empty {cluster} target cluster was published, but staging cleanup failed: {cleanup_error}"
-        ))),
-        (Err(error), Err(cleanup_error)) => {
-            Err(TuliproxError::RepositoryXtream(format!("{error}; staging cleanup also failed: {cleanup_error}")))
-        }
+        ((_, Ok(())), Ok(())) => (true, Ok(())),
+        ((remains, Err(error)), Ok(())) => (remains, Err(error)),
+        ((_, Ok(())), Err(cleanup_error)) => (
+            true,
+            Err(TuliproxError::RepositoryXtream(format!(
+                "Empty {cluster} target cluster was published, but staging cleanup failed: {cleanup_error}"
+            ))),
+        ),
+        ((remains, Err(error)), Err(cleanup_error)) => (
+            remains,
+            Err(TuliproxError::RepositoryXtream(format!("{error}; staging cleanup also failed: {cleanup_error}"))),
+        ),
     }
 }
 
@@ -1134,6 +1304,7 @@ pub async fn xtream_write_playlist(
         None,
     )
     .await
+    .1
 }
 
 #[cfg(test)]
@@ -1143,7 +1314,7 @@ pub(crate) async fn xtream_write_playlist_with_injected_empty_replacement_failur
     playlist: &mut [PlaylistGroup],
     replace_empty_clusters: ClusterFlags,
     failure: TargetEmptyReplacementFailure,
-) -> Result<(), TuliproxError> {
+) -> (bool, Result<(), TuliproxError>) {
     xtream_write_playlist_with_mode(
         app_cfg,
         target,
@@ -1155,6 +1326,12 @@ pub(crate) async fn xtream_write_playlist_with_injected_empty_replacement_failur
     .await
 }
 
+/// Writes the target clusters and reports whether any lineup
+/// database was committed, separately from any publication error:
+/// a cluster committed before a later failure still reports `true`
+/// alongside the error. Clusters kept because they carry no items
+/// and no empty replacement was accepted write nothing and report
+/// `false` for that cluster.
 pub(crate) async fn xtream_write_playlist_with_mode(
     app_cfg: &Arc<AppConfig>,
     target: &ConfigTarget,
@@ -1162,29 +1339,38 @@ pub(crate) async fn xtream_write_playlist_with_mode(
     replace_empty_clusters: ClusterFlags,
     empty_replacement_mode: TargetEmptyReplacementMode,
     publication: Option<&OrdinaryPublication>,
-) -> Result<(), TuliproxError> {
+) -> (bool, Result<(), TuliproxError>) {
     let path = {
         let config = app_cfg.config.load();
-        ensure_xtream_storage_path(&config, target.name.as_str()).await?
+        match ensure_xtream_storage_path(&config, target.name.as_str()).await {
+            Ok(path) => path,
+            Err(err) => return (false, Err(err)),
+        }
     };
     let _category_view = app_cfg.file_locks.write_lock(&super::xtream_category_view_lock_path(&path)).await;
     let TargetPlaylistRows { mut streams, categories } = TargetPlaylistRows::prepare(playlist, &path).await;
-    let mut errors = persist_target_categories(app_cfg, &path, categories, replace_empty_clusters, publication).await?;
+    let mut errors =
+        match persist_target_categories(app_cfg, &path, categories, replace_empty_clusters, publication).await {
+            Ok(errors) => errors,
+            Err(err) => return (false, Err(err)),
+        };
+    let mut lineup_written = false;
 
     // Process each cluster sequentially to avoid holding multiple fully
     // materialized Xtream collections in memory at the same time.
     for cluster in XTREAM_CLUSTER {
         let items = streams.take(cluster);
         if items.is_empty() && replace_empty_clusters.contains(cluster_flag(cluster)) {
-            if let Err(error) = replace_target_xtream_cluster_with_empty(
+            let (committed, result) = replace_target_xtream_cluster_with_empty(
                 app_cfg,
                 &path,
                 cluster,
                 empty_replacement_mode.clone(),
                 publication,
             )
-            .await
-            {
+            .await;
+            lineup_written |= committed;
+            if let Err(error) = result {
                 errors.push(format!("Persisting empty {cluster} target cluster failed: {error}"));
             }
             continue;
@@ -1193,7 +1379,7 @@ pub(crate) async fn xtream_write_playlist_with_mode(
             continue;
         }
         let data = items.into_iter().map(XtreamPlaylistItem::from).collect();
-        if let Err(err) = write_playlists_to_file(
+        let (committed, result) = write_playlists_to_file(
             app_cfg,
             &path,
             true,
@@ -1202,17 +1388,18 @@ pub(crate) async fn xtream_write_playlist_with_mode(
             replace_empty_clusters,
             publication,
         )
-        .await
-        {
+        .await;
+        lineup_written |= committed;
+        if let Err(err) = result {
             errors.push(format!("Persisting collection failed:{err}"));
         }
     }
 
     if !errors.is_empty() {
-        return Err(TuliproxError::Config(errors.join("\n")));
+        return (lineup_written, Err(TuliproxError::Config(errors.join("\n"))));
     }
 
-    Ok(())
+    (lineup_written, Ok(()))
 }
 
 /// Write ordinary category collections under the caller's category-view lock.

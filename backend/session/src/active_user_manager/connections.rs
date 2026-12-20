@@ -29,6 +29,16 @@ use tokio_util::sync::CancellationToken;
 use tuliprox_core::{model::Config, utils::debug_if_enabled};
 use tuliprox_repository::GeoIp;
 
+static NEXT_PENDING_BINDING_GENERATION: AtomicU64 = AtomicU64::new(1);
+
+/// Returns the next pending member binding generation. Each
+/// staged binding gets a fresh generation, so cleanup that
+/// captured an older generation can tell a newer same-token
+/// binding apart from the one it may remove.
+pub(super) fn next_pending_binding_generation() -> u64 {
+    NEXT_PENDING_BINDING_GENERATION.fetch_add(1, Ordering::SeqCst)
+}
+
 pub(super) fn get_grace_options(config: &Config) -> (u64, u64) {
     let (grace_period_millis, grace_period_timeout_secs) =
         config.reverse_proxy.as_ref().and_then(|r| r.stream.as_ref()).map_or_else(
@@ -177,7 +187,7 @@ impl ConnectionAdmission {
 }
 
 #[derive(Debug, Clone, Copy)]
-pub(super) struct PromotionAction {
+pub(crate) struct PromotionAction {
     pub(super) addr: SocketAddr,
     pub(super) uid: u32,
     pub(super) new_priority: i8,
@@ -344,11 +354,11 @@ impl UserConnections {
     }
 
     pub(super) fn take_valid_pending_member_info(
-        pending_member_bindings: &mut HashMap<String, (Instant, MemberBinding)>,
+        pending_member_bindings: &mut HashMap<String, (Instant, MemberBinding, u64)>,
         token: &str,
         now: Instant,
     ) -> Option<StreamMemberInfo> {
-        let (expires_at, binding) = pending_member_bindings.remove(token)?;
+        let (expires_at, binding, _) = pending_member_bindings.remove(token)?;
         if expires_at > now {
             Some(binding.to_stream_member_info())
         } else {
@@ -381,7 +391,7 @@ pub(super) struct UserConnections {
     /// playlist token of such a session must not recreate it; an expired session may.
     pub(super) ended_sessions: HashMap<String, Instant>,
     pub(super) recent_socket_reentry_guards: HashMap<String, RecentWinnerProtection>,
-    pub(super) pending_member_bindings: HashMap<String, (Instant, MemberBinding)>,
+    pub(super) pending_member_bindings: HashMap<String, (Instant, MemberBinding, u64)>,
     pub(super) by_key: HashMap<String, UserConnectionData>,
     pub(super) key_by_addr: HashMap<SocketAddr, SocketRegistration>,
 }

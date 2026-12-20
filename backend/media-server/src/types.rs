@@ -41,6 +41,8 @@ impl TryFrom<InputType> for MediaServerKind {
             | InputType::StalkerBatch
             | InputType::Library
             | InputType::MusicLibrary
+            | InputType::MusicRadio
+            | InputType::TvChannel
             | InputType::Staged
             | InputType::Plugin => Err("input type is not a media-server input"),
         }

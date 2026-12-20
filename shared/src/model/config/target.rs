@@ -111,6 +111,7 @@ impl ConfigTargetDto {
         let mut xtream_cnt = 0;
         let mut strm_cnt = 0;
         let mut hdhr_cnt = 0;
+        let mut subsonic_cnt = 0;
         let mut hdhomerun_needs_m3u = false;
         let mut hdhomerun_needs_xtream = false;
 
@@ -164,6 +165,9 @@ impl ConfigTargetDto {
                         )));
                     }
                     strm_directories.push(strm_output.directory.as_str());
+                }
+                TargetOutputDto::Subsonic(_) => {
+                    subsonic_cnt += 1;
                 }
                 TargetOutputDto::Plugin(plugin_output) => {
                     // Each plugin output owns one file in the target directory.
@@ -222,7 +226,7 @@ impl ConfigTargetDto {
             }
         }
 
-        if m3u_cnt > 1 || xtream_cnt > 1 || hdhr_cnt > 1 {
+        if m3u_cnt > 1 || xtream_cnt > 1 || hdhr_cnt > 1 || subsonic_cnt > 1 {
             return Err(TuliproxError::ConfigTarget(format!("Multiple output formats with same type : {}", self.name)));
         }
 
@@ -297,7 +301,7 @@ pub use options::{
     DeduplicateMatchBy, EpgOutputOptions,
 };
 pub use output::{
-    HdHomeRunTargetOutputDto, M3uTargetOutputDto, PluginTargetOutputDto, StrmTargetOutputDto, TargetOutputDto,
-    XtreamTargetOutputDto,
+    output_media_violation, HdHomeRunTargetOutputDto, M3uTargetOutputDto, OutputMediaViolation, PluginTargetOutputDto,
+    StrmTargetOutputDto, SubsonicTargetOutputDto, TargetOutputDto, XtreamTargetOutputDto,
 };
 pub use plugin_ref::PluginRef;

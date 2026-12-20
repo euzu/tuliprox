@@ -1,7 +1,11 @@
-use super::{get_catchup_session_ttl_secs, get_stream_config_u64};
+use super::{
+    get_catchup_session_ttl_secs, get_stream_config_u64, resolve_playback_request_admission_with_playback_id,
+    EvictionReentryGuard, PlaybackRequestClass,
+};
 use crate::{
     api::model::{AppState, CustomVideoStreamType, StreamDetails, UserSession},
     auth::Fingerprint,
+    model::ProxyUserCredentials,
 };
 use axum::http::HeaderMap;
 use shared::{
@@ -44,6 +48,53 @@ pub(crate) fn effective_playback_id_for_user<'a>(
         return None;
     }
     extract_valid_playback_id(headers)
+}
+
+/// Admission bundle of one guarded radio, TV, or local stream start:
+/// the playback transition guard, the resolved admission (with the
+/// grace mode the TV branch forwards), and the request class.
+pub(crate) struct GuardedAdmission {
+    pub playback_session_token: String,
+    pub transition_guard: tokio::sync::OwnedMutexGuard<()>,
+    pub admission: tuliprox_session::ConnectionAdmission,
+    pub grace_mode: Option<tuliprox_session::GraceMode>,
+    pub request_class: PlaybackRequestClass,
+}
+
+impl GuardedAdmission {
+    pub(crate) fn is_reentry_suppressed(&self) -> bool { self.admission.is_reentry_suppressed() }
+}
+
+/// Takes the playback transition guard, refreshes the user session, and
+/// resolves admission for one guarded stream start. The caller answers
+/// a suppressed bundle with its own response shape.
+pub(crate) async fn resolve_guarded_admission(
+    app_state: &AppState,
+    user: &ProxyUserCredentials,
+    fingerprint: &Fingerprint,
+    virtual_id: u32,
+    req_headers: &HeaderMap,
+) -> GuardedAdmission {
+    let playback_session_token = create_session_fingerprint(fingerprint, &user.username, virtual_id, false);
+    let transition_guard =
+        app_state.active_users.acquire_playback_transition(&user.username, &playback_session_token).await;
+    let user_session =
+        app_state.active_users.get_and_update_user_session(&user.username, &playback_session_token).await;
+    let playback_id = effective_playback_id_for_user(&app_state.app_config.config.load(), user, req_headers);
+    let (admission, grace_mode, request_class) = resolve_playback_request_admission_with_playback_id(
+        &app_state.admission_ctx(),
+        user,
+        fingerprint,
+        user_session.as_ref(),
+        playback_session_token.as_str(),
+        false,
+        EvictionReentryGuard::Session(playback_session_token.as_str()),
+        false,
+        false,
+        playback_id,
+    )
+    .await;
+    GuardedAdmission { playback_session_token, transition_guard, admission, grace_mode, request_class }
 }
 
 pub(crate) fn get_hls_session_ttl_secs(app_state: &Arc<AppState>) -> u64 {

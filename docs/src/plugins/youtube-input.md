@@ -145,23 +145,22 @@ querying an Invidious instance. It resolves uploads to progressive MP4 URLs (`be
 live broadcasts to HLS manifest URLs.
 
 * **Docker:** Mount the `yt-dlp` binary into the container at `/app/bin/yt-dlp`.
-  **Only the `alpine` image works**, and it requires the **musl build** of `yt-dlp`. The minimal `scratch` image
-  contains no libc, so an external binary cannot run there. Download the musl build that matches the architecture of
-  the container, make it executable and mount it. Use `yt-dlp_musllinux` for x86-64 (amd64) and
-  `yt-dlp_musllinux_aarch64` for arm64; an arm64 container cannot run the x86-64 binary:
+  Download the Linux build that matches the architecture of the container, make it executable and mount it. Use
+  `yt-dlp_linux` for x86-64 (amd64) and `yt-dlp_linux_aarch64` for arm64; an arm64 container cannot run the x86-64
+  binary:
 
   ```bash
   # x86-64 (amd64)
-  curl -fL -o ./yt-dlp https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_musllinux
+  curl -fL -o ./yt-dlp https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_linux
   # arm64
-  # curl -fL -o ./yt-dlp https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_musllinux_aarch64
+  # curl -fL -o ./yt-dlp https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_linux_aarch64
   chmod +x ./yt-dlp
   ```
 
   ```yaml
   services:
     tuliprox:
-      image: ghcr.io/euzu/tuliprox-alpine:latest
+      image: ghcr.io/euzu/tuliprox:latest
       volumes:
         - ./yt-dlp:/app/bin/yt-dlp:ro
   ```
@@ -170,7 +169,7 @@ live broadcasts to HLS manifest URLs.
   replace the mounted file only when the download succeeded, then restart the container:
 
   ```bash
-  curl -fL -o ./yt-dlp.new https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_musllinux \
+  curl -fL -o ./yt-dlp.new https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_linux \
     && chmod +x ./yt-dlp.new && mv ./yt-dlp.new ./yt-dlp
   docker compose restart tuliprox     # Compose
   # docker restart <container-name>   # docker run

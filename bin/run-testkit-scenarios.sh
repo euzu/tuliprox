@@ -30,8 +30,17 @@ PASSED_COUNT=0
 
 echo "🚀 Starting testkit scenario suite (run_id: ${SUITE_RUN_ID})..."
 
+# TV channels are built but disabled in this release: the SUT rejects
+# tv_channel inputs, so their scenarios cannot boot. Drop a pattern here
+# when the feature is enabled again.
+DISABLED_SCENARIO_PATTERN='^tv-channel-'
+
 for scenario_path in test/fixtures/testkit/scenarios/*.yml; do
   scenario_name="$(basename "${scenario_path}" .yml)"
+  if [[ "${scenario_name}" =~ ${DISABLED_SCENARIO_PATTERN} ]]; then
+    echo "  - Skipping disabled scenario: ${scenario_name}"
+    continue
+  fi
   scenario_dir="${REPORT_DIR}/${scenario_name}"
   rm -rf "${scenario_dir}"
   mkdir -p "${scenario_dir}"

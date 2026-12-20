@@ -664,7 +664,7 @@ pub fn SpotifyImportDialog(props: &SpotifyImportDialogProps) -> Html {
                         <ul class="tp__music-tab__import-list">
                             { for result.matched.iter().map(|matched| html! {
                                 <li class="tp__music-tab__import-row" key={format!("found-{}-{}", matched.index, matched.track.id)}>
-                                    <CoverImage cover_url={matched.track.cover_url.clone()} size={COVER_SIZE_SMALL} />
+                                    <CoverImage cover_url={matched.track.cover_url.clone()} size={COVER_SIZE_SMALL} generated_id={matched.track.id.clone()} generated_name={matched.track.title.clone()} />
                                     <span class="tp__music-tab__import-title" title={matched.track.title.clone()}>{ &matched.track.title }</span>
                                     <span class="tp__music-tab__import-artist">{ matched.track.artist.clone().unwrap_or_default() }</span>
                                     <span class="tp__music-tab__import-index">{ format!("#{}", matched.index + 1) }</span>

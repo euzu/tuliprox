@@ -340,7 +340,7 @@ async fn test_deferred_provider_open_applies_live_edge_trim_for_shared_stream() 
     .expect("deferred provider open context");
 
     let DeferredProviderOpenState::Pending(context) = deferred else { panic!("new deferred open must start pending") };
-    assert_eq!(context.live_edge_trim, Some(Duration::from_secs(3)));
+    assert_eq!(context.live_edge_trim, Some(Duration::from_secs(shared::defaults::default_shared_burst_secs())));
     drop(context);
     app_state.connection_manager.release_provider_handle(Some(provider_handle));
 }

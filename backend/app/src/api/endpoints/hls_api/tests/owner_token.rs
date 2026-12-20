@@ -205,6 +205,7 @@ impl OwnerTokenFixture {
             self.input.id,
             VIRTUAL_ID,
             token.to_string(),
+            false,
         )
         .await
     }
@@ -469,6 +470,7 @@ async fn recreate_runs_entry_content_access_checks() {
         fixture.input.id,
         VIRTUAL_ID,
         token,
+        false,
     )
     .await;
     assert_eq!(response.status(), StatusCode::OK, "channel-unavailable manifest is rendered inline");
