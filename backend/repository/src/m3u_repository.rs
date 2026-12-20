@@ -433,7 +433,10 @@ fn m3u_items(playlist: &[PlaylistGroup]) -> Vec<M3uPlaylistItem> {
         .collect()
 }
 
-fn store_m3u_tree(path: &Path, mut items: Vec<M3uPlaylistItem>) -> Result<(), TuliproxError> {
+/// Stores the tree and reports whether the database was renamed
+/// into place before any error (for example a sorted-index publish
+/// failure after the rename), next to the write result.
+fn store_m3u_tree(path: &Path, mut items: Vec<M3uPlaylistItem>) -> (bool, Result<(), TuliproxError>) {
     items.sort_by_key(|item| item.virtual_id.get());
     items.dedup_by(|next, kept| {
         if next.virtual_id.get() == kept.virtual_id.get() {
@@ -443,14 +446,13 @@ fn store_m3u_tree(path: &Path, mut items: Vec<M3uPlaylistItem>) -> Result<(), Tu
             false
         }
     });
-    BPlusTree::store_sorted_with_index(
+    let (committed, result) = BPlusTree::store_sorted_with_index_published(
         path,
         BPlusTreeMetadata::Empty,
         items.into_iter().map(|item| (item.virtual_id.get(), item)),
         |item| item.source_ordinal,
-    )
-    .map_err(|err| cant_write_result!(RepositoryM3u, "m3u", path, err))?;
-    Ok(())
+    );
+    (committed, result.map_err(|err| cant_write_result!(RepositoryM3u, "m3u", path, err)).map(|_| ()))
 }
 
 async fn persist_m3u_playlist_as_text(
@@ -502,8 +504,15 @@ pub async fn m3u_write_playlist(
 ) -> Result<(), TuliproxError> {
     m3u_write_playlist_tracked(cfg, target, target_output, target_path, new_playlist, allow_empty_publication, None)
         .await
+        .1
 }
 
+/// Writes the playlist and reports whether the database was
+/// committed, next to the write result: children that fail after
+/// the rename (for example the sorted-index publish) still report
+/// `true` alongside the error. An empty playlist the caller may not
+/// publish keeps the old database and reports `false`, so
+/// publication markers never claim a lineup that was never written.
 pub(crate) async fn m3u_write_playlist_tracked(
     cfg: &AppConfig,
     target: &ConfigTarget,
@@ -512,40 +521,55 @@ pub(crate) async fn m3u_write_playlist_tracked(
     new_playlist: &[PlaylistGroup],
     allow_empty_publication: bool,
     publication: Option<&crate::playlist_repository::OrdinaryPublication>,
-) -> Result<(), TuliproxError> {
+) -> (bool, Result<(), TuliproxError>) {
     if new_playlist.is_empty() && !allow_empty_publication {
-        return Ok(());
+        return (false, Ok(()));
     }
 
     let config = cfg.config.load();
-    let _m3u_path = ensure_m3u_storage_path(&config, target.name.as_str()).await?;
+    if let Err(err) = ensure_m3u_storage_path(&config, target.name.as_str()).await {
+        return (false, Err(err));
+    }
 
     let m3u_path = m3u_get_file_path_for_db(target_path);
     let m3u_playlist = m3u_items(new_playlist);
 
     let ownership = if target_output.filename.is_some() { Some(lock_regular_target_exports(cfg).await) } else { None };
     let file_lock = cfg.file_locks.write_lock(&m3u_path).await;
-    crate::playlist_repository::OrdinaryPublication::begin(publication)?;
+    if let Err(err) = crate::playlist_repository::OrdinaryPublication::begin(publication) {
+        return (false, Err(err));
+    }
     let (cfg, target, target_output) = (cfg.clone(), target.clone(), target_output.clone());
     let m3u_path_clone = m3u_path.clone();
 
     // Keep both locks with the writer across text export and database publication.
-    tokio::spawn(async move {
+    let outcome = tokio::spawn(async move {
         let guards = (ownership, file_lock);
-        persist_m3u_playlist_as_text(&cfg, &target, &target_output, &m3u_path_clone, &m3u_playlist).await?;
-        task::spawn_blocking(move || {
+        if let Err(err) =
+            persist_m3u_playlist_as_text(&cfg, &target, &target_output, &m3u_path_clone, &m3u_playlist).await
+        {
+            return (false, Err(err));
+        }
+        match task::spawn_blocking(move || {
             let _guards = guards;
             store_m3u_tree(&m3u_path_clone, m3u_playlist)
         })
         .await
-        .map_err(|err| TuliproxError::RepositoryM3u(format!("Failed to join M3U database writer: {err}")))?
+        {
+            Ok(outcome) => outcome,
+            Err(err) => {
+                (false, Err(TuliproxError::RepositoryM3u(format!("Failed to join M3U database writer: {err}"))))
+            }
+        }
     })
-    .await
-    .map_err(|err| {
-        TuliproxError::RepositoryM3u(format!("failed to write m3u playlist: {} - {err}", m3u_path.display()))
-    })??;
-
-    Ok(())
+    .await;
+    match outcome {
+        Ok(outcome) => outcome,
+        Err(err) => (
+            false,
+            Err(TuliproxError::RepositoryM3u(format!("failed to write m3u playlist: {} - {err}", m3u_path.display()))),
+        ),
+    }
 }
 
 async fn stage_m3u_text_exports(
@@ -674,7 +698,7 @@ pub(crate) async fn stage_m3u_playlist(
                     .map_err(|err| cant_write_result!(RepositoryM3u, "m3u", &staging, err))?;
                 Ok(Some(tree))
             } else {
-                store_m3u_tree(&staging, items).map(|()| None)
+                store_m3u_tree(&staging, items).1.map(|()| None)
             }
         })
         .await
@@ -1182,7 +1206,7 @@ mod tests {
             item
         };
 
-        super::store_m3u_tree(
+        let (committed, stored) = super::store_m3u_tree(
             &db_path,
             vec![
                 make_item(20, "first-20", 3),
@@ -1190,8 +1214,9 @@ mod tests {
                 make_item(20, "middle-20", 2),
                 make_item(20, "last-20", 0),
             ],
-        )
-        .expect("store_m3u_tree should succeed");
+        );
+        assert!(committed, "the tree rename landed");
+        stored.expect("store_m3u_tree should succeed");
 
         let mut query =
             BPlusTreeQuery::<u32, shared::model::M3uPlaylistItem>::try_new(&db_path).expect("stored db should open");

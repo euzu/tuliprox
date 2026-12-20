@@ -217,6 +217,7 @@ fn is_sidebar_request_current_rejects_unmounted_or_stale_generations() {
         catalog_revision: 2,
         target_name: Some("main".to_string()),
         cluster: XtreamCluster::Live,
+        cluster_visit: 0,
     };
     assert!(is_sidebar_request_current(true, 5, 5, &base, &base));
     assert!(!is_sidebar_request_current(false, 5, 5, &base, &base));

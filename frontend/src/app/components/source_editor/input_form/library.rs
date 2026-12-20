@@ -5,7 +5,7 @@ use crate::{
         context::ConfigContext,
     },
     config_field_child, config_field_tags,
-    i18n::use_translation,
+    i18n::{use_translation, YewI18n},
 };
 use shared::model::resolve_scan_directory_names_lenient;
 use std::rc::Rc;
@@ -52,11 +52,20 @@ fn selected_in_option_order(selected: &[String], options: &[String]) -> Vec<Stri
 pub(super) fn LibraryInputForm(props: &LibraryInputFormProps) -> Html {
     let translate = use_translation();
     let config_ctx = use_context::<ConfigContext>();
-    let state = props.state.clone();
-    let option_names = directory_option_names(&config_ctx);
+    let extra = render_directories_field(props.state.clone(), props.allow_write, &translate, &config_ctx);
+    html! { <CommonInputForm state={props.state.clone()} allow_write={props.allow_write} show_url={false} extra={extra} /> }
+}
+
+pub(super) fn render_directories_field(
+    state: UseReducerHandle<ConfigInputFormState>,
+    allow_write: bool,
+    translate: &YewI18n,
+    config_ctx: &Option<ConfigContext>,
+) -> Html {
+    let option_names = directory_option_names(config_ctx);
     let selected = state.form.directories.clone();
 
-    let extra = if props.allow_write {
+    if allow_write {
         let options = Rc::new(
             option_names
                 .iter()
@@ -81,7 +90,5 @@ pub(super) fn LibraryInputForm(props: &LibraryInputFormProps) -> Html {
         }
     } else {
         html! { { config_field_tags!(state.form, translate.t(LABEL_DIRECTORIES), directories, "INPUT_FORM.DIRECTORIES") } }
-    };
-
-    html! { <CommonInputForm state={state} allow_write={props.allow_write} show_url={false} extra={extra} /> }
+    }
 }

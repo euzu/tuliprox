@@ -143,6 +143,7 @@ async fn test_viewer_watches_shared_recording_starts_provider_count_stays_one_re
     let rec_fingerprint = create_test_fingerprint("127.0.0.1:55202".parse().unwrap());
     let response = playlist_recording_stream(
         rec_fingerprint,
+        axum::http::Method::GET,
         AxumPath((token, "live".to_string(), virtual_id)),
         Query(RecordingStreamQuery {
             target_name: target.name.clone(),
@@ -220,6 +221,7 @@ async fn test_viewer_leaves_recording_continues_to_end_provider_released() {
     let rec_fingerprint = create_test_fingerprint("127.0.0.1:55204".parse().unwrap());
     let response = playlist_recording_stream(
         rec_fingerprint,
+        axum::http::Method::GET,
         AxumPath((token, "live".to_string(), virtual_id)),
         Query(RecordingStreamQuery {
             target_name: target.name.clone(),
@@ -285,6 +287,7 @@ async fn test_shared_stream_ends_just_before_recording_start_fallback_to_own_slo
     let rec_fingerprint = create_test_fingerprint("127.0.0.1:55205".parse().unwrap());
     let response = playlist_recording_stream(
         rec_fingerprint,
+        axum::http::Method::GET,
         AxumPath((token.clone(), "live".to_string(), virtual_id)),
         Query(RecordingStreamQuery {
             target_name: target.name.clone(),
@@ -313,6 +316,7 @@ async fn test_shared_stream_ends_just_before_recording_start_fallback_to_own_slo
     // Worker calls endpoint with provider_allocation_id and join_shared=0
     let response = playlist_recording_stream(
         create_test_fingerprint("127.0.0.1:55206".parse().unwrap()),
+        axum::http::Method::GET,
         AxumPath((token, "live".to_string(), virtual_id)),
         Query(RecordingStreamQuery {
             target_name: target.name.clone(),
@@ -382,6 +386,7 @@ async fn test_priority_viewer_5_recording_0_preemption_attempt_fails_after_recor
     let rec_fingerprint = create_test_fingerprint("127.0.0.1:55208".parse().unwrap());
     let response = playlist_recording_stream(
         rec_fingerprint,
+        axum::http::Method::GET,
         AxumPath((token, "live".to_string(), virtual_id)),
         Query(RecordingStreamQuery {
             target_name: target.name.clone(),
@@ -598,6 +603,7 @@ async fn test_recording_headers_differ_no_join_own_slot() {
     let rec_fingerprint = create_test_fingerprint("127.0.0.1:55213".parse().unwrap());
     let response = playlist_recording_stream(
         rec_fingerprint,
+        axum::http::Method::GET,
         AxumPath((token, "live".to_string(), virtual_id)),
         Query(RecordingStreamQuery {
             target_name: target.name.clone(),
@@ -641,4 +647,109 @@ async fn test_hls_cache_enabled_for_user_relaxed_for_recording_when_headers_matc
     let input = ConfigInput::default();
     let enabled = crate::api::endpoints::hls_api::hls_cache_enabled_for_user(&app_state, &target, &input, &user);
     assert!(enabled, "HLS cache must be enabled for recording user when recording headers match playback");
+}
+
+#[tokio::test]
+async fn recording_head_probe_for_a_radio_source_answers_headers_without_starting_the_station() {
+    let app_state = create_test_provider_app_state();
+    let input_name = "provider_1".intern();
+    let base_input = app_state.app_config.get_input_by_name(&input_name).expect("input exists");
+    let input = Arc::new(ConfigInput { input_type: shared::model::InputType::MusicRadio, ..(*base_input).clone() });
+
+    let mut target = create_test_shared_target();
+    target.name = "shared_target".to_string();
+    target.output = vec![TargetOutput::M3u(M3uTargetOutput::from(&shared::model::M3uTargetOutputDto::default()))];
+    let target = Arc::new(target);
+    app_state.app_config.sources.store(Arc::new(tuliprox_core::model::SourcesConfig {
+        inputs: vec![Arc::clone(&input)],
+        sources: vec![ConfigSource { inputs: vec![input_name], targets: vec![Arc::clone(&target)] }],
+        ..tuliprox_core::model::SourcesConfig::default()
+    }));
+
+    let virtual_id = 42;
+    let pli = M3uPlaylistItem::from(&PlaylistItem {
+        header: PlaylistItemHeader {
+            id: "radio-1".intern(),
+            virtual_id: VirtualId::new(virtual_id),
+            input_name: input.name.clone(),
+            url: "radio://provider_1::Jazz".intern(),
+            title: "Jazz".into(),
+            name: "Jazz".into(),
+            group: "Radio".into(),
+            item_type: PlaylistItemType::Live,
+            xtream_cluster: XtreamCluster::Live,
+            ..PlaylistItemHeader::default()
+        },
+    });
+    let mut m3u_storage = PlaylistM3uStorage::new();
+    m3u_storage.insert(virtual_id, pli);
+    app_state
+        .playlists
+        .data
+        .write()
+        .await
+        .insert(target.name.clone(), TargetPlaylistStorage { xtream: None, m3u: Some(m3u_storage), id_mapping: None });
+
+    let station_config = crate::model::RadioStation {
+        name: "Jazz".intern(),
+        logo: None,
+        filter: None,
+        t_filter: None,
+        order: shared::model::RadioOrder::Shuffle,
+        format: shared::model::RadioFormat::Mp3,
+        bitrate_kbps: 192,
+        idle: shared::model::RadioIdle::KeepRunning,
+    };
+    let pipeline = app_state.radio.register_fake_station_for_test("provider_1::Jazz", station_config).await;
+    app_state
+        .radio
+        .seed_catalog_for_test(vec![crate::api::model::RadioTrack {
+            candidate_id: "track-1".to_string(),
+            path: std::path::PathBuf::from("/music/song.mp3"),
+            artist: "Pink Floyd".to_string(),
+            title: "Time".to_string(),
+            album: "Dark Side".to_string(),
+            album_artist: "Pink Floyd".to_string(),
+            genre: "Rock".to_string(),
+            cover_url: None,
+            duration_ms: 3_600_000,
+            track_no: Some(1),
+        }])
+        .await;
+
+    let call_recording = |method: axum::http::Method| {
+        let app_state = Arc::clone(&app_state);
+        let target_name = target.name.clone();
+        async move {
+            let token =
+                create_access_token(&app_state.app_config.access_token_secret, 60, crate::auth::scope::INTERNAL_PLAYER);
+            playlist_recording_stream(
+                create_test_fingerprint("127.0.0.1:55221".parse().unwrap()),
+                method,
+                AxumPath((token, "live".to_string(), virtual_id)),
+                Query(RecordingStreamQuery {
+                    target_name,
+                    input_name: "provider_1".to_string(),
+                    provider_allocation_id: None,
+                    join_shared: None,
+                    priority: None,
+                }),
+                State(app_state),
+                HeaderMap::new(),
+            )
+            .await
+            .into_response()
+        }
+    };
+
+    let head = call_recording(axum::http::Method::HEAD).await;
+    assert_eq!(head.status(), StatusCode::OK, "HEAD answers the radio headers");
+    let content_type =
+        head.headers().get(axum::http::header::CONTENT_TYPE).and_then(|value| value.to_str().ok()).unwrap_or("");
+    assert!(content_type.starts_with("audio/"), "HEAD reports the audio codec, got {content_type:?}");
+    assert_eq!(pipeline.starts(), 0, "HEAD must not start the radio pipeline or take a listener slot");
+
+    let get = call_recording(axum::http::Method::GET).await;
+    assert_eq!(get.status(), StatusCode::OK, "GET joins the station");
+    assert_eq!(pipeline.starts(), 1, "GET starts the station exactly once");
 }

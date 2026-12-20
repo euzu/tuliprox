@@ -15,6 +15,8 @@ pub enum BlockType {
     InputM3u,
     InputLibrary,
     InputMusicLibrary,
+    InputMusicRadio,
+    InputTvChannel,
     InputMediaServer,
     InputStalker,
     InputStaged,
@@ -29,6 +31,9 @@ pub enum BlockType {
     /// A `type: plugin` output: `TargetOutputDto::Plugin`, bound to an installed
     /// plugin that renders it.
     OutputPlugin,
+    /// A `type: subsonic` output: `TargetOutputDto::Subsonic`, the marker
+    /// that opens the music APIs for this target.
+    OutputSubsonic,
 }
 
 // Define string constants
@@ -37,6 +42,8 @@ impl BlockType {
     pub const INPUT_M3U: &'static str = "InputM3u";
     pub const INPUT_LIBRARY: &'static str = "InputLibrary";
     pub const INPUT_MUSIC_LIBRARY: &'static str = "InputMusicLibrary";
+    pub const INPUT_MUSIC_RADIO: &'static str = "InputMusicRadio";
+    pub const INPUT_TV_CHANNEL: &'static str = "InputTvChannel";
     pub const INPUT_MEDIA_SERVER: &'static str = "InputMediaServer";
     pub const INPUT_EMBY: &'static str = "InputEmby";
     pub const INPUT_JELLYFIN: &'static str = "InputJellyfin";
@@ -51,6 +58,7 @@ impl BlockType {
     pub const OUTPUT_HDHOMERUN: &'static str = "OutputHdHomeRun";
     pub const OUTPUT_STRM: &'static str = "OutputStrm";
     pub const OUTPUT_PLUGIN: &'static str = "OutputPlugin";
+    pub const OUTPUT_SUBSONIC: &'static str = "OutputSubsonic";
 
     pub fn is_input(&self) -> bool {
         matches!(
@@ -59,6 +67,8 @@ impl BlockType {
                 | Self::InputM3u
                 | Self::InputLibrary
                 | Self::InputMusicLibrary
+                | Self::InputMusicRadio
+                | Self::InputTvChannel
                 | Self::InputMediaServer
                 | Self::InputStalker
                 | Self::InputStaged
@@ -71,7 +81,12 @@ impl BlockType {
     pub fn is_output(&self) -> bool {
         matches!(
             self,
-            Self::OutputXtream | Self::OutputM3u | Self::OutputHdHomeRun | Self::OutputStrm | Self::OutputPlugin
+            Self::OutputXtream
+                | Self::OutputM3u
+                | Self::OutputHdHomeRun
+                | Self::OutputStrm
+                | Self::OutputPlugin
+                | Self::OutputSubsonic
         )
     }
 
@@ -95,6 +110,8 @@ impl From<&str> for BlockType {
             BlockType::INPUT_M3U => BlockType::InputM3u,
             BlockType::INPUT_LIBRARY => BlockType::InputLibrary,
             BlockType::INPUT_MUSIC_LIBRARY => BlockType::InputMusicLibrary,
+            BlockType::INPUT_MUSIC_RADIO => BlockType::InputMusicRadio,
+            BlockType::INPUT_TV_CHANNEL => BlockType::InputTvChannel,
             BlockType::INPUT_MEDIA_SERVER
             | BlockType::INPUT_EMBY
             | BlockType::INPUT_JELLYFIN
@@ -109,6 +126,7 @@ impl From<&str> for BlockType {
             BlockType::OUTPUT_HDHOMERUN => BlockType::OutputHdHomeRun,
             BlockType::OUTPUT_STRM => BlockType::OutputStrm,
             BlockType::OUTPUT_PLUGIN => BlockType::OutputPlugin,
+            BlockType::OUTPUT_SUBSONIC => BlockType::OutputSubsonic,
             _ => BlockType::Target, // fallback
         }
     }
@@ -124,7 +142,9 @@ impl From<InputType> for BlockType {
             InputType::M3uBatch | InputType::M3u => BlockType::InputM3u,
             InputType::XtreamBatch | InputType::Xtream => BlockType::InputXtream,
             InputType::Library => BlockType::InputLibrary,
+            InputType::TvChannel => BlockType::InputTvChannel,
             InputType::MusicLibrary => BlockType::InputMusicLibrary,
+            InputType::MusicRadio => BlockType::InputMusicRadio,
             InputType::Emby | InputType::Jellyfin | InputType::Silo | InputType::Plex => BlockType::InputMediaServer,
             InputType::Stalker | InputType::StalkerBatch => BlockType::InputStalker,
             InputType::Staged => BlockType::InputStaged,
@@ -141,6 +161,8 @@ impl fmt::Display for BlockType {
             BlockType::InputM3u => Self::INPUT_M3U,
             BlockType::InputLibrary => Self::INPUT_LIBRARY,
             BlockType::InputMusicLibrary => Self::INPUT_MUSIC_LIBRARY,
+            BlockType::InputMusicRadio => Self::INPUT_MUSIC_RADIO,
+            BlockType::InputTvChannel => Self::INPUT_TV_CHANNEL,
             BlockType::InputMediaServer => Self::INPUT_MEDIA_SERVER,
             BlockType::InputStalker => Self::INPUT_STALKER,
             BlockType::InputStaged => Self::INPUT_STAGED,
@@ -151,6 +173,7 @@ impl fmt::Display for BlockType {
             BlockType::OutputHdHomeRun => Self::OUTPUT_HDHOMERUN,
             BlockType::OutputStrm => Self::OUTPUT_STRM,
             BlockType::OutputPlugin => Self::OUTPUT_PLUGIN,
+            BlockType::OutputSubsonic => Self::OUTPUT_SUBSONIC,
         };
         write!(f, "{s}")
     }
@@ -196,6 +219,36 @@ impl BlockSpec {
             Self::with_plugin(block_type, plugin_id)
         }
     }
+}
+
+/// Whether one block kind belongs to the music setup the Subsonic
+/// switch hint speaks about: a music input or the subsonic output.
+pub fn block_kind_shows_subsonic_hint(block_type: BlockType) -> bool {
+    matches!(block_type, BlockType::InputMusicLibrary | BlockType::InputMusicRadio | BlockType::OutputSubsonic)
+}
+
+/// The once-per-editor-session gate of the Subsonic API hint. The
+/// hint is due for a music block kind while the live Subsonic
+/// switch for client apps is off; taking it consumes the one shot.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SubsonicApiHint {
+    shown: bool,
+}
+
+impl SubsonicApiHint {
+    pub fn new() -> Self { Self::default() }
+
+    /// Whether the hint is due for one added or connected block.
+    pub fn take(&mut self, block_type: BlockType, subsonic_enabled: bool) -> bool {
+        if self.shown || subsonic_enabled || !block_kind_shows_subsonic_hint(block_type) {
+            return false;
+        }
+        self.shown = true;
+        true
+    }
+
+    #[cfg(test)]
+    pub fn shown(&self) -> bool { self.shown }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -273,6 +326,9 @@ pub struct SourceEditorContext {
     pub open_target_bouquet: Callback<String>,
     pub bouquet_revision: u64,
     pub output_curation_managed: bool,
+    /// The edited target reads music inputs only; IPTV-only target
+    /// settings stay hidden then.
+    pub target_music_only: bool,
     pub edit_mode: UseStateHandle<EditMode>,
     pub allow_write: bool,
 }
@@ -310,11 +366,39 @@ mod tests {
     }
 
     #[test]
+    fn subsonic_output_has_its_own_source_editor_block() {
+        assert!(BlockType::OutputSubsonic.is_output());
+        assert_eq!(BlockType::from("OutputSubsonic"), BlockType::OutputSubsonic);
+        assert_eq!(BlockType::OutputSubsonic.to_string(), "OutputSubsonic");
+        assert_eq!(BlockSpec::from_drag_data("OutputSubsonic"), BlockSpec::of(BlockType::OutputSubsonic));
+        assert!(!BlockType::OutputSubsonic.is_plugin());
+    }
+
+    #[test]
     fn media_server_input_types_map_to_media_server_block() {
         assert_eq!(BlockType::from(InputType::Emby), BlockType::InputMediaServer);
         assert_eq!(BlockType::from(InputType::Jellyfin), BlockType::InputMediaServer);
         assert_eq!(BlockType::from(InputType::Silo), BlockType::InputMediaServer);
         assert_eq!(BlockType::from(InputType::Plex), BlockType::InputMediaServer);
+    }
+
+    #[test]
+    fn music_radio_has_its_own_source_editor_block() {
+        assert_eq!(BlockType::from(InputType::MusicRadio), BlockType::InputMusicRadio);
+        assert_eq!(BlockType::from(InputType::MusicLibrary), BlockType::InputMusicLibrary);
+        assert!(BlockType::InputMusicRadio.is_input());
+        assert_eq!(BlockType::from("InputMusicRadio"), BlockType::InputMusicRadio);
+        assert_eq!(BlockType::InputMusicRadio.to_string(), "InputMusicRadio");
+        assert_eq!(BlockSpec::from_drag_data("InputMusicRadio"), BlockSpec::of(BlockType::InputMusicRadio));
+    }
+
+    #[test]
+    fn tv_channel_has_its_own_source_editor_block() {
+        assert_eq!(BlockType::from(InputType::TvChannel), BlockType::InputTvChannel);
+        assert!(BlockType::InputTvChannel.is_input());
+        assert_eq!(BlockType::from("InputTvChannel"), BlockType::InputTvChannel);
+        assert_eq!(BlockType::InputTvChannel.to_string(), "InputTvChannel");
+        assert_eq!(BlockSpec::from_drag_data("InputTvChannel"), BlockSpec::of(BlockType::InputTvChannel));
     }
 
     #[test]
@@ -336,5 +420,33 @@ mod tests {
         assert_eq!(BlockType::from(InputType::Stalker), BlockType::InputStalker);
         assert_eq!(BlockType::from(InputType::StalkerBatch), BlockType::InputStalker);
         assert!(BlockType::InputStalker.is_input());
+    }
+    #[test]
+    fn subsonic_hint_fires_once_per_session_for_music_blocks_only_while_disabled() {
+        for kind in [BlockType::InputMusicLibrary, BlockType::InputMusicRadio, BlockType::OutputSubsonic] {
+            let mut hint = SubsonicApiHint::new();
+            assert!(hint.take(kind, false), "{kind} with the switch off");
+            assert!(hint.shown());
+            assert!(!hint.take(kind, false), "{kind} again in the same session");
+            assert!(!hint.take(kind, true), "{kind} with the switch on");
+
+            let mut enabled = SubsonicApiHint::new();
+            assert!(!enabled.take(kind, true), "{kind} never fires while enabled");
+            assert!(!enabled.shown());
+        }
+        for kind in [
+            BlockType::InputXtream,
+            BlockType::InputM3u,
+            BlockType::InputLibrary,
+            BlockType::InputPlugin,
+            BlockType::OutputXtream,
+            BlockType::OutputM3u,
+            BlockType::Target,
+        ] {
+            let mut hint = SubsonicApiHint::new();
+            assert!(!hint.take(kind, false), "{kind} is not a music block");
+            assert!(!hint.shown(), "{kind} must not consume the shot");
+            assert!(hint.take(BlockType::OutputSubsonic, false), "a later music block still fires");
+        }
     }
 }

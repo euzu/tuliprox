@@ -123,7 +123,7 @@ where
             format!("failed to recover published B+Tree {} before replacement: {error}", published.display()),
         )
     })?;
-    publish_database_and_invalidate_sorted_index(staging, published, sync_published_directory).map_err(|error| {
+    publish_database_and_invalidate_sorted_index(staging, published, sync_published_directory).1.map_err(|error| {
         io::Error::new(
             error.kind(),
             format!("failed to publish staging B+Tree {} as {}: {error}", staging.display(), published.display()),

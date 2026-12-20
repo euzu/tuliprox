@@ -1,4 +1,5 @@
 pub mod bulk_edit;
+pub mod bulk_tools;
 pub mod detail_panel;
 pub mod edit_panel;
 pub mod epg_picker;
@@ -40,8 +41,13 @@ const CARD_POPUP_GAP_PX: f64 = 2.0;
 const RATING_FILTER_STEPS: [u8; 9] = [1, 2, 3, 4, 5, 6, 7, 8, 9];
 
 pub use bulk_edit::BulkEditPanel;
+use bulk_tools::{
+    apply_hidden_overlay, apply_undo_snapshot, group_vids, hidden_item_keys, input_identity_classes, item_override_key,
+    merge_undo_patched_onto_current, override_file_dto_error, range_vids, translate_bulk_error, BulkUndoEmission,
+    UndoSnapshot,
+};
 pub use detail_panel::*;
-use identity::{use_identity_revision, CatalogGeneration, GroupOrderUpdate, Id};
+use identity::{use_identity_revision, BulkSavedRows, CatalogGeneration, GroupOrderUpdate, Id};
 pub use live_view::*;
 pub use orphans_view::ExplorerOrphansView;
 pub use poster_grid::*;
@@ -49,8 +55,8 @@ use serde_json::{json, Value};
 use shared::{
     error::TuliproxError,
     model::{
-        recording::RecordingVisibility, ChannelMemberRefDto, OverrideScopeDto, Permission, PlaylistRequest,
-        PlaylistUrlResolveRequest, PluginChannelContextDto, PluginSlotDto, SearchRequest,
+        recording::RecordingVisibility, ChannelMemberRefDto, ItemPatchDto, OverrideScopeDto, Permission,
+        PlaylistRequest, PlaylistUrlResolveRequest, PluginChannelContextDto, PluginSlotDto, SearchRequest,
         SeriesStreamDetailEpisodeProperties, SeriesStreamProperties, SourcesConfigDto, UiPlaylistCategories,
         UiPlaylistGroup, UiPlaylistItem, VirtualId, XtreamCluster,
     },
@@ -291,14 +297,38 @@ pub fn apply_bulk_update(
     patches: &edit_panel::BulkPatchMap,
     saved_orders: &SavedGroupOrders,
 ) -> (UiPlaylistCategories, Option<UiPlaylistCategories>) {
-    let apply = |categories: &UiPlaylistCategories| {
+    let apply = |categories: &UiPlaylistCategories, patches: &edit_panel::BulkPatchMap| {
         saved_orders
             .iter()
             .fold(edit_panel::apply_bulk_patches_to_categories(categories, patches), |current, (cluster, order)| {
                 reorder_categories_groups(&current, *cluster, order)
             })
     };
-    (apply(source), visible.map(apply))
+    // The visible catalog is the search-filtered view: a patch for a
+    // row outside the active search must not insert that row into
+    // the view. The source catalog still receives every patch.
+    let visible_patches = visible.map(|visible| {
+        let visible_ids: std::collections::HashSet<(XtreamCluster, u32)> = [
+            (XtreamCluster::Live, visible.live.as_ref()),
+            (XtreamCluster::Video, visible.vod.as_ref()),
+            (XtreamCluster::Series, visible.series.as_ref()),
+        ]
+        .into_iter()
+        .flat_map(|(cluster, groups)| {
+            groups.into_iter().flat_map(move |groups| {
+                groups.iter().flat_map(move |group| group.channels.iter().map(move |item| (cluster, item.virtual_id)))
+            })
+        })
+        .collect();
+        patches.iter().filter(|(key, _)| visible_ids.contains(key)).map(|(key, item)| (*key, item.clone())).collect()
+    });
+    (
+        apply(source, patches),
+        match (visible, &visible_patches) {
+            (Some(visible), Some(visible_patches)) => Some(apply(visible, visible_patches)),
+            _ => None,
+        },
+    )
 }
 
 /// Computes the bulk-edit scope after a potential playlist source or revision change.
@@ -318,6 +348,270 @@ pub const fn resolve_bulk_scope_after_source_change(
 #[derive(Properties, PartialEq)]
 pub struct PlaylistExplorerProps {
     pub stale_target: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ShiftEvent {
+    KeyDown,
+    KeyUp,
+    Blur,
+}
+
+fn next_shift_pressed(_current: bool, event: ShiftEvent) -> bool {
+    match event {
+        ShiftEvent::KeyDown => true,
+        ShiftEvent::KeyUp | ShiftEvent::Blur => false,
+    }
+}
+
+#[derive(Clone, PartialEq, Debug, Default)]
+struct HiddenSourceBinding {
+    request: Option<PlaylistRequest>,
+    target_name: Option<String>,
+}
+
+#[derive(Clone, PartialEq, Debug, Default)]
+struct HiddenOverrideState {
+    binding: Option<HiddenSourceBinding>,
+    keys: HashSet<(String, shared::model::OverrideItemKind, String)>,
+}
+
+fn active_hidden_keys<'a>(
+    state: &'a HiddenOverrideState,
+    current: &HiddenSourceBinding,
+) -> &'a HashSet<(String, shared::model::OverrideItemKind, String)> {
+    static EMPTY: std::sync::OnceLock<HashSet<(String, shared::model::OverrideItemKind, String)>> =
+        std::sync::OnceLock::new();
+    if state.binding.as_ref() == Some(current) {
+        &state.keys
+    } else {
+        EMPTY.get_or_init(HashSet::new)
+    }
+}
+
+/// Moves the shift anchor back inside the selection when it
+/// points at a row that is no longer selected or no longer in
+/// the visible order: the nearest remaining selected row in
+/// `ordered` takes over (the first such row when the old anchor
+/// has no position there), else the smallest selected id. An
+/// empty selection carries no anchor.
+fn repair_anchor(set: &HashSet<u32>, anchor: &mut Option<u32>, ordered: &[u32]) {
+    let valid =
+        anchor.is_some_and(|current| set.contains(&current) && (ordered.is_empty() || ordered.contains(&current)));
+    if valid {
+        return;
+    }
+    let old_position = anchor.and_then(|current| ordered.iter().position(|vid| *vid == current));
+    let nearest = ordered
+        .iter()
+        .enumerate()
+        .filter(|(_, vid)| set.contains(vid))
+        .min_by_key(|(position, _)| (old_position.map_or(0, |old| old.abs_diff(*position)), *position))
+        .map(|(_, vid)| *vid);
+    *anchor = nearest.or_else(|| set.iter().min().copied());
+}
+
+/// Toggles one id and keeps the shift anchor inside the
+/// selection: an empty selection carries no anchor.
+fn toggle_select_state(set: &mut HashSet<u32>, anchor: &mut Option<u32>, vid: u32, ordered: &[u32]) {
+    if set.remove(&vid) {
+        repair_anchor(set, anchor, ordered);
+    } else {
+        set.insert(vid);
+        *anchor = Some(vid);
+    }
+}
+
+/// Selects or deselects one page of rows, then repairs the
+/// shift anchor so a non-empty selection always carries one
+/// inside the visible order.
+fn select_page_state(set: &mut HashSet<u32>, anchor: &mut Option<u32>, vids: &[u32], select: bool, ordered: &[u32]) {
+    for vid in vids {
+        if select {
+            set.insert(*vid);
+        } else {
+            set.remove(vid);
+        }
+    }
+    repair_anchor(set, anchor, ordered);
+}
+
+fn clear_selection_state(ids: &mut HashSet<u32>, anchor: &mut Option<u32>) {
+    ids.clear();
+    *anchor = None;
+}
+
+fn clear_selection(selected_ids: &UseStateHandle<HashSet<u32>>, selection_anchor: &Rc<RefCell<Option<u32>>>) {
+    let mut empty = HashSet::new();
+    let mut anchor = selection_anchor.borrow_mut();
+    clear_selection_state(&mut empty, &mut anchor);
+    selected_ids.set(empty);
+}
+
+/// Allocates the next undo save sequence from the Explorer-owned
+/// cell shared by the bulk edit panel and the bulk tools, so a
+/// save after the panel reopens still outranks every sequence
+/// the watermark here has already accepted.
+pub(crate) fn allocate_undo_save_seq(cell: &std::cell::RefCell<u64>) -> u64 {
+    let mut value = cell.borrow_mut();
+    *value = value.wrapping_add(1).max(1);
+    *value
+}
+
+fn accept_captured_undo(
+    emission: BulkUndoEmission,
+    latest_gen: &CatalogGeneration,
+    next_id: &mut u64,
+    active_undo_id: &mut Option<u64>,
+    last_seq: &mut u64,
+) -> Option<Option<UndoSnapshot>> {
+    // Save-start order decides: a save that started earlier but
+    // finished after a newer save must not replace the newer
+    // save's undo snapshot.
+    if emission.seq <= *last_seq {
+        return None;
+    }
+    if !emission.generation.matches_source(latest_gen) || emission.generation.cluster_visit != latest_gen.cluster_visit
+    {
+        return None;
+    }
+    *last_seq = emission.seq;
+    if let Some(payload) = emission.payload {
+        *next_id = next_id.wrapping_add(1).max(1);
+        let id = *next_id;
+        *active_undo_id = Some(id);
+        Some(Some(UndoSnapshot {
+            id,
+            scope: emission.scope,
+            target_name: emission.target_name,
+            patches: payload.patches,
+            revisions: payload.revisions,
+        }))
+    } else {
+        *active_undo_id = None;
+        Some(None)
+    }
+}
+
+fn finish_undo_snapshot(
+    snapshot: UndoSnapshot,
+    remaining_patches: Vec<ItemPatchDto>,
+    dispatch_gen: &CatalogGeneration,
+    latest_gen: &CatalogGeneration,
+    active_undo_id: &mut Option<u64>,
+) -> Option<Option<UndoSnapshot>> {
+    if !dispatch_gen.matches_source(latest_gen)
+        || dispatch_gen.cluster_visit != latest_gen.cluster_visit
+        || *active_undo_id != Some(snapshot.id)
+    {
+        return None;
+    }
+    if remaining_patches.is_empty() {
+        *active_undo_id = None;
+        Some(None)
+    } else {
+        Some(Some(UndoSnapshot { patches: remaining_patches, ..snapshot }))
+    }
+}
+
+/// Maps every input name (parent or alias) to its full identity
+/// class, so hidden keys match items under any member name.
+fn hidden_input_classes(sources: Option<&shared::model::SourcesConfigDto>) -> HashMap<String, Vec<String>> {
+    input_identity_classes(sources)
+}
+
+/// Every catalog item of the live source catalog, in catalog order.
+fn source_catalog_items(source: &shared::model::UiPlaylistCategories) -> Vec<Rc<UiPlaylistItem>> {
+    let mut items = Vec::new();
+    for groups in [&source.live, &source.vod, &source.series].into_iter().flatten() {
+        for group in groups {
+            items.extend(group.channels.iter().cloned());
+        }
+    }
+    items
+}
+
+/// Whether an undo completion may still publish its rows: the
+/// dispatch generation still matches the live source and no newer
+/// bulk save took over the active undo snapshot meanwhile.
+/// Whether committed undo rows may reconcile onto the live
+/// catalog. The snapshot guard stays with the undo snapshot
+/// itself (`finish_undo_snapshot`): a newer snapshot installed
+/// while this undo ran must not drop rows the server already
+/// committed, it only supersedes the snapshot bookkeeping.
+fn undo_rows_still_current(matches_source: bool) -> bool { matches_source }
+
+fn merge_hidden_layer(
+    keys: &mut HashSet<(String, shared::model::OverrideItemKind, String)>,
+    result: Result<Option<&shared::model::OverrideFileDto>, ()>,
+    name: &str,
+    overlay: bool,
+    classes: &HashMap<String, Vec<String>>,
+) -> Result<(), ()> {
+    let file = result?;
+    if let Some(file) = file {
+        if override_file_dto_error(file).is_some() {
+            return Err(());
+        }
+        if overlay {
+            apply_hidden_overlay(keys, &file.entries, name, classes);
+        } else {
+            keys.extend(hidden_item_keys(&file.entries, name, classes));
+        }
+    }
+    Ok(())
+}
+
+async fn refresh_hidden_override_ids<FOv, FutOv, S>(
+    files: Vec<(OverrideScopeDto, String, bool)>,
+    generation: u64,
+    clear_on_error: bool,
+    fetch_generation: std::rc::Rc<std::cell::RefCell<u64>>,
+    fetch_overrides: FOv,
+    set_hidden: S,
+    classes: &HashMap<String, Vec<String>>,
+) where
+    FOv: Fn(OverrideScopeDto, String) -> FutOv,
+    FutOv: std::future::Future<Output = Result<Option<shared::model::OverrideFileDto>, String>>,
+    S: Fn(HashSet<(String, shared::model::OverrideItemKind, String)>),
+{
+    let mut keys = HashSet::new();
+    for (scope, name, overlay) in files {
+        let result = fetch_overrides(scope, name.clone()).await;
+        if *fetch_generation.borrow() != generation {
+            return;
+        }
+        match &result {
+            Err(err) => log::warn!("Failed to read hidden overrides for {scope:?}/{name}: {err}"),
+            Ok(Some(file)) => {
+                if let Some(err) = override_file_dto_error(file) {
+                    log::warn!("Invalid hidden overrides for {scope:?}/{name}: {err}");
+                }
+            }
+            Ok(None) => {}
+        }
+        if merge_hidden_layer(
+            &mut keys,
+            result.as_ref().map(|opt| opt.as_ref()).map_err(|_| ()),
+            &name,
+            overlay,
+            classes,
+        )
+        .is_err()
+        {
+            // A same-view refetch keeps the previous complete set.
+            // After a view target change that set belongs to the old
+            // view, so a failed fetch installs an empty set instead
+            // of leaking the old view's hidden items into the new one.
+            if clear_on_error && *fetch_generation.borrow() == generation {
+                set_hidden(HashSet::new());
+            }
+            return;
+        }
+    }
+    if *fetch_generation.borrow() == generation {
+        set_hidden(keys);
+    }
 }
 
 #[component]
@@ -409,6 +703,7 @@ pub fn PlaylistExplorer(props: &PlaylistExplorerProps) -> Html {
     let seen_source =
         use_mut_ref(|| (incoming_playlist.clone(), (*context.playlist_request).clone(), target_name.clone()));
     let source_revision_ref = use_mut_ref(|| 0u32);
+    let cluster_visit_ref = use_mut_ref(|| 0u64);
     let latest_incoming_playlist = use_mut_ref(|| incoming_playlist.clone());
     *latest_incoming_playlist.borrow_mut() = incoming_playlist.clone();
     {
@@ -443,6 +738,7 @@ pub fn PlaylistExplorer(props: &PlaylistExplorerProps) -> Html {
         catalog_revision: context_playlist_revision,
         target_name: target_name.clone(),
         cluster: *active_cluster,
+        cluster_visit: *cluster_visit_ref.borrow(),
     };
     let latest_generation = use_mut_ref(|| current_generation.clone());
     *latest_generation.borrow_mut() = current_generation.clone();
@@ -456,6 +752,31 @@ pub fn PlaylistExplorer(props: &PlaylistExplorerProps) -> Html {
     let is_vod_list_view = use_state(|| false);
 
     let selected_ids = use_state(HashSet::<u32>::new);
+    let selection_anchor = use_mut_ref(|| None::<u32>);
+    let shift_pressed = use_mut_ref(|| false);
+    let bulk_undo = use_state(|| None::<UndoSnapshot>);
+    let next_undo_id = use_mut_ref(|| 0u64);
+    let last_undo_seq = use_mut_ref(|| 0u64);
+    // Save sequences are allocated here, beside the watermark
+    // that compares them, so reopening the bulk panel cannot
+    // restart the numbering below an accepted sequence.
+    let undo_save_seq = use_mut_ref(|| 0u64);
+    let active_undo_id = use_mut_ref(|| None::<u64>);
+    let show_hidden = use_state(|| true);
+    let hidden_override_ids = use_state(HiddenOverrideState::default);
+    // Bumped when the orphan cleanup dialog closes, so discarded
+    // hidden overrides drop out of the badge/filter set.
+    let hidden_refresh_seq = use_state(|| 0u32);
+    let hidden_classes = hidden_input_classes(config_ctx.config.as_ref().map(|app_config| &app_config.sources));
+    let hidden_classes_for_undo = hidden_classes.clone();
+    let current_hidden_binding =
+        HiddenSourceBinding { request: (*context.playlist_request).clone(), target_name: target_name.clone() };
+    // Generation of the current hidden-ids fetch: a late answer
+    // of an older fetch must not overwrite the current target.
+    let hidden_fetch_generation = use_mut_ref(|| 0u64);
+    // View target of the current hidden-ids fetch. A fetch for a
+    // different target must not inherit this target's hidden set.
+    let hidden_fetch_target = use_mut_ref(|| None::<(bool, Option<String>)>);
     let is_bulk_edit_open = use_state(|| false);
     let is_orphans_open = use_state(|| false);
     let pending_group_order_clusters = use_state(HashSet::<XtreamCluster>::new);
@@ -467,6 +788,47 @@ pub fn PlaylistExplorer(props: &PlaylistExplorerProps) -> Html {
         use_effect_with(((*context.playlist_request).clone(), source_revision), move |(req, _)| {
             bulk_scope.set(resolve_bulk_scope_after_source_change(*bulk_scope, req.as_ref(), true));
             || {}
+        });
+    }
+
+    // Shift state for range selection: checkbox change events carry no modifier, so the
+    // window listeners track the physical Shift key while it is held and clear on blur.
+    {
+        let shift_pressed = shift_pressed.clone();
+        use_effect_with((), move |()| {
+            let on_key = |kind: ShiftEvent| {
+                let shift_pressed = shift_pressed.clone();
+                Closure::<dyn FnMut(web_sys::KeyboardEvent)>::wrap(Box::new(move |event: web_sys::KeyboardEvent| {
+                    if event.key() == "Shift" {
+                        let next = next_shift_pressed(*shift_pressed.borrow(), kind);
+                        *shift_pressed.borrow_mut() = next;
+                    }
+                }))
+            };
+            let onkeydown = on_key(ShiftEvent::KeyDown);
+            let onkeyup = on_key(ShiftEvent::KeyUp);
+            let onblur = {
+                let shift_pressed = shift_pressed.clone();
+                Closure::<dyn FnMut(web_sys::FocusEvent)>::wrap(Box::new(move |_event: web_sys::FocusEvent| {
+                    let next = next_shift_pressed(*shift_pressed.borrow(), ShiftEvent::Blur);
+                    *shift_pressed.borrow_mut() = next;
+                }))
+            };
+            if let Some(win) = web_sys::window() {
+                let _ = win.add_event_listener_with_callback("keydown", onkeydown.as_ref().unchecked_ref());
+                let _ = win.add_event_listener_with_callback("keyup", onkeyup.as_ref().unchecked_ref());
+                let _ = win.add_event_listener_with_callback("blur", onblur.as_ref().unchecked_ref());
+            }
+            move || {
+                if let Some(win) = web_sys::window() {
+                    let _ = win.remove_event_listener_with_callback("keydown", onkeydown.as_ref().unchecked_ref());
+                    let _ = win.remove_event_listener_with_callback("keyup", onkeyup.as_ref().unchecked_ref());
+                    let _ = win.remove_event_listener_with_callback("blur", onblur.as_ref().unchecked_ref());
+                }
+                drop(onkeydown);
+                drop(onkeyup);
+                drop(onblur);
+            }
         });
     }
 
@@ -546,6 +908,9 @@ pub fn PlaylistExplorer(props: &PlaylistExplorerProps) -> Html {
         let set_selected_item = selected_item.clone();
         let set_selected_group = selected_group.clone();
         let set_selected_ids = selected_ids.clone();
+        let set_bulk_undo = bulk_undo.clone();
+        let set_active_undo_id = active_undo_id.clone();
+        let set_selection_anchor = selection_anchor.clone();
         let set_bulk_edit_open = is_bulk_edit_open.clone();
         let set_popup_is_open = popup_is_open.clone();
         let set_selected_channel = selected_channel.clone();
@@ -564,7 +929,9 @@ pub fn PlaylistExplorer(props: &PlaylistExplorerProps) -> Html {
                 set_level.set(ExplorerLevel::Browser);
                 set_selected_item.set(None);
                 set_selected_group.set(SelectedGroup::All);
-                set_selected_ids.set(HashSet::new());
+                clear_selection(&set_selected_ids, &set_selection_anchor);
+                *set_active_undo_id.borrow_mut() = None;
+                set_bulk_undo.set(None);
                 set_bulk_edit_open.set(false);
                 set_popup_is_open.set(false);
                 set_selected_channel.set(None);
@@ -588,9 +955,17 @@ pub fn PlaylistExplorer(props: &PlaylistExplorerProps) -> Html {
         let filter_edited = filter_edited.clone();
         let filter_rating = filter_rating.clone();
         let set_selected_ids = selected_ids.clone();
+        let set_bulk_undo = bulk_undo.clone();
+        let set_active_undo_id = active_undo_id.clone();
+        let set_selection_anchor = selection_anchor.clone();
         let set_bulk_edit_open = is_bulk_edit_open.clone();
+        let cluster_visit_ref = cluster_visit_ref.clone();
 
         Callback::from(move |cluster: XtreamCluster| {
+            {
+                let mut visit = cluster_visit_ref.borrow_mut();
+                *visit = visit.wrapping_add(1);
+            }
             active_cluster.set(cluster);
             let (def_sort, def_desc) = default_sort_for_kind(cluster);
             active_sort.set(def_sort);
@@ -601,7 +976,9 @@ pub fn PlaylistExplorer(props: &PlaylistExplorerProps) -> Html {
             filter_without_epg.set(false);
             filter_edited.set(false);
             filter_rating.set(false);
-            set_selected_ids.set(HashSet::new());
+            clear_selection(&set_selected_ids, &set_selection_anchor);
+            *set_active_undo_id.borrow_mut() = None;
+            set_bulk_undo.set(None);
             set_bulk_edit_open.set(false);
         })
     };
@@ -626,6 +1003,16 @@ pub fn PlaylistExplorer(props: &PlaylistExplorerProps) -> Html {
     let all_cluster_group_names =
         use_memo(Id::new(all_cluster_groups.clone()), |groups: &Id<Option<Rc<Vec<Rc<UiPlaylistGroup>>>>>| {
             groups.as_ref().map(|list| list.iter().map(|g| g.title.to_string()).collect::<Vec<_>>()).unwrap_or_default()
+        });
+    let all_cluster_items =
+        use_memo(Id::new(all_cluster_groups.clone()), |groups: &Id<Option<Rc<Vec<Rc<UiPlaylistGroup>>>>>| {
+            let mut items = Vec::new();
+            if let Some(groups) = groups.as_ref() {
+                for group in groups.iter() {
+                    items.extend(group.channels.iter().cloned());
+                }
+            }
+            items
         });
 
     let all_items_for_cluster =
@@ -669,6 +1056,7 @@ pub fn PlaylistExplorer(props: &PlaylistExplorerProps) -> Html {
         },
     );
 
+    let active_hidden_set = active_hidden_keys(&hidden_override_ids, &current_hidden_binding);
     // Filter items based on selected group & active chips
     let filtered_items = use_memo(
         (
@@ -678,10 +1066,15 @@ pub fn PlaylistExplorer(props: &PlaylistExplorerProps) -> Html {
             *filter_edited,
             *filter_rating,
             *filter_rating_min,
+            *show_hidden,
+            active_hidden_set.clone(),
         ),
-        |(sorted, group_filter, without_epg, edited, rating_on, rating_min)| {
+        |(sorted, group_filter, without_epg, edited, rating_on, rating_min, show_hidden_items, hidden_set)| {
             let mut list = Vec::new();
             for item in sorted.iter() {
+                if !*show_hidden_items && hidden_set.contains(&item_override_key(item)) {
+                    continue;
+                }
                 // Group match
                 let matches_group = match group_filter {
                     SelectedGroup::All => true,
@@ -1185,12 +1578,27 @@ pub fn PlaylistExplorer(props: &PlaylistExplorerProps) -> Html {
 
     let handle_toggle_select = {
         let selected_ids = selected_ids.clone();
+        let selection_anchor = selection_anchor.clone();
+        let shift_pressed = shift_pressed.clone();
+        let filtered_items = filtered_items.clone();
         Callback::from(move |vid: u32| {
             let mut set = (*selected_ids).clone();
-            if set.contains(&vid) {
-                set.remove(&vid);
-            } else {
-                set.insert(vid);
+            let ordered: Vec<u32> = filtered_items.iter().map(|item| item.virtual_id).collect();
+            if *shift_pressed.borrow() {
+                if let Some(anchor) = *selection_anchor.borrow() {
+                    let range = range_vids(&ordered, anchor, vid);
+                    if !range.is_empty() {
+                        for range_vid in range {
+                            set.insert(range_vid);
+                        }
+                        selected_ids.set(set);
+                        return;
+                    }
+                }
+            }
+            {
+                let mut anchor = selection_anchor.borrow_mut();
+                toggle_select_state(&mut set, &mut anchor, vid, &ordered);
             }
             selected_ids.set(set);
         })
@@ -1198,20 +1606,113 @@ pub fn PlaylistExplorer(props: &PlaylistExplorerProps) -> Html {
 
     let handle_select_page = {
         let selected_ids = selected_ids.clone();
+        let selection_anchor = selection_anchor.clone();
+        let filtered_items = filtered_items.clone();
         Callback::from(move |(vids, select): (Vec<u32>, bool)| {
             let mut set = (*selected_ids).clone();
-            for vid in vids {
-                if select {
-                    set.insert(vid);
-                } else {
-                    set.remove(&vid);
-                }
+            let ordered: Vec<u32> = filtered_items.iter().map(|item| item.virtual_id).collect();
+            {
+                let mut anchor = selection_anchor.borrow_mut();
+                select_page_state(&mut set, &mut anchor, &vids, select, &ordered);
             }
             selected_ids.set(set);
         })
     };
 
     let selected_ids_rc = Rc::new((*selected_ids).clone());
+    let hidden_ids_rc = Rc::new(active_hidden_set.clone());
+
+    // Hidden items come from both override layers: the input
+    // files of the cluster first, then the target file as an
+    // overlay in a target view, so a target unhide wins over
+    // an input hide like on the backend. Keys carry the parent
+    // input, so a hidden id never hides another input's item.
+    {
+        let hidden_override_ids = hidden_override_ids.clone();
+        let hidden_fetch_generation = hidden_fetch_generation.clone();
+        let hidden_fetch_target = hidden_fetch_target.clone();
+        let service_ctx = service_ctx.clone();
+        let fetch_key = (Id::new(all_cluster_items.clone()), is_target_view, current_hidden_binding.clone());
+        use_effect_with(fetch_key, move |(items, is_target, binding)| {
+            if hidden_override_ids.binding.as_ref() != Some(binding) {
+                hidden_override_ids.set(HiddenOverrideState::default());
+            }
+            let generation = {
+                let mut gen = hidden_fetch_generation.borrow_mut();
+                *gen += 1;
+                *gen
+            };
+            let target_key = (*is_target, binding.target_name.clone());
+            let clear_on_error = {
+                let mut previous = hidden_fetch_target.borrow_mut();
+                let changed = previous.as_ref() != Some(&target_key);
+                *previous = Some(target_key);
+                changed
+            };
+            let mut files: Vec<(OverrideScopeDto, String, bool)> = Vec::new();
+            let mut seen = HashSet::new();
+            for item in items.iter() {
+                let input = item.input_name.to_string();
+                if seen.insert(input.clone()) {
+                    files.push((OverrideScopeDto::Input, input, false));
+                }
+            }
+            if *is_target {
+                if let Some(name) = binding.target_name.as_deref() {
+                    files.push((OverrideScopeDto::Target, name.to_string(), true));
+                }
+            }
+            let service_ctx = service_ctx.clone();
+            let hidden_classes = hidden_classes.clone();
+            let hidden_override_ids = hidden_override_ids.clone();
+            let fetch_generation = hidden_fetch_generation.clone();
+            let cleanup_generation = hidden_fetch_generation.clone();
+            let fetch_binding = binding.clone();
+            spawn_local(async move {
+                refresh_hidden_override_ids(
+                    files,
+                    generation,
+                    clear_on_error,
+                    fetch_generation,
+                    |scope, name| {
+                        let service_ctx = service_ctx.clone();
+                        async move {
+                            service_ctx.playlist.get_overrides(scope, &name).await.map_err(|err| err.to_string())
+                        }
+                    },
+                    move |keys| {
+                        hidden_override_ids.set(HiddenOverrideState {
+                            binding: Some(fetch_binding.clone()),
+                            keys,
+                        });
+                    },
+                    &hidden_classes,
+                )
+                .await;
+            });
+            move || {
+                *cleanup_generation.borrow_mut() += 1;
+            }
+        });
+    }
+
+    let handle_capture_undo = {
+        let bulk_undo = bulk_undo.clone();
+        let latest_generation = latest_generation.clone();
+        let next_undo_id = next_undo_id.clone();
+        let active_undo_id = active_undo_id.clone();
+        let last_undo_seq = last_undo_seq.clone();
+        Callback::from(move |emission: BulkUndoEmission| {
+            let mut next_id = next_undo_id.borrow_mut();
+            let mut active_id = active_undo_id.borrow_mut();
+            let mut last_seq = last_undo_seq.borrow_mut();
+            if let Some(snapshot) =
+                accept_captured_undo(emission, &latest_generation.borrow(), &mut next_id, &mut active_id, &mut last_seq)
+            {
+                bulk_undo.set(snapshot);
+            }
+        })
+    };
 
     let handle_bulk_updated = {
         let selected_item = selected_item.clone();
@@ -1220,12 +1721,26 @@ pub fn PlaylistExplorer(props: &PlaylistExplorerProps) -> Html {
         let current_visible_catalog = current_visible_catalog.clone();
         let saved_group_orders = saved_group_orders.clone();
         let commit_catalogs = commit_catalogs.clone();
-        Callback::from(move |(expected_gen, patched_items): (CatalogGeneration, Vec<UiPlaylistItem>)| {
+        Callback::from(move |(expected_gen, captured_items, patched_items): BulkSavedRows| {
             // The catalog revision may have moved on (a group order saved after dispatch); that is
             // fine as long as the panel still belongs to the same source, target, and cluster.
             if !expected_gen.matches_source(&latest_generation.borrow()) || patched_items.is_empty() {
                 return;
             }
+            // With the save-start snapshot attached, only the fields
+            // this save committed land on the current rows: a newer
+            // edit to the same row made while the save ran survives.
+            let patched_items = match captured_items {
+                Some(captured) => {
+                    let current = current_source_catalog
+                        .borrow()
+                        .clone()
+                        .map(|source| source_catalog_items(&source))
+                        .unwrap_or_default();
+                    bulk_tools::merge_undo_patched_onto_current(&captured, &patched_items, &current)
+                }
+                None => patched_items,
+            };
             let patch_map = edit_panel::bulk_patch_map(patched_items);
 
             if let Some(ref sel) = *selected_item {
@@ -1241,6 +1756,87 @@ pub fn PlaylistExplorer(props: &PlaylistExplorerProps) -> Html {
                 let (new_source, new_visible) = apply_bulk_update(source, visible.as_deref(), &patch_map, &orders);
                 commit_catalogs(Rc::new(new_source), new_visible.map(Rc::new));
             }
+        })
+    };
+
+    let undo_in_flight = use_mut_ref(|| false);
+
+    let handle_undo = {
+        let services = service_ctx.clone();
+        let translate = translate.clone();
+        let bulk_undo = bulk_undo.clone();
+        let active_undo_id = active_undo_id.clone();
+        let generation = current_generation.clone();
+        let latest_generation = latest_generation.clone();
+        let on_bulk_updated = handle_bulk_updated.clone();
+        let catalog_items = all_cluster_items.clone();
+        let live_source = current_source_catalog.clone();
+        let undo_classes = hidden_classes_for_undo.clone();
+        let undo_target_id = target_id;
+        let undo_target_name = target_name.clone();
+        let undo_in_flight = undo_in_flight.clone();
+        let rating_source = edit_panel::explorer_rating_source(use_context::<ConfigContext>().as_ref());
+        Callback::from(move |_: String| {
+            if *undo_in_flight.borrow() {
+                return;
+            }
+            let Some(snapshot) = (*bulk_undo).clone() else {
+                return;
+            };
+            *undo_in_flight.borrow_mut() = true;
+            let services = services.clone();
+            let translate = translate.clone();
+            let bulk_undo = bulk_undo.clone();
+            let active_undo_id = active_undo_id.clone();
+            let generation = generation.clone();
+            let latest_generation = latest_generation.clone();
+            let on_bulk_updated = on_bulk_updated.clone();
+            let catalog_items = catalog_items.clone();
+            let live_source = live_source.clone();
+            let undo_classes = undo_classes.clone();
+            let undo_target_name = undo_target_name.clone();
+            let undo_in_flight = undo_in_flight.clone();
+            spawn_local(async move {
+                let captured_items: Vec<Rc<UiPlaylistItem>> = (*catalog_items).clone();
+                let outcome = apply_undo_snapshot(
+                    &services,
+                    &snapshot,
+                    &captured_items,
+                    undo_target_id,
+                    undo_target_name.as_deref(),
+                    rating_source,
+                    &undo_classes,
+                )
+                .await;
+                *undo_in_flight.borrow_mut() = false;
+                if !outcome.patched.is_empty() {
+                    let still_current = undo_rows_still_current(generation.matches_source(&latest_generation.borrow()));
+                    if still_current {
+                        // The merge base is the live catalog at completion, not the
+                        // dispatch snapshot: edits that landed while the undo ran win.
+                        let current_items = live_source
+                            .borrow()
+                            .as_ref()
+                            .map(|source| source_catalog_items(source))
+                            .unwrap_or_else(|| captured_items.clone());
+                        let merged = merge_undo_patched_onto_current(&captured_items, &outcome.patched, &current_items);
+                        on_bulk_updated.emit((generation.clone(), None, merged));
+                    }
+                }
+                let mut active_id = active_undo_id.borrow_mut();
+                if let Some(next_undo) = finish_undo_snapshot(
+                    snapshot,
+                    outcome.remaining_patches,
+                    &generation,
+                    &latest_generation.borrow(),
+                    &mut active_id,
+                ) {
+                    bulk_undo.set(next_undo);
+                }
+                if let Some(message) = outcome.error {
+                    services.toastr.error(translate_bulk_error(&translate, &message));
+                }
+            });
         })
     };
 
@@ -1296,17 +1892,20 @@ pub fn PlaylistExplorer(props: &PlaylistExplorerProps) -> Html {
         let active_cluster = *active_cluster;
         let search_reset_seq = search_reset_seq.clone();
         let set_selected_ids = selected_ids.clone();
+        let set_selection_anchor = selection_anchor.clone();
         let set_bulk_edit_open = is_bulk_edit_open.clone();
+        let set_show_hidden = show_hidden.clone();
 
         Callback::from(move |()| {
             filter_rating.set(false);
             filter_without_epg.set(false);
             filter_edited.set(false);
+            set_show_hidden.set(true);
             let source = current_source_catalog.borrow().clone();
             *current_visible_catalog.borrow_mut() = source.clone();
             set_playlist.set(source.clone());
             search_reset_seq.set(search_reset_seq.wrapping_add(1));
-            set_selected_ids.set(HashSet::new());
+            clear_selection(&set_selected_ids, &set_selection_anchor);
             set_bulk_edit_open.set(false);
 
             let cluster_channels = cluster_items(source.as_deref(), active_cluster);
@@ -1804,19 +2403,37 @@ pub fn PlaylistExplorer(props: &PlaylistExplorerProps) -> Html {
                                         on_select={handle_sort_change}
                                     />
 
-                                    // Bulk selection bar
+                                    // Show hidden toggle: hidden items stay listed (with a badge) unless the user hides them here.
+                                    <TextButton
+                                        name="show_hidden"
+                                        class={if *show_hidden { "active" } else { "" }}
+                                        aria_pressed={Some((*show_hidden).to_string())}
+                                        title={translate.t("LABEL.EXPLORER_SHOW_HIDDEN")}
+                                        onclick={Callback::from({ let sh = show_hidden.clone(); move |_: String| sh.set(!*sh) })}
+                                    />
+
+                                    // Bulk selection bar. Undo and
+                                    // select-group stay reachable with
+                                    // an empty selection: undo after
+                                    // the selection was cleared, and
+                                    // selecting a whole group.
                                     {
-                                        if selected_ids.is_empty() {
+                                        if selected_ids.is_empty()
+                                            && bulk_undo.is_none()
+                                            && !matches!(&*selected_group, SelectedGroup::Group(_))
+                                        {
                                             html! {}
                                         } else {
                                             let is_bulk = is_bulk_edit_open.clone();
                                             let sel = selected_ids.clone();
+                                            let anchor = selection_anchor.clone();
+                                            let has_selection = !selected_ids.is_empty();
                                             html! {
                                                 <div class="tp__bulk-actions-bar">
                                                     <span class="tp__selection-count">
                                                         { format!("{} {}", selected_ids.len(), translate.t("LABEL.EXPLORER_SELECTED_ITEMS")) }
                                                     </span>
-                                                    { html_if!(can_write, {
+                                                    { html_if!(can_write && has_selection, {
                                                         <TextButton
                                                             class="primary"
                                                             name="bulk_edit"
@@ -1825,12 +2442,47 @@ pub fn PlaylistExplorer(props: &PlaylistExplorerProps) -> Html {
                                                             onclick={Callback::from(move |_: String| is_bulk.set(true))}
                                                         />
                                                     })}
-                                                    <TextButton
-                                                        name="clear_selection"
-                                                        icon="Clear"
-                                                        title={translate.t("LABEL.EXPLORER_CLEAR_SELECTION")}
-                                                        onclick={Callback::from(move |_: String| sel.set(HashSet::new()))}
-                                                    />
+                                                    { html_if!(has_selection, {
+                                                        <TextButton
+                                                            name="clear_selection"
+                                                            icon="Clear"
+                                                            title={translate.t("LABEL.EXPLORER_CLEAR_SELECTION")}
+                                                            onclick={Callback::from(move |_: String| clear_selection(&sel, &anchor))}
+                                                        />
+                                                    })}
+                                                    {
+                                                        html_if!(bulk_undo.is_some(), {
+                                                            <TextButton
+                                                                class="secondary"
+                                                                name="undo_bulk"
+                                                                title={translate.t("LABEL.EXPLORER_BULK_UNDO")}
+                                                                onclick={handle_undo.clone()}
+                                                            />
+                                                        })
+                                                    }
+                                                    {
+                                                        if let SelectedGroup::Group(group_title) = &*selected_group {
+                                                            let group_title = group_title.clone();
+                                                            let sel = selected_ids.clone();
+                                                            let items = filtered_items.clone();
+                                                            html! {
+                                                                <TextButton
+                                                                    class="secondary"
+                                                                    name="select_group"
+                                                                    title={translate.t("LABEL.EXPLORER_SELECT_GROUP")}
+                                                                    onclick={Callback::from(move |_: String| {
+                                                                        let mut set = (*sel).clone();
+                                                                        for vid in group_vids(&items, &group_title) {
+                                                                            set.insert(vid);
+                                                                        }
+                                                                        sel.set(set);
+                                                                    })}
+                                                                />
+                                                            }
+                                                        } else {
+                                                            html! {}
+                                                        }
+                                                    }
                                                 </div>
                                             }
                                         }
@@ -1913,6 +2565,7 @@ pub fn PlaylistExplorer(props: &PlaylistExplorerProps) -> Html {
                                                     on_select_item={handle_select_item.clone()}
                                                     on_popup_menu={handle_popup_onclick.clone()}
                                                     selected_ids={selected_ids_rc.clone()}
+                                                    hidden_ids={hidden_ids_rc.clone()}
                                                     on_toggle_select={handle_toggle_select.clone()}
                                                     on_select_page={handle_select_page.clone()}
                                                     is_mobile={*is_mobile}
@@ -1929,6 +2582,7 @@ pub fn PlaylistExplorer(props: &PlaylistExplorerProps) -> Html {
                                                     on_popup_menu={handle_popup_onclick.clone()}
                                                     is_list_view={*is_vod_list_view}
                                                     selected_ids={selected_ids_rc.clone()}
+                                                    hidden_ids={hidden_ids_rc.clone()}
                                                     on_toggle_select={handle_toggle_select.clone()}
                                                     on_select_page={handle_select_page.clone()}
                                                 />
@@ -1945,6 +2599,7 @@ pub fn PlaylistExplorer(props: &PlaylistExplorerProps) -> Html {
                                                     on_open_series={Some(load_series_info.clone())}
                                                     is_list_view={false}
                                                     selected_ids={selected_ids_rc.clone()}
+                                                    hidden_ids={hidden_ids_rc.clone()}
                                                     on_toggle_select={handle_toggle_select.clone()}
                                                     on_select_page={handle_select_page.clone()}
                                                 />
@@ -1961,7 +2616,7 @@ pub fn PlaylistExplorer(props: &PlaylistExplorerProps) -> Html {
                 {
                     if can_write && *is_bulk_edit_open && !selected_ids.is_empty() {
                         let selected_items: Rc<Vec<Rc<UiPlaylistItem>>> = Rc::new(
-                            all_items_for_cluster
+                            all_cluster_items
                                 .iter()
                                 .filter(|it| selected_ids.contains(&it.virtual_id))
                                 .cloned()
@@ -1971,9 +2626,10 @@ pub fn PlaylistExplorer(props: &PlaylistExplorerProps) -> Html {
                         let handle_bulk_close = {
                             let is_bulk_edit_open = is_bulk_edit_open.clone();
                             let selected_ids = selected_ids.clone();
+                            let selection_anchor = selection_anchor.clone();
                             Callback::from(move |()| {
                                 is_bulk_edit_open.set(false);
-                                selected_ids.set(HashSet::new());
+                                clear_selection(&selected_ids, &selection_anchor);
                             })
                         };
 
@@ -1991,6 +2647,11 @@ pub fn PlaylistExplorer(props: &PlaylistExplorerProps) -> Html {
                                 generation={current_generation.clone()}
                                 selected_real_group={selected_real_group}
                                 cluster_groups={all_cluster_group_names.clone()}
+                                explorer_sort={Some(*active_sort)}
+                                explorer_sort_desc={*active_desc}
+                                all_items={Id::new(all_cluster_items.clone())}
+                                on_capture_undo={Some(handle_capture_undo.clone())}
+                                save_seq={Some(undo_save_seq.clone())}
                                 on_group_order_saved={Some(handle_group_order_saved.clone())}
                                 on_close={handle_bulk_close}
                                 on_saved={handle_bulk_updated.clone()}
@@ -2120,7 +2781,11 @@ pub fn PlaylistExplorer(props: &PlaylistExplorerProps) -> Html {
                 if can_write && *is_orphans_open {
                     let close_orphans = {
                         let is_orphans_open = is_orphans_open.clone();
-                        Callback::from(move |()| is_orphans_open.set(false))
+                        let hidden_refresh_seq = hidden_refresh_seq.clone();
+                        Callback::from(move |()| {
+                            is_orphans_open.set(false);
+                            hidden_refresh_seq.set(*hidden_refresh_seq + 1);
+                        })
                     };
                     let initial_input = context.playlist_request.as_ref().and_then(|r| match r {
                         PlaylistRequest::Input(ref inp) => Some(inp.clone()),
@@ -2706,5 +3371,624 @@ mod tests {
         let (new_source, new_visible) = apply_bulk_update(&source, Some(&visible), &patches, &SavedGroupOrders::new());
         assert_eq!(live_titles(&new_source), vec!["A".to_string(), "B".to_string()]);
         assert_eq!(live_titles(&new_visible.expect("visible catalog kept")), vec!["B".to_string()]);
+    }
+
+    #[test]
+    fn bulk_update_does_not_insert_patched_rows_outside_the_active_search() {
+        let source = live_categories(vec![
+            test_group("A", vec![test_item(1, "A", "a1", "logo-a1")]),
+            test_group("B", vec![test_item(3, "B", "b1", "logo-b1")]),
+        ]);
+        // Searching for B: a1 is outside the visible catalog.
+        let visible = live_categories(vec![test_group("B", vec![test_item(3, "B", "b1", "logo-b1")])]);
+        let patches = edit_panel::bulk_patch_map(vec![
+            (*test_item(1, "A", "a1", "logo-a1-new")).clone(),
+            (*test_item(3, "B", "b1", "logo-b1-new")).clone(),
+        ]);
+
+        let (new_source, new_visible) = apply_bulk_update(&source, Some(&visible), &patches, &SavedGroupOrders::new());
+        assert_eq!(
+            group_channel_titles(&new_source, "A"),
+            vec!["a1".to_string()],
+            "the source catalog keeps both rows"
+        );
+        let new_visible = new_visible.expect("visible catalog kept");
+        assert_eq!(
+            live_titles(&new_visible),
+            vec!["B".to_string()],
+            "the search view must not gain the patched-out row"
+        );
+        assert_eq!(group_channel_titles(&new_visible, "B"), vec!["b1".to_string()]);
+    }
+
+    #[test]
+    fn shift_selection_state_clears_on_window_blur() {
+        assert!(next_shift_pressed(false, ShiftEvent::KeyDown));
+        assert!(!next_shift_pressed(true, ShiftEvent::KeyUp));
+        assert!(!next_shift_pressed(true, ShiftEvent::Blur));
+        assert!(!next_shift_pressed(false, ShiftEvent::Blur));
+    }
+
+    #[test]
+    fn hidden_layer_merge_aborts_on_read_error_instead_of_installing_partial_keys() {
+        let mut keys = HashSet::new();
+        let file = shared::model::OverrideFileDto {
+            revision: "1".to_string(),
+            entries: vec![shared::model::OverrideEntryDto {
+                input: None,
+                kind: shared::model::OverrideItemKind::Live,
+                id: "a".to_string(),
+                hint: None,
+                fields: std::collections::BTreeMap::from([("hidden".to_string(), serde_json::Value::Bool(true))]),
+            }],
+            field_errors: Vec::new(),
+            parse_error: None,
+            schema_error: None,
+        };
+        assert_eq!(merge_hidden_layer(&mut keys, Ok(Some(&file)), "input-a", false, &HashMap::new()), Ok(()));
+        assert_eq!(merge_hidden_layer(&mut keys, Err(()), "input-b", false, &HashMap::new()), Err(()));
+
+        let parse_err_file = shared::model::OverrideFileDto {
+            parse_error: Some("bad yaml".to_string()),
+            ..shared::model::OverrideFileDto::default()
+        };
+        assert_eq!(
+            merge_hidden_layer(&mut keys, Ok(Some(&parse_err_file)), "target-a", true, &HashMap::new()),
+            Err(())
+        );
+
+        let schema_err_file =
+            shared::model::OverrideFileDto { schema_error: Some(99), ..shared::model::OverrideFileDto::default() };
+        assert_eq!(
+            merge_hidden_layer(&mut keys, Ok(Some(&schema_err_file)), "target-a", true, &HashMap::new()),
+            Err(())
+        );
+
+        // A valid empty target file must still clear keys hidden by the input layer.
+        let valid_empty = shared::model::OverrideFileDto::default();
+        assert_eq!(merge_hidden_layer(&mut keys, Ok(Some(&valid_empty)), "target-a", true, &HashMap::new()), Ok(()));
+    }
+
+    #[test]
+    fn hidden_override_fetch_keeps_previous_set_during_load_and_on_error() {
+        use std::future::Future;
+        let initial_key = ("input-a".to_string(), shared::model::OverrideItemKind::Live, "old-hidden".to_string());
+        let installed = Rc::new(RefCell::new(HashSet::from([initial_key.clone()])));
+        let generation_cell = Rc::new(RefCell::new(1u64));
+
+        // While a fetch is still pending, the previous complete hidden set must stay intact.
+        let empty_classes: HashMap<String, Vec<String>> = HashMap::new();
+        let mut pending_fut = std::pin::pin!(refresh_hidden_override_ids(
+            vec![(OverrideScopeDto::Input, "input-a".to_string(), false)],
+            1,
+            false,
+            Rc::clone(&generation_cell),
+            |_, _| std::future::pending(),
+            {
+                let installed = Rc::clone(&installed);
+                move |next| *installed.borrow_mut() = next
+            },
+            &empty_classes,
+        ));
+        let waker = std::task::Waker::noop();
+        let mut cx = std::task::Context::from_waker(waker);
+        assert!(pending_fut.as_mut().poll(&mut cx).is_pending());
+        assert_eq!(
+            *installed.borrow(),
+            HashSet::from([initial_key.clone()]),
+            "loading window must not clear the previous hidden set"
+        );
+
+        // When a layer fetch fails, the previous complete hidden set must stay intact.
+        futures::executor::block_on(refresh_hidden_override_ids(
+            vec![(OverrideScopeDto::Input, "input-a".to_string(), false)],
+            1,
+            false,
+            Rc::clone(&generation_cell),
+            |_, _| async { Err("network error".to_string()) },
+            {
+                let installed = Rc::clone(&installed);
+                move |next| *installed.borrow_mut() = next
+            },
+            &HashMap::new(),
+        ));
+        assert_eq!(
+            *installed.borrow(),
+            HashSet::from([initial_key.clone()]),
+            "failed fetch must not clear the previous hidden set"
+        );
+
+        // A stale generation never overwrites the installed hidden set.
+        *generation_cell.borrow_mut() = 2;
+        let file = shared::model::OverrideFileDto {
+            revision: "1".to_string(),
+            entries: vec![shared::model::OverrideEntryDto {
+                input: None,
+                kind: shared::model::OverrideItemKind::Live,
+                id: "new-hidden".to_string(),
+                hint: None,
+                fields: std::collections::BTreeMap::from([("hidden".to_string(), serde_json::Value::Bool(true))]),
+            }],
+            field_errors: Vec::new(),
+            parse_error: None,
+            schema_error: None,
+        };
+        futures::executor::block_on(refresh_hidden_override_ids(
+            vec![(OverrideScopeDto::Input, "input-a".to_string(), false)],
+            1,
+            false,
+            Rc::clone(&generation_cell),
+            {
+                let file = file.clone();
+                move |_, _| {
+                    let file = file.clone();
+                    async move { Ok(Some(file)) }
+                }
+            },
+            {
+                let installed = Rc::clone(&installed);
+                move |next| *installed.borrow_mut() = next
+            },
+            &HashMap::new(),
+        ));
+        assert_eq!(*installed.borrow(), HashSet::from([initial_key]));
+
+        // A current complete fetch replaces the hidden set atomically.
+        futures::executor::block_on(refresh_hidden_override_ids(
+            vec![(OverrideScopeDto::Input, "input-a".to_string(), false)],
+            2,
+            false,
+            Rc::clone(&generation_cell),
+            move |_, _| {
+                let file = file.clone();
+                async move { Ok(Some(file)) }
+            },
+            {
+                let installed = Rc::clone(&installed);
+                move |next| *installed.borrow_mut() = next
+            },
+            &HashMap::new(),
+        ));
+        assert_eq!(
+            *installed.borrow(),
+            HashSet::from([("input-a".to_string(), shared::model::OverrideItemKind::Live, "new-hidden".to_string())])
+        );
+    }
+
+    #[test]
+    fn hidden_override_fetch_clears_previous_set_on_error_after_view_target_change() {
+        let initial_key = ("input-a".to_string(), shared::model::OverrideItemKind::Live, "old-hidden".to_string());
+        let installed = Rc::new(RefCell::new(HashSet::from([initial_key.clone()])));
+        let generation_cell = Rc::new(RefCell::new(1u64));
+
+        // The view target changed, so the previous view's hidden set
+        // must not survive a failed fetch for the new view.
+        futures::executor::block_on(refresh_hidden_override_ids(
+            vec![(OverrideScopeDto::Input, "input-a".to_string(), false)],
+            1,
+            true,
+            Rc::clone(&generation_cell),
+            |_, _| async { Err("network error".to_string()) },
+            {
+                let installed = Rc::clone(&installed);
+                move |next| *installed.borrow_mut() = next
+            },
+            &HashMap::new(),
+        ));
+        assert_eq!(
+            *installed.borrow(),
+            HashSet::<(String, shared::model::OverrideItemKind, String)>::new(),
+            "failed fetch after a view target change must clear the previous hidden set"
+        );
+
+        // A stale generation must not clear the set a newer fetch installed.
+        let newer_key = ("input-b".to_string(), shared::model::OverrideItemKind::Live, "newer-hidden".to_string());
+        *installed.borrow_mut() = HashSet::from([newer_key.clone()]);
+        *generation_cell.borrow_mut() = 2;
+        futures::executor::block_on(refresh_hidden_override_ids(
+            vec![(OverrideScopeDto::Input, "input-a".to_string(), false)],
+            1,
+            true,
+            Rc::clone(&generation_cell),
+            |_, _| async { Err("network error".to_string()) },
+            {
+                let installed = Rc::clone(&installed);
+                move |next| *installed.borrow_mut() = next
+            },
+            &HashMap::new(),
+        ));
+        assert_eq!(*installed.borrow(), HashSet::from([newer_key]));
+    }
+
+    #[test]
+    fn hidden_keys_are_isolated_by_source_and_target_binding() {
+        let binding_a = HiddenSourceBinding {
+            request: Some(PlaylistRequest::Target(1)),
+            target_name: Some("target-a".to_string()),
+        };
+        let binding_b = HiddenSourceBinding {
+            request: Some(PlaylistRequest::Target(2)),
+            target_name: Some("target-b".to_string()),
+        };
+        let key = ("shared-input".to_string(), shared::model::OverrideItemKind::Live, "42".to_string());
+        let state = HiddenOverrideState { binding: Some(binding_a.clone()), keys: HashSet::from([key.clone()]) };
+
+        assert_eq!(active_hidden_keys(&state, &binding_a), &HashSet::from([key]));
+        assert!(active_hidden_keys(&state, &binding_b).is_empty(), "target B must never inherit target A hidden keys");
+    }
+
+    #[test]
+    fn late_undo_capture_from_previous_source_is_rejected() {
+        use bulk_tools::UndoCapturePayload;
+        let gen_a = CatalogGeneration {
+            source_revision: 1,
+            catalog_revision: 1,
+            target_name: Some("target-a".to_string()),
+            cluster: XtreamCluster::Live,
+            cluster_visit: 0,
+        };
+        let gen_b = CatalogGeneration {
+            source_revision: 2,
+            catalog_revision: 2,
+            target_name: Some("target-b".to_string()),
+            cluster: XtreamCluster::Live,
+            cluster_visit: 0,
+        };
+        let emission = BulkUndoEmission {
+            generation: gen_a,
+            scope: OverrideScopeDto::Target,
+            target_name: Some("target-a".to_string()),
+            seq: 1,
+            payload: Some(UndoCapturePayload {
+                patches: vec![ItemPatchDto {
+                    input: Some("src".to_string()),
+                    kind: shared::model::OverrideItemKind::Live,
+                    id: "1".to_string(),
+                    patch: Default::default(),
+                    hint: None,
+                }],
+                revisions: HashMap::from([("target-a".to_string(), "rev-1".to_string())]),
+            }),
+        };
+        let mut next_id = 0;
+        let mut active_id = None;
+        let mut last_seq = 0;
+        assert_eq!(accept_captured_undo(emission, &gen_b, &mut next_id, &mut active_id, &mut last_seq), None);
+        assert_eq!(active_id, None);
+    }
+
+    #[test]
+    fn undo_capture_from_a_previous_visit_to_the_same_cluster_is_rejected() {
+        use bulk_tools::UndoCapturePayload;
+        let dispatched = CatalogGeneration {
+            source_revision: 1,
+            catalog_revision: 4,
+            target_name: Some("target-a".to_string()),
+            cluster: XtreamCluster::Live,
+            cluster_visit: 1,
+        };
+        // The user left Live for Video and returned: source, target,
+        // and cluster all match again, only the visit moved on.
+        let returned = CatalogGeneration { cluster_visit: 3, ..dispatched.clone() };
+        assert!(dispatched.matches_source(&returned));
+        let emission = BulkUndoEmission {
+            generation: dispatched.clone(),
+            scope: OverrideScopeDto::Target,
+            target_name: Some("target-a".to_string()),
+            seq: 1,
+            payload: Some(UndoCapturePayload { patches: Vec::new(), revisions: HashMap::new() }),
+        };
+        let mut next_id = 0;
+        let mut active_id = None;
+        let mut last_seq = 0;
+        assert_eq!(
+            accept_captured_undo(emission, &returned, &mut next_id, &mut active_id, &mut last_seq),
+            None,
+            "a save that finishes after a cluster round-trip must not resurrect Undo"
+        );
+        assert_eq!(active_id, None);
+    }
+
+    #[test]
+    fn older_undo_completion_preserves_newer_undo_snapshot() {
+        use bulk_tools::UndoCapturePayload;
+        let gen = CatalogGeneration {
+            source_revision: 1,
+            catalog_revision: 1,
+            target_name: Some("target-a".to_string()),
+            cluster: XtreamCluster::Live,
+            cluster_visit: 0,
+        };
+        let patch = |id: &str| ItemPatchDto {
+            input: Some("src".to_string()),
+            kind: shared::model::OverrideItemKind::Live,
+            id: id.to_string(),
+            patch: Default::default(),
+            hint: None,
+        };
+        let mut next_id = 0;
+        let mut active_id = None;
+        let mut last_seq = 0;
+        let snap1 = accept_captured_undo(
+            BulkUndoEmission {
+                generation: gen.clone(),
+                scope: OverrideScopeDto::Input,
+                target_name: None,
+                seq: 1,
+                payload: Some(UndoCapturePayload { patches: vec![patch("1")], revisions: HashMap::new() }),
+            },
+            &gen,
+            &mut next_id,
+            &mut active_id,
+            &mut last_seq,
+        )
+        .unwrap()
+        .unwrap();
+        let snap2 = accept_captured_undo(
+            BulkUndoEmission {
+                generation: gen.clone(),
+                scope: OverrideScopeDto::Input,
+                target_name: None,
+                seq: 2,
+                payload: Some(UndoCapturePayload { patches: vec![patch("2")], revisions: HashMap::new() }),
+            },
+            &gen,
+            &mut next_id,
+            &mut active_id,
+            &mut last_seq,
+        )
+        .unwrap()
+        .unwrap();
+
+        assert_eq!(active_id, Some(snap2.id));
+        assert_eq!(finish_undo_snapshot(snap1, Vec::new(), &gen, &gen, &mut active_id), None);
+        assert_eq!(active_id, Some(snap2.id));
+        assert_eq!(finish_undo_snapshot(snap2, Vec::new(), &gen, &gen, &mut active_id), Some(None));
+        assert_eq!(active_id, None);
+    }
+
+    #[test]
+    fn clearing_selection_resets_shift_anchor_and_numbering_uses_unfiltered_catalog() {
+        let mut selected = HashSet::from([1u32, 2u32]);
+        let mut anchor = Some(1u32);
+        clear_selection_state(&mut selected, &mut anchor);
+        assert!(selected.is_empty());
+        assert_eq!(anchor, None);
+
+        let a1 = Rc::new(UiPlaylistItem {
+            virtual_id: 1,
+            provider_id: std::sync::Arc::from("a1"),
+            name: std::sync::Arc::from("Alpha"),
+            title: std::sync::Arc::from("Alpha"),
+            group: std::sync::Arc::from("News"),
+            xtream_cluster: XtreamCluster::Live,
+            item_type: shared::model::PlaylistItemType::Live,
+            explorer_meta: Some(shared::model::UiItemExplorerMeta { chno: Some(1), ..Default::default() }),
+            ..Default::default()
+        });
+        let a2 = Rc::new(UiPlaylistItem {
+            virtual_id: 2,
+            provider_id: std::sync::Arc::from("a2"),
+            name: std::sync::Arc::from("Beta"),
+            title: std::sync::Arc::from("Beta"),
+            group: std::sync::Arc::from("News"),
+            xtream_cluster: XtreamCluster::Live,
+            item_type: shared::model::PlaylistItemType::Live,
+            explorer_meta: Some(shared::model::UiItemExplorerMeta { chno: Some(10), ..Default::default() }),
+            ..Default::default()
+        });
+        let unfiltered = vec![a1.clone(), a2];
+        assert_eq!(group_vids(&unfiltered, "News"), vec![1, 2]);
+        let used = bulk_tools::used_numbers(&unfiltered, &HashSet::from([1]));
+        let plan = shared::model::plan_channel_numbers(10, 1, 1, &used, true).expect("plan");
+        assert_eq!(plan, vec![11], "numbering collision check must skip channel 10 from unfiltered catalog");
+    }
+
+    #[test]
+    fn toggling_off_the_last_item_clears_the_shift_anchor() {
+        let mut selected = HashSet::new();
+        let mut anchor = None;
+        toggle_select_state(&mut selected, &mut anchor, 10, &[10]);
+        assert_eq!(selected, HashSet::from([10]));
+        assert_eq!(anchor, Some(10));
+        toggle_select_state(&mut selected, &mut anchor, 10, &[10]);
+        assert!(selected.is_empty());
+        assert_eq!(anchor, None);
+    }
+
+    #[test]
+    fn toggling_off_one_of_many_items_moves_the_anchor_to_a_selected_row() {
+        let mut selected = HashSet::from([10, 20]);
+        let mut anchor = Some(20);
+        toggle_select_state(&mut selected, &mut anchor, 20, &[10, 20]);
+        assert_eq!(selected, HashSet::from([10]));
+        assert_eq!(anchor, Some(10), "the removed row must not stay the shift anchor");
+    }
+
+    #[test]
+    fn toggling_off_the_anchor_picks_the_nearest_remaining_row_in_view() {
+        let mut selected = HashSet::from([10, 20, 30, 99]);
+        let mut anchor = Some(20);
+        toggle_select_state(&mut selected, &mut anchor, 20, &[10, 20, 30]);
+        assert_eq!(selected, HashSet::from([10, 30, 99]));
+        assert_eq!(anchor, Some(10), "the nearest remaining visible row takes over deterministically");
+    }
+
+    #[test]
+    fn repairing_an_anchor_outside_the_view_moves_it_to_a_visible_selected_row() {
+        let mut selected = HashSet::from([10, 20, 99]);
+        let mut anchor = Some(99);
+        toggle_select_state(&mut selected, &mut anchor, 20, &[10, 20, 30]);
+        assert_eq!(selected, HashSet::from([10, 99]));
+        assert_eq!(anchor, Some(10), "an anchor outside the visible order must not survive repair");
+    }
+
+    #[test]
+    fn deselecting_the_anchor_page_moves_it_to_a_remaining_selected_row() {
+        let mut selected = HashSet::from([10, 20, 30]);
+        let mut anchor = Some(20);
+        select_page_state(&mut selected, &mut anchor, &[20, 30], false, &[10, 20, 30]);
+        assert_eq!(selected, HashSet::from([10]));
+        assert_eq!(anchor, Some(10), "the deselected anchor must not survive the page deselection");
+
+        select_page_state(&mut selected, &mut anchor, &[10], false, &[10, 20, 30]);
+        assert!(selected.is_empty());
+        assert_eq!(anchor, None);
+    }
+
+    #[test]
+    fn selecting_a_page_without_an_anchor_anchors_at_the_first_page_row() {
+        let mut selected = HashSet::new();
+        let mut anchor = None;
+        select_page_state(&mut selected, &mut anchor, &[10, 20], true, &[10, 20]);
+        assert_eq!(selected, HashSet::from([10, 20]));
+        assert_eq!(anchor, Some(10), "select page must leave a shift anchor inside the selection");
+
+        select_page_state(&mut selected, &mut anchor, &[30], true, &[10, 20, 30]);
+        assert_eq!(anchor, Some(10), "a valid anchor survives later page selections");
+    }
+
+    #[test]
+    fn select_group_uses_filtered_items_only() {
+        let item = |vid: u32| {
+            Rc::new(UiPlaylistItem {
+                virtual_id: vid,
+                name: std::sync::Arc::from(format!("Item{vid}")),
+                group: std::sync::Arc::from("News"),
+                ..Default::default()
+            })
+        };
+        let filtered = vec![item(1)];
+        assert_eq!(group_vids(&filtered, "News"), vec![1], "a filtered-out group row stays unselected");
+    }
+
+    #[test]
+    fn source_catalog_items_flatten_every_cluster() {
+        let item = |vid: u32| {
+            Rc::new(UiPlaylistItem {
+                virtual_id: vid,
+                name: std::sync::Arc::from(format!("Item{vid}")),
+                ..Default::default()
+            })
+        };
+        let group = |vid: u32| UiPlaylistGroup {
+            id: vid,
+            title: std::sync::Arc::from("G"),
+            channels: vec![item(vid)],
+            xtream_cluster: XtreamCluster::Live,
+        };
+        let source = UiPlaylistCategories {
+            live: Some(vec![Rc::new(group(1))]),
+            vod: Some(vec![Rc::new(group(2))]),
+            series: None,
+        };
+        let items = source_catalog_items(&source);
+        assert_eq!(items.iter().map(|item| item.virtual_id).collect::<Vec<_>>(), vec![1, 2]);
+    }
+
+    #[test]
+    fn undo_rows_publish_while_the_source_still_matches() {
+        assert!(undo_rows_still_current(true), "committed rows reconcile on a source match alone");
+        assert!(!undo_rows_still_current(false), "a source switch supersedes the rows");
+    }
+
+    #[test]
+    fn older_save_sequence_does_not_replace_the_newer_undo_snapshot() {
+        use bulk_tools::UndoCapturePayload;
+        let gen = CatalogGeneration {
+            source_revision: 1,
+            catalog_revision: 1,
+            target_name: Some("target-a".to_string()),
+            cluster: XtreamCluster::Live,
+            cluster_visit: 0,
+        };
+        let emission = |seq: u64, id: &str| BulkUndoEmission {
+            generation: gen.clone(),
+            scope: OverrideScopeDto::Input,
+            target_name: None,
+            seq,
+            payload: Some(UndoCapturePayload {
+                patches: vec![ItemPatchDto {
+                    input: Some("src".to_string()),
+                    kind: shared::model::OverrideItemKind::Live,
+                    id: id.to_string(),
+                    patch: Default::default(),
+                    hint: None,
+                }],
+                revisions: HashMap::new(),
+            }),
+        };
+        let mut next_id = 0;
+        let mut active_id = None;
+        let mut last_seq = 0;
+        let newer = accept_captured_undo(emission(2, "newer"), &gen, &mut next_id, &mut active_id, &mut last_seq)
+            .expect("newer save accepted")
+            .expect("payload snapshot");
+        assert_eq!(active_id, Some(newer.id));
+        assert_eq!(
+            accept_captured_undo(emission(1, "older"), &gen, &mut next_id, &mut active_id, &mut last_seq),
+            None,
+            "an older-started save finishing last must not replace the newer snapshot"
+        );
+        assert_eq!(active_id, Some(newer.id), "the newer snapshot stays active");
+        assert_eq!(last_seq, 2);
+    }
+
+    #[test]
+    fn reopened_panel_save_sequences_stay_ahead_of_the_watermark() {
+        use bulk_tools::UndoCapturePayload;
+        use std::cell::RefCell;
+        let gen = CatalogGeneration {
+            source_revision: 1,
+            catalog_revision: 1,
+            target_name: Some("target-a".to_string()),
+            cluster: XtreamCluster::Live,
+            cluster_visit: 0,
+        };
+        let emission = |seq: u64, id: &str| BulkUndoEmission {
+            generation: gen.clone(),
+            scope: OverrideScopeDto::Input,
+            target_name: None,
+            seq,
+            payload: Some(UndoCapturePayload {
+                patches: vec![ItemPatchDto {
+                    input: Some("src".to_string()),
+                    kind: shared::model::OverrideItemKind::Live,
+                    id: id.to_string(),
+                    patch: Default::default(),
+                    hint: None,
+                }],
+                revisions: HashMap::new(),
+            }),
+        };
+        // One Explorer-owned cell survives the panel close and reopen.
+        let cell = Rc::new(RefCell::new(0u64));
+        let mut next_id = 0;
+        let mut active_id = None;
+        let mut last_seq = 0;
+
+        let first_seq = allocate_undo_save_seq(&cell);
+        let first =
+            accept_captured_undo(emission(first_seq, "first"), &gen, &mut next_id, &mut active_id, &mut last_seq)
+                .expect("first panel session accepted")
+                .expect("payload snapshot");
+
+        let reopened_seq = allocate_undo_save_seq(&cell);
+        assert!(reopened_seq > first_seq, "reopening must not restart the numbering at {reopened_seq}");
+        let reopened =
+            accept_captured_undo(emission(reopened_seq, "reopened"), &gen, &mut next_id, &mut active_id, &mut last_seq)
+                .expect("reopened panel save accepted")
+                .expect("payload snapshot");
+        assert_eq!(active_id, Some(reopened.id));
+        assert_ne!(first.id, reopened.id);
+
+        // A stale completion from the closed panel keeps its older sequence and is rejected.
+        assert_eq!(
+            accept_captured_undo(emission(first_seq, "stale"), &gen, &mut next_id, &mut active_id, &mut last_seq),
+            None,
+            "a completion from the closed panel must not replace the newer snapshot"
+        );
+        assert_eq!(active_id, Some(reopened.id));
+        assert_eq!(last_seq, reopened_seq);
     }
 }

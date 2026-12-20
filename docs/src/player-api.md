@@ -2026,7 +2026,9 @@ correct extension. Playlist credentials can also be passed as `?token=<token>` i
 `get_short_epg` and `get_simple_data_table` use the target's local EPG when it exists and the channel has an
 `epg_channel_id`. If the channel is absent from that guide, the answer is empty. Without a local guide or channel ID,
 these requests normally go to the provider. A channel configured for VOD replay returns an empty listing instead
-when its guide is unavailable; its timeshift routes return `404` rather than using the provider archive.
+when its guide is unavailable; its timeshift routes return `404` rather than using the provider archive. The
+timeshift routes also return unavailable for local TV channels and radio stations, which have no archive source;
+they never fall back to the live stream.
 
 - `get_short_epg`: the current and next programmes, `limit` entries (default 4).
 - `get_simple_data_table`: the catch-up table. It starts at the oldest programme that ends inside the archive window

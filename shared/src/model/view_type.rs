@@ -19,6 +19,7 @@ const PLAYLIST_EPG: &str = "playlist_epg";
 const FAILOVER_GROUPS: &str = "failover_groups";
 const RBAC: &str = "rbac";
 const SOURCE_EDITOR: &str = "source_editor";
+const TV_CHANNELS: &str = "tv_channels";
 const STREAM_HISTORY: &str = "stream_history";
 const RECORDING_LIBRARY: &str = "recording_library";
 const RECORDING_RULES: &str = "recording_rules";
@@ -38,6 +39,7 @@ pub enum ViewType {
     Plans,
     Config,
     SourceEditor,
+    TvChannels,
     PlaylistUpdate,
     PlaylistStats,
     PlaylistSettings,
@@ -65,6 +67,7 @@ impl ViewType {
             ViewType::Plans => PLANS,
             ViewType::Config => CONFIG,
             ViewType::SourceEditor => SOURCE_EDITOR,
+            ViewType::TvChannels => TV_CHANNELS,
             ViewType::PlaylistUpdate => PLAYLIST_UPDATE,
             ViewType::PlaylistStats => PLAYLIST_STATS,
             ViewType::PlaylistSettings => PLAYLIST_SETTINGS,
@@ -95,6 +98,7 @@ impl FromStr for ViewType {
             PLANS => Ok(ViewType::Plans),
             CONFIG => Ok(ViewType::Config),
             SOURCE_EDITOR => Ok(ViewType::SourceEditor),
+            TV_CHANNELS => Ok(ViewType::TvChannels),
             PLAYLIST_UPDATE => Ok(ViewType::PlaylistUpdate),
             PLAYLIST_STATS => Ok(ViewType::PlaylistStats),
             PLAYLIST_SETTINGS => Ok(ViewType::PlaylistSettings),
@@ -167,5 +171,11 @@ mod tests {
     #[test]
     fn standalone_downloads_route_is_removed() {
         assert!(ViewType::from_str("downloads").is_err());
+    }
+
+    #[test]
+    fn tv_channels_route_round_trips() {
+        assert_eq!(ViewType::TvChannels.as_str(), "tv_channels");
+        assert_eq!(ViewType::from_str("tv_channels").unwrap(), ViewType::TvChannels);
     }
 }

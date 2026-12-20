@@ -37,6 +37,10 @@ pub struct BlockProps {
     /// A plugin block whose plugin cannot run: why, already localized.
     #[prop_or_default]
     pub(crate) plugin_issue: Option<String>,
+    /// A media mismatch warning for this block, already localized. The
+    /// plugin issue keeps its badge when both are set.
+    #[prop_or_default]
+    pub(crate) warning: Option<String>,
 }
 
 #[derive(Properties, PartialEq)]
@@ -180,7 +184,12 @@ pub fn BlockView(props: &BlockProps) -> Html {
     };
 
     let plugin_issue = props.plugin_issue.clone();
-    let tooltip = plugin_issue.as_ref().map_or_else(|| title.clone(), |issue| format!("{title}\n{issue}"));
+    let warning = if plugin_issue.is_some() { None } else { props.warning.clone() };
+    let tooltip = match (&plugin_issue, &warning) {
+        (Some(issue), _) => format!("{title}\n{issue}"),
+        (None, Some(warning)) => format!("{title}\n{warning}"),
+        (None, None) => title.clone(),
+    };
 
     html! {
         <div id={format!("block-{block_id}")} class={format!("tp__source-editor__block no-select tp__source-editor__block-{}{}{}{}", block_type, if props.edited {" tp__source-editor__block-editing"} else {""}, if props.selected {" tp__source-editor__block-selected"} else {""}, if plugin_issue.is_some() {" tp__source-editor__block--plugin-issue"} else {""})}
@@ -203,6 +212,9 @@ pub fn BlockView(props: &BlockProps) -> Html {
                 // A `div`, not a `span`: a span target is a port and does not start a block drag.
                 if let Some(issue) = plugin_issue {
                     <div class="tp__source-editor__block-issue" role="img" aria-label={issue.clone()} title={issue}>{"!"}</div>
+                }
+                if let Some(warning) = warning {
+                    <div class="tp__source-editor__block-issue tp__source-editor__block-warning" role="img" aria-label={warning.clone()} title={warning}>{"!"}</div>
                 }
                 <div class={"tp__source-editor__block-content-body"}>
                     <div class="tp__source-editor__block-label">

@@ -657,3 +657,122 @@ async fn disk_and_memory_list_output_match_canonical_sort_order_after_upserts() 
     assert_raw_series_contains_all_keys(&app_config, &target).await;
     assert_repositioning_moves_item(&app_config, &playlists, &target, &target_disk, &storage_path).await;
 }
+
+#[tokio::test]
+async fn marker_write_failure_aborts_before_replacing_the_lineup() {
+    let directory = tempdir().expect("tempdir");
+    let app_config = app_config_in(directory.path());
+    let state = Arc::new(PlaylistStorageState::new());
+    let target = xtream_target("marker-block", true);
+    seed_memory_cached_xtream_target(&app_config, &state, &target).await;
+    assert_eq!(state.failover_group_generation(&target.name), 1);
+
+    // The marker path is a directory, so the marker write before
+    // the playlist commit fails and the run aborts first.
+    let target_path = {
+        let config = app_config.config.load();
+        get_target_storage_path(&config, &target.name).expect("target storage path")
+    };
+    let marker = crate::radio_lineup_marker_path(&target_path);
+    tokio::fs::remove_file(&marker).await.expect("remove seeded marker");
+    tokio::fs::create_dir(&marker).await.expect("marker as directory");
+
+    let mut candidate = vec![target_group(XtreamCluster::Live, 102, "new-live")];
+    let result = persist_playlist_with_mode(
+        &app_config,
+        &mut candidate,
+        None,
+        &target,
+        Some(&state),
+        TargetPlaylistPersistOptions::default(),
+        TargetPersistenceMode::Persist,
+    )
+    .await;
+    assert!(result.is_err(), "a marker failure must fail the publication before any lineup is replaced");
+    assert_eq!(state.failover_group_generation(&target.name), 1, "no cache reconciliation ran");
+    let (_, items) = cached_target_signature(&state, &target.name).await;
+    let live: Vec<_> = items
+        .iter()
+        .filter(|(cluster, _, _)| *cluster == XtreamCluster::Live)
+        .map(|(_, _, name)| name.as_ref())
+        .collect();
+    assert_eq!(live, ["old-live"], "the memory cache still holds the seeded lineup");
+    assert!(marker.is_dir(), "the failed marker write leaves the directory untouched");
+}
+
+#[tokio::test]
+async fn explicit_replacement_records_lineup_marker() {
+    let directory = tempdir().expect("tempdir");
+    let app_config = app_config_in(directory.path());
+    let state = Arc::new(PlaylistStorageState::new());
+    let target = xtream_target("replace-marker", true);
+    let target_path = {
+        let config = app_config.config.load();
+        get_target_storage_path(&config, &target.name).expect("target storage path")
+    };
+    let marker = crate::radio_lineup_marker_path(&target_path);
+    assert!(!marker.exists(), "no marker before the first publication");
+
+    let mut candidate = vec![target_group(XtreamCluster::Live, 102, "replaced-live")];
+    persist_playlist_with_mode(
+        &app_config,
+        &mut candidate,
+        None,
+        &target,
+        Some(&state),
+        TargetPlaylistPersistOptions { replace_target_contents: true, ..Default::default() },
+        TargetPersistenceMode::Persist,
+    )
+    .await
+    .expect("explicit replacement");
+
+    assert!(marker.is_file(), "the replacement must record the lineup publication");
+    let (_, items) = cached_target_signature(&state, &target.name).await;
+    assert_eq!(
+        items.iter().map(|(cluster, _, name)| (*cluster, name.as_ref())).collect::<Vec<_>>(),
+        [(XtreamCluster::Live, "replaced-live")]
+    );
+}
+
+#[tokio::test]
+async fn m3u_writer_reports_skipped_empty_write() {
+    let directory = tempdir().expect("tempdir");
+    let app_config = app_config_in(directory.path());
+    let output = M3uTargetOutput { filename: None, include_type_in_url: false, mask_redirect_url: false, filter: None };
+    let target = target_with_options("skip-marker", vec![TargetOutput::M3u(output.clone())], false);
+    let target_path = directory.path().join("target");
+    tokio::fs::create_dir_all(target_path.join("m3u")).await.expect("target dir");
+
+    let (skipped, skipped_result) = crate::m3u_repository::m3u_write_playlist_tracked(
+        &app_config,
+        &target,
+        &output,
+        &target_path,
+        &[],
+        false,
+        None,
+    )
+    .await;
+    skipped_result.expect("empty write is skipped ok");
+    assert!(!skipped, "an empty playlist that may not publish writes no database");
+
+    let playlist = vec![target_group(XtreamCluster::Live, 7, "written-live")];
+    let (written, written_result) = crate::m3u_repository::m3u_write_playlist_tracked(
+        &app_config,
+        &target,
+        &output,
+        &target_path,
+        &playlist,
+        false,
+        None,
+    )
+    .await;
+    written_result.expect("non-empty write");
+    assert!(written, "a committed database must report written");
+
+    let (authorized_empty, authorized_result) =
+        crate::m3u_repository::m3u_write_playlist_tracked(&app_config, &target, &output, &target_path, &[], true, None)
+            .await;
+    authorized_result.expect("authorized empty write");
+    assert!(authorized_empty, "an authorized empty database write counts as a publication");
+}

@@ -8,7 +8,7 @@ use std::{
 use uuid::Uuid;
 
 const SCHEMA_VERSION: u8 = 2;
-const ACTIVE_MANIFEST: &str = "active.json";
+pub const ACTIVE_MANIFEST: &str = "active.json";
 const CHECKPOINT: &str = "checkpoint.json";
 static MANIFEST_WRITE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 

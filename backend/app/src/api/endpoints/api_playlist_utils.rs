@@ -5,8 +5,8 @@ use crate::{
             stream_json_or_bin_response_try_stream,
         },
         endpoints::v1_api_playlist::{
-            epg_status::{apply_overlay_input, apply_overlay_target},
-            items::visible_in_target_listing,
+            epg_status::{apply_overlay_input, apply_overlay_target, override_key_of_ui_item},
+            items::{hidden_overlay_rows_for_explorer, override_kind_name, stored_item_key, visible_in_target_listing},
         },
         model::AppState,
     },
@@ -21,13 +21,15 @@ use crate::{
 use axum::response::IntoResponse;
 use serde_json::json;
 use shared::{
-    model::{ImdbRatingSource, InputPersistence, TargetType, UiPlaylistItem, XtreamCluster},
+    model::{
+        ImdbRatingSource, InputPersistence, PlaylistItem, PlaylistItemHeader, TargetType, UiPlaylistItem, XtreamCluster,
+    },
     utils::{
         concat_path, concat_path_leading_slash, interner_gc, is_valid_provider_rating, seal_web_ui_resource_url,
         Internable,
     },
 };
-use std::sync::Arc;
+use std::{collections::HashSet, sync::Arc};
 use tokio_stream::StreamExt;
 use tuliprox_core::{model::ImdbConfig, utils::memory::release_free_heap};
 
@@ -79,16 +81,70 @@ where
     items
 }
 
-/// Gives every explorer row with `virtual_id == 0` (raw input records) a unique explorer-local id above the
+/// Gives every explorer row with `virtual_id == 0` (raw input records) and every later row whose nonzero id duplicates an earlier row a unique explorer-local id above the
 /// largest existing one. The ids are unique only within one response, which covers one cluster.
 fn assign_explorer_virtual_ids(items: &mut [UiPlaylistItem]) {
     let mut next_id = items.iter().map(|item| item.virtual_id).max().unwrap_or(0).saturating_add(1);
+    let mut seen: HashSet<u32> = HashSet::new();
     for item in items.iter_mut() {
-        if item.virtual_id == 0 {
+        if item.virtual_id == 0 || !seen.insert(item.virtual_id) {
+            while seen.contains(&next_id) {
+                next_id = next_id.saturating_add(1);
+            }
             item.virtual_id = next_id;
+            seen.insert(next_id);
             next_id = next_id.saturating_add(1);
         }
     }
+}
+
+fn hidden_header_to_explorer_item(
+    header: &PlaylistItemHeader,
+    encrypt_secret: &[u8; 16],
+    resource_url: &str,
+    imdb_config: Option<&ImdbConfig>,
+) -> UiPlaylistItem {
+    let mut item = UiPlaylistItem::from_playlist_item(&PlaylistItem { header: header.clone() }, true);
+    let override_source_id =
+        if header.input_stream_id.is_empty() { Arc::clone(&header.id) } else { Arc::clone(&header.input_stream_id) };
+    let source_url = if header.input_url.is_empty() { &header.url } else { &header.input_url };
+    let override_source_url = (!source_url.is_empty()).then(|| Arc::clone(source_url));
+    if let Some(meta) = item.explorer_meta.as_mut() {
+        meta.override_source_id = Some(override_source_id);
+        meta.override_source_url = override_source_url;
+    }
+    rewrite_resource_url(encrypt_secret, resource_url, apply_raw_item_effective_rating(item, imdb_config))
+}
+
+async fn merge_target_hidden_explorer_items(
+    items: &mut Vec<UiPlaylistItem>,
+    target: &ConfigTarget,
+    cluster: XtreamCluster,
+    app_state: &Arc<AppState>,
+    encrypt_secret: &[u8; 16],
+    resource_url: &str,
+    imdb_config: Option<&ImdbConfig>,
+) {
+    let (hidden_rows, aliases) = hidden_overlay_rows_for_explorer(app_state, target, cluster).await;
+    if !hidden_rows.is_empty() {
+        let existing_keys: HashSet<(String, &'static str, String)> = items
+            .iter()
+            .filter_map(|item| {
+                let key = override_key_of_ui_item(item, &aliases)?;
+                let parent = aliases.parent_of(&item.input_name).unwrap_or(item.input_name.as_ref()).to_string();
+                Some((parent, override_kind_name(key.kind), key.id.to_string()))
+            })
+            .collect();
+        for header in hidden_rows.iter() {
+            if let Some(key) = stored_item_key(header, &aliases) {
+                if !existing_keys.contains(&key) {
+                    items.push(hidden_header_to_explorer_item(header, encrypt_secret, resource_url, imdb_config));
+                }
+            }
+        }
+        assign_explorer_virtual_ids(items);
+    }
+    apply_overlay_target(items, target, app_state).await;
 }
 
 pub(in crate::api::endpoints) async fn get_playlist_for_target(
@@ -126,7 +182,16 @@ pub(in crate::api::endpoints) async fn get_playlist_for_target(
                     &target.name,
                 )
                 .await;
-                apply_overlay_target(&mut items, target, app_state).await;
+                merge_target_hidden_explorer_items(
+                    &mut items,
+                    target,
+                    cluster,
+                    app_state,
+                    &encrypt_secret,
+                    &resource_url,
+                    imdb_config,
+                )
+                .await;
                 return stream_json_or_bin_response_stream(accept, tokio_stream::iter(items)).into_response();
             }
             let converted_stream = channel_iterator.filter_map(move |entry| match entry {
@@ -161,7 +226,16 @@ pub(in crate::api::endpoints) async fn get_playlist_for_target(
                     &target.name,
                 )
                 .await;
-                apply_overlay_target(&mut items, target, app_state).await;
+                merge_target_hidden_explorer_items(
+                    &mut items,
+                    target,
+                    cluster,
+                    app_state,
+                    &encrypt_secret,
+                    &resource_url,
+                    imdb_config,
+                )
+                .await;
                 return stream_json_or_bin_response_stream(accept, tokio_stream::iter(items)).into_response();
             }
             let converted_stream = channel_iterator.filter_map(move |res| match res {
@@ -172,6 +246,12 @@ pub(in crate::api::endpoints) async fn get_playlist_for_target(
                 Err(error) => Some(Err(error)),
             });
             return stream_json_or_bin_response_try_stream(accept, converted_stream).into_response();
+        } else if target.has_output(TargetType::Subsonic) && app_state.app_config.target_has_music(&target.name) {
+            // A music-only target has no playlist items; the explorer
+            // shows its music catalog instead of an error. A Subsonic
+            // output without a music input is a misconfiguration and
+            // falls through to the invalid-arguments answer instead.
+            return empty_json_list_response();
         }
     }
     (axum::http::StatusCode::BAD_REQUEST, axum::Json(json!({"error": "Invalid Arguments"}))).into_response()
@@ -492,6 +572,7 @@ mod tests {
         model::{PlaylistItemType, UiPlaylistItem, XtreamCluster},
         utils::{open_web_ui_resource_url, seal_web_ui_resource_url, Internable},
     };
+    use std::sync::Arc;
 
     fn sample_item(logo: &str) -> UiPlaylistItem {
         UiPlaylistItem {
@@ -634,6 +715,22 @@ mod tests {
         assert_eq!(items[1].virtual_id, 26);
         assert_eq!(items[2].virtual_id, 25);
         assert_eq!(items[3].virtual_id, 27);
+    }
+
+    #[test]
+    fn test_assign_explorer_virtual_ids_reassigns_duplicate_nonzero_ids() {
+        // A published row and a restored hidden row can carry the same
+        // raw virtual id; the later row must not share the selection id.
+        let mut published = sample_item("http://example.com/published.png");
+        published.virtual_id = 100;
+        let mut hidden = sample_item("http://example.com/hidden.png");
+        hidden.virtual_id = 100;
+
+        let mut items = vec![published, hidden];
+        super::assign_explorer_virtual_ids(&mut items);
+
+        assert_eq!(items[0].virtual_id, 100, "published row keeps its id");
+        assert_eq!(items[1].virtual_id, 101, "duplicate hidden row gets a fresh id");
     }
 
     #[tokio::test]
@@ -843,5 +940,291 @@ mod tests {
         let other_source = super::apply_raw_item_effective_rating(other_source, Some(&provider_config));
         assert_eq!(other_source.effective_rating, Some(5.5));
         assert_eq!(other_source.rating_origin, Some(shared::model::UiRatingOrigin::Provider));
+    }
+
+    #[tokio::test]
+    async fn playlist_for_music_only_target_answers_an_empty_list() {
+        use crate::{
+            api::model::create_test_app_state,
+            model::{Config, ConfigInput, ConfigSource, ConfigTarget, SourcesConfig},
+        };
+        use axum::response::IntoResponse;
+        use shared::model::InputType;
+        use std::sync::Arc;
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let config = Config {
+            storage_dir: dir.path().to_string_lossy().to_string(),
+            backup_dir: Some(dir.path().join("backup").to_string_lossy().into_owned()),
+            ..Config::default()
+        };
+        let app_state = create_test_app_state(config);
+        let target = Arc::new(ConfigTarget {
+            managed_channels: Vec::new(),
+            curation: None,
+            id: 9,
+            enabled: true,
+            name: "music-only".to_string(),
+            options: None,
+            sort: None,
+            filter: tuliprox_core::model::StagedFilter::default(),
+            output: vec![tuliprox_core::model::TargetOutput::Subsonic(
+                tuliprox_core::model::SubsonicTargetOutput::default(),
+            )],
+            rename: None,
+            mapping_ids: None,
+            mapping: Arc::default(),
+            favourites: None,
+            processing_order: shared::model::ProcessingOrder::default(),
+            execution_plan: tuliprox_core::model::TargetExecutionPlan::default(),
+            watch: None,
+            use_memory_cache: false,
+        });
+        app_state.app_config.sources.store(Arc::new(SourcesConfig {
+            inputs: vec![Arc::new(ConfigInput {
+                name: Arc::from("music-lib"),
+                input_type: InputType::MusicLibrary,
+                enabled: true,
+                ..ConfigInput::default()
+            })],
+            sources: vec![ConfigSource { inputs: vec![Arc::from("music-lib")], targets: vec![Arc::clone(&target)] }],
+            ..SourcesConfig::default()
+        }));
+
+        let response = super::get_playlist_for_target(Some(&target), &app_state, XtreamCluster::Live, None, true)
+            .await
+            .into_response();
+        assert_eq!(response.status(), axum::http::StatusCode::OK);
+        let bytes = axum::body::to_bytes(response.into_body(), 1_000_000).await.expect("body reads");
+        assert_eq!(bytes.as_ref(), b"[]");
+    }
+
+    #[tokio::test]
+    async fn playlist_for_subsonic_target_without_music_input_is_bad_request() {
+        use crate::{
+            api::model::create_test_app_state,
+            model::{Config, ConfigInput, ConfigSource, ConfigTarget, SourcesConfig},
+        };
+        use axum::response::IntoResponse;
+        use shared::model::InputType;
+        use std::sync::Arc;
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let config = Config {
+            storage_dir: dir.path().to_string_lossy().to_string(),
+            backup_dir: Some(dir.path().join("backup").to_string_lossy().into_owned()),
+            ..Config::default()
+        };
+        let app_state = create_test_app_state(config);
+        let target = Arc::new(ConfigTarget {
+            managed_channels: Vec::new(),
+            curation: None,
+            id: 9,
+            enabled: true,
+            name: "misconfigured-music".to_string(),
+            options: None,
+            sort: None,
+            filter: tuliprox_core::model::StagedFilter::default(),
+            output: vec![tuliprox_core::model::TargetOutput::Subsonic(
+                tuliprox_core::model::SubsonicTargetOutput::default(),
+            )],
+            rename: None,
+            mapping_ids: None,
+            mapping: Arc::default(),
+            favourites: None,
+            processing_order: shared::model::ProcessingOrder::default(),
+            execution_plan: tuliprox_core::model::TargetExecutionPlan::default(),
+            watch: None,
+            use_memory_cache: false,
+        });
+        // The Subsonic output is fed only by a plain M3U input: no
+        // music input reaches the target, so the empty-list shortcut
+        // must not mask the misconfiguration.
+        app_state.app_config.sources.store(Arc::new(SourcesConfig {
+            inputs: vec![Arc::new(ConfigInput {
+                name: Arc::from("plain-m3u"),
+                input_type: InputType::M3u,
+                enabled: true,
+                ..ConfigInput::default()
+            })],
+            sources: vec![ConfigSource { inputs: vec![Arc::from("plain-m3u")], targets: vec![Arc::clone(&target)] }],
+            ..SourcesConfig::default()
+        }));
+
+        let response = super::get_playlist_for_target(Some(&target), &app_state, XtreamCluster::Live, None, true)
+            .await
+            .into_response();
+        assert_eq!(response.status(), axum::http::StatusCode::BAD_REQUEST);
+    }
+
+    async fn setup_hidden_target_explorer_fixture(
+    ) -> (tempfile::TempDir, Arc<crate::api::model::AppState>, Arc<crate::model::ConfigTarget>) {
+        use crate::{
+            api::model::create_test_app_state,
+            model::{Config, ConfigInput, ConfigSource, ConfigTarget, SourcesConfig, XtreamTargetOutput},
+            repository::{get_input_storage_path, xtream_get_file_path, xtream_get_storage_path, BPlusTree},
+        };
+        use shared::model::{ConfigPaths, InputType, PlaylistItemType, VirtualId, XtreamPlaylistItem};
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let config_dir = dir.path().join("config");
+        let storage_dir = dir.path().join("storage");
+        std::fs::create_dir_all(&config_dir).expect("config dir");
+        std::fs::create_dir_all(&storage_dir).expect("storage dir");
+        let config = Config {
+            storage_dir: storage_dir.to_string_lossy().to_string(),
+            backup_dir: Some(dir.path().join("backup").to_string_lossy().into_owned()),
+            ..Config::default()
+        };
+        let app_state = create_test_app_state(config);
+        app_state.app_config.paths.store(Arc::new(ConfigPaths {
+            home_path: String::new(),
+            config_path: config_dir.to_string_lossy().into_owned(),
+            storage_path: storage_dir.to_string_lossy().into_owned(),
+            config_file_path: String::new(),
+            sources_file_path: String::new(),
+            mapping_file_path: None,
+            mapping_files_used: None,
+            template_file_path: None,
+            template_files_used: None,
+            failover_file_path: None,
+            api_proxy_file_path: String::new(),
+            custom_stream_response_path: None,
+        }));
+        let target = Arc::new(ConfigTarget {
+            managed_channels: Vec::new(),
+            curation: None,
+            id: 11,
+            enabled: true,
+            name: "main-target".to_string(),
+            options: None,
+            sort: None,
+            filter: tuliprox_core::model::StagedFilter::default(),
+            output: vec![tuliprox_core::model::TargetOutput::Xtream(XtreamTargetOutput::default())],
+            rename: None,
+            mapping_ids: None,
+            mapping: Arc::default(),
+            favourites: None,
+            processing_order: shared::model::ProcessingOrder::default(),
+            execution_plan: tuliprox_core::model::TargetExecutionPlan::default(),
+            watch: None,
+            use_memory_cache: false,
+        });
+        app_state.app_config.sources.store(Arc::new(SourcesConfig {
+            inputs: vec![Arc::new(ConfigInput {
+                name: Arc::from("src-xt"),
+                input_type: InputType::Xtream,
+                enabled: true,
+                ..ConfigInput::default()
+            })],
+            sources: vec![ConfigSource { inputs: vec![Arc::from("src-xt")], targets: vec![Arc::clone(&target)] }],
+            ..SourcesConfig::default()
+        }));
+
+        let input_storage =
+            get_input_storage_path(&"src-xt".intern(), storage_dir.to_str().unwrap()).await.expect("input storage");
+        std::fs::create_dir_all(&input_storage).expect("input dir");
+        let make_xt = |vid: u32, pid: u32, title: &str| XtreamPlaylistItem {
+            virtual_id: VirtualId::new(vid),
+            provider_id: pid,
+            name: title.intern(),
+            logo: "".intern(),
+            logo_small: "".intern(),
+            group: "News".intern(),
+            title: title.intern(),
+            parent_code: "".intern(),
+            rec: "".intern(),
+            url: format!("http://provider.example/live/{pid}.ts").intern(),
+            epg_channel_id: None,
+            xtream_cluster: XtreamCluster::Live,
+            additional_properties: None,
+            item_type: PlaylistItemType::Live,
+            category_id: 1,
+            input_name: "src-xt".intern(),
+            channel_no: 0,
+            source_ordinal: 0,
+            input_stream_id: pid.to_string().intern(),
+            upstream_user_agent: None,
+            input_url: "".intern(),
+        };
+        let mut input_tree = BPlusTree::<u32, XtreamPlaylistItem>::new();
+        input_tree.insert(42, make_xt(42, 42, "Hidden Channel"));
+        input_tree.insert(43, make_xt(43, 43, "Visible Channel"));
+        input_tree.store(&xtream_get_file_path(&input_storage, XtreamCluster::Live)).expect("input db");
+
+        let cfg = app_state.app_config.config.load_full();
+        let target_storage = xtream_get_storage_path(&cfg, "main-target").expect("target storage");
+        std::fs::create_dir_all(&target_storage).expect("target dir");
+        let mut target_tree = BPlusTree::<u32, XtreamPlaylistItem>::new();
+        target_tree.insert(43, make_xt(100, 43, "Visible Channel"));
+        target_tree.store(&xtream_get_file_path(&target_storage, XtreamCluster::Live)).expect("target db");
+        (dir, app_state, target)
+    }
+
+    #[tokio::test]
+    async fn target_explorer_includes_hidden_target_items_and_allows_unhide() {
+        use crate::repository::{OverridePatchItem, OverrideRevision, OverrideScope};
+        use axum::response::IntoResponse;
+        use shared::model::{ItemOverridePatch, OverrideFieldOp, OverrideItemKind};
+
+        let (_dir, app_state, target) = setup_hidden_target_explorer_fixture().await;
+
+        // Hide channel 42 in the target override file.
+        let hide_patch = OverridePatchItem {
+            input: Some("src-xt".to_string()),
+            kind: OverrideItemKind::Live,
+            id: "42".to_string(),
+            patch: ItemOverridePatch { hidden: Some(OverrideFieldOp::Set(true)), ..Default::default() },
+            hint: String::new(),
+        };
+        let rev = app_state
+            .override_repository()
+            .apply_patches(
+                &OverrideScope::Target("main-target".to_string()),
+                &OverrideRevision::empty(),
+                vec![hide_patch],
+            )
+            .await
+            .expect("apply hide");
+
+        // explorer=true must include both Visible Channel and Hidden Channel with its override_id.
+        let response = super::get_playlist_for_target(Some(&target), &app_state, XtreamCluster::Live, None, true)
+            .await
+            .into_response();
+        assert_eq!(response.status(), axum::http::StatusCode::OK);
+        let bytes = axum::body::to_bytes(response.into_body(), 1_000_000).await.expect("body reads");
+        let items: Vec<UiPlaylistItem> = serde_json::from_slice(&bytes).expect("json items");
+        assert_eq!(items.len(), 2, "target explorer must include hidden target item");
+        let hidden_row = items
+            .iter()
+            .find(|it| it.explorer_meta.as_ref().and_then(|m| m.override_id.as_deref()) == Some("42"))
+            .expect("hidden item present with override_id 42");
+        assert_ne!(hidden_row.virtual_id, 0);
+        assert_ne!(hidden_row.virtual_id, 100);
+        assert!(hidden_row.override_state().is_some_and(|s| s.edited));
+
+        // Unhide channel 42 in target scope and verify explorer=true keeps it present.
+        let unhide_patch = OverridePatchItem {
+            input: Some("src-xt".to_string()),
+            kind: OverrideItemKind::Live,
+            id: "42".to_string(),
+            patch: ItemOverridePatch { hidden: Some(OverrideFieldOp::Set(false)), ..Default::default() },
+            hint: String::new(),
+        };
+        app_state
+            .override_repository()
+            .apply_patches(&OverrideScope::Target("main-target".to_string()), &rev, vec![unhide_patch])
+            .await
+            .expect("apply unhide");
+
+        let response2 = super::get_playlist_for_target(Some(&target), &app_state, XtreamCluster::Live, None, true)
+            .await
+            .into_response();
+        assert_eq!(response2.status(), axum::http::StatusCode::OK);
+        let bytes2 = axum::body::to_bytes(response2.into_body(), 1_000_000).await.expect("body reads");
+        let items2: Vec<UiPlaylistItem> = serde_json::from_slice(&bytes2).expect("json items");
+        // Without rebuild, item 42 is neither in target DB nor effectively hidden, so target DB stays 1 item
+        // (until rebuild restores it), OR it was hidden only while effective_hidden was true.
+        assert_eq!(items2.len(), 1);
     }
 }

@@ -17,4 +17,10 @@ section.tp__credits {
 .tp__credits {
   &__app-logo { width: 54px; }
   &__tmdb-logo { width: 120px; }
+  &__ersatztv {
+    margin-top: var(--gap-default);
+    padding-top: var(--gap-default);
+    border-top: 1px solid var(--border-color);
+  }
+  &__ersatztv-logo { width: 84px; }
 }

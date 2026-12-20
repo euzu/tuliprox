@@ -1586,3 +1586,579 @@ async fn scan_target_item_with_mapped_url_returns_processed_fields_for_input_key
     assert_eq!(body["provider"]["name"], "WRAL DT", "{body}");
     assert_eq!(body["processed"]["name"], "WRAL DT Processed M3U", "{body}");
 }
+
+#[tokio::test]
+async fn hidden_save_requires_write_permission_and_stores_the_flag() {
+    let fixture = fixture();
+    fixture.write_input_playlist(CONFIG_INPUT, vec![m3u_record("p1", "One", "G", PlaylistItemType::Live)]);
+    let base = fixture.revision("input", CONFIG_INPUT).await;
+    let body = save_body(
+        "input",
+        CONFIG_INPUT,
+        &base,
+        json!([patch(None, "live", "p1", json!({ "hidden": json!({ "op": "set", "value": true }) }))]),
+    );
+    let (status, _) = fixture.call("POST", "/playlist/overrides", Some(&fixture.reader), Some(body.clone())).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "a read-only token may not hide items");
+    let (status, _) = fixture.call("POST", "/playlist/overrides", None, Some(body.clone())).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let (status, body) = fixture.post("/playlist/overrides", body).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let stored = std::fs::read_to_string(fixture.input_file(CONFIG_INPUT)).expect("override file");
+    assert!(stored.contains("hidden: true"), "{stored}");
+}
+
+#[tokio::test]
+async fn rewrite_save_reverified_against_the_current_name() {
+    let fixture = fixture();
+    fixture.write_input_playlist(CONFIG_INPUT, vec![m3u_record("p1", "Alpha [HD]", "G", PlaylistItemType::Live)]);
+    let base = fixture.revision("input", CONFIG_INPUT).await;
+    let rewrite = json!({ "mode": "regex", "pattern": "^(.*) \\[HD\\]$", "replacement": "$1" });
+
+    // The value the shared rewrite derives from the stored name is accepted.
+    let mut body =
+        save_body("input", CONFIG_INPUT, &base, json!([patch(None, "live", "p1", json!({ "name": set("Alpha") }))]));
+    body["rewrite"] = rewrite.clone();
+    let (status, body) = fixture.post("/playlist/overrides", body).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let base = fixture.revision("input", CONFIG_INPUT).await;
+    // A different value no longer matches the re-run and is rejected.
+    // The stored override now yields "Alpha" as the current name, so prefix "Beta" is a mismatch.
+    let mut body =
+        save_body("input", CONFIG_INPUT, &base, json!([patch(None, "live", "p1", json!({ "name": set("Beta") }))]));
+    body["rewrite"] = json!({ "mode": "prefix", "prefix": "Beta " });
+    let (status, body) = fixture.post("/playlist/overrides", body).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    let errors = body["field_errors"].as_array().expect("field errors");
+    assert!(errors.iter().any(|error| error["message_key"] == "error.bulk_rewrite_mismatch"), "{body}");
+
+    // An invalid regex in the spec is rejected before anything is written.
+    let mut body =
+        save_body("input", CONFIG_INPUT, &base, json!([patch(None, "live", "p1", json!({ "name": set("Alpha") }))]));
+    body["rewrite"] = json!({ "mode": "regex", "pattern": "(", "replacement": "x" });
+    let (status, body) = fixture.post("/playlist/overrides", body).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    let errors = body["field_errors"].as_array().expect("field errors");
+    assert!(errors.iter().any(|error| error["message_key"] == "error.bulk_invalid_regex"), "{body}");
+}
+
+#[tokio::test]
+async fn target_rewrite_verification_uses_the_patches_own_input() {
+    let fixture = fixture();
+    fixture.write_input_playlist(
+        CONFIG_INPUT,
+        vec![m3u_record_of(CONFIG_INPUT, "100", "News HD", "G", PlaylistItemType::Live)],
+    );
+    fixture.write_xtream_input_playlist(OTHER_INPUT, vec![xtream_record(100, 100, "Sport HD", "G", OTHER_INPUT)]);
+    let mut sport = m3u_record_of(OTHER_INPUT, "100", "Sport HD", "G", PlaylistItemType::Live);
+    sport.virtual_id = VirtualId::new(101);
+    fixture.write_target_playlist(
+        M3U_TARGET,
+        vec![m3u_record_of(CONFIG_INPUT, "100", "News HD", "G", PlaylistItemType::Live), sport],
+    );
+    let base = fixture.revision("target", M3U_TARGET).await;
+    let mut body = save_body(
+        "target",
+        M3U_TARGET,
+        &base,
+        json!([patch(Some(OTHER_INPUT), "live", "100", json!({ "name": set("New Sport HD") }))]),
+    );
+    body["rewrite"] = json!({ "mode": "prefix", "prefix": "New " });
+    let (status, body) = fixture.post("/playlist/overrides", body).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let stored = std::fs::read_to_string(fixture.target_file(M3U_TARGET)).expect("target override file");
+    assert!(stored.contains("New Sport HD"), "{stored}");
+}
+
+#[tokio::test]
+async fn target_rewrite_uses_alias_scoped_base_and_clears_masking_entry() {
+    let fixture = fixture();
+    fixture.install_sources(
+        vec![alias_input(1, CONFIG_INPUT, "zzz-alias")],
+        vec![ConfigSource { inputs: vec![CONFIG_INPUT.intern()], targets: vec![target(1, M3U_TARGET, m3u_output())] }],
+    );
+    fixture.write_input_playlist(CONFIG_INPUT, vec![m3u_record("p1", "Alpha [HD]", "G", PlaylistItemType::Live)]);
+    // Target sections iterate in name order and processing lets the
+    // later section win, so the zzz-alias entry is the effective base.
+    write_override_file(
+        &fixture.target_file(M3U_TARGET),
+        "schema_version: 1\ninputs:\n  m3u-input:\n    live:\n      p1:\n        name: Parent [HD]\n  zzz-alias:\n    live:\n      p1:\n        name: Alias [HD]\n",
+    );
+
+    let (status, body) =
+        fixture.get(&format!("/playlist/overrides/item?input={CONFIG_INPUT}&kind=live&id=p1&target_id=1")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["target_override"]["name"], "Alias [HD]", "effective alias entry is the rewrite base: {body}");
+
+    let base = fixture.revision("target", M3U_TARGET).await;
+    let mut body = save_body(
+        "target",
+        M3U_TARGET,
+        &base,
+        json!([patch(Some(CONFIG_INPUT), "live", "p1", json!({ "name": set("Alias") }))]),
+    );
+    body["rewrite"] = json!({ "mode": "regex", "pattern": "^(.*) \\[HD\\]$", "replacement": "$1" });
+    let (status, body) = fixture.post("/playlist/overrides", body).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let stored = std::fs::read_to_string(fixture.target_file(M3U_TARGET)).expect("target override file");
+    assert!(!stored.contains("Alias [HD]"), "the masking alias entry must not survive the rewrite save: {stored}");
+    assert!(stored.contains("name: Alias"), "the rewritten parent entry is stored: {stored}");
+}
+
+#[tokio::test]
+async fn target_hidden_save_updates_the_winning_alias_entry() {
+    let fixture = fixture();
+    fixture.install_sources(
+        vec![alias_input(1, CONFIG_INPUT, "zzz-alias")],
+        vec![ConfigSource { inputs: vec![CONFIG_INPUT.intern()], targets: vec![target(1, M3U_TARGET, m3u_output())] }],
+    );
+    fixture.write_input_playlist(CONFIG_INPUT, vec![m3u_record("p1", "Alpha", "G", PlaylistItemType::Live)]);
+    // Sections iterate in name order, so the zzz-alias entry wins
+    // whole-entry over the parent entry.
+    write_override_file(
+        &fixture.target_file(M3U_TARGET),
+        "schema_version: 1\ninputs:\n  m3u-input:\n    live:\n      p1:\n        name: Parent\n        hidden: false\n  zzz-alias:\n    live:\n      p1:\n        name: Alias\n        chno: 7\n        hidden: true\n",
+    );
+
+    let base = fixture.revision("target", M3U_TARGET).await;
+    let body = save_body(
+        "target",
+        M3U_TARGET,
+        &base,
+        json!([patch(Some(CONFIG_INPUT), "live", "p1", json!({ "hidden": { "op": "set", "value": false } }))]),
+    );
+    let (status, body) = fixture.post("/playlist/overrides", body).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let (status, body) =
+        fixture.get(&format!("/playlist/overrides/item?input={CONFIG_INPUT}&kind=live&id=p1&target_id=1")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["target_override"]["hidden"], false, "Show must reach the effective entry: {body}");
+    assert_eq!(body["target_override"]["name"], "Alias", "unrelated winning fields stay: {body}");
+    assert_eq!(body["target_override"]["chno"], 7, "unrelated winning fields stay: {body}");
+}
+
+#[tokio::test]
+async fn target_discard_clears_the_entry_in_alias_sections_too() {
+    let fixture = fixture();
+    fixture.install_sources(
+        vec![alias_input(1, CONFIG_INPUT, "zzz-alias")],
+        vec![ConfigSource { inputs: vec![CONFIG_INPUT.intern()], targets: vec![target(1, M3U_TARGET, m3u_output())] }],
+    );
+    fixture.write_input_playlist(CONFIG_INPUT, vec![m3u_record("p1", "Alpha", "G", PlaylistItemType::Live)]);
+    write_override_file(
+        &fixture.target_file(M3U_TARGET),
+        "schema_version: 1\ninputs:\n  m3u-input:\n    live:\n      p1:\n        name: Parent\n  zzz-alias:\n    live:\n      p1:\n        hidden: true\n      p2:\n        name: Only Alias\n",
+    );
+
+    write_override_file(&fixture.input_file(CONFIG_INPUT), "schema_version: 1\nlive:\n  p1:\n    group: Input Group\n");
+
+    let (status, body) = fixture.get(&format!("/playlist/overrides/orphans?input={CONFIG_INPUT}")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let input_ids: Vec<&str> = body["entries"]
+        .as_array()
+        .expect("entries")
+        .iter()
+        .filter(|entry| entry["scope"] == "input")
+        .filter_map(|entry| entry["id"].as_str())
+        .collect();
+    assert_eq!(input_ids, vec!["p1"], "the input entry with the same id stays listed: {body}");
+    let mut target_ids: Vec<String> = body["entries"]
+        .as_array()
+        .expect("entries")
+        .iter()
+        .filter(|entry| entry["scope"] == "target")
+        .map(|entry| entry["id"].as_str().unwrap_or_default().to_string())
+        .collect();
+    target_ids.sort();
+    assert_eq!(target_ids, vec!["p1".to_string(), "p2".to_string()], "alias entries listed once per item: {body}");
+
+    let base = fixture.revision("target", M3U_TARGET).await;
+    let discard = json!({
+        "scope": "target",
+        "name": M3U_TARGET,
+        "base_revision": base,
+        "items": [
+            { "input": CONFIG_INPUT, "kind": "live", "id": "p1" },
+            { "input": CONFIG_INPUT, "kind": "live", "id": "p2" }
+        ]
+    });
+    let (status, body) = fixture.post("/playlist/overrides/discard", discard).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let stored = std::fs::read_to_string(fixture.target_file(M3U_TARGET)).unwrap_or_default();
+    assert!(!stored.contains("p1"), "the parent and the alias entry are both gone: {stored}");
+    assert!(!stored.contains("p2"), "an alias-only entry is discarded too: {stored}");
+}
+
+#[tokio::test]
+async fn item_provenance_marks_an_unreadable_target_layer() {
+    let fixture = fixture();
+    fixture.install_sources(
+        vec![alias_input(1, CONFIG_INPUT, "zzz-alias")],
+        vec![ConfigSource { inputs: vec![CONFIG_INPUT.intern()], targets: vec![target(1, M3U_TARGET, m3u_output())] }],
+    );
+    fixture.write_input_playlist(CONFIG_INPUT, vec![m3u_record("p1", "Alpha", "G", PlaylistItemType::Live)]);
+    write_override_file(
+        &fixture.target_file(M3U_TARGET),
+        "schema_version: 1\ninputs:\n  m3u-input:\n    live:\n      p1:\n        name: Parent\n",
+    );
+
+    let url = format!("/playlist/overrides/item?input={CONFIG_INPUT}&kind=live&id=p1&target_id=1");
+    let (status, body) = fixture.get(&url).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["override_layers_unreadable"], Value::Null, "a verified file reports no unreadable layer: {body}");
+
+    write_override_file(&fixture.target_file(M3U_TARGET), "inputs: [unclosed\n");
+    let (status, body) = fixture.get(&url).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["override_layers_unreadable"], true, "a malformed target file must be marked: {body}");
+    assert_eq!(body["target_override"], Value::Null, "the unreadable layer carries no entry: {body}");
+}
+
+#[tokio::test]
+async fn rewrite_save_preserves_unrelated_fields_of_masking_alias_entry() {
+    let fixture = fixture();
+    fixture.install_sources(
+        vec![alias_input(1, CONFIG_INPUT, "zzz-alias")],
+        vec![ConfigSource { inputs: vec![CONFIG_INPUT.intern()], targets: vec![target(1, M3U_TARGET, m3u_output())] }],
+    );
+    fixture.write_input_playlist(CONFIG_INPUT, vec![m3u_record("p1", "Alpha [HD]", "G", PlaylistItemType::Live)]);
+    write_override_file(
+        &fixture.target_file(M3U_TARGET),
+        "schema_version: 1\ninputs:\n  m3u-input:\n    live:\n      p1:\n        name: Parent [HD]\n  zzz-alias:\n    live:\n      p1:\n        name: Alias [HD]\n        chno: 7\n        epg_channel_id: chan1\n",
+    );
+
+    let base = fixture.revision("target", M3U_TARGET).await;
+    let mut body = save_body(
+        "target",
+        M3U_TARGET,
+        &base,
+        json!([patch(Some(CONFIG_INPUT), "live", "p1", json!({ "name": set("Alias") }))]),
+    );
+    body["rewrite"] = json!({ "mode": "regex", "pattern": "^(.*) \\[HD\\]$", "replacement": "$1" });
+    let (status, body) = fixture.post("/playlist/overrides", body).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let stored = std::fs::read_to_string(fixture.target_file(M3U_TARGET)).expect("target override file");
+    assert!(!stored.contains("Alias [HD]"), "the masking name must not survive the rewrite save: {stored}");
+    assert!(stored.contains("name: Alias"), "the rewritten parent entry is stored: {stored}");
+    assert!(stored.contains("chno: 7"), "the alias numbering the rewrite did not select survives: {stored}");
+    assert!(stored.contains("epg_channel_id: chan1"), "the alias EPG assignment survives: {stored}");
+}
+
+#[tokio::test]
+async fn rewrite_save_applies_to_the_winning_alias_entry() {
+    let fixture = fixture();
+    fixture.install_sources(
+        vec![alias_input(1, CONFIG_INPUT, "zzz-alias")],
+        vec![ConfigSource { inputs: vec![CONFIG_INPUT.intern()], targets: vec![target(1, M3U_TARGET, m3u_output())] }],
+    );
+    fixture.write_input_playlist(CONFIG_INPUT, vec![m3u_record("p1", "Alpha [HD]", "G", PlaylistItemType::Live)]);
+    write_override_file(
+        &fixture.target_file(M3U_TARGET),
+        "schema_version: 1\ninputs:\n  m3u-input:\n    live:\n      p1:\n        name: Parent [HD]\n  zzz-alias:\n    live:\n      p1:\n        name: Alias [HD]\n        chno: 7\n",
+    );
+
+    let base = fixture.revision("target", M3U_TARGET).await;
+    let mut body = save_body(
+        "target",
+        M3U_TARGET,
+        &base,
+        json!([patch(Some(CONFIG_INPUT), "live", "p1", json!({ "name": set("Alias") }))]),
+    );
+    body["rewrite"] = json!({ "mode": "regex", "pattern": "^(.*) \\[HD\\]$", "replacement": "$1" });
+    let (status, body) = fixture.post("/playlist/overrides", body).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let stored = std::fs::read_to_string(fixture.target_file(M3U_TARGET)).expect("target override file");
+    assert!(stored.contains("Parent [HD]"), "the shadowed parent entry keeps its own name: {stored}");
+    let (status, body) =
+        fixture.get(&format!("/playlist/overrides/item?input={CONFIG_INPUT}&kind=live&id=p1&target_id=1")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["target_override"]["name"], "Alias", "the effective entry carries the rewritten name: {body}");
+    assert_eq!(body["target_override"]["chno"], 7, "the effective entry keeps its numbering: {body}");
+}
+
+#[tokio::test]
+async fn rewrite_save_rejects_item_without_current_value() {
+    let fixture = fixture();
+    fixture.write_input_playlist(CONFIG_INPUT, vec![m3u_record("p1", "Alpha", "G", PlaylistItemType::Live)]);
+    let base = fixture.revision("input", CONFIG_INPUT).await;
+    let mut body = save_body(
+        "input",
+        CONFIG_INPUT,
+        &base,
+        json!([patch(None, "live", "missing", json!({ "name": set("Arbitrary") }))]),
+    );
+    body["rewrite"] = json!({ "mode": "prefix", "prefix": "New " });
+    let (status, body) = fixture.post("/playlist/overrides", body).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    let errors = body["field_errors"].as_array().expect("field errors");
+    assert!(errors.iter().any(|error| error["message_key"] == "error.bulk_rewrite_mismatch"), "{body}");
+    assert_eq!(fixture.revision("input", CONFIG_INPUT).await, base, "nothing was written");
+}
+
+#[tokio::test]
+async fn numbering_save_stores_chno_through_the_override_path() {
+    let fixture = fixture();
+    fixture.write_input_playlist(CONFIG_INPUT, vec![m3u_record("p1", "One", "G", PlaylistItemType::Live)]);
+    let base = fixture.revision("input", CONFIG_INPUT).await;
+    let body = save_body(
+        "input",
+        CONFIG_INPUT,
+        &base,
+        json!([patch(None, "live", "p1", json!({ "chno": json!({ "op": "set", "value": 5 }) }))]),
+    );
+    let (status, _) = fixture.call("POST", "/playlist/overrides", Some(&fixture.reader), Some(body.clone())).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "a read-only token may not number channels");
+    let (status, body) = fixture.post("/playlist/overrides", body).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let stored = std::fs::read_to_string(fixture.input_file(CONFIG_INPUT)).expect("override file");
+    assert!(stored.contains("chno: 5"), "{stored}");
+}
+
+#[tokio::test]
+async fn epg_proposals_require_playlist_read_and_answer_without_a_guide() {
+    let fixture = fixture();
+    let body =
+        json!({ "target_id": 1, "items": [{ "input": CONFIG_INPUT, "kind": "live", "id": "p1", "name": "BBC One" }] });
+    let (status, _) =
+        fixture.call("POST", "/playlist/epg/proposals", Some(&fixture.epg_only), Some(body.clone())).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "an EPG-only token may not ask for proposals");
+    let (status, body) = fixture.call("POST", "/playlist/epg/proposals", Some(&fixture.reader), Some(body)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["threshold"], 80);
+    assert_eq!(body["guide_truncated"], false, "no guide database is not a truncated guide: {body}");
+    let proposals = body["proposals"].as_array().expect("proposals");
+    assert_eq!(proposals.len(), 1);
+    assert_eq!(proposals[0]["name"], "BBC One");
+    assert!(proposals[0].get("epg_channel_id").is_none(), "no guide database means no proposal: {body}");
+}
+
+#[tokio::test]
+async fn rewrite_save_with_stale_base_revision_answers_conflict_not_mismatch() {
+    let fixture = fixture();
+    fixture.write_input_playlist(CONFIG_INPUT, vec![m3u_record("p1", "Alpha", "G", PlaylistItemType::Live)]);
+    let stale_base = fixture.revision("input", CONFIG_INPUT).await;
+
+    // Another editor renames the item first.
+    let fresh = fixture.revision("input", CONFIG_INPUT).await;
+    let body =
+        save_body("input", CONFIG_INPUT, &fresh, json!([patch(None, "live", "p1", json!({ "name": set("Beta") }))]));
+    let (status, body) = fixture.post("/playlist/overrides", body).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let current = fixture.revision("input", CONFIG_INPUT).await;
+    assert_ne!(current, stale_base);
+
+    // The stale rewrite save now conflicts instead of reporting a
+    // 422 mismatch against Beta, and writes nothing.
+    let mut body = save_body(
+        "input",
+        CONFIG_INPUT,
+        &stale_base,
+        json!([patch(None, "live", "p1", json!({ "name": set("New Alpha") }))]),
+    );
+    body["rewrite"] = json!({ "mode": "prefix", "prefix": "New " });
+    let (status, body) = fixture.post("/playlist/overrides", body).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["current_revision"], current, "conflict carries the current revision: {body}");
+    assert_eq!(fixture.revision("input", CONFIG_INPUT).await, current, "nothing was written");
+}
+
+#[tokio::test]
+async fn epg_proposals_use_each_items_own_input_smart_match_config() {
+    let fixture = fixture();
+    let smart_input = |id: u16, name: &str, enabled: bool| {
+        let mut dto = shared::model::EpgSmartMatchConfigDto { enabled, fuzzy_matching: true, ..Default::default() };
+        dto.prepare().expect("smart match config");
+        let epg = crate::model::EpgConfig {
+            configured_sources: None,
+            sources: Vec::new(),
+            smart_match: Some(crate::model::EpgSmartMatchConfig::from(dto)),
+        };
+        Arc::new(ConfigInput { epg: Some(epg), ..(*input(id, name, InputType::M3u)).clone() })
+    };
+    fixture.install_sources(
+        vec![smart_input(1, CONFIG_INPUT, true), smart_input(2, OTHER_INPUT, false)],
+        vec![ConfigSource {
+            inputs: vec![CONFIG_INPUT.intern(), OTHER_INPUT.intern()],
+            targets: vec![target(1, M3U_TARGET, m3u_output())],
+        }],
+    );
+    fixture.write_target_epg(M3U_TARGET, &[("bbc-one.uk", "BBC One"), ("ard.de", "Das Erste")]);
+
+    let body = json!({
+        "target_id": 1,
+        "items": [
+            { "input": OTHER_INPUT, "kind": "live", "id": "p2", "name": "BBC One" },
+            { "input": CONFIG_INPUT, "kind": "live", "id": "p1", "name": "Das Erste" },
+        ]
+    });
+    let (status, body) = fixture.call("POST", "/playlist/epg/proposals", Some(&fixture.reader), Some(body)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["guide_truncated"], false);
+    let proposals = body["proposals"].as_array().expect("proposals");
+    assert_eq!(proposals.len(), 2);
+    assert!(
+        proposals[0].get("epg_channel_id").is_none(),
+        "the disabled input proposes nothing, not even an exact match: {body}"
+    );
+    assert_eq!(proposals[1]["epg_channel_id"], "ard.de", "the enabled input proposes its exact match: {body}");
+    assert_eq!(proposals[1]["score"], 100);
+}
+
+#[tokio::test]
+async fn epg_proposals_report_guide_truncation_past_the_limit() {
+    let fixture = fixture();
+    let channels: Vec<(String, String)> =
+        (0..10_001).map(|index| (format!("ch{index}.example"), format!("Channel {index}"))).collect();
+    let refs: Vec<(&str, &str)> = channels.iter().map(|(id, title)| (id.as_str(), title.as_str())).collect();
+    fixture.write_target_epg(M3U_TARGET, &refs);
+    let body = json!({ "target_id": 1, "items": [{ "input": CONFIG_INPUT, "kind": "live", "id": "p1", "name": "Channel 0" }] });
+    let (status, body) = fixture.call("POST", "/playlist/epg/proposals", Some(&fixture.reader), Some(body)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["guide_truncated"], true, "the 10001st channel proves truncation: {body}");
+    assert_eq!(body["proposals"].as_array().expect("proposals").len(), 1);
+}
+
+#[tokio::test]
+async fn epg_proposals_reject_oversized_item_batches() {
+    let fixture = fixture();
+    let items: Vec<Value> = (0..1001)
+        .map(|index| json!({ "input": CONFIG_INPUT, "kind": "live", "id": index.to_string(), "name": format!("Channel {index}") }))
+        .collect();
+    let body = json!({ "target_id": 1, "items": items });
+    let (status, body) = fixture.call("POST", "/playlist/epg/proposals", Some(&fixture.reader), Some(body)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+}
+
+#[tokio::test]
+async fn hidden_item_stays_in_target_listing_after_processing() {
+    let fixture = fixture();
+    // A feeding input is enabled; the fixture helper leaves the
+    // derived default (disabled), which contributes no hidden rows.
+    let enabled_input = |id: u16, name: &str, input_type: InputType| {
+        Arc::new(ConfigInput { enabled: true, ..(*input(id, name, input_type)).clone() })
+    };
+    fixture.install_sources(
+        vec![enabled_input(1, CONFIG_INPUT, InputType::M3u), enabled_input(2, OTHER_INPUT, InputType::Xtream)],
+        vec![ConfigSource {
+            inputs: vec![CONFIG_INPUT.intern(), OTHER_INPUT.intern()],
+            targets: vec![target(1, M3U_TARGET, m3u_output()), target(2, XTREAM_TARGET, xtream_output())],
+        }],
+    );
+    // The input inventory carries both items; the stored target preset no longer carries the
+    // hidden one, exactly as target processing left it (absent from every output group).
+    fixture.write_input_playlist(
+        CONFIG_INPUT,
+        vec![
+            m3u_record("1", "Hidden One", "G", PlaylistItemType::Live),
+            m3u_record("2", "Visible Two", "G", PlaylistItemType::Live),
+        ],
+    );
+    fixture.write_target_playlist(M3U_TARGET, vec![m3u_record("2", "Visible Two", "G", PlaylistItemType::Live)]);
+
+    let base = fixture.revision("input", CONFIG_INPUT).await;
+    let body = save_body(
+        "input",
+        CONFIG_INPUT,
+        &base,
+        json!([patch(None, "live", "1", json!({ "hidden": json!({ "op": "set", "value": true }) }))]),
+    );
+    let (status, body) = fixture.post("/playlist/overrides", body).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let (status, body) = fixture.get(&format!("/playlist/items?target={M3U_TARGET}&cluster=live")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["total_matched"], 2, "{body}");
+    let names: Vec<&str> =
+        body["items"].as_array().expect("items").iter().filter_map(|item| item["name"].as_str()).collect();
+    assert_eq!(names, vec!["Visible Two", "Hidden One"], "the hidden item stays listed after the preset row: {body}");
+
+    // A target-layer explicit false shows the item again in processing, so the overlay drops it.
+    let target_base = fixture.revision("target", M3U_TARGET).await;
+    let body = save_body(
+        "target",
+        M3U_TARGET,
+        &target_base,
+        json!([patch(Some(CONFIG_INPUT), "live", "1", json!({ "hidden": json!({ "op": "set", "value": false }) }))]),
+    );
+    let (status, body) = fixture.post("/playlist/overrides", body).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = fixture.get(&format!("/playlist/items?target={M3U_TARGET}&cluster=live")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["total_matched"], 1, "{body}");
+}
+
+#[tokio::test]
+async fn unreadable_override_file_answers_500_not_conflict() {
+    let fixture = fixture();
+    // Replace the override file with a directory: the revision read
+    // fails instead of reporting a revision.
+    let file = fixture.input_file(CONFIG_INPUT);
+    let _ = std::fs::remove_file(&file);
+    std::fs::create_dir_all(&file).expect("override path as directory");
+
+    let body = save_body(
+        "input",
+        CONFIG_INPUT,
+        "stale-revision",
+        json!([patch(None, "live", "p1", json!({ "name": set("Renamed") }))]),
+    );
+    let (status, body) = fixture.post("/playlist/overrides", body).await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "a failed revision read is not a conflict: {body}");
+}
+
+#[test]
+fn omitted_smart_match_block_defaults_to_disabled_like_processing() {
+    let config = super::default_smart_match();
+    assert!(!config.enabled, "processing leaves smart match disabled when the block is omitted");
+}
+
+#[tokio::test]
+async fn provenance_processed_row_comes_from_the_requested_input() {
+    let fixture = fixture();
+    // Both inputs publish Live ID 42 into the target. The first
+    // stored record belongs to another input than the requested one.
+    let mut from_a = m3u_record_of(CONFIG_INPUT, "42", "A Processed", "Group", PlaylistItemType::Live);
+    from_a.virtual_id = VirtualId::new(1);
+    let mut from_b = m3u_record_of(OTHER_INPUT, "42", "B Processed", "Group", PlaylistItemType::Live);
+    from_b.virtual_id = VirtualId::new(2);
+    fixture.write_target_playlist(M3U_TARGET, vec![from_a, from_b]);
+
+    let (status, body) =
+        fixture.get(&format!("/playlist/overrides/item?target_id=1&input={OTHER_INPUT}&kind=live&id=42")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["processed"]["name"], "B Processed", "the processed layer is the requested input's record: {body}");
+}
+
+#[test]
+fn revision_unchanged_distinguishes_conflict_from_match() {
+    assert!(super::revision_unchanged("r1", "r1").is_ok());
+    let err = super::revision_unchanged("r1", "r2").expect_err("changed revision must conflict");
+    match err {
+        super::OverrideApiError::Conflict { current_revision, .. } => assert_eq!(current_revision, "r2"),
+        other => panic!("expected conflict, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn stored_item_effective_picks_later_alias_section() {
+    let fixture = fixture();
+    fixture.install_sources(
+        vec![alias_input(1, CONFIG_INPUT, "zzz-alias")],
+        vec![ConfigSource { inputs: vec![CONFIG_INPUT.intern()], targets: vec![target(1, M3U_TARGET, m3u_output())] }],
+    );
+    let sources = fixture.app_state.app_config.sources.load();
+    let aliases = tuliprox_core::model::InputAliasMap::from_inputs(&sources.inputs);
+    assert_eq!(aliases.parent_of("zzz-alias"), Some(CONFIG_INPUT), "alias resolves to parent");
+    let yaml = "schema_version: 1\ninputs:\n  m3u-input:\n    live:\n      p1:\n        name: Parent [HD]\n  zzz-alias:\n    live:\n      p1:\n        name: Alias [HD]\n";
+    let (target_file, _) = shared::model::parse_target_override_file(yaml).expect("parse target file");
+    let parsed = crate::repository::ParsedOverrideFile::Target(target_file);
+    let item =
+        super::stored_item_effective(&parsed, CONFIG_INPUT, &aliases, shared::model::OverrideItemKind::Live, "p1")
+            .expect("effective item");
+    assert_eq!(item.name, shared::model::FieldDelta::Set("Alias [HD]".to_string()));
+}

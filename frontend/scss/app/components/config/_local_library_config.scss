@@ -16,6 +16,12 @@
     }
   }
 
+  &__pattern-help {
+    margin: var(--gap-default) 0 0;
+    color: var(--modest-text-color);
+    font-size: var(--font-size-sm);
+  }
+
   &__editor-row {
     display: flex;
     flex-flow: row wrap;

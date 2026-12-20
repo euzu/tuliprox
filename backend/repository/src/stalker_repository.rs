@@ -227,7 +227,22 @@ pub async fn load_stalker_items_after(
     after: Option<u32>,
     limit: usize,
 ) -> Result<Vec<StalkerPlaylistItem>, TuliproxError> {
-    if !stalker_path_exists(file_path).await || limit == 0 {
+    load_stalker_items_inner(app_config, file_path, after, limit, false).await
+}
+
+async fn load_stalker_items_inner(
+    app_config: &Arc<AppConfig>,
+    file_path: &Path,
+    after: Option<u32>,
+    limit: usize,
+    strict: bool,
+) -> Result<Vec<StalkerPlaylistItem>, TuliproxError> {
+    // The strict reader opens the file under its read lock and
+    // propagates a missing file as an error: an existence check
+    // before the lock cannot tell a vanished generation from an
+    // empty one. The lenient reader keeps the empty-on-missing
+    // behavior its callers expect.
+    if limit == 0 || (!strict && !stalker_path_exists(file_path).await) {
         return Ok(Vec::new());
     }
     let file_lock = app_config.file_locks.read_lock(file_path).await;
@@ -258,6 +273,17 @@ pub async fn load_stalker_items_at(
     file_path: &Path,
 ) -> Result<Vec<StalkerPlaylistItem>, TuliproxError> {
     load_stalker_items_after(app_config, file_path, None, usize::MAX).await
+}
+
+/// Like [`load_stalker_items_at`], but a missing generation file is
+/// an error instead of an empty catalog: the caller referenced the
+/// file from the active manifest, so its absence means the scan is
+/// incomplete, not that the catalog is empty.
+pub async fn load_stalker_items_at_existing(
+    app_config: &Arc<AppConfig>,
+    file_path: &Path,
+) -> Result<Vec<StalkerPlaylistItem>, TuliproxError> {
+    load_stalker_items_inner(app_config, file_path, None, usize::MAX, true).await
 }
 
 /// Counts one Stalker generation file without materializing its records.
@@ -687,6 +713,36 @@ mod tests {
         let root = PathBuf::from("/var/lib/tuliprox/input_test");
         let path = get_stalker_storage_path(&root);
         assert_eq!(path, root.join("stalker"));
+    }
+
+    #[tokio::test]
+    async fn existing_generation_loader_errors_on_a_missing_file() {
+        let app_config = crate::test_config::app_config();
+        let missing = PathBuf::from("/definitely/not/a/stalker/generation.db");
+        let missing_result = load_stalker_items_at_existing(&app_config, &missing).await;
+        assert!(missing_result.is_err(), "a manifest-referenced generation must exist: {missing_result:?}");
+        let legacy = load_stalker_items_at(&app_config, &missing).await.expect("legacy loader stays empty-on-missing");
+        assert_eq!(legacy, Vec::new());
+    }
+
+    #[tokio::test]
+    async fn existing_generation_loader_errors_when_the_file_vanishes_before_the_open() {
+        let app_config = crate::test_config::app_config();
+        let dir = tempfile::tempdir().expect("temp dir");
+        let file = dir.path().join("generation.db");
+        BPlusTree::<u32, StalkerPlaylistItem>::new().store(&file).expect("empty generation stores");
+        // Hold the write lock so the loader waits before it opens the
+        // file; deleting the file in that window must surface as an
+        // error, never as a healthy empty catalog.
+        let write_lock = app_config.file_locks.write_lock(&file).await;
+        let loader_config = std::sync::Arc::clone(&app_config);
+        let loader_path = file.clone();
+        let loader = tokio::spawn(async move { load_stalker_items_at_existing(&loader_config, &loader_path).await });
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        std::fs::remove_file(&file).expect("generation removed");
+        drop(write_lock);
+        let result = loader.await.expect("loader task").expect_err("a vanished generation must error");
+        assert!(result.to_string().contains("generation.db"), "the error names the file: {result}");
     }
 
     #[test]

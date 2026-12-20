@@ -852,3 +852,27 @@ fn override_catchup_limit_caps_numeric_timeshift() {
     };
     assert_eq!(live.tv_archive_duration, Some(3));
 }
+
+#[test]
+fn parent_pairs_change_with_credentials_and_input_type() {
+    let base = make_input("provider", "http://prov.example/playlist.m3u", Some("user"), Some("secret-one"), vec![]);
+    let rotated = make_input("provider", "http://prov.example/playlist.m3u", Some("user"), Some("secret-two"), vec![]);
+    let base_pairs = InputAliasMap::from_inputs(&[Arc::clone(&base)]).parent_pairs();
+    let rotated_pairs = InputAliasMap::from_inputs(&[rotated]).parent_pairs();
+    assert_ne!(base_pairs, rotated_pairs, "a credential change must invalidate cached hidden rows");
+
+    let mut xtream_input = (*base).clone();
+    xtream_input.input_type = InputType::Xtream;
+    let xtream_pairs = InputAliasMap::from_inputs(&[Arc::new(xtream_input)]).parent_pairs();
+    assert_ne!(base_pairs, xtream_pairs, "an input type change must invalidate cached hidden rows");
+
+    let same_pairs = InputAliasMap::from_inputs(&[make_input(
+        "provider",
+        "http://prov.example/playlist.m3u",
+        Some("user"),
+        Some("secret-one"),
+        vec![],
+    )])
+    .parent_pairs();
+    assert_eq!(base_pairs, same_pairs, "identical identity keeps the same fingerprint");
+}

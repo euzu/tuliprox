@@ -65,7 +65,18 @@ pub(super) async fn playlist_update(
             return (axum::http::StatusCode::BAD_REQUEST, axum::Json(json!({"error": error}))).into_response()
         }
     };
-    if input_action.is_some_and(|request| request.action == InputUpdateAction::Rescan) {
+    let sources = app_state.app_config.sources.load_full();
+    // The library gate belongs to an actual library scan only: a TV
+    // or music-radio rebuild resolves its input type here first and
+    // never requires the local library or the library permission.
+    let needs_library_scan = input_action.as_ref().is_some_and(|manual| {
+        manual.action == InputUpdateAction::Rescan
+            && sources.inputs.iter().any(|input| {
+                input.id == manual.input_id
+                    && matches!(input.playlist_update_input_type(), InputType::Library | InputType::MusicLibrary)
+            })
+    });
+    if needs_library_scan {
         let config = app_state.app_config.config.load();
         if !config.library.as_ref().is_some_and(|library| library.enabled) {
             return (axum::http::StatusCode::BAD_REQUEST, axum::Json(json!({"error": "Library is not enabled"})))
@@ -80,7 +91,6 @@ pub(super) async fn playlist_update(
             }
         }
     }
-    let sources = app_state.app_config.sources.load_full();
     let batch_action = input_action.is_some_and(|action| {
         sources.inputs.iter().any(|input| input.id == action.input_id && input.playlist_update_input_type().is_batch())
     });

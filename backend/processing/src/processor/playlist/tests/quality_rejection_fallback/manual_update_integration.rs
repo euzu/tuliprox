@@ -22,6 +22,7 @@ async fn library_context(root: &Path, order: ProcessingOrder) -> PlaylistProcess
         content_type: LibraryContentType::Movie,
         recursive: true,
         follow_symlinks: true,
+        name_pattern: String::new(),
     }];
     config.library = Some(library);
     let mut metadata = MetadataUpdateConfig::default();

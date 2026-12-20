@@ -1,7 +1,7 @@
 use super::{
-    next_session_incarnation, remember_session_addr, ActiveUserManager, CreateUserSessionParams, FailoverBudget,
-    LegacyHlsRebase, MemberBinding, PlaybackLifecycle, SessionChangeSignal, SessionIdentity, SocketRegistration,
-    UserConnectionData, UserSession, UserSessionParams,
+    connections::next_pending_binding_generation, next_session_incarnation, remember_session_addr, ActiveUserManager,
+    CreateUserSessionParams, FailoverBudget, LegacyHlsRebase, MemberBinding, PlaybackLifecycle, SessionChangeSignal,
+    SessionIdentity, SocketRegistration, UserConnectionData, UserSession, UserSessionParams,
 };
 use shared::{
     model::{ActiveUserConnectionChange, EventMessage, UserConnectionPermission},
@@ -485,9 +485,10 @@ impl ActiveUserManager {
         if matched_stream {
             user_connections.pending_member_bindings.remove(token);
         } else {
-            user_connections
-                .pending_member_bindings
-                .insert(token.to_string(), (Instant::now() + Duration::from_secs(60), binding));
+            user_connections.pending_member_bindings.insert(
+                token.to_string(),
+                (Instant::now() + Duration::from_secs(60), binding, next_pending_binding_generation()),
+            );
         }
         updated_identity
     }

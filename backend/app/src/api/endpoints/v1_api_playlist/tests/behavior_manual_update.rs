@@ -848,3 +848,40 @@ async fn replace_target_contents_requires_write_scope_and_eligible_explicit_targ
     assert_eq!(post(&writer, None, ordinary).await.unwrap().status(), StatusCode::ACCEPTED);
     assert!(!queue.try_recv().unwrap().replace_target_contents);
 }
+
+#[tokio::test]
+async fn tv_channel_rebuild_runs_without_a_local_library() {
+    let input = Arc::new(ConfigInput {
+        id: 2,
+        name: "tvchan".intern(),
+        input_type: InputType::TvChannel,
+        enabled: true,
+        ..Default::default()
+    });
+    let config = Arc::new(test_app_config(
+        input,
+        ConfigSource { inputs: vec!["tvchan".intern()], targets: vec![playlist_update_target(1, "selected")] },
+    ));
+    let (sender, mut queue) = mpsc::channel(1);
+    let app_state = test_app_state_with_manual_update_sender(config.clone(), sender);
+    let routes =
+        Router::new().route("/update", axum::routing::post(super::super::playlist_update)).with_state(app_state);
+    let post = |body: &'static str| {
+        Request::post("/update").header("content-type", "application/json").body(Body::from(body)).unwrap()
+    };
+    let rebuild = routes
+        .clone()
+        .oneshot(post(r#"{"target_ids":[1],"input_action":{"input_id":2,"action":{"kind":"rebuild"}}}"#))
+        .await
+        .unwrap();
+    assert_eq!(rebuild.status(), StatusCode::ACCEPTED, "a TV rebuild must not require the local library");
+    let accepted = queue.try_recv().unwrap();
+    assert_eq!(accepted.input_action.map(|action| action.action), Some(InputUpdateAction::Rebuild));
+
+    let rescan = routes
+        .oneshot(post(r#"{"target_ids":[1],"input_action":{"input_id":2,"action":{"kind":"rescan"}}}"#))
+        .await
+        .unwrap();
+    assert_eq!(rescan.status(), StatusCode::BAD_REQUEST, "a TV channel must not offer a library rescan");
+    assert!(queue.try_recv().is_err());
+}

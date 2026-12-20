@@ -212,3 +212,84 @@ async fn a_written_playlist_drops_the_item_index_when_a_later_step_fails() {
     assert_eq!(state.failover_group_generation(&target.name), 0, "the discarded groups keep their generation");
     assert!(state.item_index(&target.name, key).is_none(), "the index built from the old playlist is dropped");
 }
+
+/// A hide that empties one Xtream output through its cluster mask
+/// publishes the empty guide with the emptied lineup, even without
+/// any other empty-publication authority.
+#[tokio::test]
+async fn hidden_emptied_xtream_output_publishes_the_empty_guide() {
+    use futures::StreamExt as _;
+    use shared::model::{EpgChannel, EpgProgramme};
+    use tuliprox_core::model::Epg;
+
+    let directory = tempdir().expect("tempdir");
+    let app_config = app_config_in(directory.path());
+    let target = target_with_options(
+        "guide-follows-lineup",
+        vec![TargetOutput::Xtream(XtreamTargetOutput {
+            flags: XtreamTargetFlagsSet::new(),
+            trakt: None,
+            filter: Some(get_filter("name = \"Admitted\"", None).unwrap()),
+        })],
+        false,
+    );
+    let state = Arc::new(PlaylistStorageState::new());
+    let path = crate::xtream_get_epg_file_path_for_target(
+        &xtream_get_storage_path(&app_config.config.load(), &target.name).unwrap(),
+    );
+    let guide_with = |id: &str| {
+        let mut channel = EpgChannel::new(id.intern());
+        channel.programmes.push(EpgProgramme::new(100, 200, id.intern()));
+        Epg { children: vec![Arc::new(channel)], ..Default::default() }
+    };
+
+    let mut seeded = vec![target_group(XtreamCluster::Live, 101, "Admitted")];
+    seeded[0].channels[0].header.epg_channel_id = Some("old-epg".intern());
+    persist_playlist_with_mode(
+        &app_config,
+        &mut seeded,
+        Some(&guide_with("old-epg")),
+        &target,
+        Some(&state),
+        TargetPlaylistPersistOptions::default(),
+        TargetPersistenceMode::Persist,
+    )
+    .await
+    .expect("seed persist");
+    let seeded_keys = crate::epg_repository::with_epg_storage_reader(&app_config.file_locks, &path, |r| {
+        Ok(r.keys().collect::<Result<Vec<_>, _>>().unwrap())
+    })
+    .await
+    .unwrap();
+    assert_eq!(seeded_keys, vec!["old-epg".intern()], "the seeded guide holds the old channel");
+
+    // The sibling survives the base playlist but the output filter
+    // excludes it, so the filtered Xtream playlist is empty while
+    // the base is not: only the hide mask authorizes the guide.
+    let mut sibling = vec![target_group(XtreamCluster::Live, 102, "Excluded")];
+    persist_playlist_with_mode(
+        &app_config,
+        &mut sibling,
+        Some(&guide_with("new-epg")),
+        &target,
+        Some(&state),
+        TargetPlaylistPersistOptions { hidden_emptied_output_clusters: vec![ClusterFlags::Live], ..Default::default() },
+        TargetPersistenceMode::Persist,
+    )
+    .await
+    .expect("empty persist authorized by the hide mask");
+
+    let mut names = Vec::new();
+    if let Some(mut iter) = crate::iter_raw_xtream_target_playlist(&app_config, &target, XtreamCluster::Live).await {
+        while let Some(row) = iter.next().await {
+            names.push(row.expect("xtream row").name.to_string());
+        }
+    }
+    assert!(names.is_empty(), "the mask cleared the Live lineup: {names:?}");
+    let keys = crate::epg_repository::with_epg_storage_reader(&app_config.file_locks, &path, |r| {
+        Ok(r.keys().collect::<Result<Vec<_>, _>>().unwrap())
+    })
+    .await
+    .unwrap();
+    assert!(!keys.iter().any(|key| key.as_ref() == "old-epg"), "the guide follows the emptied lineup: {keys:?}");
+}

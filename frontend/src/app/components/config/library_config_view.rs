@@ -6,7 +6,9 @@ use crate::{
                 config_view_context::ConfigViewContext,
                 use_emit_mapped,
             },
+            dto_field_id,
             input::Input,
+            number_input::NumberInput,
             select::Select,
             Card, Chip, DropDownOption, DropDownSelection, IconButton, TextButton, ToggleSwitch,
         },
@@ -52,6 +54,7 @@ crate::app::components::define_table_columns! {
         Enabled => ("enabled", "LABEL.ENABLED"),
         Recursive => ("recursive", "LABEL.RECURSIVE"),
         FollowSymlinks => ("follow_symlinks", "LABEL.FOLLOW_SYMLINKS"),
+        NamePattern => ("name_pattern", "LABEL.NAME_PATTERN"),
     }
 }
 
@@ -77,6 +80,7 @@ const LABEL_SERIES: &str = "LABEL.SERIES";
 const LABEL_MUSIC: &str = "LABEL.MUSIC";
 const LABEL_FORMATS: &str = "LABEL.FORMATS";
 const LABEL_ADD_FORMAT: &str = "LABEL.ADD_FORMAT";
+const LABEL_MAX_RADIO_TRANSCODE: &str = "LABEL.MAX_RADIO_TRANSCODE";
 const LABEL_THUMBNAILS: &str = "LABEL.THUMBNAILS";
 const LABEL_WIDTH: &str = "LABEL.WIDTH";
 const LABEL_HEIGHT: &str = "LABEL.HEIGHT";
@@ -103,6 +107,7 @@ generate_form_reducer!(
     action_name: LibraryConfigFormAction,
     fields {
         Enabled => enabled: bool,
+        MaxRadioTranscodes => max_radio_transcodes: u16,
         SupportedVodExtensions => supported_vod_extensions: Vec<String>,
         SupportedAudioExtensions => supported_audio_extensions: Vec<String>,
         ScanDirectories => scan_directories: Vec<LibraryScanDirectoryDto>,
@@ -147,6 +152,12 @@ generate_form_reducer!(
         Height => height: u32,
     }
 );
+
+pub(crate) fn clamp_max_radio_transcodes(value: Option<i64>) -> u16 {
+    let clamped =
+        value.unwrap_or_else(|| i64::from(shared::model::default_max_radio_transcodes())).clamp(1, i64::from(u16::MAX));
+    u16::try_from(clamped).unwrap_or(1)
+}
 
 #[component]
 pub fn LibraryConfigView() -> Html {
@@ -295,6 +306,18 @@ pub fn LibraryConfigView() -> Html {
         })
     };
 
+    let handle_name_pattern_change = {
+        let form = form_state.clone();
+        Callback::from(move |(idx, value): (usize, String)| {
+            let mut scan_directories = form.form.scan_directories.clone();
+            if idx >= scan_directories.len() {
+                return;
+            }
+            scan_directories[idx].name_pattern = value;
+            form.dispatch(LibraryConfigFormAction::ScanDirectories(scan_directories));
+        })
+    };
+
     let handle_enabled_change = scan_directory_toggle(&form_state, |dir, value| dir.enabled = value);
 
     let handle_recursive_change = scan_directory_toggle(&form_state, |dir, value| dir.recursive = value);
@@ -394,6 +417,7 @@ pub fn LibraryConfigView() -> Html {
                                     DirectoryColumn::Enabled => html! {translator.t(if directory.enabled { "LABEL.ENABLED" } else { "LABEL.DISABLED" })},
                                     DirectoryColumn::Recursive => html! {translator.t(if directory.recursive { "LABEL.ENABLED" } else { "LABEL.DISABLED" })},
                                     DirectoryColumn::FollowSymlinks => html! {translator.t(if directory.follow_symlinks { "LABEL.ENABLED" } else { "LABEL.DISABLED" })},
+                                    DirectoryColumn::NamePattern => html! {&directory.name_pattern},
                                     DirectoryColumn::Actions => html! {},
                                 }}
                             </td>
@@ -417,6 +441,7 @@ pub fn LibraryConfigView() -> Html {
         let enabled_change = handle_enabled_change.clone();
         let recursive_change = handle_recursive_change.clone();
         let follow_symlinks_change = handle_follow_symlinks_change.clone();
+        let name_pattern_change = handle_name_pattern_change.clone();
         let type_change = handle_type_change.clone();
         let get_options = get_content_type_options.clone();
         let render = Callback::from(move |visible: Rc<Vec<usize>>| {
@@ -465,6 +490,11 @@ pub fn LibraryConfigView() -> Html {
                                     html! {<ToggleSwitch value={dir.follow_symlinks} readonly={false}
                                         on_change={Callback::from(move |value| follow_symlinks_change.emit((idx, value)))}/>}
                                 }
+                                DirectoryColumn::NamePattern => {
+                                    let name_pattern_change = name_pattern_change.clone();
+                                    html! {<Input name="name_pattern" value={dir.name_pattern.clone()}
+                                        on_change={Some(Callback::from(move |value| name_pattern_change.emit((idx, value))))}/>}
+                                }
                             };
                             html! {<td key={column.id()} data-column-id={column.id()}>{content}</td>}
                         })}</tr>
@@ -482,6 +512,7 @@ pub fn LibraryConfigView() -> Html {
                 </div>
                 <crate::app::components::LayoutTable table_id="config.library_directories"
                     columns={edit_columns.clone()} {render}/>
+                <p class="tp__library-config-view__pattern-help">{translate.t("EXPLANATION.LIBRARY_CONFIG.NAME_PATTERN")}</p>
            </Card>
         }
     };
@@ -496,6 +527,7 @@ pub fn LibraryConfigView() -> Html {
             <>
             <div class="tp__library-config-view__header">
                 { config_field_bool!(form_state.form, translate.t(LABEL_ENABLED), enabled) }
+                { config_field!(form_state.form, translate.t(LABEL_MAX_RADIO_TRANSCODE), max_radio_transcodes) }
                 { render_scan_directories_view() }
             </div>
             <div class="tp__library-config-view__body tp__config-view-page__body">
@@ -543,6 +575,24 @@ pub fn LibraryConfigView() -> Html {
             <>
              <div class="tp__library-config-view__header">
                 { edit_field_bool!(form_state, translate.t(LABEL_ENABLED), enabled, LibraryConfigFormAction::Enabled) }
+                <div class="tp__form-field tp__form-field__number">
+                    <NumberInput
+                        label={Some(translate.t(LABEL_MAX_RADIO_TRANSCODE))}
+                        name="max_radio_transcodes"
+                        field_id={Some(dto_field_id(&form_state.form, "max_radio_transcodes"))}
+                        value={Some(i64::from(form_state.form.max_radio_transcodes))}
+                        min_i64={Some(1)}
+                        max_i64={Some(i64::from(u16::MAX))}
+                        on_change={Callback::from({
+                            let form_state = form_state.clone();
+                            move |value: Option<i64>| {
+                                form_state.dispatch(LibraryConfigFormAction::MaxRadioTranscodes(
+                                    clamp_max_radio_transcodes(value),
+                                ));
+                            }
+                        })}
+                    />
+                </div>
                 { render_scan_directories_edit() }
              </div>
              <div class="tp__library-config-view__body tp__config-view-page__body">
@@ -616,5 +666,19 @@ pub fn LibraryConfigView() -> Html {
             <div class="tp__config-view-page__title">{translate.t(ConfigPage::Library.title_key())}</div>
             { if *config_view_ctx.edit_mode { render_edit_mode() } else { render_view_mode() } }
         </div>
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::clamp_max_radio_transcodes;
+
+    #[test]
+    fn max_radio_transcodes_clamps_to_at_least_one() {
+        assert_eq!(clamp_max_radio_transcodes(Some(0)), 1);
+        assert_eq!(clamp_max_radio_transcodes(Some(-5)), 1);
+        assert_eq!(clamp_max_radio_transcodes(Some(8)), 8);
+        assert_eq!(clamp_max_radio_transcodes(Some(100_000)), u16::MAX);
+        assert_eq!(clamp_max_radio_transcodes(None), shared::model::default_max_radio_transcodes());
     }
 }

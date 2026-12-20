@@ -367,6 +367,53 @@ pub fn get_target_storage_path(cfg: &Config, target_name: &str) -> Option<PathBu
     )
 }
 
+/// Marker file recording that a lineup database was published for a
+/// target at least once. The radio station resolver falls back to
+/// the configured stations only before the first publication: a
+/// missing database after publication must not resurrect stations
+/// the published lineup excluded.
+pub fn radio_lineup_marker_path(target_path: &Path) -> PathBuf { target_path.join("radio-lineup.published") }
+
+/// Writes the radio lineup publication marker inside `target_path`.
+pub fn write_radio_lineup_marker(target_path: &Path) -> Result<(), TuliproxError> {
+    let marker = radio_lineup_marker_path(target_path);
+    if let Some(parent) = marker.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|err| TuliproxError::RepositoryPlaylist(format!("radio lineup marker dir: {err}")))?;
+    }
+    std::fs::write(&marker, b"").map_err(|err| TuliproxError::RepositoryPlaylist(format!("radio lineup marker: {err}")))
+}
+
+/// Removes the radio lineup publication marker of a target. A
+/// missing marker is not an error.
+pub fn remove_radio_lineup_marker(target_path: &Path) -> Result<(), TuliproxError> {
+    match std::fs::remove_file(radio_lineup_marker_path(target_path)) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(TuliproxError::RepositoryPlaylist(format!("radio lineup marker remove: {err}"))),
+    }
+}
+
+/// Whether a lineup was published for the target before. `Ok(false)`
+/// means the marker is confirmed absent (the target never
+/// published). A lookup that fails for another reason returns the
+/// error, so callers do not fall back to configured stations the
+/// published lineup may have excluded.
+pub async fn radio_lineup_was_published(
+    app_config: &AppConfig,
+    target: &tuliprox_core::model::ConfigTarget,
+) -> Result<bool, TuliproxError> {
+    let Some(target_path) = get_target_storage_path(&app_config.config.load(), target.name.as_str()) else {
+        return Ok(false);
+    };
+    tokio::fs::try_exists(radio_lineup_marker_path(&target_path)).await.map_err(|err| {
+        TuliproxError::RepositoryStorage(format!(
+            "Failed to check the radio lineup marker of target '{}': {err}",
+            target.name
+        ))
+    })
+}
+
 pub fn sanitize_name(name: &str) -> String { name.chars().map(|c| if c.is_alphanumeric() { c } else { '_' }).collect() }
 
 pub fn build_input_storage_path(input_name: &str, storage_dir: &str) -> PathBuf {
@@ -672,6 +719,30 @@ mod tests {
     const CROSS_PROCESS_TEST_ROOT: &str = "TULIPROX_XTREAM_GENERATION_GUARD_TEST_ROOT";
     const CROSS_PROCESS_GENERATION: &str = "55555555555555555555555555555555";
     const MATCHER_TEST_GENERATION: &str = "0d8f0d8f0d8f0d8f0d8f0d8f0d8f0d8f";
+
+    #[tokio::test]
+    async fn lineup_marker_lookup_distinguishes_missing_from_unreadable() {
+        use tuliprox_core::model::ConfigTarget;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let app_config = crate::test_config::app_config_in(dir.path());
+        let target = ConfigTarget::from(&shared::model::ConfigTargetDto {
+            name: "marker-target".to_string(),
+            ..shared::model::ConfigTargetDto::default()
+        });
+
+        // No target directory at all: the marker is confirmed absent.
+        let published = super::radio_lineup_was_published(&app_config, &target).await.expect("confirmed absent");
+        assert!(!published);
+
+        // The target path is a regular file, so the marker lookup
+        // under it fails instead of reporting absence.
+        let target_path = super::get_target_storage_path(&app_config.config.load(), &target.name).expect("path");
+        fs::create_dir_all(target_path.parent().expect("parent")).expect("parent dir");
+        fs::write(&target_path, b"not a directory").expect("target file");
+        let lookup = super::radio_lineup_was_published(&app_config, &target).await;
+        assert!(lookup.is_err(), "an unreadable marker path must not read as never published: {lookup:?}");
+    }
 
     #[test]
     fn refresh_artifact_matcher_accepts_only_production_xtream_artifacts() {

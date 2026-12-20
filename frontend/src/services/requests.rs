@@ -466,6 +466,25 @@ pub async fn request_post_form(url: &str, form: FormData) -> Result<RawResponse,
     Ok(RawResponse { status, body })
 }
 
+/// `PUT` a `multipart/form-data` body; see [`request_post_form`].
+pub async fn request_put_form(url: &str, form: FormData) -> Result<RawResponse, Error> {
+    let mut request = Request::put(url).header("Accept", CONTENT_TYPE_JSON);
+    if let Some(token) = get_token() {
+        request = request.header("Authorization", format!("Bearer {token}").as_str());
+    }
+    let request = request.body(form).map_err(|err| {
+        error!("Failed to attach the form body: {err}");
+        Error::RequestError
+    })?;
+    let response = request.send().await.map_err(|err| {
+        error!("{err}");
+        Error::RequestError
+    })?;
+    let status = response.status();
+    let body = response.text().await.unwrap_or_default();
+    Ok(RawResponse { status, body })
+}
+
 struct XhrUploadGuard {
     xhr: XmlHttpRequest,
     settled: bool,
