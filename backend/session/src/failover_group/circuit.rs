@@ -83,10 +83,12 @@ pub struct CircuitEntry {
     pub failures: u8,
     pub open_level: u8,
     pub state: CircuitState,
+    /// Identity of the current half-open trial, bumped on trial admission and on reset.
+    pub trial_gen: u64,
 }
 
 impl Default for CircuitEntry {
-    fn default() -> Self { Self { failures: 0, open_level: 0, state: CircuitState::Closed } }
+    fn default() -> Self { Self { failures: 0, open_level: 0, state: CircuitState::Closed, trial_gen: 0 } }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -103,7 +105,12 @@ pub struct CircuitSharedState {
 
 pub struct HalfOpenGuard {
     pub(crate) member_key: MemberKey,
+    /// Member entry generation captured at admission, after the bump for a member trial.
+    pub(crate) member_gen: u64,
+    pub(crate) member_trial: bool,
     pub(crate) input_name: Option<Arc<str>>,
+    /// Input entry generation captured at admission, after the bump for an input trial.
+    pub(crate) input_gen: Option<u64>,
     pub(crate) admit_time: Instant,
     pub(crate) shared: Arc<CircuitSharedState>,
     pub(crate) consumed: bool,
@@ -112,14 +119,16 @@ pub struct HalfOpenGuard {
 impl Drop for HalfOpenGuard {
     fn drop(&mut self) {
         if !self.consumed {
-            if let Some(mut entry) = self.shared.circuits.get_mut(&self.member_key) {
-                if entry.state == CircuitState::HalfOpenInFlight {
-                    entry.state = CircuitState::OpenUntil(self.admit_time);
+            if self.member_trial {
+                if let Some(mut entry) = self.shared.circuits.get_mut(&self.member_key) {
+                    if entry.state == CircuitState::HalfOpenInFlight && entry.trial_gen == self.member_gen {
+                        entry.state = CircuitState::OpenUntil(self.admit_time);
+                    }
                 }
             }
-            if let Some(input) = &self.input_name {
+            if let (Some(input), Some(gen)) = (&self.input_name, self.input_gen) {
                 if let Some(mut entry) = self.shared.input_circuits.get_mut(input) {
-                    if entry.circuit.state == CircuitState::HalfOpenInFlight {
+                    if entry.circuit.state == CircuitState::HalfOpenInFlight && entry.circuit.trial_gen == gen {
                         entry.circuit.state = CircuitState::OpenUntil(self.admit_time);
                     }
                 }
@@ -234,6 +243,57 @@ mod tests {
         index.record_success_with(guard);
         assert!(matches!(index.admit(&k, t0 + Duration::from_secs(2)), CircuitAdmission::Closed));
         assert!(matches!(index.circuit_view(&k, t0 + Duration::from_secs(2)), CircuitView::Closed));
+    }
+
+    #[test]
+    fn stale_trial_failure_after_reset_does_not_reopen() {
+        let index = MemberHealthIndex::new(CircuitPolicy::new(1, Duration::from_secs(60), Duration::from_secs(60)));
+        let k = key("solis", "1");
+        let t0 = Instant::now();
+        index.record_failure(&k, t0);
+        let t1 = t0 + Duration::from_secs(61);
+        let CircuitAdmission::HalfOpen(guard) = index.admit(&k, t1) else { panic!("expected half-open") };
+        index.reset_circuit(&k);
+        index.record_success(&k);
+        index.record_failure_with(guard, t1);
+        assert_eq!(index.circuit_view(&k, t1), CircuitView::Closed);
+        assert!(matches!(index.admit(&k, t1), CircuitAdmission::Closed));
+    }
+
+    #[test]
+    fn stale_guard_drop_after_newer_trial_does_not_reopen_it() {
+        let index = MemberHealthIndex::new(CircuitPolicy::new(1, Duration::from_secs(1), Duration::from_secs(8)));
+        let k = key("korath", "7");
+        let t0 = Instant::now();
+        index.record_failure(&k, t0);
+        let t1 = t0 + Duration::from_secs(2);
+        let CircuitAdmission::HalfOpen(stale) = index.admit(&k, t1) else { panic!("expected half-open") };
+        index.reset_circuit(&k);
+        index.record_failure(&k, t1);
+        let t2 = t1 + Duration::from_secs(2);
+        let CircuitAdmission::HalfOpen(current) = index.admit(&k, t2) else { panic!("expected half-open") };
+        drop(stale);
+        assert!(matches!(index.admit(&k, t2), CircuitAdmission::Open));
+        index.record_success_with(current);
+        assert!(matches!(index.admit(&k, t2), CircuitAdmission::Closed));
+    }
+
+    #[test]
+    fn stale_trial_success_after_newer_trial_does_not_close_it() {
+        let index = MemberHealthIndex::new(CircuitPolicy::new(1, Duration::from_secs(1), Duration::from_secs(8)));
+        let k = key("veyra", "3");
+        let t0 = Instant::now();
+        index.record_failure(&k, t0);
+        let t1 = t0 + Duration::from_secs(2);
+        let CircuitAdmission::HalfOpen(stale) = index.admit(&k, t1) else { panic!("expected half-open") };
+        index.reset_circuit(&k);
+        index.record_failure(&k, t1);
+        let t2 = t1 + Duration::from_secs(2);
+        let CircuitAdmission::HalfOpen(current) = index.admit(&k, t2) else { panic!("expected half-open") };
+        index.record_success_with(stale);
+        assert!(matches!(index.admit(&k, t2), CircuitAdmission::Open));
+        index.record_success_with(current);
+        assert!(matches!(index.admit(&k, t2), CircuitAdmission::Closed));
     }
 
     #[test]

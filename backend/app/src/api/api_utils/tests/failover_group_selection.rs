@@ -1,7 +1,7 @@
 use super::{
     super::failover_group::{
         acquire_group_member, acquire_group_member_with_race, group_playback_settings, group_representative,
-        member_stream_channel, GroupSelectionFailure, GroupSelectionRequest,
+        member_open_channel, member_stream_channel, GroupSelectionFailure, GroupSelectionRequest,
     },
     support::{create_test_app_config, create_test_app_state_for_config},
 };
@@ -342,6 +342,22 @@ fn member_stream_channel_keeps_preset_member_title_for_connect_failed_row() {
     let channel = member_stream_channel(&base, &group, &group.members[1]);
     assert_eq!(channel.title.as_ref(), "Selected Member");
     assert_eq!(channel.virtual_id, 301);
+}
+
+#[test]
+fn member_open_channel_uses_member_title_and_keeps_group_channel() {
+    let group = titled_group();
+    let base = shared::model::StreamChannel {
+        target_id: 3,
+        virtual_id: 7,
+        title: "Group Channel".into(),
+        ..shared::model::StreamChannel::default()
+    };
+    let channel = member_stream_channel(&base, &group, &group.members[1]);
+    let open_channel = member_open_channel(&channel, &group.members[1]);
+    assert_eq!(open_channel.title.as_ref(), "Selected Member");
+    assert_eq!((open_channel.virtual_id, open_channel.group_virtual_id), (301, Some(7)));
+    assert_eq!(channel.title.as_ref(), "Group Channel");
 }
 
 #[tokio::test]

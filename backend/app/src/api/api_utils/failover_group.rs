@@ -623,6 +623,14 @@ pub(crate) fn member_stream_channel(
     channel
 }
 
+/// Channel for the provider open of `member`: the member title goes to the provider-open
+/// failure history row, while the returned group channel keeps the group title.
+pub(crate) fn member_open_channel(channel: &StreamChannel, member: &GroupMember) -> StreamChannel {
+    let mut open_channel = channel.clone();
+    open_channel.title = Arc::clone(&member.title);
+    open_channel
+}
+
 pub(crate) const PROBE_MIN_BYTES: usize = 3 * tuliprox_mpegts::packet::TS_PACKET_SIZE;
 const PROBE_MAX_EMPTY_CHUNKS: u32 = 32;
 /// Upper bound for the provider response of one member; the start budget can only shorten it.
@@ -926,6 +934,7 @@ pub(crate) async fn open_group_member(
         return Err(fail(FailureClass::Stream, half_open));
     };
     let channel = member_stream_channel(req.base_channel, req.group, &member);
+    let open_channel = member_open_channel(&channel, &member);
     // Group selection acquired a slot of one account of the member's input lineup.
     let allocated = handle
         .handle()
@@ -946,7 +955,7 @@ pub(crate) async fn open_group_member(
         req,
         &input,
         &member,
-        &channel,
+        &open_channel,
         url.as_ref(),
         &allocated,
         Some(handle),
@@ -973,7 +982,8 @@ pub(crate) async fn open_group_member(
             )
             .await;
             if let Some((_, fresh)) = fresh.filter(|(_, fresh)| fresh.as_str() != url.as_ref()) {
-                match open_member_details(req, &input, &member, &channel, &fresh, &allocated, None, open_deadline).await
+                match open_member_details(req, &input, &member, &open_channel, &fresh, &allocated, None, open_deadline)
+                    .await
                 {
                     Ok(retried) => {
                         details = retried;

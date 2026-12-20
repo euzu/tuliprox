@@ -218,8 +218,14 @@ fn matches_dynamic_stored(member: &GroupMember, selector: &MemberSelectorDto) ->
 /// Effective position of each stored member under the config `selectors` of its group.
 /// Static refs resolve in list order. A dynamic selector with only input, title or EPG criteria
 /// matches stored members in stored order. Unplaced members keep stored order at the end.
+/// A selector that is neither a static ref nor resolvable from stored members voids the whole
+/// config order, so the stored order stands.
 pub fn effective_order_positions(members: &[GroupMember], selectors: &[MemberSelectorDto]) -> Vec<usize> {
     const UNPLACED: usize = usize::MAX;
+    if selectors.iter().any(|selector| selector.as_static_ref().is_none() && !dynamic_resolvable_from_stored(selector))
+    {
+        return Vec::new();
+    }
     let mut positions = vec![UNPLACED; members.len()];
     let mut next = 0usize;
     for selector in selectors {
@@ -586,6 +592,14 @@ mod tests {
         let dynamic = MemberSelectorDto { title: Some("Alpha".to_string()), ..MemberSelectorDto::default() };
         let selectors = [dynamic, static_selector(&members[1])];
         assert_eq!(effective_order_positions(&members, &selectors), vec![0, 2, 1]);
+    }
+
+    #[test]
+    fn effective_positions_empty_when_a_selector_is_not_resolvable_from_stored() {
+        let (members, _health) = fixture(&[("korath", 1, None, ""), ("solis", 2, None, "")]);
+        let dynamic = MemberSelectorDto { name_regex: Some(".*UHD.*".to_string()), ..MemberSelectorDto::default() };
+        let selectors = [dynamic, static_selector(&members[1])];
+        assert_eq!(effective_order_positions(&members, &selectors), Vec::<usize>::new());
     }
 
     #[test]
