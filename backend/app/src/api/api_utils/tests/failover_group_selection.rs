@@ -267,6 +267,61 @@ fn member_stream_channel_carries_member_identity() {
     assert_eq!((channel.target_id, channel.virtual_id, channel.group_virtual_id), (3, 300, Some(7)));
     assert_eq!((channel.input_name.as_ref(), channel.provider_id), ("korath", 42));
     assert_eq!(channel.url.as_ref(), env_group.members[0].url.as_ref());
+    assert_eq!(channel.title.as_ref(), "korath stream");
+}
+
+fn titled_group() -> FailoverGroupRecord {
+    let mut first = group_member("korath", "42", 42, 300);
+    first.title = "Representative".into();
+    let mut second = group_member("solis", "7", 43, 301);
+    second.title = "Selected Member".into();
+    FailoverGroupRecord {
+        group_vid: VirtualId::new(7),
+        key: "zdf".into(),
+        origin: FailoverGroupOrigin::Auto,
+        policy: FailoverGroupPolicy::Priority,
+        orphaned: Vec::new(),
+        members: vec![first, second],
+    }
+}
+
+#[test]
+fn member_stream_channel_keeps_group_title_and_carries_member_identity() {
+    let group = titled_group();
+    let base = shared::model::StreamChannel {
+        target_id: 3,
+        virtual_id: 7,
+        title: "Group Channel".into(),
+        ..shared::model::StreamChannel::default()
+    };
+    let channel = member_stream_channel(&base, &group, &group.members[1]);
+    assert_eq!(channel.title.as_ref(), "Group Channel");
+    assert_eq!((channel.virtual_id, channel.group_virtual_id), (301, Some(7)));
+    assert_eq!(channel.input_name.as_ref(), "solis");
+    assert_eq!(channel.url.as_ref(), group.members[1].url.as_ref());
+}
+
+#[test]
+fn member_stream_channel_empty_base_falls_back_to_representative() {
+    let group = titled_group();
+    let base = shared::model::StreamChannel { target_id: 3, virtual_id: 7, ..shared::model::StreamChannel::default() };
+    let channel = member_stream_channel(&base, &group, &group.members[1]);
+    assert_eq!(channel.title.as_ref(), "Representative");
+    assert_eq!(channel.virtual_id, 301);
+}
+
+#[test]
+fn member_stream_channel_keeps_preset_member_title_for_connect_failed_row() {
+    let group = titled_group();
+    let base = shared::model::StreamChannel {
+        target_id: 3,
+        virtual_id: 7,
+        title: "Selected Member".into(),
+        ..shared::model::StreamChannel::default()
+    };
+    let channel = member_stream_channel(&base, &group, &group.members[1]);
+    assert_eq!(channel.title.as_ref(), "Selected Member");
+    assert_eq!(channel.virtual_id, 301);
 }
 
 #[tokio::test]

@@ -139,7 +139,10 @@ pub(crate) fn build_user_failover_members_dto(
 ) -> shared::model::UserFailoverMembersDto {
     let members = map_failover_members(group, current_member_vid)
         .map(|(idx, m, is_current)| {
-            let health = member_health.health(target_name, m, now);
+            let mut health = member_health.health(target_name, m, now);
+            if health.probe.is_none() {
+                health.probe = tuliprox_session::stored_probe_part(m);
+            }
             shared::model::UserFailoverMemberDto {
                 member_vid: m.member_vid.get(),
                 index: idx,
@@ -714,5 +717,49 @@ mod tests {
         assert_eq!(dto.resolution, None);
         assert_eq!(dto.video_codec, None);
         assert_eq!(dto.bitrate_kbps, Some(2000));
+    }
+
+    #[test]
+    fn user_member_health_falls_back_to_stored_probe() {
+        use shared::model::{
+            FailoverGroupOrigin, FailoverGroupPolicy, LiveStreamProperties, PlaylistItemType, StreamProperties,
+            VideoCodec, VideoResolution, VirtualId, XtreamCluster,
+        };
+        use tuliprox_repository::GroupMember;
+        use tuliprox_session::{CircuitPolicy, MemberHealthIndex};
+
+        let member = GroupMember {
+            member_vid: VirtualId::new(101),
+            input_name: "solis".into(),
+            provider_id: 1,
+            input_stream_id: "1".into(),
+            url: "http://solis.invalid/1.ts".into(),
+            item_type: PlaylistItemType::Live,
+            cluster: XtreamCluster::Live,
+            title: "ZDF HD".into(),
+            archive: None,
+            epg_channel_id: None,
+            additional_properties: Some(StreamProperties::Live(Box::new(LiveStreamProperties {
+                video: Some(r#"{"codec_name":"h264","width":1920,"height":1080}"#.into()),
+                bitrate: 4_500_000,
+                ..LiveStreamProperties::default()
+            }))),
+            input_url: Arc::from(""),
+            upstream_user_agent: None,
+        };
+        let group = FailoverGroupRecord {
+            group_vid: VirtualId::new(10),
+            key: "zdf".into(),
+            origin: FailoverGroupOrigin::Auto,
+            policy: FailoverGroupPolicy::Priority,
+            orphaned: Vec::new(),
+            members: vec![member],
+        };
+        let index = MemberHealthIndex::new(CircuitPolicy::default());
+        let dto = build_user_failover_members_dto(&group, Some(101), "zdf", "Main", &index, std::time::Instant::now());
+        let health = dto.members[0].health.clone().expect("member health");
+        assert_eq!(health.resolution, Some(VideoResolution::P1080));
+        assert_eq!(health.video_codec, Some(VideoCodec::H264));
+        assert_eq!(health.bitrate_kbps, Some(4_500));
     }
 }

@@ -14,7 +14,7 @@ use shared::model::{
     FailoverCandidateFilter, FailoverGroupDto, FailoverGroupHealthDto, FailoverGroupListDto, FailoverGroupMemberDto,
     FailoverGroupOrigin, FailoverGroupTargetStatusDto, FailoverGroupTargetsDto, FailoverGroupsConfig,
     FailoverTargetState, GroupCapacityDto, MemberHealthDto, OverrideValidationError, TargetFailoverOverridesDto,
-    TargetOverridesResponseDto, VirtualId,
+    TargetOverridesResponseDto, VideoCodec, VideoResolution, VirtualId,
 };
 use std::{
     collections::{HashMap, HashSet},
@@ -27,7 +27,7 @@ use tuliprox_processing::processor::failover_group::{
     ResolvedCandidate,
 };
 use tuliprox_repository::{run_blocking, CatalogRecord, FailoverGroupRecord, FailoverGroupTargetData};
-use tuliprox_session::failover_group::{rank_members, CircuitView, SelectionMode};
+use tuliprox_session::failover_group::{rank_members, stored_probe_part, CircuitView, SelectionMode};
 
 const DEFAULT_PAGE_LIMIT: usize = 100;
 const MAX_PAGE_LIMIT: usize = 500;
@@ -595,6 +595,7 @@ async fn health_response(state: &AppState, query: &HealthQuery) -> ApiResult<Fai
             continue;
         };
         let member_health = health.health(&target_name, member, now);
+        let probe = member_health.probe.clone().or_else(|| stored_probe_part(member));
         let (circuit, circuit_remaining_secs) = circuit_label(member_health.circuit);
         let (input_circuit, _) = circuit_label(health.input_circuit_view(&member.input_name, now));
 
@@ -617,9 +618,11 @@ async fn health_response(state: &AppState, query: &HealthQuery) -> ApiResult<Fai
             qos_7d: member_health.qos.map(|qos| qos.score_7d),
             confidence: member_health.qos.map(|qos| qos.confidence),
             failure_streak: member_health.qos.map_or(0, |qos| qos.failure_streak),
-            resolution: member_health.probe.as_ref().map(|probe| probe.resolution.clone()),
-            codec: member_health.probe.as_ref().map(|probe| probe.codec.clone()),
-            bitrate_kbps: member_health.probe.as_ref().map(|probe| probe.bitrate_kbps),
+            resolution: probe
+                .as_ref()
+                .and_then(|probe| (probe.resolution != VideoResolution::Unknown).then(|| probe.resolution.clone())),
+            codec: probe.as_ref().and_then(|probe| (probe.codec != VideoCodec::Other).then(|| probe.codec.clone())),
+            bitrate_kbps: probe.as_ref().and_then(|probe| (probe.bitrate_kbps != 0).then_some(probe.bitrate_kbps)),
             circuit: circuit.to_string(),
             circuit_remaining_secs,
             input_circuit: input_circuit.to_string(),

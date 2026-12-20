@@ -8,6 +8,10 @@
 - TS TV viewers start further behind the live edge, so playback no longer stalls between encoder chunks.
 - The per-user connection limit now counts TV viewers correctly, and eviction can replace a TV viewer
   to free a slot.
+- Failover group members now show resolution, codec, and bitrate from stored probe data when no
+  runtime probe is available.
+- Dashboard active failover streams now show the group channel title; the active source still names
+  the playing member.
 
 - An interrupted first music override save no longer leaves a populated marker without a store file.
 - An unreadable music stamp reset file no longer keeps live override stamps from clearing.

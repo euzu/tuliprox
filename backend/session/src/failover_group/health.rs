@@ -4,7 +4,7 @@ use super::circuit::{
 };
 use arc_swap::{ArcSwap, ArcSwapOption};
 use dashmap::DashMap;
-use shared::model::{AudioChannels, AudioCodec, MediaQuality, VideoCodec, VideoResolution};
+use shared::model::{AudioChannels, AudioCodec, MediaQuality, StreamProperties, VideoCodec, VideoResolution};
 use std::{
     collections::{HashMap, HashSet},
     sync::Arc,
@@ -46,6 +46,26 @@ pub struct ProbePart {
     pub audio_codec: AudioCodec,
     pub audio_channels: AudioChannels,
     pub audio_language: Option<Arc<str>>,
+}
+
+/// Probe data stored on the member at assembly time; `None` when it carries no usable probe.
+pub fn stored_probe_part(member: &GroupMember) -> Option<ProbePart> {
+    let Some(StreamProperties::Live(live)) = &member.additional_properties else {
+        return None;
+    };
+    let quality = MediaQuality::from_ffprobe_info(live.audio.as_deref(), live.video.as_deref())?;
+    let probe = ProbePart {
+        resolution: quality.resolution,
+        codec: quality.video_codec,
+        bitrate_kbps: live.bitrate / 1000,
+        audio_codec: quality.audio_codec,
+        audio_channels: quality.audio_channels,
+        audio_language: None,
+    };
+    if probe.resolution == VideoResolution::Unknown && probe.codec == VideoCodec::Other && probe.bitrate_kbps == 0 {
+        return None;
+    }
+    Some(probe)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -144,6 +164,17 @@ impl MemberHealthIndex {
 
     fn tracks_probe(&self, key: &MemberKey) -> bool {
         self.member_keys.load().as_ref().is_none_or(|keys| keys.contains(key))
+    }
+
+    /// Seeds an absent runtime probe entry from the stored member data; a runtime entry stays unchanged.
+    pub fn seed_stored_probe(&self, member: &GroupMember) {
+        let key = member_key(member);
+        if !self.tracks_probe(&key) {
+            return;
+        }
+        if let Some(probe) = stored_probe_part(member) {
+            self.probe.entry(key).or_insert(probe);
+        }
     }
 
     pub fn patch_probe(&self, key: &MemberKey, video_json: Option<&str>, bitrate_kbps: u32) {
@@ -469,7 +500,7 @@ impl MemberHealthIndex {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use shared::model::{PlaylistItemType, VirtualId, XtreamCluster};
+    use shared::model::{LiveStreamProperties, PlaylistItemType, StreamProperties, VirtualId, XtreamCluster};
 
     fn qos(score_24h: u8, score_7d: u8, confidence: u8) -> QosPart {
         QosPart { score_24h, score_7d, confidence, failure_streak: 0 }
@@ -491,6 +522,64 @@ mod tests {
             input_url: Arc::from(""),
             upstream_user_agent: None,
         }
+    }
+
+    fn stored_member(
+        input: &str,
+        stream_id: &str,
+        provider_id: u32,
+        member_vid: u32,
+        video: &str,
+        bitrate: u32,
+    ) -> GroupMember {
+        let mut member = test_member(input, stream_id, provider_id, member_vid);
+        member.additional_properties = Some(StreamProperties::Live(Box::new(LiveStreamProperties {
+            video: Some(video.into()),
+            bitrate,
+            ..LiveStreamProperties::default()
+        })));
+        member
+    }
+
+    #[test]
+    fn stored_probe_part_parses_video_and_bitrate_bps() {
+        let member =
+            stored_member("solis", "1", 1, 101, r#"{"codec_name":"h264","width":1920,"height":1080}"#, 4_500_000);
+        let probe = stored_probe_part(&member).expect("stored probe");
+        assert_eq!(probe.resolution, VideoResolution::P1080);
+        assert_eq!(probe.codec, VideoCodec::H264);
+        assert_eq!(probe.bitrate_kbps, 4_500);
+    }
+
+    #[test]
+    fn stored_probe_part_is_none_without_usable_stored_data() {
+        assert_eq!(stored_probe_part(&test_member("solis", "1", 1, 101)), None);
+        let unknown = stored_member("solis", "1", 1, 101, r#"{"codec_name":"xyz"}"#, 0);
+        assert_eq!(stored_probe_part(&unknown), None);
+    }
+
+    #[test]
+    fn seed_stored_probe_fills_absent_entry_and_keeps_runtime_entry() {
+        let index = MemberHealthIndex::new(CircuitPolicy::default());
+        let target: Arc<str> = "Main".into();
+        let seeded =
+            stored_member("solis", "1", 1, 101, r#"{"codec_name":"h264","width":1920,"height":1080}"#, 4_500_000);
+        index.seed_stored_probe(&seeded);
+        let probe = index.health(&target, &seeded, Instant::now()).probe.expect("seeded probe");
+        assert_eq!(
+            (probe.resolution, probe.codec, probe.bitrate_kbps),
+            (VideoResolution::P1080, VideoCodec::H264, 4_500)
+        );
+
+        let runtime =
+            stored_member("solis", "2", 1, 102, r#"{"codec_name":"h264","width":1920,"height":1080}"#, 4_500_000);
+        index.patch_probe(&member_key(&runtime), Some(r#"{"codec_name":"hevc","width":1280,"height":720}"#), 3_000);
+        index.seed_stored_probe(&runtime);
+        let probe = index.health(&target, &runtime, Instant::now()).probe.expect("runtime probe");
+        assert_eq!(
+            (probe.resolution, probe.codec, probe.bitrate_kbps),
+            (VideoResolution::P720, VideoCodec::H265, 3_000)
+        );
     }
 
     #[test]

@@ -557,6 +557,8 @@ pub(crate) fn group_representative<'a>(
 }
 
 /// The client channel of a group playback carrying the identity of `member`.
+/// A non-empty base title stays the group channel title; an empty one falls back to the
+/// first stored member, not to `member`.
 pub(crate) fn member_stream_channel(
     base: &StreamChannel,
     group: &FailoverGroupRecord,
@@ -568,7 +570,10 @@ pub(crate) fn member_stream_channel(
     channel.input_name = Arc::clone(&member.input_name);
     channel.item_type = member.item_type;
     channel.cluster = member.cluster;
-    channel.title = Arc::clone(&member.title);
+    if channel.title.is_empty() {
+        channel.title =
+            group.members.first().map_or_else(|| Arc::clone(&member.title), |first| Arc::clone(&first.title));
+    }
     channel.url = Arc::clone(&member.url);
     channel.provider_id = member.provider_id;
     channel

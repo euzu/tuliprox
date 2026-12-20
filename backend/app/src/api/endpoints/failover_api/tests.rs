@@ -13,9 +13,9 @@ use serde::de::DeserializeOwned;
 use shared::model::{
     permission::Permission, CandidatePageDto, ChannelMemberRefDto, ConfigInputDto, ConfigSourceDto, ConfigTargetDto,
     ConfigTargetOptions, FailoverGroupHealthDto, FailoverGroupListDto, FailoverGroupOrigin, FailoverGroupPolicy,
-    FailoverGroupTargetsDto, FailoverGroupsTargetConfig, FailoverTargetState, ManualFailoverGroupDto,
-    OverrideValidationError, SourcesConfigDto, TargetFailoverOverridesDto, TargetOverridesResponseDto, UserId,
-    VirtualId, WebAuthConfigDto, WebUiConfigDto,
+    FailoverGroupTargetsDto, FailoverGroupsTargetConfig, FailoverTargetState, LiveStreamProperties,
+    ManualFailoverGroupDto, OverrideValidationError, SourcesConfigDto, StreamProperties, TargetFailoverOverridesDto,
+    TargetOverridesResponseDto, UserId, VideoCodec, VideoResolution, VirtualId, WebAuthConfigDto, WebUiConfigDto,
 };
 use std::{
     path::{Path, PathBuf},
@@ -587,6 +587,35 @@ async fn health_counts_shared_accounts_once() {
     assert_eq!(report.members.len(), 2);
     assert_eq!((report.capacity.accounts, report.capacity.max_connections), (1, 2));
     assert!(report.members.iter().all(|member| member.slots_max == 2));
+}
+
+#[tokio::test]
+async fn health_falls_back_to_stored_probe_without_runtime_probe() {
+    let env = env();
+    let mut stored = group_member("p1", "1", "ZDF HD", 101, 4001);
+    stored.additional_properties = Some(StreamProperties::Live(Box::new(LiveStreamProperties {
+        video: Some(r#"{"codec_name":"h264","width":1920,"height":1080}"#.into()),
+        bitrate: 4_500_000,
+        ..LiveStreamProperties::default()
+    })));
+    let plain = group_member("p2", "1", "ZDF", 201, 4002);
+    publish(&env, &[group_record(4000, "zdf", vec![stored, plain])], &FailoverGroupMeta::default());
+    env.state.member_health.replace_qos([(
+        QosKey::Provider { input: "p1".into(), provider_id: 101 },
+        QosPart { score_24h: 90, score_7d: 80, confidence: 100, failure_streak: 0 },
+    )]);
+
+    let report: FailoverGroupHealthDto = get_json(&router(&env), "/failover/health?target=Main&group=4000").await;
+
+    let with_stored = report.members.iter().find(|m| m.member_vid == VirtualId::new(4001)).expect("stored member");
+    assert_eq!(with_stored.resolution, Some(VideoResolution::P1080));
+    assert_eq!(with_stored.codec, Some(VideoCodec::H264));
+    assert_eq!(with_stored.bitrate_kbps, Some(4_500));
+    assert_eq!((with_stored.qos_24h, with_stored.qos_7d, with_stored.confidence), (Some(90), Some(80), Some(100)));
+    let without = report.members.iter().find(|m| m.member_vid == VirtualId::new(4002)).expect("plain member");
+    assert_eq!(without.resolution, None);
+    assert_eq!(without.codec, None);
+    assert_eq!(without.bitrate_kbps, None);
 }
 
 #[tokio::test]

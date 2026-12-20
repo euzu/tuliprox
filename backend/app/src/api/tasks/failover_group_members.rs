@@ -6,7 +6,8 @@ use tokio::sync::broadcast::error::RecvError;
 use tokio_util::sync::CancellationToken;
 use tuliprox_repository::target_stream_item::failover_groups_enabled;
 
-/// Restricts the member health probe store to the members of all failover groups.
+/// Restricts the member health probe store to the members of all failover groups and seeds absent
+/// probe entries from the stored member data; a runtime probe entry stays unchanged.
 /// Returns the number of member keys.
 pub(in crate::api) async fn refresh_member_keys(app_state: &AppState) -> usize {
     let targets: Vec<_> = app_state
@@ -20,13 +21,18 @@ pub(in crate::api) async fn refresh_member_keys(app_state: &AppState) -> usize {
         .map(Arc::clone)
         .collect();
     let mut keys = HashSet::new();
+    let mut members = Vec::new();
     for target in targets {
         let data =
             app_state.playlists.failover_groups.get_or_load(&app_state.app_config, &app_state.playlists, &target).await;
         keys.extend(data.member_keys());
+        members.extend(data.groups.values().flat_map(|group| group.members.iter().cloned()));
     }
     let count = keys.len();
     app_state.member_health.set_member_keys(keys);
+    for member in &members {
+        app_state.member_health.seed_stored_probe(member);
+    }
     count
 }
 
