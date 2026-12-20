@@ -8,7 +8,7 @@ use shared::model::{AudioChannels, AudioCodec, MediaQuality, StreamProperties, V
 use std::{
     collections::{HashMap, HashSet},
     sync::Arc,
-    time::{Duration, Instant},
+    time::Instant,
 };
 use tuliprox_repository::GroupMember;
 
@@ -368,6 +368,30 @@ impl MemberHealthIndex {
         }
     }
 
+    /// Closes the member circuit after an admin re-enable; a paused input circuit closes with it.
+    /// The `QoS` failure streak stays unchanged. A half-open guard dropped afterwards does not reopen
+    /// the circuit, because its drop only reopens a trial that is still in flight.
+    pub fn reset_circuit(&self, key: &MemberKey) {
+        let mut was_open = false;
+        if let Some(mut entry) = self.shared.circuits.get_mut(key) {
+            was_open = entry.state != CircuitState::Closed;
+            entry.failures = 0;
+            entry.open_level = 0;
+            entry.state = CircuitState::Closed;
+        }
+        if let Some(mut input_entry) = self.shared.input_circuits.get_mut(&key.0) {
+            if input_entry.circuit.state != CircuitState::Closed {
+                input_entry.circuit.failures = 0;
+                input_entry.circuit.open_level = 0;
+                input_entry.circuit.state = CircuitState::Closed;
+                input_entry.recent.clear();
+            }
+        }
+        if was_open {
+            self.emit_circuit_changed(Arc::clone(&key.0), Arc::clone(&key.1), CircuitState::Closed);
+        }
+    }
+
     pub fn record_failure_with(&self, guard: HalfOpenGuard, now: Instant) {
         self.record_classified_failure_with(guard, FailureClass::Stream, now);
     }
@@ -427,7 +451,8 @@ impl MemberHealthIndex {
                     if now < until {
                         return CircuitView::Open { remaining: until.saturating_duration_since(now) };
                     }
-                    return CircuitView::Open { remaining: Duration::ZERO };
+                    // The cooldown expired; the next attempt is the trial.
+                    return CircuitView::HalfOpenInFlight;
                 }
                 CircuitState::HalfOpenInFlight => {
                     return CircuitView::HalfOpenInFlight;
@@ -451,7 +476,8 @@ impl MemberHealthIndex {
                 if now < until {
                     CircuitView::Open { remaining: until.saturating_duration_since(now) }
                 } else {
-                    CircuitView::Open { remaining: Duration::ZERO }
+                    // The cooldown expired; the next attempt is the trial.
+                    CircuitView::HalfOpenInFlight
                 }
             }
             CircuitState::HalfOpenInFlight => CircuitView::HalfOpenInFlight,
@@ -485,7 +511,8 @@ impl MemberHealthIndex {
                 if now < until {
                     CircuitView::Open { remaining: until.saturating_duration_since(now) }
                 } else {
-                    CircuitView::Open { remaining: Duration::ZERO }
+                    // The cooldown expired; the next attempt is the trial.
+                    CircuitView::HalfOpenInFlight
                 }
             }
             CircuitState::HalfOpenInFlight => CircuitView::HalfOpenInFlight,
@@ -501,6 +528,16 @@ impl MemberHealthIndex {
 mod tests {
     use super::*;
     use shared::model::{LiveStreamProperties, PlaylistItemType, StreamProperties, VirtualId, XtreamCluster};
+    use std::{sync::Mutex, time::Duration};
+
+    #[derive(Default)]
+    struct RecordingSink {
+        events: Mutex<Vec<shared::model::EventMessage>>,
+    }
+
+    impl shared::model::EventSink for RecordingSink {
+        fn emit(&self, event: shared::model::EventMessage) { self.events.lock().expect("sink lock").push(event); }
+    }
 
     fn qos(score_24h: u8, score_7d: u8, confidence: u8) -> QosPart {
         QosPart { score_24h, score_7d, confidence, failure_streak: 0 }
@@ -657,5 +694,101 @@ mod tests {
         let now = Instant::now();
         assert!(index.health(&target, &kept, now).probe.is_some());
         assert!(index.health(&target, &dropped, now).probe.is_none());
+    }
+
+    #[test]
+    fn reset_circuit_closes_open_member_emits_closed_and_keeps_qos() {
+        let index = MemberHealthIndex::new(CircuitPolicy::new(1, Duration::from_secs(60), Duration::from_secs(60)));
+        let sink = Arc::new(RecordingSink::default());
+        index.set_event_sink(Arc::clone(&sink) as Arc<dyn shared::model::EventSink>);
+        let target: Arc<str> = "Main".into();
+        let member = test_member("solis", "1", 1, 101);
+        let qos = QosPart { score_24h: 50, score_7d: 60, confidence: 70, failure_streak: 5 };
+        index.replace_qos([(QosKey::Provider { input: "solis".into(), provider_id: 1 }, qos)]);
+        let key = member_key(&member);
+        let t0 = Instant::now();
+        index.record_failure(&key, t0);
+        assert_eq!(index.circuit_view(&key, t0), CircuitView::Open { remaining: Duration::from_secs(60) });
+
+        index.reset_circuit(&key);
+
+        assert_eq!(index.circuit_view(&key, t0), CircuitView::Closed);
+        assert!(matches!(index.admit(&key, t0), CircuitAdmission::Closed));
+        assert_eq!(index.health(&target, &member, t0).qos, Some(qos));
+        let events = sink.events.lock().expect("sink lock");
+        assert_eq!(events.len(), 2);
+        match &events[1] {
+            shared::model::EventMessage::FailoverGroupCircuitChanged { input_name, input_stream_id, state } => {
+                assert_eq!(input_name.as_ref(), "solis");
+                assert_eq!(input_stream_id.as_ref(), "1");
+                assert_eq!(*state, CircuitState::Closed);
+            }
+            _ => panic!("expected circuit changed event"),
+        }
+    }
+
+    #[test]
+    fn reset_circuit_closes_input_circuit_that_pauses_member() {
+        let index = MemberHealthIndex::new(
+            CircuitPolicy::new(5, Duration::from_secs(60), Duration::from_secs(60))
+                .with_input(2, Duration::from_secs(120)),
+        );
+        let t0 = Instant::now();
+        let first = (Arc::from("solis"), Arc::from("1"));
+        let second = (Arc::from("solis"), Arc::from("2"));
+        index.record_classified_failure(&first, FailureClass::Transport, t0);
+        index.record_classified_failure(&second, FailureClass::Transport, t0);
+        assert_eq!(index.circuit_view(&first, t0), CircuitView::Open { remaining: Duration::from_secs(60) });
+
+        index.reset_circuit(&first);
+
+        assert_eq!(index.input_circuit_view("solis", t0), CircuitView::Closed);
+        assert_eq!(index.circuit_view(&first, t0), CircuitView::Closed);
+        assert!(matches!(index.admit(&second, t0), CircuitAdmission::Closed));
+    }
+
+    #[test]
+    fn reset_circuit_during_half_open_trial_stays_closed_when_guard_drops() {
+        let index = MemberHealthIndex::new(CircuitPolicy::new(1, Duration::from_secs(1), Duration::from_secs(8)));
+        let key = (Arc::from("solis"), Arc::from("1"));
+        let t0 = Instant::now();
+        index.record_failure(&key, t0);
+        let CircuitAdmission::HalfOpen(guard) = index.admit(&key, t0 + Duration::from_secs(2)) else {
+            panic!("expected half-open")
+        };
+        index.reset_circuit(&key);
+        drop(guard);
+        assert_eq!(index.circuit_view(&key, t0 + Duration::from_secs(2)), CircuitView::Closed);
+        assert!(matches!(index.admit(&key, t0 + Duration::from_secs(2)), CircuitAdmission::Closed));
+    }
+
+    #[test]
+    fn expired_open_member_circuit_reports_ready_for_trial() {
+        let index = MemberHealthIndex::new(CircuitPolicy::new(1, Duration::from_secs(60), Duration::from_secs(60)));
+        let key = (Arc::from("solis"), Arc::from("1"));
+        let t0 = Instant::now();
+        index.record_failure(&key, t0);
+        assert_eq!(
+            index.circuit_view(&key, t0 + Duration::from_secs(59)),
+            CircuitView::Open { remaining: Duration::from_secs(1) }
+        );
+        assert_eq!(index.circuit_view(&key, t0 + Duration::from_secs(60)), CircuitView::HalfOpenInFlight);
+        assert_eq!(index.circuit_view(&key, t0 + Duration::from_secs(61)), CircuitView::HalfOpenInFlight);
+    }
+
+    #[test]
+    fn expired_open_input_circuit_reports_ready_for_trial() {
+        let index = MemberHealthIndex::new(
+            CircuitPolicy::new(5, Duration::from_secs(60), Duration::from_secs(60))
+                .with_input(2, Duration::from_secs(120)),
+        );
+        let t0 = Instant::now();
+        let first = (Arc::from("solis"), Arc::from("1"));
+        index.record_classified_failure(&first, FailureClass::Transport, t0);
+        index.record_classified_failure(&(Arc::from("solis"), Arc::from("2")), FailureClass::Transport, t0);
+        assert_eq!(index.input_circuit_view("solis", t0), CircuitView::Open { remaining: Duration::from_secs(60) });
+        let later = t0 + Duration::from_secs(61);
+        assert_eq!(index.circuit_view(&first, later), CircuitView::HalfOpenInFlight);
+        assert_eq!(index.input_circuit_view("solis", later), CircuitView::HalfOpenInFlight);
     }
 }

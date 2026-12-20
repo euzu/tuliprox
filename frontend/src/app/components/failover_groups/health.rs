@@ -1,5 +1,7 @@
 //! Display helpers for the health columns of the member table.
 
+use shared::model::MemberHealthDto;
+
 const NO_VALUE: &str = "\u{2014}";
 
 /// Bitrate as megabits with one decimal (`6.1M`), kilobits below one megabit.
@@ -46,6 +48,11 @@ pub fn health_class(circuit: &str, input_circuit: &str, failure_streak: u32) -> 
     }
 }
 
+/// Whether the row actions offer re-enabling: the member or its input is paused.
+pub fn can_re_enable_member(health: Option<&MemberHealthDto>) -> bool {
+    health.is_some_and(|health| health.circuit == "open" || health.input_circuit == "open")
+}
+
 pub fn circuit_label_key(circuit: &str) -> &'static str {
     match circuit {
         "counting" => "LABEL.FAILOVER_GROUPS_HEALTH_COUNTING",
@@ -89,6 +96,40 @@ mod tests {
         assert_eq!(health_class("open", "closed", 0), "open");
         assert_eq!(health_class("closed", "half_open", 0), "open");
         assert_eq!(health_class("counting", "open", 3), "open");
+    }
+
+    fn health(circuit: &str, input_circuit: &str) -> MemberHealthDto {
+        use shared::model::{ChannelMemberRefDto, ScoreBreakdown, VirtualId};
+        MemberHealthDto {
+            member_vid: VirtualId::new(1),
+            member_ref: ChannelMemberRefDto { input: "p1".to_string(), stream_id: "1".to_string() },
+            title: "ZDF".to_string(),
+            rank: 1,
+            qos_24h: None,
+            qos_7d: None,
+            confidence: None,
+            failure_streak: 0,
+            resolution: None,
+            codec: None,
+            bitrate_kbps: None,
+            circuit: circuit.to_string(),
+            circuit_remaining_secs: None,
+            input_circuit: input_circuit.to_string(),
+            slots_used: 0,
+            slots_max: 0,
+            score: ScoreBreakdown::default(),
+        }
+    }
+
+    #[test]
+    fn re_enable_is_offered_only_for_paused_members() {
+        assert!(can_re_enable_member(Some(&health("open", "closed"))));
+        assert!(can_re_enable_member(Some(&health("closed", "open"))));
+        assert!(!can_re_enable_member(Some(&health("closed", "closed"))));
+        assert!(!can_re_enable_member(Some(&health("counting", "closed"))));
+        assert!(!can_re_enable_member(Some(&health("half_open", "closed"))));
+        assert!(!can_re_enable_member(Some(&health("closed", "half_open"))));
+        assert!(!can_re_enable_member(None));
     }
 
     #[test]

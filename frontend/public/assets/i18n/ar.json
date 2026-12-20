@@ -2674,6 +2674,7 @@
     "FAILOVER_GROUPS_REMOVE_MEMBER": "إزالة من المجموعة",
     "FAILOVER_GROUPS_REMOVE_OVERRIDE": "إزالة التصحيح",
     "FAILOVER_GROUPS_REMOVE_REFERENCE": "إزالة المرجع",
+    "FAILOVER_GROUPS_RE_ENABLE_MEMBER": "إعادة التفعيل",
     "FAILOVER_GROUPS_RESET_AUTO": "إعادة التعيين إلى تلقائي",
     "FAILOVER_GROUPS_SAVE_AND_APPLY": "حفظ وتطبيق",
     "FAILOVER_GROUPS_SELECTED": "تم تحديد {count}",

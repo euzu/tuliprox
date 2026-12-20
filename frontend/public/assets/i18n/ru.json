@@ -2674,6 +2674,7 @@
     "FAILOVER_GROUPS_REMOVE_MEMBER": "Убрать из группы",
     "FAILOVER_GROUPS_REMOVE_OVERRIDE": "Удалить правку",
     "FAILOVER_GROUPS_REMOVE_REFERENCE": "Удалить ссылку",
+    "FAILOVER_GROUPS_RE_ENABLE_MEMBER": "Включить снова",
     "FAILOVER_GROUPS_RESET_AUTO": "Сбросить на автоматическую",
     "FAILOVER_GROUPS_SAVE_AND_APPLY": "Сохранить и применить",
     "FAILOVER_GROUPS_SELECTED": "Выбрано: {count}",

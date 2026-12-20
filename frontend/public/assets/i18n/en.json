@@ -2685,6 +2685,7 @@
     "FAILOVER_GROUPS_REMOVE_MEMBER": "Remove from group",
     "FAILOVER_GROUPS_REMOVE_OVERRIDE": "Remove correction",
     "FAILOVER_GROUPS_REMOVE_REFERENCE": "Remove reference",
+    "FAILOVER_GROUPS_RE_ENABLE_MEMBER": "Re-enable",
     "FAILOVER_GROUPS_RESET_AUTO": "Reset to automatic",
     "FAILOVER_GROUPS_SAVE_AND_APPLY": "Save & apply",
     "FAILOVER_GROUPS_SELECTED": "{count} selected",

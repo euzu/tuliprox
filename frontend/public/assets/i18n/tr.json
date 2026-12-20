@@ -2677,6 +2677,7 @@
     "FAILOVER_GROUPS_REMOVE_MEMBER": "Gruptan kaldır",
     "FAILOVER_GROUPS_REMOVE_OVERRIDE": "Düzeltmeyi kaldır",
     "FAILOVER_GROUPS_REMOVE_REFERENCE": "Referansı kaldır",
+    "FAILOVER_GROUPS_RE_ENABLE_MEMBER": "Yeniden etkinleştir",
     "FAILOVER_GROUPS_RESET_AUTO": "Otamatiğe sıfırla",
     "FAILOVER_GROUPS_SAVE_AND_APPLY": "Kaydet ve uygula",
     "FAILOVER_GROUPS_SELECTED": "{count} seçildi",

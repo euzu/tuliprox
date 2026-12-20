@@ -12,6 +12,7 @@
   runtime probe is available.
 - Dashboard active failover streams now show the group channel title; the active source still names
   the playing member.
+- Paused failover group members can be re-enabled from the member table row actions.
 
 - An interrupted first music override save no longer leaves a populated marker without a store file.
 - An unreadable music stamp reset file no longer keeps live override stamps from clearing.

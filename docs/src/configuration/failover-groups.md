@@ -541,7 +541,8 @@ contacted while you edit.
   be excluded; edit the rules instead. The columns show
   input, title, resolution, codec, bitrate, QoS (24 h / 7 d), the status of the member (including pauses of
   the [circuit breaker](#how-a-source-is-selected)) and the used and maximum connections of its input. They are loaded
-  from in-memory data for the selected group only.
+  from in-memory data for the selected group only. A paused member offers *Re-enable* in the row actions, which
+  closes its circuit right away (and its input circuit when that is what pauses it).
 - **Member rules** (manual groups). The configured members as a list of rules: fixed channels and
   [member selectors](#member-selectors) with their result (*resolved*, *unresolved*, *ambiguous*). Add, edit, remove
   and reorder rules here; the order of the rules is the source order. The **Shared** switch turns on

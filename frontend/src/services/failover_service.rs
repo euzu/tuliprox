@@ -9,10 +9,10 @@ use crate::{
 use serde::de::DeserializeOwned;
 use shared::{
     model::{
-        CandidatePageDto, FailoverCandidateFilter, FailoverGroupConflictDto, FailoverGroupHealthDto,
-        FailoverGroupListDto, FailoverGroupSaveResultDto, FailoverGroupTargetsDto, OperationRunAccepted,
-        OverrideValidationError, ReassignOverridesRequestDto, SaveOverridesRequestDto, TargetFailoverOverridesDto,
-        TargetOverridesResponseDto, VirtualId,
+        CandidatePageDto, ChannelMemberRefDto, FailoverCandidateFilter, FailoverGroupConflictDto,
+        FailoverGroupHealthDto, FailoverGroupListDto, FailoverGroupSaveResultDto, FailoverGroupTargetsDto,
+        OperationRunAccepted, OverrideValidationError, ReassignOverridesRequestDto, ResetMemberCircuitRequestDto,
+        SaveOverridesRequestDto, TargetFailoverOverridesDto, TargetOverridesResponseDto, VirtualId,
     },
     utils::concat_path_leading_slash,
 };
@@ -207,6 +207,26 @@ impl FailoverService {
         )
         .await?
         .unwrap_or_default())
+    }
+
+    /// Re-enables a paused member; the server closes its circuit and a paused input circuit with it.
+    pub async fn reset_member_circuit(
+        target: &str,
+        group: VirtualId,
+        member: &ChannelMemberRefDto,
+    ) -> Result<(), Error> {
+        let request = ResetMemberCircuitRequestDto { target: target.to_string(), group, member: member.clone() };
+        let response = request_post_raw(&Self::url("member-circuit/reset", &[]), &request).await?;
+        match response.status {
+            200 | 204 => Ok(()),
+            401 => Err(Error::Unauthorized),
+            403 => Err(Error::Forbidden(non_empty_or(error_message(&response.body), "Forbidden"))),
+            404 => Err(Error::NotFound),
+            500 => {
+                Err(Error::InternalServerError(non_empty_or(error_message(&response.body), "Internal Server Error")))
+            }
+            _ => Err(Error::RequestError),
+        }
     }
 }
 

@@ -27,9 +27,9 @@ use crate::{
 };
 use gloo_timers::callback::Timeout;
 use shared::model::{
-    permission::Permission, FailoverGroupHealthDto, FailoverGroupListDto, FailoverGroupTargetStatusDto,
-    FailoverGroupTargetsDto, FailoverTargetState, OverrideValidationError, PlaylistUpdateRunStateEvent,
-    PlaylistUpdateState, SearchRequest,
+    permission::Permission, ChannelMemberRefDto, FailoverGroupHealthDto, FailoverGroupListDto,
+    FailoverGroupTargetStatusDto, FailoverGroupTargetsDto, FailoverTargetState, OverrideValidationError,
+    PlaylistUpdateRunStateEvent, PlaylistUpdateState, SearchRequest,
 };
 use std::rc::Rc;
 use wasm_bindgen_futures::spawn_local;
@@ -354,6 +354,20 @@ fn TargetEditor(props: &TargetEditorProps) -> Html {
         });
     }
 
+    let on_re_enable = {
+        let refresh = refresh.dispatcher();
+        let target = target.clone();
+        Callback::from(move |member: ChannelMemberRefDto| {
+            let Some(vid) = group_vid else { return };
+            let refresh = refresh.clone();
+            let target = target.clone();
+            spawn_local(async move {
+                let _ = FailoverService::reset_member_circuit(&target, vid, &member).await;
+                refresh.dispatch(());
+            });
+        })
+    };
+
     let membership = use_memo((editor.settled_seq, editor.preview_seq), {
         let editor = editor.clone();
         move |_| membership_of(editor.preview.as_ref(), &editor.draft)
@@ -656,6 +670,7 @@ fn TargetEditor(props: &TargetEditorProps) -> Html {
                                 read_only={read_only}
                                 busy={stale}
                                 on_op={on_op.clone()}
+                                on_re_enable={on_re_enable.clone()}
                                 on_back={on_back}/>
                         } else if *filter != GroupFilter::Problems {
                             <NoContent text={translate.t("MESSAGES.FAILOVER_GROUPS_SELECT_GROUP")} />

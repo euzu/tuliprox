@@ -388,12 +388,18 @@ async fn write_routes_require_playlist_write() -> Result<(), Box<dyn std::error:
         to: TARGET.to_string(),
         expected_etag: "x".to_string(),
     })?;
+    let reset = serde_json::to_vec(&ResetMemberCircuitRequestDto {
+        target: TARGET.to_string(),
+        group: VirtualId::new(1000),
+        member: member_ref("p1", "1"),
+    })?;
 
     for (method, uri, body) in [
         ("PUT", "/failover/overrides?target=Main", save),
         ("DELETE", "/failover/overrides?target=Main&expected_etag=x", Vec::new()),
         ("POST", "/failover/overrides/reassign", reassign),
         ("POST", "/failover/apply?target=Main", Vec::new()),
+        ("POST", "/failover/member-circuit/reset", reset),
     ] {
         let denied = router.clone().oneshot(json_request(method, uri, &reader, body.clone())?).await?;
         assert_eq!(denied.status(), StatusCode::FORBIDDEN, "{method} {uri}");

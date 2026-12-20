@@ -3,7 +3,7 @@
 use super::{
     candidate_panel::{holders_with_current, Membership},
     draft::{dynamic_rule_selects, DraftOp, GroupRef},
-    health::{bitrate_label, circuit_label_key, health_class, qos_label, slots_label},
+    health::{bitrate_label, can_re_enable_member, circuit_label_key, health_class, qos_label, slots_label},
 };
 use crate::{
     app::components::{
@@ -54,6 +54,8 @@ pub enum MemberAction {
     Exclude,
     /// Drag and drop: move the member to this index.
     MoveTo(usize),
+    /// Re-enable a paused member; not a draft change.
+    ResetCircuit,
 }
 
 /// The draft operation for `action` on the member at `index` of `refs` (the visible members in order).
@@ -84,6 +86,7 @@ pub fn member_action_op(
         MemberAction::Exclude => {
             Some(DraftOp::ExcludeMember { groups: holders_with_current(membership, &member, group), member })
         }
+        MemberAction::ResetCircuit => None,
     }
 }
 
@@ -204,6 +207,7 @@ pub struct MemberTableProps {
     pub busy: bool,
     pub on_op: Callback<DraftOp>,
     pub on_move_to: Callback<ChannelMemberRefDto>,
+    pub on_re_enable: Callback<ChannelMemberRefDto>,
 }
 
 #[component]
@@ -311,6 +315,7 @@ pub fn MemberTable(props: &MemberTableProps) -> Html {
         let dynamic_members = props.dynamic_members.clone();
         let on_op = props.on_op.clone();
         let on_move_to = props.on_move_to.clone();
+        let on_re_enable = props.on_re_enable.clone();
         let busy = props.busy;
         let read_only = props.read_only;
         let reorder_disabled = props.reorder_disabled;
@@ -326,6 +331,7 @@ pub fn MemberTable(props: &MemberTableProps) -> Html {
                 Some(MemberAction::Up | MemberAction::Down | MemberAction::First | MemberAction::MoveTo(_))
                     if reorder_disabled => {}
                 Some(MemberAction::Remove) | None if is_dynamic => {}
+                Some(MemberAction::ResetCircuit) => on_re_enable.emit(member_ref.clone()),
                 Some(action) => {
                     if let Some(op) = member_action_op(&group, &refs, index, action, &membership) {
                         on_op.emit(op);
@@ -485,6 +491,9 @@ pub fn MemberTable(props: &MemberTableProps) -> Html {
                                 }
                                 Some(MemberColumn::Actions) if !read_only => {
                                     let mut opts = Vec::new();
+                                    if can_re_enable_member(health) {
+                                        opts.push(("re_enable", "LABEL.FAILOVER_GROUPS_RE_ENABLE_MEMBER"));
+                                    }
                                     if can_reorder {
                                         opts.push(("up", "LABEL.FAILOVER_GROUPS_MOVE_UP"));
                                         opts.push(("down", "LABEL.FAILOVER_GROUPS_MOVE_DOWN"));
@@ -513,6 +522,7 @@ pub fn MemberTable(props: &MemberTableProps) -> Html {
                                                     Some("first") => Some(MemberAction::First),
                                                     Some("remove") => Some(MemberAction::Remove),
                                                     Some("exclude") => Some(MemberAction::Exclude),
+                                                    Some("re_enable") => Some(MemberAction::ResetCircuit),
                                                     Some("move_to") => None,
                                                     _ => return,
                                                 };

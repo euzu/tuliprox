@@ -627,6 +627,14 @@ pub struct FailoverGroupConflictDto {
     pub current_etag: Option<String>,
 }
 
+/// Body of the route that re-enables a paused failover member.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ResetMemberCircuitRequestDto {
+    pub target: String,
+    pub group: VirtualId,
+    pub member: ChannelMemberRefDto,
+}
+
 /// Body of the route that moves a section to another target.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ReassignOverridesRequestDto {

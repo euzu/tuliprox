@@ -14,8 +14,9 @@ use shared::model::{
     permission::Permission, CandidatePageDto, ChannelMemberRefDto, ConfigInputDto, ConfigSourceDto, ConfigTargetDto,
     ConfigTargetOptions, FailoverGroupHealthDto, FailoverGroupListDto, FailoverGroupOrigin, FailoverGroupPolicy,
     FailoverGroupTargetsDto, FailoverGroupsTargetConfig, FailoverTargetState, LiveStreamProperties,
-    ManualFailoverGroupDto, OverrideValidationError, SourcesConfigDto, StreamProperties, TargetFailoverOverridesDto,
-    TargetOverridesResponseDto, UserId, VideoCodec, VideoResolution, VirtualId, WebAuthConfigDto, WebUiConfigDto,
+    ManualFailoverGroupDto, OverrideValidationError, ResetMemberCircuitRequestDto, SourcesConfigDto, StreamProperties,
+    TargetFailoverOverridesDto, TargetOverridesResponseDto, UserId, VideoCodec, VideoResolution, VirtualId,
+    WebAuthConfigDto, WebUiConfigDto,
 };
 use std::{
     path::{Path, PathBuf},
@@ -623,6 +624,64 @@ async fn health_of_unknown_group_is_not_found() {
     let env = seeded_env();
     let (status, _) = call(&router(&env), "GET", "/failover/health?target=Main&group=4242", None).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+fn reset_body(group: u32, member: ChannelMemberRefDto) -> String {
+    serde_json::to_string(&ResetMemberCircuitRequestDto {
+        target: TARGET.to_string(),
+        group: VirtualId::new(group),
+        member,
+    })
+    .unwrap()
+}
+
+#[tokio::test]
+async fn reset_member_circuit_closes_paused_member() {
+    let env = seeded_env();
+    let health = &env.state.member_health;
+    health.set_policy(CircuitPolicy::new(1, Duration::from_secs(60), Duration::from_secs(60)));
+    health.record_failure(&(Arc::from("p1"), Arc::from("1")), Instant::now());
+    let router = router(&env);
+
+    let (status, bytes) =
+        call(&router, "POST", "/failover/member-circuit/reset", Some(reset_body(1000, member_ref("p1", "1")))).await;
+
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert_eq!(bytes.len(), 0);
+    let report: FailoverGroupHealthDto = get_json(&router, "/failover/health?target=Main&group=1000").await;
+    let member = report.members.iter().find(|m| m.member_vid == VirtualId::new(1001)).expect("member");
+    assert_eq!(member.circuit, "closed");
+    assert_eq!(member.circuit_remaining_secs, None);
+    assert_eq!(member.input_circuit, "closed");
+}
+
+#[tokio::test]
+async fn reset_member_circuit_unknown_member_or_group_is_not_found() {
+    let env = seeded_env();
+    let router = router(&env);
+    for (group, member) in [(1000, member_ref("p1", "9")), (4242, member_ref("p1", "1"))] {
+        let (status, _) =
+            call(&router, "POST", "/failover/member-circuit/reset", Some(reset_body(group, member))).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "group {group}");
+    }
+}
+
+#[tokio::test]
+async fn reset_member_circuit_head_and_get_do_not_reset() {
+    let env = seeded_env();
+    let health = &env.state.member_health;
+    health.set_policy(CircuitPolicy::new(1, Duration::from_secs(60), Duration::from_secs(60)));
+    health.record_failure(&(Arc::from("p1"), Arc::from("1")), Instant::now());
+    let router = router(&env);
+    let body = reset_body(1000, member_ref("p1", "1"));
+
+    for method in ["HEAD", "GET"] {
+        let (status, _) = call(&router, method, "/failover/member-circuit/reset", Some(body.clone())).await;
+        assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED, "{method}");
+    }
+    let report: FailoverGroupHealthDto = get_json(&router, "/failover/health?target=Main&group=1000").await;
+    let member = report.members.iter().find(|m| m.member_vid == VirtualId::new(1001)).expect("member");
+    assert_eq!(member.circuit, "open");
 }
 
 #[tokio::test]

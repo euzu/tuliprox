@@ -2,7 +2,8 @@
 //! and start a playlist update for one target.
 
 use super::{
-    enabled_target, error_response, json_error, path_string, respond, respond_with, ApiError, ApiResult, TargetQuery,
+    enabled_target, error_response, json_error, load_stored, path_string, respond, respond_with, ApiError, ApiResult,
+    TargetQuery,
 };
 use crate::api::{
     api_utils::failover_group_hot_apply::try_hot_apply,
@@ -14,24 +15,26 @@ use crate::api::{
 use axum::{
     extract::{Query, State},
     http::StatusCode,
-    response::Response,
+    response::{IntoResponse, Response},
     routing::{post, put},
     Json, Router,
 };
 use log::error;
 use shared::model::{
     FailoverGroupConflictDto, FailoverGroupSaveResultDto, OperationRunAccepted, PlaylistUpdateRequestDto,
-    ReassignOverridesRequestDto, SaveOverridesRequestDto,
+    ReassignOverridesRequestDto, ResetMemberCircuitRequestDto, SaveOverridesRequestDto,
 };
 use std::sync::Arc;
 use tuliprox_core::model::TargetOverridesEntry;
 use tuliprox_repository::{reassign_failover_section, write_failover_section, FailoverWriteError};
+use tuliprox_session::failover_group::member_key;
 
 pub(super) fn write_routes() -> Router<Arc<AppState>> {
     Router::new()
         .route("/failover/overrides", put(put_overrides).delete(delete_overrides))
         .route("/failover/overrides/reassign", post(post_reassign))
         .route("/failover/apply", post(post_apply))
+        .route("/failover/member-circuit/reset", post(post_reset_circuit))
 }
 
 #[derive(serde::Deserialize)]
@@ -148,4 +151,46 @@ fn apply_response(state: &AppState, target_name: &str) -> ApiResult<OperationRun
         // Same answer as the REST playlist endpoints: a `JobRejectedDto` body and `Retry-After`.
         Err(rejected @ ManualUpdateEnqueueError::Rejected(_)) => Err(ApiError(Box::new(rejected.into_response()))),
     }
+}
+
+async fn post_reset_circuit(
+    State(state): State<Arc<AppState>>,
+    Json(request): Json<ResetMemberCircuitRequestDto>,
+) -> Response {
+    match reset_member_circuit(&state, request).await {
+        Ok(()) => {
+            let mut response = StatusCode::NO_CONTENT.into_response();
+            response
+                .headers_mut()
+                .insert(axum::http::header::CACHE_CONTROL, axum::http::header::HeaderValue::from_static("no-store"));
+            response
+        }
+        Err(ApiError(response)) => *response,
+    }
+}
+
+/// Re-enables one paused member of the stored group; its paused input circuit closes with it.
+async fn reset_member_circuit(state: &AppState, request: ResetMemberCircuitRequestDto) -> ApiResult<()> {
+    let (target, _) = enabled_target(state, &request.target)?;
+    let stored = load_stored(state, &target).await;
+    let Some(group) = stored.groups.get(&request.group) else {
+        return Err(error_response(StatusCode::NOT_FOUND, format!("Failover group {} not found", request.group.get())));
+    };
+    let Some(member) = group.members.iter().find(|member| {
+        member.input_name.as_ref() == request.member.input
+            && member.input_stream_id.as_ref() == request.member.stream_id
+    }) else {
+        return Err(error_response(
+            StatusCode::NOT_FOUND,
+            format!(
+                "Member {}/{} not found in failover group {}",
+                request.member.input,
+                request.member.stream_id,
+                request.group.get()
+            ),
+        ));
+    };
+    let key = member_key(member);
+    state.member_health.reset_circuit(&key);
+    Ok(())
 }
