@@ -305,7 +305,11 @@ jobs:
             echo "Refusing to publish: $RELEASE_BRANCH changed during the build. Start a new run from the current branch." >&2
             exit 1
           fi
-          if [[ "$RELEASE_BRANCH" != "experimental" ]]; then
+          if [[ "$RELEASE_BRANCH" == "master" ]]; then
+            # The master ruleset refuses direct pushes from the workflow. The tag carries the version commit;
+            # the merge back into develop below brings it to develop.
+            git push origin "refs/tags/v$VERSION:refs/tags/v$VERSION"
+          elif [[ "$RELEASE_BRANCH" != "experimental" ]]; then
             git push --atomic origin "HEAD:refs/heads/$RELEASE_BRANCH" "refs/tags/v$VERSION:refs/tags/v$VERSION"
           fi
 
