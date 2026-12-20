@@ -159,8 +159,16 @@ impl MemberHealthIndex {
     /// Restricts probe data to `keys` and drops what is stored for other streams.
     pub fn set_member_keys(&self, keys: HashSet<MemberKey>) {
         self.probe.retain(|key, _| keys.contains(key));
-        // Closed entries of departed members go; open and half-open trials stay.
-        self.shared.circuits.retain(|key, entry| keys.contains(key) || entry.state != CircuitState::Closed);
+        // Entries of departed members go unless a trial runs or the open period still lasts.
+        let now = Instant::now();
+        self.shared.circuits.retain(|key, entry| {
+            keys.contains(key)
+                || match entry.state {
+                    CircuitState::Closed => false,
+                    CircuitState::HalfOpenInFlight => true,
+                    CircuitState::OpenUntil(until) => now < until,
+                }
+        });
         self.member_keys.store(Some(Arc::new(keys)));
     }
 
@@ -274,6 +282,7 @@ impl MemberHealthIndex {
 
         // 2. Check member circuit
         let mut revert_input = false;
+        let mut emit_half_open = false;
         let admission = match self.shared.circuits.get_mut(key) {
             None => {
                 if acquired_input_half_open {
@@ -316,11 +325,7 @@ impl MemberHealthIndex {
                     } else {
                         member_entry.state = CircuitState::HalfOpenInFlight;
                         member_entry.trial_gen = member_entry.trial_gen.wrapping_add(1);
-                        self.emit_circuit_changed(
-                            Arc::clone(&key.0),
-                            Arc::clone(&key.1),
-                            CircuitState::HalfOpenInFlight,
-                        );
+                        emit_half_open = true;
                         CircuitAdmission::HalfOpen(HalfOpenGuard {
                             member_key: (Arc::clone(&key.0), Arc::clone(&key.1)),
                             member_gen: member_entry.trial_gen,
@@ -340,6 +345,10 @@ impl MemberHealthIndex {
             },
         };
 
+        // Events go out after the entry lock is released, so a sink that reads the index cannot deadlock.
+        if emit_half_open {
+            self.emit_circuit_changed(Arc::clone(&key.0), Arc::clone(&key.1), CircuitState::HalfOpenInFlight);
+        }
         if revert_input && acquired_input_half_open {
             if let Some(gen) = input_gen {
                 self.revert_input_trial(&key.0, gen, now);
@@ -379,7 +388,10 @@ impl MemberHealthIndex {
     }
 
     pub fn record_success(&self, key: &MemberKey) {
-        if let Some(mut entry) = self.shared.circuits.get_mut(key) {
+        let was_open = {
+            let Some(mut entry) = self.shared.circuits.get_mut(key) else {
+                return;
+            };
             // A success without a trial guard belongs to a closed admission; it must not
             // close a half-open trial owned by a guard.
             if entry.state == CircuitState::HalfOpenInFlight {
@@ -389,9 +401,10 @@ impl MemberHealthIndex {
             entry.failures = 0;
             entry.open_level = 0;
             entry.state = CircuitState::Closed;
-            if was_open {
-                self.emit_circuit_changed(Arc::clone(&key.0), Arc::clone(&key.1), CircuitState::Closed);
-            }
+            was_open
+        };
+        if was_open {
+            self.emit_circuit_changed(Arc::clone(&key.0), Arc::clone(&key.1), CircuitState::Closed);
         }
     }
 
@@ -399,14 +412,17 @@ impl MemberHealthIndex {
     /// The `QoS` failure streak stays unchanged. Both entries get a new trial generation, so a
     /// half-open guard admitted before the reset changes nothing when it resolves afterwards.
     pub fn reset_circuit(&self, key: &MemberKey) {
-        let mut was_open = false;
-        if let Some(mut entry) = self.shared.circuits.get_mut(key) {
-            was_open = entry.state != CircuitState::Closed;
+        let mut was_open = {
+            // The entry is created when missing: a guard admitted for a missing member carries
+            // generation 0, and the bump to 1 makes that guard stale as well.
+            let mut entry = self.shared.circuits.entry(key.clone()).or_default();
+            let open = entry.state != CircuitState::Closed;
             entry.failures = 0;
             entry.open_level = 0;
             entry.state = CircuitState::Closed;
             entry.trial_gen = entry.trial_gen.wrapping_add(1);
-        }
+            open
+        };
         if let Some(mut input_entry) = self.shared.input_circuits.get_mut(&key.0) {
             input_entry.circuit.trial_gen = input_entry.circuit.trial_gen.wrapping_add(1);
             if input_entry.circuit.state != CircuitState::Closed {
@@ -429,6 +445,8 @@ impl MemberHealthIndex {
     pub fn record_classified_failure_with(&self, mut guard: HalfOpenGuard, class: FailureClass, now: Instant) {
         guard.consumed = true;
         let policy = self.policy.load();
+        // Whether the member leg of this guard is still current (no reset or newer trial since).
+        let mut member_current = false;
 
         if guard.member_trial {
             if class.opens_member_circuit() {
@@ -436,6 +454,7 @@ impl MemberHealthIndex {
                     let mut settled = None;
                     if let Some(mut entry) = self.shared.circuits.get_mut(&guard.member_key) {
                         if entry.state == CircuitState::HalfOpenInFlight && entry.trial_gen == guard.member_gen {
+                            member_current = true;
                             let cooldown = compute_cooldown(&policy, entry.open_level);
                             entry.state = CircuitState::OpenUntil(now + cooldown);
                             entry.open_level = entry.open_level.saturating_add(1);
@@ -449,6 +468,7 @@ impl MemberHealthIndex {
                 }
             } else if let Some(mut entry) = self.shared.circuits.get_mut(&guard.member_key) {
                 if entry.state == CircuitState::HalfOpenInFlight && entry.trial_gen == guard.member_gen {
+                    member_current = true;
                     entry.state = CircuitState::OpenUntil(guard.admit_time);
                 }
             }
@@ -459,12 +479,14 @@ impl MemberHealthIndex {
                 Entry::Occupied(mut occupied) => {
                     let entry = occupied.get_mut();
                     if entry.trial_gen == guard.member_gen && entry.state == CircuitState::Closed {
+                        member_current = true;
                         count_member_failure(entry, &policy, now)
                     } else {
                         None
                     }
                 }
                 Entry::Vacant(vacant) if guard.member_gen == 0 => {
+                    member_current = true;
                     count_member_failure(&mut vacant.insert(CircuitEntry::default()), &policy, now)
                 }
                 Entry::Vacant(_) => None,
@@ -472,6 +494,12 @@ impl MemberHealthIndex {
             if let Some(state) = opened {
                 self.emit_circuit_changed(Arc::clone(&guard.member_key.0), Arc::clone(&guard.member_key.1), state);
             }
+        } else {
+            member_current = self
+                .shared
+                .circuits
+                .get(&guard.member_key)
+                .map_or(guard.member_gen == 0, |entry| entry.trial_gen == guard.member_gen);
         }
 
         let mut input_settled = false;
@@ -489,7 +517,9 @@ impl MemberHealthIndex {
                 }
             }
         }
-        if class.counts_for_input() && (guard.input_gen.is_none() || input_settled) {
+        // Without an input trial the failure counts for the input only while the member leg is current;
+        // a guard made stale by a reset must not open the input circuit.
+        if class.counts_for_input() && (input_settled || (guard.input_gen.is_none() && member_current)) {
             record_input_failure_in_shared(&self.shared, &guard.member_key, now, &policy);
         }
     }
@@ -1052,6 +1082,63 @@ mod tests {
         drop(entry);
         index.record_failure(&target, t1);
         assert_eq!(index.circuit_view(&target, t1), CircuitView::Open { remaining: Duration::from_secs(60) });
+    }
+
+    #[test]
+    fn reset_of_a_missing_member_makes_its_input_only_trial_stale() {
+        let index = MemberHealthIndex::new(
+            CircuitPolicy::new(1, Duration::from_secs(60), Duration::from_secs(60))
+                .with_input(2, Duration::from_secs(120)),
+        );
+        let t0 = Instant::now();
+        index.record_classified_failure(&(Arc::from("solis"), Arc::from("1")), FailureClass::Transport, t0);
+        index.record_classified_failure(&(Arc::from("solis"), Arc::from("2")), FailureClass::Transport, t0);
+        let target: MemberKey = (Arc::from("solis"), Arc::from("3"));
+        let t1 = t0 + Duration::from_secs(61);
+        let CircuitAdmission::HalfOpen(stale) = index.admit(&target, t1) else { panic!("expected half-open") };
+        assert_eq!(stale.member_gen, 0);
+
+        index.reset_circuit(&target);
+        index.record_classified_failure_with(stale, FailureClass::Transport, t1);
+
+        assert_eq!(index.circuit_view(&target, t1), CircuitView::Closed);
+    }
+
+    #[test]
+    fn stale_member_only_trial_failure_does_not_count_for_the_input() {
+        let index = MemberHealthIndex::new(
+            CircuitPolicy::new(1, Duration::from_secs(60), Duration::from_secs(60))
+                .with_input(3, Duration::from_secs(120)),
+        );
+        let first: MemberKey = (Arc::from("solis"), Arc::from("1"));
+        let second: MemberKey = (Arc::from("solis"), Arc::from("2"));
+        let t0 = Instant::now();
+        index.record_classified_failure(&first, FailureClass::Transport, t0);
+        let t1 = t0 + Duration::from_secs(61);
+        let CircuitAdmission::HalfOpen(stale) = index.admit(&first, t1) else { panic!("expected half-open") };
+        assert_eq!(stale.input_gen, None);
+
+        index.reset_circuit(&first);
+        index.record_classified_failure(&second, FailureClass::Transport, t1);
+        index.record_classified_failure_with(stale, FailureClass::Transport, t1);
+
+        let input = index.shared.input_circuits.get("solis").expect("input entry");
+        assert_eq!(input.circuit.state, CircuitState::Closed);
+    }
+
+    #[test]
+    fn refresh_prunes_departed_entries_whose_open_period_expired() {
+        let index = MemberHealthIndex::new(CircuitPolicy::new(1, Duration::from_secs(60), Duration::from_secs(60)));
+        let expired: MemberKey = (Arc::from("veyra"), Arc::from("1"));
+        let open: MemberKey = (Arc::from("veyra"), Arc::from("2"));
+        let long_ago = Instant::now().checked_sub(Duration::from_secs(600)).expect("instant in the past");
+        index.record_failure(&expired, long_ago);
+        index.record_failure(&open, Instant::now());
+
+        index.set_member_keys(HashSet::new());
+
+        assert!(index.shared.circuits.get(&expired).is_none());
+        assert!(index.shared.circuits.get(&open).is_some());
     }
 
     #[test]
