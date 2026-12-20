@@ -72,6 +72,11 @@ mod tests {
         assert!(BLOCK_TYPES_OUTPUT.contains(&BlockType::OutputSubsonic));
         assert!(BlockType::OutputSubsonic.is_output());
     }
+
+    #[test]
+    fn plugin_output_is_the_last_sidebar_output() {
+        assert_eq!(BLOCK_TYPES_OUTPUT.last(), Some(&BlockType::OutputPlugin));
+    }
 }
 
 pub const BLOCK_TYPES_TARGET: [BlockType; 1] = [BlockType::Target];
@@ -81,8 +86,8 @@ pub const BLOCK_TYPES_OUTPUT: [BlockType; 6] = [
     BlockType::OutputM3u,
     BlockType::OutputHdHomeRun,
     BlockType::OutputStrm,
-    BlockType::OutputPlugin,
     BlockType::OutputSubsonic,
+    BlockType::OutputPlugin,
 ];
 
 /// One sidebar tile. A disabled tile is shown but neither drags nor adds.

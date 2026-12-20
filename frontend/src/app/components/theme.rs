@@ -422,10 +422,12 @@ mod scss_tests {
 
     #[test]
     fn every_theme_colours_plugin_bricks_and_no_plugin_hue_meets_a_built_in_one() {
-        const BUILT_IN_BRICKS: [&str; 13] = [
+        const BUILT_IN_BRICKS: [&str; 16] = [
             "--theme-palette-graph-input-xtream",
             "--theme-palette-graph-input-m3u",
             "--theme-palette-graph-input-library",
+            "--theme-palette-graph-input-music-library",
+            "--theme-palette-graph-input-music-radio",
             "--theme-palette-graph-input-staged",
             "--theme-palette-graph-input-stalker",
             "--theme-palette-graph-input-jellyfin",
@@ -436,6 +438,7 @@ mod scss_tests {
             "--theme-palette-graph-output-m3u",
             "--theme-palette-graph-output-hdhomerun",
             "--theme-palette-graph-output-strm",
+            "--theme-palette-graph-output-subsonic",
         ];
         assert_eq!(ALL_THEME_STYLES.len(), Theme::ALL.len(), "every theme must be checked");
         for (name, scss) in ALL_THEME_STYLES {
@@ -471,6 +474,73 @@ mod scss_tests {
         }
         for block_type in ["InputPlugin", "OutputPlugin"] {
             assert!(bricks.contains(&format!("&-{block_type}")), "{block_type} has no brick rule");
+        }
+    }
+
+    #[test]
+    fn every_block_type_has_a_brick_and_a_block_colour() {
+        // The display strings of BlockType are the classes the sidebar and the canvas render;
+        // each one needs a brick rule and a block rule.
+        let model = include_str!("source_editor/editor_model.rs");
+        let mut consts = std::collections::HashMap::new();
+        for line in model.lines() {
+            let Some(rest) = line.trim().strip_prefix("pub const ") else {
+                continue;
+            };
+            let Some((name, value)) = rest.split_once('=') else {
+                continue;
+            };
+            let name = name.split(':').next().unwrap_or("").trim();
+            let value = value.trim().trim_end_matches(';').trim_matches('"');
+            consts.insert(name.to_string(), value.to_string());
+        }
+        let display = model
+            .split_once("impl fmt::Display for BlockType")
+            .map(|(_, rest)| rest.split("pub(crate) type BlockId").next().unwrap_or(rest))
+            .unwrap_or_else(|| panic!("the BlockType display impl is not in editor_model.rs"));
+        let mut block_types = Vec::new();
+        for line in display.lines() {
+            if let Some((_, const_name)) = line.trim().split_once("=> Self::") {
+                let const_name = const_name.trim().trim_end_matches(',');
+                if let Some(block_type) = consts.get(const_name) {
+                    block_types.push(block_type.clone());
+                }
+            }
+        }
+        assert!(!block_types.is_empty(), "no block type strings are parsed from editor_model.rs");
+        let bricks = include_str!("../../../scss/app/components/source_editor/_source_editor_block.scss");
+        let (brick_section, block_section) = bricks
+            .split_once("@mixin brick-handle-gradient")
+            .unwrap_or_else(|| panic!("the brick section marker is not in the block styles"));
+        for block_type in &block_types {
+            let selector = format!("&-{block_type}");
+            assert!(brick_section.contains(&selector), "{block_type} has no brick rule");
+            assert!(block_section.contains(&selector), "{block_type} has no block rule");
+        }
+        let theme = include_str!("../../../scss/_theme.scss");
+        for (brand, brick) in [
+            (
+                "--theme-brand-brick-input-music-library: var(--theme-palette-graph-input-music-library)",
+                "--brick-input-music-library",
+            ),
+            (
+                "--theme-brand-brick-input-music-radio: var(--theme-palette-graph-input-music-radio)",
+                "--brick-input-music-radio",
+            ),
+            (
+                "--theme-brand-brick-output-subsonic: var(--theme-palette-graph-output-subsonic)",
+                "--brick-output-subsonic",
+            ),
+        ] {
+            assert!(theme.contains(brand), "{brand} is not declared");
+            for suffix in ["border", "background", "shadow"] {
+                let name = format!("{brick}-{suffix}-color");
+                assert!(theme.contains(&format!("{name}:")), "{name} is not derived in the theme");
+            }
+            for suffix in ["border", "background"] {
+                let name = format!("{brick}-{suffix}-color");
+                assert!(bricks.contains(&name), "no brick or block rule uses {name}");
+            }
         }
     }
 }
