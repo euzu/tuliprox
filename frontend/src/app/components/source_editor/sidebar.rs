@@ -25,13 +25,13 @@ pub fn visible_input_block_types() -> Vec<BlockType> {
 pub const BLOCK_TYPES_INPUT: [BlockType; 10] = [
     BlockType::InputXtream,
     BlockType::InputM3u,
+    BlockType::InputStalker,
+    BlockType::InputStaged,
+    BlockType::InputMediaServer,
     BlockType::InputLibrary,
     BlockType::InputMusicLibrary,
     BlockType::InputMusicRadio,
     BlockType::InputTvChannel,
-    BlockType::InputStalker,
-    BlockType::InputStaged,
-    BlockType::InputMediaServer,
     BlockType::InputPlugin,
 ];
 
@@ -71,6 +71,24 @@ mod tests {
     fn sidebar_exposes_the_subsonic_output() {
         assert!(BLOCK_TYPES_OUTPUT.contains(&BlockType::OutputSubsonic));
         assert!(BlockType::OutputSubsonic.is_output());
+    }
+
+    #[test]
+    fn visible_inputs_keep_the_sidebar_order() {
+        assert_eq!(
+            visible_input_block_types(),
+            vec![
+                BlockType::InputXtream,
+                BlockType::InputM3u,
+                BlockType::InputStalker,
+                BlockType::InputStaged,
+                BlockType::InputMediaServer,
+                BlockType::InputLibrary,
+                BlockType::InputMusicLibrary,
+                BlockType::InputMusicRadio,
+                BlockType::InputPlugin,
+            ]
+        );
     }
 
     #[test]
