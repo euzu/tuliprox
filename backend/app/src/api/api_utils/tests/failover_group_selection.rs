@@ -9,7 +9,8 @@ use crate::api::model::AppState;
 use arc_swap::ArcSwap;
 use shared::{
     model::{
-        FailoverGroupPolicy, FailoverGroupsConfig, InputType, PlaylistItemType, ReverseProxyConfigDto, StreamConfigDto,
+        AutoGroupOverrideDto, ChannelMemberRefDto, FailoverGroupPolicy, FailoverGroupsConfig, InputType,
+        MemberSelectorDto, PlaylistItemType, ReverseProxyConfigDto, StreamConfigDto, TargetFailoverOverridesDto,
         VirtualId, XtreamCluster,
     },
     utils::Internable,
@@ -144,6 +145,25 @@ impl SelectionEnv {
     fn slots_in_use(&self) -> usize {
         self.app_state.active_provider.active_connections().unwrap_or_default().values().sum()
     }
+
+    fn install_auto_order(&self, order: Vec<MemberSelectorDto>) {
+        let mut section = TargetFailoverOverridesDto::new(self.target.as_ref());
+        section.auto_overrides =
+            vec![AutoGroupOverrideDto { auto_key: "zdf".to_string(), order, ..AutoGroupOverrideDto::default() }];
+        let entry = Arc::new(tuliprox_core::model::TargetOverridesEntry {
+            overrides: section,
+            file: std::path::PathBuf::from("failover.yml"),
+            etag: Arc::from("etag-2"),
+            findings: Vec::new(),
+        });
+        let mut overrides = tuliprox_core::model::FailoverOverrides::default();
+        overrides.sections.insert(Arc::clone(&self.target), entry);
+        self.app_state.app_config.failover.store(Arc::new(overrides));
+    }
+}
+
+fn static_selector(input: &str, stream_id: &str) -> MemberSelectorDto {
+    ChannelMemberRefDto { input: input.to_string(), stream_id: stream_id.to_string() }.into()
 }
 
 #[tokio::test]
@@ -383,4 +403,43 @@ async fn selection_request_defaults_match_start_path() {
     assert!(req.lease.is_none() && req.exclude.is_empty() && req.demoted_inputs.is_empty() && req.prefer.is_none());
     assert!(req.allow_provider_grace && req.allow_preempt && !req.bypass_maintenance);
     assert_eq!((req.priority, req.username), (3, "viewer"));
+}
+
+#[tokio::test]
+async fn config_order_reversed_changes_selected_member_without_changing_stored_group() {
+    let env = SelectionEnv::new(&[("korath", 1), ("solis", 1)]);
+    {
+        let acquired = acquire_group_member(&env.app_state, env.request(&[], true)).await.expect("acquired");
+        assert_eq!(acquired.index, 0);
+    }
+
+    env.install_auto_order(vec![static_selector("solis", "2"), static_selector("korath", "1")]);
+
+    let acquired = acquire_group_member(&env.app_state, env.request(&[], true)).await.expect("acquired");
+    assert_eq!(acquired.index, 1);
+    drop(acquired);
+    let stored_vids: Vec<VirtualId> = env.group.members.iter().map(|member| member.member_vid).collect();
+    assert_eq!(stored_vids, vec![VirtualId::new(100), VirtualId::new(101)]);
+    let (representative, _) = group_representative(&env.app_state, &env.group).expect("representative");
+    assert_eq!(representative.name.as_ref(), "korath");
+}
+
+#[tokio::test]
+async fn config_order_with_dynamic_selector_changes_selected_member_without_changing_stored_group() {
+    let env = SelectionEnv::new(&[("korath", 1), ("solis", 1)]);
+    {
+        let acquired = acquire_group_member(&env.app_state, env.request(&[], true)).await.expect("acquired");
+        assert_eq!(acquired.index, 0);
+    }
+
+    let dynamic = MemberSelectorDto { title: Some("solis stream".to_string()), ..MemberSelectorDto::default() };
+    env.install_auto_order(vec![dynamic, static_selector("korath", "1")]);
+
+    let acquired = acquire_group_member(&env.app_state, env.request(&[], true)).await.expect("acquired");
+    assert_eq!(acquired.index, 1);
+    drop(acquired);
+    let stored_vids: Vec<VirtualId> = env.group.members.iter().map(|member| member.member_vid).collect();
+    assert_eq!(stored_vids, vec![VirtualId::new(100), VirtualId::new(101)]);
+    let (representative, _) = group_representative(&env.app_state, &env.group).expect("representative");
+    assert_eq!(representative.name.as_ref(), "korath");
 }

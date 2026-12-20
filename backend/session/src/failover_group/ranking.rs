@@ -3,7 +3,10 @@ use crate::failover_group::{
     health::{MemberHealth, MemberHealthIndex},
 };
 use shared::{
-    model::{AudioChannels, AudioCodec, FailoverGroupPolicy, RuntimeAudioLanguage, VideoCodec, VideoResolution},
+    model::{
+        AudioChannels, AudioCodec, FailoverGroupPolicy, MemberSelectorDto, RuntimeAudioLanguage, VideoCodec,
+        VideoResolution,
+    },
     utils::quality_rank,
 };
 use std::{cmp::Reverse, sync::Arc, time::Instant};
@@ -163,9 +166,99 @@ fn compute_runtime_bonuses(probe: Option<&crate::failover_group::health::ProbePa
     bonuses
 }
 
+fn trimmed(value: &str) -> Option<&str> {
+    let trimmed = value.trim();
+    (!trimmed.is_empty()).then_some(trimmed)
+}
+
+fn eq_case_insensitive(left: &str, right: &str) -> bool {
+    if left.is_ascii() && right.is_ascii() {
+        left.eq_ignore_ascii_case(right)
+    } else {
+        left.to_lowercase() == right.to_lowercase()
+    }
+}
+
+/// Whether `selector` only carries criteria the stored members hold: input, title or EPG id.
+fn dynamic_resolvable_from_stored(selector: &MemberSelectorDto) -> bool {
+    if selector.stream_id.is_some()
+        || selector.name.as_deref().and_then(trimmed).is_some()
+        || selector.group.as_deref().and_then(trimmed).is_some()
+        || selector.name_regex.as_deref().is_some_and(|pattern| !pattern.trim().is_empty())
+    {
+        return false;
+    }
+    trimmed(&selector.input).is_some()
+        || selector.title.as_deref().and_then(trimmed).is_some()
+        || selector.epg_channel_id.as_deref().and_then(trimmed).is_some()
+}
+
+fn matches_dynamic_stored(member: &GroupMember, selector: &MemberSelectorDto) -> bool {
+    if let Some(input) = trimmed(&selector.input) {
+        if member.input_name.trim() != input {
+            return false;
+        }
+    }
+    if let Some(title) = selector.title.as_deref().and_then(trimmed) {
+        if member.title.trim() != title {
+            return false;
+        }
+    }
+    if let Some(epg) = selector.epg_channel_id.as_deref().and_then(trimmed) {
+        let Some(member_epg) = member.epg_channel_id.as_deref().and_then(trimmed) else {
+            return false;
+        };
+        if !eq_case_insensitive(member_epg, epg) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Effective position of each stored member under the config `selectors` of its group.
+/// Static refs resolve in list order. A dynamic selector with only input, title or EPG criteria
+/// matches stored members in stored order. Unplaced members keep stored order at the end.
+pub fn effective_order_positions(members: &[GroupMember], selectors: &[MemberSelectorDto]) -> Vec<usize> {
+    const UNPLACED: usize = usize::MAX;
+    let mut positions = vec![UNPLACED; members.len()];
+    let mut next = 0usize;
+    for selector in selectors {
+        if let Some(member_ref) = selector.as_static_ref() {
+            let resolved = members.iter().position(|member| {
+                member.input_name.as_ref() == member_ref.input.as_str()
+                    && member.input_stream_id.as_ref() == member_ref.stream_id.as_str()
+            });
+            if let Some(index) = resolved {
+                if positions[index] == UNPLACED {
+                    positions[index] = next;
+                    next += 1;
+                }
+            }
+            continue;
+        }
+        if !dynamic_resolvable_from_stored(selector) {
+            continue;
+        }
+        for (index, member) in members.iter().enumerate() {
+            if positions[index] == UNPLACED && matches_dynamic_stored(member, selector) {
+                positions[index] = next;
+                next += 1;
+            }
+        }
+    }
+    for position in &mut positions {
+        if *position == UNPLACED {
+            *position = next;
+            next += 1;
+        }
+    }
+    positions
+}
+
 pub fn rank_members(
     target_name: &str,
     members: &[GroupMember],
+    order_positions: &[usize],
     policy: FailoverGroupPolicy,
     health: &MemberHealthIndex,
     mode: &SelectionMode,
@@ -211,7 +304,8 @@ pub fn rank_members(
         });
 
         let quality = compute_quality_points(m_health.probe.as_ref(), member.title.as_ref(), min_bitrate, max_bitrate);
-        let order = u8::try_from(100 - (100 * index / members.len())).unwrap_or(0);
+        let position = order_positions.get(index).copied().unwrap_or(index);
+        let order = u8::try_from(100 - (100 * position / members.len())).unwrap_or(0);
         let base_total = (W_QOS * i32::from(qos) + W_QUALITY * i32::from(quality) + W_ORDER * i32::from(order)) / 10;
         let bonuses = compute_runtime_bonuses(m_health.probe.as_ref(), mode);
         let penalty = if member_circuit_open || input_circuit_open { OPEN_CIRCUIT_PENALTY } else { 0 };
@@ -220,12 +314,13 @@ pub fn rank_members(
         ranked.push(RankedCandidate { index, score: ScoreBreakdown { qos, quality, order, total, demoted } });
     }
 
+    let position_of = |index: usize| order_positions.get(index).copied().unwrap_or(index);
     match policy {
         FailoverGroupPolicy::Auto => {
-            ranked.sort_by_key(|c| (c.score.demoted, Reverse(c.score.total), c.index));
+            ranked.sort_by_key(|c| (c.score.demoted, Reverse(c.score.total), position_of(c.index)));
         }
         FailoverGroupPolicy::Priority => {
-            ranked.sort_by_key(|c| (c.score.demoted, c.index));
+            ranked.sort_by_key(|c| (c.score.demoted, position_of(c.index)));
         }
     }
 
@@ -291,7 +386,24 @@ mod tests {
         index: &MemberHealthIndex,
         mode: &SelectionMode,
     ) -> Vec<RankedCandidate> {
-        rank_members(TARGET, members, policy, index, mode, Instant::now())
+        rank_members(TARGET, members, &[], policy, index, mode, Instant::now())
+    }
+
+    fn rank_with_positions(
+        members: &[GroupMember],
+        positions: &[usize],
+        policy: FailoverGroupPolicy,
+        index: &MemberHealthIndex,
+    ) -> Vec<RankedCandidate> {
+        rank_members(TARGET, members, positions, policy, index, &SelectionMode::Live, Instant::now())
+    }
+
+    fn static_selector(member: &GroupMember) -> MemberSelectorDto {
+        MemberSelectorDto {
+            input: member.input_name.to_string(),
+            stream_id: Some(member.input_stream_id.to_string()),
+            ..MemberSelectorDto::default()
+        }
     }
 
     #[test]
@@ -443,5 +555,64 @@ mod tests {
             rank(&members, FailoverGroupPolicy::Auto, &health, &mode).iter().map(|c| c.index).collect::<Vec<_>>(),
             vec![1]
         );
+    }
+
+    #[test]
+    fn effective_positions_reverse_the_stored_order() {
+        let (members, _health) = fixture(&[("solis", 1, None, ""), ("korath", 7, None, ""), ("veyra", 3, None, "")]);
+        let selectors = [static_selector(&members[2]), static_selector(&members[1]), static_selector(&members[0])];
+        assert_eq!(effective_order_positions(&members, &selectors), vec![2, 1, 0]);
+    }
+
+    #[test]
+    fn effective_positions_put_unresolved_refs_and_remainder_last_in_stored_order() {
+        let (members, _health) = fixture(&[("solis", 1, None, ""), ("korath", 7, None, ""), ("veyra", 3, None, "")]);
+        let unknown = MemberSelectorDto {
+            input: "orun".to_string(),
+            stream_id: Some("9".to_string()),
+            ..MemberSelectorDto::default()
+        };
+        let selectors = [unknown, static_selector(&members[1])];
+        assert_eq!(effective_order_positions(&members, &selectors), vec![1, 0, 2]);
+    }
+
+    #[test]
+    fn effective_positions_match_a_dynamic_title_selector_in_stored_order() {
+        let (mut members, _health) =
+            fixture(&[("solis", 1, None, ""), ("korath", 7, None, ""), ("veyra", 3, None, "")]);
+        members[0].title = "Alpha".into();
+        members[1].title = "Beta".into();
+        members[2].title = "Alpha".into();
+        let dynamic = MemberSelectorDto { title: Some("Alpha".to_string()), ..MemberSelectorDto::default() };
+        let selectors = [dynamic, static_selector(&members[1])];
+        assert_eq!(effective_order_positions(&members, &selectors), vec![0, 2, 1]);
+    }
+
+    #[test]
+    fn priority_ranking_follows_effective_positions_over_stored_index() {
+        let (members, health) = fixture(&[("solis", 1, None, ""), ("korath", 7, None, ""), ("veyra", 3, None, "")]);
+        let selectors = [static_selector(&members[2]), static_selector(&members[1]), static_selector(&members[0])];
+        let positions = effective_order_positions(&members, &selectors);
+        let ranked = rank_with_positions(&members, &positions, FailoverGroupPolicy::Priority, &health);
+        assert_eq!(ranked.iter().map(|c| c.index).collect::<Vec<_>>(), vec![2, 1, 0]);
+        assert_eq!(ranked.iter().map(|c| c.score.order).collect::<Vec<_>>(), vec![100, 67, 34]);
+    }
+
+    #[test]
+    fn auto_order_points_follow_effective_positions_over_stored_index() {
+        let (members, health) = fixture(&[("solis", 1, Some(50), ""), ("korath", 7, Some(50), "")]);
+        let selectors = [static_selector(&members[1]), static_selector(&members[0])];
+        let positions = effective_order_positions(&members, &selectors);
+        let ranked = rank_with_positions(&members, &positions, FailoverGroupPolicy::Auto, &health);
+        assert_eq!(ranked.iter().map(|c| c.index).collect::<Vec<_>>(), vec![1, 0]);
+        assert_eq!(ranked[0].score.order, 100);
+        assert_eq!(ranked[1].score.order, 50);
+    }
+
+    #[test]
+    fn missing_positions_fall_back_to_the_stored_index() {
+        let (members, health) = fixture(&[("solis", 1, None, ""), ("korath", 7, None, ""), ("veyra", 3, None, "")]);
+        let ranked = rank_with_positions(&members, &[2, 1], FailoverGroupPolicy::Priority, &health);
+        assert_eq!(ranked.iter().map(|c| c.index).collect::<Vec<_>>(), vec![1, 0, 2]);
     }
 }

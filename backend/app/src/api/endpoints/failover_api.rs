@@ -1,5 +1,7 @@
 use crate::api::{
-    api_utils::failover_group_hot_apply::enabled_failover_target, auth_middleware::permission_layer, model::AppState,
+    api_utils::{failover_group::effective_group_positions, failover_group_hot_apply::enabled_failover_target},
+    auth_middleware::permission_layer,
+    model::AppState,
 };
 use axum::{
     extract::{Query, State},
@@ -586,7 +588,9 @@ async fn health_response(state: &AppState, query: &HealthQuery) -> ApiResult<Fai
     let target_name: Arc<str> = Arc::from(target.name.as_str());
     let now = Instant::now();
     let health = &state.member_health;
-    let ranked = rank_members(&target_name, &group.members, group.policy, health, &SelectionMode::Live, now);
+    let order_positions = effective_group_positions(state, &target_name, group);
+    let ranked =
+        rank_members(&target_name, &group.members, &order_positions, group.policy, health, &SelectionMode::Live, now);
 
     let mut accounts: HashMap<Arc<str>, (usize, usize)> = HashMap::new();
     let mut members = Vec::with_capacity(ranked.len());

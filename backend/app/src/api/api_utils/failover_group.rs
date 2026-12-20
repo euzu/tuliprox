@@ -12,8 +12,9 @@ use axum::http::HeaderMap;
 use bytes::Bytes;
 use futures::StreamExt;
 use shared::model::{
-    FailoverGroupPlayback, FailoverGroupPolicy, FailoverGroupStartConfig, M3uPlaylistItem, PlaylistItemType,
-    StreamChannel, UserConnectionPermission, VirtualId, XtreamCluster, XtreamPlaylistItem,
+    FailoverGroupOrigin, FailoverGroupPlayback, FailoverGroupPolicy, FailoverGroupStartConfig, M3uPlaylistItem,
+    MemberSelectorDto, PlaylistItemType, StreamChannel, UserConnectionPermission, VirtualId, XtreamCluster,
+    XtreamPlaylistItem,
 };
 use std::{borrow::Cow, collections::VecDeque, future::Future, net::SocketAddr, sync::Arc, time::Duration};
 use tokio::sync::Notify;
@@ -26,7 +27,9 @@ use tuliprox_repository::{
 pub(crate) use tuliprox_session::failover_group::{member_key, CircuitAdmission, CircuitView, SelectionMode};
 use tuliprox_session::{
     active_provider_manager::{CapacityTier, ConnectionKind, ManagedProviderHandle, PlaybackLeaseRef},
-    failover_group::{rank_members, FailureClass, HalfOpenGuard, MemberHealthIndex, RankedCandidate},
+    failover_group::{
+        effective_order_positions, rank_members, FailureClass, HalfOpenGuard, MemberHealthIndex, RankedCandidate,
+    },
     stream_options::StreamOptions,
 };
 
@@ -303,8 +306,16 @@ async fn select_member_loop<F: FnOnce(&Arc<AppState>)>(
     after_probe: Option<F>,
 ) -> Result<AcquiredMember, GroupSelectionFailure> {
     let now = std::time::Instant::now();
-    let mut ranked =
-        rank_members(req.target_name, &req.group.members, req.policy, &app_state.member_health, &req.mode, now);
+    let order_positions = effective_group_positions(app_state, req.target_name, req.group);
+    let mut ranked = rank_members(
+        req.target_name,
+        &req.group.members,
+        &order_positions,
+        req.policy,
+        &app_state.member_health,
+        &req.mode,
+        now,
+    );
 
     ranked.retain(|c| !req.exclude.contains(&c.index));
     if ranked.is_empty() {
@@ -517,6 +528,37 @@ pub(crate) fn record_member_success(health: &MemberHealthIndex, member: &GroupMe
     }
 }
 
+/// Effective member positions of `group` under the applied failover config of `target_name`.
+/// Empty when the config holds no order for the group; ranking then falls back to the stored index.
+/// The stored record and the published playlist item stay unchanged until the next playlist update.
+pub(crate) fn effective_group_positions(
+    app_state: &AppState,
+    target_name: &str,
+    group: &FailoverGroupRecord,
+) -> Vec<usize> {
+    let Some(section) = app_state.app_config.failover_section(target_name) else {
+        return Vec::new();
+    };
+    let selectors: &[MemberSelectorDto] = match group.origin {
+        FailoverGroupOrigin::Manual => section
+            .overrides
+            .groups
+            .iter()
+            .find(|candidate| candidate.id == group.key.as_ref())
+            .map_or(&[], |candidate| candidate.members.as_slice()),
+        FailoverGroupOrigin::Auto | FailoverGroupOrigin::AutoEdited => section
+            .overrides
+            .auto_overrides
+            .iter()
+            .find(|candidate| candidate.auto_key == group.key.as_ref())
+            .map_or(&[], |candidate| candidate.order.as_slice()),
+    };
+    if selectors.is_empty() {
+        return Vec::new();
+    }
+    effective_order_positions(&group.members, selectors)
+}
+
 /// Selection settings of `target`, defaults when the target has no `failover_groups` block.
 /// The `config.yml` failover group settings with the overrides of `target`.
 pub(crate) fn group_playback_settings(app_state: &AppState, target: &ConfigTarget) -> FailoverGroupPlayback {
@@ -532,9 +574,11 @@ pub(crate) fn archive_member_order(
     start_ts: i64,
 ) -> Vec<usize> {
     let now_ts = chrono::Utc::now().timestamp();
+    let order_positions = effective_group_positions(app_state, target.name.as_str(), group);
     let ranked = rank_members(
         target.name.as_str(),
         &group.members,
+        &order_positions,
         group.policy,
         &app_state.member_health,
         &SelectionMode::Archive { start_ts, now_ts },

@@ -13,6 +13,8 @@
 - Dashboard active failover streams now show the group channel title; the active source still names
   the playing member.
 - Paused failover group members can be re-enabled from the member table row actions.
+- Saving a new member order of a failover group changes stream selection at once, without a playlist update;
+  the published channel entry updates with the next playlist update.
 
 - An interrupted first music override save no longer leaves a populated marker without a store file.
 - An unreadable music stamp reset file no longer keeps live override stamps from clearing.
