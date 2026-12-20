@@ -1625,7 +1625,10 @@ mod tests {
             tokio::spawn(run_feeder(stdin, Arc::clone(&origin), Arc::clone(&session), Duration::from_millis(10)));
         // The feeder starts three behind the live edge (26) and
         // blocks writing its megabyte file to the undrained pipe.
-        tokio::time::sleep(Duration::from_millis(300)).await;
+        // Its first byte on the far side proves it opened 26.
+        let mut head = [0u8; 1];
+        tokio::time::timeout(Duration::from_secs(10), stdout.read_exact(&mut head)).await.unwrap().unwrap();
+        assert_eq!(head[0], 26);
         // The encoder bursts ahead on the same timeline: retention
         // (29 records) now starts at 41, past the feeder cursor.
         write_segment_files(&dir, 29..70, |_| b'z').await;
@@ -1636,7 +1639,7 @@ mod tests {
             let mut buf = Vec::new();
             let _ = stdout.read_to_end(&mut buf).await;
         });
-        let done = tokio::time::timeout(Duration::from_secs(3), feeder).await;
+        let done = tokio::time::timeout(Duration::from_secs(10), feeder).await;
         session.signal_stop();
         drain.abort();
         assert!(done.is_ok(), "feeder must end when its next segment was evicted, not skip silently");
@@ -1667,8 +1670,10 @@ mod tests {
         let feeder =
             tokio::spawn(run_feeder(stdin, Arc::clone(&origin), Arc::clone(&session), Duration::from_millis(10)));
         // The feeder starts at 26 and blocks writing its megabyte
-        // file to the undrained pipe.
-        tokio::time::sleep(Duration::from_millis(300)).await;
+        // file to the undrained pipe. Its first byte on the far
+        // side proves it opened 26.
+        let mut head = [0u8; 1];
+        tokio::time::timeout(Duration::from_secs(10), stdout.read_exact(&mut head)).await.unwrap().unwrap();
         // Retention advances to 28 inside the pending batch; the
         // publish deletes the files of 26 (already open) and 27.
         for index in 29..31u64 {
@@ -1677,13 +1682,13 @@ mod tests {
         }
         assert_eq!(origin.records().await.first().unwrap().index, 28);
         let drain = tokio::spawn(async move {
-            let mut buf = Vec::new();
+            let mut buf = head.to_vec();
             let _ = stdout.read_to_end(&mut buf).await;
             buf
         });
-        let done = tokio::time::timeout(Duration::from_secs(3), feeder).await;
+        let done = tokio::time::timeout(Duration::from_secs(10), feeder).await;
         session.signal_stop();
-        let drained = tokio::time::timeout(Duration::from_secs(2), drain).await.unwrap().unwrap();
+        let drained = tokio::time::timeout(Duration::from_secs(10), drain).await.unwrap().unwrap();
         assert!(done.is_ok(), "feeder must end when retention evicts inside its pending batch");
         assert_eq!(drained, vec![26u8; 1024 * 1024], "only the opened segment may be fed");
         let _ = cat.kill().await;
