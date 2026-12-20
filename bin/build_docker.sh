@@ -45,7 +45,9 @@ ARTIFACT_DIR="${WORKING_DIR}/artifacts"
 
 # Config
 declare -A ARCHITECTURES=([LINUX]=x86_64-unknown-linux-musl [AARCH64]=aarch64-unknown-linux-musl)
-declare -A MULTI_PLATFORM_IMAGES=([tuliprox]="scratch-final" [tuliprox-alpine]="alpine-final")
+IMAGE_NAME="tuliprox"
+LEGACY_ALIAS_NAME="tuliprox-alpine"
+BUILD_TARGET="final"
 # Master releases also ship bundles for platforms without a Docker image.
 RELEASE_ONLY_TARGETS=()
 if [ "$BRANCH" = "master" ]; then
@@ -178,30 +180,32 @@ echo "${GITHUB_IO_TOKEN}" | docker login ghcr.io -u "${REPO_OWNER}" --password-s
 
 REPO_OWNER_LC="${REPO_OWNER,,}"
 
-for IMAGE_NAME in "${!MULTI_PLATFORM_IMAGES[@]}"; do
-    BUILD_TARGET="${MULTI_PLATFORM_IMAGES[$IMAGE_NAME]}"
-    TAG_BRANCH="ghcr.io/${REPO_OWNER_LC}/${IMAGE_NAME}:${TAG_SUFFIX}"
-    if [ "$BRANCH" = "experimental" ]; then
-        # Experimental images must not overwrite official release version tags
-        TAG_VERSION="ghcr.io/${REPO_OWNER_LC}/${IMAGE_NAME}:experimental-${VERSION}"
-    else
-        TAG_VERSION="ghcr.io/${REPO_OWNER_LC}/${IMAGE_NAME}:${VERSION}"
-    fi
+TAG_BRANCH="ghcr.io/${REPO_OWNER_LC}/${IMAGE_NAME}:${TAG_SUFFIX}"
+ALIAS_TAG_BRANCH="ghcr.io/${REPO_OWNER_LC}/${LEGACY_ALIAS_NAME}:${TAG_SUFFIX}"
+if [ "$BRANCH" = "experimental" ]; then
+    # Experimental images must not overwrite official release version tags
+    TAG_VERSION="ghcr.io/${REPO_OWNER_LC}/${IMAGE_NAME}:experimental-${VERSION}"
+    ALIAS_TAG_VERSION="ghcr.io/${REPO_OWNER_LC}/${LEGACY_ALIAS_NAME}:experimental-${VERSION}"
+else
+    TAG_VERSION="ghcr.io/${REPO_OWNER_LC}/${IMAGE_NAME}:${VERSION}"
+    ALIAS_TAG_VERSION="ghcr.io/${REPO_OWNER_LC}/${LEGACY_ALIAS_NAME}:${VERSION}"
+fi
 
-    echo "🎯 Building multi-platform image: ${IMAGE_NAME}"
+echo "🎯 Building multi-platform image: ${IMAGE_NAME} (alias: ${LEGACY_ALIAS_NAME})"
 
-    # THE FIX: Using type=gha for automatic GitHub Actions cache management.
-    # Scoped per branch/tag_suffix to avoid cache pollution between develop and experimental.
-    docker buildx build -f Dockerfile.manual \
-        -t "${TAG_VERSION}" \
-        -t "${TAG_BRANCH}" \
-        --target "$BUILD_TARGET" \
-        --platform "linux/amd64,linux/arm64" \
-        --cache-from "type=gha,scope=${IMAGE_NAME}-${TAG_SUFFIX}" \
-        --cache-to "type=gha,mode=max,scope=${IMAGE_NAME}-${TAG_SUFFIX}" \
-        --push \
-        .
-done
+# Using type=gha for automatic GitHub Actions cache management.
+# Scoped per branch/tag_suffix to avoid cache pollution between develop and experimental.
+docker buildx build -f Dockerfile.manual \
+    -t "${TAG_VERSION}" \
+    -t "${TAG_BRANCH}" \
+    -t "${ALIAS_TAG_VERSION}" \
+    -t "${ALIAS_TAG_BRANCH}" \
+    --target "$BUILD_TARGET" \
+    --platform "linux/amd64,linux/arm64" \
+    --cache-from "type=gha,scope=${IMAGE_NAME}-${TAG_SUFFIX}" \
+    --cache-to "type=gha,mode=max,scope=${IMAGE_NAME}-${TAG_SUFFIX}" \
+    --push \
+    .
 
 # -----------------------------------------
 # Cleanup

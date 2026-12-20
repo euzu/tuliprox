@@ -60,6 +60,23 @@ pub struct PendingProviderState {
     pub wake_source: Option<PendingProviderWakeSource>,
 }
 
+/// Fence captured when a grace timeout is armed: the provisional
+/// lifecycle and the version it carried at arming time. A timeout
+/// resolves only while the session still carries this exact fence.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GraceResolutionFence {
+    GraceActive(u64),
+    /// Pending-provider fence: the pending data version plus the
+    /// session transition version at arming time. A same-token
+    /// adoption advances only the transition version, so checking
+    /// the data version alone would let a stale timer resolve the
+    /// adopted session.
+    PendingProvider {
+        version: u64,
+        transition_version: u64,
+    },
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum PlaybackLifecycle {
     #[default]
@@ -341,4 +358,7 @@ use self::{
         uses_session_reentry_guard, UserSessionParams,
     },
 };
-pub use self::{observability::SharedStreamProviderProjection, session_lifecycle::next_session_incarnation};
+pub use self::{
+    observability::SharedStreamProviderProjection,
+    session_lifecycle::{next_session_incarnation, PlaceholderCleanupGuard},
+};

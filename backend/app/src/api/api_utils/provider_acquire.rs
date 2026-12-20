@@ -1164,14 +1164,20 @@ pub(crate) async fn stream_response_with_provider_handle(
         }
         // In the no-limits path there may be no placeholder yet. The body needs the
         // session's media flag before its first byte; create that session now.
-        let created_media_session = !is_stream_shared
+        // Only the write-lock created bit decides ownership: a concurrent
+        // request may have inserted the session after the checks above, and
+        // an adopter must not terminate it on a later registration error.
+        let mut created_media_session: Option<(tuliprox_session::SessionIdentity, u64)> = None;
+        let mut adopted_media_version: Option<u64> = None;
+        if !is_stream_shared
             && !item_type.is_live()
             && item_type.requires_provider_affinity()
             && placeholder_identity.is_none()
             && request_class != Some(PlaybackRequestClass::FollowUp)
             && app_state.active_users.media_started_flag(&user.username, session_token).await.is_none()
-            && if let Some(provider) = provider_name.as_deref() {
-                let (_, identity) = app_state
+        {
+            if let Some(provider) = provider_name.as_deref() {
+                let (version, identity, created) = app_state
                     .active_users
                     .ensure_user_session_placeholder_with_identity(
                         crate::api::model::CreateUserSessionParams {
@@ -1190,10 +1196,13 @@ pub(crate) async fn stream_response_with_provider_handle(
                     )
                     .await;
                 placeholder_identity = Some(identity);
-                true
-            } else {
-                false
-            };
+                if created {
+                    created_media_session = Some((identity, version));
+                } else {
+                    adopted_media_version = Some(version);
+                }
+            }
+        }
         let has_group_runtime = group_runtime.is_some();
         let has_provider_stream = stream_details.stream.is_some() && stream_details.custom_reason.is_none();
         let group_driver = group_runtime.filter(|_| has_provider_stream).map(|(group, index, playback)| {
@@ -1267,19 +1276,14 @@ pub(crate) async fn stream_response_with_provider_handle(
         {
             Ok(outcome) => outcome,
             Err(error) => {
-                if created_media_session {
-                    app_state.active_users.terminate_session(&user.username, session_token).await;
-                } else {
-                    app_state
-                        .active_users
-                        .release_unbound_session_reservation(
-                            &user.username,
-                            session_token,
-                            activation.placeholder_transition_version,
-                            activation.placeholder_transition_version.is_some(),
-                        )
-                        .await;
-                }
+                cleanup_failed_media_session(
+                    app_state,
+                    &user.username,
+                    session_token,
+                    created_media_session,
+                    adopted_media_version.or(activation.placeholder_transition_version),
+                )
+                .await;
                 return StreamPlaybackOutcome::failure(
                     stream_admission_rejected_response(error, &user.username),
                     FailureClass::Capacity,
@@ -1485,6 +1489,33 @@ pub(crate) async fn stream_response_with_provider_handle(
         ),
         FailureClass::Stream,
     )
+}
+
+/// Cleans up after a failed stream registration. Only a call that
+/// inserted the placeholder (`created_media_session`) may terminate
+/// it, fenced by the identity and transition version from the
+/// inserting write; an adopter releases only its own reservation,
+/// fenced by the version its adopting write committed. Without
+/// either fence this call owns nothing and must not mutate a
+/// reservation another writer may have adopted in between.
+async fn cleanup_failed_media_session(
+    app_state: &Arc<AppState>,
+    username: &str,
+    session_token: &str,
+    created_media_session: Option<(tuliprox_session::SessionIdentity, u64)>,
+    fallback_transition_version: Option<u64>,
+) {
+    if let Some((identity, version)) = created_media_session {
+        app_state
+            .active_users
+            .terminate_session_if_identity_and_version(username, session_token, identity, version)
+            .await;
+    } else if let Some(fallback_transition_version) = fallback_transition_version {
+        app_state
+            .active_users
+            .release_unbound_session_reservation(username, session_token, Some(fallback_transition_version), true)
+            .await;
+    }
 }
 
 struct DirectPlaybackSessionCommit<'a> {
@@ -1782,7 +1813,7 @@ mod tests {
         let initial_url = "http://provider-1.example/movie/101.mp4";
         let winning_url = "http://provider-1.example/movie/winner.mp4";
 
-        let (_, stale_identity) = app_state
+        let (_, stale_identity, _) = app_state
             .active_users
             .ensure_user_session_placeholder_with_identity(
                 crate::api::model::CreateUserSessionParams {
@@ -1856,5 +1887,141 @@ mod tests {
             !app_state.active_provider.should_reuse_playback_provider(session_token, &provider_name),
             "rejected VOD fence must not refresh provider lease"
         );
+    }
+
+    #[tokio::test]
+    async fn failed_media_session_cleanup_terminates_only_the_inserting_call() {
+        let app_state = crate::api::api_utils::tests::create_test_app_state();
+        let mut user = ProxyUserCredentials::default();
+        user.username = "media-cleanup-user".to_string();
+        user.max_connections = 2;
+        let addr = std::net::SocketAddr::from(([127, 0, 0, 1], 55_241));
+        let session_token = "tok-media-cleanup";
+        let (first_version, first_identity, first_created) = app_state
+            .active_users
+            .ensure_user_session_placeholder_with_identity(
+                crate::api::model::CreateUserSessionParams {
+                    user: &user,
+                    session_token,
+                    virtual_id: 101,
+                    provider: "local_media",
+                    stream_url: "http://provider-1.example/movie/101.mp4",
+                    addr: &addr,
+                    connection_permission: UserConnectionPermission::Allowed,
+                    connection_kind: Some(crate::api::model::ConnectionKind::Normal),
+                    socket_bound: false,
+                },
+                Some("pb-media"),
+                false,
+            )
+            .await;
+        assert_eq!((first_version, first_created), (1, true), "the inserting call reports created");
+        let (second_version, second_identity, second_created) = app_state
+            .active_users
+            .ensure_user_session_placeholder_with_identity(
+                crate::api::model::CreateUserSessionParams {
+                    user: &user,
+                    session_token,
+                    virtual_id: 101,
+                    provider: "local_media",
+                    stream_url: "http://provider-1.example/movie/101.mp4",
+                    addr: &addr,
+                    connection_permission: UserConnectionPermission::Allowed,
+                    connection_kind: Some(crate::api::model::ConnectionKind::Normal),
+                    socket_bound: false,
+                },
+                Some("pb-media"),
+                false,
+            )
+            .await;
+        assert_eq!((second_version, second_created), (2, false), "the adopting call reports not created");
+        assert_eq!(second_identity, first_identity, "adoption keeps the same incarnation");
+
+        // An adopter has no created session to terminate and no
+        // fence version here: cleanup owns nothing and leaves the
+        // adopted session exactly as the adopting write left it.
+        cleanup_failed_media_session(&app_state, &user.username, session_token, None, None).await;
+        let session =
+            app_state.active_users.get_user_session(&user.username, session_token).await.expect("adopted session");
+        assert_eq!(session.identity(), first_identity);
+        assert_eq!(session.transition_version, second_version, "unfenced cleanup advanced no version");
+
+        // A stale creator version must not end the adopted session either.
+        cleanup_failed_media_session(
+            &app_state,
+            &user.username,
+            session_token,
+            Some((first_identity, first_version)),
+            None,
+        )
+        .await;
+        assert!(
+            app_state.active_users.get_user_session(&user.username, session_token).await.is_some(),
+            "stale creator cleanup leaves the adopted session"
+        );
+
+        // The current creator cleanup terminates exactly its placeholder.
+        // Unfenced cleanup above changed nothing, so the creator
+        // fence uses the version the adopting write committed.
+        let current_version = app_state
+            .active_users
+            .get_user_session(&user.username, session_token)
+            .await
+            .expect("adopted session")
+            .transition_version;
+        assert_eq!(current_version, second_version, "unfenced cleanup left the adopting version standing");
+        cleanup_failed_media_session(
+            &app_state,
+            &user.username,
+            session_token,
+            Some((first_identity, current_version)),
+            None,
+        )
+        .await;
+        assert!(
+            app_state.active_users.get_user_session(&user.username, session_token).await.is_none(),
+            "current creator cleanup ends the placeholder"
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_media_cleanup_without_a_fence_version_leaves_the_session_untouched() {
+        let app_state = crate::api::api_utils::tests::create_test_app_state();
+        let mut user = ProxyUserCredentials::default();
+        user.username = "media-cleanup-unfenced-user".to_string();
+        user.max_connections = 2;
+        let addr = std::net::SocketAddr::from(([127, 0, 0, 1], 55_242));
+        let session_token = "tok-media-cleanup-unfenced";
+        let (version, identity, created) = app_state
+            .active_users
+            .ensure_user_session_placeholder_with_identity(
+                crate::api::model::CreateUserSessionParams {
+                    user: &user,
+                    session_token,
+                    virtual_id: 101,
+                    provider: "local_media",
+                    stream_url: "http://provider-1.example/movie/101.mp4",
+                    addr: &addr,
+                    connection_permission: UserConnectionPermission::Allowed,
+                    connection_kind: Some(crate::api::model::ConnectionKind::Normal),
+                    socket_bound: false,
+                },
+                Some("pb-media-unfenced"),
+                false,
+            )
+            .await;
+        assert_eq!((version, created), (1, true));
+        assert!(identity.incarnation > 0);
+
+        // No creator fence and no fallback version: cleanup owns
+        // nothing and must not advance or expire the reservation.
+        cleanup_failed_media_session(&app_state, &user.username, session_token, None, None).await;
+        let session = app_state
+            .active_users
+            .get_user_session(&user.username, session_token)
+            .await
+            .expect("unfenced cleanup leaves the session standing");
+        assert_eq!(session.transition_version, version, "unfenced cleanup advanced no version");
+        assert_eq!(session.identity(), identity);
     }
 }
