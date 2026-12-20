@@ -911,6 +911,24 @@ fn retry_keeps_completed_inputs_separate_revalidates_failed_items_and_retains_un
 }
 
 #[test]
+fn retained_undo_drops_when_a_retry_saves_into_the_same_file() {
+    let payload = |file: &str, rev: &str| UndoCapturePayload {
+        patches: Vec::new(),
+        revisions: HashMap::from([(file.to_string(), rev.to_string())]),
+    };
+    assert_eq!(
+        merge_undo_payloads(Some(Some(payload("input-a", "rev-a1"))), Some(Some(payload("input-a", "rev-a2")))),
+        Some(None),
+        "a later save in the same file must not re-arm the older inverses"
+    );
+    let merged =
+        merge_undo_payloads(Some(Some(payload("input-a", "rev-a1"))), Some(Some(payload("input-b", "rev-b1"))))
+            .expect("emission")
+            .expect("payload");
+    assert_eq!(merged.revisions.len(), 2, "disjoint files still merge");
+}
+
+#[test]
 fn rewrite_preview_shows_each_changed_field_with_its_own_before_value() {
     let item = make_item(1, "42", "Movie [HD]", "Movie Title", "News", PlaylistItemType::Video);
     let name_only = ItemOverridePatch { name: Some(OverrideFieldOp::Set("Movie".to_string())), ..Default::default() };

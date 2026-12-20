@@ -1753,8 +1753,18 @@ async fn target_discard_clears_the_entry_in_alias_sections_too() {
         "schema_version: 1\ninputs:\n  m3u-input:\n    live:\n      p1:\n        name: Parent\n  zzz-alias:\n    live:\n      p1:\n        hidden: true\n      p2:\n        name: Only Alias\n",
     );
 
+    write_override_file(&fixture.input_file(CONFIG_INPUT), "schema_version: 1\nlive:\n  p1:\n    group: Input Group\n");
+
     let (status, body) = fixture.get(&format!("/playlist/overrides/orphans?input={CONFIG_INPUT}")).await;
     assert_eq!(status, StatusCode::OK, "{body}");
+    let input_ids: Vec<&str> = body["entries"]
+        .as_array()
+        .expect("entries")
+        .iter()
+        .filter(|entry| entry["scope"] == "input")
+        .filter_map(|entry| entry["id"].as_str())
+        .collect();
+    assert_eq!(input_ids, vec!["p1"], "the input entry with the same id stays listed: {body}");
     let mut target_ids: Vec<String> = body["entries"]
         .as_array()
         .expect("entries")
