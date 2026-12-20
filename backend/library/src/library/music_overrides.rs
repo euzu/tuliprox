@@ -18,7 +18,9 @@ use std::{
     sync::Arc,
 };
 use tokio::sync::Mutex;
-use tuliprox_core::utils::atomic_json_store::{write_file_atomic, write_file_atomic_owner_only};
+use tuliprox_core::utils::atomic_json_store::{
+    create_unique_temp_path, write_file_atomic, write_file_atomic_owner_only, AtomicWriteOps, OwnerOnlyAtomicWriteOps,
+};
 
 /// Override store file below the metadata storage directory.
 pub const OVERRIDES_FILE: &str = "music_overrides.json";
@@ -686,25 +688,41 @@ impl MusicOverrideStore {
         tokio::fs::create_dir_all(&self.storage_dir).await?;
         let json = serde_json::to_string_pretty(map)
             .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
-        // The marker lands before the map replacement, so a marker
-        // failure reports an uncommitted save instead of committing
-        // the edits and then failing. A first save whose map write
-        // fails again removes the fresh marker, leaving the readable
-        // empty store it started from.
-        let marker = overrides_marker_path(&self.overrides_file());
-        let had_store_file = tokio::fs::try_exists(self.overrides_file()).await.unwrap_or(false);
-        if let Some(marker) = &marker {
-            write_file_atomic_owner_only(marker, b"").await?;
+        let store_file = self.overrides_file();
+        let marker = overrides_marker_path(&store_file);
+        let had_store_file = tokio::fs::metadata(&store_file).await.is_ok_and(|meta| meta.is_file());
+        // Stage the new store beside the live file first, so the
+        // marker only lands once the commit is a single rename
+        // away. The old store stays readable throughout staging,
+        // and a marker failure discards the staged file without
+        // touching the live store. A failed rename on a first save
+        // removes the fresh marker again.
+        let staged = create_unique_temp_path(&store_file);
+        let ops = OwnerOnlyAtomicWriteOps;
+        if let Err(err) = ops.write_temp(&staged, json.as_bytes()).await {
+            let _ = tokio::fs::remove_file(&staged).await;
+            return Err(err.into());
         }
-        if let Err(err) = write_file_atomic_owner_only(&self.overrides_file(), json.as_bytes()).await {
+        if let Err(err) = ops.sync_file(&staged).await {
+            let _ = tokio::fs::remove_file(&staged).await;
+            return Err(err.into());
+        }
+        if let Some(marker) = &marker {
+            if let Err(err) = write_file_atomic_owner_only(marker, b"").await {
+                let _ = tokio::fs::remove_file(&staged).await;
+                return Err(err);
+            }
+        }
+        if let Err(err) = ops.rename(&staged, &store_file).await {
+            let _ = tokio::fs::remove_file(&staged).await;
             if !had_store_file {
                 if let Some(marker) = &marker {
                     let _ = tokio::fs::remove_file(marker).await;
                 }
             }
-            return Err(err);
+            return Err(err.into());
         }
-        Ok(())
+        ops.sync_parent(&self.storage_dir).await.map_err(std::io::Error::from)
     }
 
     /// The override of one file path, when it carries one.
@@ -906,23 +924,17 @@ impl MusicOverrideStore {
     /// Stamp resets still owed after a failed clear save. The set is
     /// persisted beside the override store so a restart keeps the
     /// obligation: without it the first complete rebuild could prune
-    /// a returning track from its old stamp. A missing or torn file
-    /// reads as no owed resets.
-    pub async fn load_pending_stamp_resets(&self) -> HashSet<String> {
+    /// a returning track from its old stamp. A missing file reads as
+    /// no owed resets; an unreadable or torn file is an error, so no
+    /// caller retires or prunes over an obligation it could not read.
+    pub async fn load_pending_stamp_resets(&self) -> std::io::Result<HashSet<String>> {
         let path = self.pending_stamp_resets_file();
         match tokio::fs::read_to_string(&path).await {
-            Ok(content) => match serde_json::from_str::<Vec<String>>(&content) {
-                Ok(paths) => paths.into_iter().collect(),
-                Err(err) => {
-                    warn!("Failed to parse stamp resets {}: {err}; continuing without them", path.display());
-                    HashSet::new()
-                }
-            },
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => HashSet::new(),
-            Err(err) => {
-                warn!("Failed to read stamp resets {}: {err}; continuing without them", path.display());
-                HashSet::new()
-            }
+            Ok(content) => serde_json::from_str::<Vec<String>>(&content)
+                .map(|paths| paths.into_iter().collect())
+                .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err)),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(HashSet::new()),
+            Err(err) => Err(err),
         }
     }
 
@@ -973,7 +985,7 @@ impl MusicOverrideStore {
         // An owed reset from a failed clear save (possibly before a
         // restart) counts like a live path: its stamp clears here
         // instead of aging into a prune.
-        let owed_resets = self.load_pending_stamp_resets().await;
+        let owed_resets = self.load_pending_stamp_resets().await?;
         let mut probed: std::collections::HashMap<String, bool> = std::collections::HashMap::new();
         for path in probe_map.keys() {
             if live_paths.contains(path) || owed_resets.contains(path) {
@@ -1300,6 +1312,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn torn_pending_stamp_resets_fail_the_prune_and_stay_on_disk() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let store = MusicOverrideStore::new(dir.path().to_path_buf(), Arc::new(Mutex::new(())));
+        let patch = TrackMetadataPatch { title: Some(Some("Back".to_string())), ..TrackMetadataPatch::default() };
+        store.apply("/music/back.mp3", &patch, 0).await.expect("apply");
+        let empty: HashSet<String> = HashSet::new();
+        let day = 24 * 60 * 60 * 1000_i64;
+        assert_eq!(store.prune_orphans(&empty, 1000).await.expect("stamp"), 0);
+        let pending = dir.path().join(PENDING_STAMP_RESETS_FILE);
+        std::fs::write(&pending, b"[\"/music/back.mp3\"").expect("torn pending file");
+
+        assert_eq!(
+            store.load_pending_stamp_resets().await.map_err(|err| err.kind()),
+            Err(std::io::ErrorKind::InvalidData)
+        );
+        assert!(store.prune_orphans(&empty, 1000 + 31 * day).await.is_err(), "no prune over an unread obligation");
+        assert!(store.get("/music/back.mp3").await.expect("load").is_some(), "the override survives");
+        assert!(pending.exists(), "the unreadable obligation stays for a later read");
+    }
+
+    #[tokio::test]
     async fn persisted_stamp_reset_owed_survives_restart_and_blocks_the_prune() {
         let dir = tempfile::tempdir().expect("temp dir");
         let store = MusicOverrideStore::new(dir.path().to_path_buf(), Arc::new(Mutex::new(())));
@@ -1315,11 +1348,14 @@ mod tests {
         // the owed reset must still stop the prune from counting the
         // absence that started at the old stamp.
         let restarted = MusicOverrideStore::new(dir.path().to_path_buf(), Arc::new(Mutex::new(())));
-        assert_eq!(restarted.load_pending_stamp_resets().await, owed);
+        assert_eq!(restarted.load_pending_stamp_resets().await.expect("owed resets"), owed);
         assert_eq!(restarted.prune_orphans(&empty, 1000 + 31 * day).await.expect("prune after restart"), 0);
         let entry = restarted.get("/music/back.mp3").await.expect("load").expect("override kept");
         assert_eq!(entry.missing_since_ms, None, "the prune honors the owed reset instead of the old stamp");
-        assert!(restarted.load_pending_stamp_resets().await.is_empty(), "the honored reset is retired");
+        assert!(
+            restarted.load_pending_stamp_resets().await.expect("owed resets").is_empty(),
+            "the honored reset is retired"
+        );
         assert_eq!(restarted.prune_orphans(&empty, 1000 + 31 * day).await.expect("stamp again"), 0);
         assert_eq!(
             restarted.get("/music/back.mp3").await.expect("load").expect("kept").missing_since_ms,
@@ -1343,6 +1379,26 @@ mod tests {
         assert!(store.apply("/music/a.mp3", &second, 2).await.is_err(), "the marker failure is reported");
         let stored = store.get("/music/a.mp3").await.expect("load after failure").expect("first edit kept");
         assert_eq!(stored.title.as_deref(), Some("First"), "the failed save committed nothing");
+    }
+
+    #[tokio::test]
+    async fn failed_first_save_leaves_no_marker_behind() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let store = MusicOverrideStore::new(dir.path().to_path_buf(), Arc::new(Mutex::new(())));
+        // A directory at the store path makes the store commit fail.
+        tokio::fs::create_dir(dir.path().join(OVERRIDES_FILE)).await.expect("store directory created");
+        let mut map = BTreeMap::new();
+        map.insert(
+            "/music/a.mp3".to_string(),
+            TrackMetadataOverride { title: Some("First".to_string()), ..TrackMetadataOverride::default() },
+        );
+        assert!(store.save_unlocked(&map).await.is_err(), "the failed commit is reported");
+        assert!(!dir.path().join(OVERRIDES_MARKER_FILE).exists(), "a failed first save leaves no populated marker");
+        tokio::fs::remove_dir(dir.path().join(OVERRIDES_FILE)).await.expect("store directory removed");
+        assert!(
+            load_music_overrides(dir.path()).await.expect("missing store loads empty").is_empty(),
+            "strict loads keep reading the never-populated store as empty"
+        );
     }
 
     #[cfg(unix)]

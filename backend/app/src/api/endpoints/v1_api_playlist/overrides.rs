@@ -271,7 +271,9 @@ fn stored_item_effective<'a>(
     for (section_name, sections) in &target_file.inputs {
         let normalized = aliases.parent_of(section_name).unwrap_or(section_name.as_str());
         if normalized == parent {
-            if let Some(item) = section(sections, kind).get(id) {
+            // Processing prunes empty entries before it picks the
+            // winner, so an empty entry never shadows.
+            if let Some(item) = section(sections, kind).get(id).filter(|item| !item.is_empty()) {
                 found = Some(item);
             }
         }
@@ -1509,16 +1511,28 @@ async fn orphan_entries(
             continue;
         };
         if let OverrideParseResult::Valid { file: ParsedOverrideFile::Target(file), .. } = &loaded.parsed {
-            if let Some(sections) = file.inputs.get(&parent) {
-                push_orphan_entries(
-                    &mut entries,
-                    OverrideScopeDto::Target,
-                    &target_name,
-                    Some(&parent),
-                    sections,
-                    inventory.as_ref(),
-                );
+            // Alias sections hold entries of their parent too; one row
+            // per item, as a discard of it clears every section.
+            let start = entries.len();
+            for (section_name, sections) in &file.inputs {
+                if aliases.parent_of(section_name).unwrap_or(section_name.as_str()) == parent {
+                    push_orphan_entries(
+                        &mut entries,
+                        OverrideScopeDto::Target,
+                        &target_name,
+                        Some(&parent),
+                        sections,
+                        inventory.as_ref(),
+                    );
+                }
             }
+            let mut seen_items = HashSet::new();
+            let mut index = start;
+            entries.retain(|entry| {
+                let keep = index < start || seen_items.insert((entry.kind, entry.id.clone()));
+                index += 1;
+                keep
+            });
         }
     }
 
@@ -1567,7 +1581,9 @@ async fn retarget_patches_to_winning_sections(
         let mut winning: Option<&String> = None;
         for (section_name, sections) in &file.inputs {
             let normalized = aliases.parent_of(section_name).unwrap_or(section_name.as_str());
-            if normalized == parent && section(sections, item.kind).contains_key(&item.id) {
+            if normalized == parent
+                && section(sections, item.kind).get(&item.id).is_some_and(|stored| !stored.is_empty())
+            {
                 winning = Some(section_name);
             }
         }
@@ -1620,6 +1636,44 @@ async fn existing_file_scope(
         OverrideScopeDto::Target => OverrideScope::Target(name.to_string()),
     };
     app_state.override_repository().list_files().await.iter().any(|(existing, _)| existing == &scope).then_some(scope)
+}
+
+/// Discard patches for the requested entries. A target entry may
+/// live in the parent section and in alias sections of it: the
+/// discard clears it in every one, so no alias entry keeps the
+/// override alive.
+fn discard_patches(
+    parsed: &ParsedOverrideFile,
+    aliases: &InputAliasMap,
+    discarded: Vec<(Option<String>, OverrideItemKind, String)>,
+) -> Vec<OverridePatchItem> {
+    let mut patches = Vec::with_capacity(discarded.len());
+    for (input, kind, id) in discarded {
+        if let (ParsedOverrideFile::Target(file), Some(parent)) = (parsed, input.as_deref()) {
+            let start = patches.len();
+            for (section_name, sections) in &file.inputs {
+                if aliases.parent_of(section_name).unwrap_or(section_name.as_str()) != parent {
+                    continue;
+                }
+                if let Some(existing) = section(sections, kind).get(&id) {
+                    patches.push(OverridePatchItem {
+                        kind,
+                        input: Some(section_name.clone()),
+                        id: id.clone(),
+                        patch: discard_patch(Some(existing)),
+                        hint: String::new(),
+                    });
+                }
+            }
+            if patches.len() == start {
+                patches.push(OverridePatchItem { kind, input, id, patch: discard_patch(None), hint: String::new() });
+            }
+        } else {
+            let existing = stored_item(parsed, input.as_deref(), kind, &id);
+            patches.push(OverridePatchItem { kind, input, id, patch: discard_patch(existing), hint: String::new() });
+        }
+    }
+    patches
 }
 
 async fn discard_entries(
@@ -1699,13 +1753,7 @@ async fn discard_entries(
         }
     };
 
-    let patches = discarded
-        .into_iter()
-        .map(|(input, kind, id)| {
-            let existing = stored_item(parsed, input.as_deref(), kind, &id);
-            OverridePatchItem { kind, input, id, patch: discard_patch(existing), hint: String::new() }
-        })
-        .collect::<Vec<_>>();
+    let patches = discard_patches(parsed, &aliases, discarded);
 
     let base = OverrideRevision(request.base_revision);
     match app_state.override_repository().apply_patches(&scope, &base, patches).await {

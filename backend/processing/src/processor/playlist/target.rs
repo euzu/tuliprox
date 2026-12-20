@@ -1145,13 +1145,103 @@ pub(crate) fn apply_plugin_chnos(playlist: &mut [PlaylistGroup], numbers: &HashM
     assigned
 }
 
+/// One union group of the hidden finalisation: a survivor group
+/// by index, or a loose group for candidates no survivor group
+/// matches. `homed` holds candidate indices in input order,
+/// `moved_in` those a locked override moved here.
+struct HiddenSegment {
+    title: Arc<str>,
+    cluster: XtreamCluster,
+    survivor_group: Option<usize>,
+    homed: Vec<usize>,
+    moved_in: Vec<usize>,
+}
+
+fn hidden_segments(hidden: &[PlaylistItem], survivors: &[PlaylistGroup]) -> Vec<HiddenSegment> {
+    let mut segments: Vec<HiddenSegment> = survivors
+        .iter()
+        .enumerate()
+        .map(|(index, group)| HiddenSegment {
+            title: Arc::clone(&group.title),
+            cluster: group.xtream_cluster,
+            survivor_group: Some(index),
+            homed: Vec::new(),
+            moved_in: Vec::new(),
+        })
+        .collect();
+    for (index, item) in hidden.iter().enumerate() {
+        let home = segments.iter().position(|segment| {
+            segment.survivor_group.is_some()
+                && segment.title == item.header.group
+                && segment.cluster == item.header.xtream_cluster
+        });
+        let home = match home {
+            Some(home) => Some(home),
+            None => segments.iter().position(|segment| {
+                segment.survivor_group.is_none()
+                    && segment.title == item.header.group
+                    && segment.cluster == item.header.xtream_cluster
+            }),
+        };
+        match home {
+            Some(home) => segments[home].homed.push(index),
+            None => segments.push(HiddenSegment {
+                title: Arc::clone(&item.header.group),
+                cluster: item.header.xtream_cluster,
+                survivor_group: None,
+                homed: vec![index],
+                moved_in: Vec::new(),
+            }),
+        }
+    }
+    segments
+}
+
+/// Regroups candidates whose locked override moved them, like
+/// `regroup_moved_items` does for the survivors.
+fn regroup_hidden_clones(
+    clones: &[PlaylistItem],
+    segments: &mut Vec<HiddenSegment>,
+    locked: &HashMap<UUIDType, Arc<ItemOverride>>,
+) {
+    let mut moved: Vec<usize> = Vec::new();
+    for segment in segments.iter_mut() {
+        let mut kept = Vec::with_capacity(segment.homed.len());
+        for index in std::mem::take(&mut segment.homed) {
+            let item = &clones[index];
+            let is_moved = resolve_item_uuid(item).is_some_and(|uuid| locked.contains_key(&uuid))
+                && item.header.group != segment.title;
+            if is_moved {
+                moved.push(index);
+            } else {
+                kept.push(index);
+            }
+        }
+        segment.homed = kept;
+    }
+    for index in moved {
+        let title = Arc::clone(&clones[index].header.group);
+        let cluster = clones[index].header.xtream_cluster;
+        match segments.iter().position(|segment| segment.cluster == cluster && segment.title == title) {
+            Some(home) => segments[home].moved_in.push(index),
+            None => segments.push(HiddenSegment {
+                title,
+                cluster,
+                survivor_group: None,
+                homed: Vec::new(),
+                moved_in: vec![index],
+            }),
+        }
+    }
+}
+
 /// Hidden candidates at the channel numbers finalization would
-/// have assigned them next to the actual survivors of the base
-/// view: plugin numbers and locked overrides apply first, then
-/// the sequential assignment skips every number a survivor
-/// holds. Only the candidate clones change; survivors keep the
-/// numbers they were published with.
-fn finalized_hidden_items(
+/// have assigned them next to the actual survivors of one view:
+/// plugin numbers and locked overrides apply first, then the
+/// sequential assignment skips every number a survivor holds.
+/// Survivors are only read (uuids and numbers); just the
+/// candidate clones change, in union group order.
+pub(crate) fn finalized_hidden_items(
     hidden: &[PlaylistItem],
     survivors: &[PlaylistGroup],
     plugin_numbers: Option<&HashMap<ChnoKey, u32>>,
@@ -1160,45 +1250,93 @@ fn finalized_hidden_items(
     if hidden.is_empty() {
         return Vec::new();
     }
-    let mut survivor_counts: HashMap<UUIDType, usize> = HashMap::new();
-    for channel in survivors.iter().flat_map(|group| &group.channels) {
-        *survivor_counts.entry(*channel.header.get_uuid()).or_default() += 1;
-    }
-    let mut union: Vec<PlaylistGroup> = survivors.to_vec();
-    for item in hidden {
-        if let Some(group) = union
-            .iter_mut()
-            .find(|group| group.title == item.header.group && group.xtream_cluster == item.header.xtream_cluster)
-        {
-            group.channels.push(item.clone());
-        } else {
-            union.push(PlaylistGroup {
-                id: 0,
-                title: item.header.group.clone(),
-                xtream_cluster: item.header.xtream_cluster,
-                channels: vec![item.clone()],
-            });
-        }
-    }
+    let mut clones: Vec<PlaylistItem> = hidden.to_vec();
+    let mut segments = hidden_segments(hidden, survivors);
     if let Some(numbers) = plugin_numbers.filter(|numbers| !numbers.is_empty()) {
-        apply_plugin_chnos(&mut union, numbers);
+        let mut seen: HashMap<UUIDType, u32> = HashMap::new();
+        for segment in &segments {
+            if let Some(group_index) = segment.survivor_group {
+                for channel in &survivors[group_index].channels {
+                    *seen.entry(*channel.header.get_uuid()).or_default() += 1;
+                }
+            }
+            for &index in &segment.homed {
+                let channel = &mut clones[index];
+                let uuid = *channel.header.get_uuid();
+                let occurrence = seen.entry(uuid).or_default();
+                let key = (uuid, *occurrence);
+                *occurrence += 1;
+                if let Some(chno) = numbers.get(&key) {
+                    channel.header.chno = *chno;
+                }
+            }
+        }
     }
     if let Some(locked) = locked.filter(|locked| !locked.is_empty()) {
-        reapply_to_groups(&mut union, locked);
+        reapply_target_overrides_ext(clones.iter_mut(), locked, false);
+        regroup_hidden_clones(&clones, &mut segments, locked);
     }
-    assign_channel_no_playlist(&mut union);
-    let mut seen: HashMap<UUIDType, usize> = HashMap::new();
-    let mut finalized = Vec::with_capacity(hidden.len());
-    for channel in union.iter().flat_map(|group| &group.channels) {
-        let uuid = *channel.header.get_uuid();
-        let occurrence = seen.entry(uuid).or_default();
-        let index = *occurrence;
-        *occurrence += 1;
-        if index >= survivor_counts.get(&uuid).copied().unwrap_or(0) {
-            finalized.push(channel.clone());
+    let mut assigned: HashSet<u32> = survivors
+        .iter()
+        .flat_map(|group| &group.channels)
+        .filter(|channel| channel.header.chno != 0)
+        .map(|channel| channel.header.chno)
+        .collect();
+    assigned.extend(clones.iter().filter(|channel| channel.header.chno != 0).map(|channel| channel.header.chno));
+    let mut chno = 1u32;
+    let mut order: Vec<usize> = Vec::with_capacity(clones.len());
+    for segment in &segments {
+        if let Some(group_index) = segment.survivor_group {
+            for channel in &survivors[group_index].channels {
+                if channel.header.chno == 0 {
+                    while assigned.contains(&chno) {
+                        chno += 1;
+                    }
+                    chno += 1;
+                }
+            }
+        }
+        for &index in segment.homed.iter().chain(segment.moved_in.iter()) {
+            let channel = &mut clones[index];
+            if channel.header.chno == 0 {
+                while assigned.contains(&chno) {
+                    chno += 1;
+                }
+                channel.header.chno = chno;
+                chno += 1;
+            }
+            order.push(index);
         }
     }
-    finalized
+    order.into_iter().map(|index| clones[index].clone()).collect()
+}
+
+/// Persist-filter-admitted hidden candidates for the base view and,
+/// when curation emits one, for the Xtream view. Each view finalises
+/// its own candidates against its own survivors, so a filter on
+/// channel numbers or category groups sees the numbers the hidden
+/// item would carry in the output it is tested against.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn admitted_hidden_per_view(
+    hidden: &[PlaylistItem],
+    base: &[PlaylistGroup],
+    xtream: Option<&[PlaylistGroup]>,
+    persist_filter: Option<&shared::foundation::Filter>,
+    plugin_numbers: Option<&HashMap<ChnoKey, u32>>,
+    locked: Option<&HashMap<UUIDType, Arc<ItemOverride>>>,
+) -> (Vec<PlaylistItem>, Option<Vec<PlaylistItem>>) {
+    let admitted = |items: &[PlaylistItem]| -> Vec<PlaylistItem> {
+        items
+            .iter()
+            .filter(|item| {
+                persist_filter.is_none_or(|filter| filter.filter(&ValueProvider { pli: item, match_as_ascii: false }))
+            })
+            .cloned()
+            .collect()
+    };
+    let base_admitted = admitted(&finalized_hidden_items(hidden, base, plugin_numbers, locked));
+    let xtream_admitted = xtream.map(|view| admitted(&finalized_hidden_items(hidden, view, plugin_numbers, locked)));
+    (base_admitted, xtream_admitted)
 }
 
 /// Runs once per view (base, and Xtream when curation emits one).
@@ -1633,8 +1771,18 @@ async fn finalize_target_views<E: EventSink + Clone + 'static, M: MetadataUpdate
     // Judge hidden candidates at their finalized channel numbers,
     // not the raw numbers they kept when the partition took them
     // out of the pipeline.
-    let hidden_eligible_items = finalized_hidden_items(&hidden_eligible_items, &finalized_base, chnos.as_ref(), locked);
+    let (persist_admitted_hidden_owned, persist_admitted_xtream_owned) = admitted_hidden_per_view(
+        &hidden_eligible_items,
+        &finalized_base,
+        finalized_xtream.as_deref(),
+        target.filter.persist.as_ref(),
+        chnos.as_ref(),
+        locked,
+    );
     drop(locked_map);
+    let persist_admitted_hidden: Vec<&PlaylistItem> = persist_admitted_hidden_owned.iter().collect();
+    let persist_admitted_xtream: Option<Vec<&PlaylistItem>> =
+        persist_admitted_xtream_owned.as_ref().map(|items| items.iter().collect());
     retain_epg_referenced_by_groups(&finalized_base, &mut new_epg);
 
     let watch_playlist = target_watch_view(&finalized_base, finalized_xtream.as_deref());
@@ -1696,23 +1844,15 @@ async fn finalize_target_views<E: EventSink + Clone + 'static, M: MetadataUpdate
     // nothing about emptiness at the publication boundary. The
     // prepare-time flag below stays a reason to reach this point,
     // not permission to publish empty.
-    let persist_admitted_hidden: Vec<&PlaylistItem> = hidden_eligible_items
-        .iter()
-        .filter(|item| {
-            target
-                .filter
-                .persist
-                .as_ref()
-                .is_none_or(|filter| filter.filter(&ValueProvider { pli: item, match_as_ascii: false }))
-        })
-        .collect();
     // A filtered output whose only admitted items were hidden away
     // publishes empty even though the target itself is not empty:
     // the hide, not a broken refresh, emptied exactly this output.
     // Test membership by reference: filtering only to ask
     // whether a survivor exists cloned every surviving item of
     // every output on every publish.
-    let hidden_emptied_outputs: Vec<bool> = if persist_admitted_hidden.is_empty() {
+    let hidden_emptied_outputs: Vec<bool> = if persist_admitted_hidden.is_empty()
+        && persist_admitted_xtream.as_ref().is_none_or(Vec::is_empty)
+    {
         vec![false; target.output.len()]
     } else {
         target
@@ -1732,62 +1872,69 @@ async fn finalize_target_views<E: EventSink + Clone + 'static, M: MetadataUpdate
                 if filtered_has_items {
                     return false;
                 }
-                persist_admitted_hidden
-                    .iter()
-                    .any(|item| filter.filter(&ValueProvider { pli: item, match_as_ascii: false }))
+                let admitted_hidden: &[&PlaylistItem] =
+                    if matches!(output, tuliprox_core::model::TargetOutput::Xtream(_)) {
+                        persist_admitted_xtream.as_deref().unwrap_or(&persist_admitted_hidden)
+                    } else {
+                        &persist_admitted_hidden
+                    };
+                admitted_hidden.iter().any(|item| filter.filter(&ValueProvider { pli: item, match_as_ascii: false }))
             })
             .collect()
     };
     // Per-output cluster authority for Xtream: a cluster the output
     // filter admits no surviving item of, whose last admitted item a
     // hide removed, may publish empty for this output alone.
-    let hidden_emptied_output_clusters: Vec<ClusterFlags> = if persist_admitted_hidden.is_empty() {
-        vec![ClusterFlags::empty(); target.output.len()]
-    } else {
-        target
-            .output
-            .iter()
-            .map(|output| {
-                if !matches!(output, tuliprox_core::model::TargetOutput::Xtream(_)) {
-                    return ClusterFlags::empty();
-                }
-                let source: &[PlaylistGroup] = finalized_xtream.as_deref().unwrap_or(&finalized_base);
-                // Surviving clusters by reference, for the same
-                // reason as the membership test above.
-                let mut surviving_clusters = ClusterFlags::empty();
-                for group in source {
-                    let cluster = match group.xtream_cluster {
-                        XtreamCluster::Live => ClusterFlags::Live,
-                        XtreamCluster::Video => ClusterFlags::Vod,
-                        XtreamCluster::Series => ClusterFlags::Series,
-                    };
-                    let survives = group.channels.iter().any(|item| {
-                        output
-                            .filter()
-                            .is_none_or(|filter| filter.filter(&ValueProvider { pli: item, match_as_ascii: false }))
-                    });
-                    if survives {
-                        surviving_clusters.insert(cluster);
+    let hidden_emptied_output_clusters: Vec<ClusterFlags> =
+        if persist_admitted_hidden.is_empty() && persist_admitted_xtream.as_ref().is_none_or(Vec::is_empty) {
+            vec![ClusterFlags::empty(); target.output.len()]
+        } else {
+            target
+                .output
+                .iter()
+                .map(|output| {
+                    if !matches!(output, tuliprox_core::model::TargetOutput::Xtream(_)) {
+                        return ClusterFlags::empty();
                     }
-                }
-                let mut emptied = ClusterFlags::empty();
-                for item in persist_admitted_hidden.iter().copied() {
-                    let passes = output
-                        .filter()
-                        .is_none_or(|filter| filter.filter(&ValueProvider { pli: item, match_as_ascii: false }));
-                    if passes {
-                        emptied.insert(match item.header.xtream_cluster {
+                    let source: &[PlaylistGroup] = finalized_xtream.as_deref().unwrap_or(&finalized_base);
+                    // Surviving clusters by reference, for the same
+                    // reason as the membership test above.
+                    let mut surviving_clusters = ClusterFlags::empty();
+                    for group in source {
+                        let cluster = match group.xtream_cluster {
                             XtreamCluster::Live => ClusterFlags::Live,
                             XtreamCluster::Video => ClusterFlags::Vod,
                             XtreamCluster::Series => ClusterFlags::Series,
+                        };
+                        let survives = group.channels.iter().any(|item| {
+                            output
+                                .filter()
+                                .is_none_or(|filter| filter.filter(&ValueProvider { pli: item, match_as_ascii: false }))
                         });
+                        if survives {
+                            surviving_clusters.insert(cluster);
+                        }
                     }
-                }
-                emptied.remove(surviving_clusters);
-                emptied
-            })
-            .collect()
-    };
+                    let mut emptied = ClusterFlags::empty();
+                    let admitted_hidden: &[&PlaylistItem] =
+                        persist_admitted_xtream.as_deref().unwrap_or(&persist_admitted_hidden);
+                    for item in admitted_hidden.iter().copied() {
+                        let passes = output
+                            .filter()
+                            .is_none_or(|filter| filter.filter(&ValueProvider { pli: item, match_as_ascii: false }));
+                        if passes {
+                            emptied.insert(match item.header.xtream_cluster {
+                                XtreamCluster::Live => ClusterFlags::Live,
+                                XtreamCluster::Video => ClusterFlags::Vod,
+                                XtreamCluster::Series => ClusterFlags::Series,
+                            });
+                        }
+                    }
+                    emptied.remove(surviving_clusters);
+                    emptied
+                })
+                .collect()
+        };
     // The persist filter runs during finalization, after the
     // prepare-time empty decision. A hide whose last
     // persist-admitted item is gone authorizes the empty result

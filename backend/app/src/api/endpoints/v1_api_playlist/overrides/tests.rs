@@ -1741,6 +1741,48 @@ async fn target_hidden_save_updates_the_winning_alias_entry() {
 }
 
 #[tokio::test]
+async fn target_discard_clears_the_entry_in_alias_sections_too() {
+    let fixture = fixture();
+    fixture.install_sources(
+        vec![alias_input(1, CONFIG_INPUT, "zzz-alias")],
+        vec![ConfigSource { inputs: vec![CONFIG_INPUT.intern()], targets: vec![target(1, M3U_TARGET, m3u_output())] }],
+    );
+    fixture.write_input_playlist(CONFIG_INPUT, vec![m3u_record("p1", "Alpha", "G", PlaylistItemType::Live)]);
+    write_override_file(
+        &fixture.target_file(M3U_TARGET),
+        "schema_version: 1\ninputs:\n  m3u-input:\n    live:\n      p1:\n        name: Parent\n  zzz-alias:\n    live:\n      p1:\n        hidden: true\n      p2:\n        name: Only Alias\n",
+    );
+
+    let (status, body) = fixture.get(&format!("/playlist/overrides/orphans?input={CONFIG_INPUT}")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let mut target_ids: Vec<String> = body["entries"]
+        .as_array()
+        .expect("entries")
+        .iter()
+        .filter(|entry| entry["scope"] == "target")
+        .map(|entry| entry["id"].as_str().unwrap_or_default().to_string())
+        .collect();
+    target_ids.sort();
+    assert_eq!(target_ids, vec!["p1".to_string(), "p2".to_string()], "alias entries listed once per item: {body}");
+
+    let base = fixture.revision("target", M3U_TARGET).await;
+    let discard = json!({
+        "scope": "target",
+        "name": M3U_TARGET,
+        "base_revision": base,
+        "items": [
+            { "input": CONFIG_INPUT, "kind": "live", "id": "p1" },
+            { "input": CONFIG_INPUT, "kind": "live", "id": "p2" }
+        ]
+    });
+    let (status, body) = fixture.post("/playlist/overrides/discard", discard).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let stored = std::fs::read_to_string(fixture.target_file(M3U_TARGET)).unwrap_or_default();
+    assert!(!stored.contains("p1"), "the parent and the alias entry are both gone: {stored}");
+    assert!(!stored.contains("p2"), "an alias-only entry is discarded too: {stored}");
+}
+
+#[tokio::test]
 async fn item_provenance_marks_an_unreadable_target_layer() {
     let fixture = fixture();
     fixture.install_sources(

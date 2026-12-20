@@ -2061,7 +2061,7 @@ pub fn BulkTools(props: &BulkToolsProps) -> Html {
                                 // The first attempt landed despite its
                                 // lost response: reconcile the rows
                                 // from the refreshed state and settle
-                                // the dialog. No undo is emitted, as
+                                // the dialog. It offers no undo, as
                                 // the original write and its revision
                                 // were never verified.
                                 let (patched, warning) = patch_items_with_own_patches(
@@ -2084,6 +2084,21 @@ pub fn BulkTools(props: &BulkToolsProps) -> Html {
                                 }
                                 if !patched.is_empty() {
                                     on_saved.emit((generation.clone(), Some(effective_items.clone()), patched));
+                                }
+                                // This save committed, so an older
+                                // snapshot must not stay undoable over
+                                // it. A snapshot an earlier partial
+                                // attempt of this dialog emitted stays.
+                                if let Some(callback) =
+                                    on_capture_undo.as_ref().filter(|_| current_retry.retained_undo.is_none())
+                                {
+                                    callback.emit(BulkUndoEmission {
+                                        generation: generation.clone(),
+                                        scope,
+                                        target_name: target_name.clone(),
+                                        seq: emission_seq,
+                                        payload: None,
+                                    });
                                 }
                                 pending_retry.set(BulkToolRetryState::default());
                                 tool_state.set(None);
@@ -2699,15 +2714,29 @@ pub fn merge_undo_patched_onto_current(
     patched: &[UiPlaylistItem],
     current: &[Rc<UiPlaylistItem>],
 ) -> Vec<UiPlaylistItem> {
+    // One pass per slice: a lookup per patched row would scan the
+    // whole catalog for every row of a large bulk save.
+    let wanted: HashSet<_> = patched.iter().map(|item| (item.xtream_cluster, item.virtual_id)).collect();
+    let index = |items: &[Rc<UiPlaylistItem>]| -> HashMap<_, Rc<UiPlaylistItem>> {
+        let mut map = HashMap::with_capacity(wanted.len());
+        for item in items {
+            let key = (item.xtream_cluster, item.virtual_id);
+            if wanted.contains(&key) {
+                map.entry(key).or_insert_with(|| Rc::clone(item));
+            }
+        }
+        map
+    };
+    let captured_by_key = index(captured);
+    let current_by_key = index(current);
     patched
         .iter()
         .map(|patched_item| {
             let key = (patched_item.xtream_cluster, patched_item.virtual_id);
-            let captured_item = captured.iter().find(|item| (item.xtream_cluster, item.virtual_id) == key);
-            let Some(current_item) = current.iter().find(|item| (item.xtream_cluster, item.virtual_id) == key) else {
+            let Some(current_item) = current_by_key.get(&key) else {
                 return patched_item.clone();
             };
-            let Some(captured_item) = captured_item else {
+            let Some(captured_item) = captured_by_key.get(&key) else {
                 return patched_item.clone();
             };
             let mut merged = (**current_item).clone();

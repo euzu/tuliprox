@@ -390,28 +390,42 @@ fn active_hidden_keys<'a>(
 }
 
 /// Moves the shift anchor back inside the selection when it
-/// points at a row that is no longer selected: a remaining
-/// selected row takes over, an empty selection carries no anchor.
-fn repair_anchor(set: &HashSet<u32>, anchor: &mut Option<u32>) {
-    if anchor.is_none_or(|current| !set.contains(&current)) {
-        *anchor = set.iter().next().copied();
+/// points at a row that is no longer selected or no longer in
+/// the visible order: the nearest remaining selected row in
+/// `ordered` takes over (the first such row when the old anchor
+/// has no position there), else the smallest selected id. An
+/// empty selection carries no anchor.
+fn repair_anchor(set: &HashSet<u32>, anchor: &mut Option<u32>, ordered: &[u32]) {
+    let valid =
+        anchor.is_some_and(|current| set.contains(&current) && (ordered.is_empty() || ordered.contains(&current)));
+    if valid {
+        return;
     }
+    let old_position = anchor.and_then(|current| ordered.iter().position(|vid| *vid == current));
+    let nearest = ordered
+        .iter()
+        .enumerate()
+        .filter(|(_, vid)| set.contains(vid))
+        .min_by_key(|(position, _)| (old_position.map_or(0, |old| old.abs_diff(*position)), *position))
+        .map(|(_, vid)| *vid);
+    *anchor = nearest.or_else(|| set.iter().min().copied());
 }
 
 /// Toggles one id and keeps the shift anchor inside the
 /// selection: an empty selection carries no anchor.
-fn toggle_select_state(set: &mut HashSet<u32>, anchor: &mut Option<u32>, vid: u32) {
+fn toggle_select_state(set: &mut HashSet<u32>, anchor: &mut Option<u32>, vid: u32, ordered: &[u32]) {
     if set.remove(&vid) {
-        repair_anchor(set, anchor);
+        repair_anchor(set, anchor, ordered);
     } else {
         set.insert(vid);
         *anchor = Some(vid);
     }
 }
 
-/// Selects or deselects one page of rows, repairing the shift
-/// anchor when the deselection removed it.
-fn select_page_state(set: &mut HashSet<u32>, anchor: &mut Option<u32>, vids: &[u32], select: bool) {
+/// Selects or deselects one page of rows, then repairs the
+/// shift anchor so a non-empty selection always carries one
+/// inside the visible order.
+fn select_page_state(set: &mut HashSet<u32>, anchor: &mut Option<u32>, vids: &[u32], select: bool, ordered: &[u32]) {
     for vid in vids {
         if select {
             set.insert(*vid);
@@ -419,9 +433,7 @@ fn select_page_state(set: &mut HashSet<u32>, anchor: &mut Option<u32>, vids: &[u
             set.remove(vid);
         }
     }
-    if !select {
-        repair_anchor(set, anchor);
-    }
+    repair_anchor(set, anchor, ordered);
 }
 
 fn clear_selection_state(ids: &mut HashSet<u32>, anchor: &mut Option<u32>) {
@@ -1571,9 +1583,9 @@ pub fn PlaylistExplorer(props: &PlaylistExplorerProps) -> Html {
         let filtered_items = filtered_items.clone();
         Callback::from(move |vid: u32| {
             let mut set = (*selected_ids).clone();
+            let ordered: Vec<u32> = filtered_items.iter().map(|item| item.virtual_id).collect();
             if *shift_pressed.borrow() {
                 if let Some(anchor) = *selection_anchor.borrow() {
-                    let ordered: Vec<u32> = filtered_items.iter().map(|item| item.virtual_id).collect();
                     let range = range_vids(&ordered, anchor, vid);
                     if !range.is_empty() {
                         for range_vid in range {
@@ -1586,7 +1598,7 @@ pub fn PlaylistExplorer(props: &PlaylistExplorerProps) -> Html {
             }
             {
                 let mut anchor = selection_anchor.borrow_mut();
-                toggle_select_state(&mut set, &mut anchor, vid);
+                toggle_select_state(&mut set, &mut anchor, vid, &ordered);
             }
             selected_ids.set(set);
         })
@@ -1595,11 +1607,13 @@ pub fn PlaylistExplorer(props: &PlaylistExplorerProps) -> Html {
     let handle_select_page = {
         let selected_ids = selected_ids.clone();
         let selection_anchor = selection_anchor.clone();
+        let filtered_items = filtered_items.clone();
         Callback::from(move |(vids, select): (Vec<u32>, bool)| {
             let mut set = (*selected_ids).clone();
+            let ordered: Vec<u32> = filtered_items.iter().map(|item| item.virtual_id).collect();
             {
                 let mut anchor = selection_anchor.borrow_mut();
-                select_page_state(&mut set, &mut anchor, &vids, select);
+                select_page_state(&mut set, &mut anchor, &vids, select, &ordered);
             }
             selected_ids.set(set);
         })
@@ -3774,10 +3788,10 @@ mod tests {
     fn toggling_off_the_last_item_clears_the_shift_anchor() {
         let mut selected = HashSet::new();
         let mut anchor = None;
-        toggle_select_state(&mut selected, &mut anchor, 10);
+        toggle_select_state(&mut selected, &mut anchor, 10, &[10]);
         assert_eq!(selected, HashSet::from([10]));
         assert_eq!(anchor, Some(10));
-        toggle_select_state(&mut selected, &mut anchor, 10);
+        toggle_select_state(&mut selected, &mut anchor, 10, &[10]);
         assert!(selected.is_empty());
         assert_eq!(anchor, None);
     }
@@ -3786,22 +3800,52 @@ mod tests {
     fn toggling_off_one_of_many_items_moves_the_anchor_to_a_selected_row() {
         let mut selected = HashSet::from([10, 20]);
         let mut anchor = Some(20);
-        toggle_select_state(&mut selected, &mut anchor, 20);
+        toggle_select_state(&mut selected, &mut anchor, 20, &[10, 20]);
         assert_eq!(selected, HashSet::from([10]));
         assert_eq!(anchor, Some(10), "the removed row must not stay the shift anchor");
+    }
+
+    #[test]
+    fn toggling_off_the_anchor_picks_the_nearest_remaining_row_in_view() {
+        let mut selected = HashSet::from([10, 20, 30, 99]);
+        let mut anchor = Some(20);
+        toggle_select_state(&mut selected, &mut anchor, 20, &[10, 20, 30]);
+        assert_eq!(selected, HashSet::from([10, 30, 99]));
+        assert_eq!(anchor, Some(10), "the nearest remaining visible row takes over deterministically");
+    }
+
+    #[test]
+    fn repairing_an_anchor_outside_the_view_moves_it_to_a_visible_selected_row() {
+        let mut selected = HashSet::from([10, 20, 99]);
+        let mut anchor = Some(99);
+        toggle_select_state(&mut selected, &mut anchor, 20, &[10, 20, 30]);
+        assert_eq!(selected, HashSet::from([10, 99]));
+        assert_eq!(anchor, Some(10), "an anchor outside the visible order must not survive repair");
     }
 
     #[test]
     fn deselecting_the_anchor_page_moves_it_to_a_remaining_selected_row() {
         let mut selected = HashSet::from([10, 20, 30]);
         let mut anchor = Some(20);
-        select_page_state(&mut selected, &mut anchor, &[20, 30], false);
+        select_page_state(&mut selected, &mut anchor, &[20, 30], false, &[10, 20, 30]);
         assert_eq!(selected, HashSet::from([10]));
         assert_eq!(anchor, Some(10), "the deselected anchor must not survive the page deselection");
 
-        select_page_state(&mut selected, &mut anchor, &[10], false);
+        select_page_state(&mut selected, &mut anchor, &[10], false, &[10, 20, 30]);
         assert!(selected.is_empty());
         assert_eq!(anchor, None);
+    }
+
+    #[test]
+    fn selecting_a_page_without_an_anchor_anchors_at_the_first_page_row() {
+        let mut selected = HashSet::new();
+        let mut anchor = None;
+        select_page_state(&mut selected, &mut anchor, &[10, 20], true, &[10, 20]);
+        assert_eq!(selected, HashSet::from([10, 20]));
+        assert_eq!(anchor, Some(10), "select page must leave a shift anchor inside the selection");
+
+        select_page_state(&mut selected, &mut anchor, &[30], true, &[10, 20, 30]);
+        assert_eq!(anchor, Some(10), "a valid anchor survives later page selections");
     }
 
     #[test]
