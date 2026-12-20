@@ -1145,6 +1145,7 @@ async fn verify_rewrite_patches(
             processed: processed.get(&(data.parent_name.clone(), key.clone())).cloned(),
             pending_per_target: Vec::new(),
             ambiguous: false,
+            override_layers_unreadable: false,
         };
         // Without a current value from any layer the rewrite cannot
         // be verified: the patch names an item that no source
@@ -1203,9 +1204,7 @@ async fn save_overrides(
         revision_unchanged(&base.to_string(), &current_after_verify)?;
     }
     let mut patch_items = build_patch_items(app_state, &aliases, &scope, patches).await;
-    if rewrite.is_some() {
-        patch_items.extend(masking_discard_items(app_state, &aliases, &scope, &patch_items).await?);
-    }
+    retarget_patches_to_winning_sections(app_state, &aliases, &scope, &mut patch_items).await?;
     match app_state.override_repository().apply_patches(&scope, &base, patch_items).await {
         Ok(revision) => Ok(OverrideRevisionDto { revision: revision.to_string() }),
         Err(err) => Err(write_error(app_state, &scope, err).await),
@@ -1310,9 +1309,12 @@ async fn item_provenance(
 
     let input_scope = OverrideScope::Input(parent.clone());
     let input_file = load_scope(app_state, &input_scope).await?;
-    let input_override = match &input_file.parsed {
-        OverrideParseResult::Valid { file, .. } => stored_item(file, None, kind, &id).map(fields_of),
-        _ => None,
+    let mut override_layers_unreadable = false;
+    let input_override = if let OverrideParseResult::Valid { file, .. } = &input_file.parsed {
+        stored_item(file, None, kind, &id).map(fields_of)
+    } else {
+        override_layers_unreadable = true;
+        None
     };
     let input_revision = input_file.revision.clone();
 
@@ -1325,6 +1327,8 @@ async fn item_provenance(
         let target_file = load_scope(app_state, &target_scope).await?;
         if let OverrideParseResult::Valid { file, .. } = &target_file.parsed {
             target_override = stored_item_effective(file, &parent, &aliases, kind, &id).map(fields_of);
+        } else {
+            override_layers_unreadable = true;
         }
         processed = scan_target_item(app_state, target, &aliases, &parent, kind, &id).await?;
         loaded_target = Some((target.name.clone(), target_file.revision));
@@ -1347,7 +1351,15 @@ async fn item_provenance(
         pending_per_target.push((target_name, input_pending || target_pending));
     }
 
-    Ok(OverrideProvenanceDto { provider, input_override, target_override, processed, pending_per_target, ambiguous })
+    Ok(OverrideProvenanceDto {
+        provider,
+        input_override,
+        target_override,
+        processed,
+        pending_per_target,
+        ambiguous,
+        override_layers_unreadable,
+    })
 }
 
 pub(super) async fn playlist_override_item(
@@ -1528,83 +1540,45 @@ pub(super) async fn playlist_overrides_orphans(
 // POST /playlist/overrides/discard
 // ---------------------------------------------------------------------------------------------
 
-/// A patch resetting every field, so the entry disappears once nothing is left to keep.
-/// Discard patches for alias-section entries that would mask a
-/// rewrite saved to the parent section: sections normalize to the
-/// parent and the later section wins in processing, so an alias
-/// entry for the same key must go in the same write. Target scope
-/// only; other scopes have no per-input sections to mask through.
-async fn masking_discard_items(
+/// Retargets target patches to the section whose entry processing
+/// selects: sections normalize to their parent and the later section
+/// in file order wins as a whole, so a patch saved to the parent
+/// section would stay shadowed by a winning alias entry. The patch
+/// lands on the winning entry instead, preserving its unrelated
+/// fields; a parent-only entry keeps writing to the parent. Target
+/// scope only; other scopes have no per-input sections. The
+/// repository apply below rechecks the base revision, so the
+/// retarget cannot land on a file that changed since this read.
+async fn retarget_patches_to_winning_sections(
     app_state: &Arc<AppState>,
     aliases: &InputAliasMap,
     scope: &OverrideScope,
-    patch_items: &[OverridePatchItem],
-) -> Result<Vec<OverridePatchItem>, OverrideApiError> {
+    patch_items: &mut [OverridePatchItem],
+) -> Result<(), OverrideApiError> {
     if !matches!(scope, OverrideScope::Target(_)) {
-        return Ok(Vec::new());
+        return Ok(());
     }
     let loaded = load_scope(app_state, scope).await?;
     let OverrideParseResult::Valid { file: ParsedOverrideFile::Target(file), .. } = &loaded.parsed else {
-        return Ok(Vec::new());
+        return Ok(());
     };
-    let mut discards = Vec::new();
-    for item in patch_items {
+    for item in patch_items.iter_mut() {
         let parent = item.input.clone().unwrap_or_else(|| scope.name().to_string());
+        let mut winning: Option<&String> = None;
         for (section_name, sections) in &file.inputs {
-            if section_name == &parent {
-                continue;
-            }
-            if aliases.parent_of(section_name) != Some(parent.as_str()) {
-                continue;
-            }
-            if section(sections, item.kind).contains_key(&item.id) {
-                // Reset only the fields the rewrite owns on the
-                // parent: the masking entry keeps its remaining
-                // fields (numbering, EPG assignment, ...) instead of
-                // losing the whole entry to a name or title rewrite.
-                discards.push(OverridePatchItem {
-                    kind: item.kind,
-                    input: Some(section_name.clone()),
-                    id: item.id.clone(),
-                    patch: scoped_discard_patch(&item.patch),
-                    hint: String::new(),
-                });
+            let normalized = aliases.parent_of(section_name).unwrap_or(section_name.as_str());
+            if normalized == parent && section(sections, item.kind).contains_key(&item.id) {
+                winning = Some(section_name);
             }
         }
+        if let Some(section_name) = winning {
+            item.input = Some(section_name.clone());
+        }
     }
-    Ok(discards)
+    Ok(())
 }
 
-/// Resets exactly the fields `patch` touches, for the masking
-/// alias entries a rewrite must unmask without erasing their
-/// unrelated fields.
-fn scoped_discard_patch(patch: &ItemOverridePatch) -> ItemOverridePatch {
-    fn scoped<T>(op: Option<&OverrideFieldOp<T>>) -> Option<OverrideFieldOp<T>> { op.map(|_| OverrideFieldOp::Reset) }
-    ItemOverridePatch {
-        audio_track: scoped(patch.audio_track.as_ref()),
-        cast: scoped(patch.cast.as_ref()),
-        catchup: scoped(patch.catchup.as_ref()),
-        chno: scoped(patch.chno.as_ref()),
-        director: scoped(patch.director.as_ref()),
-        epg_channel_id: scoped(patch.epg_channel_id.as_ref()),
-        genre: scoped(patch.genre.as_ref()),
-        group: scoped(patch.group.as_ref()),
-        logo: scoped(patch.logo.as_ref()),
-        logo_small: scoped(patch.logo_small.as_ref()),
-        name: scoped(patch.name.as_ref()),
-        parent_code: scoped(patch.parent_code.as_ref()),
-        plot: scoped(patch.plot.as_ref()),
-        rating: scoped(patch.rating.as_ref()),
-        rec: scoped(patch.rec.as_ref()),
-        release_date: scoped(patch.release_date.as_ref()),
-        time_shift: scoped(patch.time_shift.as_ref()),
-        title: scoped(patch.title.as_ref()),
-        tmdb: scoped(patch.tmdb.as_ref()),
-        hidden: scoped(patch.hidden.as_ref()),
-        remove_unknown: Vec::new(),
-    }
-}
-
+/// A patch resetting every field, so the entry disappears once nothing is left to keep.
 fn discard_patch(existing: Option<&ItemOverride>) -> ItemOverridePatch {
     ItemOverridePatch {
         audio_track: Some(OverrideFieldOp::Reset),

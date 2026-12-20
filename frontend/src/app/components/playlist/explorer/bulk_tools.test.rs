@@ -132,7 +132,7 @@ fn undo_capture_keeps_only_the_wanted_entries() {
     let entries = vec![entry(None, "a", "Alpha"), entry(Some("src"), "b", "Beta"), entry(Some("src"), "c", "Gamma")];
     let wanted: HashSet<(String, &'static str, String)> = HashSet::from([("src".to_string(), "live", "b".to_string())]);
     let mut out = HashMap::new();
-    collect_wanted_entries(&entries, "fallback", &wanted, &mut out);
+    collect_wanted_entries(&entries, "fallback", &wanted, &HashMap::new(), &mut out);
     assert_eq!(out.len(), 1);
     assert_eq!(
         out.get(&("src".to_string(), "live", "b".to_string())).cloned(),
@@ -229,6 +229,7 @@ fn rewrite_preview_starts_from_scope_effective_values() {
         processed: Some(fields("Target Alpha")),
         pending_per_target: Vec::new(),
         ambiguous: false,
+        override_layers_unreadable: false,
     };
     let spec = NameRewriteSpecDto::Prefix { prefix: "New ".to_string() };
 
@@ -518,6 +519,7 @@ fn captured_revisions_are_reused_for_save_and_provenance_skips_non_visible_and_s
             fields: BTreeMap::from([("name".to_string(), serde_json::Value::String("TargetName".to_string()))]),
         }],
         "target",
+        &HashMap::new(),
     );
     let prov =
         provenance_from_override_files(OverrideScopeDto::Input, Some(&target_entries), None, &item, &HashMap::new());
@@ -653,6 +655,7 @@ fn bulk_provenance_fetches_bound_in_flight_requests() {
                     processed: None,
                     pending_per_target: Vec::new(),
                     ambiguous: false,
+                    override_layers_unreadable: false,
                 }))
             }
         },
@@ -710,6 +713,7 @@ fn input_scope_save_preserves_target_row_when_target_provenance_cannot_be_read()
                 processed: None,
                 pending_per_target: Vec::new(),
                 ambiguous: false,
+                override_layers_unreadable: false,
             }))
         },
     ));
@@ -761,6 +765,7 @@ fn input_scope_save_preserves_target_row_when_target_provenance_cannot_be_read()
                 processed: None,
                 pending_per_target: Vec::new(),
                 ambiguous: false,
+                override_layers_unreadable: false,
             }))
         },
     ));
@@ -781,6 +786,36 @@ fn input_scope_save_preserves_target_row_when_target_provenance_cannot_be_read()
     ));
     assert_eq!(patched_absent[0].name.as_ref(), "Input Name");
     assert_eq!(warning_absent, None);
+
+    // 6. Target read fails and the per-item fallback answers, but
+    //    its target layer is unreadable: the absent entry is not
+    //    verified, so the row stays unchanged and the save warns.
+    let (patched_unreadable, warning_unreadable) = futures::executor::block_on(patch_items_with_provenance_using(
+        vec![(&item, &patch)],
+        OverrideScopeDto::Input,
+        Some(1),
+        Some("main"),
+        None,
+        ImdbRatingSource::Provider,
+        &HashMap::new(),
+        |_, _| async { Err("target read failed".to_string()) },
+        |_, _, _, _| async {
+            Ok(Some(OverrideProvenanceDto {
+                provider: Some(shared::model::ItemFieldsDto {
+                    name: "Provider Name".to_string(),
+                    ..Default::default()
+                }),
+                input_override: None,
+                target_override: None,
+                processed: None,
+                pending_per_target: Vec::new(),
+                ambiguous: false,
+                override_layers_unreadable: true,
+            }))
+        },
+    ));
+    assert_eq!(patched_unreadable[0].name.as_ref(), "Target Masked Name");
+    assert_eq!(warning_unreadable.as_deref(), Some("MESSAGES.PLAYLIST_EXPLORER.SAVED_REFRESH_FAILED"));
 }
 
 #[test]
@@ -876,6 +911,33 @@ fn retry_keeps_completed_inputs_separate_revalidates_failed_items_and_retains_un
 }
 
 #[test]
+fn rewrite_preview_shows_each_changed_field_with_its_own_before_value() {
+    let item = make_item(1, "42", "Movie [HD]", "Movie Title", "News", PlaylistItemType::Video);
+    let name_only = ItemOverridePatch { name: Some(OverrideFieldOp::Set("Movie".to_string())), ..Default::default() };
+    let pairs = rewrite_preview_pairs(&item, OverrideScopeDto::Input, None, &name_only);
+    assert_eq!(
+        pairs,
+        vec![("name", "Movie [HD]".to_string(), "Movie".to_string())],
+        "a name-only patch previews the name change, not the title"
+    );
+
+    let both = ItemOverridePatch {
+        name: Some(OverrideFieldOp::Set("Movie".to_string())),
+        title: Some(OverrideFieldOp::Set("Film".to_string())),
+        ..Default::default()
+    };
+    let pairs = rewrite_preview_pairs(&item, OverrideScopeDto::Input, None, &both);
+    assert_eq!(
+        pairs,
+        vec![
+            ("title", "Movie Title".to_string(), "Film".to_string()),
+            ("name", "Movie [HD]".to_string(), "Movie".to_string()),
+        ],
+        "both changed fields preview with their own before values"
+    );
+}
+
+#[test]
 fn retry_without_any_saved_row_still_counts_as_attempted() {
     let patch = ItemPatchDto {
         input: Some("input-a".to_string()),
@@ -921,6 +983,7 @@ fn retry_revalidation_stops_when_the_rewrite_changed() {
         processed: None,
         pending_per_target: Vec::new(),
         ambiguous: false,
+        override_layers_unreadable: false,
     };
     let err = revalidate_retry_patches(
         std::slice::from_ref(&confirmed),
@@ -943,6 +1006,7 @@ fn retry_revalidation_stops_when_the_rewrite_changed() {
         processed: None,
         pending_per_target: Vec::new(),
         ambiguous: false,
+        override_layers_unreadable: false,
     };
     let (patches, _items) = revalidate_retry_patches(
         std::slice::from_ref(&confirmed),
@@ -953,6 +1017,27 @@ fn retry_revalidation_stops_when_the_rewrite_changed() {
     )
     .expect("already applied needs no second save");
     assert!(patches.is_empty(), "the relative rewrite must not run twice: {patches:?}");
+
+    // The empty retry result settles the dialog only when a first
+    // attempt was recorded; a first attempt that produced no
+    // patches must not close as already applied.
+    let mut retry = BulkToolRetryState::default();
+    retry.record_attempt(BulkTool::Rewrite, &[], vec![confirmed], None, None, RetryParamSnapshot::Other);
+    assert!(
+        already_applied_retry_settles(patches.is_empty(), retry.retry_attempted_for(BulkTool::Rewrite)),
+        "a retry that needs no second write settles as already applied"
+    );
+    assert!(
+        !already_applied_retry_settles(
+            patches.is_empty(),
+            BulkToolRetryState::default().retry_attempted_for(BulkTool::Rewrite)
+        ),
+        "empty patches without a recorded attempt do not settle"
+    );
+    assert!(
+        !already_applied_retry_settles(false, retry.retry_attempted_for(BulkTool::Rewrite)),
+        "a retry with patches left still saves them"
+    );
 }
 
 #[test]
@@ -1204,7 +1289,7 @@ fn stale_rewrite_fetch_is_not_stored_after_reset() {
 }
 
 #[test]
-fn retry_restore_keeps_first_values_unless_another_editor_intervened() {
+fn retry_restore_uses_fresh_values_and_drops_undo_when_ambiguous() {
     let patch = |chno: u32| ItemPatchDto {
         input: Some("src".to_string()),
         kind: OverrideItemKind::Live,
@@ -1214,23 +1299,22 @@ fn retry_restore_keeps_first_values_unless_another_editor_intervened() {
     };
     let first_restore = vec![patch(3)];
 
-    // Fresh reads the intended value: the retry exists because the
-    // first response was lost, so the write most likely landed and
-    // the first restore point stands.
-    let merged = retry_restore_patches(&first_restore, &[patch(5)], &[patch(5)]);
+    // Fresh reads the intended value: either the lost first write
+    // landed or another editor saved the same value (a conflict).
+    // Neither restore point is safe, so the retry offers no Undo.
     assert_eq!(
-        merged[0].patch.chno,
-        Some(OverrideFieldOp::Set(3)),
-        "an intended-value capture keeps the first restore point"
+        retry_restore_patches(&first_restore, &[patch(5)], &[patch(5)]),
+        None,
+        "an intended-value capture cannot prove the first write committed"
     );
 
     // No commit yet: fresh still reads the restore value.
-    let merged = retry_restore_patches(&first_restore, &[patch(3)], &[patch(5)]);
+    let merged = retry_restore_patches(&first_restore, &[patch(3)], &[patch(5)]).expect("unambiguous");
     assert_eq!(merged[0].patch.chno, Some(OverrideFieldOp::Set(3)));
 
     // Another editor changed the number in between: Undo must
     // restore the value the retry displaced, not the first one.
-    let merged = retry_restore_patches(&first_restore, &[patch(99)], &[patch(5)]);
+    let merged = retry_restore_patches(&first_restore, &[patch(99)], &[patch(5)]).expect("unambiguous");
     assert_eq!(merged[0].patch.chno, Some(OverrideFieldOp::Set(99)), "the intervening edit is the restore point");
 
     // A proposal selected only for the retry has no first-capture
@@ -1242,14 +1326,15 @@ fn retry_restore_keeps_first_values_unless_another_editor_intervened() {
         patch: ItemOverridePatch { chno: Some(OverrideFieldOp::Set(chno)), ..Default::default() },
         hint: None,
     };
-    let merged = retry_restore_patches(&first_restore, &[patch(5), patch_for("2", 8)], &[patch(5), patch_for("2", 8)]);
+    let merged = retry_restore_patches(&first_restore, &[patch(3), patch_for("2", 8)], &[patch(5), patch_for("2", 8)])
+        .expect("unambiguous");
     assert_eq!(merged.len(), 2, "every patch being saved lands in the retry Undo snapshot");
     assert_eq!(merged[1].id, "2");
     assert_eq!(merged[1].patch.chno, Some(OverrideFieldOp::Set(8)));
 
     // An item completed by the first attempt keeps its restore
     // entry even though the retry does not save it again.
-    let merged = retry_restore_patches(&[patch(3), patch_for("2", 7)], &[patch(5)], &[patch(5)]);
+    let merged = retry_restore_patches(&[patch(3), patch_for("2", 7)], &[patch(3)], &[patch(5)]).expect("unambiguous");
     assert_eq!(merged.len(), 2);
     assert_eq!(merged[0].patch.chno, Some(OverrideFieldOp::Set(3)));
     assert_eq!(merged[1].id, "2");
@@ -1382,6 +1467,10 @@ fn provenance_matches_alias_item_under_parent_target_entry() {
     let mut aliased = (*live(1, "42", "Alpha")).clone();
     aliased.input_name = Arc::from("alias-src");
     let item = Rc::new(aliased);
+    let classes = HashMap::from([
+        ("parent-src".to_string(), vec!["parent-src".to_string(), "alias-src".to_string()]),
+        ("alias-src".to_string(), vec!["parent-src".to_string(), "alias-src".to_string()]),
+    ]);
     let target_entries = entry_fields_map(
         &[OverrideEntryDto {
             input: Some("parent-src".to_string()),
@@ -1391,11 +1480,8 @@ fn provenance_matches_alias_item_under_parent_target_entry() {
             fields: BTreeMap::from([("name".to_string(), serde_json::Value::String("TargetName".to_string()))]),
         }],
         "target",
+        &classes,
     );
-    let classes = HashMap::from([
-        ("parent-src".to_string(), vec!["parent-src".to_string(), "alias-src".to_string()]),
-        ("alias-src".to_string(), vec!["parent-src".to_string(), "alias-src".to_string()]),
-    ]);
     let prov = provenance_from_override_files(OverrideScopeDto::Input, Some(&target_entries), None, &item, &classes);
     let prov = prov.expect("target entry stored under the parent input must match the alias item");
     assert_eq!(
@@ -1428,6 +1514,50 @@ fn undo_stored_fields_find_parent_entry_for_alias_patch() {
 }
 
 #[test]
+fn undo_capture_restores_the_winning_later_entry_not_the_parent_entry() {
+    let classes = HashMap::from([
+        ("parent-src".to_string(), vec!["parent-src".to_string(), "alias-src".to_string()]),
+        ("alias-src".to_string(), vec!["parent-src".to_string(), "alias-src".to_string()]),
+    ]);
+    // File order: the alias section is stored after the parent
+    // section, so its entry is the effective one a rewrite changes.
+    let file_entries = vec![
+        OverrideEntryDto {
+            input: Some("parent-src".to_string()),
+            kind: OverrideItemKind::Live,
+            id: "42".to_string(),
+            hint: None,
+            fields: BTreeMap::from([("name".to_string(), serde_json::Value::String("Parent".to_string()))]),
+        },
+        OverrideEntryDto {
+            input: Some("alias-src".to_string()),
+            kind: OverrideItemKind::Live,
+            id: "42".to_string(),
+            hint: None,
+            fields: BTreeMap::from([("name".to_string(), serde_json::Value::String("Alias".to_string()))]),
+        },
+    ];
+    let wanted: HashSet<(String, &'static str, String)> =
+        HashSet::from([("parent-src".to_string(), "live", "42".to_string())]);
+    let mut entries: HashMap<(String, &'static str, String), BTreeMap<String, serde_json::Value>> = HashMap::new();
+    collect_wanted_entries(&file_entries, "parent-src", &wanted, &classes, &mut entries);
+    let patch = ItemPatchDto {
+        input: Some("parent-src".to_string()),
+        kind: OverrideItemKind::Live,
+        id: "42".to_string(),
+        patch: ItemOverridePatch { name: Some(OverrideFieldOp::Set("New Alias".to_string())), ..Default::default() },
+        hint: None,
+    };
+    let fields = undo_stored_fields(&entries, &patch, &classes).expect("the winning entry must be found");
+    let restore = previous_patch_from_entry(fields, &patch.patch);
+    assert_eq!(
+        restore.name,
+        Some(OverrideFieldOp::Set("Alias".to_string())),
+        "undo must restore the effective alias value the rewrite replaced"
+    );
+}
+
+#[test]
 fn filter_wanted_entries_keeps_only_wanted_identities() {
     let entry = |input: &str, id: &str| OverrideEntryDto {
         input: Some(input.to_string()),
@@ -1439,7 +1569,7 @@ fn filter_wanted_entries_keeps_only_wanted_identities() {
     let entries = vec![entry("parent-src", "1"), entry("parent-src", "2"), entry("other-src", "1")];
     let wanted: HashSet<(String, &'static str, String)> =
         HashSet::from([("parent-src".to_string(), "live", "1".to_string())]);
-    let kept = filter_wanted_entries(&entries, "alias-src", &wanted);
+    let kept = filter_wanted_entries(&entries, "alias-src", &wanted, &HashMap::new());
     assert_eq!(kept.len(), 1, "only the wanted parent entry is kept: {kept:?}");
     assert_eq!(kept[0].id, "1");
     assert_eq!(kept[0].input.as_deref(), Some("parent-src"));

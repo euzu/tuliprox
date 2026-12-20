@@ -88,8 +88,10 @@ pub struct AppState {
     /// Stamp resets owed per metadata storage path after a failed
     /// save: a returning track whose reset could not be saved keeps
     /// its obligation here, scoped to the captured storage path,
-    /// until a retry clears it. Kept in memory only: a restart
-    /// re-derives live stamps from the catalog on the next rebuild.
+    /// until a retry clears it. The obligation is also persisted in
+    /// the override store, so a restart re-derives it and the next
+    /// prune honors it instead of counting the absence from the old
+    /// stamp.
     pub music_pending_stamp_resets:
         Arc<std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, std::collections::HashSet<String>>>>,
     /// Per-target music catalogs written by target runs, read lazily.

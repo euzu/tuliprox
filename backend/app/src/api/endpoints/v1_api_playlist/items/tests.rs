@@ -1700,6 +1700,52 @@ async fn production_hidden_opener_reads_enabled_m3u_alias_databases() {
 }
 
 #[tokio::test]
+async fn production_hidden_opener_keeps_parent_rows_when_an_alias_database_is_missing() {
+    let fixture = hidden_fixture();
+    let app_config = &fixture.app_state.app_config;
+    let storage_dir = app_config.config.load().storage_dir.clone();
+    let mut parent_input = (*app_config.sources.load().inputs[0]).clone();
+    parent_input.aliases = Some(vec![tuliprox_core::model::ConfigInputAlias {
+        id: 2,
+        name: "input-a-alias".intern(),
+        url: "http://provider.example/alias.m3u".to_string(),
+        username: None,
+        password: None,
+        priority: 0,
+        max_connections: 1,
+        exp_date: None,
+        enabled: true,
+        stalker: None,
+        account_disabled_reason: None,
+    }]);
+    let parent_arc = Arc::new(parent_input);
+    // Only the parent database exists: the alias has not stored its
+    // first playlist yet.
+    let mut record = m3u_item(1, "p1", "Parent One", "News", None);
+    record.input_name = "input-a".intern();
+    let group_name = record.group.clone();
+    let group = shared::model::PlaylistGroup {
+        id: 1,
+        title: group_name,
+        xtream_cluster: XtreamCluster::Live,
+        channels: vec![PlaylistItem::from(&record)],
+    };
+    let storage_path = crate::repository::get_input_storage_path("input-a", &storage_dir).await.unwrap();
+    let path = crate::repository::get_input_m3u_playlist_file_path(&storage_path, &Arc::from("input-a"));
+    crate::repository::persist_input_m3u_playlist(app_config, &path, &[group]).await.unwrap();
+
+    let mut opener = production_hidden_opener(&fixture.app_state);
+    let mut stream =
+        opener(Arc::clone(&parent_arc), XtreamCluster::Live).await.expect("the opened parent stream resolves rows");
+    let mut names = Vec::new();
+    while let Some(entry) = futures::StreamExt::next(&mut stream).await {
+        names.push(entry.unwrap().name.to_string());
+    }
+    assert_eq!(names, vec!["Parent One".to_string()]);
+    assert!(stream.skipped_records() > 0, "the missing alias stream marks the group incomplete");
+}
+
+#[tokio::test]
 async fn hidden_overlay_unhide_last_item_caches_the_empty_result() {
     let fixture = hidden_fixture();
     set_hidden(&fixture, "101", true).await;

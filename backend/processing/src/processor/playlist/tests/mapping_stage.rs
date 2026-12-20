@@ -12,6 +12,23 @@ use tuliprox_core::{
     utils::FileLockManager,
 };
 
+pub(super) fn build_rhai_mapping(id: &str, stage: MappingStage, script: &str) -> CompiledMapping {
+    CompiledMapping {
+        id: id.to_string(),
+        match_as_ascii: false,
+        stage,
+        rules: vec![CompiledMappingRule {
+            name: None,
+            filter: get_filter(r#"name ~ ".*""#, None).expect("filter parses"),
+            program: MappingProgram::Rhai(
+                tuliprox_core::scripting::MappingScript::compile(script).expect("script compiles"),
+            ),
+        }],
+        counters: vec![],
+        templates: None,
+    }
+}
+
 pub(super) fn build_mapping(id: &str, stage: MappingStage, script: &str) -> CompiledMapping {
     CompiledMapping {
         id: id.to_string(),

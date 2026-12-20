@@ -1708,6 +1708,64 @@ async fn target_rewrite_uses_alias_scoped_base_and_clears_masking_entry() {
 }
 
 #[tokio::test]
+async fn target_hidden_save_updates_the_winning_alias_entry() {
+    let fixture = fixture();
+    fixture.install_sources(
+        vec![alias_input(1, CONFIG_INPUT, "zzz-alias")],
+        vec![ConfigSource { inputs: vec![CONFIG_INPUT.intern()], targets: vec![target(1, M3U_TARGET, m3u_output())] }],
+    );
+    fixture.write_input_playlist(CONFIG_INPUT, vec![m3u_record("p1", "Alpha", "G", PlaylistItemType::Live)]);
+    // Sections iterate in name order, so the zzz-alias entry wins
+    // whole-entry over the parent entry.
+    write_override_file(
+        &fixture.target_file(M3U_TARGET),
+        "schema_version: 1\ninputs:\n  m3u-input:\n    live:\n      p1:\n        name: Parent\n        hidden: false\n  zzz-alias:\n    live:\n      p1:\n        name: Alias\n        chno: 7\n        hidden: true\n",
+    );
+
+    let base = fixture.revision("target", M3U_TARGET).await;
+    let body = save_body(
+        "target",
+        M3U_TARGET,
+        &base,
+        json!([patch(Some(CONFIG_INPUT), "live", "p1", json!({ "hidden": { "op": "set", "value": false } }))]),
+    );
+    let (status, body) = fixture.post("/playlist/overrides", body).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let (status, body) =
+        fixture.get(&format!("/playlist/overrides/item?input={CONFIG_INPUT}&kind=live&id=p1&target_id=1")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["target_override"]["hidden"], false, "Show must reach the effective entry: {body}");
+    assert_eq!(body["target_override"]["name"], "Alias", "unrelated winning fields stay: {body}");
+    assert_eq!(body["target_override"]["chno"], 7, "unrelated winning fields stay: {body}");
+}
+
+#[tokio::test]
+async fn item_provenance_marks_an_unreadable_target_layer() {
+    let fixture = fixture();
+    fixture.install_sources(
+        vec![alias_input(1, CONFIG_INPUT, "zzz-alias")],
+        vec![ConfigSource { inputs: vec![CONFIG_INPUT.intern()], targets: vec![target(1, M3U_TARGET, m3u_output())] }],
+    );
+    fixture.write_input_playlist(CONFIG_INPUT, vec![m3u_record("p1", "Alpha", "G", PlaylistItemType::Live)]);
+    write_override_file(
+        &fixture.target_file(M3U_TARGET),
+        "schema_version: 1\ninputs:\n  m3u-input:\n    live:\n      p1:\n        name: Parent\n",
+    );
+
+    let url = format!("/playlist/overrides/item?input={CONFIG_INPUT}&kind=live&id=p1&target_id=1");
+    let (status, body) = fixture.get(&url).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["override_layers_unreadable"], Value::Null, "a verified file reports no unreadable layer: {body}");
+
+    write_override_file(&fixture.target_file(M3U_TARGET), "inputs: [unclosed\n");
+    let (status, body) = fixture.get(&url).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["override_layers_unreadable"], true, "a malformed target file must be marked: {body}");
+    assert_eq!(body["target_override"], Value::Null, "the unreadable layer carries no entry: {body}");
+}
+
+#[tokio::test]
 async fn rewrite_save_preserves_unrelated_fields_of_masking_alias_entry() {
     let fixture = fixture();
     fixture.install_sources(
@@ -1736,6 +1794,39 @@ async fn rewrite_save_preserves_unrelated_fields_of_masking_alias_entry() {
     assert!(stored.contains("name: Alias"), "the rewritten parent entry is stored: {stored}");
     assert!(stored.contains("chno: 7"), "the alias numbering the rewrite did not select survives: {stored}");
     assert!(stored.contains("epg_channel_id: chan1"), "the alias EPG assignment survives: {stored}");
+}
+
+#[tokio::test]
+async fn rewrite_save_applies_to_the_winning_alias_entry() {
+    let fixture = fixture();
+    fixture.install_sources(
+        vec![alias_input(1, CONFIG_INPUT, "zzz-alias")],
+        vec![ConfigSource { inputs: vec![CONFIG_INPUT.intern()], targets: vec![target(1, M3U_TARGET, m3u_output())] }],
+    );
+    fixture.write_input_playlist(CONFIG_INPUT, vec![m3u_record("p1", "Alpha [HD]", "G", PlaylistItemType::Live)]);
+    write_override_file(
+        &fixture.target_file(M3U_TARGET),
+        "schema_version: 1\ninputs:\n  m3u-input:\n    live:\n      p1:\n        name: Parent [HD]\n  zzz-alias:\n    live:\n      p1:\n        name: Alias [HD]\n        chno: 7\n",
+    );
+
+    let base = fixture.revision("target", M3U_TARGET).await;
+    let mut body = save_body(
+        "target",
+        M3U_TARGET,
+        &base,
+        json!([patch(Some(CONFIG_INPUT), "live", "p1", json!({ "name": set("Alias") }))]),
+    );
+    body["rewrite"] = json!({ "mode": "regex", "pattern": "^(.*) \\[HD\\]$", "replacement": "$1" });
+    let (status, body) = fixture.post("/playlist/overrides", body).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let stored = std::fs::read_to_string(fixture.target_file(M3U_TARGET)).expect("target override file");
+    assert!(stored.contains("Parent [HD]"), "the shadowed parent entry keeps its own name: {stored}");
+    let (status, body) =
+        fixture.get(&format!("/playlist/overrides/item?input={CONFIG_INPUT}&kind=live&id=p1&target_id=1")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["target_override"]["name"], "Alias", "the effective entry carries the rewritten name: {body}");
+    assert_eq!(body["target_override"]["chno"], 7, "the effective entry keeps its numbering: {body}");
 }
 
 #[tokio::test]

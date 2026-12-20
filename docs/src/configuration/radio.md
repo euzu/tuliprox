@@ -11,6 +11,10 @@ Stations need the music catalog from a scan directory with `content_type: music`
 catalog entries the same way target filters do (see [Music API](./music-api.md) for the catalog a station
 sees). An empty filter plays every track.
 
+Each station encoder is an `ffmpeg` process, so a standalone installation needs `ffmpeg` on `PATH`
+before any station can start; without it, encoder startup fails and station streams answer `503`. The
+Docker image already includes `ffmpeg` and needs no extra step.
+
 ## YAML example
 
 ```yaml
@@ -84,6 +88,10 @@ starts with a length byte (the block holds that many 16-byte units, padded with 
 alongside `icy-name`. Clients without `Icy-MetaData: 1` receive plain audio with `icy-name` and no
 `icy-metaint` header.
 
+One exception: while the title has not changed since the last block, the interval carries a zero-length
+block instead (a single `0` length byte with no `StreamTitle` text). Clients must not expect a title
+after every interval; the title changes only at track boundaries.
+
 ## Idle policies
 
 What a station pipeline does while nobody listens:
@@ -133,6 +141,8 @@ Station streams can answer `503` with a `Retry-After` header. The meaning depend
   `Retry-After` carries the backoff seconds.
 - **Station unavailable.** The pipeline could not start for another reason; check the server log for the
   station name. `Retry-After` is 5 seconds.
+- **`ffmpeg` not found.** A standalone installation without `ffmpeg` on `PATH` cannot start any station
+  encoder. Install `ffmpeg` so the server finds it at startup; the Docker image already includes it.
 
 A station that does not exist in the target answers `404` instead. In the Web UI, a station card without a
 now playing line means the playout has no current track (usually an empty collection); the stream itself

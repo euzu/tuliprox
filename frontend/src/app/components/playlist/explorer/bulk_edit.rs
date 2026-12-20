@@ -514,6 +514,10 @@ pub struct BulkEditPanelProps {
     pub all_items: Option<Id<Vec<Rc<UiPlaylistItem>>>>,
     #[prop_or_default]
     pub on_capture_undo: Option<Callback<BulkUndoEmission>>,
+    /// Undo save sequence cell owned by the Explorer, shared with
+    /// the bulk tools; a panel-local cell when unset.
+    #[prop_or_default]
+    pub save_seq: Option<Rc<std::cell::RefCell<u64>>>,
     pub on_close: Callback<()>,
     pub on_saved: Callback<BulkSavedRows>,
 }
@@ -531,8 +535,11 @@ pub fn BulkEditPanel(props: &BulkEditPanelProps) -> Html {
     let is_saving = use_state(|| false);
     // Save-start sequence shared with the bulk tools below: an
     // older save finishing last must not replace the newer
-    // save's undo snapshot.
-    let undo_save_seq = use_mut_ref(|| 0u64);
+    // save's undo snapshot. The Explorer owns the cell when it
+    // passes one, so reopening this panel keeps numbering ahead
+    // of the sequences the Explorer already accepted.
+    let local_save_seq = use_mut_ref(|| 0u64);
+    let undo_save_seq = props.save_seq.clone().unwrap_or_else(|| local_save_seq.clone());
     let confirm_open = use_state(|| false);
     let results_summary = use_state(|| None::<BulkResultsSummary>);
     let placement_state = use_state(BulkPlacementState::default);
@@ -616,11 +623,7 @@ pub fn BulkEditPanel(props: &BulkEditPanelProps) -> Html {
             if *is_saving {
                 return;
             }
-            let emission_seq = {
-                let mut value = undo_save_seq.borrow_mut();
-                *value = value.wrapping_add(1).max(1);
-                *value
-            };
+            let emission_seq = crate::app::components::playlist::explorer::allocate_undo_save_seq(&undo_save_seq);
             confirm_open.set(false);
             is_saving.set(true);
             placement_state.set(BulkPlacementState::Idle);
@@ -801,7 +804,11 @@ pub fn BulkEditPanel(props: &BulkEditPanelProps) -> Html {
                         }
 
                         if !patched_items.is_empty() {
-                            on_saved.emit((expected_gen.clone(), None, patched_items));
+                            // Pass the save-start rows so the completion
+                            // merges onto the current catalog rows: a
+                            // concurrent Group save edit to the same row
+                            // survives instead of being replaced.
+                            on_saved.emit((expected_gen.clone(), Some((*items).clone()), patched_items));
                         }
 
                         results_summary.set(Some(summary));
@@ -900,7 +907,10 @@ pub fn BulkEditPanel(props: &BulkEditPanelProps) -> Html {
                         if let Some(warning) = prov_warning {
                             services.toastr.warning(translate_bulk_error(&translate, &warning));
                         }
-                        on_saved.emit((expected_gen.clone(), None, patched_items));
+                        // Same merge contract as the input branch above:
+                        // save-start rows ride along so a concurrent
+                        // Group save edit survives this completion.
+                        on_saved.emit((expected_gen.clone(), Some((*items).clone()), patched_items));
                     }
 
                     if plan.place_group {

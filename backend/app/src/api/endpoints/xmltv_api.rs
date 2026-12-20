@@ -135,7 +135,8 @@ pub(in crate::api) fn get_epg_path_for_target_by_type_checked(
         TargetType::Strm | TargetType::HdHomeRun | TargetType::Plugin | TargetType::Subsonic => return Ok(None),
     };
     match std::fs::metadata(&epg_path) {
-        Ok(_) => Ok(Some(epg_path)),
+        Ok(metadata) if metadata.is_file() => Ok(Some(epg_path)),
+        Ok(_) => Ok(None),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
             trace!("Can't find epg file for {} target: {}", target.name, epg_path.to_str().unwrap_or("?"));
             Ok(None)
@@ -1316,6 +1317,33 @@ mod tests {
             fs::set_permissions(&xtream_storage, fs::Permissions::from_mode(0o755)).expect("restore storage dir");
             assert!(result.is_err(), "inaccessible guide must be an error, got {result:?}");
         }
+    }
+
+    #[test]
+    fn get_epg_path_checked_treats_a_directory_at_the_xtream_guide_as_absent() {
+        let dir = tempdir().expect("temp dir");
+        let config = test_config_with_storage(dir.path().to_string_lossy().as_ref());
+        let target = test_target_with_xtream_and_m3u();
+
+        let xtream_storage = crate::repository::xtream_get_storage_path(&config, &target.name).expect("xtream storage");
+        let xtream_epg = crate::repository::xtream_get_epg_file_path_for_target(&xtream_storage);
+        fs::create_dir_all(&xtream_epg).expect("create xtream guide directory");
+        let m3u_storage = crate::repository::get_target_storage_path(&config, &target.name).expect("m3u storage");
+        let m3u_epg = crate::repository::m3u_get_epg_file_path_for_target(&m3u_storage);
+        fs::create_dir_all(m3u_epg.parent().expect("m3u epg parent")).expect("create m3u dir");
+        fs::write(&m3u_epg, b"m3u").expect("write m3u epg");
+
+        assert_eq!(
+            super::get_epg_path_for_target_by_type_checked(&config, &target, TargetType::Xtream)
+                .expect("xtream checked"),
+            None,
+            "a directory is not a readable guide database"
+        );
+        assert_eq!(
+            super::get_epg_path_for_target_by_type_checked(&config, &target, TargetType::M3u).expect("m3u checked"),
+            Some(m3u_epg),
+            "the M3U fallback stays reachable"
+        );
     }
 
     #[test]

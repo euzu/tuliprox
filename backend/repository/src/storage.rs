@@ -384,6 +384,16 @@ pub fn write_radio_lineup_marker(target_path: &Path) -> Result<(), TuliproxError
     std::fs::write(&marker, b"").map_err(|err| TuliproxError::RepositoryPlaylist(format!("radio lineup marker: {err}")))
 }
 
+/// Removes the radio lineup publication marker of a target. A
+/// missing marker is not an error.
+pub fn remove_radio_lineup_marker(target_path: &Path) -> Result<(), TuliproxError> {
+    match std::fs::remove_file(radio_lineup_marker_path(target_path)) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(TuliproxError::RepositoryPlaylist(format!("radio lineup marker remove: {err}"))),
+    }
+}
+
 /// Whether a lineup was published for the target before. `Ok(false)`
 /// means the marker is confirmed absent (the target never
 /// published). A lookup that fails for another reason returns the

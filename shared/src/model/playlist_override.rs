@@ -1078,6 +1078,10 @@ pub struct OverrideProvenanceDto {
     /// The override key resolves to more than one item of the input.
     #[serde(default)]
     pub ambiguous: bool,
+    /// A backing override file could not be read or parsed, so a
+    /// missing layer value above is not a verified absence.
+    #[serde(default, skip_serializing_if = "crate::defaults::is_false")]
+    pub override_layers_unreadable: bool,
 }
 
 /// Orphan state of one override entry.
