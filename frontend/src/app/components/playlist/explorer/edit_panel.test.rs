@@ -41,6 +41,7 @@ fn reset_in_target_falls_back_to_input_label() {
         processed: None,
         pending_per_target: vec![],
         ambiguous: false,
+        override_layers_unreadable: false,
     };
 
     let fallback = reset_fallback(OverrideScopeDto::Target, "group", &provenance);
@@ -64,6 +65,7 @@ fn reset_fallback_reports_cleared_values() {
         processed: None,
         pending_per_target: vec![],
         ambiguous: false,
+        override_layers_unreadable: false,
     };
 
     let fallback = reset_fallback(OverrideScopeDto::Target, "group", &provenance);
@@ -80,6 +82,7 @@ fn reset_fallback_and_field_provenance_handle_rating() {
         processed: None,
         pending_per_target: vec![],
         ambiguous: false,
+        override_layers_unreadable: false,
     };
 
     let fallback = reset_fallback(OverrideScopeDto::Input, "rating", &provenance_with_rating);
@@ -98,6 +101,7 @@ fn reset_fallback_and_field_provenance_handle_rating() {
         processed: None,
         pending_per_target: vec![],
         ambiguous: false,
+        override_layers_unreadable: false,
     };
     let fallback_none = reset_fallback(OverrideScopeDto::Input, "rating", &provenance_without_rating);
     assert_eq!(fallback_none.source, FallbackSource::Provider);
@@ -229,6 +233,7 @@ fn patch_playlist_item_resets_fields_and_clears_edited_when_no_deltas_remain() {
         processed: None,
         pending_per_target: vec![],
         ambiguous: false,
+        override_layers_unreadable: false,
     };
 
     let mut deltas = FieldDeltas::default();
@@ -736,6 +741,7 @@ fn rating_reset_restores_provider_rating_and_keeps_imdb_origin() {
         processed: None,
         pending_per_target: Vec::new(),
         ambiguous: false,
+        override_layers_unreadable: false,
     };
     let reset = ItemOverridePatch { rating: Some(OverrideFieldOp::Reset), ..Default::default() };
 
@@ -799,6 +805,7 @@ fn rating_reset_target_scope_falls_back_to_input_override_set() {
         processed: None,
         pending_per_target: Vec::new(),
         ambiguous: false,
+        override_layers_unreadable: false,
     };
     let reset = ItemOverridePatch { rating: Some(OverrideFieldOp::Reset), ..Default::default() };
     let overridden = UiPlaylistItem {
@@ -831,6 +838,7 @@ fn rating_reset_target_scope_falls_back_to_input_override_clear() {
         processed: None,
         pending_per_target: Vec::new(),
         ambiguous: false,
+        override_layers_unreadable: false,
     };
     let reset = ItemOverridePatch { rating: Some(OverrideFieldOp::Reset), ..Default::default() };
     let overridden = UiPlaylistItem {
@@ -863,6 +871,7 @@ fn rating_reset_input_scope_falls_back_to_provider() {
         processed: None,
         pending_per_target: Vec::new(),
         ambiguous: false,
+        override_layers_unreadable: false,
     };
     let reset = ItemOverridePatch { rating: Some(OverrideFieldOp::Reset), ..Default::default() };
     let overridden = UiPlaylistItem {
@@ -909,6 +918,7 @@ fn rating_reset_never_falls_back_to_processed_record() {
         processed: Some(ItemFieldsDto { rating: Some(9.0), ..Default::default() }),
         pending_per_target: Vec::new(),
         ambiguous: false,
+        override_layers_unreadable: false,
     };
     let reset = ItemOverridePatch { rating: Some(OverrideFieldOp::Reset), ..Default::default() };
     let overridden = UiPlaylistItem {
@@ -949,6 +959,7 @@ fn target_reset_resolves_input_override_layer_for_text_fields() {
         processed: Some(ItemFieldsDto { group: "Target Group".to_string(), ..Default::default() }),
         pending_per_target: Vec::new(),
         ambiguous: false,
+        override_layers_unreadable: false,
     };
     let reset = ItemOverridePatch {
         name: Some(OverrideFieldOp::Reset),
@@ -1018,6 +1029,7 @@ fn input_scope_edit_keeps_fields_the_target_overrides() {
         processed: None,
         pending_per_target: Vec::new(),
         ambiguous: false,
+        override_layers_unreadable: false,
     };
     let item = UiPlaylistItem { name: Arc::from("Shown Name"), group: Arc::from("Target Group"), ..Default::default() };
 
@@ -1075,6 +1087,7 @@ fn get_unknown_fields_excludes_hidden_and_keeps_truly_unknown_keys() {
         processed: None,
         pending_per_target: Vec::new(),
         ambiguous: false,
+        override_layers_unreadable: false,
     };
 
     let unknown = get_unknown_fields(OverrideScopeDto::Target, Some(&provenance));

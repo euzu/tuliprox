@@ -846,7 +846,10 @@ pub(crate) async fn prepare_playlist_for_target<
         epg: new_epg,
         processing: aggregate_outcome.to_stats(),
         accepted_empty_clusters,
-        intentional_empty: aggregate_outcome.hidden_eligible_removed > 0 && all_inputs_post_empty,
+        // Only a hidden candidate that survived the AfterEpg replay
+        // is evidence; one the replay discarded would not have
+        // published either.
+        intentional_empty: !hidden_items_final.is_empty() && all_inputs_post_empty,
         hidden_eligible_items: hidden_items_final,
         analytics_input,
         overrides: target_overrides,
@@ -1140,6 +1143,62 @@ pub(crate) fn apply_plugin_chnos(playlist: &mut [PlaylistGroup], numbers: &HashM
         }
     }
     assigned
+}
+
+/// Hidden candidates at the channel numbers finalization would
+/// have assigned them next to the actual survivors of the base
+/// view: plugin numbers and locked overrides apply first, then
+/// the sequential assignment skips every number a survivor
+/// holds. Only the candidate clones change; survivors keep the
+/// numbers they were published with.
+fn finalized_hidden_items(
+    hidden: &[PlaylistItem],
+    survivors: &[PlaylistGroup],
+    plugin_numbers: Option<&HashMap<ChnoKey, u32>>,
+    locked: Option<&HashMap<UUIDType, Arc<ItemOverride>>>,
+) -> Vec<PlaylistItem> {
+    if hidden.is_empty() {
+        return Vec::new();
+    }
+    let mut survivor_counts: HashMap<UUIDType, usize> = HashMap::new();
+    for channel in survivors.iter().flat_map(|group| &group.channels) {
+        *survivor_counts.entry(*channel.header.get_uuid()).or_default() += 1;
+    }
+    let mut union: Vec<PlaylistGroup> = survivors.to_vec();
+    for item in hidden {
+        if let Some(group) = union
+            .iter_mut()
+            .find(|group| group.title == item.header.group && group.xtream_cluster == item.header.xtream_cluster)
+        {
+            group.channels.push(item.clone());
+        } else {
+            union.push(PlaylistGroup {
+                id: 0,
+                title: item.header.group.clone(),
+                xtream_cluster: item.header.xtream_cluster,
+                channels: vec![item.clone()],
+            });
+        }
+    }
+    if let Some(numbers) = plugin_numbers.filter(|numbers| !numbers.is_empty()) {
+        apply_plugin_chnos(&mut union, numbers);
+    }
+    if let Some(locked) = locked.filter(|locked| !locked.is_empty()) {
+        reapply_to_groups(&mut union, locked);
+    }
+    assign_channel_no_playlist(&mut union);
+    let mut seen: HashMap<UUIDType, usize> = HashMap::new();
+    let mut finalized = Vec::with_capacity(hidden.len());
+    for channel in union.iter().flat_map(|group| &group.channels) {
+        let uuid = *channel.header.get_uuid();
+        let occurrence = seen.entry(uuid).or_default();
+        let index = *occurrence;
+        *occurrence += 1;
+        if index >= survivor_counts.get(&uuid).copied().unwrap_or(0) {
+            finalized.push(channel.clone());
+        }
+    }
+    finalized
 }
 
 /// Runs once per view (base, and Xtream when curation emits one).
@@ -1571,6 +1630,10 @@ async fn finalize_target_views<E: EventSink + Clone + 'static, M: MetadataUpdate
     if ctx.replace_target_contents && report.hooks.iter().any(|hook| hook.errors > 0) {
         return (Err(vec![TuliproxError::Plugin("A target finalization plugin failed".to_string())]), errors);
     }
+    // Judge hidden candidates at their finalized channel numbers,
+    // not the raw numbers they kept when the partition took them
+    // out of the pipeline.
+    let hidden_eligible_items = finalized_hidden_items(&hidden_eligible_items, &finalized_base, chnos.as_ref(), locked);
     drop(locked_map);
     retain_epg_referenced_by_groups(&finalized_base, &mut new_epg);
 

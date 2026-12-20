@@ -145,6 +145,29 @@ pub fn rewrite_scope_base(
     resolved.unwrap_or(displayed)
 }
 
+/// Preview pairs of one rewrite patch: one `(field, before, after)`
+/// per field the patch sets, each read from that same field, so a
+/// name-only patch previews the name change and a patch changing
+/// both fields previews both.
+pub fn rewrite_preview_pairs(
+    item: &UiPlaylistItem,
+    scope: OverrideScopeDto,
+    provenance: Option<&OverrideProvenanceDto>,
+    patch: &ItemOverridePatch,
+) -> Vec<(&'static str, String, String)> {
+    let mut pairs = Vec::new();
+    for field in ["title", "name"] {
+        let op = if field == "title" { &patch.title } else { &patch.name };
+        if let Some(OverrideFieldOp::Set(after)) = op {
+            let before = rewrite_scope_base(item, scope, provenance, field);
+            if after != &before {
+                pairs.push((field, before, after.clone()));
+            }
+        }
+    }
+    pairs
+}
+
 /// Rewrites the selection preview-side: live items rewrite `name`, VOD and series rewrite
 /// `title` and `name` (the fields the single-item editor edits). Items whose result is empty
 /// land in the skipped list by display title and get no patch. Every rewrite starts from
@@ -619,15 +642,22 @@ pub fn item_needs_provider_provenance(
         || field_uncovered(matches!(patch.chno, Some(OverrideFieldOp::Reset)), "chno")
 }
 
-/// Builds per-item entry lookup from one override file.
-pub fn entry_fields_map(entries: &[OverrideEntryDto], fallback_input: &str) -> OverrideEntryFieldMap {
-    entries
-        .iter()
-        .map(|entry| {
-            let parent = entry.input.clone().unwrap_or_else(|| fallback_input.to_string());
-            ((parent, entry.kind, entry.id.clone()), entry.fields.clone())
-        })
-        .collect()
+/// Builds per-item entry lookup from one override file, keyed by
+/// the resolved parent input. Entries arrive in file order, so a
+/// later section that normalizes to the same parent overwrites an
+/// earlier one: the map holds the effective (winning) entry.
+pub fn entry_fields_map(
+    entries: &[OverrideEntryDto],
+    fallback_input: &str,
+    classes: &HashMap<String, Vec<String>>,
+) -> OverrideEntryFieldMap {
+    let mut map = OverrideEntryFieldMap::new();
+    for entry in entries {
+        let section = entry.input.as_deref().unwrap_or(fallback_input);
+        let parent = resolved_parent_input(classes, section);
+        map.insert((parent, entry.kind, entry.id.clone()), entry.fields.clone());
+    }
+    map
 }
 
 /// The stored fields of `item` in one override-file map. The item
@@ -640,17 +670,7 @@ fn entry_for_item(
     classes: &HashMap<String, Vec<String>>,
 ) -> Option<BTreeMap<String, serde_json::Value>> {
     let (input, kind, id) = item_override_key(item);
-    if let Some(fields) = map.get(&(input.clone(), kind, id.clone())) {
-        return Some(fields.clone());
-    }
-    for member in hidden_input_class(classes, &input) {
-        if member != input {
-            if let Some(fields) = map.get(&(member, kind, id.clone())) {
-                return Some(fields.clone());
-            }
-        }
-    }
-    None
+    map.get(&(resolved_parent_input(classes, &input), kind, id)).cloned()
 }
 
 /// Builds file-derived provenance for `item` without per-item server round trips.
@@ -682,6 +702,7 @@ pub fn provenance_from_override_files(
         processed: None,
         pending_per_target: Vec::new(),
         ambiguous: false,
+        override_layers_unreadable: false,
     })
 }
 
@@ -748,28 +769,32 @@ fn collect_wanted_entries(
     entries: &[OverrideEntryDto],
     key_name: &str,
     wanted: &HashSet<(String, &'static str, String)>,
+    classes: &HashMap<String, Vec<String>>,
     out: &mut HashMap<(String, &'static str, String), BTreeMap<String, serde_json::Value>>,
 ) {
+    // Sections normalize to their parent and the later section in
+    // file order wins whole-entry, so insertion overwrites an
+    // earlier section of the same parent: the map ends with the
+    // effective entry a save changes.
     for entry in entries {
-        let parent = entry.input.clone().unwrap_or_else(|| key_name.to_string());
-        let key = (parent, kind_key(entry.kind), entry.id.clone());
+        let section = entry.input.as_deref().unwrap_or(key_name);
+        let key = (resolved_parent_input(classes, section), kind_key(entry.kind), entry.id.clone());
         if wanted.contains(&key) {
             out.insert(key, entry.fields.clone());
         }
     }
 }
 
-/// The stored fields of the entry `patch` restores from, found under any member of the
-/// patch input identity class (stored entries carry the parent name).
+/// The stored fields of the entry `patch` restores from: the
+/// effective entry of the patch input identity class, which the
+/// capture keyed by resolved parent with the later section winning.
 fn undo_stored_fields<'a>(
     entries: &'a HashMap<(String, &'static str, String), BTreeMap<String, serde_json::Value>>,
     patch: &ItemPatchDto,
     classes: &HashMap<String, Vec<String>>,
 ) -> Option<&'a BTreeMap<String, serde_json::Value>> {
-    let parent = patch.input.clone().unwrap_or_default();
-    hidden_input_class(classes, &parent)
-        .iter()
-        .find_map(|member| entries.get(&(member.clone(), kind_key(patch.kind), patch.id.clone())))
+    let parent = resolved_parent_input(classes, patch.input.as_deref().unwrap_or_default());
+    entries.get(&(parent, kind_key(patch.kind), patch.id.clone()))
 }
 
 /// The wanted entries of one override file under the expanded identity classes, in file order.
@@ -778,11 +803,13 @@ fn filter_wanted_entries(
     entries: &[OverrideEntryDto],
     key_name: &str,
     wanted: &HashSet<(String, &'static str, String)>,
+    classes: &HashMap<String, Vec<String>>,
 ) -> Vec<OverrideEntryDto> {
     entries
         .iter()
         .filter(|entry| {
-            let parent = entry.input.clone().unwrap_or_else(|| key_name.to_string());
+            let section = entry.input.as_deref().unwrap_or(key_name);
+            let parent = resolved_parent_input(classes, section);
             wanted.contains(&(parent, kind_key(entry.kind), entry.id.clone()))
         })
         .cloned()
@@ -824,13 +851,11 @@ pub async fn capture_undo_state(
         }
     }
     // Patches name the runtime input (an alias for alias-loaded items) while stored
-    // entries carry the parent name, so the wanted set covers the whole identity class.
+    // entries carry section names, so the wanted set is keyed by the resolved parent.
     let mut wanted: HashSet<(String, &'static str, String)> = HashSet::new();
     for patch in patches {
-        let input = patch.input.clone().unwrap_or_default();
-        for member in hidden_input_class(classes, &input) {
-            wanted.insert((member, kind_key(patch.kind), patch.id.clone()));
-        }
+        let parent = resolved_parent_input(classes, patch.input.as_deref().unwrap_or_default());
+        wanted.insert((parent, kind_key(patch.kind), patch.id.clone()));
     }
     for (key_name, file_scope, file_name) in files {
         match services.playlist.get_overrides(file_scope, &file_name).await {
@@ -839,8 +864,8 @@ pub async fn capture_undo_state(
                     return Err(err);
                 }
                 revisions.insert(file_name.clone(), file.revision);
-                collect_wanted_entries(&file.entries, &key_name, &wanted, &mut entries);
-                let kept = filter_wanted_entries(&file.entries, &key_name, &wanted);
+                collect_wanted_entries(&file.entries, &key_name, &wanted, classes, &mut entries);
+                let kept = filter_wanted_entries(&file.entries, &key_name, &wanted, classes);
                 entries_by_file.insert((file_scope, file_name), kept);
             }
             Ok(None) => {
@@ -1126,14 +1151,14 @@ where
                 if let Some(entries) =
                     cached_entries.and_then(|cache| cache.get(&(OverrideScopeDto::Target, name.to_string())))
                 {
-                    Some(LayerRead::Verified(entry_fields_map(entries, name)))
+                    Some(LayerRead::Verified(entry_fields_map(entries, name, classes)))
                 } else {
                     match fetch_overrides(OverrideScopeDto::Target, name.to_string()).await {
                         Ok(Some(file)) => {
                             if override_file_dto_error(&file).is_some() {
                                 Some(LayerRead::FileInvalid)
                             } else {
-                                Some(LayerRead::Verified(entry_fields_map(&file.entries, name)))
+                                Some(LayerRead::Verified(entry_fields_map(&file.entries, name, classes)))
                             }
                         }
                         Ok(None) => Some(LayerRead::Verified(HashMap::new())),
@@ -1163,7 +1188,8 @@ where
             if let Some(entries) =
                 cached_entries.and_then(|cache| cache.get(&(OverrideScopeDto::Input, input_name.clone())))
             {
-                input_layers.insert(input_name.clone(), LayerRead::Verified(entry_fields_map(entries, &input_name)));
+                input_layers
+                    .insert(input_name.clone(), LayerRead::Verified(entry_fields_map(entries, &input_name, classes)));
             } else {
                 to_fetch.push(input_name);
             }
@@ -1179,7 +1205,7 @@ where
                     if override_file_dto_error(&file).is_some() {
                         LayerRead::FileInvalid
                     } else {
-                        LayerRead::Verified(entry_fields_map(&file.entries, &input_name))
+                        LayerRead::Verified(entry_fields_map(&file.entries, &input_name, classes))
                     }
                 }
                 Ok(None) => LayerRead::Verified(HashMap::new()),
@@ -1261,7 +1287,15 @@ where
         .await;
         for (idx, res) in provider_indices.into_iter().zip(fetched) {
             if let Ok(Some(prov)) = res {
-                file_provenances[idx] = Some(prov);
+                // A layer fallback recovers the row only when the
+                // per-item response verified that layer; an
+                // unreadable layer must not pass as an absent entry.
+                if layer_fallback_indices.contains(&idx) && prov.override_layers_unreadable {
+                    refresh_failed = true;
+                    preserve_unchanged[idx] = true;
+                } else {
+                    file_provenances[idx] = Some(prov);
+                }
             } else {
                 refresh_failed = true;
                 if layer_fallback_indices.contains(&idx) {
@@ -1337,6 +1371,14 @@ struct BulkToolRetryState {
     /// dialog, kept even for items whose save was never acknowledged.
     first_undo_patches: Option<Vec<ItemPatchDto>>,
     params: Option<RetryParamSnapshot>,
+}
+
+/// Whether a retry whose revalidated patches came back empty is
+/// already applied: a recorded first attempt plus no patch left
+/// to write means the first write landed despite its lost
+/// response, so the dialog settles instead of staying open.
+pub fn already_applied_retry_settles(patches_empty: bool, retry_attempted: bool) -> bool {
+    patches_empty && retry_attempted
 }
 
 impl BulkToolRetryState {
@@ -1618,37 +1660,34 @@ fn epg_apply_disabled(
     build_epg_patches(live_items, &response.proposals, epg_accepted).is_empty()
 }
 
-#[allow(clippy::too_many_arguments)]
-/// Restore patches of a retry: per patch field, the first
-/// Merges the first attempt's restore patches into a retry's
-/// fresh capture. Per field, a fresh value equal to the intended
-/// retry value keeps the first restore point: the retry exists
-/// because the first response was lost, so the write most likely
-/// landed and the fresh capture reads the already-edited value as
-/// its restore point. Any other fresh value (an intervening edit)
-/// wins. Entries only in the first capture survive for items the
-/// first attempt already committed.
+/// Merges the first attempt's restore patches into a retry's fresh
+/// capture. A fresh value that differs from the intended retry value
+/// is the restore point (no commit yet, or another editor changed the
+/// field in between). A fresh value equal to the intended value is
+/// ambiguous: the lost first write may have landed, or another editor
+/// saved the same value (the reason for a conflict). Neither restore
+/// point is safe then, so the retry offers no Undo (`None`). Entries
+/// only in the first capture survive for items the first attempt
+/// already committed.
 #[must_use]
 pub fn retry_restore_patches(
     first_restore: &[ItemPatchDto],
     fresh_restore: &[ItemPatchDto],
     intended: &[ItemPatchDto],
-) -> Vec<ItemPatchDto> {
+) -> Option<Vec<ItemPatchDto>> {
     fn same_identity(a: &ItemPatchDto, b: &ItemPatchDto) -> bool {
         a.input == b.input && a.kind == b.kind && a.id == b.id
     }
-    fn merge_field<T: Clone + PartialEq>(
+    fn ambiguous<T: PartialEq>(
         first: &Option<OverrideFieldOp<T>>,
-        fresh: &mut Option<OverrideFieldOp<T>>,
+        fresh: &Option<OverrideFieldOp<T>>,
         intended: &Option<OverrideFieldOp<T>>,
-    ) {
-        if intended.is_some() && *fresh == *intended && first.is_some() {
-            *fresh = first.clone();
-        }
+    ) -> bool {
+        intended.is_some() && *fresh == *intended && first.is_some() && *first != *fresh
     }
     let mut merged_patches: Vec<ItemPatchDto> = fresh_restore.to_vec();
     for first in first_restore {
-        let Some(fresh_patch) = merged_patches.iter_mut().find(|candidate| same_identity(candidate, first)) else {
+        let Some(fresh_patch) = merged_patches.iter().find(|candidate| same_identity(candidate, first)) else {
             merged_patches.push(first.clone());
             continue;
         };
@@ -1658,32 +1697,36 @@ pub fn retry_restore_patches(
         };
         let fp = &first.patch;
         let ip = &intended_patch.patch;
-        let patch = &mut fresh_patch.patch;
-        merge_field(&fp.audio_track, &mut patch.audio_track, &ip.audio_track);
-        merge_field(&fp.cast, &mut patch.cast, &ip.cast);
-        merge_field(&fp.catchup, &mut patch.catchup, &ip.catchup);
-        merge_field(&fp.chno, &mut patch.chno, &ip.chno);
-        merge_field(&fp.director, &mut patch.director, &ip.director);
-        merge_field(&fp.epg_channel_id, &mut patch.epg_channel_id, &ip.epg_channel_id);
-        merge_field(&fp.genre, &mut patch.genre, &ip.genre);
-        merge_field(&fp.group, &mut patch.group, &ip.group);
-        merge_field(&fp.logo, &mut patch.logo, &ip.logo);
-        merge_field(&fp.logo_small, &mut patch.logo_small, &ip.logo_small);
-        merge_field(&fp.name, &mut patch.name, &ip.name);
-        merge_field(&fp.parent_code, &mut patch.parent_code, &ip.parent_code);
-        merge_field(&fp.plot, &mut patch.plot, &ip.plot);
-        merge_field(&fp.rating, &mut patch.rating, &ip.rating);
-        merge_field(&fp.rec, &mut patch.rec, &ip.rec);
-        merge_field(&fp.release_date, &mut patch.release_date, &ip.release_date);
-        merge_field(&fp.time_shift, &mut patch.time_shift, &ip.time_shift);
-        merge_field(&fp.title, &mut patch.title, &ip.title);
-        merge_field(&fp.tmdb, &mut patch.tmdb, &ip.tmdb);
-        merge_field(&fp.hidden, &mut patch.hidden, &ip.hidden);
-        if !ip.remove_unknown.is_empty() && patch.remove_unknown == ip.remove_unknown && !fp.remove_unknown.is_empty() {
-            patch.remove_unknown = fp.remove_unknown.clone();
+        let patch = &fresh_patch.patch;
+        if ambiguous(&fp.audio_track, &patch.audio_track, &ip.audio_track)
+            || ambiguous(&fp.cast, &patch.cast, &ip.cast)
+            || ambiguous(&fp.catchup, &patch.catchup, &ip.catchup)
+            || ambiguous(&fp.chno, &patch.chno, &ip.chno)
+            || ambiguous(&fp.director, &patch.director, &ip.director)
+            || ambiguous(&fp.epg_channel_id, &patch.epg_channel_id, &ip.epg_channel_id)
+            || ambiguous(&fp.genre, &patch.genre, &ip.genre)
+            || ambiguous(&fp.group, &patch.group, &ip.group)
+            || ambiguous(&fp.logo, &patch.logo, &ip.logo)
+            || ambiguous(&fp.logo_small, &patch.logo_small, &ip.logo_small)
+            || ambiguous(&fp.name, &patch.name, &ip.name)
+            || ambiguous(&fp.parent_code, &patch.parent_code, &ip.parent_code)
+            || ambiguous(&fp.plot, &patch.plot, &ip.plot)
+            || ambiguous(&fp.rating, &patch.rating, &ip.rating)
+            || ambiguous(&fp.rec, &patch.rec, &ip.rec)
+            || ambiguous(&fp.release_date, &patch.release_date, &ip.release_date)
+            || ambiguous(&fp.time_shift, &patch.time_shift, &ip.time_shift)
+            || ambiguous(&fp.title, &patch.title, &ip.title)
+            || ambiguous(&fp.tmdb, &patch.tmdb, &ip.tmdb)
+            || ambiguous(&fp.hidden, &patch.hidden, &ip.hidden)
+            || (!ip.remove_unknown.is_empty()
+                && patch.remove_unknown == ip.remove_unknown
+                && !fp.remove_unknown.is_empty()
+                && fp.remove_unknown != patch.remove_unknown)
+        {
+            return None;
         }
     }
-    merged_patches
+    Some(merged_patches)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1704,10 +1747,9 @@ async fn apply_and_patch(
     // becomes visible once at least one save succeeded; a failed capture
     // clears the previous snapshot instead of letting it revert this save.
     // A retry merges the first attempt's restore patches with its
-    // fresh capture: a field the fresh capture already reads at the
-    // first attempt's intended value (or still at the restore value)
-    // keeps the first restore point, while a field another editor
-    // changed in between restores to the fresh value.
+    // fresh capture; a field the fresh capture already reads at the
+    // intended value cannot tell a landed first write from another
+    // editor's equal save, so such a retry offers no Undo.
     let captured = if capture_undo {
         capture_undo_state(services, scope, target_name.as_deref(), &patches, classes).await.ok()
     } else {
@@ -1716,7 +1758,7 @@ async fn apply_and_patch(
     let known_revisions = captured.as_ref().map(|c| c.revisions.clone()).unwrap_or_default();
     let cached_entries = captured.as_ref().map(|c| c.entries_by_file.clone());
     let captured_patches = match (&reuse_undo_patches, &captured) {
-        (Some(reused), Some(fresh)) => Some(retry_restore_patches(reused, &fresh.patches, &patches)),
+        (Some(reused), Some(fresh)) => retry_restore_patches(reused, &fresh.patches, &patches),
         // Without a fresh capture the reused restore patch is
         // unverified: another editor may have changed the value
         // since the first attempt. Offer no Undo for this save.
@@ -1929,11 +1971,7 @@ pub fn BulkTools(props: &BulkToolsProps) -> Html {
                 let current_retry = (*pending_retry).clone();
                 let operation = *save_operation.borrow() + 1;
                 *save_operation.borrow_mut() = operation;
-                let emission_seq = save_seq.as_ref().map_or(0, |cell| {
-                    let mut value = cell.borrow_mut();
-                    *value = value.wrapping_add(1).max(1);
-                    *value
-                });
+                let emission_seq = save_seq.as_ref().map_or(0, |cell| super::allocate_undo_save_seq(cell));
                 let services = services.clone();
                 let translate = translate.clone();
                 let tool_state = tool_state.clone();
@@ -1953,6 +1991,7 @@ pub fn BulkTools(props: &BulkToolsProps) -> Html {
                 error_message.set(None);
                 spawn_local(async move {
                     let dialog_current = || *save_operation.borrow() == operation;
+                    let confirmed_patches = raw_patches.clone();
                     let (patches, effective_items) = if current_retry.retry_attempted_for(active_tool) {
                         let apply_provenances = if rewrite.is_some() {
                             // A rewrite retry must not rebuild patches from
@@ -2015,6 +2054,40 @@ pub fn BulkTools(props: &BulkToolsProps) -> Html {
                     if patches.is_empty() {
                         if dialog_current() {
                             is_saving.set(false);
+                            if already_applied_retry_settles(
+                                patches.is_empty(),
+                                current_retry.retry_attempted_for(active_tool),
+                            ) {
+                                // The first attempt landed despite its
+                                // lost response: reconcile the rows
+                                // from the refreshed state and settle
+                                // the dialog. No undo is emitted, as
+                                // the original write and its revision
+                                // were never verified.
+                                let (patched, warning) = patch_items_with_own_patches(
+                                    &services,
+                                    &effective_items,
+                                    &confirmed_patches,
+                                    scope,
+                                    target_id,
+                                    target_name.as_deref(),
+                                    None,
+                                    rating_source,
+                                    &identity_classes,
+                                )
+                                .await;
+                                if !dialog_current() {
+                                    return;
+                                }
+                                if let Some(warning) = warning {
+                                    services.toastr.warning(translate_bulk_error(&translate, &warning));
+                                }
+                                if !patched.is_empty() {
+                                    on_saved.emit((generation.clone(), Some(effective_items.clone()), patched));
+                                }
+                                pending_retry.set(BulkToolRetryState::default());
+                                tool_state.set(None);
+                            }
                         }
                         return;
                     }
@@ -2410,15 +2483,12 @@ pub fn BulkTools(props: &BulkToolsProps) -> Html {
                 let rows = applied.iter().map(|entry| {
                     let item = &working_items[entry.index];
                     let provenance = working_provenances.get(entry.index).and_then(|entry| entry.as_ref());
-                    let before_field = if first_kind == Some(OverrideItemKind::Live) { "name" } else { "title" };
-                    let before = rewrite_scope_base(item, props.scope, provenance, before_field);
-                    let after = entry.patch.title.as_ref().or(entry.patch.name.as_ref());
-                    let after_text = match after {
-                        Some(OverrideFieldOp::Set(value)) => value.clone(),
-                        _ => String::new(),
-                    };
+                    let pairs = rewrite_preview_pairs(item, props.scope, provenance, &entry.patch);
                     html! { <div key={item.virtual_id} class="tp__bulk-tool-row">
-                        <span>{ before }</span><span>{ "->" }</span><span>{ after_text }</span>
+                        { for pairs.into_iter().map(|(field, before, after)| {
+                            let label_key = if field == "name" { "LABEL.NAME" } else { "LABEL.TITLE" };
+                            html! { <span>{ format!("{}: {before} -> {after}", translate.t(label_key)) }</span> }
+                        }) }
                     </div> }
                 });
                 let skipped_html = if skipped.is_empty() {

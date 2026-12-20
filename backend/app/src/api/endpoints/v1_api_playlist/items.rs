@@ -1383,9 +1383,13 @@ fn production_hidden_opener(
                 // Enabled aliases persist their own databases under
                 // their runtime names: a hidden row that only exists
                 // in an alias catalog must still resolve, so the
-                // parent pass chains every enabled alias pass. Any
-                // missing database leaves the group unresolved
-                // instead of silently caching a partial overlay.
+                // parent pass chains every enabled alias pass. Rows
+                // resolve from every stream that opens; a missing
+                // database (an alias that has not stored its first
+                // playlist yet) marks the group incomplete through a
+                // preset skip counter instead of discarding the
+                // streams that opened, so the partial overlay is
+                // served once but never cached as complete.
                 let mut runtime_inputs: Vec<Arc<ConfigInput>> = vec![Arc::clone(&input)];
                 if let Some(aliases) = input.get_enabled_aliases() {
                     runtime_inputs.extend(aliases.iter().map(|alias| Arc::new(input.as_input(alias))));
@@ -1393,11 +1397,18 @@ fn production_hidden_opener(
                 let mut streams = Vec::with_capacity(runtime_inputs.len());
                 let mut skipped = Vec::with_capacity(runtime_inputs.len());
                 for runtime_input in &runtime_inputs {
-                    let records = iter_raw_m3u_input_playlist(app_config, runtime_input, Some(cluster)).await?;
-                    if let Some(counter) = records.skip_counter() {
-                        skipped.push(counter);
+                    match iter_raw_m3u_input_playlist(app_config, runtime_input, Some(cluster)).await {
+                        Some(records) => {
+                            if let Some(counter) = records.skip_counter() {
+                                skipped.push(counter);
+                            }
+                            streams.push(records);
+                        }
+                        None => skipped.push(Arc::new(std::sync::atomic::AtomicUsize::new(1))),
                     }
-                    streams.push(records);
+                }
+                if streams.is_empty() {
+                    return None;
                 }
                 Some(HiddenHeaderStream::new(
                     <_ as futures::StreamExt>::boxed(<_ as futures::StreamExt>::map(

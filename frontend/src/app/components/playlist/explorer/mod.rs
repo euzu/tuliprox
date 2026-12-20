@@ -389,18 +389,38 @@ fn active_hidden_keys<'a>(
     }
 }
 
+/// Moves the shift anchor back inside the selection when it
+/// points at a row that is no longer selected: a remaining
+/// selected row takes over, an empty selection carries no anchor.
+fn repair_anchor(set: &HashSet<u32>, anchor: &mut Option<u32>) {
+    if anchor.is_none_or(|current| !set.contains(&current)) {
+        *anchor = set.iter().next().copied();
+    }
+}
+
 /// Toggles one id and keeps the shift anchor inside the
 /// selection: an empty selection carries no anchor.
 fn toggle_select_state(set: &mut HashSet<u32>, anchor: &mut Option<u32>, vid: u32) {
-    if set.contains(&vid) {
-        set.remove(&vid);
+    if set.remove(&vid) {
+        repair_anchor(set, anchor);
     } else {
         set.insert(vid);
-    }
-    if set.is_empty() {
-        *anchor = None;
-    } else {
         *anchor = Some(vid);
+    }
+}
+
+/// Selects or deselects one page of rows, repairing the shift
+/// anchor when the deselection removed it.
+fn select_page_state(set: &mut HashSet<u32>, anchor: &mut Option<u32>, vids: &[u32], select: bool) {
+    for vid in vids {
+        if select {
+            set.insert(*vid);
+        } else {
+            set.remove(vid);
+        }
+    }
+    if !select {
+        repair_anchor(set, anchor);
     }
 }
 
@@ -414,6 +434,16 @@ fn clear_selection(selected_ids: &UseStateHandle<HashSet<u32>>, selection_anchor
     let mut anchor = selection_anchor.borrow_mut();
     clear_selection_state(&mut empty, &mut anchor);
     selected_ids.set(empty);
+}
+
+/// Allocates the next undo save sequence from the Explorer-owned
+/// cell shared by the bulk edit panel and the bulk tools, so a
+/// save after the panel reopens still outranks every sequence
+/// the watermark here has already accepted.
+pub(crate) fn allocate_undo_save_seq(cell: &std::cell::RefCell<u64>) -> u64 {
+    let mut value = cell.borrow_mut();
+    *value = value.wrapping_add(1).max(1);
+    *value
 }
 
 fn accept_captured_undo(
@@ -715,6 +745,10 @@ pub fn PlaylistExplorer(props: &PlaylistExplorerProps) -> Html {
     let bulk_undo = use_state(|| None::<UndoSnapshot>);
     let next_undo_id = use_mut_ref(|| 0u64);
     let last_undo_seq = use_mut_ref(|| 0u64);
+    // Save sequences are allocated here, beside the watermark
+    // that compares them, so reopening the bulk panel cannot
+    // restart the numbering below an accepted sequence.
+    let undo_save_seq = use_mut_ref(|| 0u64);
     let active_undo_id = use_mut_ref(|| None::<u64>);
     let show_hidden = use_state(|| true);
     let hidden_override_ids = use_state(HiddenOverrideState::default);
@@ -916,7 +950,10 @@ pub fn PlaylistExplorer(props: &PlaylistExplorerProps) -> Html {
         let cluster_visit_ref = cluster_visit_ref.clone();
 
         Callback::from(move |cluster: XtreamCluster| {
-            *cluster_visit_ref.borrow_mut() = cluster_visit_ref.borrow().wrapping_add(1);
+            {
+                let mut visit = cluster_visit_ref.borrow_mut();
+                *visit = visit.wrapping_add(1);
+            }
             active_cluster.set(cluster);
             let (def_sort, def_desc) = default_sort_for_kind(cluster);
             active_sort.set(def_sort);
@@ -1560,15 +1597,9 @@ pub fn PlaylistExplorer(props: &PlaylistExplorerProps) -> Html {
         let selection_anchor = selection_anchor.clone();
         Callback::from(move |(vids, select): (Vec<u32>, bool)| {
             let mut set = (*selected_ids).clone();
-            for vid in vids {
-                if select {
-                    set.insert(vid);
-                } else {
-                    set.remove(&vid);
-                }
-            }
-            if set.is_empty() {
-                *selection_anchor.borrow_mut() = None;
+            {
+                let mut anchor = selection_anchor.borrow_mut();
+                select_page_state(&mut set, &mut anchor, &vids, select);
             }
             selected_ids.set(set);
         })
@@ -2606,6 +2637,7 @@ pub fn PlaylistExplorer(props: &PlaylistExplorerProps) -> Html {
                                 explorer_sort_desc={*active_desc}
                                 all_items={Id::new(all_cluster_items.clone())}
                                 on_capture_undo={Some(handle_capture_undo.clone())}
+                                save_seq={Some(undo_save_seq.clone())}
                                 on_group_order_saved={Some(handle_group_order_saved.clone())}
                                 on_close={handle_bulk_close}
                                 on_saved={handle_bulk_updated.clone()}
@@ -3751,12 +3783,25 @@ mod tests {
     }
 
     #[test]
-    fn toggling_off_one_of_many_items_keeps_the_new_anchor() {
+    fn toggling_off_one_of_many_items_moves_the_anchor_to_a_selected_row() {
         let mut selected = HashSet::from([10, 20]);
-        let mut anchor = Some(10);
+        let mut anchor = Some(20);
         toggle_select_state(&mut selected, &mut anchor, 20);
         assert_eq!(selected, HashSet::from([10]));
-        assert_eq!(anchor, Some(20));
+        assert_eq!(anchor, Some(10), "the removed row must not stay the shift anchor");
+    }
+
+    #[test]
+    fn deselecting_the_anchor_page_moves_it_to_a_remaining_selected_row() {
+        let mut selected = HashSet::from([10, 20, 30]);
+        let mut anchor = Some(20);
+        select_page_state(&mut selected, &mut anchor, &[20, 30], false);
+        assert_eq!(selected, HashSet::from([10]));
+        assert_eq!(anchor, Some(10), "the deselected anchor must not survive the page deselection");
+
+        select_page_state(&mut selected, &mut anchor, &[10], false);
+        assert!(selected.is_empty());
+        assert_eq!(anchor, None);
     }
 
     #[test]
@@ -3843,5 +3888,63 @@ mod tests {
         );
         assert_eq!(active_id, Some(newer.id), "the newer snapshot stays active");
         assert_eq!(last_seq, 2);
+    }
+
+    #[test]
+    fn reopened_panel_save_sequences_stay_ahead_of_the_watermark() {
+        use bulk_tools::UndoCapturePayload;
+        use std::cell::RefCell;
+        let gen = CatalogGeneration {
+            source_revision: 1,
+            catalog_revision: 1,
+            target_name: Some("target-a".to_string()),
+            cluster: XtreamCluster::Live,
+            cluster_visit: 0,
+        };
+        let emission = |seq: u64, id: &str| BulkUndoEmission {
+            generation: gen.clone(),
+            scope: OverrideScopeDto::Input,
+            target_name: None,
+            seq,
+            payload: Some(UndoCapturePayload {
+                patches: vec![ItemPatchDto {
+                    input: Some("src".to_string()),
+                    kind: shared::model::OverrideItemKind::Live,
+                    id: id.to_string(),
+                    patch: Default::default(),
+                    hint: None,
+                }],
+                revisions: HashMap::new(),
+            }),
+        };
+        // One Explorer-owned cell survives the panel close and reopen.
+        let cell = Rc::new(RefCell::new(0u64));
+        let mut next_id = 0;
+        let mut active_id = None;
+        let mut last_seq = 0;
+
+        let first_seq = allocate_undo_save_seq(&cell);
+        let first =
+            accept_captured_undo(emission(first_seq, "first"), &gen, &mut next_id, &mut active_id, &mut last_seq)
+                .expect("first panel session accepted")
+                .expect("payload snapshot");
+
+        let reopened_seq = allocate_undo_save_seq(&cell);
+        assert!(reopened_seq > first_seq, "reopening must not restart the numbering at {reopened_seq}");
+        let reopened =
+            accept_captured_undo(emission(reopened_seq, "reopened"), &gen, &mut next_id, &mut active_id, &mut last_seq)
+                .expect("reopened panel save accepted")
+                .expect("payload snapshot");
+        assert_eq!(active_id, Some(reopened.id));
+        assert_ne!(first.id, reopened.id);
+
+        // A stale completion from the closed panel keeps its older sequence and is rejected.
+        assert_eq!(
+            accept_captured_undo(emission(first_seq, "stale"), &gen, &mut next_id, &mut active_id, &mut last_seq),
+            None,
+            "a completion from the closed panel must not replace the newer snapshot"
+        );
+        assert_eq!(active_id, Some(reopened.id));
+        assert_eq!(last_seq, reopened_seq);
     }
 }

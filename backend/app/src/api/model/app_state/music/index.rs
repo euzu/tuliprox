@@ -99,26 +99,45 @@ impl AppState {
         });
     }
 
-    /// Stamp resets still owed for one metadata storage path.
-    fn pending_stamp_resets_for(&self, storage_path: &std::path::Path) -> std::collections::HashSet<String> {
-        self.music_pending_stamp_resets
+    /// Stamp resets still owed for one metadata storage path: the
+    /// in-memory set plus the set persisted in the override store,
+    /// so an obligation owed before a restart is still honored.
+    async fn pending_stamp_resets_for(&self, storage_path: &std::path::Path) -> std::collections::HashSet<String> {
+        let mut owed = self
+            .music_pending_stamp_resets
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(storage_path)
             .cloned()
-            .unwrap_or_default()
+            .unwrap_or_default();
+        let store = MusicOverrideStore::new(storage_path.to_path_buf(), Arc::clone(&self.music_override_lock));
+        owed.extend(store.load_pending_stamp_resets().await);
+        owed
     }
 
-    fn remember_pending_stamp_resets(&self, storage_path: &std::path::Path, owed: std::collections::HashSet<String>) {
+    async fn remember_pending_stamp_resets(
+        &self,
+        storage_path: &std::path::Path,
+        owed: std::collections::HashSet<String>,
+    ) {
         if owed.is_empty() {
             return;
         }
+        let mut union = owed;
         self.music_pending_stamp_resets
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .entry(storage_path.to_path_buf())
             .or_default()
-            .extend(owed);
+            .extend(union.clone());
+        // Persist beside the overrides so the obligation survives a
+        // restart; the in-memory set above stays the fallback when
+        // the persist itself fails.
+        let store = MusicOverrideStore::new(storage_path.to_path_buf(), Arc::clone(&self.music_override_lock));
+        union.extend(store.load_pending_stamp_resets().await);
+        if let Err(err) = store.persist_pending_stamp_resets(&union).await {
+            error!("Music override stamp reset persist failed: {err}");
+        }
     }
 
     /// Clears the missing stamps of every live path plus any reset
@@ -134,7 +153,7 @@ impl AppState {
         let overrides_store =
             MusicOverrideStore::new(storage_path.to_path_buf(), Arc::clone(&self.music_override_lock));
         let mut clear_paths = live_paths.clone();
-        clear_paths.extend(self.pending_stamp_resets_for(storage_path));
+        clear_paths.extend(self.pending_stamp_resets_for(storage_path).await);
         if let Err(err) = overrides_store.clear_live_stamps(&clear_paths).await {
             error!("Music override stamp reset failed: {err}");
             let owed: std::collections::HashSet<String> = match overrides_store.load().await {
@@ -145,15 +164,19 @@ impl AppState {
                     .collect(),
                 Err(_) => clear_paths,
             };
-            self.remember_pending_stamp_resets(storage_path, owed);
+            self.remember_pending_stamp_resets(storage_path, owed).await;
             return false;
         }
-        self.forget_pending_stamp_resets(storage_path);
+        self.forget_pending_stamp_resets(storage_path).await;
         true
     }
 
-    fn forget_pending_stamp_resets(&self, storage_path: &std::path::Path) {
+    async fn forget_pending_stamp_resets(&self, storage_path: &std::path::Path) {
         self.music_pending_stamp_resets.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(storage_path);
+        let store = MusicOverrideStore::new(storage_path.to_path_buf(), Arc::clone(&self.music_override_lock));
+        if let Err(err) = store.forget_pending_stamp_resets().await {
+            error!("Music override stamp reset forget failed: {err}");
+        }
     }
 
     async fn rebuild_music_index(self: &Arc<Self>) {

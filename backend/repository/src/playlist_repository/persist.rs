@@ -16,7 +16,7 @@ use crate::{
     lineup_guide_index_carry_over, lineup_guide_index_view, load_input_local_library_playlist,
     m3u_lineup_guide_index_path,
     m3u_repository::m3u_write_playlist_tracked,
-    persist_input_library_playlist,
+    persist_input_library_playlist, radio_lineup_marker_path, remove_radio_lineup_marker,
     strm_repository::write_strm_playlist_tracked,
     write_radio_lineup_marker, xtream_get_file_path, xtream_get_storage_path, xtream_lineup_guide_index_path,
     xtream_repository::target_publish::TargetEmptyReplacementMode,
@@ -531,6 +531,10 @@ async fn persist_locked_playlist_views(
     // configuration fallback if the database later became
     // unavailable, resurrecting stations this publication excluded.
     let mut marker_pending = true;
+    // Whether this attempt created the marker (it did not exist
+    // before the pre-write above): only then may a publication
+    // that commits no lineup take it back below.
+    let mut marker_created = false;
     for (output_index, (output, prepared_output)) in target.output.iter().zip(&mut prepared_outputs).enumerate() {
         let output_publication_plan = options.publication_plan.with_output_filter(output.filter().is_some());
         let source_playlist = match output {
@@ -544,7 +548,11 @@ async fn persist_locked_playlist_views(
         };
         let library_empty = options.library_empty.for_filtered_playlist(pl);
         let curation_empty_clusters = output_publication_plan.replacement_clusters();
-        let allows_empty_base = options.intentional_empty
+        // The target-wide hide evidence covers only an unfiltered
+        // output; a filtered output needs its own evidence, so a hide
+        // in one output never clears another.
+        let target_wide_empty = options.intentional_empty && output.filter().is_none();
+        let allows_empty_base = target_wide_empty
             || options.hidden_emptied_outputs.get(output_index).copied().unwrap_or(false)
             || library_empty.replaces_empty_target()
             || output_publication_plan.allows_empty_base_output();
@@ -614,6 +622,7 @@ async fn persist_locked_playlist_views(
                 TargetOutput::Strm(_) | TargetOutput::HdHomeRun(_) | TargetOutput::Plugin(_) => false,
             };
             if writes_lineup_db {
+                marker_created = !radio_lineup_marker_path(&target_path).exists();
                 if let Err(err) = write_radio_lineup_marker(&target_path) {
                     errors.push(err);
                     break;
@@ -712,7 +721,7 @@ async fn persist_locked_playlist_views(
                         // The guide follows the lineup: a hide that
                         // emptied this output through its cluster
                         // mask publishes the empty guide with it.
-                        options.intentional_empty
+                        target_wide_empty
                             || !curation_empty_clusters.is_empty()
                             || !library_empty.replacement_clusters().is_empty()
                             || !options.accepted_empty_clusters.is_empty()
@@ -745,6 +754,16 @@ async fn persist_locked_playlist_views(
                 }
             }
             Err(err) => errors.push(err),
+        }
+    }
+
+    // No writer committed a lineup, so a marker this attempt
+    // created must not claim a publication that never happened.
+    // A marker that predates this attempt, and any marker tied to
+    // a partially committed lineup, stays.
+    if marker_created && !playlist_written {
+        if let Err(err) = remove_radio_lineup_marker(&target_path) {
+            warn!("Radio lineup marker of target {} not removed after failed publication: {err}", target.name);
         }
     }
 

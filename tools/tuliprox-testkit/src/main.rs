@@ -3619,6 +3619,7 @@ struct TvTsPlayback {
 /// Extracts the `StreamTitle` of the ICY metadata block that
 /// starts at the advertised interval. Returns none while the
 /// block is incomplete.
+#[cfg(test)]
 fn parse_icy_stream_title(bytes: &[u8], metaint: usize) -> Option<String> {
     let length_units = *bytes.get(metaint)? as usize;
     if length_units == 0 {
@@ -3626,13 +3627,40 @@ fn parse_icy_stream_title(bytes: &[u8], metaint: usize) -> Option<String> {
     }
     let start = metaint + 1;
     let end = start.checked_add(length_units.checked_mul(16)?)?;
-    let block = bytes.get(start..end)?;
+    icy_block_title(bytes.get(start..end)?)
+}
+
+fn icy_block_title(block: &[u8]) -> Option<String> {
     let text = String::from_utf8_lossy(block);
     let text = text.trim_end_matches('\0');
     let prefix = "StreamTitle='";
     let title_start = text.find(prefix)? + prefix.len();
     let title_end = title_start + text[title_start..].find('\'')?;
     Some(text[title_start..title_end].to_owned())
+}
+
+/// Every complete ICY metadata block title in arrival order. Blocks
+/// advance by the audio interval, the length byte, and the block
+/// length; a zero-length block (title unchanged) contributes no
+/// title, and an incomplete trailing block ends the scan.
+fn icy_stream_titles(bytes: &[u8], metaint: usize) -> Vec<String> {
+    let mut titles = Vec::new();
+    let mut offset = metaint;
+    while offset < bytes.len() {
+        let Some(length_units) = bytes.get(offset).map(|byte| usize::from(*byte)) else { break };
+        let start = offset + 1;
+        let Some(end) = length_units.checked_mul(16).and_then(|block_len| start.checked_add(block_len)) else { break };
+        if length_units == 0 {
+            offset = end + metaint;
+            continue;
+        }
+        let Some(block) = bytes.get(start..end) else { break };
+        if let Some(title) = icy_block_title(block) {
+            titles.push(title);
+        }
+        offset = end + metaint;
+    }
+    titles
 }
 
 /// Counts running processes whose command line references the
@@ -3944,7 +3972,11 @@ fn ffprobe_video_codec_in(bytes: &[u8], _marker: &str, dir: &std::path::Path) ->
     text.lines().next().map(str::trim).filter(|codec| !codec.is_empty()).map(ToOwned::to_owned)
 }
 
-#[allow(clippy::too_many_lines)]
+/// Encoder process counter for `assert_encoder_count` steps: media
+/// directory, radio flag, and SUT pid in, count out. `None` from the
+/// probe means the process table is unreadable on this platform.
+type EncoderCountProbe = Arc<dyn Fn(&str, bool, Option<u32>) -> Option<usize> + Send + Sync>;
+
 async fn execute_scenario_steps<'a>(
     scenario: &'a Scenario,
     steps: &'a [tuliprox_testkit::config::Step],
@@ -3953,6 +3985,30 @@ async fn execute_scenario_steps<'a>(
     controller_state: &ControllerState,
     virtual_ids_by_user: &HashMap<String, VirtualIdMap>,
     sut_pid: Option<u32>,
+) -> Result<(bool, bool, Vec<(&'a str, &'static str)>), TestkitError> {
+    execute_scenario_steps_with_probe(
+        scenario,
+        steps,
+        observer,
+        origin_observer,
+        controller_state,
+        virtual_ids_by_user,
+        sut_pid,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
+async fn execute_scenario_steps_with_probe<'a>(
+    scenario: &'a Scenario,
+    steps: &'a [tuliprox_testkit::config::Step],
+    observer: &TuliproxObserver,
+    origin_observer: Option<&OriginObserver>,
+    controller_state: &ControllerState,
+    virtual_ids_by_user: &HashMap<String, VirtualIdMap>,
+    sut_pid: Option<u32>,
+    encoder_probe: Option<EncoderCountProbe>,
 ) -> Result<(bool, bool, Vec<(&'a str, &'static str)>), TestkitError> {
     let mut any_failed = false;
     let mut observations_incomplete = false;
@@ -4692,11 +4748,20 @@ async fn execute_scenario_steps<'a>(
                     continue;
                 }
                 while tokio::time::Instant::now() < deadline {
-                    title = {
+                    // Scan successive blocks: the first block may be a
+                    // zero-length block or a different title, and a
+                    // later block can still carry the expected title.
+                    let matched = {
                         let guard = buffer.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                        parse_icy_stream_title(&guard, usize::try_from(DOCUMENTED_ICY_METAINT).unwrap_or(usize::MAX))
+                        icy_stream_titles(
+                            &guard,
+                            usize::try_from(DOCUMENTED_ICY_METAINT).unwrap_or(usize::MAX),
+                        )
+                        .into_iter()
+                        .find(|candidate| candidate.contains(&assert_icy.stream_title_contains))
                     };
-                    if title.is_some() {
+                    if let Some(found) = matched {
+                        title = Some(found);
                         break;
                     }
                     tokio::time::sleep(Duration::from_millis(200)).await;
@@ -4724,7 +4789,10 @@ async fn execute_scenario_steps<'a>(
                 let mut last_count: Option<usize> = None;
                 let is_radio = scenario.radio.is_some();
                 while tokio::time::Instant::now() < deadline {
-                    last_count = count_encoder_processes(&media_dir, is_radio, sut_pid);
+                    last_count = match &encoder_probe {
+                        Some(probe) => probe(&media_dir, is_radio, sut_pid),
+                        None => count_encoder_processes(&media_dir, is_radio, sut_pid),
+                    };
                     let Some(count) = last_count else { break };
                     // A max-only check also passes at zero before the
                     // encoder starts; scenarios order an ICY assertion
@@ -6069,6 +6137,36 @@ mod tests {
             None,
             "the block is parsed at the advertised offset, not a fixed one"
         );
+    }
+
+    #[test]
+    fn icy_titles_enumerate_successive_blocks_past_empty_and_other_titles() {
+        fn block(bytes: &mut Vec<u8>, metaint: usize, title: Option<&str>) {
+            bytes.extend_from_slice(&vec![0xFFu8; metaint]);
+            match title {
+                None => bytes.push(0),
+                Some(title) => {
+                    let text = format!("StreamTitle='{title}';");
+                    let units = text.len().div_ceil(16);
+                    bytes.push(u8::try_from(units).unwrap());
+                    let mut padded = text.into_bytes();
+                    padded.resize(units * 16, 0);
+                    bytes.extend_from_slice(&padded);
+                }
+            }
+        }
+        let mut bytes = Vec::new();
+        block(&mut bytes, 16, None);
+        block(&mut bytes, 16, Some("Other Artist - Other Song"));
+        block(&mut bytes, 16, Some("Wanted Artist - Wanted Song"));
+        let titles = icy_stream_titles(&bytes, 16);
+        assert_eq!(titles, vec!["Other Artist - Other Song", "Wanted Artist - Wanted Song"]);
+        assert_eq!(
+            titles.iter().find(|title| title.contains("Wanted Song")).map(String::as_str),
+            Some("Wanted Artist - Wanted Song"),
+            "a later block can still satisfy the assertion"
+        );
+        assert_eq!(parse_icy_stream_title(&bytes, 16), None, "the first block alone carries no title");
     }
 
     #[test]
@@ -7543,7 +7641,11 @@ mod tests {
         let scenario = minimal_test_scenario("http://127.0.0.1:0".to_owned(), vec![step]);
         let observer = TuliproxObserver::new("http://127.0.0.1:0", None);
         let controller_state: ControllerState = Arc::new(SharedControllerState::new(RunId::new("test"), 1));
-        let (any_failed, _, events) = execute_scenario_steps(
+        // Inject a fixed nonmatching count so the outcome never depends
+        // on whether this host exposes a readable process table.
+        let probe: EncoderCountProbe = Arc::new(|_, _, _| Some(0));
+        let started = tokio::time::Instant::now();
+        let (any_failed, _, events) = execute_scenario_steps_with_probe(
             &scenario,
             &scenario.steps,
             &observer,
@@ -7551,10 +7653,13 @@ mod tests {
             &controller_state,
             &HashMap::new(),
             None,
+            Some(probe),
         )
         .await
         .unwrap();
+        let elapsed = started.elapsed();
         assert!(any_failed);
         assert_eq!(events, vec![("check", "assert_encoder_count_mismatch")]);
+        assert!(elapsed >= Duration::from_secs(5), "the executor waits out the paused timeout: {elapsed:?}");
     }
 }
