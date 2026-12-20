@@ -83,11 +83,18 @@ jobs:
             tagged=$(tag_commit "$1")
             [[ -n "$tagged" && "$tagged" != "$head_commit" ]]
           }
-          if [[ "$(tag_commit "$current")" == "$head_commit" ]]; then
+          IFS='.' read -r major minor patch <<< "$current"
+          # Reuse only a tag of this branch's own kind: a develop build tags a patch version on the same
+          # commit that master releases next, and master must still raise the minor then.
+          own_kind=false
+          case "$RELEASE_BRANCH" in
+            master) [[ "$patch" == "0" ]] && own_kind=true ;;
+            develop) [[ "$patch" != "0" ]] && own_kind=true ;;
+          esac
+          if [[ "$own_kind" == "true" && "$(tag_commit "$current")" == "$head_commit" ]]; then
             echo "Reusing version v$current already tagged at HEAD."
             exit 0
           fi
-          IFS='.' read -r major minor patch <<< "$current"
           case "$RELEASE_BRANCH" in
             develop)
               # Continue after the newest master release when develop still carries an older minor.
