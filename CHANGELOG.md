@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- An interrupted first music override save no longer leaves a populated marker without a store file.
+- An unreadable music stamp reset file no longer keeps live override stamps from clearing.
+- Hidden playlist candidates keep the channel number from the view before the persist filter runs.
+- Explorer override lookups ignore empty entries, matching the server: an empty alias entry no longer shadows the parent entry.
+- Undoing a bulk edit after a lost save response now settles when the server already holds the undo result.
+
 - **Per-cluster reverse proxy stream buffer.** `reverse_proxy.stream.buffer` gains a `clusters` list
   (`live`, `vod`, `series`; catch-up counts as VOD). With `clusters: [live]`, only live streams allocate the
   RAM ring buffer; VOD, series, and catch-up streams are piped directly with no ring buffer, which saves RAM

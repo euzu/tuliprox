@@ -400,12 +400,17 @@ fn hidden_overlay_unhides_after_the_input_layer() {
 
 #[test]
 fn hidden_overlay_uses_only_the_last_target_entry_per_key() {
+    // None is a non-empty entry without a hidden field; empty
+    // entries never shadow and have their own test.
     let entry = |id: &str, hidden: Option<serde_json::Value>| OverrideEntryDto {
         input: None,
         kind: OverrideItemKind::Live,
         id: id.to_string(),
         hint: None,
-        fields: hidden.map_or_else(BTreeMap::new, |value| BTreeMap::from([("hidden".to_string(), value)])),
+        fields: match hidden {
+            Some(value) => BTreeMap::from([("hidden".to_string(), value)]),
+            None => BTreeMap::from([("name".to_string(), serde_json::Value::String(id.to_string()))]),
+        },
     };
     let mut keys = HashSet::new();
     apply_hidden_overlay(
@@ -472,7 +477,10 @@ fn partial_input_save_reconciles_succeeded_inputs_and_filters_undo() {
         succeeded_inputs: HashSet::from(["input-a".to_string()]),
         target_saved: false,
         saved_revisions: HashMap::from([("input-a".to_string(), "rev-a-new".to_string())]),
-        errors: vec!["MESSAGES.PLAYLIST_EXPLORER.STALE_REVISION".to_string()],
+        errors_by_file: BTreeMap::from([(
+            "input-b".to_string(),
+            "MESSAGES.PLAYLIST_EXPLORER.STALE_REVISION".to_string(),
+        )]),
     };
     let (saved, undo, err) = reconcile_bulk_apply_outcome(
         OverrideScopeDto::Input,
@@ -846,7 +854,10 @@ fn retry_keeps_completed_inputs_separate_revalidates_failed_items_and_retains_un
         succeeded_inputs: HashSet::from(["input-a".to_string()]),
         target_saved: false,
         saved_revisions: HashMap::from([("input-a".to_string(), "rev-a1".to_string())]),
-        errors: vec!["MESSAGES.PLAYLIST_EXPLORER.STALE_REVISION".to_string()],
+        errors_by_file: BTreeMap::from([(
+            "input-b".to_string(),
+            "MESSAGES.PLAYLIST_EXPLORER.STALE_REVISION".to_string(),
+        )]),
     };
     let (saved_1, undo_1, _) = reconcile_bulk_apply_outcome(
         OverrideScopeDto::Input,
@@ -897,7 +908,7 @@ fn retry_keeps_completed_inputs_separate_revalidates_failed_items_and_retains_un
         succeeded_inputs: HashSet::from(["input-b".to_string()]),
         target_saved: false,
         saved_revisions: HashMap::from([("input-b".to_string(), "rev-b1".to_string())]),
-        errors: Vec::new(),
+        errors_by_file: BTreeMap::new(),
     };
     let (_, undo_2, _) =
         reconcile_bulk_apply_outcome(OverrideScopeDto::Input, &retry_patches, Some(vec![u_b.clone()]), &outcome_2);
@@ -1148,6 +1159,7 @@ fn undo_uses_committed_revisions_and_keeps_conflicts_without_rebasing() {
     };
 
     let seen_requests = Rc::new(std::cell::RefCell::new(Vec::<(String, String)>::new()));
+    let fetched_files = Rc::new(std::cell::RefCell::new(Vec::<(OverrideScopeDto, String, usize)>::new()));
     let outcome = futures::executor::block_on(apply_undo_snapshot_with(
         &snapshot,
         &[item_a, item_b],
@@ -1155,7 +1167,29 @@ fn undo_uses_committed_revisions_and_keeps_conflicts_without_rebasing() {
         None,
         ImdbRatingSource::Provider,
         &HashMap::new(),
-        |_, _| async { panic!("undo with committed revisions must not fetch latest revision") },
+        {
+            let fetched_files = Rc::clone(&fetched_files);
+            let seen_requests = Rc::clone(&seen_requests);
+            move |scope, name| {
+                fetched_files.borrow_mut().push((scope, name.clone(), seen_requests.borrow().len()));
+                async move {
+                    Ok(Some(OverrideFileDto {
+                        revision: "rev-b-newer".to_string(),
+                        entries: vec![OverrideEntryDto {
+                            input: Some(name),
+                            kind: OverrideItemKind::Live,
+                            id: "2".to_string(),
+                            hint: None,
+                            fields: BTreeMap::from([(
+                                "name".to_string(),
+                                serde_json::Value::String("OtherB".to_string()),
+                            )]),
+                        }],
+                        ..Default::default()
+                    }))
+                }
+            }
+        },
         {
             let seen_requests = Rc::clone(&seen_requests);
             move |req| {
@@ -1176,9 +1210,339 @@ fn undo_uses_committed_revisions_and_keeps_conflicts_without_rebasing() {
         *seen_requests.borrow(),
         vec![("input-a".to_string(), "rev-a-post".to_string()), ("input-b".to_string(), "rev-b-post".to_string()),]
     );
+    assert_eq!(*fetched_files.borrow(), vec![(OverrideScopeDto::Input, "input-b".to_string(), 2)]);
     assert_eq!(outcome.patched.len(), 1);
     assert_eq!(outcome.patched[0].name.as_ref(), "OldA");
     assert_eq!(outcome.remaining_patches, vec![u_b]);
+    assert_eq!(outcome.error.as_deref(), Some("MESSAGES.PLAYLIST_EXPLORER.STALE_REVISION"));
+}
+
+#[test]
+fn undo_error_reports_still_remaining_file_after_first_file_settles() {
+    let mut item_a = (*make_item(1, "1", "NewA", "NewA", "News", PlaylistItemType::Live)).clone();
+    item_a.input_name = Arc::from("input-a");
+    let item_a = Rc::new(item_a);
+    let mut item_b = (*make_item(2, "2", "NewB", "NewB", "News", PlaylistItemType::Live)).clone();
+    item_b.input_name = Arc::from("input-b");
+    let item_b = Rc::new(item_b);
+
+    let u_a = ItemPatchDto {
+        input: Some("input-a".to_string()),
+        kind: OverrideItemKind::Live,
+        id: "1".to_string(),
+        patch: ItemOverridePatch { name: Some(OverrideFieldOp::Set("OldA".to_string())), ..Default::default() },
+        hint: None,
+    };
+    let u_b = ItemPatchDto {
+        input: Some("input-b".to_string()),
+        kind: OverrideItemKind::Live,
+        id: "2".to_string(),
+        patch: ItemOverridePatch { name: Some(OverrideFieldOp::Set("OldB".to_string())), ..Default::default() },
+        hint: None,
+    };
+    let snapshot = UndoSnapshot {
+        id: 8,
+        scope: OverrideScopeDto::Input,
+        target_name: None,
+        patches: vec![u_a.clone(), u_b.clone()],
+        revisions: HashMap::from([
+            ("input-a".to_string(), "rev-a-post".to_string()),
+            ("input-b".to_string(), "rev-b-post".to_string()),
+        ]),
+    };
+    let outcome = futures::executor::block_on(apply_undo_snapshot_with(
+        &snapshot,
+        &[item_a, item_b],
+        None,
+        None,
+        ImdbRatingSource::Provider,
+        &HashMap::new(),
+        |_, name| async move {
+            let (id, stored) = if name == "input-a" { ("1", "OldA") } else { ("2", "OtherB") };
+            Ok(Some(OverrideFileDto {
+                revision: "rev-newer".to_string(),
+                entries: vec![OverrideEntryDto {
+                    input: Some(name),
+                    kind: OverrideItemKind::Live,
+                    id: id.to_string(),
+                    hint: None,
+                    fields: BTreeMap::from([("name".to_string(), serde_json::Value::String(stored.to_string()))]),
+                }],
+                ..Default::default()
+            }))
+        },
+        |req| async move {
+            if req.name == "input-a" {
+                Err("network failure for input-a".to_string())
+            } else {
+                Err("MESSAGES.PLAYLIST_EXPLORER.STALE_REVISION".to_string())
+            }
+        },
+        |_, _, _, _| async { Ok(None) },
+    ));
+    assert_eq!(outcome.remaining_patches, vec![u_b]);
+    assert_eq!(outcome.patched.len(), 1);
+    assert_eq!(outcome.patched[0].name.as_ref(), "OldA");
+    assert_eq!(outcome.error.as_deref(), Some("MESSAGES.PLAYLIST_EXPLORER.STALE_REVISION"));
+}
+
+#[test]
+fn undo_settles_when_reload_already_holds_undo_target() {
+    let mut item = (*make_item(1, "1", "NewA", "NewA", "News", PlaylistItemType::Live)).clone();
+    item.input_name = Arc::from("input-a");
+    let item = Rc::new(item);
+    let undo_patch = ItemPatchDto {
+        input: Some("input-a".to_string()),
+        kind: OverrideItemKind::Live,
+        id: "1".to_string(),
+        patch: ItemOverridePatch { name: Some(OverrideFieldOp::Set("OldA".to_string())), ..Default::default() },
+        hint: None,
+    };
+    let snapshot = UndoSnapshot {
+        id: 9,
+        scope: OverrideScopeDto::Input,
+        target_name: None,
+        patches: vec![undo_patch.clone()],
+        revisions: HashMap::from([("input-a".to_string(), "rev-post".to_string())]),
+    };
+    let fetched_files = Rc::new(std::cell::RefCell::new(Vec::<(OverrideScopeDto, String)>::new()));
+    let outcome = futures::executor::block_on(apply_undo_snapshot_with(
+        &snapshot,
+        &[item],
+        None,
+        None,
+        ImdbRatingSource::Provider,
+        &HashMap::new(),
+        {
+            let fetched_files = Rc::clone(&fetched_files);
+            move |scope, name| {
+                fetched_files.borrow_mut().push((scope, name));
+                async move {
+                    Ok(Some(OverrideFileDto {
+                        revision: "rev-newer".to_string(),
+                        entries: vec![OverrideEntryDto {
+                            input: Some("input-a".to_string()),
+                            kind: OverrideItemKind::Live,
+                            id: "1".to_string(),
+                            hint: None,
+                            fields: BTreeMap::from([(
+                                "name".to_string(),
+                                serde_json::Value::String("OldA".to_string()),
+                            )]),
+                        }],
+                        ..Default::default()
+                    }))
+                }
+            }
+        },
+        |_| async { Err("MESSAGES.PLAYLIST_EXPLORER.STALE_REVISION".to_string()) },
+        |_, _, _, _| async { Ok(None) },
+    ));
+    assert_eq!(*fetched_files.borrow(), vec![(OverrideScopeDto::Input, "input-a".to_string())]);
+    assert_eq!(outcome.remaining_patches, Vec::<ItemPatchDto>::new(), "undo result already on server settles");
+    assert_eq!(outcome.patched.len(), 1);
+    assert_eq!(outcome.patched[0].name.as_ref(), "OldA");
+    assert_eq!(outcome.error, None);
+}
+
+#[test]
+fn already_applied_patch_matches_set_clear_and_reset_targets() {
+    let stored = |pairs: &[(&str, serde_json::Value)]| {
+        pairs.iter().map(|(field, value)| (field.to_string(), value.clone())).collect::<BTreeMap<_, _>>()
+    };
+    let set_name = ItemOverridePatch { name: Some(OverrideFieldOp::Set("Old".to_string())), ..Default::default() };
+    assert!(patch_already_applied(&set_name, Some(&stored(&[("name", serde_json::Value::String("Old".to_string()))]))));
+    assert!(!patch_already_applied(
+        &set_name,
+        Some(&stored(&[("name", serde_json::Value::String("Other".to_string()))]))
+    ));
+    assert!(!patch_already_applied(&set_name, None), "a set target needs a stored value");
+
+    let clear_name = ItemOverridePatch { name: Some(OverrideFieldOp::Clear), ..Default::default() };
+    assert!(patch_already_applied(&clear_name, Some(&stored(&[("name", serde_json::Value::Null)]))));
+    assert!(!patch_already_applied(&clear_name, None), "a clear target needs a stored null");
+    assert!(!patch_already_applied(
+        &clear_name,
+        Some(&stored(&[("name", serde_json::Value::String("Old".to_string()))]))
+    ));
+
+    let reset_name = ItemOverridePatch { name: Some(OverrideFieldOp::Reset), ..Default::default() };
+    assert!(patch_already_applied(&reset_name, None), "a reset target matches an absent entry");
+    assert!(patch_already_applied(&reset_name, Some(&stored(&[]))));
+    assert!(!patch_already_applied(&reset_name, Some(&stored(&[("name", serde_json::Value::Null)]))));
+
+    let mixed = ItemOverridePatch {
+        name: Some(OverrideFieldOp::Set("Old".to_string())),
+        logo: Some(OverrideFieldOp::Reset),
+        ..Default::default()
+    };
+    assert!(patch_already_applied(&mixed, Some(&stored(&[("name", serde_json::Value::String("Old".to_string()))]))));
+    assert!(!patch_already_applied(
+        &mixed,
+        Some(&stored(&[
+            ("name", serde_json::Value::String("Old".to_string())),
+            ("logo", serde_json::Value::String("x.png".to_string())),
+        ]))
+    ));
+}
+
+#[test]
+fn already_applied_patch_matches_remove_unknown_and_non_string_sets() {
+    let stored = |pairs: &[(&str, serde_json::Value)]| {
+        pairs.iter().map(|(field, value)| (field.to_string(), value.clone())).collect::<BTreeMap<_, _>>()
+    };
+    let remove_unknown =
+        ItemOverridePatch { remove_unknown: vec!["foo".to_string(), "bar".to_string()], ..Default::default() };
+    assert!(patch_already_applied(&remove_unknown, None), "an absent entry settles remove_unknown");
+    assert!(patch_already_applied(&remove_unknown, Some(&stored(&[]))));
+    assert!(patch_already_applied(
+        &remove_unknown,
+        Some(&stored(&[("name", serde_json::Value::String("Old".to_string()))]))
+    ));
+    assert!(!patch_already_applied(
+        &remove_unknown,
+        Some(&stored(&[("foo", serde_json::Value::String("x".to_string()))]))
+    ));
+    assert!(!patch_already_applied(&remove_unknown, Some(&stored(&[("bar", serde_json::Value::Bool(true))]))));
+
+    let set_hidden = ItemOverridePatch { hidden: Some(OverrideFieldOp::Set(true)), ..Default::default() };
+    assert!(patch_already_applied(&set_hidden, Some(&stored(&[("hidden", serde_json::Value::Bool(true))]))));
+    assert!(!patch_already_applied(&set_hidden, Some(&stored(&[("hidden", serde_json::Value::Bool(false))]))));
+    assert!(!patch_already_applied(&set_hidden, None), "a bool set target needs a stored value");
+
+    let set_chno = ItemOverridePatch { chno: Some(OverrideFieldOp::Set(7)), ..Default::default() };
+    assert!(patch_already_applied(&set_chno, Some(&stored(&[("chno", serde_json::json!(7))]))));
+    assert!(!patch_already_applied(&set_chno, Some(&stored(&[("chno", serde_json::json!(8))]))));
+
+    let set_rating = ItemOverridePatch { rating: Some(OverrideFieldOp::Set(4.5)), ..Default::default() };
+    assert!(patch_already_applied(&set_rating, Some(&stored(&[("rating", serde_json::json!(4.5))]))));
+    assert!(!patch_already_applied(&set_rating, Some(&stored(&[("rating", serde_json::json!(3.5))]))));
+
+    assert!(field_op_matches_stored(
+        &serde_json::json!({"op": "set", "value": true}),
+        Some(&serde_json::Value::Bool(true))
+    ));
+    assert!(!field_op_matches_stored(&serde_json::json!({"op": "set", "value": 7}), Some(&serde_json::json!(8))));
+    assert!(!field_op_matches_stored(&serde_json::json!({"op": "set", "value": 4.5}), None));
+}
+
+#[test]
+fn undo_stays_conflicted_when_reload_differs_from_undo_target() {
+    let mut item = (*make_item(1, "1", "NewA", "NewA", "News", PlaylistItemType::Live)).clone();
+    item.input_name = Arc::from("input-a");
+    let item = Rc::new(item);
+    let undo_patch = ItemPatchDto {
+        input: Some("input-a".to_string()),
+        kind: OverrideItemKind::Live,
+        id: "1".to_string(),
+        patch: ItemOverridePatch { name: Some(OverrideFieldOp::Set("OldA".to_string())), ..Default::default() },
+        hint: None,
+    };
+    let snapshot = UndoSnapshot {
+        id: 10,
+        scope: OverrideScopeDto::Input,
+        target_name: None,
+        patches: vec![undo_patch.clone()],
+        revisions: HashMap::from([("input-a".to_string(), "rev-post".to_string())]),
+    };
+    let outcome = futures::executor::block_on(apply_undo_snapshot_with(
+        &snapshot,
+        &[item],
+        None,
+        None,
+        ImdbRatingSource::Provider,
+        &HashMap::new(),
+        |_, _| async {
+            Ok(Some(OverrideFileDto {
+                revision: "rev-newer".to_string(),
+                entries: vec![OverrideEntryDto {
+                    input: Some("input-a".to_string()),
+                    kind: OverrideItemKind::Live,
+                    id: "1".to_string(),
+                    hint: None,
+                    fields: BTreeMap::from([(
+                        "name".to_string(),
+                        serde_json::Value::String("Intervening".to_string()),
+                    )]),
+                }],
+                ..Default::default()
+            }))
+        },
+        |_| async { Err("MESSAGES.PLAYLIST_EXPLORER.STALE_REVISION".to_string()) },
+        |_, _, _, _| async { Ok(None) },
+    ));
+    assert_eq!(outcome.remaining_patches, vec![undo_patch]);
+    assert_eq!(outcome.patched.len(), 0);
+    assert_eq!(outcome.error.as_deref(), Some("MESSAGES.PLAYLIST_EXPLORER.STALE_REVISION"));
+}
+
+#[test]
+fn undo_reset_only_settles_when_reload_finds_no_file() {
+    let mut item = (*make_item(1, "1", "NewA", "NewA", "News", PlaylistItemType::Live)).clone();
+    item.input_name = Arc::from("input-a");
+    let item = Rc::new(item);
+    let undo_patch = ItemPatchDto {
+        input: Some("input-a".to_string()),
+        kind: OverrideItemKind::Live,
+        id: "1".to_string(),
+        patch: ItemOverridePatch { name: Some(OverrideFieldOp::Reset), ..Default::default() },
+        hint: None,
+    };
+    let snapshot = UndoSnapshot {
+        id: 11,
+        scope: OverrideScopeDto::Input,
+        target_name: None,
+        patches: vec![undo_patch],
+        revisions: HashMap::from([("input-a".to_string(), "rev-post".to_string())]),
+    };
+    let outcome = futures::executor::block_on(apply_undo_snapshot_with(
+        &snapshot,
+        &[item],
+        None,
+        None,
+        ImdbRatingSource::Provider,
+        &HashMap::new(),
+        |_, _| async { Ok(None) },
+        |_| async { Err("MESSAGES.PLAYLIST_EXPLORER.STALE_REVISION".to_string()) },
+        |_, _, _, _| async { Ok(None) },
+    ));
+    assert_eq!(outcome.remaining_patches, Vec::<ItemPatchDto>::new(), "a reset-only undo settles on an absent file");
+    assert_eq!(outcome.patched.len(), 1);
+    assert_eq!(outcome.error.as_deref(), Some("MESSAGES.PLAYLIST_EXPLORER.SAVED_REFRESH_FAILED"));
+}
+
+#[test]
+fn undo_set_stays_remaining_when_reload_finds_no_file() {
+    let mut item = (*make_item(1, "1", "NewA", "NewA", "News", PlaylistItemType::Live)).clone();
+    item.input_name = Arc::from("input-a");
+    let item = Rc::new(item);
+    let undo_patch = ItemPatchDto {
+        input: Some("input-a".to_string()),
+        kind: OverrideItemKind::Live,
+        id: "1".to_string(),
+        patch: ItemOverridePatch { name: Some(OverrideFieldOp::Set("OldA".to_string())), ..Default::default() },
+        hint: None,
+    };
+    let snapshot = UndoSnapshot {
+        id: 12,
+        scope: OverrideScopeDto::Input,
+        target_name: None,
+        patches: vec![undo_patch.clone()],
+        revisions: HashMap::from([("input-a".to_string(), "rev-post".to_string())]),
+    };
+    let outcome = futures::executor::block_on(apply_undo_snapshot_with(
+        &snapshot,
+        &[item],
+        None,
+        None,
+        ImdbRatingSource::Provider,
+        &HashMap::new(),
+        |_, _| async { Ok(None) },
+        |_| async { Err("MESSAGES.PLAYLIST_EXPLORER.STALE_REVISION".to_string()) },
+        |_, _, _, _| async { Ok(None) },
+    ));
+    assert_eq!(outcome.remaining_patches, vec![undo_patch], "a set undo stays remaining on an absent file");
+    assert_eq!(outcome.patched.len(), 0);
     assert_eq!(outcome.error.as_deref(), Some("MESSAGES.PLAYLIST_EXPLORER.STALE_REVISION"));
 }
 
@@ -1481,6 +1845,58 @@ fn hidden_overlay_under_parent_clears_alias_scoped_keys() {
 }
 
 #[test]
+fn empty_alias_entry_never_shadows_the_parent_entry() {
+    let classes = HashMap::from([
+        ("parent-src".to_string(), vec!["parent-src".to_string(), "alias-src".to_string()]),
+        ("alias-src".to_string(), vec!["parent-src".to_string(), "alias-src".to_string()]),
+    ]);
+    // File order: parent entry first, empty alias entry last. The
+    // server prunes empty entries before the later section wins, so
+    // the parent entry stays effective in every selection.
+    let parent_fields = BTreeMap::from([
+        ("hidden".to_string(), serde_json::Value::Bool(true)),
+        ("name".to_string(), serde_json::Value::String("Parent".to_string())),
+    ]);
+    let entries = vec![
+        OverrideEntryDto {
+            input: Some("parent-src".to_string()),
+            kind: OverrideItemKind::Live,
+            id: "42".to_string(),
+            hint: None,
+            fields: parent_fields.clone(),
+        },
+        OverrideEntryDto {
+            input: Some("alias-src".to_string()),
+            kind: OverrideItemKind::Live,
+            id: "42".to_string(),
+            hint: Some("group / title".to_string()),
+            fields: BTreeMap::new(),
+        },
+    ];
+    let parent_key = ("parent-src".to_string(), OverrideItemKind::Live, "42".to_string());
+    let map = entry_fields_map(&entries, "target", &classes);
+    assert_eq!(map.len(), 1);
+    assert_eq!(map.get(&parent_key), Some(&parent_fields));
+
+    let wanted: HashSet<(String, &'static str, String)> =
+        HashSet::from([("parent-src".to_string(), "live", "42".to_string())]);
+    let mut out = HashMap::new();
+    collect_wanted_entries(&entries, "target", &wanted, &classes, &mut out);
+    assert_eq!(out.len(), 1);
+    assert_eq!(out.get(&("parent-src".to_string(), "live", "42".to_string())), Some(&parent_fields));
+
+    let mut keys = HashSet::new();
+    apply_hidden_overlay(&mut keys, &entries, "target", &classes);
+    assert_eq!(
+        keys,
+        HashSet::from([
+            ("parent-src".to_string(), OverrideItemKind::Live, "42".to_string()),
+            ("alias-src".to_string(), OverrideItemKind::Live, "42".to_string()),
+        ])
+    );
+}
+
+#[test]
 fn provenance_matches_alias_item_under_parent_target_entry() {
     let mut aliased = (*live(1, "42", "Alpha")).clone();
     aliased.input_name = Arc::from("alias-src");
@@ -1591,4 +2007,85 @@ fn filter_wanted_entries_keeps_only_wanted_identities() {
     assert_eq!(kept.len(), 1, "only the wanted parent entry is kept: {kept:?}");
     assert_eq!(kept[0].id, "1");
     assert_eq!(kept[0].input.as_deref(), Some("parent-src"));
+}
+
+#[test]
+fn error_for_patches_resolves_alias_input_to_parent_file() {
+    let classes = HashMap::from([
+        ("parent-src".to_string(), vec!["parent-src".to_string(), "alias-src".to_string()]),
+        ("alias-src".to_string(), vec!["parent-src".to_string(), "alias-src".to_string()]),
+    ]);
+    // Keyed by the parent file only: a raw alias lookup would miss it.
+    let outcome = SavePatchSetsOutcome {
+        succeeded_inputs: HashSet::new(),
+        target_saved: false,
+        saved_revisions: HashMap::new(),
+        errors_by_file: BTreeMap::from([("parent-src".to_string(), "parent save failed".to_string())]),
+    };
+    let alias_patch = ItemPatchDto {
+        input: Some("alias-src".to_string()),
+        kind: OverrideItemKind::Live,
+        id: "42".to_string(),
+        patch: ItemOverridePatch { name: Some(OverrideFieldOp::Set("NewName".to_string())), ..Default::default() },
+        hint: None,
+    };
+    assert_eq!(
+        outcome
+            .error_for_patches(OverrideScopeDto::Input, None, &classes, std::slice::from_ref(&alias_patch))
+            .as_deref(),
+        Some("parent save failed")
+    );
+    let other_patch = ItemPatchDto {
+        input: Some("other-src".to_string()),
+        kind: OverrideItemKind::Live,
+        id: "42".to_string(),
+        patch: ItemOverridePatch { name: Some(OverrideFieldOp::Set("NewName".to_string())), ..Default::default() },
+        hint: None,
+    };
+    assert_eq!(
+        outcome.error_for_patches(OverrideScopeDto::Input, None, &classes, std::slice::from_ref(&other_patch)),
+        None
+    );
+}
+
+#[test]
+fn error_for_patches_uses_target_name_in_target_scope() {
+    let classes = HashMap::from([
+        ("parent-src".to_string(), vec!["parent-src".to_string(), "alias-src".to_string()]),
+        ("alias-src".to_string(), vec!["parent-src".to_string(), "alias-src".to_string()]),
+    ]);
+    // The patch input resolves to parent-src, so only target_name
+    // resolution returns the target error.
+    let outcome = SavePatchSetsOutcome {
+        succeeded_inputs: HashSet::new(),
+        target_saved: false,
+        saved_revisions: HashMap::new(),
+        errors_by_file: BTreeMap::from([
+            ("my-target".to_string(), "target save failed".to_string()),
+            ("parent-src".to_string(), "parent save failed".to_string()),
+        ]),
+    };
+    let patch = ItemPatchDto {
+        input: Some("parent-src".to_string()),
+        kind: OverrideItemKind::Live,
+        id: "42".to_string(),
+        patch: ItemOverridePatch { name: Some(OverrideFieldOp::Set("NewName".to_string())), ..Default::default() },
+        hint: None,
+    };
+    assert_eq!(
+        outcome
+            .error_for_patches(OverrideScopeDto::Target, Some("my-target"), &classes, std::slice::from_ref(&patch))
+            .as_deref(),
+        Some("target save failed")
+    );
+    assert_eq!(
+        outcome.error_for_patches(
+            OverrideScopeDto::Target,
+            Some("missing-target"),
+            &classes,
+            std::slice::from_ref(&patch)
+        ),
+        None
+    );
+    assert_eq!(outcome.error_for_patches(OverrideScopeDto::Target, None, &classes, std::slice::from_ref(&patch)), None);
 }

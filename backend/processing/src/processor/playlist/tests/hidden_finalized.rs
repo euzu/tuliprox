@@ -1,11 +1,14 @@
-use super::{admitted_hidden_per_view, finalized_hidden_items};
+use super::{admitted_hidden_per_view, apply_persist_filter, finalized_hidden_items, target::PlaylistViewKind};
 use shared::{
+    foundation::get_filter,
     model::{
-        FieldDelta, ItemOverride, PlaylistGroup, PlaylistItem, PlaylistItemHeader, PlaylistItemType, XtreamCluster,
+        ConfigTargetDto, FieldDelta, ItemOverride, NoPlugins, PlaylistGroup, PlaylistItem, PlaylistItemHeader,
+        PlaylistItemType, PluginRunReport, XtreamCluster,
     },
     utils::Internable,
 };
 use std::{collections::HashMap, sync::Arc};
+use tuliprox_core::{model::ConfigTarget, utils::StepMeasure};
 
 fn item(name: &str, group: &str, chno: u32) -> PlaylistItem {
     let mut uuid = [0u8; 32];
@@ -134,4 +137,88 @@ fn hidden_finalisation_assigns_sequential_numbers_in_group_order() {
         vec![("NewsHidden", 1), ("SportsHidden", 3), ("LooseHidden", 5)],
         "numbers skip survivor numbers in union group order"
     );
+}
+
+#[tokio::test]
+async fn hidden_candidates_are_numbered_against_the_view_before_the_persist_filter() {
+    use super::target::finalize_playlist_view;
+
+    let mut target = ConfigTarget::from(&ConfigTargetDto::default());
+    target.filter.persist = Some(get_filter(r#"Group = "News""#, None).expect("persist filter parses"));
+    // The persist filter removes the Sports item, which holds
+    // channel 1 before the filter. Numbering against the filtered
+    // view would hand channel 1 to the hidden candidate instead.
+    let playlist =
+        vec![group("Sports", vec![item("Removed", "Sports", 0)]), group("News", vec![item("Keeper", "News", 0)])];
+    let mut step = StepMeasure::new("test", |_, _| {});
+    let mut chnos = None;
+    let mut report = PluginRunReport::default();
+    let unfiltered = finalize_playlist_view(
+        &NoPlugins,
+        &target,
+        playlist,
+        &mut step,
+        PlaylistViewKind::Base,
+        &mut chnos,
+        &mut report,
+        None,
+    )
+    .await
+    .expect("finalization succeeds");
+
+    let xtream_playlist =
+        vec![group("Sports", vec![item("Removed", "Sports", 0)]), group("News", vec![item("Keeper", "News", 0)])];
+    let mut xtream_step = StepMeasure::new("test", |_, _| {});
+    let mut xtream_chnos = None;
+    let mut xtream_report = PluginRunReport::default();
+    let xtream_unfiltered = finalize_playlist_view(
+        &NoPlugins,
+        &target,
+        xtream_playlist,
+        &mut xtream_step,
+        PlaylistViewKind::Xtream,
+        &mut xtream_chnos,
+        &mut xtream_report,
+        None,
+    )
+    .await
+    .expect("xtream finalization succeeds");
+
+    let hidden = vec![item("Hidden", "News", 0)];
+    let (admitted, xtream_admitted) = admitted_hidden_per_view(
+        &hidden,
+        &unfiltered,
+        Some(&xtream_unfiltered),
+        target.filter.persist.as_ref(),
+        chnos.as_ref(),
+        None,
+    );
+    assert_eq!(admitted.len(), 1);
+    assert_eq!(admitted[0].header.name.as_ref(), "Hidden");
+    assert_eq!(admitted[0].header.chno, 3, "the hidden candidate keeps the number from the unfiltered view");
+    let xtream_admitted = xtream_admitted.expect("xtream view admitted candidates");
+    assert_eq!(xtream_admitted.len(), 1);
+    assert_eq!(xtream_admitted[0].header.name.as_ref(), "Hidden");
+    assert_eq!(
+        xtream_admitted[0].header.chno, 3,
+        "the xtream candidate keeps the number from the unfiltered xtream view"
+    );
+
+    let mut filtered = unfiltered;
+    apply_persist_filter(&target, &mut filtered);
+    let summary: Vec<(&str, u32)> = filtered
+        .iter()
+        .flat_map(|group| &group.channels)
+        .map(|item| (item.header.name.as_ref(), item.header.chno))
+        .collect();
+    assert_eq!(summary, vec![("Keeper", 2)]);
+
+    let mut xtream_filtered = xtream_unfiltered;
+    apply_persist_filter(&target, &mut xtream_filtered);
+    let xtream_summary: Vec<(&str, u32)> = xtream_filtered
+        .iter()
+        .flat_map(|group| &group.channels)
+        .map(|item| (item.header.name.as_ref(), item.header.chno))
+        .collect();
+    assert_eq!(xtream_summary, vec![("Keeper", 2)], "the persist filter removes the xtream Sports survivor");
 }

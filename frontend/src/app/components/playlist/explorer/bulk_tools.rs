@@ -398,6 +398,11 @@ pub fn apply_hidden_overlay(
     // field the input-layer value stands.
     let mut effective: HashMap<(String, OverrideItemKind, String), &OverrideEntryDto> = HashMap::new();
     for entry in entries {
+        // Empty entries are pruned server-side before the later
+        // section wins, so one never shadows an earlier entry.
+        if entry.fields.is_empty() {
+            continue;
+        }
         let base = entry.input.clone().unwrap_or_else(|| parent_input.to_string());
         for member in hidden_input_class(classes, &base) {
             effective.insert((member, entry.kind, entry.id.clone()), entry);
@@ -487,7 +492,9 @@ pub struct SavePatchSetsOutcome {
     pub succeeded_inputs: HashSet<String>,
     pub target_saved: bool,
     pub saved_revisions: HashMap<String, String>,
-    pub errors: Vec<String>,
+    /// Save error per file name: the target name in Target scope, the
+    /// resolved parent input in Input scope.
+    pub errors_by_file: BTreeMap<String, String>,
 }
 
 impl SavePatchSetsOutcome {
@@ -495,7 +502,26 @@ impl SavePatchSetsOutcome {
     pub fn any_saved(&self) -> bool { self.target_saved || !self.succeeded_inputs.is_empty() }
 
     #[must_use]
-    pub fn first_error(&self) -> Option<&str> { self.errors.first().map(String::as_str) }
+    pub fn first_error(&self) -> Option<&str> { self.errors_by_file.values().next().map(String::as_str) }
+
+    /// Returns the error of the first patch whose file has one, so a
+    /// settled file does not lend its error to the files still remaining.
+    #[must_use]
+    pub fn error_for_patches(
+        &self,
+        scope: OverrideScopeDto,
+        target_name: Option<&str>,
+        classes: &HashMap<String, Vec<String>>,
+        patches: &[ItemPatchDto],
+    ) -> Option<String> {
+        patches.iter().find_map(|patch| {
+            let file = match scope {
+                OverrideScopeDto::Target => target_name.unwrap_or_default().to_string(),
+                OverrideScopeDto::Input => resolved_parent_input(classes, patch.input.as_deref().unwrap_or_default()),
+            };
+            self.errors_by_file.get(&file).cloned()
+        })
+    }
 
     #[must_use]
     pub fn filter_patches(&self, scope: OverrideScopeDto, patches: &[ItemPatchDto]) -> Vec<ItemPatchDto> {
@@ -653,6 +679,11 @@ pub fn entry_fields_map(
 ) -> OverrideEntryFieldMap {
     let mut map = OverrideEntryFieldMap::new();
     for entry in entries {
+        // Empty entries are pruned server-side before the later
+        // section wins, so one never shadows an earlier entry.
+        if entry.fields.is_empty() {
+            continue;
+        }
         let section = entry.input.as_deref().unwrap_or(fallback_input);
         let parent = resolved_parent_input(classes, section);
         map.insert((parent, entry.kind, entry.id.clone()), entry.fields.clone());
@@ -777,6 +808,11 @@ fn collect_wanted_entries(
     // earlier section of the same parent: the map ends with the
     // effective entry a save changes.
     for entry in entries {
+        // Empty entries never shadow an earlier entry, matching
+        // the server-side prune before the later section wins.
+        if entry.fields.is_empty() {
+            continue;
+        }
         let section = entry.input.as_deref().unwrap_or(key_name);
         let key = (resolved_parent_input(classes, section), kind_key(entry.kind), entry.id.clone());
         if wanted.contains(&key) {
@@ -947,20 +983,20 @@ where
             let revision = if let Some(rev) = resolve_save_revision(known_revisions, &name) {
                 rev.to_string()
             } else if require_known_revision {
-                outcome.errors.push("MESSAGES.PLAYLIST_EXPLORER.STALE_REVISION".to_string());
+                outcome.errors_by_file.insert(name.clone(), "MESSAGES.PLAYLIST_EXPLORER.STALE_REVISION".to_string());
                 return outcome;
             } else {
                 match fetch_overrides(OverrideScopeDto::Target, name.clone()).await {
                     Ok(Some(file)) => {
                         if let Some(err) = override_file_dto_error(&file) {
-                            outcome.errors.push(err);
+                            outcome.errors_by_file.insert(name.clone(), err);
                             return outcome;
                         }
                         file.revision
                     }
                     Ok(None) => String::new(),
                     Err(err) => {
-                        outcome.errors.push(err);
+                        outcome.errors_by_file.insert(name.clone(), err);
                         return outcome;
                     }
                 }
@@ -971,7 +1007,9 @@ where
                     outcome.target_saved = true;
                     outcome.saved_revisions.insert(name, committed_rev);
                 }
-                Err(err) => outcome.errors.push(err),
+                Err(err) => {
+                    outcome.errors_by_file.insert(name, err);
+                }
             }
         }
         OverrideScopeDto::Input => {
@@ -988,20 +1026,22 @@ where
                 let revision = if let Some(rev) = resolve_save_revision(known_revisions, &input_name) {
                     rev.to_string()
                 } else if require_known_revision {
-                    outcome.errors.push("MESSAGES.PLAYLIST_EXPLORER.STALE_REVISION".to_string());
+                    outcome
+                        .errors_by_file
+                        .insert(input_name.clone(), "MESSAGES.PLAYLIST_EXPLORER.STALE_REVISION".to_string());
                     continue;
                 } else {
                     match fetch_overrides(OverrideScopeDto::Input, input_name.clone()).await {
                         Ok(Some(file)) => {
                             if let Some(err) = override_file_dto_error(&file) {
-                                outcome.errors.push(err);
+                                outcome.errors_by_file.insert(input_name.clone(), err);
                                 continue;
                             }
                             file.revision
                         }
                         Ok(None) => String::new(),
                         Err(err) => {
-                            outcome.errors.push(err);
+                            outcome.errors_by_file.insert(input_name.clone(), err);
                             continue;
                         }
                     }
@@ -1023,7 +1063,9 @@ where
                         }
                         outcome.saved_revisions.insert(input_name, committed_rev);
                     }
-                    Err(err) => outcome.errors.push(err),
+                    Err(err) => {
+                        outcome.errors_by_file.insert(input_name, err);
+                    }
                 }
             }
         }
@@ -2715,7 +2757,9 @@ pub fn BulkTools(props: &BulkToolsProps) -> Html {
 /// the save) come from the patched row, everything else stays at the
 /// current catalog value. A bulk save that landed while the undo ran
 /// therefore keeps its newer values instead of reverting to the
-/// captured snapshot.
+/// captured snapshot. When both sides changed a field, the current
+/// value stays; the server holds the saved value and the row converges
+/// on the next catalog load.
 pub fn merge_undo_patched_onto_current(
     captured: &[Rc<UiPlaylistItem>],
     patched: &[UiPlaylistItem],
@@ -2785,6 +2829,97 @@ pub fn merge_undo_patched_onto_current(
         .collect()
 }
 
+/// Whether one serialized field op already matches the stored value: a set
+/// equals the stored value, a clear equals a stored null, and a reset equals
+/// an absent field.
+fn field_op_matches_stored(op: &serde_json::Value, stored: Option<&serde_json::Value>) -> bool {
+    let Some(kind) = op.get("op").and_then(serde_json::Value::as_str) else {
+        return false;
+    };
+    match kind {
+        "set" => matches!((op.get("value"), stored), (Some(want), Some(have)) if want == have),
+        "clear" => matches!(stored, Some(serde_json::Value::Null)),
+        "reset" => stored.is_none(),
+        _ => false,
+    }
+}
+
+/// Whether every field `patch` touches already holds the patch target in the
+/// stored entry. An entry without any of the touched fields matches only a
+/// patch that resets every touched field.
+fn patch_already_applied(patch: &ItemOverridePatch, stored: Option<&BTreeMap<String, serde_json::Value>>) -> bool {
+    let Ok(serialized) = serde_json::to_value(patch) else {
+        return false;
+    };
+    let Some(fields) = serialized.as_object() else {
+        return false;
+    };
+    fields.iter().all(|(field, op)| {
+        if field == "remove_unknown" {
+            op.as_array().is_some_and(|names| {
+                names.iter().all(|name| {
+                    name.as_str().is_some_and(|field_name| stored.is_none_or(|entry| !entry.contains_key(field_name)))
+                })
+            })
+        } else {
+            field_op_matches_stored(op, stored.and_then(|entry| entry.get(field)))
+        }
+    })
+}
+
+/// Settles failed undo patches whose target the server already holds, for
+/// example after a save committed but its response was lost. Each remaining
+/// file reloads once through the injected fetch; a file settles only when
+/// every patch in it already matches the stored entries. A failed or invalid
+/// reload leaves the patches remaining, so genuine conflicts keep the
+/// no-rebase behavior.
+async fn settle_applied_undo_patches<FOv, FutOv>(
+    scope: OverrideScopeDto,
+    target_name: Option<&str>,
+    remaining: Vec<ItemPatchDto>,
+    classes: &HashMap<String, Vec<String>>,
+    fetch_overrides: FOv,
+) -> (Vec<ItemPatchDto>, Vec<ItemPatchDto>)
+where
+    FOv: Fn(OverrideScopeDto, String) -> FutOv,
+    FutOv: Future<Output = Result<Option<OverrideFileDto>, String>>,
+{
+    let mut grouped: BTreeMap<String, Vec<ItemPatchDto>> = BTreeMap::new();
+    for patch in remaining {
+        let file_name = match scope {
+            OverrideScopeDto::Target => target_name.unwrap_or_default().to_string(),
+            OverrideScopeDto::Input => resolved_parent_input(classes, patch.input.as_deref().unwrap_or_default()),
+        };
+        grouped.entry(file_name).or_default().push(patch);
+    }
+    let mut settled = Vec::new();
+    let mut still_remaining = Vec::new();
+    for (file_name, group) in grouped {
+        let group_settled = match fetch_overrides(scope, file_name.clone()).await {
+            Ok(Some(file)) if override_file_dto_error(&file).is_none() => {
+                let stored_by_key = entry_fields_map(&file.entries, &file_name, classes);
+                group.iter().all(|patch| {
+                    let key = (
+                        resolved_parent_input(classes, patch.input.as_deref().unwrap_or_default()),
+                        patch.kind,
+                        patch.id.clone(),
+                    );
+                    patch_already_applied(&patch.patch, stored_by_key.get(&key))
+                })
+            }
+            // An absent file is a verified empty map.
+            Ok(None) => group.iter().all(|patch| patch_already_applied(&patch.patch, None)),
+            _ => false,
+        };
+        if group_settled {
+            settled.extend(group);
+        } else {
+            still_remaining.extend(group);
+        }
+    }
+    (settled, still_remaining)
+}
+
 /// Runs one undo snapshot end to end using its captured post-save file revisions so
 /// intervening edits trigger a conflict and stay in `remaining_patches` without rebasing.
 pub async fn apply_undo_snapshot(
@@ -2846,8 +2981,26 @@ where
         save_request,
     )
     .await;
-    let saved_patches = save_outcome.filter_patches(snapshot.scope, &snapshot.patches);
-    let remaining_patches = save_outcome.remaining_patches(snapshot.scope, &snapshot.patches);
+    let mut saved_patches = save_outcome.filter_patches(snapshot.scope, &snapshot.patches);
+    let mut remaining_patches = save_outcome.remaining_patches(snapshot.scope, &snapshot.patches);
+    if !remaining_patches.is_empty() {
+        // A save that committed but lost its response leaves the patches
+        // remaining at the stale base revision forever. Reload each failed
+        // file once and settle the patches the server already holds.
+        let (settled, still_remaining) = settle_applied_undo_patches(
+            snapshot.scope,
+            snapshot.target_name.as_deref(),
+            remaining_patches,
+            classes,
+            fetch_overrides.clone(),
+        )
+        .await;
+        saved_patches.extend(settled);
+        remaining_patches = still_remaining;
+    }
+    // The reported error belongs to a file still remaining after settlement.
+    let save_error =
+        save_outcome.error_for_patches(snapshot.scope, snapshot.target_name.as_deref(), classes, &remaining_patches);
     let pairs: Vec<(&Rc<UiPlaylistItem>, &ItemOverridePatch)> = catalog_items
         .iter()
         .filter_map(|item| {
@@ -2866,11 +3019,7 @@ where
         fetch_override_item,
     )
     .await;
-    ApplyUndoOutcome {
-        patched,
-        remaining_patches,
-        error: save_outcome.first_error().map(str::to_string).or(prov_warning),
-    }
+    ApplyUndoOutcome { patched, remaining_patches, error: save_error.or(prov_warning) }
 }
 
 #[cfg(test)]
