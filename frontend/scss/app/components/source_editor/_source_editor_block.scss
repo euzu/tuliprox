@@ -106,6 +106,12 @@ $port-size: 10px;
   }
 
   &-sub-label {
+    display: block;
+    max-width: 100%;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
     font-size: var(--font-size-sm);
     color: var(--modest-text-color);
     text-align: right;
@@ -204,6 +210,16 @@ $port-size: 10px;
     background-color: var(--brick-input-library-background-color);
   }
 
+  &-InputMusicLibrary {
+    border-color: var(--brick-input-music-library-border-color);
+    background-color: var(--brick-input-music-library-background-color);
+  }
+
+  &-InputMusicRadio {
+    border-color: var(--brick-input-music-radio-border-color);
+    background-color: var(--brick-input-music-radio-background-color);
+  }
+
   &-InputStaged {
     border-color: var(--brick-input-staged-border-color);
     background-color: var(--brick-input-staged-background-color);
@@ -257,6 +273,11 @@ $port-size: 10px;
   &-OutputStrm {
     border-color: var(--brick-output-strm-border-color);
     background-color: var(--brick-output-strm-background-color);
+  }
+
+  &-OutputSubsonic {
+    border-color: var(--brick-output-subsonic-border-color);
+    background-color: var(--brick-output-subsonic-background-color);
   }
 
   &-OutputPlugin {
@@ -344,6 +365,14 @@ $port-size: 10px;
     @include brick-handle-input-color(var(--brick-input-library-background-color), var(--brick-input-library-border-color));
   }
 
+  &-InputMusicLibrary {
+    @include brick-handle-input-color(var(--brick-input-music-library-background-color), var(--brick-input-music-library-border-color));
+  }
+
+  &-InputMusicRadio {
+    @include brick-handle-input-color(var(--brick-input-music-radio-background-color), var(--brick-input-music-radio-border-color));
+  }
+
   &-InputStaged {
     @include brick-handle-input-color(var(--brick-input-staged-background-color), var(--brick-input-staged-border-color));
   }
@@ -395,6 +424,10 @@ $port-size: 10px;
 
   &-OutputStrm {
     @include brick-handle-output-color(var(--brick-output-strm-background-color), var(--brick-output-strm-border-color));
+  }
+
+  &-OutputSubsonic {
+    @include brick-handle-output-color(var(--brick-output-subsonic-background-color), var(--brick-output-subsonic-border-color));
   }
 
   &-OutputPlugin {

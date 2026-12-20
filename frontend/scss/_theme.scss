@@ -402,6 +402,8 @@ body {
   --theme-brand-brick-input-xtream: var(--theme-palette-graph-input-xtream);
   --theme-brand-brick-input-m3u: var(--theme-palette-graph-input-m3u);
   --theme-brand-brick-input-library: var(--theme-palette-graph-input-library);
+  --theme-brand-brick-input-music-library: var(--theme-palette-graph-input-music-library);
+  --theme-brand-brick-input-music-radio: var(--theme-palette-graph-input-music-radio);
   --theme-brand-brick-input-staged: var(--theme-palette-graph-input-staged);
   --theme-brand-brick-input-stalker: var(--theme-palette-graph-input-stalker);
   --theme-brand-brick-input-jellyfin: var(--theme-palette-graph-input-jellyfin);
@@ -413,6 +415,7 @@ body {
   --theme-brand-brick-output-m3u: var(--theme-palette-graph-output-m3u);
   --theme-brand-brick-output-hdhomerun: var(--theme-palette-graph-output-hdhomerun);
   --theme-brand-brick-output-strm: var(--theme-palette-graph-output-strm);
+  --theme-brand-brick-output-subsonic: var(--theme-palette-graph-output-subsonic);
   /* One identity colour for every plugin brick, input and output alike, so a plugin is
      recognisable as such and never shares a hue with a built-in source or output. */
   --theme-brand-brick-plugin: var(--theme-palette-graph-plugin);
@@ -733,6 +736,12 @@ body {
   --brick-input-library-border-color: color-mix(in srgb, var(--theme-brand-brick-input-library) 80%, transparent);
   --brick-input-library-background-color: color-mix(in srgb, var(--theme-brand-brick-input-library) 53%, transparent);
   --brick-input-library-shadow-color: color-mix(in srgb, var(--theme-brand-brick-input-library) 50%, transparent);
+  --brick-input-music-library-border-color: color-mix(in srgb, var(--theme-brand-brick-input-music-library) 80%, transparent);
+  --brick-input-music-library-background-color: color-mix(in srgb, var(--theme-brand-brick-input-music-library) 53%, transparent);
+  --brick-input-music-library-shadow-color: color-mix(in srgb, var(--theme-brand-brick-input-music-library) 50%, transparent);
+  --brick-input-music-radio-border-color: color-mix(in srgb, var(--theme-brand-brick-input-music-radio) 80%, transparent);
+  --brick-input-music-radio-background-color: color-mix(in srgb, var(--theme-brand-brick-input-music-radio) 53%, transparent);
+  --brick-input-music-radio-shadow-color: color-mix(in srgb, var(--theme-brand-brick-input-music-radio) 50%, transparent);
   --brick-input-staged-border-color: color-mix(in srgb, var(--theme-brand-brick-input-staged) 80%, transparent);
   --brick-input-staged-background-color: color-mix(in srgb, var(--theme-brand-brick-input-staged) 53%, transparent);
   --brick-input-staged-shadow-color: color-mix(in srgb, var(--theme-brand-brick-input-staged) 50%, transparent);
@@ -766,6 +775,9 @@ body {
   --brick-output-strm-border-color: color-mix(in srgb, var(--theme-brand-brick-output-strm) 80%, transparent);
   --brick-output-strm-background-color: color-mix(in srgb, var(--theme-brand-brick-output-strm) 53%, transparent);
   --brick-output-strm-shadow-color: color-mix(in srgb, var(--theme-brand-brick-output-strm) 50%, transparent);
+  --brick-output-subsonic-border-color: color-mix(in srgb, var(--theme-brand-brick-output-subsonic) 80%, transparent);
+  --brick-output-subsonic-background-color: color-mix(in srgb, var(--theme-brand-brick-output-subsonic) 53%, transparent);
+  --brick-output-subsonic-shadow-color: color-mix(in srgb, var(--theme-brand-brick-output-subsonic) 50%, transparent);
   --brick-plugin-border-color: color-mix(in srgb, var(--theme-brand-brick-plugin) 80%, transparent);
   --brick-plugin-background-color: color-mix(in srgb, var(--theme-brand-brick-plugin) 53%, transparent);
   --brick-plugin-shadow-color: color-mix(in srgb, var(--theme-brand-brick-plugin) 50%, transparent);

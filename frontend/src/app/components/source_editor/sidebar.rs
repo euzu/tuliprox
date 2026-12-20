@@ -25,13 +25,13 @@ pub fn visible_input_block_types() -> Vec<BlockType> {
 pub const BLOCK_TYPES_INPUT: [BlockType; 10] = [
     BlockType::InputXtream,
     BlockType::InputM3u,
+    BlockType::InputStalker,
+    BlockType::InputStaged,
+    BlockType::InputMediaServer,
     BlockType::InputLibrary,
     BlockType::InputMusicLibrary,
     BlockType::InputMusicRadio,
     BlockType::InputTvChannel,
-    BlockType::InputStalker,
-    BlockType::InputStaged,
-    BlockType::InputMediaServer,
     BlockType::InputPlugin,
 ];
 
@@ -72,6 +72,29 @@ mod tests {
         assert!(BLOCK_TYPES_OUTPUT.contains(&BlockType::OutputSubsonic));
         assert!(BlockType::OutputSubsonic.is_output());
     }
+
+    #[test]
+    fn visible_inputs_keep_the_sidebar_order() {
+        assert_eq!(
+            visible_input_block_types(),
+            vec![
+                BlockType::InputXtream,
+                BlockType::InputM3u,
+                BlockType::InputStalker,
+                BlockType::InputStaged,
+                BlockType::InputMediaServer,
+                BlockType::InputLibrary,
+                BlockType::InputMusicLibrary,
+                BlockType::InputMusicRadio,
+                BlockType::InputPlugin,
+            ]
+        );
+    }
+
+    #[test]
+    fn plugin_output_is_the_last_sidebar_output() {
+        assert_eq!(BLOCK_TYPES_OUTPUT.last(), Some(&BlockType::OutputPlugin));
+    }
 }
 
 pub const BLOCK_TYPES_TARGET: [BlockType; 1] = [BlockType::Target];
@@ -81,8 +104,8 @@ pub const BLOCK_TYPES_OUTPUT: [BlockType; 6] = [
     BlockType::OutputM3u,
     BlockType::OutputHdHomeRun,
     BlockType::OutputStrm,
-    BlockType::OutputPlugin,
     BlockType::OutputSubsonic,
+    BlockType::OutputPlugin,
 ];
 
 /// One sidebar tile. A disabled tile is shown but neither drags nor adds.
