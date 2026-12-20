@@ -5602,6 +5602,7 @@ dependencies = [
  "fastrand 2.5.0",
  "log",
  "parking_lot 0.13.0",
+ "regex",
  "reqwest",
  "rmp-serde",
  "serde",

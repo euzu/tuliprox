@@ -104,6 +104,7 @@ impl MetadataUpdateManager {
         }
         self.last_resolve_enqueue_suppression_prune_at_ts.store(now_ts, Ordering::Relaxed);
         self.resolve_enqueue_suppressions.retain(|_, suppressed_until_ts| *suppressed_until_ts > now_ts);
+        self.enqueue_suppressions.retain(|_, suppressed_until_ts| *suppressed_until_ts > now_ts);
     }
 }
 
@@ -178,7 +179,10 @@ impl InputWorker {
 
         let key_for_persist = key.clone();
         let key_for_dirty = key.clone();
-        let state = state.cloned();
+        let now_ts = chrono::Utc::now().timestamp();
+        let mut merged = state.cloned().unwrap_or_default();
+        self.reapply_recorded_suppressions(key, &mut merged, now_ts);
+        let state = if state.is_some() || !merged.is_empty() { Some(merged) } else { None };
         let input_name = self.input_name.clone();
         let persist_result = spawn_blocking_limited(move || {
             persist_metadata_retry_state_to_disk(&path, &key_for_persist, state.as_ref())
@@ -191,6 +195,51 @@ impl InputWorker {
             }
             Ok(Err(err)) => warn!("Failed to persist metadata retry state for input {input_name}: {err}"),
             Err(err) => warn!("Failed to persist metadata retry state for input {input_name}: {err}"),
+        }
+    }
+
+    /// Re-applies manager-recorded suppressions for one key to the bundle
+    /// about to persist. The resolve map lands in the resolve slot and the
+    /// generalized ignore map lands in the probe slot, mirroring the reload
+    /// rebuild. A worker snapshot taken before an ignore therefore cannot
+    /// overwrite that ignore. Deadline rule matches the resolve sync: the
+    /// cooldown end when set, else the next-allowed time, active only while
+    /// it sits in the future.
+    fn reapply_recorded_suppressions(&self, key: &TaskKey, bundle: &mut TaskRetryState, now_ts: i64) {
+        let scoped_key = ScopedTaskKey::new(self.input_name.clone(), key.clone());
+        let resolve_until_ts = self.resolve_enqueue_suppressions.get(&scoped_key).map(|entry| *entry);
+        let enqueue_until_ts = self.enqueue_suppressions.get(&scoped_key).map(|entry| *entry);
+        if let Some(until_ts) = resolve_until_ts {
+            Self::merge_suppression_deadline(&mut bundle.resolve, until_ts, now_ts);
+        }
+        if let Some(until_ts) = enqueue_until_ts {
+            Self::merge_suppression_deadline(&mut bundle.probe, until_ts, now_ts);
+        }
+    }
+
+    fn merge_suppression_deadline(slot: &mut Option<RetryState>, until_ts: i64, now_ts: i64) {
+        if until_ts <= now_ts {
+            return;
+        }
+        let existing_deadline_ts =
+            slot.as_ref().map_or(i64::MIN, |state| state.cooldown_until_ts.unwrap_or(state.next_allowed_at_ts));
+        if until_ts <= existing_deadline_ts {
+            return;
+        }
+        match slot {
+            Some(state) => {
+                state.next_allowed_at_ts = until_ts;
+                state.cooldown_until_ts = Some(until_ts);
+            }
+            None => {
+                *slot = Some(RetryState {
+                    attempts: 1,
+                    next_allowed_at_ts: until_ts,
+                    cooldown_until_ts: Some(until_ts),
+                    last_error: Some("ignored from queue view".to_string()),
+                    source_last_modified: None,
+                });
+            }
         }
     }
 
@@ -270,10 +319,12 @@ impl InputWorker {
                     warn!("Failed to schedule merged task replay for input {input_name}");
                     return false;
                 }
+                self.queue_changed.bump();
                 return true;
             }
             // Task finished and is not reinserted.
             MetadataUpdateManager::decrement_pending_task_count(&self.pending_task_count);
+            self.queue_changed.bump();
         }
         false
     }

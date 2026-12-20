@@ -33,7 +33,7 @@ const RETRY_STATE_MIN_TTL_SECS: i64 = 86_400;
 
 const RUNTIME_SETTINGS_REFRESH_INTERVAL_SECS: u64 = 60;
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum TaskKey {
     Vod(u32),
     VodStr(Arc<str>),
@@ -87,6 +87,17 @@ pub struct MetadataUpdateManager {
     /// Inputs whose container-extension sampling run is queued or in flight, so a repeated update
     /// does not start a second run that would spend the same portal budget twice.
     sampling_inputs: Arc<DashMap<Arc<str>, ()>>,
+    /// Generalized ignore suppressions for every task type, rebuilt from the
+    /// persisted probe cooldowns on first enqueue per input. RAM bound: one
+    /// entry per ignored task key until its deadline passes and an enqueue
+    /// check prunes it; cleared on shutdown and token rotation.
+    enqueue_suppressions: Arc<DashMap<ScopedTaskKey, i64>>,
+    /// Runtime pause sets for the queue view. RAM bound: see `QueuePauseState`.
+    queue_pause: Arc<queue_view::QueuePauseState>,
+    /// Processed and failed counters plus the per-minute ring.
+    queue_stats: Arc<queue_view::QueueStatsState>,
+    /// Queue change signal the API layer coalesces into events.
+    queue_changed: Arc<queue_view::QueueChangeSignal>,
 }
 
 /// Generate `collect_{vod,series,live}_virtual_updates` from a single body.
@@ -208,6 +219,7 @@ macro_rules! apply_cascade_updates {
 mod tests;
 
 mod publication;
+pub mod queue_view;
 mod retry;
 mod retry_store;
 mod sampling;
@@ -216,6 +228,10 @@ mod task_processing;
 mod task_queue;
 mod worker;
 
+pub use self::queue_view::{
+    QueueActionResult, QueueEntryId, QueueEntryView, QueueFilter, QueueListResult, QueuePageRequest, QueuePauseView,
+    QueueRegexTarget, QueueStatsView, QueueTaskKind, QueueViewError,
+};
 #[cfg(test)]
 use self::task_queue::SubmitTaskResult;
 use self::{

@@ -30,6 +30,8 @@ mod behavior;
 
 mod lifecycle;
 
+mod queue_view;
+
 mod retry;
 
 mod sampling;

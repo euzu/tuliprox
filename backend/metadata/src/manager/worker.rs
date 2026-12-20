@@ -45,6 +45,8 @@ impl MetadataUpdateManager {
         self.is_shutdown_flag.store(true, Ordering::Release);
         self.cancel_token.load_full().cancel();
         self.resolve_enqueue_suppressions.clear();
+        self.enqueue_suppressions.clear();
+        self.queue_pause.clear_all();
         self.tmdb_source_markers.clear();
         self.enqueue_state_loaded_inputs.clear();
         self.enqueue_state_load_retry_at_ts.clear();
@@ -68,6 +70,7 @@ impl MetadataUpdateManager {
             let old_token = self.cancel_token.swap(Arc::new(cancel_token));
             self.workers.clear();
             self.resolve_enqueue_suppressions.clear();
+            self.enqueue_suppressions.clear();
             self.tmdb_source_markers.clear();
             self.enqueue_state_loaded_inputs.clear();
             self.enqueue_state_load_retry_at_ts.clear();
@@ -134,8 +137,12 @@ pub(super) struct InputWorker {
     // Stores the reason set so that tasks with new/different reasons are not wrongly skipped.
     pub(super) recently_completed_no_change: HashMap<TaskKey, (Instant, ResolveReasonSet)>,
     pub(super) resolve_enqueue_suppressions: Arc<DashMap<ScopedTaskKey, i64>>,
+    pub(super) enqueue_suppressions: Arc<DashMap<ScopedTaskKey, i64>>,
     pub(super) tmdb_source_markers: Arc<DashMap<ScopedTaskKey, u64>>,
     pub(super) dirty_retry_state_keys: HashSet<TaskKey>,
+    pub(super) queue_pause: Arc<super::queue_view::QueuePauseState>,
+    pub(super) queue_stats: Arc<super::queue_view::QueueStatsState>,
+    pub(super) queue_changed: Arc<super::queue_view::QueueChangeSignal>,
 }
 
 impl InputWorker {
@@ -401,6 +408,9 @@ impl InputWorker {
                     task_for_execution,
                     Self::retry_domain_for_task(&task_for_execution)
                 );
+                if !self.wait_while_queue_paused(&task_for_execution).await {
+                    break;
+                }
                 let task_result = {
                     let Some(_pause_guard) = self.wait_for_update_pause_window().await else {
                         break;
@@ -418,6 +428,7 @@ impl InputWorker {
 
                 match task_result {
                     Ok(task_outcome) => {
+                        self.queue_stats.record_processed(now_ts);
                         if Self::is_vod_task_key(&current_key) {
                             processed_vod_count += 1;
                         } else if Self::is_series_task_key(&current_key) {
@@ -571,6 +582,7 @@ impl InputWorker {
                     }
                     Err(e) => {
                         if Self::is_permanent_not_found_error(e.message()) {
+                            self.queue_stats.record_failed(now_ts);
                             debug!(
                                 "[Task] Task failed with permanent not-found for input {}: {} (error={})",
                                 input_name,
@@ -686,6 +698,7 @@ impl InputWorker {
                             let attempts = state_after_update.attempts;
 
                             if attempts >= max_attempts {
+                                self.queue_stats.record_failed(now_ts);
                                 cycle_failed_tasks = cycle_failed_tasks.saturating_add(1);
                                 cycle_last_error = Some(sanitize_sensitive_info(e.message()).into_owned());
                                 self.scheduled_requeues.remove(&current_key);

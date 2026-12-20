@@ -37,7 +37,11 @@ pub(in crate::manager::tests) fn create_test_worker(
         scheduled_requeues: Arc::new(DashMap::new()),
         recently_completed_no_change: HashMap::new(),
         resolve_enqueue_suppressions: Arc::new(DashMap::new()),
+        enqueue_suppressions: Arc::new(DashMap::new()),
         tmdb_source_markers: Arc::new(DashMap::new()),
         dirty_retry_state_keys: HashSet::new(),
+        queue_pause: Arc::new(super::super::queue_view::QueuePauseState::new()),
+        queue_stats: Arc::new(super::super::queue_view::QueueStatsState::new()),
+        queue_changed: Arc::new(super::super::queue_view::QueueChangeSignal::new()),
     }
 }

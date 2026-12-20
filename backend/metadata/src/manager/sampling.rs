@@ -19,6 +19,7 @@ impl MetadataUpdateManager {
             debug!("Container extension sampling for input '{input_name}' is already queued");
             return;
         }
+        self.queue_changed.bump();
         let manager = Arc::clone(self);
         tokio::spawn(async move {
             manager.run_container_extension_sampling(input_name).await;
@@ -49,6 +50,9 @@ impl MetadataUpdateManager {
                 return;
             }
         };
+        if !self.wait_while_sampling_paused(input_name.as_ref(), &cancel).await {
+            return;
+        }
         match sample_container_extensions(
             &ctx.app_config,
             route.client(),
@@ -85,5 +89,8 @@ struct SamplingMarker<'a> {
 }
 
 impl Drop for SamplingMarker<'_> {
-    fn drop(&mut self) { self.manager.sampling_inputs.remove(&self.input_name); }
+    fn drop(&mut self) {
+        self.manager.sampling_inputs.remove(&self.input_name);
+        self.manager.queue_changed.bump();
+    }
 }

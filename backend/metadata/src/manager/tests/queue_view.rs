@@ -1,0 +1,780 @@
+use super::{
+    create_test_worker, load_metadata_retry_states_from_disk, InputWorkerContext, MetadataUpdateManager, PendingTask,
+    QueueActionResult, QueueEntryId, QueueFilter, QueuePageRequest, QueueRegexTarget, QueueTaskKind, RetryDomain,
+    RetryState, ScopedTaskKey, SubmitTaskResult, TaskKey, TaskRetryState,
+};
+use crate::manager::queue_view::{persist_queue_ignore_to_disk, QueueStatsState};
+use dashmap::{mapref::entry::Entry, DashMap};
+use shared::model::{PlaylistItemType, VirtualId, XtreamCluster, XtreamPlaylistItem};
+use std::{
+    collections::HashSet,
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    },
+    time::Duration,
+};
+use tempfile::tempdir;
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
+use tuliprox_core::model::{ProviderIdType, ResolveReason, ResolveReasonSet, UpdateTask};
+
+fn vod_task(id: u32, reason: ResolveReasonSet) -> UpdateTask {
+    UpdateTask::ResolveVod { id: ProviderIdType::Id(id), reason, delay: 0, source_last_modified: None }
+}
+
+fn stream_task(unique_id: &str, url: &str) -> UpdateTask {
+    UpdateTask::ProbeStream {
+        probe_scope: Arc::from("portal"),
+        unique_id: unique_id.to_string(),
+        url: url.to_string(),
+        item_type: PlaylistItemType::Video,
+        reason: ResolveReason::MissingDetails.into(),
+        delay: 0,
+    }
+}
+
+/// Inserts one pending entry without spawning a worker, and returns its id.
+fn insert_pending(
+    manager: &MetadataUpdateManager,
+    input_name: &str,
+    task: UpdateTask,
+    generation: u64,
+) -> QueueEntryId {
+    let input: Arc<str> = Arc::from(input_name);
+    let key = TaskKey::from_task(&task);
+    let ctx = match manager.workers.entry(Arc::clone(&input)) {
+        Entry::Occupied(entry) => entry.get().clone(),
+        Entry::Vacant(entry) => {
+            let (tx, rx) = mpsc::channel::<TaskKey>(16);
+            drop(rx);
+            let ctx = InputWorkerContext {
+                worker_id: 999,
+                sender: tx,
+                pending_tasks: Arc::new(DashMap::new()),
+                pending_task_count: Arc::new(AtomicUsize::new(0)),
+            };
+            entry.insert(ctx.clone());
+            ctx
+        }
+    };
+    let pending = PendingTask::new(task);
+    pending.generation.store(generation, Ordering::Relaxed);
+    ctx.pending_tasks.insert(key.clone(), pending);
+    ctx.pending_task_count.fetch_add(1, Ordering::Relaxed);
+    QueueEntryId { input_name: input, task_key: key, generation }
+}
+
+fn set_enqueued_at(manager: &MetadataUpdateManager, id: &QueueEntryId, ts: i64) {
+    manager
+        .workers
+        .get(id.input_name.as_ref())
+        .expect("worker context exists")
+        .pending_tasks
+        .get(&id.task_key)
+        .expect("pending entry exists")
+        .enqueued_at
+        .store(ts, Ordering::Relaxed);
+}
+
+fn pending_count(manager: &MetadataUpdateManager, input_name: &str) -> usize {
+    manager.workers.get(input_name).map_or(0, |ctx| ctx.pending_task_count.load(Ordering::Relaxed))
+}
+
+#[tokio::test(start_paused = true)]
+async fn pause_blocks_worker_wait_and_resume_releases_it() {
+    let manager = Arc::new(MetadataUpdateManager::new(CancellationToken::new()));
+
+    // Global pause blocks a resolve task; resume releases it.
+    let worker = {
+        let (tx, rx) = mpsc::channel::<TaskKey>(8);
+        let mut worker = create_test_worker("input_a", tx, rx, Arc::new(DashMap::new()), Arc::new(AtomicUsize::new(0)));
+        worker.queue_pause = Arc::clone(&manager.queue_pause);
+        worker
+    };
+    manager.pause_queue_global();
+    assert_eq!(
+        manager.queue_pause_state(),
+        super::QueuePauseView { global_paused: true, paused_kinds: vec![], paused_inputs: vec![] }
+    );
+    let waiting_worker = worker;
+    let task = vod_task(7, ResolveReason::Info.into());
+    let handle = tokio::spawn(async move { waiting_worker.wait_while_queue_paused(&task).await });
+    tokio::time::advance(Duration::from_secs(5)).await;
+    tokio::task::yield_now().await;
+    assert!(!handle.is_finished(), "global pause blocks the worker wait");
+    manager.resume_queue_global();
+    assert!(handle.await.expect("worker wait should complete"));
+}
+
+#[test]
+fn queue_kind_splits_probe_stream_by_item_type() {
+    assert_eq!(QueueTaskKind::for_task(&vod_task(1, ResolveReasonSet::default())), QueueTaskKind::ResolveVod);
+    assert_eq!(QueueTaskKind::for_task(&stream_task("s1", "http://x/1.ts")), QueueTaskKind::ProbeVod);
+    let series_stream = UpdateTask::ProbeStream {
+        probe_scope: Arc::from("portal"),
+        unique_id: "s2".to_string(),
+        url: "http://x/2.ts".to_string(),
+        item_type: PlaylistItemType::SeriesInfo,
+        reason: ResolveReasonSet::default(),
+        delay: 0,
+    };
+    assert_eq!(QueueTaskKind::for_task(&series_stream), QueueTaskKind::ProbeSeries);
+}
+
+#[tokio::test(start_paused = true)]
+async fn type_and_input_pauses_block_only_matching_work() {
+    let manager = Arc::new(MetadataUpdateManager::new(CancellationToken::new()));
+    let make_wait = |input: &'static str, task: UpdateTask| {
+        let (tx, rx) = mpsc::channel::<TaskKey>(8);
+        let mut worker = create_test_worker(input, tx, rx, Arc::new(DashMap::new()), Arc::new(AtomicUsize::new(0)));
+        worker.queue_pause = Arc::clone(&manager.queue_pause);
+        tokio::spawn(async move { worker.wait_while_queue_paused(&task).await })
+    };
+
+    // A probe-VOD pause does not block a resolve task.
+    manager.pause_queue_type(QueueTaskKind::ProbeVod);
+    let resolve_wait = make_wait("input_a", vod_task(7, ResolveReason::Info.into()));
+    tokio::time::advance(Duration::from_secs(2)).await;
+    tokio::task::yield_now().await;
+    assert!(resolve_wait.is_finished(), "resolve work ignores the probe-VOD pause");
+    assert!(resolve_wait.await.expect("resolve wait should complete"));
+
+    // The same pause blocks a probe-stream task; resuming the kind releases it.
+    let probe_wait = make_wait("input_a", stream_task("s1", "http://x/1.ts"));
+    tokio::time::advance(Duration::from_secs(2)).await;
+    tokio::task::yield_now().await;
+    assert!(!probe_wait.is_finished(), "probe-VOD pause blocks probe-stream work");
+    manager.resume_queue_type(QueueTaskKind::ProbeVod);
+    assert!(probe_wait.await.expect("probe wait should complete after resume"));
+
+    // An input pause for another input does not block this input.
+    manager.pause_queue_input("input_b");
+    let other_wait = make_wait("input_a", vod_task(8, ResolveReason::Info.into()));
+    tokio::time::advance(Duration::from_secs(2)).await;
+    tokio::task::yield_now().await;
+    assert!(other_wait.is_finished(), "input_b pause does not block input_a");
+    assert!(other_wait.await.expect("other-input wait should complete"));
+
+    // Pausing this input blocks it; resuming releases it.
+    manager.pause_queue_input("input_a");
+    let own_wait = make_wait("input_a", vod_task(9, ResolveReason::Info.into()));
+    tokio::time::advance(Duration::from_secs(2)).await;
+    tokio::task::yield_now().await;
+    assert!(!own_wait.is_finished(), "input pause blocks its own worker");
+    manager.resume_queue_input("input_a");
+    assert!(own_wait.await.expect("input wait should complete after resume"));
+}
+
+#[tokio::test]
+async fn enqueue_continues_while_globally_paused() {
+    let manager = Arc::new(MetadataUpdateManager::new(CancellationToken::new()));
+    manager.pause_queue_global();
+
+    manager.queue_task(Arc::from("input_paused"), vod_task(11, ResolveReason::Info.into())).await;
+
+    let stats = manager.queue_stats();
+    assert_eq!(stats.pending_total, 1);
+    assert!(stats.pause.global_paused);
+    assert_eq!(stats.pending_by_kind, vec![(QueueTaskKind::ResolveVod, 1)]);
+    manager.shutdown();
+}
+
+#[tokio::test]
+async fn merge_keeps_oldest_enqueued_at() {
+    let (tx, _rx) = mpsc::channel::<TaskKey>(8);
+    let pending_tasks: Arc<DashMap<TaskKey, PendingTask>> = Arc::new(DashMap::new());
+    let pending_task_count = Arc::new(AtomicUsize::new(0));
+
+    let first = MetadataUpdateManager::submit_task(
+        tx.clone(),
+        Arc::clone(&pending_tasks),
+        Arc::clone(&pending_task_count),
+        "input_merge",
+        16,
+        vod_task(21, ResolveReason::Info.into()),
+    )
+    .await;
+    assert_eq!(first, SubmitTaskResult::QueuedOrMerged);
+
+    let key = TaskKey::Vod(21);
+    pending_tasks.get(&key).expect("entry inserted").enqueued_at.store(1_600_000_000, Ordering::Relaxed);
+
+    let second = MetadataUpdateManager::submit_task(
+        tx,
+        Arc::clone(&pending_tasks),
+        pending_task_count,
+        "input_merge",
+        16,
+        vod_task(21, ResolveReason::Tmdb.into()),
+    )
+    .await;
+    assert_eq!(second, SubmitTaskResult::QueuedOrMerged);
+
+    let entry = pending_tasks.get(&key).expect("entry kept after merge");
+    assert_eq!(entry.enqueued_at.load(Ordering::Relaxed), 1_600_000_000);
+    assert_eq!(entry.generation.load(Ordering::Relaxed), 1);
+    assert_eq!(pending_tasks.len(), 1);
+}
+
+#[test]
+fn delete_skips_stale_generation_and_missing_entries() {
+    let manager = MetadataUpdateManager::new(CancellationToken::new());
+    let valid = insert_pending(&manager, "input_del", vod_task(31, ResolveReason::Info.into()), 5);
+    let stale = QueueEntryId { generation: 4, ..valid.clone() };
+    let missing_input = QueueEntryId { input_name: Arc::from("input_gone"), ..valid.clone() };
+    let missing_key = QueueEntryId { task_key: TaskKey::Vod(99), ..valid.clone() };
+
+    let result = manager.delete_queue_entries(&[stale, valid.clone(), missing_input, missing_key]);
+    assert_eq!(result, QueueActionResult { matched: 1, skipped: 3 });
+    assert_eq!(pending_count(&manager, "input_del"), 0);
+
+    // The in-flight entry is gone, so a repeated delete skips as well.
+    let again = manager.delete_queue_entries(&[valid]);
+    assert_eq!(again, QueueActionResult { matched: 0, skipped: 1 });
+    assert_eq!(pending_count(&manager, "input_del"), 0);
+}
+
+#[tokio::test]
+async fn ignore_suppresses_reenqueue_per_type_and_survives_persisted_reload() {
+    let manager = Arc::new(MetadataUpdateManager::new(CancellationToken::new()));
+    let input = "input_ignore";
+    let resolve_task = vod_task(41, ResolveReason::Info.into());
+    let probe_task = stream_task("stream_41", "http://cdn.example/41.ts");
+    let resolve_id = insert_pending(&manager, input, resolve_task.clone(), 0);
+    let probe_id = insert_pending(&manager, input, probe_task.clone(), 0);
+
+    let before_ts = chrono::Utc::now().timestamp();
+    let result = manager.ignore_queue_entries(&[resolve_id, probe_id]).await;
+    let after_ts = chrono::Utc::now().timestamp();
+    assert_eq!(result, QueueActionResult { matched: 2, skipped: 0 });
+    assert_eq!(pending_count(&manager, input), 0);
+
+    assert!(manager.should_skip_enqueue_cached(input, &resolve_task), "resolve ignore suppresses re-enqueue");
+    assert!(manager.should_skip_enqueue_cached(input, &probe_task), "probe ignore suppresses re-enqueue");
+    assert!(
+        !manager.should_skip_enqueue_cached(input, &vod_task(42, ResolveReason::Info.into())),
+        "a different resolve id still enqueues"
+    );
+    let other_probe = stream_task("stream_42", "http://cdn.example/42.ts");
+    assert!(!manager.should_skip_enqueue_cached(input, &other_probe), "a different probe id still enqueues");
+
+    // The probe suppression carries the probe cooldown (7 days by default).
+    let probe_key = ScopedTaskKey::new(Arc::from(input), TaskKey::from_task(&probe_task));
+    let probe_until = *manager.enqueue_suppressions.get(&probe_key).expect("probe suppression stored");
+    assert!((before_ts + 604_800..=after_ts + 604_800).contains(&probe_until));
+
+    // Persist both cooldowns like the resolve suppressions, then rebuild a
+    // fresh manager from disk state and check the same suppression.
+    let dir = tempdir().expect("tempdir should be created");
+    let path = dir.path().join("metadata_retry_state.db");
+    persist_queue_ignore_to_disk(&path, &TaskKey::Vod(41), RetryDomain::Resolve, before_ts + 3600)
+        .expect("resolve ignore should persist");
+    persist_queue_ignore_to_disk(
+        &path,
+        &TaskKey::Stream { scope: Arc::from("portal"), id: Arc::from("stream_41") },
+        RetryDomain::Probe,
+        before_ts + 604_800,
+    )
+    .expect("probe ignore should persist");
+    let loaded = load_metadata_retry_states_from_disk(&path).expect("ignore state should load");
+    let reloaded = MetadataUpdateManager::new(CancellationToken::new());
+    reloaded.rebuild_queue_suppressions_for_input(&Arc::from(input), &loaded, before_ts);
+    assert!(reloaded.should_skip_enqueue_cached(input, &resolve_task), "resolve ignore survives reload");
+    assert!(reloaded.should_skip_enqueue_cached(input, &probe_task), "probe ignore survives reload");
+}
+
+#[tokio::test]
+async fn ignore_by_filter_suppresses_matching_kind_only() {
+    let manager = Arc::new(MetadataUpdateManager::new(CancellationToken::new()));
+    insert_pending(&manager, "input_f", vod_task(51, ResolveReason::Info.into()), 0);
+    insert_pending(&manager, "input_f", stream_task("stream_51", "http://cdn.example/51.ts"), 0);
+
+    let filter = QueueFilter { kind: Some(QueueTaskKind::ProbeVod), ..QueueFilter::default() };
+    let result = manager.ignore_queue_by_filter(&filter).await.expect("ignore by filter should run");
+    assert_eq!(result, QueueActionResult { matched: 1, skipped: 0 });
+    assert_eq!(pending_count(&manager, "input_f"), 1);
+    assert!(manager.should_skip_enqueue_cached("input_f", &stream_task("stream_51", "http://cdn.example/51.ts")));
+    assert!(!manager.should_skip_enqueue_cached("input_f", &vod_task(51, ResolveReason::Info.into())));
+}
+
+#[tokio::test]
+async fn listing_pages_cover_all_matches_with_exact_totals() {
+    let manager = MetadataUpdateManager::new(CancellationToken::new());
+    let first = insert_pending(&manager, "input_p1", vod_task(61, ResolveReason::Info.into()), 0);
+    let second = insert_pending(&manager, "input_p1", vod_task(62, ResolveReason::Tmdb.into()), 0);
+    let third = insert_pending(&manager, "input_p2", stream_task("stream_63", "http://cdn.example/63.ts"), 0);
+    let expected: HashSet<(Arc<str>, TaskKey)> =
+        [&first, &second, &third].into_iter().map(|id| (Arc::clone(&id.input_name), id.task_key.clone())).collect();
+
+    let page1 = manager
+        .list_queue(&QueueFilter::default(), &QueuePageRequest { page: 1, page_size: 2 })
+        .await
+        .expect("page 1 should list");
+    assert_eq!(page1.total, 3);
+    assert_eq!(page1.entries.len(), 2);
+
+    let page2 = manager
+        .list_queue(&QueueFilter::default(), &QueuePageRequest { page: 2, page_size: 2 })
+        .await
+        .expect("page 2 should list");
+    assert_eq!(page2.total, 3);
+    assert_eq!(page2.entries.len(), 1);
+
+    let page3 = manager
+        .list_queue(&QueueFilter::default(), &QueuePageRequest { page: 3, page_size: 2 })
+        .await
+        .expect("page 3 should list");
+    assert_eq!(page3.total, 3);
+    assert_eq!(page3.entries.len(), 0);
+
+    let seen: HashSet<(Arc<str>, TaskKey)> = page1
+        .entries
+        .iter()
+        .chain(page2.entries.iter())
+        .map(|entry| (Arc::clone(&entry.input_name), entry.task_key.clone().expect("task row has a key")))
+        .collect();
+    assert_eq!(seen, expected);
+
+    // The TMDB filter keeps only the TMDB-reasoned entry.
+    let tmdb = manager
+        .list_queue(&QueueFilter { tmdb_only: true, ..QueueFilter::default() }, &QueuePageRequest::default())
+        .await
+        .expect("tmdb filter should list");
+    assert_eq!(tmdb.total, 1);
+    assert_eq!(tmdb.entries[0].task_key, Some(TaskKey::Vod(62)));
+}
+
+#[tokio::test]
+async fn listing_includes_one_sampling_row_per_pending_input() {
+    let manager = MetadataUpdateManager::new(CancellationToken::new());
+    insert_pending(&manager, "input_s", vod_task(71, ResolveReason::Info.into()), 0);
+    manager.sampling_inputs.insert(Arc::from("input_s"), ());
+
+    let all =
+        manager.list_queue(&QueueFilter::default(), &QueuePageRequest::default()).await.expect("listing should run");
+    assert_eq!(all.total, 2);
+    let sampling_rows: Vec<_> = all.entries.iter().filter(|entry| entry.kind == QueueTaskKind::Sampling).collect();
+    assert_eq!(sampling_rows.len(), 1);
+    assert_eq!(sampling_rows[0].task_key, None);
+    assert_eq!(sampling_rows[0].input_name.as_ref(), "input_s");
+
+    let sampling_only = manager
+        .list_queue(
+            &QueueFilter { kind: Some(QueueTaskKind::Sampling), ..QueueFilter::default() },
+            &QueuePageRequest::default(),
+        )
+        .await
+        .expect("sampling filter should list");
+    assert_eq!(sampling_only.total, 1);
+    assert_eq!(sampling_only.entries.len(), 1);
+
+    let tasks_only = manager
+        .list_queue(
+            &QueueFilter { kind: Some(QueueTaskKind::ResolveVod), ..QueueFilter::default() },
+            &QueuePageRequest::default(),
+        )
+        .await
+        .expect("kind filter should list");
+    assert_eq!(tasks_only.total, 1);
+    assert_eq!(tasks_only.entries[0].kind, QueueTaskKind::ResolveVod);
+}
+
+#[tokio::test]
+async fn regex_on_input_matches_and_url_text_never_matches() {
+    let manager = MetadataUpdateManager::new(CancellationToken::new());
+    insert_pending(&manager, "movies_portal", vod_task(81, ResolveReason::Info.into()), 0);
+    insert_pending(&manager, "live_portal", stream_task("stream_82", "http://cdn.example/secretneedle/82.ts"), 0);
+
+    let by_input = manager
+        .list_queue(
+            &QueueFilter {
+                regex_pattern: Some("movies".to_string()),
+                regex_target: QueueRegexTarget::Input,
+                ..QueueFilter::default()
+            },
+            &QueuePageRequest::default(),
+        )
+        .await
+        .expect("input regex should list");
+    assert_eq!(by_input.total, 1);
+    assert_eq!(by_input.entries[0].input_name.as_ref(), "movies_portal");
+
+    for target in [QueueRegexTarget::Title, QueueRegexTarget::Group, QueueRegexTarget::Input] {
+        let by_url_text = manager
+            .list_queue(
+                &QueueFilter {
+                    regex_pattern: Some("secretneedle".to_string()),
+                    regex_target: target,
+                    ..QueueFilter::default()
+                },
+                &QueuePageRequest::default(),
+            )
+            .await
+            .expect("url regex should list");
+        assert_eq!(by_url_text.total, 0, "URL text must never match for target {target:?}");
+    }
+
+    let invalid = manager
+        .list_queue(
+            &QueueFilter {
+                regex_pattern: Some("(".to_string()),
+                regex_target: QueueRegexTarget::Title,
+                ..QueueFilter::default()
+            },
+            &QueuePageRequest::default(),
+        )
+        .await;
+    assert!(matches!(invalid, Err(super::QueueViewError::InvalidRegex(_))));
+}
+
+#[test]
+fn stats_ring_rolls_over_after_one_hour() {
+    let stats = QueueStatsState::new();
+    let t0: i64 = 1_700_000_100;
+    stats.record_processed(t0);
+    stats.record_processed(t0);
+    stats.record_failed(t0);
+
+    assert_eq!(stats.rate_per_minute(t0), 2);
+    assert_eq!(stats.errors_last_hour(t0), 1);
+    assert_eq!(stats.errors_last_hour(t0 + 3540), 1, "minute 59 still counts");
+    assert_eq!(stats.errors_last_hour(t0 + 3600), 0, "minute 60 falls out of the window");
+    assert_eq!(stats.rate_per_minute(t0 + 3600), 0);
+
+    stats.record_processed(t0 + 3600);
+    assert_eq!(stats.rate_per_minute(t0 + 3600), 1);
+    assert_eq!(stats.errors_last_hour(t0 + 3600), 0);
+    assert_eq!(stats.totals(), (3, 1));
+}
+
+#[tokio::test]
+async fn change_signal_wakes_waiters_on_pause_and_delete() {
+    let manager = Arc::new(MetadataUpdateManager::new(CancellationToken::new()));
+    let seen = manager.queue_change_version();
+    let waiter = {
+        let manager = Arc::clone(&manager);
+        tokio::spawn(async move {
+            manager.wait_queue_changed_since(seen).await;
+            manager.queue_change_version()
+        })
+    };
+    tokio::task::yield_now().await;
+    assert!(!waiter.is_finished());
+    manager.pause_queue_type(QueueTaskKind::ProbeLive);
+    let woken_version =
+        tokio::time::timeout(Duration::from_secs(5), waiter).await.expect("waiter should wake").expect("waiter join");
+    assert!(woken_version > seen);
+}
+
+async fn bind_title_test_ctx(manager: &Arc<MetadataUpdateManager>, storage_dir: &str, input_name: &str) {
+    use arc_swap::{ArcSwap, ArcSwapOption};
+    use shared::model::ConfigPaths;
+    use tuliprox_core::model::{AppConfig, ConfigInput, HttpClients, MaintenanceRegistry, SourcesConfig, UpdateGuard};
+    use tuliprox_repository::PlaylistStorageState;
+    use tuliprox_session::{
+        ActiveProviderManager, ActiveUserManager, ConnectionManager, EventManager, SharedStreamManager,
+    };
+
+    let input = Arc::new(ConfigInput { id: 1, name: Arc::from(input_name), enabled: true, ..ConfigInput::default() });
+    let config = tuliprox_core::model::Config {
+        storage_dir: storage_dir.to_string(),
+        ..tuliprox_core::model::Config::default()
+    };
+    let app_config = Arc::new(AppConfig {
+        config: Arc::new(ArcSwap::from_pointee(config.clone())),
+        sources: Arc::new(ArcSwap::from_pointee(SourcesConfig {
+            inputs: vec![Arc::clone(&input)],
+            ..SourcesConfig::default()
+        })),
+        hdhomerun: Arc::new(ArcSwapOption::default()),
+        plugins: Arc::default(),
+        api_proxy: Arc::new(ArcSwapOption::default()),
+        file_locks: Arc::new(tuliprox_core::utils::FileLockManager::default()),
+        paths: Arc::new(ArcSwap::from_pointee(ConfigPaths {
+            home_path: storage_dir.to_string(),
+            config_path: storage_dir.to_string(),
+            storage_path: storage_dir.to_string(),
+            config_file_path: String::new(),
+            sources_file_path: String::new(),
+            mapping_file_path: None,
+            mapping_files_used: None,
+            template_file_path: None,
+            template_files_used: None,
+            failover_file_path: None,
+            api_proxy_file_path: String::new(),
+            custom_stream_response_path: None,
+        })),
+        custom_stream_response: Arc::new(ArcSwapOption::default()),
+        access_token_secret: [0; 32],
+        encrypt_secret: [0; 16],
+        media_tools: Arc::new(tuliprox_core::model::MediaToolCapabilities::new()),
+        failover: Arc::default(),
+    });
+    let event_manager = Arc::new(EventManager::new());
+    let active_provider = Arc::new(ActiveProviderManager::new(&app_config, &event_manager));
+    let shared_stream_manager = Arc::new(SharedStreamManager::new(Arc::clone(&active_provider)));
+    let geoip = Arc::new(ArcSwapOption::default());
+    let active_users = Arc::new(ActiveUserManager::new(&config, &geoip, &event_manager));
+    let connection_manager =
+        Arc::new(ConnectionManager::new(&active_users, &active_provider, &shared_stream_manager, &event_manager, None));
+    let client = reqwest::Client::new();
+    let proxy_manager = tuliprox_core::model::ProxyManager::direct_only(tuliprox_core::model::ProxyClientSet {
+        default: client.clone(),
+        no_redirect: client.clone(),
+        public_no_redirect: client.clone(),
+        resource_public_no_redirect: client.clone(),
+    });
+    let http_clients = Arc::new(HttpClients::new(
+        client.clone(),
+        client.clone(),
+        client.clone(),
+        client.clone(),
+        client,
+        Arc::new(proxy_manager),
+    ));
+
+    manager
+        .set_ctx(crate::ctx::BoundMetadataUpdateCtx {
+            app_config,
+            active_provider,
+            connection_manager,
+            events: event_manager,
+            playlists: Arc::new(PlaylistStorageState::new()),
+            update_guard: UpdateGuard::new(),
+            http_clients,
+            maintenance: Arc::new(MaintenanceRegistry::in_memory()),
+            plugins: crate::ctx::WorkerPlugins::default(),
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn regex_on_title_and_group_reads_the_btree_item() {
+    use tuliprox_repository::{get_input_storage_path, xtream_get_file_path, BPlusTree, BPlusTreeUpdate};
+
+    let dir = tempdir().expect("tempdir should be created");
+    let input_name = "input_titles";
+    let storage_dir = dir.path().display().to_string();
+
+    let storage_path = get_input_storage_path(input_name, &storage_dir).await.expect("storage path");
+    let video_path = xtream_get_file_path(&storage_path, XtreamCluster::Video);
+    let item = XtreamPlaylistItem {
+        virtual_id: VirtualId::new(42),
+        provider_id: 42,
+        name: Arc::from("Plain Name"),
+        logo: Arc::from(""),
+        logo_small: Arc::from(""),
+        group: Arc::from("Premiere Group"),
+        title: Arc::from("Secretneedle Movie"),
+        parent_code: Arc::from(""),
+        rec: Arc::from(""),
+        url: Arc::from("http://cdn.example/zeta-only/42.ts"),
+        epg_channel_id: None,
+        xtream_cluster: XtreamCluster::Video,
+        additional_properties: None,
+        item_type: PlaylistItemType::Video,
+        category_id: 0,
+        input_name: Arc::from(input_name),
+        channel_no: 0,
+        source_ordinal: 0,
+        input_stream_id: Arc::from("42"),
+        upstream_user_agent: None,
+        input_url: Arc::from(""),
+    };
+    BPlusTree::<u32, XtreamPlaylistItem>::new().store(&video_path).expect("tree creation should succeed");
+    let mut tree = BPlusTreeUpdate::<u32, XtreamPlaylistItem>::try_new_with_backoff(&video_path)
+        .expect("tree open should succeed");
+    let batch: Vec<(&u32, &XtreamPlaylistItem)> = vec![(&item.provider_id, &item)];
+    let prepared = BPlusTreeUpdate::<u32, XtreamPlaylistItem>::prepare_upsert_batch(&batch)
+        .expect("batch preparation should succeed");
+    tree.upsert_batch_encoded(prepared).expect("batch upsert should succeed");
+    tree.commit().expect("tree commit should succeed");
+
+    let manager = Arc::new(MetadataUpdateManager::new(CancellationToken::new()));
+    bind_title_test_ctx(&manager, &storage_dir, input_name).await;
+    insert_pending(&manager, input_name, vod_task(42, ResolveReason::Info.into()), 0);
+
+    let by_title = manager
+        .list_queue(
+            &QueueFilter {
+                regex_pattern: Some("Secretneedle".to_string()),
+                regex_target: QueueRegexTarget::Title,
+                ..QueueFilter::default()
+            },
+            &QueuePageRequest::default(),
+        )
+        .await
+        .expect("title regex should list");
+    assert_eq!(by_title.total, 1);
+    assert_eq!(by_title.entries[0].title.as_deref(), Some("Secretneedle Movie"));
+    assert_eq!(by_title.entries[0].group.as_deref(), Some("Premiere Group"));
+
+    let by_group = manager
+        .list_queue(
+            &QueueFilter {
+                regex_pattern: Some("Premiere".to_string()),
+                regex_target: QueueRegexTarget::Group,
+                ..QueueFilter::default()
+            },
+            &QueuePageRequest::default(),
+        )
+        .await
+        .expect("group regex should list");
+    assert_eq!(by_group.total, 1);
+
+    let by_url_text = manager
+        .list_queue(
+            &QueueFilter {
+                regex_pattern: Some("zeta-only".to_string()),
+                regex_target: QueueRegexTarget::Title,
+                ..QueueFilter::default()
+            },
+            &QueuePageRequest::default(),
+        )
+        .await
+        .expect("url regex should list");
+    assert_eq!(by_url_text.total, 0, "the stored item URL must never match a title regex");
+}
+
+#[tokio::test]
+async fn listing_order_is_stable_across_pages_and_new_entry_lands_last() {
+    let manager = MetadataUpdateManager::new(CancellationToken::new());
+    let stream_key = TaskKey::Stream { scope: Arc::from("portal"), id: Arc::from("s_old") };
+    let oldest_b = insert_pending(&manager, "input_b", stream_task("s_old", "http://cdn.example/old.ts"), 0);
+    let oldest_a = insert_pending(&manager, "input_a", vod_task(9, ResolveReason::Info.into()), 0);
+    let mid_a_low = insert_pending(&manager, "input_a", vod_task(1, ResolveReason::Info.into()), 0);
+    let mid_a_high = insert_pending(&manager, "input_a", vod_task(3, ResolveReason::Info.into()), 0);
+    let mid_b = insert_pending(&manager, "input_b", vod_task(2, ResolveReason::Info.into()), 0);
+    set_enqueued_at(&manager, &oldest_b, 50);
+    set_enqueued_at(&manager, &oldest_a, 50);
+    set_enqueued_at(&manager, &mid_a_low, 100);
+    set_enqueued_at(&manager, &mid_a_high, 100);
+    set_enqueued_at(&manager, &mid_b, 100);
+
+    let expected: Vec<(Arc<str>, TaskKey)> = vec![
+        (Arc::from("input_a"), TaskKey::Vod(9)),
+        (Arc::from("input_b"), stream_key),
+        (Arc::from("input_a"), TaskKey::Vod(1)),
+        (Arc::from("input_a"), TaskKey::Vod(3)),
+        (Arc::from("input_b"), TaskKey::Vod(2)),
+    ];
+    let page_keys = |entries: &[super::QueueEntryView]| -> Vec<(Arc<str>, TaskKey)> {
+        entries
+            .iter()
+            .map(|entry| (Arc::clone(&entry.input_name), entry.task_key.clone().expect("task row has a key")))
+            .collect()
+    };
+
+    let page1 = manager
+        .list_queue(&QueueFilter::default(), &QueuePageRequest { page: 1, page_size: 2 })
+        .await
+        .expect("page 1 should list");
+    assert_eq!(page1.total, 5);
+    assert_eq!(page_keys(&page1.entries), expected[0..2]);
+
+    let late = insert_pending(&manager, "input_a", vod_task(10, ResolveReason::Info.into()), 0);
+    set_enqueued_at(&manager, &late, 200);
+
+    let page2 = manager
+        .list_queue(&QueueFilter::default(), &QueuePageRequest { page: 2, page_size: 2 })
+        .await
+        .expect("page 2 should list");
+    assert_eq!(page2.total, 6);
+    assert_eq!(page_keys(&page2.entries), expected[2..4]);
+
+    let page3 = manager
+        .list_queue(&QueueFilter::default(), &QueuePageRequest { page: 3, page_size: 2 })
+        .await
+        .expect("page 3 should list");
+    assert_eq!(page3.total, 6);
+    assert_eq!(
+        page_keys(&page3.entries),
+        vec![(Arc::from("input_b"), TaskKey::Vod(2)), (Arc::from("input_a"), TaskKey::Vod(10))]
+    );
+
+    let page4 = manager
+        .list_queue(&QueueFilter::default(), &QueuePageRequest { page: 4, page_size: 2 })
+        .await
+        .expect("page 4 should list");
+    assert_eq!(page4.total, 6);
+    assert_eq!(page_keys(&page4.entries), Vec::<(Arc<str>, TaskKey)>::new());
+
+    let mut seen = page_keys(&page1.entries);
+    seen.extend(page_keys(&page2.entries));
+    seen.extend(page_keys(&page3.entries));
+    seen.extend(page_keys(&page4.entries));
+    let mut full_expected = expected;
+    full_expected.push((Arc::from("input_a"), TaskKey::Vod(10)));
+    assert_eq!(seen, full_expected);
+}
+
+#[tokio::test]
+async fn ignore_survives_worker_persist_of_same_key_after_reload() {
+    let manager = Arc::new(MetadataUpdateManager::new(CancellationToken::new()));
+    let input = "input_w";
+    let resolve_task = vod_task(41, ResolveReason::Info.into());
+    let probe_task = stream_task("stream_41", "http://cdn.example/41.ts");
+    let resolve_key = TaskKey::Vod(41);
+    let probe_key = TaskKey::Stream { scope: Arc::from("portal"), id: Arc::from("stream_41") };
+
+    let now_ts = chrono::Utc::now().timestamp();
+    let resolve_until_ts = now_ts + 3600;
+    let probe_until_ts = now_ts + 7200;
+    manager.enqueue_suppressions.insert(ScopedTaskKey::new(Arc::from(input), resolve_key.clone()), resolve_until_ts);
+    manager.enqueue_suppressions.insert(ScopedTaskKey::new(Arc::from(input), probe_key.clone()), probe_until_ts);
+
+    let dir = tempdir().expect("tempdir should be created");
+    let path = dir.path().join("metadata_retry_state.db");
+    persist_queue_ignore_to_disk(&path, &resolve_key, RetryDomain::Resolve, resolve_until_ts)
+        .expect("resolve ignore should persist");
+    persist_queue_ignore_to_disk(&path, &probe_key, RetryDomain::Probe, probe_until_ts)
+        .expect("probe ignore should persist");
+
+    // The worker snapshot predates the ignores: an earlier resolve deadline
+    // and no probe state. A delete-style persist covers the probe key.
+    let (tx, rx) = mpsc::channel::<TaskKey>(8);
+    let mut worker = create_test_worker(input, tx, rx, Arc::new(DashMap::new()), Arc::new(AtomicUsize::new(0)));
+    worker.enqueue_suppressions = Arc::clone(&manager.enqueue_suppressions);
+    worker.resolve_enqueue_suppressions = Arc::clone(&manager.resolve_enqueue_suppressions);
+    worker.metadata_retry_state_path = Some(path.clone());
+    let stale_resolve = TaskRetryState {
+        resolve: Some(RetryState {
+            attempts: 3,
+            next_allowed_at_ts: now_ts + 10,
+            cooldown_until_ts: Some(now_ts + 10),
+            last_error: Some("boom".to_string()),
+            source_last_modified: None,
+        }),
+        probe: None,
+        tmdb: None,
+        updated_at_ts: now_ts,
+    };
+    worker.dirty_retry_state_keys.insert(resolve_key.clone());
+    worker.persist_metadata_retry_state(&resolve_key, Some(&stale_resolve)).await;
+    worker.dirty_retry_state_keys.insert(probe_key.clone());
+    worker.persist_metadata_retry_state(&probe_key, None).await;
+
+    let loaded = load_metadata_retry_states_from_disk(&path).expect("ignore state should load");
+    let loaded_resolve = loaded.get(&resolve_key).expect("resolve key still stored");
+    assert_eq!(
+        loaded_resolve.resolve.as_ref().map(|state| state.cooldown_until_ts.unwrap_or(state.next_allowed_at_ts)),
+        Some(now_ts + 10)
+    );
+    assert_eq!(
+        loaded_resolve.probe.as_ref().map(|state| state.cooldown_until_ts.unwrap_or(state.next_allowed_at_ts)),
+        Some(resolve_until_ts)
+    );
+    let loaded_probe = loaded.get(&probe_key).expect("probe key still stored");
+    assert!(loaded_probe.resolve.is_none());
+    assert_eq!(
+        loaded_probe.probe.as_ref().map(|state| state.cooldown_until_ts.unwrap_or(state.next_allowed_at_ts)),
+        Some(probe_until_ts)
+    );
+
+    let reloaded = MetadataUpdateManager::new(CancellationToken::new());
+    reloaded.rebuild_queue_suppressions_for_input(&Arc::from(input), &loaded, now_ts);
+    assert!(reloaded.should_skip_enqueue_cached(input, &resolve_task), "resolve ignore survives worker persist");
+    assert!(reloaded.should_skip_enqueue_cached(input, &probe_task), "probe ignore survives worker delete persist");
+    assert!(!reloaded.should_skip_enqueue_cached(input, &vod_task(42, ResolveReason::Info.into())));
+}
