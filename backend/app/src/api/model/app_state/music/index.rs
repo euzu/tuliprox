@@ -102,7 +102,10 @@ impl AppState {
     /// Stamp resets still owed for one metadata storage path: the
     /// in-memory set plus the set persisted in the override store,
     /// so an obligation owed before a restart is still honored.
-    async fn pending_stamp_resets_for(&self, storage_path: &std::path::Path) -> std::collections::HashSet<String> {
+    async fn pending_stamp_resets_for(
+        &self,
+        storage_path: &std::path::Path,
+    ) -> std::io::Result<std::collections::HashSet<String>> {
         let mut owed = self
             .music_pending_stamp_resets
             .lock()
@@ -111,8 +114,8 @@ impl AppState {
             .cloned()
             .unwrap_or_default();
         let store = MusicOverrideStore::new(storage_path.to_path_buf(), Arc::clone(&self.music_override_lock));
-        owed.extend(store.load_pending_stamp_resets().await);
-        owed
+        owed.extend(store.load_pending_stamp_resets().await?);
+        Ok(owed)
     }
 
     async fn remember_pending_stamp_resets(
@@ -134,9 +137,17 @@ impl AppState {
         // restart; the in-memory set above stays the fallback when
         // the persist itself fails.
         let store = MusicOverrideStore::new(storage_path.to_path_buf(), Arc::clone(&self.music_override_lock));
-        union.extend(store.load_pending_stamp_resets().await);
-        if let Err(err) = store.persist_pending_stamp_resets(&union).await {
-            error!("Music override stamp reset persist failed: {err}");
+        // An unreadable persisted set is kept as it is: overwriting
+        // it with this set would drop the obligations it holds. The
+        // in-memory set still covers this run.
+        match store.load_pending_stamp_resets().await {
+            Ok(persisted) => {
+                union.extend(persisted);
+                if let Err(err) = store.persist_pending_stamp_resets(&union).await {
+                    error!("Music override stamp reset persist failed: {err}");
+                }
+            }
+            Err(err) => error!("Music override stamp resets unreadable, not rewritten: {err}"),
         }
     }
 
@@ -153,7 +164,15 @@ impl AppState {
         let overrides_store =
             MusicOverrideStore::new(storage_path.to_path_buf(), Arc::clone(&self.music_override_lock));
         let mut clear_paths = live_paths.clone();
-        clear_paths.extend(self.pending_stamp_resets_for(storage_path).await);
+        // An unreadable owed set fails the reset: the retry rebuild
+        // must not prune, and the file stays for a later read.
+        match self.pending_stamp_resets_for(storage_path).await {
+            Ok(owed) => clear_paths.extend(owed),
+            Err(err) => {
+                error!("Music override stamp resets unreadable: {err}");
+                return false;
+            }
+        }
         if let Err(err) = overrides_store.clear_live_stamps(&clear_paths).await {
             error!("Music override stamp reset failed: {err}");
             let owed: std::collections::HashSet<String> = match overrides_store.load().await {

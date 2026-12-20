@@ -137,7 +137,7 @@ pub(in crate::api) fn get_epg_path_for_target_by_type_checked(
     match std::fs::metadata(&epg_path) {
         Ok(metadata) if metadata.is_file() => Ok(Some(epg_path)),
         Ok(_) => Ok(None),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+        Err(err) if matches!(err.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => {
             trace!("Can't find epg file for {} target: {}", target.name, epg_path.to_str().unwrap_or("?"));
             Ok(None)
         }
