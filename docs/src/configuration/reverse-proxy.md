@@ -129,6 +129,7 @@ reverse_proxy:
     buffer:
       enabled: true
       size: 1024
+      clusters: [live]
     throttle_kbps: 12500
     grace_period_millis: 2000
     grace_period_timeout_secs: 4
@@ -152,6 +153,7 @@ reverse_proxy:
 | `buffer.enabled` | Bool | `false` | Enables an asynchronous ring-buffer in RAM between the provider download stream and the client upload stream. Necessary if the provider stream is faster than the consumer can process. |
 | `buffer.size` | Int | `0` | The size of the buffer in *Chunks* (1 Chunk = 8192 Bytes). A value of `1024` equals approximately 8 Megabytes of RAM per active stream. |
 | `buffer.max_bytes_mb` | Int | `5` | Byte-level backpressure cap of the buffer in Megabytes. The producer stops reading from the provider once this many bytes are queued for the client, regardless of chunk count. Increase for high-bitrate streams with slow consumers; decrease on memory-constrained hosts. |
+| `buffer.clusters` | List | all | Clusters the ring buffer applies to: `live`, `vod`, `series`. Catch-up counts as VOD. When the key is absent, every cluster is buffered, as before. Streams outside the selection allocate no ring buffer and are piped directly; with `retry: true` they keep the open retry, only the buffer is skipped. An empty list buffers nothing; in the Web UI, removing the last selected cluster stores that empty list. A movie or episode served over HLS keeps its source cluster (VOD or series), and timeshift archive playback counts as catch-up (VOD). Example above limits the buffer to live, which saves RAM on VOD and series playback because clients buffer and seek those themselves. |
 | `throttle_kbps` | Int | `0` | **Background:** Some players download VODs (Movies) at maximum line speed ("Bursting"). Providers often view this as abuse or scraping and will ban the IP. By throttling (e.g., to `12500` kbps), you force the download into a constant, inconspicuous flow. Supports units like `KB/s`, `MB/s`, `kbps`, `Mibps`. |
 | `metrics_enabled` | Bool | `false` | **Monitoring:** If active, Tuliprox samples the live bandwidth (in kbps) and transferred bytes for every active reverse-proxied stream and pushes them via WebSockets to the Web UI. It adds a tiny bit of CPU overhead but is invaluable for debugging buffering issues. |
 | `grace_period_millis` | Int | `2000` | The exact time window in ms where a temporary over-allocation is allowed (see notes on [The VLC Seek Problem](#the-vlc-seek-problem--grace-periods) for details). |
@@ -175,6 +177,8 @@ Tuliprox handles streams differently based on these settings:
   minimal overhead.
 * **Option B:** `retry: true` retries transient failures while opening the provider stream. `buffer.enabled: true` adds  
   buffered streaming with a higher memory footprint.
+* `buffer.clusters: [live]` limits Option B to live streams. VOD, series, and catch-up streams (catch-up counts as
+  VOD) skip the ring buffer; shared live streams also use the configured buffer size only when live is selected.
 
 Stream-type provider behavior:
 

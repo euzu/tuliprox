@@ -51,6 +51,7 @@ pub fn plex_video_to_movie(
         technical_facts: media.and_then(media_technical_facts),
         stream_ref: plex_stream_ref(input_name, server_id, &rating_key, media),
         image_ref: plex_image_ref(input_name, server_id, &rating_key, [&video.thumb, &video.art]),
+        backdrop_refs: Vec::new(),
     })
 }
 
@@ -82,6 +83,7 @@ pub fn plex_directory_to_series(
             &rating_key,
             [&directory.thumb, &directory.art, &directory.theme],
         ),
+        backdrop_refs: Vec::new(),
     })
 }
 

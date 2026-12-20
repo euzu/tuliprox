@@ -884,7 +884,8 @@
     },
     "STREAM_BUFFER_CONFIG": {
       "ENABLED": "Buffers the stream in memory. Useful if the provider is faster than the consumer player.",
-      "SIZE": "Size of the stream buffer in 8192-byte chunks. A value of 1024 means approximately 8MB."
+      "SIZE": "Size of the stream buffer in 8192-byte chunks. A value of 1024 means approximately 8MB.",
+      "CLUSTERS": "Akış arabelleğinin uygulandığı kümeler. Ayar belirtilmezse tüm kümeler seçilir; açıkça boş bir seçim hiçbir kümeyi arabelleğe almaz. Seçim dışındaki akışlar halka arabellek olmadan doğrudan iletilir. Catch-up, VOD olarak sayılır."
     },
     "STREAM_CONFIG": {
       "CATCHUP_SESSION_TTL_SECS": "How long to keep a catchup provider-account reservation alive after the last request so resume/seek can stay on the same provider account.",
@@ -1429,6 +1430,7 @@
     "BOUQUETS": "Bouquets",
     "BUFFER_ENABLED": "Buffer Enabled",
     "BUFFER_SIZE": "Buffer Size",
+    "BUFFER_CLUSTERS": "Arabellek kümeleri",
     "BUILD_TIME": "Build time",
     "BURST_SIZE": "Burst Size",
     "CACHE": "Cache",

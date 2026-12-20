@@ -12,6 +12,7 @@ fn session_headers_are_forwarded_to_provider_requests() {
         buffer_enabled: true,
         buffer_size: 1024,
         buffer_max_bytes: 0,
+        buffer_clusters: None,
         pipe_provider_stream: false,
         response_mode: StreamResponseMode::Stream,
     };

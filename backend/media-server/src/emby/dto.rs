@@ -125,6 +125,8 @@ pub struct EmbyItemDto {
     #[serde(default)]
     pub image_tags: HashMap<String, String>,
     #[serde(default)]
+    pub backdrop_image_tags: Vec<String>,
+    #[serde(default)]
     pub media_sources: Vec<EmbyMediaSourceDto>,
     // Parsed only so the boundary can explicitly ignore it by default.
     pub path: Option<String>,
@@ -191,6 +193,7 @@ mod tests {
         assert_eq!(movie.run_time_ticks, Some(72_000_000_000));
         assert_eq!(movie.location_type.as_deref(), Some("FileSystem"));
         assert_eq!(movie.image_tags.get("Primary").map(String::as_str), Some("image-tag-redacted"));
+        assert_eq!(movie.backdrop_image_tags, vec!["backdrop-tag-redacted", "backdrop-tag-redacted-two"]);
 
         let source = &movie.media_sources[0];
         assert_eq!(source.protocol.as_deref(), Some("File"));
@@ -218,6 +221,7 @@ mod tests {
             serde_json::from_str(EMBY_SERIES_PAGE_JSON).expect("fixture parses");
         assert_eq!(series.items[0].child_count, Some(2));
         assert_eq!(series.items[0].recursive_item_count, Some(14));
+        assert_eq!(series.items[0].backdrop_image_tags, vec!["series-backdrop-tag-1", "series-backdrop-tag-2"]);
 
         let episodes: EmbyItemsPageDto<EmbyItemDto> =
             serde_json::from_str(EMBY_EPISODES_PAGE_JSON).expect("fixture parses");

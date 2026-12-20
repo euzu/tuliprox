@@ -78,7 +78,6 @@ async fn get_me_capabilities(
     State(app_state): State<Arc<AppState>>,
     api_user: ApiUserContext,
     sync_base_path: Arc<str>,
-    vesper_sync_base_path: Arc<str>,
 ) -> Json<shared::model::PlayerCapabilitiesDto> {
     let features = &api_user.user.player_features;
     let active_connections = app_state.active_users.user_connections(&api_user.user.username).await;
@@ -102,7 +101,6 @@ async fn get_me_capabilities(
             .then_some(features.max_recording_rules);
     let sync = features.sync;
     let sync_path = sync.then(|| sync_base_path.to_string());
-    let vesper_sync_path = sync.then(|| vesper_sync_base_path.to_string());
 
     let plugin_rpc = plugin_rpc_capabilities(&app_state, &api_user);
     let music = super::music::me::music_available(&app_state, &api_user).await;
@@ -120,8 +118,6 @@ async fn get_me_capabilities(
         event_stream: features.event_stream,
         sync,
         sync_path,
-        vesper_sync: sync,
-        vesper_sync_path,
         stream_split: features.source_switch,
         effective_permissions: effective_permission_names,
         max_connections: api_user.user.max_connections,
@@ -848,8 +844,7 @@ pub async fn get_me_epg(
 /// Registers the `/me` player API routes on the application router.
 pub fn me_player_api_register(web_ui_path: &str) -> axum::Router<Arc<AppState>> {
     let sync_base_path: Arc<str> = concat_path_leading_slash(web_ui_path, "/api/v1/me/sync").into();
-    let vesper_sync_base_path: Arc<str> = concat_path_leading_slash(web_ui_path, "/api/v1/me/vesper-sync").into();
-    let (sync_router, deprecated_sync_router) = super::me_sync_api::me_sync_api_routers();
+    let sync_router = super::me_sync_api::me_sync_api_router();
     axum::Router::new().nest(
         &concat_path_leading_slash(web_ui_path, "/api/v1/me"),
         axum::Router::new()
@@ -857,8 +852,7 @@ pub fn me_player_api_register(web_ui_path: &str) -> axum::Router<Arc<AppState>> 
                 "/capabilities",
                 axum::routing::get({
                     let sync_base_path = Arc::clone(&sync_base_path);
-                    let vesper_sync_base_path = Arc::clone(&vesper_sync_base_path);
-                    move |state, api_user| get_me_capabilities(state, api_user, sync_base_path, vesper_sync_base_path)
+                    move |state, api_user| get_me_capabilities(state, api_user, sync_base_path)
                 }),
             )
             .route("/channels", axum::routing::get(get_me_channels))
@@ -874,8 +868,7 @@ pub fn me_player_api_register(web_ui_path: &str) -> axum::Router<Arc<AppState>> 
             .nest("/music", super::music::me::me_music_api_router())
             .route("/plugins/{id}/rpc/{method}", super::me_plugins_rpc_api::player_plugin_rpc_route())
             .merge(super::me_progress_api::me_progress_api_router())
-            .nest("/sync", sync_router)
-            .nest("/vesper-sync", deprecated_sync_router),
+            .nest("/sync", sync_router),
     )
 }
 
@@ -4017,7 +4010,7 @@ mod tests {
 
         let router = me_player_api_register("portal").with_state(Arc::clone(&env.app_state));
 
-        // Enabled user (alice) gets sync = true, prefixed sync_path, and the deprecated vesper_sync alias
+        // Enabled user (alice) gets sync = true and prefixed sync_path
         let req_enabled = Request::builder()
             .method("GET")
             .uri("/portal/api/v1/me/capabilities")
@@ -4030,10 +4023,8 @@ mod tests {
         let cap_enabled: PlayerCapabilitiesDto = serde_json::from_slice(&body_enabled).unwrap();
         assert!(cap_enabled.sync);
         assert_eq!(cap_enabled.sync_path.as_deref(), Some("/portal/api/v1/me/sync"));
-        assert!(cap_enabled.vesper_sync);
-        assert_eq!(cap_enabled.vesper_sync_path.as_deref(), Some("/portal/api/v1/me/vesper-sync"));
 
-        // Disabled user (carol) gets sync = false and no sync_path/vesper_sync_path fields
+        // Disabled user (carol) gets sync = false and no sync_path field
         let req_disabled = Request::builder()
             .method("GET")
             .uri("/portal/api/v1/me/capabilities")
@@ -4045,11 +4036,8 @@ mod tests {
         let body_disabled = to_bytes(res_disabled.into_body(), 4096).await.unwrap();
         let raw_disabled: serde_json::Value = serde_json::from_slice(&body_disabled).unwrap();
         assert_eq!(raw_disabled.get("sync_path"), None);
-        assert_eq!(raw_disabled.get("vesper_sync_path"), None);
         let cap_disabled: PlayerCapabilitiesDto = serde_json::from_slice(&body_disabled).unwrap();
         assert!(!cap_disabled.sync);
         assert_eq!(cap_disabled.sync_path, None);
-        assert!(!cap_disabled.vesper_sync);
-        assert_eq!(cap_disabled.vesper_sync_path, None);
     }
 }

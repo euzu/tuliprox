@@ -10,7 +10,7 @@ use crate::{
 };
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue, RANGE};
 use shared::{
-    model::{FailureStage, PlaylistItemType, StreamChannel, StreamInfo},
+    model::{FailureStage, PlaylistItemType, StreamChannel, StreamInfo, XtreamCluster},
     utils::is_sanitize_sensitive_info_enabled,
 };
 use std::{
@@ -50,6 +50,7 @@ pub(crate) struct ProviderStreamFactoryParams<'a> {
 fn compute_flags(
     stream_options: &StreamOptions,
     item_type: PlaylistItemType,
+    buffer_cluster: XtreamCluster,
     share_stream: bool,
     range_requested: bool,
     is_group_member: bool,
@@ -61,10 +62,10 @@ fn compute_flags(
             flags.set(ProviderStreamFactoryFlags::InitialRetryLoopEnabled);
         }
     }
-    if stream_options.pipe_provider_stream {
+    if stream_options.pipe_provider_stream_for_cluster(buffer_cluster) {
         flags.set(ProviderStreamFactoryFlags::PipeStream);
     }
-    if stream_options.buffer_enabled {
+    if stream_options.buffer_enabled_for_cluster(buffer_cluster) {
         flags.set(ProviderStreamFactoryFlags::BufferEnabled);
     }
     if stream_options.response_mode == StreamResponseMode::HlsResource {
@@ -102,7 +103,11 @@ impl ProviderStreamFactoryOptions {
             content_representation,
             plugin_headers,
         } = request;
-        let buffer_size = if stream_options.buffer_enabled { stream_options.buffer_size } else { 0 };
+        // The channel cluster is the source playback class. An HLS resource item
+        // type only names the transport, so a movie HLS resource keeps its VOD
+        // channel cluster instead of selecting the live buffer.
+        let buffer_cluster = stream_channel.as_ref().map_or_else(|| (*item_type).cluster(), |channel| channel.cluster);
+        let buffer_size = stream_options.buffer_size_for_cluster(buffer_cluster);
         let buffer_max_bytes = stream_options.buffer_max_bytes;
         let user_agent = req_headers
             .get(axum::http::header::USER_AGENT)
@@ -144,6 +149,7 @@ impl ProviderStreamFactoryOptions {
         let flags = compute_flags(
             stream_options,
             *item_type,
+            buffer_cluster,
             *share_stream,
             requested_range.is_some(),
             stream_channel.as_ref().and_then(|ch| ch.group_virtual_id).is_some(),

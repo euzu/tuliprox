@@ -14,8 +14,8 @@ use crate::{
             },
             dto_field_id,
             number_input::NumberInput,
-            Card, Chip, DropDownOption, DropDownSelection, IconButton, RadioButtonGroup, RangeSlider, Select, TabItem,
-            TabSet, TextButton,
+            Card, Chip, ClusterFlagsInput, ClusterFlagsInputMode, DropDownOption, DropDownSelection, IconButton,
+            RadioButtonGroup, RangeSlider, Select, TabItem, TabSet, TextButton,
         },
         context::ConfigContext,
     },
@@ -27,7 +27,7 @@ use crate::{
 use shared::{
     defaults::default_secret,
     model::{
-        ByteSize, CacheConfigDto, GeoIpConfigDto, GeoIpUnavailablePolicy, HlsCacheConfigDto,
+        ByteSize, CacheConfigDto, ClusterFlags, GeoIpConfigDto, GeoIpUnavailablePolicy, HlsCacheConfigDto,
         HlsCorruptSegmentWatchdogMode, HlsManifestRecoveryBurstConfigDto, HlsManifestRecoveryBurstLevel,
         HlsOriginTelemetryConfigDto, HlsSegmentRepairConfigDto, HlsSegmentRepairMode, HlsSegmentTimeout,
         HlsStartupConfigDto, HlsStartupMode, HlsStripConfigDto, HlsStripMode, Millis, QosAggregationConfigDto,
@@ -62,6 +62,7 @@ const LABEL_THROTTLE_KBPS: &str = "LABEL.THROTTLE_KBPS";
 const LABEL_STREAM_BUFFER: &str = "LABEL.STREAM_BUFFER";
 const LABEL_BUFFER_ENABLED: &str = "LABEL.BUFFER_ENABLED";
 const LABEL_BUFFER_SIZE: &str = "LABEL.BUFFER_SIZE";
+const LABEL_BUFFER_CLUSTERS: &str = "LABEL.BUFFER_CLUSTERS";
 const LABEL_HLS_CACHE_PROXY: &str = "LABEL.HLS_CACHE_PROXY";
 const LABEL_HLS_CACHE_SEGMENT_REPAIR: &str = "LABEL.HLS_CACHE_SEGMENT_REPAIR";
 const LABEL_CACHE_PATH: &str = "LABEL.CACHE_PATH";
@@ -217,6 +218,7 @@ generate_form_reducer!(
     fields {
         Enabled => enabled: bool,
         Size => size: usize,
+        Clusters => clusters: Option<ClusterFlags>,
     }
 );
 
@@ -1419,11 +1421,18 @@ pub fn ReverseProxyConfigView() -> Html {
         }
     };
     let render_stream_buffer = || {
+        let buffer_clusters = stream_buffer_state
+            .form
+            .clusters
+            .map_or_else(|| ClusterFlags::all().to_string(), |clusters| clusters.to_string());
         html! {
             <Card class="tp__config-view__card">
                 <h1>{translate.t(LABEL_STREAM_BUFFER)}</h1>
                 { config_field_bool!(stream_buffer_state.form, translate.t(LABEL_BUFFER_ENABLED), enabled) }
                 { config_field!(stream_buffer_state.form, translate.t(LABEL_BUFFER_SIZE), size) }
+                { config_field_child!(translate.t(LABEL_BUFFER_CLUSTERS), "STREAM_BUFFER_CONFIG.CLUSTERS", {
+                    html! { <span class="tp__form-field__value">{ buffer_clusters }</span> }
+                }) }
             </Card>
         }
     };
@@ -1710,11 +1719,19 @@ pub fn ReverseProxyConfigView() -> Html {
         }
     };
     let render_stream_buffer_edit = || {
+        let buffer_clusters_state = stream_buffer_state.clone();
         html! {
             <Card class="tp__config-view__card">
                 <h1>{translate.t(LABEL_STREAM_BUFFER)}</h1>
                 { edit_field_bool!(stream_buffer_state, translate.t(LABEL_BUFFER_ENABLED), enabled, StreamBufferConfigFormAction::Enabled) }
                 { edit_field_number_usize!(stream_buffer_state, translate.t(LABEL_BUFFER_SIZE), size, StreamBufferConfigFormAction::Size) }
+                { config_field_child!(translate.t(LABEL_BUFFER_CLUSTERS), "STREAM_BUFFER_CONFIG.CLUSTERS", {
+                    html! { <ClusterFlagsInput name="buffer_clusters" value={stream_buffer_state.form.clusters}
+                        mode={ClusterFlagsInputMode::PreserveEmpty}
+                        on_change={Callback::from(move |(_name, flags): (String, Option<ClusterFlags>)| {
+                            buffer_clusters_state.dispatch(StreamBufferConfigFormAction::Clusters(flags));
+                        })} /> }
+                }) }
             </Card>
         }
     };

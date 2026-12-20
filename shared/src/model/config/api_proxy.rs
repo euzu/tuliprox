@@ -99,7 +99,7 @@ pub struct PlayerFeaturesDto {
     /// Player-audience plugin functions (`POST /api/v1/me/plugins/{id}/rpc/{method}`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plugin_rpc: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none", alias = "vesper_sync")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sync: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub api_enabled: Option<bool>,
@@ -734,7 +734,6 @@ mod tests {
         assert!(json.contains("\"recording\":\"private\""));
         assert!(json.contains("\"plugin_rpc\":true"));
         assert!(json.contains("\"sync\":true"));
-        assert!(!json.contains("vesper_sync"));
         assert!(json.contains("\"private_recordings\":false"));
         assert!(json.contains("\"music\":true"));
         let deserialized: PlayerFeaturesDto = serde_json::from_str(&json).expect("deserialize should succeed");
@@ -744,12 +743,6 @@ mod tests {
         assert_eq!(default_json, "{}");
         let parsed_default: PlayerFeaturesDto = serde_json::from_str("{}").expect("deserialize empty");
         assert_eq!(parsed_default.sync, None);
-        let parsed_alias: PlayerFeaturesDto =
-            serde_json::from_str("{\"vesper_sync\":true}").expect("deserialize deprecated alias");
-        assert_eq!(parsed_alias.sync, Some(true));
-        // Both spellings in one object are a duplicate-field error; configs must use one spelling.
-        let duplicate: Result<PlayerFeaturesDto, _> = serde_json::from_str("{\"sync\":true,\"vesper_sync\":true}");
-        assert!(duplicate.is_err());
 
         for (level, expected_name) in [
             (PlayerRecordingLevel::None, "none"),
@@ -831,8 +824,13 @@ mod tests {
     #[test]
     fn player_features_dto_rejects_unknown_field() {
         let json = r#"{"unknown_field": true}"#;
-        let res: Result<PlayerFeaturesDto, _> = serde_json::from_str(json);
-        assert!(res.is_err());
+        let err = serde_json::from_str::<PlayerFeaturesDto>(json).expect_err("unknown field must fail");
+        assert!(err.to_string().contains("unknown field"), "unexpected error: {err}");
+
+        let yaml = "unknown_field: true\n";
+        let yaml_err =
+            crate::utils::yaml_from_str::<PlayerFeaturesDto>(yaml).expect_err("unknown YAML field must fail");
+        assert!(yaml_err.to_string().contains("unknown field"), "unexpected YAML error: {yaml_err}");
     }
 
     #[test]

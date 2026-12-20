@@ -144,6 +144,7 @@ pub fn parse_media_server_image_ref(resource_url: &str) -> Result<MediaServerIma
                     .detail("emby media-server image URL is missing image_kind")
             })?,
             tag: query_value(query, "tag").map(Arc::<str>::from),
+            image_index: image_index_value(query, "emby media-server image URL has an invalid image_index")?,
         }),
         "jellyfin" => Ok(MediaServerImageRef::Jellyfin {
             input_name: Arc::<str>::from(parts[1].as_str()),
@@ -154,6 +155,7 @@ pub fn parse_media_server_image_ref(resource_url: &str) -> Result<MediaServerIma
                     .detail("jellyfin media-server image URL is missing image_kind")
             })?,
             tag: query_value(query, "tag").map(Arc::<str>::from),
+            image_index: image_index_value(query, "jellyfin media-server image URL has an invalid image_index")?,
         }),
         "silo" => Ok(MediaServerImageRef::Silo {
             input_name: Arc::<str>::from(parts[1].as_str()),
@@ -164,6 +166,7 @@ pub fn parse_media_server_image_ref(resource_url: &str) -> Result<MediaServerIma
                     .detail("silo media-server image URL is missing image_kind")
             })?,
             tag: query_value(query, "tag").map(Arc::<str>::from),
+            image_index: image_index_value(query, "silo media-server image URL has an invalid image_index")?,
         }),
         "plex" => Ok(MediaServerImageRef::Plex {
             input_name: Arc::<str>::from(parts[1].as_str()),
@@ -186,6 +189,14 @@ pub fn parse_media_server_image_ref(resource_url: &str) -> Result<MediaServerIma
         _ => Err(MediaServerError::new(MediaServerErrorKind::MediaServerStreamOpenFailed)
             .detail("unsupported media server image URL scheme")),
     }
+}
+
+fn image_index_value(query: &str, detail: &'static str) -> Result<Option<u32>, MediaServerError> {
+    let Some(value) = query_value(query, "image_index") else { return Ok(None) };
+    value
+        .parse::<u32>()
+        .map(Some)
+        .map_err(|_| MediaServerError::new(MediaServerErrorKind::MediaServerItemNotFound).detail(detail))
 }
 
 fn query_value(query: &str, key: &str) -> Option<String> {
@@ -418,6 +429,7 @@ mod tests {
             item_id: "item?one".into(),
             image_kind: "Primary".into(),
             tag: Some("tag/one+?".into()),
+            image_index: None,
         };
         assert_eq!(
             parse_media_server_image_ref(&media_server_image_ref_to_internal_url(&emby))
@@ -431,6 +443,7 @@ mod tests {
             item_id: "item?two".into(),
             image_kind: "Backdrop".into(),
             tag: Some("tag/two+?".into()),
+            image_index: Some(1),
         };
         assert_eq!(
             parse_media_server_image_ref(&media_server_image_ref_to_internal_url(&jellyfin))
@@ -444,6 +457,7 @@ mod tests {
             item_id: "item?four".into(),
             image_kind: "Primary".into(),
             tag: Some("tag/four+?".into()),
+            image_index: None,
         };
         assert_eq!(
             parse_media_server_image_ref(&media_server_image_ref_to_internal_url(&silo))
@@ -489,6 +503,14 @@ mod tests {
         let plex = parse_media_server_image_ref("media-server://image/plex/input/server/rating")
             .expect_err("plex image_path is required");
         assert_eq!(plex.kind, MediaServerErrorKind::MediaServerItemNotFound);
+
+        for invalid in ["abc", "-1", "1.5", ""] {
+            let url = format!(
+                "media-server://image/emby/input/server/item?image_kind=Backdrop&tag=tag&image_index={invalid}"
+            );
+            let error = parse_media_server_image_ref(&url).expect_err("image_index must be a u32");
+            assert_eq!(error.kind, MediaServerErrorKind::MediaServerItemNotFound, "image_index {invalid:?}");
+        }
     }
 
     #[test]

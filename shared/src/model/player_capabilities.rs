@@ -29,12 +29,6 @@ pub struct PlayerCapabilitiesDto {
     pub sync: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sync_path: Option<String>,
-    /// Deprecated alias of `sync`, kept until clients have switched. Remove together with the
-    /// deprecated sync routes.
-    #[serde(default)]
-    pub vesper_sync: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub vesper_sync_path: Option<String>,
     pub stream_split: bool,
     pub effective_permissions: Vec<String>,
     pub max_connections: u32,
@@ -78,8 +72,6 @@ mod tests {
             event_stream: false,
             sync: true,
             sync_path: Some("/api/v1/me/sync".to_string()),
-            vesper_sync: true,
-            vesper_sync_path: Some("/api/v1/me/vesper-sync".to_string()),
             stream_split: true,
             effective_permissions: vec!["recording.read".to_string()],
             max_connections: 2,
@@ -104,20 +96,15 @@ mod tests {
         assert!(json.contains("\"plugin_rpc\":[{\"plugin\":\"matchday\",\"method\":\"get-player-events\"}]"));
         assert!(json.contains("\"sync\":true"));
         assert!(json.contains("\"sync_path\":\"/api/v1/me/sync\""));
-        assert!(json.contains("\"vesper_sync\":true"));
-        assert!(json.contains("\"vesper_sync_path\":\"/api/v1/me/vesper-sync\""));
         assert!(json.contains("\"private_recordings\":false"));
         assert!(json.contains("\"music\":true"));
         let deserialized: PlayerCapabilitiesDto = serde_json::from_str(&json).expect("deserialize should succeed");
         assert_eq!(dto, deserialized);
 
-        let disabled_dto =
-            PlayerCapabilitiesDto { sync: false, sync_path: None, vesper_sync: false, vesper_sync_path: None, ..dto };
+        let disabled_dto = PlayerCapabilitiesDto { sync: false, sync_path: None, ..dto };
         let disabled_json = serde_json::to_string(&disabled_dto).expect("serialize disabled should succeed");
         assert!(disabled_json.contains("\"sync\":false"));
         assert!(!disabled_json.contains("\"sync_path\""));
-        assert!(disabled_json.contains("\"vesper_sync\":false"));
-        assert!(!disabled_json.contains("\"vesper_sync_path\""));
         let deserialized_disabled: PlayerCapabilitiesDto =
             serde_json::from_str(&disabled_json).expect("deserialize disabled should succeed");
         assert_eq!(disabled_dto, deserialized_disabled);
@@ -146,14 +133,12 @@ mod tests {
         let dto: PlayerCapabilitiesDto = serde_json::from_str(legacy_json).expect("legacy payload should deserialize");
         assert!(!dto.sync);
         assert_eq!(dto.sync_path, None);
-        assert!(!dto.vesper_sync);
-        assert_eq!(dto.vesper_sync_path, None);
         assert!(dto.private_recordings, "missing private_recordings defaults to true");
         assert!(!dto.music, "missing music defaults to false");
     }
 
     #[test]
-    fn player_capabilities_dto_parses_new_names_only() {
+    fn player_capabilities_dto_parses_sync_fields() {
         let json = r#"{
             "source_switch": true,
             "joinable_streams": false,
@@ -174,10 +159,8 @@ mod tests {
             "source_switch_protocols": [],
             "recording_enabled": false
         }"#;
-        let dto: PlayerCapabilitiesDto = serde_json::from_str(json).expect("new-names payload should deserialize");
+        let dto: PlayerCapabilitiesDto = serde_json::from_str(json).expect("sync payload should deserialize");
         assert!(dto.sync);
         assert_eq!(dto.sync_path.as_deref(), Some("/api/v1/me/sync"));
-        assert!(!dto.vesper_sync);
-        assert_eq!(dto.vesper_sync_path, None);
     }
 }

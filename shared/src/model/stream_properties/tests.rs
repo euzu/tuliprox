@@ -567,6 +567,25 @@ fn movie_backdrop_resource_resolves_the_published_index() {
 }
 
 #[test]
+fn series_backdrop_resource_resolves_the_published_index() {
+    let series = StreamProperties::Series(Box::new(SeriesStreamProperties {
+        backdrop_path: Some(vec!["first".into(), "second".into()]),
+        ..Default::default()
+    }));
+    for (field, expected) in [
+        ("backdrop_path", Some("first")),
+        ("backdrop_path_0", Some("first")),
+        ("backdrop_path_1", Some("second")),
+        ("backdrop_path_2", None),
+    ] {
+        assert_eq!(series.resolve_resource_url(field).as_deref(), expected, "{field}");
+    }
+    for field in ["backdrop_path_", "backdrop_path_x", "backdrop_path_+1"] {
+        assert!(series.resolve_resource_url(field).is_none(), "{field}");
+    }
+}
+
+#[test]
 fn archive_info_uses_one_rule_for_indicator_and_duration() {
     let live = |archive: Option<i32>, duration: Option<i32>, catchup_days: Option<&str>| {
         StreamProperties::Live(Box::new(LiveStreamProperties {

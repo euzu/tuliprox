@@ -208,6 +208,7 @@ fn convert_series(
             child_count: s.child_count,
             episode_count: s.episode_count,
             image_ref,
+            backdrop_refs: Vec::new(),
         });
     }
     (series, known_series)
@@ -456,6 +457,7 @@ fn convert_movies(
             technical_facts: m.technical.and_then(convert_technical),
             stream_ref,
             image_ref,
+            backdrop_refs: Vec::new(),
         });
     }
     movies

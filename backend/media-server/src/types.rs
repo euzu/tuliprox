@@ -213,6 +213,7 @@ pub struct MediaServerMovie {
     pub technical_facts: Option<MediaServerTechnicalFacts>,
     pub stream_ref: Option<MediaServerStreamRef>,
     pub image_ref: Option<MediaServerImageRef>,
+    pub backdrop_refs: Vec<MediaServerImageRef>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -230,6 +231,7 @@ pub struct MediaServerSeries {
     pub child_count: Option<u32>,
     pub episode_count: Option<u32>,
     pub image_ref: Option<MediaServerImageRef>,
+    pub backdrop_refs: Vec<MediaServerImageRef>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -289,6 +291,7 @@ pub enum MediaServerImageRef {
         item_id: Arc<str>,
         image_kind: Arc<str>,
         tag: Option<Arc<str>>,
+        image_index: Option<u32>,
     },
     Jellyfin {
         input_name: Arc<str>,
@@ -296,6 +299,7 @@ pub enum MediaServerImageRef {
         item_id: Arc<str>,
         image_kind: Arc<str>,
         tag: Option<Arc<str>>,
+        image_index: Option<u32>,
     },
     Plex {
         input_name: Arc<str>,
@@ -309,6 +313,7 @@ pub enum MediaServerImageRef {
         item_id: Arc<str>,
         image_kind: Arc<str>,
         tag: Option<Arc<str>>,
+        image_index: Option<u32>,
     },
     Plugin {
         input_name: Arc<str>,

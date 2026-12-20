@@ -3,7 +3,7 @@ use crate::{
         default_as_true, default_catchup_session_ttl_secs, default_cleanup_queue_capacity, default_grace_period_millis,
         default_grace_period_timeout_secs, default_hls_session_ttl_secs, default_provider_affinity_ttl_secs,
         default_recent_eviction_reentry_ttl_ms, default_shared_burst_buffer_mb, default_shared_burst_secs,
-        default_shared_subscriber_idle_timeout_secs, default_stream_buffer_max_bytes_mb,
+        default_shared_subscriber_idle_timeout_secs, default_stream_buffer_max_bytes_mb, is_cluster_optional,
         is_default_catchup_session_ttl_secs, is_default_cleanup_queue_capacity, is_default_grace_period_millis,
         is_default_grace_period_timeout_secs, is_default_hls_session_ttl_secs, is_default_provider_affinity_ttl_secs,
         is_default_recent_eviction_reentry_ttl_ms, is_default_shared_burst_buffer_mb, is_default_shared_burst_secs,
@@ -11,6 +11,7 @@ use crate::{
         MAX_PROVIDER_AFFINITY_TTL_SECS,
     },
     error::TuliproxError,
+    model::{ClusterFlags, PlaylistItemType},
     utils::{is_blank_optional_string, parse_to_kbps},
 };
 
@@ -59,15 +60,34 @@ pub struct StreamBufferConfigDto {
         skip_serializing_if = "is_default_stream_buffer_max_bytes_mb"
     )]
     pub max_bytes_mb: u64,
+    /// Clusters the ring buffer applies to. Absent means all clusters; an empty list buffers nothing.
+    /// Catch-up counts as VOD.
+    #[serde(default, skip_serializing_if = "is_cluster_optional")]
+    pub clusters: Option<ClusterFlags>,
 }
 
 impl Default for StreamBufferConfigDto {
-    fn default() -> Self { Self { enabled: false, size: 0, max_bytes_mb: default_stream_buffer_max_bytes_mb() } }
+    fn default() -> Self {
+        Self { enabled: false, size: 0, max_bytes_mb: default_stream_buffer_max_bytes_mb(), clusters: None }
+    }
 }
 
 impl StreamBufferConfigDto {
     pub fn is_empty(&self) -> bool {
-        !self.enabled && self.size == 0 && self.max_bytes_mb == default_stream_buffer_max_bytes_mb()
+        !self.enabled
+            && self.size == 0
+            && self.max_bytes_mb == default_stream_buffer_max_bytes_mb()
+            && is_cluster_optional(&self.clusters)
+    }
+
+    /// Whether the ring buffer applies to an item type. Catch-up maps to the VOD cluster.
+    pub fn is_enabled_for(&self, item_type: PlaylistItemType) -> bool {
+        self.is_enabled_for_cluster(item_type.cluster())
+    }
+
+    /// Whether the ring buffer applies to a playback cluster.
+    pub fn is_enabled_for_cluster(&self, cluster: crate::model::XtreamCluster) -> bool {
+        self.enabled && self.clusters.is_none_or(|clusters| clusters.has_xtream_cluster(cluster))
     }
     fn prepare(&mut self) -> Result<(), TuliproxError> {
         if self.enabled && self.size == 0 {
@@ -524,5 +544,71 @@ mod tests {
 
         let serialized = serde_json::to_string(&dto).unwrap_or_default();
         assert!(serialized.contains("admission_strategies"), "serialized: {serialized}");
+    }
+
+    #[test]
+    fn buffer_without_clusters_applies_to_every_cluster() -> Result<(), serde_json::Error> {
+        let dto: StreamBufferConfigDto = serde_json::from_str(r#"{"enabled":true,"size":2048}"#)?;
+        assert_eq!(dto.clusters, None);
+        assert!(dto.is_enabled_for(PlaylistItemType::Live));
+        assert!(dto.is_enabled_for(PlaylistItemType::Video));
+        assert!(dto.is_enabled_for(PlaylistItemType::Series));
+        assert!(dto.is_enabled_for(PlaylistItemType::Catchup));
+        assert!(dto.is_enabled_for(PlaylistItemType::LiveHls));
+        Ok(())
+    }
+
+    #[test]
+    fn buffer_live_only_skips_vod_series_and_catchup() -> Result<(), serde_json::Error> {
+        let dto: StreamBufferConfigDto = serde_json::from_str(r#"{"enabled":true,"size":2048,"clusters":["live"]}"#)?;
+        assert_eq!(dto.clusters, Some(ClusterFlags::Live));
+        assert!(dto.is_enabled_for(PlaylistItemType::Live));
+        assert!(dto.is_enabled_for(PlaylistItemType::LiveHls));
+        assert!(!dto.is_enabled_for(PlaylistItemType::Video));
+        assert!(!dto.is_enabled_for(PlaylistItemType::Series));
+        assert!(!dto.is_enabled_for(PlaylistItemType::Catchup));
+        Ok(())
+    }
+
+    #[test]
+    fn buffer_vod_only_includes_catchup() -> Result<(), serde_json::Error> {
+        let dto: StreamBufferConfigDto = serde_json::from_str(r#"{"enabled":true,"size":2048,"clusters":"[vod]"}"#)?;
+        assert_eq!(dto.clusters, Some(ClusterFlags::Vod));
+        assert!(!dto.is_enabled_for(PlaylistItemType::Live));
+        assert!(dto.is_enabled_for(PlaylistItemType::Video));
+        assert!(dto.is_enabled_for(PlaylistItemType::Catchup));
+        assert!(!dto.is_enabled_for(PlaylistItemType::Series));
+        assert!(!dto.is_enabled_for(PlaylistItemType::LocalSeries));
+        Ok(())
+    }
+
+    #[test]
+    fn buffer_empty_cluster_list_buffers_nothing() -> Result<(), serde_json::Error> {
+        let dto: StreamBufferConfigDto = serde_json::from_str(r#"{"enabled":true,"size":2048,"clusters":[]}"#)?;
+        assert_eq!(dto.clusters, Some(ClusterFlags::empty()));
+        assert!(!dto.is_enabled_for(PlaylistItemType::Live));
+        assert!(!dto.is_enabled_for(PlaylistItemType::Video));
+        assert!(!dto.is_enabled_for(PlaylistItemType::Series));
+        assert!(!dto.is_enabled_for(PlaylistItemType::Catchup));
+        Ok(())
+    }
+
+    #[test]
+    fn buffer_clusters_default_omits_and_restricted_serializes() -> Result<(), serde_json::Error> {
+        let dto = StreamBufferConfigDto { enabled: true, size: 2048, ..StreamBufferConfigDto::default() };
+        assert!(!serde_json::to_string(&dto)?.contains("clusters"));
+
+        let dto = StreamBufferConfigDto { clusters: Some(ClusterFlags::all()), ..dto.clone() };
+        assert!(!serde_json::to_string(&dto)?.contains("clusters"));
+
+        let dto = StreamBufferConfigDto { clusters: Some(ClusterFlags::Live), ..dto };
+        let serialized = serde_json::to_string(&dto)?;
+        assert!(serialized.contains("\"clusters\":\"[live]\""), "serialized: {serialized}");
+        assert!(!dto.is_empty());
+
+        let dto =
+            StreamBufferConfigDto { enabled: false, size: 0, clusters: Some(ClusterFlags::Live), ..Default::default() };
+        assert!(!dto.is_empty());
+        Ok(())
     }
 }

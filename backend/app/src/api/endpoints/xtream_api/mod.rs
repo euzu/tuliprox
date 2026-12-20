@@ -1607,12 +1607,17 @@ pub(in crate::api) async fn xtream_player_api_stream_with_resolved_target(
             .into_response();
         }
 
-        if !is_group {
-            let resolution_item_type = if stream_req.context == ApiStreamContext::Timeshift {
+        // Timeshift playback counts as catch-up, like the public route: the
+        // channel and session keep the catch-up type instead of the live item.
+        let effective_item_type =
+            if stream_req.context == ApiStreamContext::Timeshift || pli.item_type == PlaylistItemType::Catchup {
                 PlaylistItemType::Catchup
             } else {
                 pli.item_type
             };
+
+        if !is_group {
+            let resolution_item_type = effective_item_type;
             pli.url = match resolve_initial_stalker_playback_url(
                 app_state,
                 &input,
@@ -1644,8 +1649,17 @@ pub(in crate::api) async fn xtream_player_api_stream_with_resolved_target(
 
         let is_session_request = is_session_based_playback(pli.item_type, playback_ext);
         let session_vid = if is_group { req_virtual_id } else { virtual_id.get() };
-        let session_key =
-            create_playback_session_fingerprint(fingerprint, &user.username, session_vid, pli.item_type, playback_ext);
+        let session_key = if effective_item_type == PlaylistItemType::Catchup {
+            create_catchup_session_key(fingerprint, &user.username, session_vid, stream_req.action_path)
+        } else {
+            create_playback_session_fingerprint(
+                fingerprint,
+                &user.username,
+                session_vid,
+                effective_item_type,
+                playback_ext,
+            )
+        };
 
         // TODO how should we use fixed provider for hls in multi provider config?
 
@@ -1698,7 +1712,7 @@ pub(in crate::api) async fn xtream_player_api_stream_with_resolved_target(
         } else {
             None
         };
-        let mut stream_channel = pli.to_stream_channel(target.id);
+        let mut stream_channel = create_stream_channel_with_type(target.id, &pli, effective_item_type);
         if let Some(group) = resolved_target.group() {
             stream_channel.group_virtual_id = Some(group.group_vid.get());
         }

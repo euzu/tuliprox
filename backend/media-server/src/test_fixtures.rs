@@ -65,7 +65,7 @@ pub const EMBY_MOVIES_PAGE_JSON: &str = r#"
       "ParentId": "library-redacted-movies",
       "ProviderIds": { "Tmdb": "12345", "Imdb": "tt0000001" },
       "ImageTags": { "Primary": "image-tag-redacted", "Logo": "logo-tag-redacted" },
-      "BackdropImageTags": ["backdrop-tag-redacted"],
+      "BackdropImageTags": ["backdrop-tag-redacted", "backdrop-tag-redacted-two"],
       "Path": "/redacted/upstream/path/movie.mkv",
       "UserData": { "Played": false, "PlaybackPositionTicks": 0 },
       "MediaSources": [
@@ -122,6 +122,7 @@ pub const EMBY_SERIES_PAGE_JSON: &str = r#"
       "ParentId": "library-redacted-tv",
       "ProviderIds": { "Tvdb": "67890", "Tmdb": "54321" },
       "ImageTags": { "Primary": "image-tag-redacted" },
+      "BackdropImageTags": ["series-backdrop-tag-1", "series-backdrop-tag-2"],
       "Path": "/redacted/upstream/path/series"
     }
   ],
@@ -145,7 +146,7 @@ pub const EMBY_SEASONS_PAGE_JSON: &str = r#"
       "RecursiveItemCount": 8,
       "PremiereDate": "2020-01-10T00:00:00.0000000Z",
       "LocationType": "FileSystem",
-      "ImageTags": { "Primary": "image-tag-redacted" }
+      "ImageTags": { "Primary": "season-image-tag-redacted" }
     },
     {
       "Id": "season-redacted-2",

@@ -9,6 +9,7 @@ fn test_provider_stream_factory_options_propagate_buffer_max_bytes() {
         buffer_enabled: true,
         buffer_size: 1024,
         buffer_max_bytes: 4096,
+        buffer_clusters: None,
         pipe_provider_stream: false,
         response_mode: StreamResponseMode::Stream,
     };
@@ -35,6 +36,85 @@ fn test_provider_stream_factory_options_propagate_buffer_max_bytes() {
     assert_eq!(options.get_buffer_size(), 1024);
 }
 
+fn buffer_selection_options(
+    item_type: PlaylistItemType,
+    channel_cluster: XtreamCluster,
+    clusters: Option<ClusterFlags>,
+) -> ProviderStreamFactoryOptions {
+    let addr = "127.0.0.1:8080".parse().unwrap();
+    let stream_url = Url::parse("http://example.com/movie/1.m3u8").unwrap();
+    let stream_options = StreamOptions {
+        stream_retry: false,
+        buffer_enabled: true,
+        buffer_size: 1024,
+        buffer_max_bytes: 0,
+        buffer_clusters: clusters,
+        pipe_provider_stream: false,
+        response_mode: StreamResponseMode::HlsResource,
+    };
+    let req_headers = HeaderMap::new();
+    let channel = StreamChannel {
+        target_id: 1,
+        virtual_id: 77,
+        group_virtual_id: None,
+        provider_id: 3,
+        input_name: "input-a".intern(),
+        item_type,
+        cluster: channel_cluster,
+        group: "Movies".intern(),
+        title: "Example".intern(),
+        url: "http://provider.example/movie/77.m3u8".intern(),
+        shared: false,
+        shared_joined_existing: None,
+        shared_stream_id: None,
+        technical: None,
+        epg_channel_id: None,
+        epg_reference_ts: None,
+        upstream_user_agent: None,
+    };
+    ProviderStreamFactoryOptions::new(&ProviderStreamFactoryParams {
+        addr,
+        item_type,
+        share_stream: false,
+        stream_options: &stream_options,
+        stream_url: &stream_url,
+        req_headers: &req_headers,
+        input_headers: None,
+        session_headers: None,
+        disabled_headers: None,
+        default_user_agent: None,
+        username: None,
+        client_ip: None,
+        stream_channel: Some(&channel),
+        connect_failure_stage: None,
+        content_representation: ProviderContentRepresentationMode::PreserveOrigin,
+        plugin_headers: None,
+    })
+}
+
+#[test]
+fn movie_hls_resource_uses_source_channel_cluster_for_buffer() {
+    let vod = buffer_selection_options(PlaylistItemType::LiveHls, XtreamCluster::Video, Some(ClusterFlags::Vod));
+    assert_eq!(vod.get_buffer_size(), 1024);
+    assert!(should_wrap_provider_stream_in_buffer(&vod));
+
+    let live_only = buffer_selection_options(PlaylistItemType::LiveHls, XtreamCluster::Video, Some(ClusterFlags::Live));
+    assert_eq!(live_only.get_buffer_size(), 0);
+    assert!(!should_wrap_provider_stream_in_buffer(&live_only));
+    assert!(live_only.is_piped());
+}
+
+#[test]
+fn timeshift_channel_cluster_selects_vod_buffer_for_live_item_type() {
+    let vod = buffer_selection_options(PlaylistItemType::Live, XtreamCluster::Video, Some(ClusterFlags::Vod));
+    assert_eq!(vod.get_buffer_size(), 1024);
+    assert!(should_wrap_provider_stream_in_buffer(&vod));
+
+    let live_only = buffer_selection_options(PlaylistItemType::Live, XtreamCluster::Video, Some(ClusterFlags::Live));
+    assert_eq!(live_only.get_buffer_size(), 0);
+    assert!(!should_wrap_provider_stream_in_buffer(&live_only));
+}
+
 #[test]
 fn test_shared_streams_do_not_use_provider_buffer_wrapper() {
     let addr = "127.0.0.1:8080".parse().unwrap();
@@ -45,6 +125,7 @@ fn test_shared_streams_do_not_use_provider_buffer_wrapper() {
         buffer_enabled: true,
         buffer_size: 1024,
         buffer_max_bytes: 0,
+        buffer_clusters: None,
         pipe_provider_stream: false,
         response_mode: StreamResponseMode::Stream,
     };
@@ -84,6 +165,7 @@ fn test_provider_stream_factory_options_builds_connect_failed_stream_info_from_h
         buffer_enabled: true,
         buffer_size: 1024,
         buffer_max_bytes: 0,
+        buffer_clusters: None,
         pipe_provider_stream: false,
         response_mode: StreamResponseMode::Stream,
     };
@@ -221,6 +303,82 @@ async fn provider_stream_factory_captures_session_cookies_separately() {
             .iter()
             .all(|(name, _)| !name.eq_ignore_ascii_case("set-cookie"))));
     }
+}
+
+fn factory_options_for_cluster_test(
+    item_type: PlaylistItemType,
+    retry: bool,
+    clusters: Option<ClusterFlags>,
+) -> ProviderStreamFactoryOptions {
+    let addr = "127.0.0.1:8080".parse().unwrap();
+    let stream_url = Url::parse("http://example.com/stream").unwrap();
+    let req_headers = HeaderMap::new();
+    let stream_options = StreamOptions {
+        stream_retry: retry,
+        buffer_enabled: true,
+        buffer_size: 2048,
+        buffer_max_bytes: 4096,
+        buffer_clusters: clusters,
+        pipe_provider_stream: false,
+        response_mode: StreamResponseMode::Stream,
+    };
+    ProviderStreamFactoryOptions::new(&ProviderStreamFactoryParams {
+        addr,
+        item_type,
+        share_stream: false,
+        stream_options: &stream_options,
+        stream_url: &stream_url,
+        req_headers: &req_headers,
+        input_headers: None,
+        session_headers: None,
+        disabled_headers: None,
+        default_user_agent: None,
+        username: None,
+        client_ip: None,
+        stream_channel: None,
+        connect_failure_stage: None,
+        content_representation: ProviderContentRepresentationMode::PreserveOrigin,
+        plugin_headers: None,
+    })
+}
+
+#[test]
+fn buffer_without_clusters_wraps_live_vod_series_and_catchup() {
+    for item_type in
+        [PlaylistItemType::Live, PlaylistItemType::Video, PlaylistItemType::Series, PlaylistItemType::Catchup]
+    {
+        let options = factory_options_for_cluster_test(item_type, true, None);
+        assert_eq!(options.get_buffer_size(), 2048, "{item_type:?}");
+        assert!(should_wrap_provider_stream_in_buffer(&options), "{item_type:?}");
+        assert!(!options.is_piped(), "{item_type:?}");
+    }
+}
+
+#[test]
+fn buffer_live_only_skips_vod_series_and_catchup() {
+    let live = factory_options_for_cluster_test(PlaylistItemType::Live, false, Some(ClusterFlags::Live));
+    assert_eq!(live.get_buffer_size(), 2048);
+    assert!(should_wrap_provider_stream_in_buffer(&live));
+    assert!(!live.is_piped());
+
+    for item_type in [PlaylistItemType::Video, PlaylistItemType::Series, PlaylistItemType::Catchup] {
+        let options = factory_options_for_cluster_test(item_type, false, Some(ClusterFlags::Live));
+        assert_eq!(options.get_buffer_size(), 0, "{item_type:?}");
+        assert!(!should_wrap_provider_stream_in_buffer(&options), "{item_type:?}");
+        assert!(options.is_piped(), "{item_type:?} must pipe directly without retry");
+    }
+}
+
+#[test]
+fn buffer_vod_only_includes_catchup_and_skips_live() {
+    let catchup = factory_options_for_cluster_test(PlaylistItemType::Catchup, true, Some(ClusterFlags::Vod));
+    assert_eq!(catchup.get_buffer_size(), 2048);
+    assert!(should_wrap_provider_stream_in_buffer(&catchup));
+
+    let live = factory_options_for_cluster_test(PlaylistItemType::Live, true, Some(ClusterFlags::Vod));
+    assert_eq!(live.get_buffer_size(), 0);
+    assert!(!should_wrap_provider_stream_in_buffer(&live));
+    assert!(!live.is_piped(), "retry keeps the retry wrapper, only the ring buffer is skipped");
 }
 
 #[test]
