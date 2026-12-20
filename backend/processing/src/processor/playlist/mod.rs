@@ -1,4 +1,7 @@
-use super::providers::{LibraryProvider, MediaServerProvider, MusicLibraryProvider, StalkerProvider, XmltvEpgProvider};
+use super::providers::{
+    LibraryProvider, MediaServerProvider, MusicLibraryProvider, MusicRadioProvider, StalkerProvider, TvChannelProvider,
+    XmltvEpgProvider,
+};
 use crate::{
     fetched_playlist::FetchedPlaylist,
     imdb::ImdbRatingRuntime,
@@ -439,6 +442,13 @@ impl<E: EventSink + Clone + 'static, B: UpdateBootstrap, M: MetadataUpdateSink, 
                 }
                 InputUpdateAction::Rescan => {
                     self.library_update_mode = LibraryUpdateMode::Rescan { input_id: request.input_id };
+                    self.input_refresh = None;
+                }
+                InputUpdateAction::Rebuild => {
+                    // Target rebuild: no library scan. The selected input
+                    // reuses a valid cache; other enabled inputs use NORMAL
+                    // acquisition and fetch only when their cache is invalid.
+                    self.library_update_mode = LibraryUpdateMode::ExistingCatalog;
                     self.input_refresh = None;
                 }
             }

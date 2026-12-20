@@ -766,6 +766,8 @@ mod tests {
             plugin_options: Vec::new(),
             managed_channels: Vec::new(),
             directories: Vec::new(),
+            radio: None,
+            channels: None,
             origin: crate::model::InputOrigin::Configured,
             account_disabled_reason: None,
         };

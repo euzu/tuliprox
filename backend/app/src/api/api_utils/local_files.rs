@@ -152,6 +152,7 @@ pub(crate) async fn activate_local_file_stream(
     connection_kind: crate::api::model::ConnectionKind,
     playback_session_token: Option<&str>,
     request_class: Option<PlaybackRequestClass>,
+    granted_grace_mode: Option<crate::api::model::GraceMode>,
     stream: crate::api::model::BoxedProviderStream,
 ) -> Result<crate::api::model::BoxedProviderStream, Box<Response<Body>>> {
     let grace_admitted = connection_permission == UserConnectionPermission::GracePeriod;
@@ -171,7 +172,7 @@ pub(crate) async fn activate_local_file_stream(
                 stream_url: &pli.url,
                 connection_permission,
                 connection_kind,
-                granted_grace_mode: None,
+                granted_grace_mode,
                 socket_bound,
             },
             playback_id,
@@ -594,6 +595,7 @@ async fn local_stream_response_inner(
         connection_kind,
         playback_session_token,
         request_class,
+        None,
         stream,
     )
     .await

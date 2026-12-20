@@ -1,4 +1,5 @@
 use super::*;
+use crate::app::components::playlist::explorer::bulk_tools::patch_needs_reset_provenance as patch_needs_provenance;
 use shared::model::{
     OverrideFieldOp, OverrideItemKind, OverrideScopeDto, PlaylistItemType, UiItemExplorerMeta, UiOverrideState,
     UiRatingOrigin, XtreamCluster,
@@ -92,27 +93,37 @@ fn bulk_groups_by_parent_input() {
     let item1 = make_test_item(1, "p1", "Item 1", "input-a", PlaylistItemType::Live);
     let item2 = make_test_item(2, "p2", "Item 2", "input-a", PlaylistItemType::Live);
     let item3 = make_test_item(3, "p3", "Item 3", "input-b", PlaylistItemType::Live);
+    let item4 = make_test_item(4, "p4", "Item 4", "input-a-alias", PlaylistItemType::Live);
 
-    let items = vec![item1, item2, item3];
+    let items = vec![item1, item2, item3, item4];
     let patch = ItemOverridePatch { group: Some(OverrideFieldOp::Set("Bulk Group".to_string())), ..Default::default() };
+    let classes: HashMap<String, Vec<String>> = HashMap::from([
+        ("input-a".to_string(), vec!["input-a".to_string(), "input-a-alias".to_string()]),
+        ("input-a-alias".to_string(), vec!["input-a".to_string(), "input-a-alias".to_string()]),
+    ]);
 
-    let grouped = group_patches_by_parent_input(&items, &patch);
+    let grouped = group_patches_by_parent_input(&items, &patch, &classes);
 
     assert_eq!(grouped.len(), 2, "Should group into exactly 2 parent inputs");
-    assert_eq!(grouped.get("input-a").map(Vec::len), Some(2));
+    assert_eq!(grouped.get("input-a").map(Vec::len), Some(3), "the alias row groups under its parent");
     assert_eq!(grouped.get("input-b").map(Vec::len), Some(1));
+    assert_eq!(
+        grouped["input-a"][2].input.as_deref(),
+        Some("input-a-alias"),
+        "the patch keeps its runtime row identity"
+    );
 
     let mut revisions = HashMap::new();
     revisions.insert("input-a".to_string(), "rev-a-1".to_string());
     revisions.insert("input-b".to_string(), "rev-b-1".to_string());
 
-    let requests = prepare_bulk_input_save_requests(&revisions, &items, &patch);
+    let requests = prepare_bulk_input_save_requests(&revisions, &items, &patch, &classes);
     assert_eq!(requests.len(), 2, "Must produce one request per parent input");
 
     let req_a = requests.iter().find(|r| r.name == "input-a").expect("Request for input-a missing");
     assert_eq!(req_a.scope, OverrideScopeDto::Input);
     assert_eq!(req_a.base_revision, "rev-a-1");
-    assert_eq!(req_a.patches.len(), 2);
+    assert_eq!(req_a.patches.len(), 3);
 
     let req_b = requests.iter().find(|r| r.name == "input-b").expect("Request for input-b missing");
     assert_eq!(req_b.scope, OverrideScopeDto::Input);
@@ -336,6 +347,7 @@ fn bulk_edit_disables_interactions_while_saving_and_guards_stale_generation() {
         catalog_revision: 2,
         target_name: Some("main".to_string()),
         cluster: XtreamCluster::Live,
+        cluster_visit: 0,
     };
     assert!(is_bulk_request_active(true, &base, &base));
     assert!(!is_bulk_request_active(false, &base, &base));

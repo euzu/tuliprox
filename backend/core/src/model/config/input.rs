@@ -12,9 +12,11 @@ use shared::{
         AccountDisableReason, ClusterFlags, ConfigInputAliasDto, ConfigInputDto, ConfigInputOptionsDto,
         ConfigInputStagedDto, ContainerExtensionSamplingDto, EpgConfigDto, EpgSourceTypeDto, FlussonicHlsCatchup,
         InputFetchMethod, InputPersistence, InputType, MediaServerCatalogConfigDto, MediaServerInputConfigDto,
-        MediaServerLibrarySelector, PluginHook, PluginHost, ProviderAccountIdentity, ProviderPoolStrategy,
-        StagedInputType, StalkerAuthMode, StalkerDeviceProfileDto, StalkerEndpointPreference, StalkerInputConfigDto,
-        StalkerMagPreset,
+        MediaServerLibrarySelector, PluginHook, PluginHost, ProviderAccountIdentity, ProviderPoolStrategy, RadioFormat,
+        RadioIdle, RadioInputConfigDto, RadioOrder, RadioStationDto, StagedInputType, StalkerAuthMode,
+        StalkerDeviceProfileDto, StalkerEndpointPreference, StalkerInputConfigDto, StalkerMagPreset, TvChannelDto,
+        TvFillerDto, TvHwaccel, TvIdle, TvOrder, TvProfileDto, TvResolution, TvScheduleItemDto, TvScheduleModeDto,
+        TvScheduleModeSimple, TvScheduleStartDto, TvScheduleStartSimple, TvSlate,
     },
     utils::{
         get_credentials_from_url, get_credentials_from_url_str, is_non_blank_optional_string,
@@ -697,8 +699,218 @@ pub struct ConfigInput {
     /// Scan directory names this input reads (`library` and
     /// `music_library` only). Empty means every scan directory.
     pub directories: Vec<Arc<str>>,
+    /// Radio stations of a `music_radio` input; `None` for every
+    /// other input type.
+    pub radio: Option<RadioInputConfig>,
+    /// TV channels of a `tv_channel` input; `None` for every other
+    /// input type.
+    pub channels: Option<TvInputConfig>,
     /// Where this input comes from; a request-built input is not part of the loaded sources.
     pub origin: InputOrigin,
+}
+
+/// One radio station of a `music_radio` input.
+#[derive(Debug, Clone, Default, Eq)]
+pub struct RadioStation {
+    pub name: Arc<str>,
+    pub logo: Option<Arc<str>>,
+    pub filter: Option<String>,
+    pub t_filter: Option<Filter>,
+    pub order: RadioOrder,
+    pub format: RadioFormat,
+    pub bitrate_kbps: u16,
+    pub idle: RadioIdle,
+}
+
+impl PartialEq for RadioStation {
+    fn eq(&self, other: &Self) -> bool {
+        self.name == other.name
+            && self.logo == other.logo
+            && self.filter == other.filter
+            && self.t_filter.as_ref().map(ToString::to_string) == other.t_filter.as_ref().map(ToString::to_string)
+            && self.order == other.order
+            && self.format == other.format
+            && self.bitrate_kbps == other.bitrate_kbps
+            && self.idle == other.idle
+    }
+}
+
+impl From<&RadioStationDto> for RadioStation {
+    fn from(dto: &RadioStationDto) -> Self {
+        Self {
+            name: dto.name.clone(),
+            logo: dto.logo.as_deref().map(Internable::intern),
+            filter: dto.filter.clone(),
+            t_filter: dto.t_filter.clone(),
+            order: dto.order,
+            format: dto.format,
+            bitrate_kbps: dto.bitrate_kbps,
+            idle: dto.idle,
+        }
+    }
+}
+
+/// The radio stations of one `music_radio` input.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RadioInputConfig {
+    pub stations: Vec<RadioStation>,
+}
+
+impl From<&RadioInputConfigDto> for RadioInputConfig {
+    fn from(dto: &RadioInputConfigDto) -> Self {
+        Self { stations: dto.stations.iter().map(RadioStation::from).collect() }
+    }
+}
+
+/// How many items one schedule block plays.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum TvMode {
+    #[default]
+    One,
+    Multiple(u32),
+    /// Block length in minutes.
+    Duration(u32),
+    Flood,
+}
+
+impl From<&TvScheduleModeDto> for TvMode {
+    fn from(dto: &TvScheduleModeDto) -> Self {
+        match dto {
+            TvScheduleModeDto::Multiple { multiple } => Self::Multiple(*multiple),
+            TvScheduleModeDto::Duration { duration } => Self::Duration(*duration),
+            TvScheduleModeDto::Simple(TvScheduleModeSimple::One) => Self::One,
+            TvScheduleModeDto::Simple(TvScheduleModeSimple::Flood) => Self::Flood,
+        }
+    }
+}
+
+/// When one schedule block starts.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum TvStart {
+    #[default]
+    Dynamic,
+    Fixed {
+        hour: u32,
+        minute: u32,
+    },
+}
+
+impl From<&TvScheduleStartDto> for TvStart {
+    fn from(dto: &TvScheduleStartDto) -> Self {
+        match dto {
+            TvScheduleStartDto::Fixed { fixed } => shared::model::parse_tv_fixed_start(fixed)
+                .map_or(Self::Dynamic, |(hour, minute)| Self::Fixed { hour, minute }),
+            TvScheduleStartDto::Simple(TvScheduleStartSimple::Dynamic) => Self::Dynamic,
+        }
+    }
+}
+
+/// One ordered schedule item of a TV channel.
+#[derive(Debug, Clone, Default, Eq)]
+pub struct TvScheduleItem {
+    pub filter: Option<String>,
+    pub t_filter: Option<Filter>,
+    pub order: TvOrder,
+    pub mode: TvMode,
+    pub start: TvStart,
+}
+
+impl PartialEq for TvScheduleItem {
+    fn eq(&self, other: &Self) -> bool {
+        self.filter == other.filter
+            && self.t_filter.as_ref().map(ToString::to_string) == other.t_filter.as_ref().map(ToString::to_string)
+            && self.order == other.order
+            && self.mode == other.mode
+            && self.start == other.start
+    }
+}
+
+impl From<&TvScheduleItemDto> for TvScheduleItem {
+    fn from(dto: &TvScheduleItemDto) -> Self {
+        Self {
+            filter: dto.collection.filter.clone(),
+            t_filter: dto.collection.t_filter.clone(),
+            order: dto.order,
+            mode: TvMode::from(&dto.mode),
+            start: TvStart::from(&dto.start),
+        }
+    }
+}
+
+/// Gap filling of one TV channel.
+#[derive(Debug, Clone, Default, Eq)]
+pub struct TvFiller {
+    pub filter: Option<String>,
+    pub t_filter: Option<Filter>,
+    pub slate: TvSlate,
+}
+
+impl PartialEq for TvFiller {
+    fn eq(&self, other: &Self) -> bool {
+        self.filter == other.filter
+            && self.t_filter.as_ref().map(ToString::to_string) == other.t_filter.as_ref().map(ToString::to_string)
+            && self.slate == other.slate
+    }
+}
+
+impl From<&TvFillerDto> for TvFiller {
+    fn from(dto: &TvFillerDto) -> Self {
+        Self { filter: dto.filter.clone(), t_filter: dto.t_filter.clone(), slate: dto.slate }
+    }
+}
+
+/// Output profile of one TV channel.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TvProfile {
+    pub resolution: TvResolution,
+    pub video_bitrate_kbps: u32,
+    pub audio_bitrate_kbps: u32,
+}
+
+impl From<&TvProfileDto> for TvProfile {
+    fn from(dto: &TvProfileDto) -> Self {
+        Self {
+            resolution: dto.resolution,
+            video_bitrate_kbps: dto.video_bitrate_kbps,
+            audio_bitrate_kbps: dto.audio_bitrate_kbps,
+        }
+    }
+}
+
+/// One TV channel of a `tv_channel` input.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TvChannel {
+    pub name: Arc<str>,
+    pub number: Option<u32>,
+    pub logo: Option<Arc<str>>,
+    pub time_zone: Option<Arc<str>>,
+    pub schedule: Vec<TvScheduleItem>,
+    pub filler: Option<TvFiller>,
+    pub idle: TvIdle,
+    pub profile: Option<TvProfile>,
+    pub hwaccel: TvHwaccel,
+}
+
+impl From<&TvChannelDto> for TvChannel {
+    fn from(dto: &TvChannelDto) -> Self {
+        Self {
+            name: dto.name.clone(),
+            number: dto.number,
+            logo: dto.logo.as_deref().map(Internable::intern),
+            time_zone: dto.time_zone.as_deref().map(Internable::intern),
+            schedule: dto.schedule.iter().map(TvScheduleItem::from).collect(),
+            filler: dto.filler.as_ref().map(TvFiller::from),
+            idle: dto.idle,
+            profile: dto.profile.as_ref().map(TvProfile::from),
+            hwaccel: dto.hwaccel,
+        }
+    }
+}
+
+/// The TV channels of one `tv_channel` input.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TvInputConfig {
+    pub channels: Vec<TvChannel>,
 }
 
 /// Where a [`ConfigInput`] comes from.
@@ -1035,6 +1247,8 @@ impl ConfigInput {
             | InputType::StalkerBatch
             | InputType::Library
             | InputType::MusicLibrary
+            | InputType::MusicRadio
+            | InputType::TvChannel
             | InputType::Staged
             | InputType::Plugin => {}
         }
@@ -1313,6 +1527,8 @@ impl ConfigInput {
             plugin_options: self.plugin_options.clone(),
             managed_channels: Vec::new(),
             directories: self.directories.clone(),
+            radio: self.radio.clone(),
+            channels: self.channels.clone(),
             origin: self.origin,
         }
     }
@@ -1484,6 +1700,11 @@ impl From<&ConfigInputDto> for ConfigInput {
             plugin_options: shared::model::plugin_options(&dto.plugin_config),
             managed_channels: dto.managed_channels.clone(),
             directories: dto.directories.iter().map(|name| name.as_str().intern()).collect(),
+            radio: dto.radio.as_ref().map(RadioInputConfig::from),
+            channels: dto
+                .channels
+                .as_ref()
+                .map(|list| TvInputConfig { channels: list.iter().map(TvChannel::from).collect() }),
             origin: InputOrigin::Configured,
         }
     }

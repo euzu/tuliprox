@@ -17,6 +17,7 @@ impl MetadataUpdateConfigDto {
             && self.probe.is_empty()
             && self.ffprobe.is_empty()
             && self.tmdb.is_empty()
+            && self.deezer.is_empty()
             && self.imdb.is_empty()
             && self.retry_delay == default_metadata_retry_delay()
             && self.worker_idle_timeout == default_metadata_worker_idle_timeout()
@@ -31,6 +32,7 @@ impl MetadataUpdateConfigDto {
         }
         self.ffprobe.clean();
         self.tmdb.clean();
+        self.deezer.clean();
         self.imdb.clean();
     }
 
@@ -43,6 +45,7 @@ impl MetadataUpdateConfigDto {
         self.probe.prepare()?;
         self.ffprobe.prepare()?;
         self.tmdb.prepare()?;
+        self.deezer.prepare()?;
         self.imdb.prepare()?;
 
         let retry_delay_secs = Self::parse_and_clamp_duration(&self.retry_delay, MIN_DURATION_SECS, "retry_delay")?;

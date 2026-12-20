@@ -5,7 +5,10 @@ use super::{
     transport::{SeekBar, TransportButtons, VolumeControl},
 };
 use crate::{
-    app::components::{AppIcon, IconButton, ImageButton},
+    app::components::{
+        music::model::{generated_cover, use_music_read_only},
+        AppIcon, IconButton, ImageButton,
+    },
     hooks::use_service_context,
     i18n::use_translation,
     services::cover_url_with_size,
@@ -42,10 +45,15 @@ pub fn MusicPlayerBar() -> Html {
         });
     }
     let queue_open = use_state(|| false);
+    let read_only = use_music_read_only();
     let bar_ref = use_node_ref();
     let _render_version = *version;
 
-    let track_id = snapshot.current_track.as_ref().map_or_else(String::new, |track| track.id.clone());
+    let track_id = match (&snapshot.live, &snapshot.current_track) {
+        (Some(station), _) => format!("radio:{}", station.id),
+        (None, Some(track)) => track.id.clone(),
+        (None, None) => String::new(),
+    };
     {
         let bar_ref = bar_ref.clone();
         use_effect_with((track_id.clone(), *queue_open), move |(has_track, _)| {
@@ -77,6 +85,30 @@ pub fn MusicPlayerBar() -> Html {
     // calls the same hooks in the same order.
     let close_context = context.clone();
     let close_now_playing = use_callback((), move |(), ()| close_context.set_now_playing_open(false));
+
+    if let Some(station) = snapshot.live.clone() {
+        let title = super::live::live_title(&station);
+        return html! {
+            <div ref={bar_ref} class="tp__music-player-bar tp__music-player-bar--live" role="region" aria-label={translate.t("LABEL.MUSIC_PLAYER")}>
+                <div class="tp__music-player-bar__main">
+                    <div class="tp__music-player-bar__identity">
+                        { station_cover(&station) }
+                        <div class="tp__music-player-bar__track" aria-live="polite" aria-atomic="true">
+                            <span class="tp__music-player-bar__title">{ title }</span>
+                            <span class="tp__music-player-bar__artist">{ &station.name }</span>
+                        </div>
+                    </div>
+                    <TransportButtons engine={engine.clone()} playing={snapshot.playing} shuffle={snapshot.shuffle} live=true class="tp__music-player-bar__controls" />
+                    <SeekBar engine={engine.clone()} position_secs={snapshot.position_secs} duration_secs={0.0} aria_value_text={String::new()} live=true class="tp__music-player-bar__optional" />
+                    <div class="tp__music-player-bar__actions">
+                        <span class="tp__music-player-bar__optional tp__music-player-bar__volume-wrap">
+                            <VolumeControl engine={engine.clone()} volume={snapshot.volume} muted={snapshot.muted} />
+                        </span>
+                    </div>
+                </div>
+            </div>
+        };
+    }
 
     let Some(track) = snapshot.current_track.clone() else {
         return html! {};
@@ -148,9 +180,11 @@ pub fn MusicPlayerBar() -> Html {
                     <TransportButtons engine={engine.clone()} playing={snapshot.playing} shuffle={snapshot.shuffle} class="tp__music-player-bar__controls" />
                     <SeekBar engine={engine.clone()} position_secs={snapshot.position_secs} duration_secs={duration} aria_value_text={snapshot.seek_aria_value_text()} class="tp__music-player-bar__optional" />
                     <div class="tp__music-player-bar__actions">
-                        <span class="tp__music-player-bar__optional">
-                            <IconButton name="music-star" icon={if track.starred { "Star" } else { "StarOutline" }} class={if track.starred { "active" } else { "" }} hint={star_label.clone()} aria_label={star_label} onclick={toggle_star} />
-                        </span>
+                        if !read_only {
+                            <span class="tp__music-player-bar__optional">
+                                <IconButton name="music-star" icon={if track.starred { "Star" } else { "StarOutline" }} class={if track.starred { "active" } else { "" }} hint={star_label.clone()} aria_label={star_label} onclick={toggle_star} />
+                            </span>
+                        }
                         <span class="tp__music-player-bar__optional tp__music-player-bar__volume-wrap">
                             <VolumeControl engine={engine.clone()} volume={snapshot.volume} muted={snapshot.muted} />
                         </span>
@@ -166,16 +200,36 @@ pub fn MusicPlayerBar() -> Html {
     }
 }
 
-fn cover_image(track: &MusicTrackDto) -> Html {
-    match track.cover_url.as_deref() {
-        Some(cover_url) => html! {
-            <img class="tp__music-player-bar__cover" src={cover_url_with_size(cover_url, 128)} alt="" />
+fn station_cover(station: &super::live::LiveStation) -> Html {
+    match station.logo.as_deref().filter(|logo| !logo.is_empty()) {
+        Some(logo) => html! {
+            <img class="tp__music-player-bar__cover" src={logo.to_string()} alt="" />
         },
         None => html! {
-            <span class="tp__music-player-bar__cover tp__music-player-bar__cover--empty" aria-hidden="true">
-                <AppIcon name="Music" />
+            <span class="tp__music-player-bar__cover tp__music-player-bar__cover--station" aria-hidden="true">
+                { super::live::station_initials(&station.name) }
             </span>
         },
+    }
+}
+
+fn cover_image(track: &MusicTrackDto) -> Html {
+    if let Some(cover_url) = track.cover_url.as_deref().filter(|url| !url.is_empty()) {
+        html! {
+            <img class="tp__music-player-bar__cover" src={cover_url_with_size(cover_url, 128)} alt="" />
+        }
+    } else {
+        let cover = generated_cover(&track.id, &track.title);
+        html! {
+            <span
+                class="tp__music-player-bar__cover tp__music-player-bar__cover--generated"
+                style={format!("--generated-hue: {}", cover.hue)}
+                aria-hidden="true"
+            >
+                <span class="tp__music-player-bar__generated-initials">{ cover.initials }</span>
+                <AppIcon name="Music" />
+            </span>
+        }
     }
 }
 

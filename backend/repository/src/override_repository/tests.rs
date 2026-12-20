@@ -34,6 +34,35 @@ fn file_name_encoding_is_collision_free_and_reversible() -> TestResult {
 }
 
 #[tokio::test]
+async fn revision_matches_load_without_parsing() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let repo = OverrideRepository::new(dir.path());
+    let scope = OverrideScope::Input("rev-provider".into());
+    assert_eq!(repo.revision(&scope).await?, OverrideRevision::empty());
+
+    let patch = ItemOverridePatch { hidden: Some(OverrideFieldOp::Set(true)), ..Default::default() };
+    let patches = vec![OverridePatchItem {
+        kind: OverrideItemKind::Live,
+        input: None,
+        id: "item-9".into(),
+        patch,
+        hint: "Live / Hidden".into(),
+    }];
+    let applied = repo.apply_patches(&scope, &OverrideRevision::empty(), patches).await?;
+    assert_eq!(repo.revision(&scope).await?, applied);
+    assert_eq!(repo.revision(&scope).await?, repo.load(&scope).await?.revision);
+
+    // A malformed file still has a revision; only load reports the parse failure.
+    let file_path = repo.file_path(&scope)?;
+    tokio::fs::write(&file_path, "not: [valid").await?;
+    let rev = repo.revision(&scope).await?;
+    assert_eq!(rev, OverrideRevision::from_bytes(b"not: [valid"));
+    assert_eq!(repo.load(&scope).await?.revision, rev);
+
+    Ok(())
+}
+
+#[tokio::test]
 async fn stale_revision_is_conflict() -> TestResult {
     let dir = tempfile::tempdir()?;
     let repo = OverrideRepository::new(dir.path());

@@ -325,6 +325,25 @@ impl OverrideRepository {
         Ok(LoadedOverrides { revision, parsed })
     }
 
+    /// The content revision of `scope` without parsing the file.
+    ///
+    /// A missing file answers with the empty revision, exactly like [`Self::load`]. Callers that
+    /// only compare revisions (cache keys) pay a file read and a hash, not a YAML parse.
+    ///
+    /// # Errors
+    /// Returns `std::io::Error` on filesystem read failures other than `NotFound`.
+    pub async fn revision(&self, scope: &OverrideScope) -> std::io::Result<OverrideRevision> {
+        let path = match self.file_path(scope) {
+            Ok(p) => p,
+            Err(e) => return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, e.to_string())),
+        };
+        match tokio::fs::read(&path).await {
+            Ok(bytes) => Ok(OverrideRevision::from_bytes(&bytes)),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(OverrideRevision::empty()),
+            Err(err) => Err(err),
+        }
+    }
+
     /// Applies patches to the override file for `scope`.
     ///
     /// # Errors

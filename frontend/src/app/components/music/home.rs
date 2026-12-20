@@ -1,5 +1,5 @@
 use super::{
-    cards::{AlbumCard, ShelfHeading, SkeletonRows, TrackGrid},
+    cards::{AlbumCard, ShelfHeading, SkeletonRows, StationCard, TrackGrid},
     menus::{reconcile_star_overrides_at, use_star_overrides},
     model::{home_has_history, home_has_music},
     music_tab::MusicPageProps,
@@ -9,9 +9,19 @@ use crate::{
     hooks::use_service_context,
     i18n::use_translation,
 };
-use shared::model::MusicHomeDto;
+use shared::model::{MusicHomeDto, MusicRadioStationDto};
 use std::{cell::RefCell, rc::Rc};
 use yew::{platform::spawn_local, prelude::*};
+
+/// Whether the home page can render: the home payload loaded, or
+/// the radio stations arrived on their own call. A failed or
+/// pending home call must not hide loaded stations.
+fn home_page_ready(home_loaded: bool, has_stations: bool) -> bool { home_loaded || has_stations }
+
+/// Whether the home error and its retry action render: the home
+/// call failed and no payload replaced it. Stations may still
+/// render beside the retry.
+fn home_retry_visible(failed: bool, home_loaded: bool) -> bool { failed && !home_loaded }
 
 /// The music home page: the ranked shelves of one home call.
 /// Quick picks and forgotten favourites are song grids, listen
@@ -28,6 +38,7 @@ pub fn HomePage(props: &HomePageProps) -> Html {
     let services = use_service_context();
     let translate = use_translation();
     let home = use_state(|| None::<Rc<MusicHomeDto>>);
+    let stations = use_state(Vec::<MusicRadioStationDto>::new);
     let failed = use_state(|| false);
     let retry = use_state(|| 0u32);
     // One star owner for every shelf of the page. Each accepted
@@ -36,6 +47,7 @@ pub fn HomePage(props: &HomePageProps) -> Html {
 
     {
         let home = home.clone();
+        let stations = stations.clone();
         let failed = failed.clone();
         let music = Rc::clone(&services.music);
         let star_live = star_live.clone();
@@ -44,6 +56,7 @@ pub fn HomePage(props: &HomePageProps) -> Html {
             home.set(None);
             failed.set(false);
             let fetch_revision = star_live.write_revision();
+            let music_radio = music.clone();
             let music = music.clone();
             let home = home.clone();
             let failed = failed.clone();
@@ -69,6 +82,11 @@ pub fn HomePage(props: &HomePageProps) -> Html {
                     _ => failed.set(true),
                 }
             });
+            spawn_local(async move {
+                if let Ok(Some(list)) = music_radio.get_radio().await {
+                    stations.set(list);
+                }
+            });
             || ()
         });
     }
@@ -78,8 +96,25 @@ pub fn HomePage(props: &HomePageProps) -> Html {
         Callback::from(move |()| retry.set(*retry + 1))
     };
 
-    let Some(home) = (*home).clone() else {
-        if *failed {
+    let stations_shelf: Html = if (*stations).is_empty() {
+        html! {}
+    } else {
+        html! {
+            <section class="tp__music-tab__shelf">
+                <ShelfHeading title={translate.t("LABEL.MUSIC_RADIO")} />
+                <div class="tp__music-tab__card-scroller">
+                    { for (*stations).iter().map(|station| html! {
+                        <StationCard station={station.clone()} />
+                    }) }
+                </div>
+            </section>
+        }
+    };
+
+    let loaded_home = (*home).clone();
+    let show_home_retry = home_retry_visible(*failed, loaded_home.is_some());
+    if !home_page_ready(loaded_home.is_some(), !(*stations).is_empty()) {
+        if show_home_retry {
             return html! {
                 <NoContent
                     icon="Music"
@@ -97,9 +132,26 @@ pub fn HomePage(props: &HomePageProps) -> Html {
                 <SkeletonRows count={8} />
             </div>
         };
+    }
+    let Some(home) = loaded_home else {
+        return html! {
+            <div class="tp__music-tab__page">
+                { stations_shelf }
+                if show_home_retry {
+                    <NoContent
+                        icon="Music"
+                        text={translate.t("LABEL.MUSIC_LOAD_FAILED")}
+                        hint={translate.t("LABEL.MUSIC_BROWSE_LOAD_FAILED_HINT")}
+                        action_label={translate.t("LABEL.RETRY")}
+                        action_icon="Refresh"
+                        onaction={on_retry.clone()}
+                    />
+                }
+            </div>
+        };
     };
 
-    if !home_has_music(&home) {
+    if !home_has_music(&home) && stations.is_empty() {
         return html! {
             <div class="tp__music-tab__page">
                 <NoContent
@@ -118,6 +170,7 @@ pub fn HomePage(props: &HomePageProps) -> Html {
 
     html! {
         <div class="tp__music-tab__page">
+            { stations_shelf }
             if !home_has_history(&home) {
                 <p class="tp__music-tab__hint">{ translate.t("LABEL.MUSIC_BROWSE_NO_HISTORY") }</p>
             }
@@ -203,5 +256,24 @@ pub fn HomePage(props: &HomePageProps) -> Html {
                 </section>
             }
         </div>
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn home_page_renders_stations_without_home_payload() {
+        assert!(home_page_ready(true, false), "a loaded home payload renders");
+        assert!(home_page_ready(false, true), "loaded stations render while home is pending or failed");
+        assert!(!home_page_ready(false, false), "nothing loaded keeps the loading or failed page");
+    }
+
+    #[test]
+    fn failed_home_keeps_its_retry_beside_loaded_stations() {
+        assert!(home_retry_visible(true, false), "failed home without payload shows the retry");
+        assert!(!home_retry_visible(true, true), "a loaded payload replaces the retry");
+        assert!(!home_retry_visible(false, false), "a pending home shows loading, not the retry");
     }
 }

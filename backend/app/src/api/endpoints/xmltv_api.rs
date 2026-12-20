@@ -103,13 +103,48 @@ pub(in crate::api) fn get_epg_path_for_target_by_type(
     let epg_path = match output_type {
         TargetType::Xtream => xtream_get_epg_file_path_for_target(&xtream_get_storage_path(config, &target.name)?),
         TargetType::M3u => m3u_get_epg_file_path_for_target(&get_target_storage_path(config, &target.name)?),
-        TargetType::Strm | TargetType::HdHomeRun | TargetType::Plugin => return None,
+        TargetType::Strm | TargetType::HdHomeRun | TargetType::Plugin | TargetType::Subsonic => return None,
     };
     if utils::path_exists(&epg_path) {
         return Some(epg_path);
     }
     trace!("Can't find epg file for {} target: {}", target.name, epg_path.to_str().unwrap_or("?"));
     None
+}
+
+/// Like [`get_epg_path_for_target_by_type`], but a metadata error
+/// other than confirmed absence is an error instead of `None`, so
+/// callers can tell a missing guide from a failed lookup.
+pub(in crate::api) fn get_epg_path_for_target_by_type_checked(
+    config: &Config,
+    target: &ConfigTarget,
+    output_type: TargetType,
+) -> Result<Option<PathBuf>, TuliproxError> {
+    if !output_type.supports_epg() {
+        return Ok(None);
+    }
+    let epg_path = match output_type {
+        TargetType::Xtream => {
+            let Some(storage) = xtream_get_storage_path(config, &target.name) else { return Ok(None) };
+            xtream_get_epg_file_path_for_target(&storage)
+        }
+        TargetType::M3u => {
+            let Some(storage) = get_target_storage_path(config, &target.name) else { return Ok(None) };
+            m3u_get_epg_file_path_for_target(&storage)
+        }
+        TargetType::Strm | TargetType::HdHomeRun | TargetType::Plugin | TargetType::Subsonic => return Ok(None),
+    };
+    match std::fs::metadata(&epg_path) {
+        Ok(metadata) if metadata.is_file() => Ok(Some(epg_path)),
+        Ok(_) => Ok(None),
+        Err(err) if matches!(err.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => {
+            trace!("Can't find epg file for {} target: {}", target.name, epg_path.to_str().unwrap_or("?"));
+            Ok(None)
+        }
+        Err(err) => {
+            Err(TuliproxError::RepositoryEpg(format!("Cannot read EPG database {}: {err}", epg_path.display())))
+        }
+    }
 }
 
 /// XMLTV and the Web UI both follow the publication's playlist-order index when available.
@@ -1243,6 +1278,72 @@ mod tests {
 
         assert_eq!(picked_xtream, xtream_epg);
         assert_eq!(picked_m3u, m3u_epg);
+    }
+
+    #[test]
+    fn get_epg_path_checked_distinguishes_absent_from_inaccessible() {
+        let dir = tempdir().expect("temp dir");
+        let config = test_config_with_storage(dir.path().to_string_lossy().as_ref());
+        let target = test_target_with_xtream_and_m3u();
+
+        // Confirmed absence is Ok(None), not an error.
+        assert_eq!(
+            super::get_epg_path_for_target_by_type_checked(&config, &target, TargetType::Xtream)
+                .expect("absent xtream"),
+            None
+        );
+
+        let xtream_storage = crate::repository::xtream_get_storage_path(&config, &target.name).expect("xtream storage");
+        let xtream_epg = crate::repository::xtream_get_epg_file_path_for_target(&xtream_storage);
+        fs::create_dir_all(&xtream_storage).expect("create xtream dir");
+        fs::write(&xtream_epg, b"xtream").expect("write xtream epg");
+        assert_eq!(
+            super::get_epg_path_for_target_by_type_checked(&config, &target, TargetType::Xtream)
+                .expect("present xtream"),
+            Some(xtream_epg.clone())
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&xtream_storage, fs::Permissions::from_mode(0o000)).expect("block storage dir");
+            if fs::metadata(&xtream_epg).is_ok() {
+                // Privileged runs bypass directory mode bits:
+                // nothing to prove here.
+                fs::set_permissions(&xtream_storage, fs::Permissions::from_mode(0o755)).expect("restore storage dir");
+                return;
+            }
+            let result = super::get_epg_path_for_target_by_type_checked(&config, &target, TargetType::Xtream);
+            fs::set_permissions(&xtream_storage, fs::Permissions::from_mode(0o755)).expect("restore storage dir");
+            assert!(result.is_err(), "inaccessible guide must be an error, got {result:?}");
+        }
+    }
+
+    #[test]
+    fn get_epg_path_checked_treats_a_directory_at_the_xtream_guide_as_absent() {
+        let dir = tempdir().expect("temp dir");
+        let config = test_config_with_storage(dir.path().to_string_lossy().as_ref());
+        let target = test_target_with_xtream_and_m3u();
+
+        let xtream_storage = crate::repository::xtream_get_storage_path(&config, &target.name).expect("xtream storage");
+        let xtream_epg = crate::repository::xtream_get_epg_file_path_for_target(&xtream_storage);
+        fs::create_dir_all(&xtream_epg).expect("create xtream guide directory");
+        let m3u_storage = crate::repository::get_target_storage_path(&config, &target.name).expect("m3u storage");
+        let m3u_epg = crate::repository::m3u_get_epg_file_path_for_target(&m3u_storage);
+        fs::create_dir_all(m3u_epg.parent().expect("m3u epg parent")).expect("create m3u dir");
+        fs::write(&m3u_epg, b"m3u").expect("write m3u epg");
+
+        assert_eq!(
+            super::get_epg_path_for_target_by_type_checked(&config, &target, TargetType::Xtream)
+                .expect("xtream checked"),
+            None,
+            "a directory is not a readable guide database"
+        );
+        assert_eq!(
+            super::get_epg_path_for_target_by_type_checked(&config, &target, TargetType::M3u).expect("m3u checked"),
+            Some(m3u_epg),
+            "the M3U fallback stays reachable"
+        );
     }
 
     #[test]

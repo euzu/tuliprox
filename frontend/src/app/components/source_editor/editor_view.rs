@@ -1,13 +1,15 @@
 use crate::{
     app::{
         components::{
-            block_plugin_id,
+            auto_unlink_target_outputs, block_plugin_id, block_warning_key,
             bouquet_editor::TargetBouquetView,
             can_connect, plugin_block_label, plugin_issue_text, plugin_ref_issue,
             source_editor::layout::{layout, plugin_tile_origin},
-            use_plugin_ui, Block, BlockId, BlockInstance, BlockSpec, BlockType, BlockView, Connection, EditMode,
-            InputRow, PluginTileKind, PluginTileView, PortStatus, SourceEditorContext, SourceEditorForm,
-            SourceEditorSidebar, TextButton, BLOCK_HEADER_HEIGHT, BLOCK_HEIGHT, BLOCK_PORT_HEIGHT, BLOCK_WIDTH,
+            target_is_music_only, target_media_kind, use_plugin_ui, AutoUnlinkedOutput, Block, BlockId, BlockInstance,
+            BlockSpec, BlockType, BlockView, Connection, EditMode, InputRow, PluginTileKind, PluginTileView,
+            PortStatus, SourceEditorContext, SourceEditorForm, SourceEditorSidebar, SubsonicApiHint, TargetMediaKind,
+            TextButton, BLOCK_HEADER_HEIGHT, BLOCK_HEIGHT, BLOCK_PORT_HEIGHT, BLOCK_WIDTH, TOAST_IPTV_AUTO_UNLINKED,
+            TOAST_MULTIPLE_SUBSONIC_AUTO_UNLINKED, TOAST_SUBSONIC_AUTO_UNLINKED,
         },
         ConfigContext, PlaylistContext,
     },
@@ -20,8 +22,9 @@ use gloo_timers::callback::Timeout;
 use shared::{
     model::{
         permission::Permission, ConfigInputDto, ConfigInputStagedDto, ConfigSourceDto, ConfigTargetDto,
-        HdHomeRunTargetOutputDto, InputType, M3uTargetOutputDto, PluginSlotDto, PluginTargetOutputDto,
-        SourcesConfigDto, StrmTargetOutputDto, TargetOutputDto, XtreamTargetOutputDto,
+        HdHomeRunTargetOutputDto, InputType, M3uTargetOutputDto, OutputMediaViolation, PluginSlotDto,
+        PluginTargetOutputDto, SourcesConfigDto, StrmTargetOutputDto, SubsonicTargetOutputDto, TargetOutputDto,
+        XtreamTargetOutputDto,
     },
     utils::BATCH_SCHEME_PREFIX,
 };
@@ -231,6 +234,309 @@ impl EditorState {
     }
 }
 
+/// Re-evaluates the given targets after their inputs changed and removes
+/// the output connections that no longer fit (see
+/// [`auto_unlink_target_outputs`]).
+fn auto_unlink_targets(state: &mut EditorState, target_ids: &[BlockId]) -> Vec<AutoUnlinkedOutput> {
+    let mut unlinked = Vec::new();
+    for target_id in target_ids {
+        unlinked.extend(auto_unlink_target_outputs(&state.blocks, &mut state.connections, *target_id));
+    }
+    unlinked
+}
+
+/// Duplicates the current block selection and any connections fully contained in it.
+fn duplicate_selection_in_graph(editor_state: &mut EditorState) -> (bool, Vec<AutoUnlinkedOutput>) {
+    let mut selected: Vec<BlockId> = editor_state.selection.selected_blocks.iter().copied().collect();
+    if selected.is_empty() {
+        return (false, Vec::new());
+    }
+    // Clone in id order so new ids are allocated deterministically.
+    selected.sort_unstable();
+    let selected_set: HashSet<BlockId> = selected.iter().copied().collect();
+
+    // Track names per namespace, kept current as clone names are minted.
+    let mut input_names: HashSet<String> = editor_state
+        .blocks
+        .iter()
+        .filter_map(|b| match &b.instance {
+            BlockInstance::Input(dto) => Some(dto.name.to_string()),
+            _ => None,
+        })
+        .collect();
+    let mut target_names: HashSet<String> = editor_state
+        .blocks
+        .iter()
+        .filter_map(|b| match &b.instance {
+            BlockInstance::Target(dto) => Some(dto.name.clone()),
+            _ => None,
+        })
+        .collect();
+
+    let mut old_to_new: HashMap<BlockId, BlockId> = HashMap::new();
+    let mut input_rename: HashMap<String, String> = HashMap::new();
+    let mut new_blocks: Vec<Block> = Vec::with_capacity(selected.len());
+
+    for old_id in &selected {
+        let Some(source) = editor_state.blocks.iter().find(|b| b.id == *old_id) else {
+            continue;
+        };
+        let block_type = source.block_type;
+        let position = (source.position.0 + CLONE_OFFSET, source.position.1 + CLONE_OFFSET);
+        let source_instance = source.instance.clone();
+        let new_id = editor_state.next_id;
+        editor_state.next_id += 1;
+        old_to_new.insert(*old_id, new_id);
+
+        let instance = match &source_instance {
+            BlockInstance::Input(dto) => {
+                let mut cloned = dto.as_ref().clone();
+                let old_name = cloned.name.to_string();
+                let new_name = unique_copy_name(&old_name, &input_names);
+                if !new_name.is_empty() {
+                    input_names.insert(new_name.clone());
+                    if !old_name.trim().is_empty() {
+                        input_rename.insert(old_name, new_name.clone());
+                    }
+                    cloned.name = new_name.into();
+                }
+                BlockInstance::Input(Rc::new(cloned))
+            }
+            BlockInstance::Target(dto) => {
+                let mut cloned = dto.as_ref().clone();
+                let new_name = unique_copy_name(&cloned.name, &target_names);
+                if !new_name.is_empty() {
+                    target_names.insert(new_name.clone());
+                    cloned.name = new_name;
+                }
+                BlockInstance::Target(Rc::new(cloned))
+            }
+            BlockInstance::Output(dto) => BlockInstance::Output(Rc::new(dto.as_ref().clone())),
+        };
+
+        new_blocks.push(Block { id: new_id, block_type, position, instance });
+    }
+
+    if new_blocks.is_empty() {
+        return (false, Vec::new());
+    }
+
+    // When a staged input and its provider are cloned together, point the
+    // clone at the cloned provider instead of the original.
+    for block in &mut new_blocks {
+        let replacement = if let BlockInstance::Input(dto) = &block.instance {
+            dto.staged
+                .as_ref()
+                .and_then(|staged| staged.for_input.as_deref())
+                .and_then(|provider| input_rename.get(provider))
+                .map(|new_provider| {
+                    let mut cloned = dto.as_ref().clone();
+                    if let Some(staged) = cloned.staged.as_mut() {
+                        staged.for_input = Some(new_provider.clone().into());
+                    }
+                    BlockInstance::Input(Rc::new(cloned))
+                })
+        } else {
+            None
+        };
+        if let Some(instance) = replacement {
+            block.instance = instance;
+        }
+    }
+
+    // Duplicate connections fully contained in the selection.
+    let cloned_connections: Vec<Connection> = editor_state
+        .connections
+        .iter()
+        .filter(|c| selected_set.contains(&c.from) && selected_set.contains(&c.to))
+        .filter_map(|c| match (old_to_new.get(&c.from), old_to_new.get(&c.to)) {
+            (Some(&from), Some(&to)) => Some(Connection { from, to }),
+            _ => None,
+        })
+        .collect();
+
+    let new_ids: HashSet<BlockId> = new_blocks.iter().map(|b| b.id).collect();
+    editor_state.blocks.extend(new_blocks);
+    editor_state.connections.extend(cloned_connections);
+    editor_state.selection.selected_blocks = new_ids;
+    editor_state.block_elements.clear();
+    editor_state.connection_elements.clear();
+    (true, Vec::new())
+}
+
+/// The targets one input block feeds, by connection to a target block.
+fn targets_fed_by(state: &EditorState, input_id: BlockId) -> Vec<BlockId> {
+    state
+        .connections
+        .iter()
+        .filter(|connection| connection.from == input_id)
+        .filter_map(|connection| state.get_block(connection.to))
+        .filter(|block| block.block_type.is_target())
+        .map(|block| block.id)
+        .collect()
+}
+
+/// Deletes one block and renumbers the following block ids,
+/// without re-evaluating any target. Returns whether a block
+/// was deleted.
+fn delete_block_no_unlink(state: &mut EditorState, block_id: BlockId) -> bool {
+    if state.get_block(block_id).is_none() {
+        return false;
+    }
+    state.blocks.retain(|block| block.id != block_id);
+    state.connections.retain(|connection| connection.from != block_id && connection.to != block_id);
+    for block in &mut state.blocks {
+        if block.id >= block_id {
+            block.id -= 1;
+        }
+    }
+    for connection in &mut state.connections {
+        if connection.from >= block_id {
+            connection.from -= 1;
+        }
+        if connection.to >= block_id {
+            connection.to -= 1;
+        }
+    }
+    let max_id = state.blocks.iter().map(|block| block.id).max().unwrap_or(0);
+    state.next_id = max_id + 1;
+    true
+}
+
+/// Deletes one block, renumbers the following block ids, then removes the
+/// output connections that stop fitting the targets the block fed.
+/// Returns whether a block was deleted and what got auto-unlinked.
+fn remove_block_from_graph(state: &mut EditorState, block_id: BlockId) -> (bool, Vec<AutoUnlinkedOutput>) {
+    remove_blocks_from_graph(state, &[block_id])
+}
+
+/// Deletes every given block first, renumbering after each one,
+/// and only then re-evaluates the surviving targets the deleted
+/// inputs fed. Deleting one block at a time would auto-unlink
+/// (and warn about) outputs that the same Delete gesture removes
+/// anyway. Returns whether anything was deleted and what got
+/// auto-unlinked.
+fn remove_blocks_from_graph(state: &mut EditorState, block_ids: &[BlockId]) -> (bool, Vec<AutoUnlinkedOutput>) {
+    let deleted: Vec<BlockId> = block_ids
+        .iter()
+        .copied()
+        .filter(|id| state.get_block(*id).is_some())
+        .collect::<std::collections::HashSet<_>>()
+        .into_iter()
+        .collect();
+    if deleted.is_empty() {
+        return (false, Vec::new());
+    }
+    // Targets fed by a deleted input, minus the targets deleted
+    // themselves, remapped through every renumbering below.
+    let affected: Vec<BlockId> = deleted
+        .iter()
+        .flat_map(|id| targets_fed_by(state, *id))
+        .filter(|target_id| !deleted.contains(target_id))
+        .map(|target_id| target_id - deleted.iter().filter(|id| **id < target_id).count() as BlockId)
+        .collect::<std::collections::HashSet<_>>()
+        .into_iter()
+        .collect();
+    let mut ordered = deleted;
+    ordered.sort_unstable_by(|a, b| b.cmp(a));
+    let mut changed = false;
+    for id in ordered {
+        changed |= delete_block_no_unlink(state, id);
+    }
+    let unlinked = if changed { auto_unlink_targets(state, &affected) } else { Vec::new() };
+    (changed, unlinked)
+}
+
+/// Deletes one connection, then removes the output connections that stop
+/// fitting when an input-to-target connection went away.
+fn remove_connection_from_graph(
+    state: &mut EditorState,
+    from: BlockId,
+    to: BlockId,
+) -> (bool, Vec<AutoUnlinkedOutput>) {
+    let affected: Vec<BlockId> = match (state.get_block(from), state.get_block(to)) {
+        (Some(from_block), Some(to_block))
+            if from_block.block_type.is_input()
+                && !matches!(from_block.block_type, BlockType::InputStaged)
+                && to_block.block_type.is_target() =>
+        {
+            vec![to]
+        }
+        _ => Vec::new(),
+    };
+    let before_connections = state.connections.len();
+    state.connections.retain(|connection| !(connection.from == from && connection.to == to));
+    let changed = before_connections != state.connections.len();
+    let unlinked = if changed { auto_unlink_targets(state, &affected) } else { Vec::new() };
+    (changed, unlinked)
+}
+
+/// Applies a form change to one block. An input change re-evaluates every
+/// target the input feeds, so a changed input type unlinks outputs that
+/// stop fitting.
+fn apply_block_instance(
+    state: &mut EditorState,
+    block_id: BlockId,
+    instance: BlockInstance,
+) -> Vec<AutoUnlinkedOutput> {
+    let is_input = matches!(instance, BlockInstance::Input(_));
+    if let Some(block) = state.get_block_mut(block_id) {
+        block.instance = match instance {
+            BlockInstance::Input(input_cfg) => {
+                let mut normalized_input = input_cfg.as_ref().clone();
+                normalize_input_type_by_url(&mut normalized_input, block.block_type);
+                BlockInstance::Input(Rc::new(normalized_input))
+            }
+            other => other,
+        };
+    }
+    if !is_input {
+        return Vec::new();
+    }
+    let affected = targets_fed_by(state, block_id);
+    auto_unlink_targets(state, &affected)
+}
+
+fn target_type_label_key(target_type: shared::model::TargetType) -> &'static str {
+    match target_type {
+        shared::model::TargetType::Xtream => "SOURCE_EDITOR.BRICK_OutputXtream",
+        shared::model::TargetType::M3u => "SOURCE_EDITOR.BRICK_OutputM3u",
+        shared::model::TargetType::Strm => "SOURCE_EDITOR.BRICK_OutputStrm",
+        shared::model::TargetType::HdHomeRun => "SOURCE_EDITOR.BRICK_OutputHdHomeRun",
+        shared::model::TargetType::Plugin => "SOURCE_EDITOR.BRICK_OutputPlugin",
+        shared::model::TargetType::Subsonic => "SOURCE_EDITOR.BRICK_OutputSubsonic",
+    }
+}
+
+/// The one toast text for a batch of auto-unlinked outputs, or `None`
+/// when nothing was disconnected.
+fn auto_unlink_toast_text(
+    unlinked: &[AutoUnlinkedOutput],
+    mut translate: impl FnMut(&str) -> String,
+) -> Option<String> {
+    if unlinked.is_empty() {
+        return None;
+    }
+    let parts: Vec<String> = unlinked
+        .iter()
+        .map(|item| match item.violation {
+            OutputMediaViolation::SubsonicWithoutMusicInput => {
+                translate(TOAST_SUBSONIC_AUTO_UNLINKED).replace("{target}", &item.target_name)
+            }
+            OutputMediaViolation::IptvOutputOnMusicOnly(output_type) => {
+                let output_label = translate(target_type_label_key(output_type));
+                translate(TOAST_IPTV_AUTO_UNLINKED)
+                    .replace("{output}", &output_label)
+                    .replace("{target}", &item.target_name)
+            }
+            OutputMediaViolation::MultipleSubsonicOutputs => {
+                translate(TOAST_MULTIPLE_SUBSONIC_AUTO_UNLINKED).replace("{target}", &item.target_name)
+            }
+        })
+        .collect();
+    Some(parts.join("; "))
+}
+
 fn clear_active_interaction(editor_state: &mut EditorState) -> bool {
     let had_active_interaction = editor_state.is_panning
         || editor_state.drag.block_id.is_some()
@@ -374,6 +680,10 @@ fn create_instance(spec: &BlockSpec) -> BlockInstance {
         BlockType::InputMusicLibrary => {
             BlockInstance::Input(Rc::new(ConfigInputDto::new_with_type(InputType::MusicLibrary)))
         }
+        BlockType::InputMusicRadio => {
+            BlockInstance::Input(Rc::new(ConfigInputDto::new_with_type(InputType::MusicRadio)))
+        }
+        BlockType::InputTvChannel => BlockInstance::Input(Rc::new(ConfigInputDto::new_with_type(InputType::TvChannel))),
         BlockType::InputMediaServer => {
             BlockInstance::Input(Rc::new(ConfigInputDto::new_with_type(InputType::Jellyfin)))
         }
@@ -400,6 +710,9 @@ fn create_instance(spec: &BlockSpec) -> BlockInstance {
             plugin: spec.plugin.clone().unwrap_or_default(),
             ..PluginTargetOutputDto::default()
         }))),
+        BlockType::OutputSubsonic => {
+            BlockInstance::Output(Rc::new(TargetOutputDto::Subsonic(SubsonicTargetOutputDto::default())))
+        }
     }
 }
 
@@ -424,6 +737,9 @@ fn create_output_instance(output: &TargetOutputDto) -> (BlockInstance, BlockType
         TargetOutputDto::Plugin(dto) => {
             (BlockInstance::Output(Rc::new(TargetOutputDto::Plugin(dto.clone()))), BlockType::OutputPlugin)
         }
+        TargetOutputDto::Subsonic(dto) => {
+            (BlockInstance::Output(Rc::new(TargetOutputDto::Subsonic(dto.clone()))), BlockType::OutputSubsonic)
+        }
     }
 }
 
@@ -441,6 +757,12 @@ fn normalize_input_type_by_url(input: &mut ConfigInputDto, block_type: BlockType
         }
         BlockType::InputMusicLibrary => {
             input.input_type = InputType::MusicLibrary;
+        }
+        BlockType::InputMusicRadio => {
+            input.input_type = InputType::MusicRadio;
+        }
+        BlockType::InputTvChannel => {
+            input.input_type = InputType::TvChannel;
         }
         BlockType::InputMediaServer => {
             if !input.input_type.is_media_server() {
@@ -680,6 +1002,7 @@ pub fn SourceEditor(props: &SourceEditorProps) -> Html {
     let sidebar_collapsed = use_state(|| false);
     let zoom_indicator_visible = use_state(|| false);
     let zoom_indicator_timeout = use_mut_ref(|| None::<Timeout>);
+    let subsonic_hint = use_mut_ref(SubsonicApiHint::new);
 
     let check_mobile_state = {
         let is_mobile = is_mobile.clone();
@@ -936,6 +1259,8 @@ pub fn SourceEditor(props: &SourceEditorProps) -> Html {
         let editor_state_ref = editor_state_ref.clone();
         let force_update = force_update.clone();
         let emit_sources_change = emit_sources_change.clone();
+        let services = services.clone();
+        let translate = translate.clone();
         use_key_down((can_write_sources, *force_update), move |event: &KeyboardEvent| {
             if !can_write_sources || event.key() != "Delete" {
                 return;
@@ -946,39 +1271,15 @@ pub fn SourceEditor(props: &SourceEditorProps) -> Html {
             }
 
             let mut editor_state = editor_state_ref.borrow_mut();
-            let mut ids: Vec<BlockId> = editor_state.selection.selected_blocks.iter().copied().collect();
+            let ids: Vec<BlockId> = editor_state.selection.selected_blocks.iter().copied().collect();
             if ids.is_empty() {
                 return;
             }
-            // Delete highest ids first so re-indexing never invalidates a pending id.
-            ids.sort_unstable_by(|a, b| b.cmp(a));
+            // Every selected block goes first; only surviving
+            // targets are re-evaluated afterwards, so blocks the
+            // same gesture deletes never raise unlink warnings.
+            let (changed, unlinked) = remove_blocks_from_graph(&mut editor_state, &ids);
 
-            let mut changed = false;
-            for id in ids {
-                let before_blocks = editor_state.blocks.len();
-                editor_state.blocks.retain(|b| b.id != id);
-                editor_state.connections.retain(|c| c.from != id && c.to != id);
-                if before_blocks == editor_state.blocks.len() {
-                    continue;
-                }
-                changed = true;
-                for block in &mut editor_state.blocks {
-                    if block.id >= id {
-                        block.id -= 1;
-                    }
-                }
-                for conn in &mut editor_state.connections {
-                    if conn.from >= id {
-                        conn.from -= 1;
-                    }
-                    if conn.to >= id {
-                        conn.to -= 1;
-                    }
-                }
-            }
-
-            let max_id = editor_state.blocks.iter().map(|b| b.id).max().unwrap_or(0);
-            editor_state.next_id = max_id + 1;
             editor_state.selection.reset_selection();
             editor_state.block_elements.clear();
             editor_state.connection_elements.clear();
@@ -989,6 +1290,9 @@ pub fn SourceEditor(props: &SourceEditorProps) -> Html {
                 force_update.set(*force_update + 1);
                 emit_sources_change.emit(());
             }
+            if let Some(text) = auto_unlink_toast_text(&unlinked, |key| translate.t(key)) {
+                services.toastr.warning(text);
+            }
         });
     }
 
@@ -997,6 +1301,8 @@ pub fn SourceEditor(props: &SourceEditorProps) -> Html {
         let editor_state_ref = editor_state_ref.clone();
         let force_update = force_update.clone();
         let emit_sources_change = emit_sources_change.clone();
+        let services = services.clone();
+        let translate = translate.clone();
         use_key_down((can_write_sources, *force_update), move |event: &KeyboardEvent| {
             if !can_write_sources || !event.key().eq_ignore_ascii_case("d") || !(event.ctrl_key() || event.meta_key()) {
                 return;
@@ -1007,125 +1313,18 @@ pub fn SourceEditor(props: &SourceEditorProps) -> Html {
             }
 
             let mut editor_state = editor_state_ref.borrow_mut();
-            let mut selected: Vec<BlockId> = editor_state.selection.selected_blocks.iter().copied().collect();
-            if selected.is_empty() {
-                return;
-            }
-            // Clone in id order so new ids are allocated deterministically.
-            selected.sort_unstable();
-            let selected_set: HashSet<BlockId> = selected.iter().copied().collect();
-
-            // Track names per namespace, kept current as clone names are minted.
-            let mut input_names: HashSet<String> = editor_state
-                .blocks
-                .iter()
-                .filter_map(|b| match &b.instance {
-                    BlockInstance::Input(dto) => Some(dto.name.to_string()),
-                    _ => None,
-                })
-                .collect();
-            let mut target_names: HashSet<String> = editor_state
-                .blocks
-                .iter()
-                .filter_map(|b| match &b.instance {
-                    BlockInstance::Target(dto) => Some(dto.name.clone()),
-                    _ => None,
-                })
-                .collect();
-
-            let mut old_to_new: HashMap<BlockId, BlockId> = HashMap::new();
-            let mut input_rename: HashMap<String, String> = HashMap::new();
-            let mut new_blocks: Vec<Block> = Vec::with_capacity(selected.len());
-
-            for old_id in &selected {
-                let Some(source) = editor_state.blocks.iter().find(|b| b.id == *old_id) else {
-                    continue;
-                };
-                let block_type = source.block_type;
-                let position = (source.position.0 + CLONE_OFFSET, source.position.1 + CLONE_OFFSET);
-                let source_instance = source.instance.clone();
-                let new_id = editor_state.next_id;
-                editor_state.next_id += 1;
-                old_to_new.insert(*old_id, new_id);
-
-                let instance = match &source_instance {
-                    BlockInstance::Input(dto) => {
-                        let mut cloned = dto.as_ref().clone();
-                        let old_name = cloned.name.to_string();
-                        let new_name = unique_copy_name(&old_name, &input_names);
-                        if !new_name.is_empty() {
-                            input_names.insert(new_name.clone());
-                            if !old_name.trim().is_empty() {
-                                input_rename.insert(old_name, new_name.clone());
-                            }
-                            cloned.name = new_name.into();
-                        }
-                        BlockInstance::Input(Rc::new(cloned))
-                    }
-                    BlockInstance::Target(dto) => {
-                        let mut cloned = dto.as_ref().clone();
-                        let new_name = unique_copy_name(&cloned.name, &target_names);
-                        if !new_name.is_empty() {
-                            target_names.insert(new_name.clone());
-                            cloned.name = new_name;
-                        }
-                        BlockInstance::Target(Rc::new(cloned))
-                    }
-                    BlockInstance::Output(dto) => BlockInstance::Output(Rc::new(dto.as_ref().clone())),
-                };
-
-                new_blocks.push(Block { id: new_id, block_type, position, instance });
-            }
-
-            if new_blocks.is_empty() {
-                return;
-            }
-
-            // When a staged input and its provider are cloned together, point the
-            // clone at the cloned provider instead of the original.
-            for block in &mut new_blocks {
-                let replacement = if let BlockInstance::Input(dto) = &block.instance {
-                    dto.staged
-                        .as_ref()
-                        .and_then(|staged| staged.for_input.as_deref())
-                        .and_then(|provider| input_rename.get(provider))
-                        .map(|new_provider| {
-                            let mut cloned = dto.as_ref().clone();
-                            if let Some(staged) = cloned.staged.as_mut() {
-                                staged.for_input = Some(new_provider.clone().into());
-                            }
-                            BlockInstance::Input(Rc::new(cloned))
-                        })
-                } else {
-                    None
-                };
-                if let Some(instance) = replacement {
-                    block.instance = instance;
-                }
-            }
-
-            // Duplicate connections fully contained in the selection.
-            let cloned_connections: Vec<Connection> = editor_state
-                .connections
-                .iter()
-                .filter(|c| selected_set.contains(&c.from) && selected_set.contains(&c.to))
-                .filter_map(|c| match (old_to_new.get(&c.from), old_to_new.get(&c.to)) {
-                    (Some(&from), Some(&to)) => Some(Connection { from, to }),
-                    _ => None,
-                })
-                .collect();
-
-            let new_ids: HashSet<BlockId> = new_blocks.iter().map(|b| b.id).collect();
-            editor_state.blocks.extend(new_blocks);
-            editor_state.connections.extend(cloned_connections);
-            editor_state.selection.selected_blocks = new_ids;
-            editor_state.block_elements.clear();
-            editor_state.connection_elements.clear();
+            let (duplicated, unlinked) = duplicate_selection_in_graph(&mut editor_state);
             drop(editor_state);
+            if !duplicated {
+                return;
+            }
 
             event.prevent_default();
             force_update.set(*force_update + 1);
             emit_sources_change.emit(());
+            if let Some(text) = auto_unlink_toast_text(&unlinked, |key| translate.t(key)) {
+                services.toastr.warning(text);
+            }
         });
     }
 
@@ -1208,28 +1407,41 @@ pub fn SourceEditor(props: &SourceEditorProps) -> Html {
         })
     };
 
+    let maybe_subsonic_hint = {
+        let subsonic_hint = subsonic_hint.clone();
+        let config_ctx = config_ctx.clone();
+        let services = services.clone();
+        let translate = translate.clone();
+        Callback::from(move |block_type: BlockType| {
+            let Some(config) = config_ctx.config.as_ref() else {
+                return;
+            };
+            if subsonic_hint.borrow_mut().take(block_type, config.is_subsonic_enabled()) {
+                services.toastr.info(translate.t("MESSAGES.SUBSONIC_API_DISABLED_HINT"));
+            }
+        })
+    };
+
     let add_block_at_position = {
         let editor_state_ref = editor_state_ref.clone();
         let force_update = force_update.clone();
         let emit_sources_change = emit_sources_change.clone();
+        let maybe_subsonic_hint = maybe_subsonic_hint.clone();
         Callback::from(move |(spec, position): BlockCreatePosition| {
             if !can_write_sources {
                 return;
             }
 
+            let block_type = spec.block_type;
             let mut editor_state = editor_state_ref.borrow_mut();
             let next_id = editor_state.next_id;
-            editor_state.blocks.push(Block {
-                id: next_id,
-                block_type: spec.block_type,
-                position,
-                instance: create_instance(&spec),
-            });
+            editor_state.blocks.push(Block { id: next_id, block_type, position, instance: create_instance(&spec) });
             editor_state.next_id += 1;
             drop(editor_state);
 
             force_update.set(*force_update + 1);
             emit_sources_change.emit(());
+            maybe_subsonic_hint.emit(block_type);
         })
     };
 
@@ -1462,6 +1674,7 @@ pub fn SourceEditor(props: &SourceEditorProps) -> Html {
         let editor_state_ref = editor_state_ref.clone();
         let force_update = force_update.clone();
         let emit_sources_change = emit_sources_change.clone();
+        let maybe_subsonic_hint = maybe_subsonic_hint.clone();
         Callback::from(move |to_id: BlockId| {
             if !can_write_sources {
                 return;
@@ -1486,6 +1699,8 @@ pub fn SourceEditor(props: &SourceEditorProps) -> Html {
                         if let Some(con) = connection {
                             editor_state_ref.borrow_mut().connections.push(con);
                             changed = true;
+                            maybe_subsonic_hint.emit(from_block.block_type);
+                            maybe_subsonic_hint.emit(to_block.block_type);
                         }
                     }
                 }
@@ -2030,40 +2245,22 @@ pub fn SourceEditor(props: &SourceEditorProps) -> Html {
         let editor_state_ref = editor_state_ref.clone();
         let force_update = force_update.clone();
         let emit_sources_change = emit_sources_change.clone();
+        let services = services.clone();
+        let translate = translate.clone();
         Callback::from(move |block_id: BlockId| {
             if !can_write_sources {
                 return;
             }
             let mut editor_state = editor_state_ref.borrow_mut();
-            let before_blocks = editor_state.blocks.len();
-            editor_state.blocks.retain(|b| b.id != block_id);
-            editor_state.connections.retain(|c| c.from != block_id && c.to != block_id);
-            let changed = before_blocks != editor_state.blocks.len();
-
-            for block in &mut editor_state.blocks {
-                if block.id >= block_id {
-                    block.id -= 1;
-                }
-            }
-
-            // udpate connection ids
-            for conn in &mut editor_state.connections {
-                if conn.from >= block_id {
-                    conn.from -= 1;
-                }
-                if conn.to >= block_id {
-                    conn.to -= 1;
-                }
-            }
-
-            let max_id = editor_state.blocks.iter().map(|b| b.id).max().unwrap_or(0);
-            editor_state.next_id = max_id + 1;
-
+            let (changed, unlinked) = remove_block_from_graph(&mut editor_state, block_id);
             editor_state.selection.with_cleared_blocks(block_id);
             drop(editor_state);
             force_update.set(*force_update + 1);
             if changed {
                 emit_sources_change.emit(());
+            }
+            if let Some(text) = auto_unlink_toast_text(&unlinked, |key| translate.t(key)) {
+                services.toastr.warning(text);
             }
         })
     };
@@ -2072,18 +2269,21 @@ pub fn SourceEditor(props: &SourceEditorProps) -> Html {
         let editor_state_ref = editor_state_ref.clone();
         let force_update = force_update.clone();
         let emit_sources_change = emit_sources_change.clone();
+        let services = services.clone();
+        let translate = translate.clone();
         Callback::from(move |(from, to): (BlockId, BlockId)| {
             if !can_write_sources {
                 return;
             }
             let mut editor_state = editor_state_ref.borrow_mut();
-            let before_connections = editor_state.connections.len();
-            editor_state.connections.retain(|c| !(c.from == from && c.to == to));
-            let changed = before_connections != editor_state.connections.len();
+            let (changed, unlinked) = remove_connection_from_graph(&mut editor_state, from, to);
             drop(editor_state);
             force_update.set(*force_update + 1);
             if changed {
                 emit_sources_change.emit(());
+            }
+            if let Some(text) = auto_unlink_toast_text(&unlinked, |key| translate.t(key)) {
+                services.toastr.warning(text);
             }
         })
     };
@@ -2107,23 +2307,19 @@ pub fn SourceEditor(props: &SourceEditorProps) -> Html {
     let form_changed = {
         let editor_state_ref = editor_state_ref.clone();
         let emit_sources_change = emit_sources_change.clone();
+        let services = services.clone();
+        let translate = translate.clone();
         Callback::<(BlockId, BlockInstance)>::from(move |(block_id, instance): (BlockId, BlockInstance)| {
             if !can_write_sources {
                 return;
             }
             let mut editor_state = editor_state_ref.borrow_mut();
-            if let Some(block) = editor_state.get_block_mut(block_id) {
-                block.instance = match instance {
-                    BlockInstance::Input(input_cfg) => {
-                        let mut normalized_input = input_cfg.as_ref().clone();
-                        normalize_input_type_by_url(&mut normalized_input, block.block_type);
-                        BlockInstance::Input(Rc::new(normalized_input))
-                    }
-                    other => other,
-                };
-            }
+            let unlinked = apply_block_instance(&mut editor_state, block_id, instance);
             drop(editor_state);
             emit_sources_change.emit(());
+            if let Some(text) = auto_unlink_toast_text(&unlinked, |key| translate.t(key)) {
+                services.toastr.warning(text);
+            }
         })
     };
 
@@ -2164,6 +2360,13 @@ pub fn SourceEditor(props: &SourceEditorProps) -> Html {
         output_curation_managed: match &*edit_mode {
             EditMode::Active(block) => output_has_target_curation(&editor_state_ref.borrow(), block.id),
             EditMode::Inactive => false,
+        },
+        target_music_only: match &*edit_mode {
+            EditMode::Active(block) if block.block_type.is_target() => {
+                let state = editor_state_ref.borrow();
+                target_is_music_only(&state.blocks, &state.connections, block.id)
+            }
+            _ => false,
         },
         edit_mode: edit_mode.clone(),
         allow_write: can_write_sources,
@@ -2211,6 +2414,7 @@ pub fn SourceEditor(props: &SourceEditorProps) -> Html {
             ),
             _ => (None, None),
         };
+        let warning = block_warning_key(&editor_state.blocks, &editor_state.connections, b).map(|key| translate.t(key));
         html! {
             <BlockView
                 key={block_id}
@@ -2228,8 +2432,15 @@ pub fn SourceEditor(props: &SourceEditorProps) -> Html {
                 on_connection_start={handle_connection_start.clone()}
                 plugin_label={plugin_label}
                 plugin_issue={plugin_issue}
+                warning={warning}
             />
         }
+    };
+    let sidebar_media_kind = match &*edit_mode {
+        EditMode::Active(block) if block.block_type.is_target() => {
+            target_media_kind(&editor_state.blocks, &editor_state.connections, block.id)
+        }
+        _ => TargetMediaKind::None,
     };
     let zoom_percent = (zoom_factor * 100.0).round();
 
@@ -2266,6 +2477,7 @@ pub fn SourceEditor(props: &SourceEditorProps) -> Html {
                 on_toggle_sidebar={handle_toggle_sidebar.clone()}
                 on_toggle_delete={handle_toggle_delete_mode.clone()}
                 on_layout={handle_layout.clone()}
+                media_kind={sidebar_media_kind}
             />
             // Canvas
             <div class="tp__source-editor__canvas-wrapper">
@@ -2790,5 +3002,264 @@ mod tests {
 
         // Calling again with no active interaction returns false
         assert!(!clear_active_interaction(&mut state));
+    }
+
+    fn media_input_block(id: BlockId, input_type: InputType) -> Block {
+        create_block(
+            id,
+            BlockType::from(input_type),
+            BlockInstance::Input(Rc::new(ConfigInputDto::new_with_type(input_type))),
+        )
+    }
+
+    fn media_target_block(id: BlockId, name: &str) -> Block {
+        create_block(
+            id,
+            BlockType::Target,
+            BlockInstance::Target(Rc::new(ConfigTargetDto { name: name.to_string(), ..ConfigTargetDto::default() })),
+        )
+    }
+
+    // Xtream + music_library inputs into target 3 with m3u (4) and subsonic (5) outputs.
+    fn mixed_media_state() -> EditorState {
+        let mut state = EditorState::default();
+        state.blocks.push(media_input_block(1, InputType::Xtream));
+        state.blocks.push(media_input_block(2, InputType::MusicLibrary));
+        state.blocks.push(media_target_block(3, "main"));
+        state.blocks.push(create_block(4, BlockType::OutputM3u, create_instance(&BlockSpec::of(BlockType::OutputM3u))));
+        state.blocks.push(create_block(
+            5,
+            BlockType::OutputSubsonic,
+            create_instance(&BlockSpec::of(BlockType::OutputSubsonic)),
+        ));
+        state.connections = vec![
+            Connection { from: 1, to: 3 },
+            Connection { from: 2, to: 3 },
+            Connection { from: 3, to: 4 },
+            Connection { from: 3, to: 5 },
+        ];
+        state.next_id = 6;
+        state
+    }
+
+    #[test]
+    fn deleting_blocks_together_never_unlinks_blocks_deleted_in_the_same_gesture() {
+        // Music input (2), target (3) and subsonic output (5) go
+        // together: no surviving target needs an unlink warning.
+        let mut state = mixed_media_state();
+        let (changed, unlinked) = remove_blocks_from_graph(&mut state, &[2, 3, 5]);
+        assert!(changed);
+        assert_eq!(unlinked, Vec::new());
+        assert_eq!(state.blocks.iter().map(|block| block.id).collect::<Vec<_>>(), vec![1, 2]);
+        assert_eq!(state.connections, Vec::new());
+        assert_eq!(state.next_id, 3);
+
+        // Music input and subsonic output go while the target and
+        // its m3u output survive: still nothing to warn about.
+        let mut state = mixed_media_state();
+        let (changed, unlinked) = remove_blocks_from_graph(&mut state, &[2, 5]);
+        assert!(changed);
+        assert_eq!(unlinked, Vec::new());
+        assert_eq!(state.connections, vec![Connection { from: 1, to: 2 }, Connection { from: 2, to: 3 }]);
+    }
+
+    #[test]
+    fn deleting_the_music_input_block_unlinks_subsonic_and_keeps_m3u() {
+        let mut state = mixed_media_state();
+
+        let (changed, unlinked) = remove_block_from_graph(&mut state, 2);
+
+        assert!(changed);
+        assert_eq!(unlinked.len(), 1);
+        assert_eq!(unlinked[0].target_name, "main");
+        assert_eq!(unlinked[0].output_id, 4, "subsonic block renumbered from 5 to 4");
+        assert_eq!(unlinked[0].violation, OutputMediaViolation::SubsonicWithoutMusicInput);
+        assert_eq!(state.connections, vec![Connection { from: 1, to: 2 }, Connection { from: 2, to: 3 }]);
+        assert_eq!(state.blocks.iter().map(|block| block.id).collect::<Vec<_>>(), vec![1, 2, 3, 4]);
+        assert_eq!(state.next_id, 5);
+    }
+
+    #[test]
+    fn deleting_the_last_iptv_input_block_unlinks_m3u_and_keeps_subsonic() {
+        let mut state = mixed_media_state();
+
+        let (changed, unlinked) = remove_block_from_graph(&mut state, 1);
+
+        assert!(changed);
+        assert_eq!(unlinked.len(), 1);
+        assert_eq!(unlinked[0].output_id, 3, "m3u block renumbered from 4 to 3");
+        assert_eq!(unlinked[0].violation, OutputMediaViolation::IptvOutputOnMusicOnly(shared::model::TargetType::M3u));
+        assert!(state.connections.contains(&Connection { from: 2, to: 4 }), "subsonic stays connected");
+    }
+
+    #[test]
+    fn deleting_a_radio_input_keeps_subsonic_on_a_radio_and_library_target() {
+        let mut state = EditorState::default();
+        state.blocks.push(media_input_block(1, InputType::MusicRadio));
+        state.blocks.push(media_input_block(2, InputType::MusicLibrary));
+        state.blocks.push(media_target_block(3, "music"));
+        state.blocks.push(create_block(4, BlockType::OutputM3u, create_instance(&BlockSpec::of(BlockType::OutputM3u))));
+        state.blocks.push(create_block(
+            5,
+            BlockType::OutputSubsonic,
+            create_instance(&BlockSpec::of(BlockType::OutputSubsonic)),
+        ));
+        state.connections = vec![
+            Connection { from: 1, to: 3 },
+            Connection { from: 2, to: 3 },
+            Connection { from: 3, to: 4 },
+            Connection { from: 3, to: 5 },
+        ];
+        state.next_id = 6;
+
+        let (changed, unlinked) = remove_block_from_graph(&mut state, 1);
+
+        assert!(changed);
+        assert_eq!(unlinked.len(), 1, "only the m3u output loses its IPTV feeder");
+        assert_eq!(unlinked[0].output_id, 3);
+        assert!(state.connections.contains(&Connection { from: 2, to: 4 }), "subsonic stays connected");
+    }
+
+    #[test]
+    fn deleting_an_input_connection_unlinks_the_output_that_stops_fitting() {
+        let mut state = mixed_media_state();
+
+        let (changed, unlinked) = remove_connection_from_graph(&mut state, 2, 3);
+
+        assert!(changed);
+        assert_eq!(unlinked.len(), 1);
+        assert_eq!(unlinked[0].output_id, 5);
+        assert_eq!(unlinked[0].violation, OutputMediaViolation::SubsonicWithoutMusicInput);
+        assert_eq!(state.connections, vec![Connection { from: 1, to: 3 }, Connection { from: 3, to: 4 }],);
+    }
+
+    #[test]
+    fn deleting_an_output_connection_unlinks_nothing() {
+        let mut state = mixed_media_state();
+
+        let (changed, unlinked) = remove_connection_from_graph(&mut state, 3, 4);
+
+        assert!(changed);
+        assert_eq!(unlinked, Vec::<AutoUnlinkedOutput>::new());
+        assert_eq!(state.connections.len(), 3);
+    }
+
+    #[test]
+    fn an_input_form_change_re_evaluates_the_fed_target() {
+        // A loaded violation: music_library input with an m3u output. Touching
+        // the input through the form path unlinks the output.
+        let mut state = EditorState::default();
+        state.blocks.push(media_input_block(1, InputType::MusicLibrary));
+        state.blocks.push(media_target_block(2, "music"));
+        state.blocks.push(create_block(3, BlockType::OutputM3u, create_instance(&BlockSpec::of(BlockType::OutputM3u))));
+        state.connections = vec![Connection { from: 1, to: 2 }, Connection { from: 2, to: 3 }];
+        state.next_id = 4;
+
+        let mut changed_input = ConfigInputDto::new_with_type(InputType::MusicLibrary);
+        changed_input.url = "https://example.invalid/list.m3u".to_string();
+        let unlinked = apply_block_instance(&mut state, 1, BlockInstance::Input(Rc::new(changed_input)));
+
+        assert_eq!(unlinked.len(), 1);
+        assert_eq!(unlinked[0].target_name, "music");
+        assert_eq!(state.connections, vec![Connection { from: 1, to: 2 }]);
+        let BlockInstance::Input(input) = &state.blocks[0].instance else {
+            panic!("input block keeps an input instance");
+        };
+        assert_eq!(input.url, "https://example.invalid/list.m3u");
+    }
+
+    #[test]
+    fn a_target_form_change_does_not_unlink_loaded_violations() {
+        let mut state = EditorState::default();
+        state.blocks.push(media_input_block(1, InputType::MusicLibrary));
+        state.blocks.push(media_target_block(2, "music"));
+        state.blocks.push(create_block(3, BlockType::OutputM3u, create_instance(&BlockSpec::of(BlockType::OutputM3u))));
+        state.connections = vec![Connection { from: 1, to: 2 }, Connection { from: 2, to: 3 }];
+        state.next_id = 4;
+
+        let renamed = ConfigTargetDto { name: "renamed".to_string(), ..ConfigTargetDto::default() };
+        let unlinked = apply_block_instance(&mut state, 2, BlockInstance::Target(Rc::new(renamed)));
+
+        assert_eq!(unlinked, Vec::<AutoUnlinkedOutput>::new());
+        assert_eq!(state.connections.len(), 2, "only input changes re-evaluate a target");
+    }
+
+    #[test]
+    fn duplicate_selection_replaces_stale_auto_unlink_assumption() {
+        // Auto-unlink still runs when inputs change, while Ctrl+D keeps cloned connections.
+        let mut state = EditorState::default();
+        state.blocks.push(media_input_block(1, InputType::MusicLibrary));
+        state.blocks.push(media_target_block(2, "music"));
+        state.blocks.push(create_block(
+            3,
+            BlockType::OutputSubsonic,
+            create_instance(&BlockSpec::of(BlockType::OutputSubsonic)),
+        ));
+        state.blocks.push(create_block(
+            4,
+            BlockType::OutputSubsonic,
+            create_instance(&BlockSpec::of(BlockType::OutputSubsonic)),
+        ));
+        state.connections =
+            vec![Connection { from: 1, to: 2 }, Connection { from: 2, to: 3 }, Connection { from: 2, to: 4 }];
+        state.next_id = 5;
+
+        let unlinked = auto_unlink_targets(&mut state, &[2]);
+
+        assert_eq!(unlinked.len(), 1);
+        assert_eq!(unlinked[0].target_name, "music");
+        assert_eq!(unlinked[0].violation, OutputMediaViolation::MultipleSubsonicOutputs);
+        assert!(state.connections.contains(&Connection { from: 2, to: 3 }), "the first subsonic stays");
+    }
+
+    #[test]
+    fn auto_unlink_toast_lists_every_disconnected_output_once() {
+        let unlinked = vec![
+            AutoUnlinkedOutput {
+                target_name: "main".to_string(),
+                output_id: 5,
+                violation: OutputMediaViolation::SubsonicWithoutMusicInput,
+            },
+            AutoUnlinkedOutput {
+                target_name: "video".to_string(),
+                output_id: 9,
+                violation: OutputMediaViolation::IptvOutputOnMusicOnly(shared::model::TargetType::Xtream),
+            },
+        ];
+        let translate = |key: &str| match key {
+            TOAST_SUBSONIC_AUTO_UNLINKED => {
+                "Subsonic output disconnected from target {target}: no music input".to_string()
+            }
+            TOAST_IPTV_AUTO_UNLINKED => "{output} output disconnected from target {target}: no IPTV input".to_string(),
+            TOAST_MULTIPLE_SUBSONIC_AUTO_UNLINKED => {
+                "Subsonic output disconnected from target {target}: only one subsonic output per target".to_string()
+            }
+            "SOURCE_EDITOR.BRICK_OutputXtream" => "Xtream".to_string(),
+            other => panic!("unexpected key {other}"),
+        };
+
+        assert_eq!(
+            auto_unlink_toast_text(&unlinked, translate).expect("two disconnections form one toast"),
+            "Subsonic output disconnected from target main: no music input; \
+             Xtream output disconnected from target video: no IPTV input",
+        );
+        assert_eq!(auto_unlink_toast_text(&[], std::string::ToString::to_string), None);
+    }
+
+    #[test]
+    fn duplicate_selection_keeps_cloned_target_outputs_without_inputs() {
+        let mut state = EditorState::default();
+        state.blocks.push(media_input_block(1, InputType::Xtream));
+        state.blocks.push(media_target_block(2, "main"));
+        state.blocks.push(create_block(3, BlockType::OutputM3u, create_instance(&BlockSpec::of(BlockType::OutputM3u))));
+        state.connections = vec![Connection { from: 1, to: 2 }, Connection { from: 2, to: 3 }];
+        state.next_id = 4;
+        state.selection.selected_blocks = HashSet::from([2, 3]);
+
+        let (duplicated, unlinked) = duplicate_selection_in_graph(&mut state);
+        assert!(duplicated);
+        assert_eq!(unlinked, Vec::<AutoUnlinkedOutput>::new());
+        assert_eq!(state.connections.len(), 3);
+        assert!(state.connections.contains(&Connection { from: 4, to: 5 }));
     }
 }

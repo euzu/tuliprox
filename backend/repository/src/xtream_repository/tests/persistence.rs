@@ -2,7 +2,7 @@ use super::{
     app_config_in, fixed_refresh_paths, preserve_details_with_injected_operation_failure, target_writer_config,
     target_writer_group, write_detail_preservation_fixture, xtream_write_playlist,
     xtream_write_playlist_with_injected_empty_replacement_failure, DetailPreservationOperation,
-    TargetEmptyReplacementFailure,
+    TargetEmptyReplacementFailure, TargetEmptyReplacementMode,
 };
 use crate::get_file_path_for_db_index;
 use shared::model::{ClusterFlags, XtreamCluster};
@@ -72,6 +72,41 @@ fn cancelled_target_staging_removes_files_after_the_blocking_writer_finishes() {
 }
 
 #[tokio::test]
+async fn lineup_reports_committed_when_sorted_index_publish_fails_after_rename(
+) -> Result<(), Box<dyn std::error::Error>> {
+    use super::super::target_publish::xtream_write_playlist_with_mode;
+    let directory = tempfile::tempdir()?;
+    let app_config = app_config_in(directory.path());
+    let target = target_writer_config();
+    let mut baseline = vec![target_writer_group(XtreamCluster::Live, 1, 101)];
+    xtream_write_playlist(&app_config, &target, &mut baseline, ClusterFlags::empty()).await?;
+    let storage_path = {
+        let config = app_config.config.load();
+        super::super::xtream_get_storage_path(&config, &target.name).expect("target Xtream storage")
+    };
+    let database = super::super::xtream_get_file_path(&storage_path, XtreamCluster::Live);
+    let index = get_file_path_for_db_index(&database);
+    // Block the sorted-index publish: the database rename lands
+    // first, then publishing the index over a directory fails.
+    fs::remove_file(&index)?;
+    fs::create_dir(&index)?;
+
+    let mut candidate = vec![target_writer_group(XtreamCluster::Live, 1, 102)];
+    let (written, result) = xtream_write_playlist_with_mode(
+        &app_config,
+        &target,
+        &mut candidate,
+        ClusterFlags::empty(),
+        TargetEmptyReplacementMode::Persist,
+        None,
+    )
+    .await;
+    assert!(written, "the lineup database was committed before the index publish failed");
+    assert!(result.is_err(), "the index failure is still reported: {result:?}");
+    Ok(())
+}
+
+#[tokio::test]
 async fn target_force_empty_failures_restore_database_index_and_categories() -> Result<(), Box<dyn std::error::Error>> {
     for failure in [
         TargetEmptyReplacementFailure::CategoryPersistence,
@@ -107,6 +142,7 @@ async fn target_force_empty_failures_restore_database_index_and_categories() -> 
             failure,
         )
         .await
+        .1
         .expect_err("injected empty replacement must fail");
 
         assert!(error.to_string().contains("target cluster failed"));

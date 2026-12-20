@@ -1,9 +1,22 @@
-use shared::model::{MusicHomeDto, MusicPlaylistSourceDto, MusicQueueSourceDto, MusicTrackDto, SortOrder};
+use shared::model::{
+    MusicBulkMetadataRequestDto, MusicBulkMetadataSetDto, MusicHomeDto, MusicPlaylistSourceDto, MusicQueueSourceDto,
+    MusicTrackDto, MusicTrackMetadataDto, SortOrder,
+};
 use std::{
     cell::{Cell, RefCell},
     collections::HashMap,
     rc::Rc,
 };
+use yew::prelude::*;
+
+/// Read-only mode of the music components. The admin music view
+/// provides it so stars, ratings, playlists and queue writes stay
+/// hidden; playback still runs. Absent means writable.
+#[derive(Clone, PartialEq)]
+pub struct MusicReadOnlyContext(pub bool);
+
+#[hook]
+pub fn use_music_read_only() -> bool { use_context::<MusicReadOnlyContext>().is_some_and(|ctx| ctx.0) }
 
 /// Page size of the infinite-scroll library lists.
 pub const LIBRARY_PAGE_LIMIT: usize = 100;
@@ -24,11 +37,20 @@ pub enum MusicSection {
     Songs,
     Genres,
     Playlists,
+    Radio,
 }
 
 impl MusicSection {
-    pub const ALL: [Self; 7] =
-        [Self::Home, Self::Search, Self::Albums, Self::Artists, Self::Songs, Self::Genres, Self::Playlists];
+    pub const ALL: [Self; 8] = [
+        Self::Home,
+        Self::Search,
+        Self::Albums,
+        Self::Artists,
+        Self::Songs,
+        Self::Genres,
+        Self::Playlists,
+        Self::Radio,
+    ];
 
     pub const fn id(self) -> &'static str {
         match self {
@@ -39,6 +61,7 @@ impl MusicSection {
             Self::Songs => "songs",
             Self::Genres => "genres",
             Self::Playlists => "playlists",
+            Self::Radio => "radio",
         }
     }
 
@@ -51,6 +74,7 @@ impl MusicSection {
             Self::Songs => "LABEL.MUSIC_BROWSE_SONGS",
             Self::Genres => "LABEL.MUSIC_GENRES",
             Self::Playlists => "LABEL.PLAYLISTS",
+            Self::Radio => "LABEL.MUSIC_RADIO",
         }
     }
 }
@@ -1141,9 +1165,171 @@ pub fn home_has_music(home: &MusicHomeDto) -> bool {
         || !home.genres.is_empty()
 }
 
+/// Deterministic hue of a generated cover for one entity id:
+/// an FNV-1a hash of the id bytes folded into the color wheel.
+/// The same id always yields the same hue in both themes.
+#[must_use]
+pub fn generated_cover_hue(id: &str) -> u16 {
+    let mut hash: u32 = 0x811C_9DC5;
+    for byte in id.as_bytes() {
+        hash ^= u32::from(*byte);
+        hash = hash.wrapping_mul(0x0100_0193);
+    }
+    (hash % 360) as u16
+}
+
+/// Initials of a generated cover: the first letter of each of
+/// the first two words of the name, uppercased. A name without
+/// words shows a question mark.
+#[must_use]
+pub fn generated_cover_initials(name: &str) -> String {
+    let mut initials = String::new();
+    for word in name.split_whitespace().take(2) {
+        if let Some(first) = word.chars().next() {
+            initials.extend(first.to_uppercase());
+        }
+    }
+    if initials.is_empty() {
+        "?".to_string()
+    } else {
+        initials
+    }
+}
+
+/// One generated cover: a theme-safe background hue plus the
+/// initials shown over it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GeneratedCover {
+    pub hue: u16,
+    pub initials: String,
+}
+
+/// The generated cover for one album, artist or track without
+/// artwork. The hue derives from the entity id, the initials
+/// from its display name.
+#[must_use]
+pub fn generated_cover(id: &str, name: &str) -> GeneratedCover {
+    GeneratedCover { hue: generated_cover_hue(id), initials: generated_cover_initials(name) }
+}
+
 /// Whether the user has a play history behind the home shelves.
 pub fn home_has_history(home: &MusicHomeDto) -> bool {
     !home.quick_picks.is_empty() || !home.listen_again.is_empty() || !home.forgotten_favourites.is_empty()
+}
+
+/// The shared value of one bulk-edit field, or its mixed state
+/// when the selected tracks disagree. Mixed fields stay untouched
+/// until the user edits them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BulkFieldState<T> {
+    Common(Option<T>),
+    Mixed,
+}
+
+impl<T> BulkFieldState<T> {
+    /// The common value, or `None` for the mixed state.
+    #[must_use]
+    pub fn common(&self) -> Option<&T> {
+        match self {
+            Self::Common(value) => value.as_ref(),
+            Self::Mixed => None,
+        }
+    }
+
+    #[must_use]
+    pub fn is_mixed(&self) -> bool { matches!(self, Self::Mixed) }
+}
+
+fn bulk_state<T: Clone + PartialEq>(values: &[Option<T>]) -> BulkFieldState<T> {
+    match values.split_first() {
+        None => BulkFieldState::Common(None),
+        Some((first, rest)) if rest.iter().all(|value| value == first) => BulkFieldState::Common(first.clone()),
+        Some(_) => BulkFieldState::Mixed,
+    }
+}
+
+/// Common or mixed state of the artist field over effective
+/// metadata DTOs.
+#[must_use]
+pub fn bulk_artist_state(items: &[MusicTrackMetadataDto]) -> BulkFieldState<String> {
+    bulk_state(&items.iter().map(|item| item.artist.clone()).collect::<Vec<_>>())
+}
+
+/// Common or mixed state of the album artist field.
+#[must_use]
+pub fn bulk_album_artist_state(items: &[MusicTrackMetadataDto]) -> BulkFieldState<String> {
+    bulk_state(&items.iter().map(|item| item.album_artist.clone()).collect::<Vec<_>>())
+}
+
+/// Common or mixed state of the album field.
+#[must_use]
+pub fn bulk_album_state(items: &[MusicTrackMetadataDto]) -> BulkFieldState<String> {
+    bulk_state(&items.iter().map(|item| item.album.clone()).collect::<Vec<_>>())
+}
+
+/// Common or mixed state of the genre list field.
+#[must_use]
+pub fn bulk_genres_state(items: &[MusicTrackMetadataDto]) -> BulkFieldState<Vec<String>> {
+    bulk_state(&items.iter().map(|item| Some(item.genres.clone())).collect::<Vec<_>>())
+}
+
+/// Common or mixed state of the year field.
+#[must_use]
+pub fn bulk_year_state(items: &[MusicTrackMetadataDto]) -> BulkFieldState<u32> {
+    bulk_state(&items.iter().map(|item| item.year).collect::<Vec<_>>())
+}
+
+/// Edited bulk values. A present field sets that value on every
+/// selected track; an absent field stays untouched. A field the
+/// user edited down to empty lands in `clear_fields` instead, so
+/// the stored override is removed rather than kept. An edited
+/// empty genre list clears the genre override the same way.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BulkMetadataEdits {
+    pub artist: Option<String>,
+    pub album_artist: Option<String>,
+    pub album: Option<String>,
+    pub genres: Option<Vec<String>>,
+    pub year: Option<u32>,
+    pub clear_fields: Vec<String>,
+    pub renumber_by_filename: bool,
+}
+
+/// Builds the bulk request from the selection and the edited
+/// fields. Untouched (absent) fields never enter the request, so
+/// mixed values survive the save.
+#[must_use]
+pub fn build_bulk_request(ids: &[String], edits: &BulkMetadataEdits) -> MusicBulkMetadataRequestDto {
+    let mut clear: Vec<String> = Vec::new();
+    for field in &edits.clear_fields {
+        if !clear.contains(field) {
+            clear.push(field.clone());
+        }
+    }
+    let genres = match &edits.genres {
+        Some(values) if values.is_empty() => {
+            if !clear.iter().any(|field| field == "genre") {
+                clear.push("genre".to_string());
+            }
+            None
+        }
+        other => other.clone(),
+    };
+    MusicBulkMetadataRequestDto {
+        ids: ids.to_vec(),
+        set: MusicBulkMetadataSetDto {
+            title: None,
+            artist: edits.artist.clone(),
+            album_artist: edits.album_artist.clone(),
+            album: edits.album.clone(),
+            genres,
+            year: edits.year,
+            track: None,
+            disc: None,
+        },
+        clear,
+        renumber_by_filename: edits.renumber_by_filename,
+    }
 }
 
 #[cfg(test)]

@@ -1313,6 +1313,7 @@ async fn run_m3u_timeshift_consumer_mirror_test_with_hls_cache(
         &UserApiRequest::default(),
         ApiStreamRequest::from(ApiStreamContext::Timeshift, "alice", "secret", "100.ts", &action_path),
         Some((user, target)),
+        false,
     )
     .await
     .into_response();
@@ -1413,6 +1414,7 @@ async fn expired_user_is_rejected_before_m3u_timeshift_is_resolved() -> Result<(
         &UserApiRequest::default(),
         ApiStreamRequest::from(ApiStreamContext::Timeshift, "expired", "", "100.ts", "invalid"),
         Some((user, target)),
+        false,
     )
     .await
     .into_response();
@@ -1501,6 +1503,7 @@ async fn m3u_timeshift_expired_user_on_hls_archive_receives_hls_error_response()
         &UserApiRequest::default(),
         ApiStreamRequest::from(ApiStreamContext::Timeshift, "expired", "", "100.ts", "60/2024-01-01:00-00"),
         Some((Arc::clone(&user), Arc::clone(&target))),
+        false,
     )
     .await
     .into_response();
@@ -1519,6 +1522,7 @@ async fn m3u_timeshift_expired_user_on_hls_archive_receives_hls_error_response()
         &UserApiRequest::default(),
         ApiStreamRequest::from(ApiStreamContext::Timeshift, "expired", "", "100.ts", "60/2024-01-01:00-00"),
         Some((user, target)),
+        false,
     )
     .await
     .into_response();
@@ -1552,6 +1556,7 @@ async fn m3u_timeshift_denied_entry_on_hls_archive_receives_hls_error_response()
         &UserApiRequest::default(),
         ApiStreamRequest::from(ApiStreamContext::Timeshift, "denied", "", "100.ts", "60/2024-01-01:00-00"),
         Some((Arc::clone(&user), Arc::clone(&target))),
+        false,
     )
     .await
     .into_response();
@@ -1570,6 +1575,7 @@ async fn m3u_timeshift_denied_entry_on_hls_archive_receives_hls_error_response()
         &UserApiRequest::default(),
         ApiStreamRequest::from(ApiStreamContext::Timeshift, "denied", "", "100.ts", "60/2024-01-01:00-00"),
         Some((user, target)),
+        false,
     )
     .await
     .into_response();
@@ -1603,6 +1609,7 @@ async fn m3u_timeshift_expired_user_on_ts_archive_receives_non_hls_error_respons
         &UserApiRequest::default(),
         ApiStreamRequest::from(ApiStreamContext::Timeshift, "expired", "", "100.m3u8", "60/2024-01-01:00-00"),
         Some((user, target)),
+        false,
     )
     .await
     .into_response();
@@ -1634,11 +1641,199 @@ async fn xtream_token_stream_rejects_m3u_timeshift_with_bad_request() {
         &app_state,
         target.id,
         ApiStreamRequest::from_access_token(ApiStreamContext::Timeshift, &token, "100.ts", ""),
+        false,
     )
     .await
     .into_response();
 
     assert_eq!(response.status(), axum::http::StatusCode::BAD_REQUEST);
+}
+
+fn tv_channel_xtream_config() -> crate::model::TvChannel {
+    crate::model::TvChannel {
+        name: Arc::from("Prime"),
+        schedule: vec![crate::model::TvScheduleItem {
+            filter: None,
+            order: shared::model::TvOrder::Chronological,
+            mode: crate::model::TvMode::Flood,
+            start: crate::model::TvStart::Dynamic,
+            ..Default::default()
+        }],
+        ..crate::model::TvChannel::default()
+    }
+}
+
+fn tv_channel_xtream_input() -> ConfigInput {
+    ConfigInput {
+        name: Arc::from("test-tv"),
+        input_type: InputType::TvChannel,
+        enabled: true,
+        channels: Some(crate::model::TvInputConfig { channels: vec![tv_channel_xtream_config()] }),
+        ..ConfigInput::default()
+    }
+}
+
+fn tv_channel_xtream_item() -> XtreamPlaylistItem {
+    XtreamPlaylistItem {
+        virtual_id: VirtualId::new(100),
+        provider_id: 0,
+        name: "Prime".intern(),
+        logo: "".intern(),
+        logo_small: "".intern(),
+        group: "test-tv".intern(),
+        title: "".intern(),
+        parent_code: "".intern(),
+        rec: "".intern(),
+        url: "tvchannel://test-tv::Prime".intern(),
+        epg_channel_id: None,
+        xtream_cluster: XtreamCluster::Live,
+        additional_properties: None,
+        item_type: PlaylistItemType::Live,
+        category_id: 1,
+        input_name: "test-tv".intern(),
+        channel_no: 1,
+        source_ordinal: 0,
+        input_stream_id: "".intern(),
+        upstream_user_agent: None,
+        input_url: "tvchannel://test-tv::Prime".intern(),
+    }
+}
+
+async fn tv_channel_xtream_test_state(
+    dir: &tempfile::TempDir,
+) -> (Arc<AppState>, Arc<ConfigTarget>, Arc<ConfigInput>, Arc<crate::api::model::FakeTvInstances>) {
+    let config = Config {
+        storage_dir: dir.path().to_string_lossy().into_owned(),
+        backup_dir: Some(dir.path().join("backup").to_string_lossy().into_owned()),
+        user_access_control: true,
+        ..Config::default()
+    };
+    let app_state = create_test_app_state(config);
+    let target = Arc::new(short_epg_target());
+    let input = Arc::new(tv_channel_xtream_input());
+    cache_xtream_test_item(&app_state, &target, tv_channel_xtream_item(), Some((*input).clone())).await;
+    let instances = crate::api::model::FakeTvInstances::new(dir.path().join("fake-origin"), 2);
+    app_state
+        .tv
+        .register_fake_channel_for_test("test-tv::Prime", "test-tv", tv_channel_xtream_config(), &instances)
+        .await;
+    (app_state, target, input, instances)
+}
+
+#[tokio::test]
+async fn xtream_timeshift_for_tv_channel_returns_unavailable_without_starting_encoder() -> Result<(), String> {
+    let dir = tempdir().map_err(|err| err.to_string())?;
+    let (app_state, target, _input, instances) = tv_channel_xtream_test_state(&dir).await;
+
+    let mut user = ProxyUserCredentials::default();
+    user.username = "alice".to_string();
+    user.password = "secret".to_string();
+    user.max_connections = 5;
+    user.output_clusters = ClusterFlags::all();
+    let user = Arc::new(user);
+    let addr = "127.0.0.1:0".parse().map_err(|err: std::net::AddrParseError| err.to_string())?;
+    let fingerprint = Fingerprint::new("fp".to_string(), "127.0.0.1".to_string(), addr);
+
+    let response = xtream_player_api_stream(
+        &fingerprint,
+        &HeaderMap::new(),
+        &app_state,
+        &UserApiRequest::default(),
+        ApiStreamRequest::from(ApiStreamContext::Timeshift, "alice", "secret", "100.ts", "60/2026-12-18:10-00"),
+        Some((user, target)),
+        false,
+    )
+    .await
+    .into_response();
+
+    assert_eq!(response.status(), axum::http::StatusCode::NOT_FOUND, "TV timeshift is unavailable, not live");
+    assert_eq!(instances.count(), 0, "TV timeshift must not start the channel runtime");
+    Ok(())
+}
+
+#[tokio::test]
+async fn xtream_token_timeshift_for_tv_channel_is_rejected_without_starting_encoder() {
+    use crate::auth::create_access_token;
+
+    let dir = tempdir().expect("temp dir");
+    let (app_state, target, _input, instances) = tv_channel_xtream_test_state(&dir).await;
+
+    let token = create_access_token(&app_state.app_config.access_token_secret, 60, crate::auth::scope::INTERNAL_PLAYER);
+    let response = xtream_player_api_stream_with_token(
+        &Fingerprint::new("fp".to_string(), "127.0.0.1".to_string(), "127.0.0.1:0".parse().unwrap()),
+        &HeaderMap::new(),
+        &app_state,
+        target.id,
+        ApiStreamRequest::from_access_token(ApiStreamContext::Timeshift, &token, "100.ts", ""),
+        false,
+    )
+    .await
+    .into_response();
+
+    assert_eq!(response.status(), axum::http::StatusCode::BAD_REQUEST);
+    assert_eq!(instances.count(), 0, "TV timeshift must not start the channel runtime");
+}
+
+#[tokio::test]
+async fn xtream_token_tv_sessions_are_keyed_by_the_proxy_username() {
+    use super::{xtream_player_api_stream_with_resolved_target, InternalPlaybackSource};
+
+    let dir = tempdir().expect("temp dir");
+    let (app_state, target, input, _instances) = tv_channel_xtream_test_state(&dir).await;
+    let fingerprint = Fingerprint::new("fp".to_string(), "127.0.0.1".to_string(), "127.0.0.1:12345".parse().unwrap());
+
+    let webui_response = xtream_player_api_stream_with_resolved_target(
+        &fingerprint,
+        &HeaderMap::new(),
+        &app_state,
+        Arc::clone(&target),
+        InternalPlaybackSource::WebUi,
+        ApiStreamRequest::from(ApiStreamContext::Live, "", "", "100.ts", ""),
+        None,
+        false,
+        None,
+        false,
+    )
+    .await
+    .into_response();
+    assert_eq!(webui_response.status(), axum::http::StatusCode::OK);
+
+    let recording_response = xtream_player_api_stream_with_resolved_target(
+        &fingerprint,
+        &HeaderMap::new(),
+        &app_state,
+        Arc::clone(&target),
+        InternalPlaybackSource::Recording(Arc::clone(&input)),
+        ApiStreamRequest::from(ApiStreamContext::Live, "", "", "100.ts", ""),
+        None,
+        false,
+        None,
+        false,
+    )
+    .await
+    .into_response();
+    assert_eq!(recording_response.status(), axum::http::StatusCode::OK);
+
+    let webui_token = crate::api::api_utils::create_session_fingerprint(&fingerprint, "api_user", 100, false);
+    let recording_token = crate::api::api_utils::create_session_fingerprint(
+        &fingerprint,
+        crate::model::RECORDING_PROXY_USERNAME,
+        100,
+        false,
+    );
+    assert_ne!(webui_token, recording_token, "WebUI and recording sessions must not share one token");
+    assert!(
+        app_state.active_users.get_user_session("api_user", &webui_token).await.is_some(),
+        "the WebUI session is stored under the api_user token"
+    );
+    assert!(
+        app_state
+            .active_users
+            .get_user_session(crate::model::RECORDING_PROXY_USERNAME, &recording_token)
+            .await
+            .is_some(),
+        "the recording session is stored under the recording token"
+    );
 }
 
 #[tokio::test]
@@ -1675,6 +1870,7 @@ async fn xtream_timeshift_for_switched_off_channel_returns_not_found() -> Result
         &UserApiRequest::default(),
         ApiStreamRequest::from(ApiStreamContext::Timeshift, "viewer", "", "100.ts", "60/2024-01-01:00-00"),
         Some((user, target)),
+        false,
     )
     .await
     .into_response();
@@ -1810,6 +2006,7 @@ async fn maintenance_answers_before_admission_for_an_exhausted_user() {
         &UserApiRequest::default(),
         ApiStreamRequest::from(ApiStreamContext::LiveAlt, "busy", "busy", "100.ts", ""),
         Some((Arc::new(user), target)),
+        false,
     )
     .await
     .into_response();
@@ -1861,6 +2058,7 @@ async fn xtream_token_stream_routes_group_virtual_id_to_group_playback() {
         &env.app_state,
         env.target.id,
         ApiStreamRequest::from_access_token(ApiStreamContext::Live, &token, &stream_id, ""),
+        false,
     )
     .await
     .into_response();
@@ -2771,6 +2969,7 @@ mod recording_vod {
                 env.app_state.app_config.get_target_for_user("alice", "pass").expect("alice").0,
                 Arc::clone(&env.target),
             )),
+            false,
         )
         .await
         .into_response();
@@ -2804,6 +3003,7 @@ mod recording_vod {
                 env.app_state.app_config.get_target_for_user(username, "pass").expect("user").0,
                 Arc::clone(&env.target),
             )),
+            false,
         )
         .await
         .into_response()
@@ -2926,6 +3126,7 @@ mod recording_vod {
             &api_request(""),
             ApiStreamRequest::from(ApiStreamContext::Movie, "alice", "pass", &format!("{}.ts", env.vod_id), ""),
             Some((Arc::clone(&alice), Arc::clone(&env.target))),
+            false,
         )
         .await
         .into_response();

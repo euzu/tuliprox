@@ -20,6 +20,139 @@
   primary image as `cover` and `cover_big`, left unset when the season has none. Episode artwork is unchanged.
   All image URLs stay on the Tuliprox resource proxy, so no media server credentials reach clients.
 
+- **Shared live streams start 10 s behind live by default.** `reverse_proxy.stream.shared_burst_secs` now
+  defaults to `10` instead of `3`. With 3 s, streams whose data arrives in bursts with gaps of several seconds
+  (for example through a VPN) ran the player buffer empty and kept buffering. Set the value explicitly to keep
+  the previous delay.
+
+- **Explorer, library scan, and hidden-item fixes.** A bulk-tool save that finishes after a
+  source reload no longer leaves every Apply button disabled; the rewrite dialog waits for its
+  per-item provenance before applying; toggling off the last selected item clears the shift
+  anchor; discarding orphan overrides no longer toasts success when a file was skipped; a
+  playlist whose source and managed items are all hidden publishes as intentionally empty
+  (duplicate lines sharing one id count per line); the video classification fingerprint
+  advances after a video-only scan of an auto directory; and an explicit album-artists list
+  wins over the scalar album-artist tag for the primary album credit.
+
+- **Internet radio stations play the music library as live streams.** A new `music_radio` input defines
+  stations in `source.yml`, each with a name, optional logo and filter over the scanned music catalog,
+  walk order (`sequential`, `shuffle`, or `random`), format (`mp3` or `aac`), bitrate (default 192
+  kbit/s), and idle behavior (`on_demand`, `pause_on_idle`, or `keep_running`). Every station appears
+  as a live channel in M3U, Xtream Codes, and HDHomeRun outputs and plays continuously: listeners who
+  join late hear the current track, with ICY metadata for clients that send `Icy-MetaData: 1`. The
+  Subsonic `getInternetRadioStations` endpoint and `GET /api/v1/me/music/radio` list the stations of the
+  caller's target (both lists need a `subsonic` output on the target), and station encoders share the
+  library `max_radio_transcodes` limit (default 4) plus the usual per-user connection limits. `HEAD`
+  probes answer with headers only and never start a station or take a slot. Format and bitrate changes
+  apply at the next track boundary; a format change ends existing listener responses there because
+  their content type changes. The music Web UI shows a Radio shelf on Home and a Radio page; playing a
+  station uses a live player mode with a Live badge and a now-playing title that refreshes every
+  15 seconds. See [Radio Stations](docs/src/configuration/radio.md).
+
+- **Music targets take an explicit `subsonic` output.** A new `subsonic` target output marks the target
+  for the music APIs: Subsonic `/rest`, the Web UI music API, `capabilities.music`, and both radio
+  lists serve a target's music only when the target carries the output next to a `music_library` or
+  `music_radio` input. The catalog is built with the output even without a `subsonic:` block in
+  `config.yml`; the `subsonic.enabled` switch (still `false` by default) gates `/rest` for client apps
+  only, while the Web UI music tab, `/api/v1/me/music/*`, media routes, and radio keep working without
+  it. The config rejects a `subsonic` output without a music input, a second `subsonic` output on one
+  target, and IPTV outputs on targets that read only `music_library` inputs (plugin outputs stay
+  unrestricted; a `music_radio`-only target may carry IPTV outputs next to `subsonic`, because stations
+  are live channels there too), so a music-only target needs no dummy playlist output. Existing music
+  targets need a `subsonic` output added before their music shows again. The admin playlist explorer
+  shows a music target's catalog (read-only music view for music-only targets, Playlist and Music tabs
+  for mixed targets) over the admin music API under `/api/v1/admin/music/{target}/*`, and the source
+  editor offers output blocks by media kind and warns on mismatched outputs.
+
+- **Admins can edit music track metadata.** In the playlist explorer's music view, web users with the
+  `library.write` permission correct track fields (title, artist, album artist, album, genres, year,
+  track and disc) and upload a custom cover per track or for a whole selection, including renumbering
+  by file name. A bulk cover upload stores one shared file for every track; oversized uploads answer
+  `413 cover_too_large`, and an id field past 5000 ids answers `400 too_many_ids`. Edits are stored as
+  overrides inside Tuliprox - the files stay untouched, a rescan keeps them, and they win over tags and
+  derived names everywhere, target filters and station filters included. Reading the edit state needs
+  `library.read`; proxy users and Subsonic credentials cannot write. Overrides of removed files are
+  pruned after 30 days.
+
+- **Music names from files, patterns, and generated covers.** Music tracks without tags derive artist,
+  album, and title from folder and file names, including single-folder layouts: a stem starting with
+  the folder name makes the folder the artist, `_-_` / ` - ` / en-dash separators split artist and
+  title, underscores read as spaces, and CamelCase folder names split into words for display. A scan
+  directory can set `name_pattern` (tokens `{artist}`, `{album}`, `{albumartist}`, `{year}`, `{track}`,
+  `{disc}`, `{title}`, `{ignore}`) to replace the heuristics for its files; invalid patterns fail
+  config load with an exact error. Tags always win over every derived value. Albums, artists, and
+  tracks without artwork show a generated cover in the Web UI instead of an empty tile.
+
+- **Optional Deezer artwork lookup and folder resolution.** With `metadata_update.deezer.enabled: true`,
+  a background job fills missing album and artist images from the public Deezer API after library
+  scans: strict artist and title matching only, rate-limited (default 5 per second, clamped to 1 to
+  10), images cached below the metadata cache path (at most 2 MiB each), misses retried after
+  `cache_days` (default 30). The same job decides once per folder whether a single folder whose files
+  carry no artist hint is the artist or the album: sampled tracks vote with the same strict matching,
+  a majority folder-as-artist match sets that artist (each track's album comes from its own hit),
+  otherwise an album search can supply the album artist, and below both thresholds nothing changes.
+  Image downloads are fetched only over https from `dzcdn.net` or a subdomain of it; every other URL
+  is refused before any request is sent. Embedded and folder art always wins, decisions are cached per
+  folder and recomputed when the folder's files change or a miss expires, and scan directories with a
+  `name_pattern` are never resolved. Downloaded covers serve the Web UI and Subsonic `getCoverArt` and
+  artist info. Only artist, title, and album strings are sent. The dashboard credits dialog notes the
+  Deezer artwork lookup while it is enabled.
+
+- **Playlist Explorer bulk tools: numbering, rewriting, EPG matching, and hiding.** The bulk edit panel
+  gains sequential channel numbering in the current sort order (start, step, skip used numbers, with a
+  preview), regex/prefix/suffix name and title rewrites with before/after preview (re-verified on the
+  server), EPG auto-match proposals from the target smart matcher, and hide/show for a selection via a
+  new `hidden` override field that leaves every output (M3U, Xtream, HDHomeRun, STRM) while staying
+  listed in the Explorer with a badge and a filter toggle. Target Explorer requests (`?explorer=true`)
+  merge target-hidden items with their override identities, so hidden items stay visible and unhideable
+  from the target view. Selection gains shift-click ranges, select-all-in-group, and one-level undo of
+  the last bulk operation. All changes are ordinary per-item overrides (`playlist.write`). Hidden-item
+  resolves are cached per target and cluster and invalidated by override or input changes.
+
+- **Unified hardware-capable Docker image (`linuxserver/ffmpeg:version-9.0-cli`).** The separate
+  `scratch` and `alpine` runtime images are replaced by one unified image
+  (`ghcr.io/euzu/tuliprox:latest`, based on `linuxserver/ffmpeg:version-9.0-cli`) so hardware
+  transcoding (`vaapi`, `qsv`, `nvenc`) works alongside `libx264`; the legacy
+  `ghcr.io/euzu/tuliprox-alpine` tag stays published as an alias of the same image. The image builds
+  for `amd64` and `arm64` (`armv7` uses the release binaries, macOS builds from source) and starts the
+  app under `tini`, which reaps orphaned `ffmpeg` processes. GPU passthrough and CPU sizing are
+  documented in [Installation](docs/src/installation.md).
+
+- **Signed number fields in the Web UI.** Signed priority fields in the editors accept a leading minus
+  while typing, so negative values can be entered directly.
+
+- **Connection grace counts the granted slot.** A grace admission now counts the connection kind its
+  capacity decision grants (normal when a normal slot is free, otherwise the soft slot) and decides
+  under the user's currently stored limits, so held viewers cannot activate past the normal-plus-soft
+  total and a stale grace timer cannot rewrite a live user's limits.
+
+- **Web UI music tab and player.** API users with `capabilities.music` get a Music tab next to the
+  Playlist tab in the playlist explorer. The music tab browses home, albums, artists, songs, and
+  playlists over the JSON API under `/api/v1/me/music/*` (paged lists) and plays through the Web
+  player: reorderable play queue persisted per user, now-playing view with synced lyrics, seek,
+  shuffle, and a previously played history on Home. A public Spotify playlist or album imports into
+  the user's playlists (`POST /api/v1/me/music/import/spotify`), creating or updating the destination
+  playlist. Web playback appears in Subsonic `getNowPlaying` for other users of the same catalog,
+  under the Web player's own client name (`tuliprox-web`).
+
+- **Music user state and scrobbling.** Stars, ratings, play counts, playlists, play queues,
+  bookmarks, and play history live in one B+Tree database per account (`subsonic/users/` under the
+  storage directory), keyed by a stable generated `music_id` that survives renames and updates;
+  flushes are durable, so state survives restarts. One Subsonic `scrobble` call carries at most 500
+  track ids. Web scrobbles count only with live playback evidence, answer `{ "recorded": true }` for
+  a stored play (resubmitting the same playback id does not count or forward twice), and keep a
+  bounded history of the 1500 plays with the newest playback times. ListenBrainz and Last.fm
+  forwarding stays optional per user.
+
+- **Library scans, directories, and classification.** Scan directories carry names; `library` and
+  `music_library` inputs select directories with `directories: [...]` (empty means every enabled
+  directory, unknown names fail validation). Scans respect the per-directory `recursive` flag,
+  classify by `content_type` (`auto`, `movie`, `series`, `recording`, `music`), reclassify a
+  directory once after its `content_type` changes, and retire rows of a kind the directory excludes.
+  A failed directory listing keeps the catalog entries below it; only files a successful listing
+  shows as absent are removed. Video and audio files are cataloged through the separate
+  `supported_vod_extensions` and `supported_audio_extensions` lists, which must not overlap.
+
 - **Music Web player now-playing sharing, browser Forward, and playlist edit fixes.** The Web player now reports
   under its own fixed client name (`tuliprox-web`), separate from REST clients by report origin, even a REST
   client that uses the same name, so neither replaces the other's now-playing row. The music documentation now states that Web playback appears in
@@ -41,11 +174,13 @@
   treating its own scroll as a manual one, playlist rename, visibility and remove edits wait for their own
   operation and reload when a newer page landed meanwhile, playlist stars share the page star state, the queue
   list stops jumping when older pages load, and long lists append new pages without recloning the loaded rows.
+
 - **Bounded scrobble batches and full artist sources.** One Subsonic `scrobble` call now carries at most 500
   track ids and a larger batch answers a generic error without counting any play; accepted batches append
   their plays and sort the history once. An artist source in play, shuffle, queue append and playlist append
   now queues the artist top tracks first and then the remaining visible tracks of the artist albums in album
   order, so an unplayed artist queues its tracks instead of answering 404.
+
 - **Bounded creation sync chain, generation-tagged pending syncs, and epoch-bound credential flushes.** A
   music database creation now syncs only the containing directories of the configured storage directory,
   `subsonic`, `users` and the database itself; ancestors above the storage directory are the operator's
@@ -80,6 +215,7 @@
   Deleting an account clears the pending chain flag only after the database is confirmed
   gone. The music documentation now states that a database-only restore is safe only when the source
   had no pending write-ahead log at backup time.
+
 - **Full directory chain sync on creation, pending syncs kept at store level, and hard-link publication
   cleanup.** Every first flush now syncs the containing directories of `subsonic`, `users` and the database,
   whether the directories already existed or the flush created them; on Windows the sync is a no-op and the
@@ -89,16 +225,19 @@
   the staging name now only logs instead of failing the publication. Restoring a music database now documents
   the write-ahead log as part of the set: restore the database with its `.wal`, or move stale logs aside,
   while tuliprox is stopped.
+
 - **No partial database at the final name, fresh-install directory syncs, and retried publication syncs.**
   A first flush now moves its complete staging file onto the final name in one no-replace operation
   (write-through on Windows) instead of copying into that name, syncs the containing directories of the
   database chain, and keeps a failed directory sync pending: the next
   flush retries it before acknowledging the state, even when no record changed.
+
 - **Durable first flush, live state wins over a restored database, and media session clear on an empty
   queue.** Publication now syncs the parent directory after the final database name exists and refuses to
   publish beside a destination write-ahead log; playback refresh spends only the report budget and takes
   no admission claim. In the player, a refetch that leaves no current track now clears the browser media
   session (`none`, no metadata) instead of leaving the vanished track shown as playing.
+
 - **Exact Web play claim tokens, staged database creation, and player recovery stops.** Admission now
   returns the claim token it took and the submitting request moves that exact token into its guard, so a
   request that builds its guard only after a successor reclaimed the same track and playback id can no
@@ -788,6 +927,7 @@
   after the root check, so a symlink swapped in afterwards cannot redirect a read, a cover or a stream. The
   music API docs note the `updatePlaylist` index limit: `songIndexToRemove` counts the entries visible at update
   time.
+
 - **Library scans, directory selection and target storage are hardened.** A scan whose discovery of a directory
   fails (unreadable, I/O error or missing) logs the failed path once and keeps the catalog entries below it
   instead of deleting them; only files a successful listing shows as absent are removed. Moving an extension
@@ -826,8 +966,9 @@
   file like a movie item, so target filters, mapping and sorting see the usual fields, for example
   `Genre ~ "Jazz"` or `Url ~ "/music/kids/.*"`. The album name stays in the item description; filter albums by
   folder path, for example `Url ~ ".*/Kind of Blue/.*"`. Attach the input to a target to place its tracks in
-  that target's M3U, Xtream or STRM outputs; leave it out and the target gets no music. The Web UI source
-  editor offers the new type with the same form and rescan action as `library`.
+  that target's M3U, Xtream or STRM outputs, next to the target's `subsonic` output for the music APIs (a
+  target that reads only `music_library` inputs takes no IPTV outputs); leave it out and the target gets no
+  music. The Web UI source editor offers the new type with the same form and rescan action as `library`.
 
 - **Library scan directories carry names, and inputs select their directories.** Each
   `library.scan_directories` entry has an optional unique `name` (default: the last path component,
@@ -851,7 +992,8 @@
 
 - **The music API serves each user the music of the user's target.** Browse, search and list answers (folders,
   indexes, artists, albums, genres, random and genre songs, search and the starred lists) hold only the tracks
-  of the target that carries a `music_library` input for the user, split by that target's filters (for example
+  of the target that carries a `music_library` input and a `subsonic` output for the user, split by that
+  target's filters (for example
   `Genre ~ "Jazz"` or a directory-limited input). Album song counts and durations, artist album counts and genre
   counts come from the visible tracks only, so an album with 2 of 3 tracks in the target shows `songCount` 2. A
   target without music gives empty lists. Every endpoint that takes an id (song, album, artist and directory ids in
@@ -928,6 +1070,11 @@
   reported per account, and Stalker alias presets are inherited from the input unless set on the alias. Batch CSV
   values with separators are now quoted (marker line `#!quoted-fields`), and `${env:...}` placeholders expand
   per field after the split.
+
+- **Cancelled channel and stream starts clean up exactly once.** A cancelled radio start no longer leaks
+  its remuxer subscription, encoder viewer, placeholder session, or retired runtime: the inserting call owns
+  the cleanup, retired runtimes leave the radio handoff chain once their last listener ends, and the README
+  hardware-encoding line no longer claims VideoToolbox for the Docker image (it is macOS only).
 
 ## ⚠️ Breaking Changes
 

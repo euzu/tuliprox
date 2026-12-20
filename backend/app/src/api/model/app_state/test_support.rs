@@ -331,9 +331,13 @@ fn build_test_app_state(
         geoip,
         metadata_manager,
         music_index: Arc::new(tuliprox_library::library::MusicIndexHolder::new()),
+        music_override_lock: Arc::new(tokio::sync::Mutex::new(())),
+        music_pending_stamp_resets: Arc::new(std::sync::Mutex::new(std::collections::HashMap::default())),
         music_target_catalogs: Arc::new(crate::api::model::MusicTargetCatalogs::new()),
         music_views: Arc::new(crate::api::model::MusicViewCache::new()),
         subsonic_transcodes: Arc::new(crate::api::model::TranscodeGate::new()),
+        radio: Arc::new(crate::api::model::RadioRegistry::new(4)),
+        tv: Arc::new(crate::api::model::TvRegistry::new(4)),
         subsonic_users,
         auth: AuthState::for_tests(),
         playlist_updates,
@@ -344,6 +348,7 @@ fn build_test_app_state(
         member_health: Arc::new(tuliprox_session::MemberHealthIndex::default()),
         failover_switch_registry: Arc::default(),
         plugins,
+        shutdown_once: tokio::sync::OnceCell::new(),
     })
 }
 

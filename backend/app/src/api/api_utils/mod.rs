@@ -252,6 +252,7 @@ mod media_server;
 mod metering;
 mod provider_acquire;
 mod provider_urls;
+mod radio_stream;
 mod recording_vod;
 mod resource_limiter;
 mod resources;
@@ -261,6 +262,7 @@ mod session_identity;
 mod stalker;
 mod strategy;
 mod streaming;
+mod tv_stream;
 
 #[cfg(test)]
 use self::activation::activate_session_before_stream_open;
@@ -360,6 +362,10 @@ pub(crate) use self::{
         stream_response_with_provider_handle, StreamPlaybackOutcome,
     },
     provider_urls::{lookup_account_m3u_stream_url, select_provider_stream_url},
+    radio_stream::{
+        radio_head_response, radio_station_id_for, radio_station_request_valid, radio_stream_response_guarded,
+        serve_visible_radio_station,
+    },
     recording_vod::{
         recording_vod_applies, recording_vod_documents, recording_vod_info, serve_recording_vod,
         visible_recording_by_vod_id, AppendRecordingVod,
@@ -370,7 +376,7 @@ pub(crate) use self::{
     session_identity::{
         create_playback_session_fingerprint, effective_playback_id_for_user, get_hls_session_ttl_secs,
         get_session_reservation_ttl_secs, is_session_based_playback, is_socket_bound_playback_session,
-        should_pin_provider_for_session,
+        resolve_guarded_admission, should_pin_provider_for_session,
     },
     stalker::{resolve_initial_stalker_playback_url, resolve_stalker_stream_for_account, stalker_stream_kind},
     strategy::{resolve_redirect_location, should_redirect_playback},
@@ -379,6 +385,11 @@ pub(crate) use self::{
         plugin_upstream_headers, record_connect_failed_attempt, resolve_request_url_for_logging,
         resolve_stream_user_agent_index, should_allow_exhausted_shared_reconnect, stream_open_failure_status,
         stream_response, terminate_session_token,
+    },
+    tv_stream::{
+        playlist_response, serve_segment_handle, tv_channel_from_sealed_url, tv_channel_id_for, tv_entry_head_response,
+        tv_stream_response_guarded, tv_token_response, tv_ts_body_stream_until, unavailable_response,
+        watch_failure_response,
     },
 };
 #[cfg(test)]
@@ -389,3 +400,5 @@ use self::{
     },
     resources::fetch_resource_with_timeout,
 };
+#[cfg(test)]
+pub(crate) use radio_stream::{radio_body_stream, radio_head_info_for_station};

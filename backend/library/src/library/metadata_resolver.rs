@@ -263,6 +263,8 @@ mod tests {
                 music_category: "Music".intern(),
             },
             thumbnails: tuliprox_core::model::ThumbnailConfig { enabled: false, width: 320, height: 180 },
+            max_radio_transcodes: 4,
+            max_channel_transcodes: 2,
         }
     }
 
@@ -291,6 +293,7 @@ mod tests {
             modified_timestamp: 0,
             content_type: shared::model::LibraryContentType::Auto,
             relative_folders: Vec::new(),
+            name_pattern: None,
         }
     }
 

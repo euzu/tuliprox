@@ -34,6 +34,20 @@ pub mod scope {
     /// the user and the cover it was minted for, so it opens no other
     /// cover.
     pub const MUSIC_COVER: &str = "music-cover";
+    /// One radio station stream for one user. The token names the
+    /// user music key and the station id it was minted for, so it
+    /// opens no other station.
+    pub const RADIO_STREAM: &str = "radio-stream";
+    /// Music playback by an admin on one target. The token names the
+    /// admin target subject and the track id it was minted for, so it
+    /// opens no other track and no user stream.
+    pub const ADMIN_MUSIC_STREAM: &str = "admin-music-stream";
+    /// Music cover artwork by an admin on one target.
+    pub const ADMIN_MUSIC_COVER: &str = "admin-music-cover";
+    /// One radio station stream by an admin on one target.
+    pub const ADMIN_RADIO_STREAM: &str = "admin-radio-stream";
+    /// TV channel preview stream by an admin in the Web UI.
+    pub const ADMIN_TV_PREVIEW: &str = "admin-tv-preview";
 }
 
 /// Length of one cover-token bucket in seconds.
@@ -136,18 +150,24 @@ fn create_bound_access_token_at(
 /// floored to its 15-minute bucket, so every mint inside one bucket
 /// produces the same token and the URL stays cacheable.
 pub fn create_cover_access_token(secret: &[u8; 32], subject: &str, resource: &str) -> String {
-    create_cover_access_token_at(secret, subject, resource, Utc::now().timestamp())
+    create_cover_access_token_with_scope(secret, scope::MUSIC_COVER, subject, resource)
 }
 
-fn create_cover_access_token_at(secret: &[u8; 32], subject: &str, resource: &str, timestamp: i64) -> String {
-    create_bound_access_token_at(
-        secret,
-        COVER_TTL_SECS,
-        scope::MUSIC_COVER,
-        subject,
-        resource,
-        cover_bucket_start(timestamp),
-    )
+/// Mint a cover token under one caller-named scope. The admin music
+/// API passes its own scope, so a user cover token never verifies
+/// there and the other way round.
+pub fn create_cover_access_token_with_scope(secret: &[u8; 32], scope: &str, subject: &str, resource: &str) -> String {
+    create_cover_access_token_at(secret, scope, subject, resource, Utc::now().timestamp())
+}
+
+fn create_cover_access_token_at(
+    secret: &[u8; 32],
+    scope: &str,
+    subject: &str,
+    resource: &str,
+    timestamp: i64,
+) -> String {
+    create_bound_access_token_at(secret, COVER_TTL_SECS, scope, subject, resource, cover_bucket_start(timestamp))
 }
 
 pub fn verify_access_token(token_str: &str, secret: &[u8; 32], scope: &str) -> bool {
@@ -178,6 +198,26 @@ fn verify_bound_access_token_at(
     current_timestamp: i64,
 ) -> bool {
     verify_access_token_inner(token_str, secret, scope, Some((subject, resource)), current_timestamp)
+}
+
+/// Expiry (unix seconds) carried by a token. Parsing only: the
+/// caller must have verified the signature first, so the minted
+/// timestamp and TTL can be trusted to bound a long-lived
+/// response the token opened.
+pub fn access_token_expires_at_unix(token_str: &str) -> Option<i64> {
+    const TIMESTAMP_END: usize = 16;
+    const TTL_END: usize = 20;
+    if token_str.len() != 84 || !token_str.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return None;
+    }
+    let timestamp_bytes = hex_decode(&token_str[..TIMESTAMP_END]).ok()?;
+    let ttl_bytes = hex_decode(&token_str[TIMESTAMP_END..TTL_END]).ok()?;
+    if timestamp_bytes.len() != 8 || ttl_bytes.len() != 2 {
+        return None;
+    }
+    let timestamp = i64::from_le_bytes(timestamp_bytes.as_slice().try_into().ok()?);
+    let ttl_secs = u16::from_le_bytes(ttl_bytes.as_slice().try_into().ok()?);
+    (timestamp != 0).then(|| timestamp.saturating_add(i64::from(ttl_secs)))
 }
 
 fn verify_access_token_inner(
@@ -230,8 +270,9 @@ fn verify_access_token_inner(
 #[cfg(test)]
 mod tests {
     use crate::access_token::{
-        cover_bucket_start, create_access_token_at, create_bound_access_token_at, create_cover_access_token_at,
-        music_stream_ttl_secs, scope, verify_access_token, verify_access_token_at, verify_bound_access_token_at,
+        access_token_expires_at_unix, cover_bucket_start, create_access_token_at, create_bound_access_token_at,
+        create_cover_access_token_at, music_stream_ttl_secs, scope, verify_access_token, verify_access_token_at,
+        verify_bound_access_token_at,
     };
     use std::panic::catch_unwind;
 
@@ -318,6 +359,14 @@ mod tests {
     }
 
     #[test]
+    fn token_expiry_parses_minted_timestamp_plus_ttl() {
+        let token = create_bound_access_token_at(SECRET, 30, scope::MUSIC_STREAM, "alice", "track-1", 1_700_000_000);
+        assert_eq!(access_token_expires_at_unix(&token), Some(1_700_000_030));
+        assert_eq!(access_token_expires_at_unix("not-a-token"), None);
+        assert_eq!(access_token_expires_at_unix(&token[..40]), None);
+    }
+
+    #[test]
     fn bound_token_expiry_boundary() {
         let token = create_bound_access_token_at(SECRET, 30, scope::MUSIC_STREAM, "alice", "track-1", 1_700_000_000);
         assert!(verify_bound_access_token_at(&token, SECRET, scope::MUSIC_STREAM, "alice", "track-1", 1_700_000_030));
@@ -338,9 +387,9 @@ mod tests {
         let edge = 1_700_000_100_i64;
         assert_eq!(cover_bucket_start(edge - 1), edge - 900);
         assert_eq!(cover_bucket_start(edge), edge);
-        let first = create_cover_access_token_at(SECRET, "alice", "cover-1", edge - 900);
-        let same_bucket = create_cover_access_token_at(SECRET, "alice", "cover-1", edge - 1);
-        let next_bucket = create_cover_access_token_at(SECRET, "alice", "cover-1", edge);
+        let first = create_cover_access_token_at(SECRET, scope::MUSIC_COVER, "alice", "cover-1", edge - 900);
+        let same_bucket = create_cover_access_token_at(SECRET, scope::MUSIC_COVER, "alice", "cover-1", edge - 1);
+        let next_bucket = create_cover_access_token_at(SECRET, scope::MUSIC_COVER, "alice", "cover-1", edge);
         assert_eq!(first, same_bucket);
         assert_ne!(first, next_bucket);
         assert!(verify_bound_access_token_at(&first, SECRET, scope::MUSIC_COVER, "alice", "cover-1", edge));

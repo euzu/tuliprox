@@ -77,7 +77,9 @@ async fn target_force_empty_category_reader_waits_through_the_backup_window() ->
     };
 
     tokio::task::spawn_blocking(move || resume.wait()).await?;
-    writer.await??;
+    let (written, result) = writer.await?;
+    result?;
+    assert!(written, "a committed lineup must be reported");
     assert!(category_remained_available, "the live category file must stay available while its backup exists");
     assert!(category_write_lock_was_held, "writer must hold the target category lock during publication");
     assert_eq!(category_reader_state, "waiting", "the category reader must wait on the writer's category lock");
@@ -387,4 +389,29 @@ fn two_sequential_cluster_refreshes_complete_without_generation_artifacts() -> i
     assert!(generation_artifacts.is_empty(), "generation artifacts survived successful refreshes");
     assert!(sidecar_lock_path(&published).exists());
     Ok(())
+}
+
+#[tokio::test]
+async fn xtream_write_reports_commit_when_a_later_cluster_fails() {
+    let directory = tempfile::tempdir().expect("tempdir");
+    let app_config = app_config_in(directory.path());
+    let target = target_writer_config();
+    let mut baseline =
+        vec![target_writer_group(XtreamCluster::Live, 1, 101), target_writer_group(XtreamCluster::Video, 2, 201)];
+    xtream_write_playlist(&app_config, &target, &mut baseline, ClusterFlags::empty()).await.expect("baseline write");
+
+    // Live commits fresh items; the VOD empty replacement then
+    // fails at category persistence. The commit must still report.
+    let mut candidate = vec![target_writer_group(XtreamCluster::Live, 1, 102)];
+    let (written, result) = xtream_write_playlist_with_mode(
+        &app_config,
+        &target,
+        &mut candidate,
+        ClusterFlags::Vod,
+        TargetEmptyReplacementMode::FailAt(super::super::TargetEmptyReplacementFailure::CategoryPersistence),
+        None,
+    )
+    .await;
+    assert!(written, "the committed live lineup must be reported alongside the error");
+    assert!(result.is_err(), "the failed VOD replacement must be reported: {result:?}");
 }

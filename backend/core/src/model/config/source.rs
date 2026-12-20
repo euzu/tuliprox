@@ -6,7 +6,7 @@ use shared::{
     model::{
         provider_saturation::build_group_lookup, ConfigProviderDto, ConfigSourceDto, DnsPrefer, DnsScheme,
         OnConnectErrorPolicy, OnResolveErrorPolicy, PatternTemplate, PlaylistUpdateInputDto, PlaylistUpdateScopeDto,
-        PlaylistUpdateSourceDto, PlaylistUpdateTargetDto, ProviderUrlSelectionPolicy, SourcesConfigDto,
+        PlaylistUpdateSourceDto, PlaylistUpdateTargetDto, ProviderUrlSelectionPolicy, SourcesConfigDto, TargetType,
     },
 };
 use std::{
@@ -582,6 +582,31 @@ impl SourcesConfig {
             }
         }
         None
+    }
+
+    /// Whether the named target's music is visible through the music
+    /// APIs: the target carries a `subsonic` output and at least one of
+    /// its source inputs is a music input.
+    pub fn target_has_music(&self, target_name: &str) -> bool {
+        let Some(target) = self.get_target_by_name(target_name) else {
+            return false;
+        };
+        if !target.has_output(TargetType::Subsonic) {
+            return false;
+        }
+        let Some(input_names) = self.get_source_inputs_by_target_by_name(target_name) else {
+            return false;
+        };
+        self.inputs
+            .iter()
+            .filter(|input| input_names.contains(&input.name))
+            .any(|input| input.input_type.feeds_subsonic())
+    }
+
+    /// Whether any target carries visible music. The music index
+    /// exists only while this holds.
+    pub fn any_target_has_music(&self) -> bool {
+        self.sources.iter().flat_map(|source| &source.targets).any(|target| self.target_has_music(&target.name))
     }
 
     /// Returns the targets that were specified as parameters.

@@ -1,6 +1,9 @@
-use super::model::{
-    page_restarts_exhausted, playlist_list_page_action, playlist_revision_in, playlist_source, queue_source,
-    shuffle_seed_for, PlaylistListPageAction, StarOverrides, StarOwnerCell,
+use super::{
+    model::{
+        page_restarts_exhausted, playlist_list_page_action, playlist_revision_in, playlist_source, queue_source,
+        shuffle_seed_for, use_music_read_only, PlaylistListPageAction, StarOverrides, StarOwnerCell,
+    },
+    track_metadata::use_music_edit,
 };
 use crate::{
     app::components::{
@@ -205,6 +208,10 @@ pub struct MusicStarButtonProps {
 
 #[component]
 pub fn MusicStarButton(props: &MusicStarButtonProps) -> Html {
+    // Hooks run before the branch: Yew requires the same hook
+    // order on every render, so read-only flipping must not
+    // change which hooks fire.
+    let read_only = use_music_read_only();
     let services = use_service_context();
     let translate = use_translation();
     let (own_overrides, own_apply, _own_live) = use_star_overrides();
@@ -214,12 +221,18 @@ pub fn MusicStarButton(props: &MusicStarButtonProps) -> Html {
     let shared = props.overrides.is_some();
     {
         let own_apply = own_apply.clone();
-        use_effect_with((props.id.clone(), props.starred, shared), move |(id, starred, shared)| {
-            if !*shared {
-                reconcile_star_overrides(&own_apply, vec![(id.clone(), *starred)]);
-            }
-            || ()
-        });
+        use_effect_with(
+            (props.id.clone(), props.starred, shared, read_only),
+            move |(id, starred, shared, read_only)| {
+                if !*read_only && !*shared {
+                    reconcile_star_overrides(&own_apply, vec![(id.clone(), *starred)]);
+                }
+                || ()
+            },
+        );
+    }
+    if read_only {
+        return html! {};
     }
     let overrides = props.overrides.clone().unwrap_or_else(|| own_overrides.clone());
     let effective = overrides.effective(&props.id, props.starred);
@@ -296,6 +309,7 @@ pub fn TrackMenuButton(props: &TrackMenuButtonProps) -> Html {
     let services = use_service_context();
     let translate = use_translation();
     let engine = super::player::provider::use_music_player();
+    let read_only = use_music_read_only();
     let (own_overrides, own_apply, _own_live) = use_star_overrides();
     let shared = props.overrides.is_some();
     {
@@ -317,13 +331,19 @@ pub fn TrackMenuButton(props: &TrackMenuButtonProps) -> Html {
         DropDownOption::new("play", html! { translate.t("LABEL.MUSIC_PLAY") }, false),
         DropDownOption::new("play_next", html! { translate.t("LABEL.MUSIC_PLAY_NEXT") }, false),
         DropDownOption::new("add_queue", html! { translate.t("LABEL.MUSIC_ADD_TO_QUEUE") }, false),
-        DropDownOption::new("add_playlist", html! { translate.t("LABEL.MUSIC_BROWSE_ADD_TO_PLAYLIST") }, false),
-        DropDownOption::new(
+    ];
+    if !read_only {
+        options.push(DropDownOption::new(
+            "add_playlist",
+            html! { translate.t("LABEL.MUSIC_BROWSE_ADD_TO_PLAYLIST") },
+            false,
+        ));
+        options.push(DropDownOption::new(
             "star",
             html! { translate.t(if effective_starred { "LABEL.MUSIC_UNSTAR" } else { "LABEL.MUSIC_STAR" }) },
             false,
-        ),
-    ];
+        ));
+    }
     if track.album_id.is_some() {
         options.push(DropDownOption::new("go_album", html! { translate.t("LABEL.MUSIC_BROWSE_GO_TO_ALBUM") }, false));
     }
@@ -332,6 +352,10 @@ pub fn TrackMenuButton(props: &TrackMenuButtonProps) -> Html {
     }
     if props.on_remove.is_some() {
         options.push(DropDownOption::new("remove", html! { translate.t("LABEL.MUSIC_BROWSE_REMOVE_TRACK") }, false));
+    }
+    let edit = use_music_edit();
+    if edit.is_some() {
+        options.push(DropDownOption::new("edit_metadata", html! { translate.t("LABEL.MUSIC_EDIT_METADATA") }, false));
     }
     let options = Rc::new(options);
 
@@ -398,6 +422,11 @@ pub fn TrackMenuButton(props: &TrackMenuButtonProps) -> Html {
                         callback.emit((track, play_index));
                     }
                 }
+                Some("edit_metadata") => {
+                    if let Some(controller) = &edit {
+                        controller.open_editor(track);
+                    }
+                }
                 _ => {}
             }
         })
@@ -458,6 +487,7 @@ pub fn AlbumMenuButton(props: &AlbumMenuButtonProps) -> Html {
     let services = use_service_context();
     let translate = use_translation();
     let engine = super::player::provider::use_music_player();
+    let read_only = use_music_read_only();
     let (own_overrides, own_apply, _own_live) = use_star_overrides();
     let shared = props.overrides.is_some();
     {
@@ -480,13 +510,19 @@ pub fn AlbumMenuButton(props: &AlbumMenuButtonProps) -> Html {
         DropDownOption::new("play", html! { translate.t("LABEL.MUSIC_PLAY") }, false),
         DropDownOption::new("shuffle", html! { translate.t("LABEL.MUSIC_SHUFFLE") }, false),
         DropDownOption::new("add_queue", html! { translate.t("LABEL.MUSIC_ADD_TO_QUEUE") }, false),
-        DropDownOption::new("add_playlist", html! { translate.t("LABEL.MUSIC_BROWSE_ADD_TO_PLAYLIST") }, false),
-        DropDownOption::new(
+    ];
+    if !read_only {
+        options.push(DropDownOption::new(
+            "add_playlist",
+            html! { translate.t("LABEL.MUSIC_BROWSE_ADD_TO_PLAYLIST") },
+            false,
+        ));
+        options.push(DropDownOption::new(
             "star",
             html! { translate.t(if effective_starred { "LABEL.MUSIC_UNSTAR" } else { "LABEL.MUSIC_STAR" }) },
             false,
-        ),
-    ];
+        ));
+    }
     if album.artist_id.is_some() {
         options.push(DropDownOption::new("go_artist", html! { translate.t("LABEL.MUSIC_BROWSE_GO_TO_ARTIST") }, false));
     }
@@ -587,6 +623,7 @@ pub fn ArtistMenuButton(props: &ArtistMenuButtonProps) -> Html {
     let services = use_service_context();
     let translate = use_translation();
     let engine = super::player::provider::use_music_player();
+    let read_only = use_music_read_only();
     let (own_overrides, own_apply, _own_live) = use_star_overrides();
     let shared = props.overrides.is_some();
     {
@@ -605,17 +642,24 @@ pub fn ArtistMenuButton(props: &ArtistMenuButtonProps) -> Html {
     let effective_starred = overrides.effective(&artist.id, artist.starred);
     let show_add = use_state(|| false);
 
-    let options = Rc::new(vec![
+    let mut options: Vec<DropDownOption> = vec![
         DropDownOption::new("play", html! { translate.t("LABEL.MUSIC_PLAY") }, false),
         DropDownOption::new("add_queue", html! { translate.t("LABEL.MUSIC_ADD_TO_QUEUE") }, false),
-        DropDownOption::new("add_playlist", html! { translate.t("LABEL.MUSIC_BROWSE_ADD_TO_PLAYLIST") }, false),
-        DropDownOption::new(
+    ];
+    if !read_only {
+        options.push(DropDownOption::new(
+            "add_playlist",
+            html! { translate.t("LABEL.MUSIC_BROWSE_ADD_TO_PLAYLIST") },
+            false,
+        ));
+        options.push(DropDownOption::new(
             "star",
             html! { translate.t(if effective_starred { "LABEL.MUSIC_UNSTAR" } else { "LABEL.MUSIC_STAR" }) },
             false,
-        ),
-        DropDownOption::new("open", html! { translate.t("LABEL.MUSIC_BROWSE_GO_TO_ARTIST") }, false),
-    ]);
+        ));
+    }
+    options.push(DropDownOption::new("open", html! { translate.t("LABEL.MUSIC_BROWSE_GO_TO_ARTIST") }, false));
+    let options = Rc::new(options);
 
     let on_select = {
         let service = Rc::clone(&services.music);

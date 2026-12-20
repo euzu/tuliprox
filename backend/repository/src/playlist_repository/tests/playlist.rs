@@ -113,6 +113,70 @@ async fn intentional_empty_curation_never_authorizes_empty_live_cluster_replacem
     assert!(storage.series.is_empty());
 }
 
+#[tokio::test]
+async fn intentional_empty_clears_only_its_accepted_clusters() {
+    let directory = tempdir().expect("tempdir");
+    let app_config = app_config_in(directory.path());
+    let target = ConfigTarget::from(&ConfigTargetDto {
+        name: "intentional-empty-cluster-test".to_string(),
+        output: vec![TargetOutputDto::Xtream(XtreamTargetOutputDto::default())],
+        ..ConfigTargetDto::default()
+    });
+    let mut live = vec![
+        PlaylistGroup {
+            id: 1,
+            title: "Live".intern(),
+            channels: vec![PlaylistItem {
+                header: PlaylistItemHeader {
+                    id: "1".intern(),
+                    name: "Live channel".intern(),
+                    title: "Live channel".intern(),
+                    group: "Live".intern(),
+                    url: "http://example.invalid/live".intern(),
+                    uuid: UUIDType::from_valid_uuid("00000000-0000-4000-8000-000000000041"),
+                    item_type: PlaylistItemType::Live,
+                    xtream_cluster: XtreamCluster::Live,
+                    ..PlaylistItemHeader::default()
+                },
+            }],
+            xtream_cluster: XtreamCluster::Live,
+        },
+        target_video_group(
+            "Previously published movie",
+            UUIDType::from_valid_uuid("00000000-0000-4000-8000-000000000042"),
+        ),
+    ];
+
+    let initial = persist_playlist_views(
+        &app_config,
+        &mut live,
+        None,
+        None,
+        &target,
+        None,
+        curation_persist_options(PlaylistPublicationPlan::Ordinary),
+    )
+    .await;
+    assert!(initial.is_ok(), "initial persist failed: {initial:?}");
+
+    // A hide emptied the Live cluster only: the empty target writes
+    // (Live clears) but the previously published VOD cluster, which
+    // no hide touched, is retained instead of being cleared along.
+    let mut options = curation_persist_options(PlaylistPublicationPlan::Ordinary);
+    options.intentional_empty = true;
+    options.accepted_empty_clusters = ClusterFlags::Live;
+    let mut empty_standard = Vec::new();
+    let mut empty_xtream = Vec::new();
+    let emptied =
+        persist_playlist_views(&app_config, &mut empty_standard, Some(&mut empty_xtream), None, &target, None, options)
+            .await;
+    assert!(emptied.is_ok(), "intentional empty persist failed: {emptied:?}");
+
+    let storage = load_xtream_target_storage(&app_config, &target).await.expect("Xtream storage");
+    assert!(storage.live.is_empty(), "the accepted Live cluster clears");
+    assert_eq!(storage.vod.len(), 1, "the untouched VOD cluster is retained");
+}
+
 #[test]
 fn target_playlist_epg_normalization_is_consistent_for_m3u_and_xtream() {
     let options = epg_normalization_options(true);

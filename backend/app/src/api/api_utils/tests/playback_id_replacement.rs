@@ -873,6 +873,7 @@ async fn local_file_stream_registers_playback_id_without_limits_and_replaces_cle
                 crate::api::model::ConnectionKind::Normal,
                 Some(token),
                 None,
+                None,
                 boxed,
             )
             .await

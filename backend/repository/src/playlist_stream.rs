@@ -126,6 +126,10 @@ impl<T> LockedReceiverStream<T> {
     pub fn skipped_records(&self) -> usize {
         self.skipped.as_ref().map_or(0, |counter| counter.load(Ordering::Acquire))
     }
+
+    /// The shared skip counter itself, for adapters that re-wrap
+    /// this stream and would otherwise lose the count.
+    pub fn skip_counter(&self) -> Option<Arc<AtomicUsize>> { self.skipped.clone() }
 }
 
 impl<T> Stream for LockedReceiverStream<T> {

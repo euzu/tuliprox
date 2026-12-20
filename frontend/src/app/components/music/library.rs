@@ -819,7 +819,7 @@ pub fn PlaylistCard(props: &PlaylistCardProps) -> Html {
 
     html! {
         <div class="tp__music-tab__album-card" key={playlist.id.clone()}>
-            <CoverImage cover_url={playlist.cover_url.clone()} size={super::model::COVER_SIZE_CARD} />
+            <CoverImage cover_url={playlist.cover_url.clone()} size={super::model::COVER_SIZE_CARD} generated_id={playlist.id.clone()} generated_name={playlist.name.clone()} />
             <TextButton
                 name={format!("playlist-title-{}", playlist.id)}
                 class="tertiary tp__music-tab__tile-title"

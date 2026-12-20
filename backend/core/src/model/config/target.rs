@@ -16,7 +16,8 @@ use shared::{
         CatalogMovieMetadataScope, ConfigTargetDto, ConfigTargetOptions, DeduplicateConfig, EpgOutputOptions,
         FailoverGroupsTargetConfig, HdHomeRunTargetOutputDto, M3uTargetOutputDto, MappingStage, PlaylistItemType,
         PluginHook, PluginRef, PluginTargetOutputDto, ProcessingOrder, StrmExportStyle, StrmTargetOutputDto,
-        TargetOutputDto, TargetType, TraktConfigDto, WatchContext, WatchContextSet, XtreamTargetOutputDto,
+        SubsonicTargetOutputDto, TargetOutputDto, TargetType, TraktConfigDto, WatchContext, WatchContextSet,
+        XtreamTargetOutputDto,
     },
 };
 use std::{
@@ -357,6 +358,19 @@ impl From<&PluginTargetOutput> for PluginTargetOutputDto {
     }
 }
 
+/// The `type: subsonic` output; see [`SubsonicTargetOutputDto`]. A marker
+/// with no settings: the target run persists no playlist file for it.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct SubsonicTargetOutput {}
+
+macros::from_impl!(SubsonicTargetOutput);
+impl From<&SubsonicTargetOutputDto> for SubsonicTargetOutput {
+    fn from(_dto: &SubsonicTargetOutputDto) -> Self { Self {} }
+}
+impl From<&SubsonicTargetOutput> for SubsonicTargetOutputDto {
+    fn from(_instance: &SubsonicTargetOutput) -> Self { Self {} }
+}
+
 #[derive(Debug, Clone)]
 pub enum TargetOutput {
     Xtream(XtreamTargetOutput),
@@ -364,6 +378,7 @@ pub enum TargetOutput {
     Strm(StrmTargetOutput),
     HdHomeRun(HdHomeRunTargetOutput),
     Plugin(PluginTargetOutput),
+    Subsonic(SubsonicTargetOutput),
 }
 
 impl From<&TargetOutput> for TargetType {
@@ -374,6 +389,7 @@ impl From<&TargetOutput> for TargetType {
             TargetOutput::Strm(_) => TargetType::Strm,
             TargetOutput::HdHomeRun(_) => TargetType::HdHomeRun,
             TargetOutput::Plugin(_) => TargetType::Plugin,
+            TargetOutput::Subsonic(_) => TargetType::Subsonic,
         }
     }
 }
@@ -393,7 +409,7 @@ impl TargetOutput {
             TargetOutput::M3u(out) => out.filter.as_ref(),
             TargetOutput::Strm(out) => out.filter.as_ref(),
             TargetOutput::Plugin(out) => out.filter.as_ref(),
-            TargetOutput::HdHomeRun(_) => None,
+            TargetOutput::HdHomeRun(_) | TargetOutput::Subsonic(_) => None,
         }
     }
 }
@@ -407,6 +423,7 @@ impl From<&TargetOutputDto> for TargetOutput {
             TargetOutputDto::Strm(o) => TargetOutput::Strm(StrmTargetOutput::from(o)),
             TargetOutputDto::HdHomeRun(o) => TargetOutput::HdHomeRun(HdHomeRunTargetOutput::from(o)),
             TargetOutputDto::Plugin(o) => TargetOutput::Plugin(PluginTargetOutput::from(o)),
+            TargetOutputDto::Subsonic(o) => TargetOutput::Subsonic(SubsonicTargetOutput::from(o)),
         }
     }
 }
@@ -419,6 +436,7 @@ impl From<&TargetOutput> for TargetOutputDto {
             TargetOutput::Strm(o) => TargetOutputDto::Strm(StrmTargetOutputDto::from(o)),
             TargetOutput::HdHomeRun(o) => TargetOutputDto::HdHomeRun(HdHomeRunTargetOutputDto::from(o)),
             TargetOutput::Plugin(o) => TargetOutputDto::Plugin(PluginTargetOutputDto::from(o)),
+            TargetOutput::Subsonic(o) => TargetOutputDto::Subsonic(SubsonicTargetOutputDto::from(o)),
         }
     }
 }
@@ -925,6 +943,20 @@ mod tests {
 
         let refs: Vec<_> = target.plugin_refs().collect();
         assert_eq!(refs, [(PluginHook::RenderOutput, "my-plugin")]);
+    }
+
+    #[test]
+    fn subsonic_output_round_trips_as_a_marker() {
+        let mut dto: ConfigTargetDto =
+            serde_json::from_value(serde_json::json!({"name": "music", "output": [{"type": "subsonic"}]})).unwrap();
+        dto.prepare(1, None, None).unwrap();
+        let target = ConfigTarget::from(&dto);
+
+        assert_eq!(target.output.len(), 1);
+        assert_eq!(target.output[0].target_type(), TargetType::Subsonic);
+        assert!(target.has_output(TargetType::Subsonic));
+        assert_eq!(target.output[0].filter(), None);
+        assert_eq!(TargetOutputDto::from(&target.output[0]), dto.output[0]);
     }
 
     #[test]

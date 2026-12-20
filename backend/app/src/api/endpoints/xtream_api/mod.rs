@@ -13,12 +13,13 @@ use crate::{
             force_provider_stream_response, get_session_reservation_ttl_secs, get_user_target,
             get_user_target_by_credentials, internal_server_error, is_dedicated_requested, is_running_playback,
             is_seekable_media_request, is_session_based_playback, is_stream_share_enabled, local_stream_response,
-            local_stream_response_guarded, maintenance_rejection_response, recording_vod_applies,
-            recording_vod_documents, recording_vod_info, redirect, redirect_response, reentry_suppressed_response,
-            resolve_initial_stalker_playback_url, resource_proxy_response, resource_redirect_or_proxy,
-            separate_number_and_remainder, serve_recording_vod, should_allow_exhausted_shared_reconnect,
-            stream_response, stream_response_with_provider_handle, try_option_bad_request, try_result_bad_request,
-            try_unwrap_body, visible_recording_by_vod_id, AppendRecordingVod, RedirectParams,
+            local_stream_response_guarded, maintenance_rejection_response, radio_head_response, radio_station_id_for,
+            radio_stream_response_guarded, recording_vod_applies, recording_vod_documents, recording_vod_info,
+            redirect, redirect_response, reentry_suppressed_response, resolve_initial_stalker_playback_url,
+            resource_proxy_response, resource_redirect_or_proxy, separate_number_and_remainder, serve_recording_vod,
+            should_allow_exhausted_shared_reconnect, stream_response, stream_response_with_provider_handle,
+            try_option_bad_request, try_result_bad_request, try_unwrap_body, tv_channel_id_for, tv_entry_head_response,
+            tv_stream_response_guarded, visible_recording_by_vod_id, AppendRecordingVod, RedirectParams,
         },
         endpoints::{
             hls_api::{
@@ -307,12 +308,22 @@ async fn xtream_player_api_stream(
     api_req: &UserApiRequest,
     stream_req: ApiStreamRequest<'_>,
     user_target: Option<(Arc<ProxyUserCredentials>, Arc<ConfigTarget>)>,
+    is_head: bool,
 ) -> impl IntoResponse + Send {
-    xtream_player_api_stream_with_query(fingerprint, req_headers, app_state, api_req, stream_req, user_target, None)
-        .await
+    xtream_player_api_stream_with_query(
+        fingerprint,
+        req_headers,
+        app_state,
+        api_req,
+        stream_req,
+        user_target,
+        None,
+        is_head,
+    )
+    .await
 }
 
-#[allow(clippy::too_many_lines)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 async fn xtream_player_api_stream_with_query(
     fingerprint: &Fingerprint,
     req_headers: &HeaderMap,
@@ -321,6 +332,7 @@ async fn xtream_player_api_stream_with_query(
     stream_req: ApiStreamRequest<'_>,
     user_target: Option<(Arc<ProxyUserCredentials>, Arc<ConfigTarget>)>,
     raw_query: Option<&str>,
+    is_head: bool,
 ) -> impl IntoResponse + Send {
     // if log::log_enabled!(log::Level::Debug) {
     //     debug!(
@@ -629,33 +641,105 @@ async fn xtream_player_api_stream_with_query(
             }
         };
 
-        if pli.item_type.is_local() {
-            let playback_session_token =
-                create_session_fingerprint(fingerprint, &user.username, virtual_id.get(), false);
-            let transition_guard =
-                app_state.active_users.acquire_playback_transition(&user.username, &playback_session_token).await;
-            let user_session =
-                app_state.active_users.get_and_update_user_session(&user.username, &playback_session_token).await;
-            let playback_id = crate::api::api_utils::effective_playback_id_for_user(
-                &app_state.app_config.config.load(),
+        // TV channels and radio stations have no archive source: a
+        // timeshift request for them stays unavailable instead of
+        // silently serving the live stream.
+        if stream_req.context == ApiStreamContext::Timeshift
+            && (radio_station_id_for(&input, pli.override_source_url()).is_some()
+                || tv_channel_id_for(&input, pli.override_source_url()).is_some())
+        {
+            return timeshift_unavailable_response(app_state, &user, is_hls_manifest_request).await;
+        }
+
+        if let Some(station_id) = radio_station_id_for(&input, pli.override_source_url()) {
+            if is_head {
+                return radio_head_response(app_state, &station_id, req_headers).await.into_response();
+            }
+            if !crate::api::api_utils::radio_station_request_valid(app_state, &input, &station_id).await {
+                return axum::http::StatusCode::NOT_FOUND.into_response();
+            }
+            let guarded = crate::api::api_utils::resolve_guarded_admission(
+                app_state,
                 &user,
+                fingerprint,
+                virtual_id.get(),
                 req_headers,
-            );
-            let (admission, _grace_mode, request_class) =
-                crate::api::api_utils::resolve_playback_request_admission_with_playback_id(
-                    &app_state.admission_ctx(),
-                    &user,
-                    fingerprint,
-                    user_session.as_ref(),
-                    playback_session_token.as_str(),
-                    false,
-                    crate::api::api_utils::EvictionReentryGuard::Session(playback_session_token.as_str()),
-                    false,
-                    false,
-                    playback_id,
-                )
-                .await;
-            if admission.is_reentry_suppressed() {
+            )
+            .await;
+            if guarded.is_reentry_suppressed() {
+                return reentry_suppressed_response();
+            }
+            return radio_stream_response_guarded(
+                fingerprint,
+                app_state,
+                pli.to_stream_channel(target.id),
+                &station_id,
+                req_headers,
+                &input,
+                &target,
+                &user,
+                guarded.admission.permission(),
+                guarded.admission.kind().unwrap_or(crate::api::model::ConnectionKind::Normal),
+                Some(guarded.playback_session_token.as_str()),
+                Some(guarded.request_class),
+                guarded.grace_mode,
+                Some(guarded.transition_guard),
+                is_head,
+            )
+            .await
+            .into_response();
+        }
+
+        if let Some(channel_id) = tv_channel_id_for(&input, pli.override_source_url()) {
+            if is_head {
+                return tv_entry_head_response(app_state, &channel_id, requested_extension == HLS_EXT)
+                    .await
+                    .into_response();
+            }
+            let guarded = crate::api::api_utils::resolve_guarded_admission(
+                app_state,
+                &user,
+                fingerprint,
+                virtual_id.get(),
+                req_headers,
+            )
+            .await;
+            if guarded.is_reentry_suppressed() {
+                return reentry_suppressed_response();
+            }
+            let is_hls_request = requested_extension == HLS_EXT;
+            return tv_stream_response_guarded(
+                fingerprint,
+                app_state,
+                pli.to_stream_channel(target.id),
+                &channel_id,
+                req_headers,
+                &input,
+                &target,
+                &user,
+                guarded.admission.permission(),
+                guarded.admission.kind().unwrap_or(crate::api::model::ConnectionKind::Normal),
+                Some(guarded.playback_session_token.as_str()),
+                Some(guarded.request_class),
+                guarded.grace_mode,
+                Some(guarded.transition_guard),
+                is_hls_request,
+                is_head,
+            )
+            .await
+            .into_response();
+        }
+
+        if pli.item_type.is_local() {
+            let guarded = crate::api::api_utils::resolve_guarded_admission(
+                app_state,
+                &user,
+                fingerprint,
+                virtual_id.get(),
+                req_headers,
+            )
+            .await;
+            if guarded.is_reentry_suppressed() {
                 return reentry_suppressed_response();
             }
             return local_stream_response_guarded(
@@ -666,12 +750,12 @@ async fn xtream_player_api_stream_with_query(
                 &input,
                 &target,
                 &user,
-                admission.permission(),
-                admission.kind().unwrap_or(crate::api::model::ConnectionKind::Normal),
-                Some(playback_session_token.as_str()),
-                Some(request_class),
+                guarded.admission.permission(),
+                guarded.admission.kind().unwrap_or(crate::api::model::ConnectionKind::Normal),
+                Some(guarded.playback_session_token.as_str()),
+                Some(guarded.request_class),
                 true,
-                transition_guard,
+                guarded.transition_guard,
             )
             .await
             .into_response();
@@ -1326,6 +1410,7 @@ pub(in crate::api) async fn xtream_player_api_stream_with_token(
     app_state: &Arc<AppState>,
     target_id: u16,
     stream_req: ApiStreamRequest<'_>,
+    is_head: bool,
 ) -> impl IntoResponse + Send {
     let Some(target) = app_state.app_config.get_target_by_id(target_id) else {
         return axum::http::StatusCode::BAD_REQUEST.into_response();
@@ -1340,6 +1425,7 @@ pub(in crate::api) async fn xtream_player_api_stream_with_token(
         None,
         false,
         None,
+        is_head,
     )
     .await
     .into_response()
@@ -1361,6 +1447,7 @@ pub(in crate::api) async fn xtream_player_api_stream_with_resolved_target(
     provider_allocation_id: Option<u64>,
     join_shared: bool,
     priority: Option<i8>,
+    is_head: bool,
 ) -> impl IntoResponse + Send {
     if stream_req.access_token
         && !verify_access_token(
@@ -1430,6 +1517,16 @@ pub(in crate::api) async fn xtream_player_api_stream_with_resolved_target(
             return axum::http::StatusCode::BAD_REQUEST.into_response();
         }
 
+        // TV channels and radio stations have no archive source: a
+        // timeshift request for them stays unavailable instead of
+        // silently serving the live stream.
+        if stream_req.context == ApiStreamContext::Timeshift
+            && (radio_station_id_for(&input, pli.override_source_url()).is_some()
+                || tv_channel_id_for(&input, pli.override_source_url()).is_some())
+        {
+            return axum::http::StatusCode::BAD_REQUEST.into_response();
+        }
+
         let mut user = if is_recording {
             crate::api::api_utils::create_recording_proxy_user(app_state)
         } else {
@@ -1439,8 +1536,59 @@ pub(in crate::api) async fn xtream_player_api_stream_with_resolved_target(
             user.priority = p;
         }
 
+        if let Some(station_id) = radio_station_id_for(&input, pli.override_source_url()) {
+            let playback_session_token =
+                create_session_fingerprint(fingerprint, &user.username, virtual_id.get(), false);
+            return radio_stream_response_guarded(
+                fingerprint,
+                app_state,
+                pli.to_stream_channel(target.id),
+                &station_id,
+                req_headers,
+                &input,
+                &target,
+                &user,
+                shared::model::UserConnectionPermission::Allowed,
+                crate::api::model::ConnectionKind::Normal,
+                Some(playback_session_token.as_str()),
+                None,
+                None,
+                None,
+                is_head,
+            )
+            .await
+            .into_response();
+        }
+
+        if let Some(channel_id) = tv_channel_id_for(&input, pli.override_source_url()) {
+            let playback_session_token =
+                create_session_fingerprint(fingerprint, &user.username, virtual_id.get(), false);
+            let is_hls_request = stream_ext == Some(HLS_EXT);
+            return tv_stream_response_guarded(
+                fingerprint,
+                app_state,
+                pli.to_stream_channel(target.id),
+                &channel_id,
+                req_headers,
+                &input,
+                &target,
+                &user,
+                shared::model::UserConnectionPermission::Allowed,
+                crate::api::model::ConnectionKind::Normal,
+                Some(playback_session_token.as_str()),
+                None,
+                None,
+                None,
+                is_hls_request,
+                is_head,
+            )
+            .await
+            .into_response();
+        }
+
         if pli.item_type.is_local() {
-            let playback_session_token = create_session_fingerprint(fingerprint, "webui", virtual_id.get(), false);
+            let playback_session_token =
+                create_session_fingerprint(fingerprint, &user.username, virtual_id.get(), false);
             return local_stream_response(
                 fingerprint,
                 app_state,
@@ -1502,9 +1650,15 @@ pub(in crate::api) async fn xtream_player_api_stream_with_resolved_target(
         let is_session_request = is_session_based_playback(pli.item_type, playback_ext);
         let session_vid = if is_group { req_virtual_id } else { virtual_id.get() };
         let session_key = if effective_item_type == PlaylistItemType::Catchup {
-            create_catchup_session_key(fingerprint, "webui", session_vid, stream_req.action_path)
+            create_catchup_session_key(fingerprint, &user.username, session_vid, stream_req.action_path)
         } else {
-            create_playback_session_fingerprint(fingerprint, "webui", session_vid, effective_item_type, playback_ext)
+            create_playback_session_fingerprint(
+                fingerprint,
+                &user.username,
+                session_vid,
+                effective_item_type,
+                playback_ext,
+            )
         };
 
         // TODO how should we use fixed provider for hls in multi provider config?
@@ -1682,6 +1836,7 @@ macro_rules! create_xtream_player_api_stream {
             axum::extract::Path((username, password, stream_id)): axum::extract::Path<(String, String, String)>,
             axum::extract::State(app_state): axum::extract::State<Arc<AppState>>,
             axum::extract::Query(api_req): axum::extract::Query<UserApiRequest>,
+            method: axum::http::Method,
         ) -> impl IntoResponse + Send {
             xtream_player_api_stream_with_query(
                 &fingerprint,
@@ -1691,6 +1846,7 @@ macro_rules! create_xtream_player_api_stream {
                 ApiStreamRequest::from($context, &username, &password, &stream_id, ""),
                 None,
                 raw_query.as_deref(),
+                method == axum::http::Method::HEAD,
             )
             .await
             .into_response()
@@ -1752,6 +1908,7 @@ struct XtreamApiTimeShiftRequest {
 
 async fn xtream_player_api_timeshift_stream(
     fingerprint: Fingerprint,
+    method: axum::http::Method,
     req_headers: HeaderMap,
     axum::extract::Path(timeshift_request): axum::extract::Path<XtreamApiTimeShiftRequest>,
     axum::extract::State(app_state): axum::extract::State<Arc<AppState>>,
@@ -1781,6 +1938,7 @@ async fn xtream_player_api_timeshift_stream(
             &action_path,
         ),
         None,
+        method == axum::http::Method::HEAD,
     )
     .await
     .into_response()
@@ -1788,6 +1946,7 @@ async fn xtream_player_api_timeshift_stream(
 
 async fn xtream_player_api_timeshift_query_stream(
     fingerprint: Fingerprint,
+    method: axum::http::Method,
     req_headers: HeaderMap,
     axum::extract::State(app_state): axum::extract::State<Arc<AppState>>,
     UserApiRequestQueryOrBody(api_req): UserApiRequestQueryOrBody,
@@ -1815,6 +1974,7 @@ async fn xtream_player_api_timeshift_query_stream(
             &action_path,
         ),
         None,
+        method == axum::http::Method::HEAD,
     )
     .await
     .into_response()
@@ -2749,6 +2909,7 @@ macro_rules! register_xtream_api_timeshift {
 
 async fn xtream_player_token_stream(
     fingerprint: Fingerprint,
+    method: axum::http::Method,
     axum::extract::Path((token, target_id, cluster, stream_id)): axum::extract::Path<(String, u16, String, String)>,
     axum::extract::State(app_state): axum::extract::State<Arc<AppState>>,
     req_headers: HeaderMap,
@@ -2760,6 +2921,7 @@ async fn xtream_player_token_stream(
         &app_state,
         target_id,
         ApiStreamRequest::from_access_token(ctxt, &token, &stream_id, ""),
+        method == axum::http::Method::HEAD,
     )
     .await
     .into_response()

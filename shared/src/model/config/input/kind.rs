@@ -31,6 +31,8 @@ pub enum InputType {
     StalkerBatch,
     Library,
     MusicLibrary,
+    MusicRadio,
+    TvChannel,
     Emby,
     Jellyfin,
     Plex,
@@ -92,6 +94,17 @@ impl InputType {
     /// True for the local catalog inputs (`library` and `music_library`).
     pub fn is_library(&self) -> bool { matches!(self, Self::Library | Self::MusicLibrary) }
     pub fn is_music_library(&self) -> bool { matches!(self, Self::MusicLibrary) }
+    pub fn is_music_radio(&self) -> bool { matches!(self, Self::MusicRadio) }
+    /// True for the music inputs (`music_library` and `music_radio`).
+    pub fn is_music(&self) -> bool { matches!(self, Self::MusicLibrary | Self::MusicRadio) }
+    /// True when this input feeds a `subsonic` output: `music_library`
+    /// and `music_radio` do, every other input does not.
+    pub const fn feeds_subsonic(self) -> bool { matches!(self, Self::MusicLibrary | Self::MusicRadio) }
+    /// True when this input feeds an IPTV output (`xtream`, `m3u`, `strm`,
+    /// `hdhomerun`): `music_radio` stations are live channels there, and
+    /// every input except `music_library` feeds IPTV outputs.
+    pub const fn feeds_iptv(self) -> bool { !matches!(self, Self::MusicLibrary) }
+    pub fn is_tv_channel(&self) -> bool { matches!(self, Self::TvChannel) }
     pub fn is_media_server(&self) -> bool { matches!(self, Self::Emby | Self::Jellyfin | Self::Plex | Self::Silo) }
     pub fn is_batch(&self) -> bool { matches!(self, Self::M3uBatch | Self::XtreamBatch | Self::StalkerBatch) }
     pub fn is_staged(&self) -> bool { matches!(self, Self::Staged) }
@@ -122,7 +135,7 @@ impl InputType {
                 requires_provider_connection_for_probe: true,
                 served_on_custom_provider_endpoint: true,
             },
-            Self::Library | Self::MusicLibrary => InputCapabilities {
+            Self::Library | Self::MusicLibrary | Self::MusicRadio | Self::TvChannel => InputCapabilities {
                 persistence: InputPersistence::Library,
                 requires_provider_connection_for_probe: false,
                 served_on_custom_provider_endpoint: false,
@@ -224,6 +237,19 @@ mod tests {
         assert_eq!(InputType::MusicLibrary.capabilities(), InputType::Library.capabilities());
         assert_eq!(InputType::MusicLibrary.persistence(), InputPersistence::Library);
         assert!(!InputType::MusicLibrary.uses_standard_input_url());
+    }
+
+    #[test]
+    fn input_feeding_follows_the_media_of_each_type() {
+        use strum::IntoEnumIterator;
+        for input_type in InputType::iter() {
+            let expected_subsonic = matches!(input_type, InputType::MusicLibrary | InputType::MusicRadio);
+            let expected_iptv = !matches!(input_type, InputType::MusicLibrary);
+            assert_eq!(input_type.feeds_subsonic(), expected_subsonic, "{input_type}");
+            assert_eq!(input_type.feeds_iptv(), expected_iptv, "{input_type}");
+        }
+        assert!(InputType::MusicRadio.feeds_subsonic() && InputType::MusicRadio.feeds_iptv(), "radio feeds both");
+        assert!(InputType::MusicLibrary.feeds_subsonic() && !InputType::MusicLibrary.feeds_iptv());
     }
 
     #[test]

@@ -1,3 +1,4 @@
+use super::media_kind::{output_block_allowed, TargetMediaKind};
 use crate::{
     app::components::{
         plugin_bricks,
@@ -9,11 +10,25 @@ use crate::{
 };
 use yew::prelude::*;
 
-pub const BLOCK_TYPES_INPUT: [BlockType; 8] = [
+/// Input bricks the editor offers. The TV channel brick stays
+/// hidden while the TV gate is off.
+pub fn visible_input_block_types() -> Vec<BlockType> {
+    BLOCK_TYPES_INPUT
+        .iter()
+        .copied()
+        .filter(|block_type| {
+            *block_type != BlockType::InputTvChannel || crate::app::components::sidebar::TV_CHANNELS_ENABLED
+        })
+        .collect()
+}
+
+pub const BLOCK_TYPES_INPUT: [BlockType; 10] = [
     BlockType::InputXtream,
     BlockType::InputM3u,
     BlockType::InputLibrary,
     BlockType::InputMusicLibrary,
+    BlockType::InputMusicRadio,
+    BlockType::InputTvChannel,
     BlockType::InputStalker,
     BlockType::InputStaged,
     BlockType::InputMediaServer,
@@ -30,9 +45,20 @@ mod tests {
         assert!(BLOCK_TYPES_INPUT.contains(&BlockType::InputM3u));
         assert!(BLOCK_TYPES_INPUT.contains(&BlockType::InputLibrary));
         assert!(BLOCK_TYPES_INPUT.contains(&BlockType::InputMusicLibrary));
+        assert!(BLOCK_TYPES_INPUT.contains(&BlockType::InputMusicRadio));
+        assert!(BLOCK_TYPES_INPUT.contains(&BlockType::InputTvChannel));
         assert!(BLOCK_TYPES_INPUT.contains(&BlockType::InputStaged));
         assert!(BLOCK_TYPES_INPUT.contains(&BlockType::InputMediaServer));
         assert!(BLOCK_TYPES_INPUT.contains(&BlockType::InputPlugin));
+    }
+
+    #[test]
+    fn visible_input_blocks_hide_tv_channel_while_the_gate_is_off() {
+        const { assert!(!crate::app::components::sidebar::TV_CHANNELS_ENABLED) }
+        let visible = visible_input_block_types();
+        assert!(!visible.contains(&BlockType::InputTvChannel));
+        assert!(visible.contains(&BlockType::InputMusicRadio));
+        assert_eq!(visible.len(), BLOCK_TYPES_INPUT.len() - 1);
     }
 
     #[test]
@@ -40,16 +66,23 @@ mod tests {
         assert!(BLOCK_TYPES_OUTPUT.contains(&BlockType::OutputPlugin));
         assert!(BlockType::OutputPlugin.is_output());
     }
+
+    #[test]
+    fn sidebar_exposes_the_subsonic_output() {
+        assert!(BLOCK_TYPES_OUTPUT.contains(&BlockType::OutputSubsonic));
+        assert!(BlockType::OutputSubsonic.is_output());
+    }
 }
 
 pub const BLOCK_TYPES_TARGET: [BlockType; 1] = [BlockType::Target];
 
-pub const BLOCK_TYPES_OUTPUT: [BlockType; 5] = [
+pub const BLOCK_TYPES_OUTPUT: [BlockType; 6] = [
     BlockType::OutputXtream,
     BlockType::OutputM3u,
     BlockType::OutputHdHomeRun,
     BlockType::OutputStrm,
     BlockType::OutputPlugin,
+    BlockType::OutputSubsonic,
 ];
 
 /// One sidebar tile. A disabled tile is shown but neither drags nor adds.
@@ -190,6 +223,10 @@ pub struct SourceEditorSidebarProps {
     pub on_add_block: Callback<BlockSpec>,
     #[prop_or_default]
     pub on_layout: Callback<(String, MouseEvent)>,
+    /// Media kind of the edited target: incompatible output tiles stay
+    /// hidden. Input-less or mixed stays unfiltered.
+    #[prop_or_default]
+    pub media_kind: TargetMediaKind,
 }
 
 #[component]
@@ -203,6 +240,9 @@ pub fn SourceEditorSidebar(props: &SourceEditorSidebarProps) -> Html {
             .map(|brick| create_brick(brick, props.on_drag_start.clone(), props.on_add_block.clone()))
             .collect()
     };
+    let output_types: Vec<BlockType> =
+        BLOCK_TYPES_OUTPUT.iter().copied().filter(|bt| output_block_allowed(props.media_kind, *bt)).collect();
+    let input_types = visible_input_block_types();
 
     html! {
         // Sidebar
@@ -236,7 +276,7 @@ pub fn SourceEditorSidebar(props: &SourceEditorSidebarProps) -> Html {
                         <div class="tp__source-editor__sidebar-bricks">
                             <CollapsePanel title={translate.t("LABEL.INPUTS")}>
                                 <div class="tp__source-editor__sidebar-bricks-group">
-                                    { group(&BLOCK_TYPES_INPUT) }
+                                    { group(&input_types) }
                                 </div>
                             </CollapsePanel>
                             <CollapsePanel title={translate.t("LABEL.TARGETS")}>
@@ -246,7 +286,7 @@ pub fn SourceEditorSidebar(props: &SourceEditorSidebarProps) -> Html {
                             </CollapsePanel>
                             <CollapsePanel title={translate.t("LABEL.OUTPUT")}>
                                  <div class="tp__source-editor__sidebar-bricks-group">
-                                    { group(&BLOCK_TYPES_OUTPUT) }
+                                    { group(&output_types) }
                                  </div>
                             </CollapsePanel>
                         </div>

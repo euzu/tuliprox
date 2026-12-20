@@ -31,7 +31,7 @@ pub fn SourceEditorForm() -> Html {
                             <PluginInputView block_id={block.id} input={Some(input.clone())} allow_write={source_editor_ctx.allow_write} />
                         },
                         BlockInstance::Input(input) => html! { <ConfigInputView block_id={block.id} input={Some(input.clone())} allow_write={source_editor_ctx.allow_write}></ConfigInputView> },
-                        BlockInstance::Target(target) => html! { <ConfigTargetView block_id={block.id} target={Some(target.clone())} allow_write={source_editor_ctx.allow_write}></ConfigTargetView> },
+                        BlockInstance::Target(target) => html! { <ConfigTargetView block_id={block.id} target={Some(target.clone())} allow_write={source_editor_ctx.allow_write} music_only={source_editor_ctx.target_music_only}></ConfigTargetView> },
                         BlockInstance::Output(output) => html! { <ConfigOutputView block_id={block.id} output={Some(output.clone())} allow_write={source_editor_ctx.allow_write}></ConfigOutputView> },
                     }
                 } else {

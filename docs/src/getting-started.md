@@ -17,7 +17,7 @@
 services:
   tuliprox:
     container_name: tuliprox
-    image: ghcr.io/euzu/tuliprox-alpine:latest
+    image: ghcr.io/euzu/tuliprox:latest
     working_dir: /app
     volumes:
       - /opt/tuliprox/config:/app/config

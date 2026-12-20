@@ -393,6 +393,7 @@ async fn legacy_hls_token_route_renders_channel_unavailable_inline_when_target_h
         input.id,
         12345,
         token,
+        false,
     )
     .await;
 
@@ -421,6 +422,7 @@ async fn legacy_hls_token_route_with_invalid_token_returns_bad_request_when_targ
         input.id,
         12345,
         "not-a-valid-legacy-token.ts".to_string(),
+        false,
     )
     .await;
 
@@ -1193,4 +1195,40 @@ async fn hls_entry_origin_reservation_tags_session_with_playback_id_atomically()
         "legacy HLS entry reservation must tag session playback_id atomically at creation"
     );
     app_state.connection_manager.release_provider_handle(reservation.provider_handle);
+}
+
+#[tokio::test]
+async fn tv_token_head_with_foreign_session_is_forbidden() {
+    let app_state = test_app_state();
+    let input = Arc::new(ConfigInput {
+        id: 77,
+        name: Arc::from("test-tv"),
+        input_type: InputType::TvChannel,
+        enabled: true,
+        ..ConfigInput::default()
+    });
+    let target = test_hls_share_target(true);
+    store_test_sources_with_target(&app_state, (*input).clone(), target.clone());
+    let user = app_state.app_config.get_user_credentials("hls-user").expect("test user should exist");
+    let token = crate::processing::parser::hls::create_hls_resource_token(
+        &app_state.get_encrypt_secret(),
+        Some("foreign-session"),
+        "tvchannel://test-tv::Prime/seg-000000.ts",
+        Some(crate::processing::parser::hls::HlsResourceKind::Media),
+        None,
+        None,
+    );
+    let response = super::super::hls_api_stream_resolved(
+        test_fingerprint(),
+        HeaderMap::new(),
+        Arc::clone(&app_state),
+        user,
+        Arc::new(target),
+        77,
+        42,
+        token,
+        true,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN, "HEAD on a TV token must validate the sealed session");
 }

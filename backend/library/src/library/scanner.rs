@@ -46,6 +46,7 @@ pub enum MediaGroup {
     Track {
         file: ScannedMediaFile,
         artist: String,
+        album_artist: Option<String>,
         album: String,
         title: String,
         track: Option<u32>,
@@ -87,8 +88,8 @@ impl MediaGrouper {
                 MediaClassification::Movie { metadata } => {
                     movies.push(MediaGroup::Movie { file, metadata: Box::new(metadata) });
                 }
-                MediaClassification::Music { artist, album, title, track, disc, year } => {
-                    tracks.push(MediaGroup::Track { file, artist, album, title, track, disc, year });
+                MediaClassification::Music { artist, album_artist, album, title, track, disc, year } => {
+                    tracks.push(MediaGroup::Track { file, artist, album_artist, album, title, track, disc, year });
                 }
                 MediaClassification::Series { key, metadata, season, episode, .. } => {
                     let auto_assigned_episode = metadata.episodes.is_empty() || metadata.seasons.is_empty();
@@ -177,6 +178,10 @@ pub struct ScannedMediaFile {
     /// files directly in the scan root. The classifier derives music
     /// artist and album names from these folders.
     pub relative_folders: Vec<String>,
+    /// The `name_pattern` of the scan directory that found this
+    /// file, when the directory sets one. `None` until the scanner
+    /// tags the file.
+    pub name_pattern: Option<String>,
 }
 
 impl ScannedMediaFile {
@@ -211,6 +216,7 @@ impl ScannedMediaFile {
             modified_timestamp,
             content_type,
             relative_folders: relative_folders(path, scan_root),
+            name_pattern: None,
         })
     }
 }
@@ -718,8 +724,11 @@ impl LibraryScanner {
                                 &entry_path,
                                 completeness,
                             )? {
-                                Some(media_file) => {
+                                Some(mut media_file) => {
                                     trace!("Found media file: {}", media_file.file_path);
+                                    if !scan_directory.name_pattern.trim().is_empty() {
+                                        media_file.name_pattern = Some(scan_directory.name_pattern.clone());
+                                    }
                                     files.push(media_file);
                                 }
                                 None => failed_paths.push(entry_path.clone()),
@@ -803,6 +812,8 @@ mod tests {
                 music_category: "Music".intern(),
             },
             thumbnails: tuliprox_core::model::ThumbnailConfig { enabled: false, width: 320, height: 180 },
+            max_radio_transcodes: 4,
+            max_channel_transcodes: 2,
         }
     }
 
@@ -823,6 +834,7 @@ mod tests {
             modified_timestamp,
             content_type,
             relative_folders: folder_components(Path::new(parent_path)),
+            name_pattern: None,
         }
     }
 
@@ -881,6 +893,7 @@ mod tests {
             content_type: LibraryContentType::Music,
             recursive: false,
             follow_symlinks: false,
+            name_pattern: String::new(),
         }];
 
         let files = LibraryScanner::new(config).scan_all().await.expect("scan_all");
@@ -908,6 +921,7 @@ mod tests {
                 content_type,
                 recursive: false,
                 follow_symlinks: false,
+                name_pattern: String::new(),
             }];
 
             let files = LibraryScanner::new(config).scan_all().await.expect("scan_all");
@@ -933,6 +947,7 @@ mod tests {
             content_type: LibraryContentType::Auto,
             recursive: false,
             follow_symlinks: false,
+            name_pattern: String::new(),
         }];
 
         let files = LibraryScanner::new(config).scan_all().await.expect("scan_all");
@@ -947,6 +962,7 @@ mod tests {
             content_type: LibraryContentType::Auto,
             recursive: true,
             follow_symlinks: true,
+            name_pattern: String::new(),
         }
     }
 
@@ -955,6 +971,7 @@ mod tests {
             input_type,
             enabled,
             directories: directories.iter().map(|name| std::sync::Arc::from(*name)).collect(),
+            radio: None,
             ..ConfigInput::default()
         })
     }
@@ -1008,6 +1025,7 @@ mod tests {
                 content_type: LibraryContentType::Auto,
                 recursive: false,
                 follow_symlinks: false,
+                name_pattern: String::new(),
             }];
             let files =
                 LibraryScanner::new(config).with_consumption(vec![consumption]).scan_all().await.expect("scan_all");
@@ -1038,6 +1056,7 @@ mod tests {
             content_type: LibraryContentType::Auto,
             recursive: false,
             follow_symlinks: false,
+            name_pattern: String::new(),
         }];
         let scanner = LibraryScanner::new(config).with_consumption(vec![DirectoryConsumption::default()]);
         assert!(scanner.scan_all().await.expect("best effort scan").is_empty());
@@ -1056,6 +1075,7 @@ mod tests {
                 content_type,
                 recursive: false,
                 follow_symlinks: false,
+                name_pattern: String::new(),
             }
         }
 
@@ -1099,6 +1119,7 @@ mod tests {
                 content_type,
                 recursive,
                 follow_symlinks: false,
+                name_pattern: String::new(),
             }
         }
 
@@ -1182,6 +1203,7 @@ mod tests {
                 content_type: LibraryContentType::Movie,
                 recursive,
                 follow_symlinks,
+                name_pattern: String::new(),
             }
         }
 

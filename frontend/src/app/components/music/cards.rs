@@ -3,7 +3,7 @@ use super::{
         play_album, reconcile_star_overrides, use_star_overrides, AlbumMenuButton, ArtistMenuButton,
         StarOverrideUpdate, TrackMenuButton,
     },
-    model::{track_subtitle, StarOverrides, COVER_SIZE_CARD, COVER_SIZE_SMALL},
+    model::{generated_cover, track_subtitle, StarOverrides, COVER_SIZE_CARD, COVER_SIZE_SMALL},
     player::provider::use_music_player,
 };
 use crate::{
@@ -11,7 +11,7 @@ use crate::{
     i18n::use_translation,
     services::cover_url_with_size,
 };
-use shared::model::{MusicAlbumDto, MusicArtistDto, MusicGenreDto, MusicTrackDto};
+use shared::model::{MusicAlbumDto, MusicArtistDto, MusicGenreDto, MusicRadioStationDto, MusicTrackDto};
 use std::{cell::RefCell, rc::Rc};
 use yew::prelude::*;
 
@@ -25,6 +25,12 @@ pub struct CoverImageProps {
     pub round: bool,
     #[prop_or_default]
     pub class: Classes,
+    /// Entity id for the generated cover shown without artwork.
+    #[prop_or_default]
+    pub generated_id: Option<String>,
+    /// Display name whose initials the generated cover shows.
+    #[prop_or_default]
+    pub generated_name: Option<String>,
 }
 
 #[component]
@@ -34,17 +40,33 @@ pub fn CoverImage(props: &CoverImageProps) -> Html {
         props.round.then_some("tp__music-tab__cover-box--round"),
         props.class.clone()
     );
-    match props.cover_url.as_deref().filter(|url| !url.is_empty()) {
-        Some(url) => html! {
+    if let Some(url) = props.cover_url.as_deref().filter(|url| !url.is_empty()) {
+        html! {
             <span {class}>
                 <img src={cover_url_with_size(url, props.size)} alt="" loading="lazy" decoding="async" />
             </span>
-        },
-        None => html! {
-            <span {class} aria-hidden="true">
-                <span class="tp__music-tab__cover-box__empty"><AppIcon name="Music" /></span>
-            </span>
-        },
+        }
+    } else {
+        let generated = props
+            .generated_id
+            .as_deref()
+            .filter(|id| !id.is_empty())
+            .map(|id| generated_cover(id, props.generated_name.as_deref().unwrap_or_default()));
+        match generated {
+            Some(cover) => html! {
+                <span {class} style={format!("--generated-hue: {}", cover.hue)} aria-hidden="true">
+                    <span class="tp__music-tab__cover-box__generated">
+                        <span class="tp__music-tab__cover-box__generated-initials">{ cover.initials }</span>
+                        <AppIcon name="Music" />
+                    </span>
+                </span>
+            },
+            None => html! {
+                <span {class} aria-hidden="true">
+                    <span class="tp__music-tab__cover-box__empty"><AppIcon name="Music" /></span>
+                </span>
+            },
+        }
     }
 }
 
@@ -91,7 +113,7 @@ pub fn TrackTile(props: &TrackTileProps) -> Html {
     html! {
         <div class="tp__music-tab__tile" key={track.id.clone()}>
             <div class="tp__music-tab__tile-cover">
-                <CoverImage cover_url={track.cover_url.clone()} size={COVER_SIZE_SMALL} />
+                <CoverImage cover_url={track.cover_url.clone()} size={COVER_SIZE_SMALL} generated_id={track.id.clone()} generated_name={track.title.clone()} />
                 <span class="tp__music-tab__tile-play">
                     <IconButton
                         name={format!("tile-play-{}", track.id)}
@@ -264,7 +286,7 @@ pub fn AlbumCard(props: &AlbumCardProps) -> Html {
     html! {
         <div class="tp__music-tab__album-card" key={album.id.clone()}>
             <div class="tp__music-tab__album-cover">
-                <CoverImage cover_url={album.cover_url.clone()} size={COVER_SIZE_CARD} />
+                <CoverImage cover_url={album.cover_url.clone()} size={COVER_SIZE_CARD} generated_id={album.id.clone()} generated_name={album.name.clone()} />
                 <span class="tp__music-tab__tile-play tp__music-tab__album-play">
                     <IconButton
                         name={format!("album-play-{}", album.id)}
@@ -323,7 +345,7 @@ pub fn ArtistCard(props: &ArtistCardProps) -> Html {
 
     html! {
         <div class="tp__music-tab__artist-card" key={artist.id.clone()}>
-            <CoverImage cover_url={artist.cover_url.clone()} size={COVER_SIZE_CARD} round=true />
+            <CoverImage cover_url={artist.cover_url.clone()} size={COVER_SIZE_CARD} round=true generated_id={artist.id.clone()} generated_name={artist.name.clone()} />
             <TextButton
                 name={format!("artist-title-{}", artist.id)}
                 class="tertiary tp__music-tab__tile-title"
@@ -376,6 +398,79 @@ pub fn GenreCard(props: &GenreCardProps) -> Html {
                 onclick={open}
             />
             <span class="tp__music-tab__tile-subtitle">{ counts }</span>
+        </div>
+    }
+}
+
+/// One radio station card: the logo or a generated initials tile
+/// over the theme accent, the name, the now playing track and a
+/// Live badge. The cover play button and the name start the live
+/// stream in the player engine.
+#[derive(Properties, PartialEq)]
+pub struct StationCardProps {
+    pub station: MusicRadioStationDto,
+    #[prop_or_default]
+    pub large: bool,
+}
+
+#[component]
+pub fn StationCard(props: &StationCardProps) -> Html {
+    let translate = use_translation();
+    let engine = use_music_player();
+    let station = &props.station;
+
+    let play = {
+        let engine = engine.clone();
+        let station = station.clone();
+        Callback::from(move |_: String| engine.play_station(station.clone()))
+    };
+    let play_cover = {
+        let play = play.clone();
+        Callback::from(move |_: (String, MouseEvent)| play.emit(String::new()))
+    };
+
+    let now_playing = station.now_playing.as_ref().map_or_else(String::new, |now_playing| {
+        if now_playing.artist.is_empty() {
+            now_playing.title.clone()
+        } else {
+            format!("{} - {}", now_playing.artist, now_playing.title)
+        }
+    });
+    let cover = match station.logo.as_deref().filter(|logo| !logo.is_empty()) {
+        Some(logo) => html! {
+            <span class="tp__music-tab__cover-box"><img src={logo.to_string()} alt="" loading="lazy" decoding="async" /></span>
+        },
+        None => html! {
+            <span class="tp__music-tab__cover-box tp__music-tab__station-tile" aria-hidden="true">
+                <span class="tp__music-tab__station-initials">{ super::player::live::station_initials(&station.name) }</span>
+            </span>
+        },
+    };
+
+    html! {
+        <div class={classes!("tp__music-tab__station-card", props.large.then_some("tp__music-tab__station-card--large"))} key={station.id.clone()}>
+            <div class="tp__music-tab__tile-cover">
+                { cover }
+                <span class="tp__music-tab__tile-play">
+                    <IconButton
+                        name={format!("station-play-{}", station.id)}
+                        icon="Play"
+                        hint={translate.t("LABEL.MUSIC_PLAY")}
+                        aria_label={translate.t("LABEL.MUSIC_PLAY")}
+                        onclick={play_cover}
+                    />
+                </span>
+                <span class="tp__music-tab__station-live-badge">{ translate.t("LABEL.MUSIC_LIVE") }</span>
+            </div>
+            <TextButton
+                name={format!("station-title-{}", station.id)}
+                class="tertiary tp__music-tab__tile-title"
+                title={station.name.clone()}
+                hint={Some(station.name.clone())}
+                aria_label={Some(station.name.clone())}
+                onclick={play}
+            />
+            <span class="tp__music-tab__tile-subtitle" title={now_playing.clone()}>{ now_playing }</span>
         </div>
     }
 }

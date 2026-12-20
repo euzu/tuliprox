@@ -197,7 +197,7 @@ inputs:
 | Parameter                 | Type   | Required | Default | Technical Impact & Background                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
 | ------------------------- | ------ | -------- | ------- | -----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------                  |
 | `name`                    | String | Yes      |         | Internal reference ID for Tuliprox. Must be strictly unique. Critical for persistent UUID generation!                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
-| `type`                    | Enum   | No       | `m3u`   | Allowed: `m3u`, `xtream`, `stalker`, `library`, `music_library`, `staged`, `emby`, `jellyfin`, `silo`, `plex` (see [Media server inputs](#27-media-server-inputs-plex-emby-jellyfin-silo)), [`plugin`](../plugins/events-notifications-inputs.md#input-providers), and `m3u_batch` / `xtream_batch` / `stalker_batch` (CSV offloading). Stalker inputs use the portal handshake/catalog flow instead of a plain playlist download.                                                                                                                                                                                           |
+| `type`                    | Enum   | No       | `m3u`   | Allowed: `m3u`, `xtream`, `stalker`, `library`, `music_library`, `staged`, `emby`, `jellyfin`, `silo`, `plex`, `music_radio` (see [Radio stations](radio.md)), [`plugin`](../plugins/events-notifications-inputs.md#input-providers), and `m3u_batch` / `xtream_batch` / `stalker_batch` (CSV offloading). Stalker inputs use the portal handshake/catalog flow instead of a plain playlist download.                                                                                                                                                                                                                        |
 | `url`                     | String | Yes      |         | The Provider URL. Tuliprox supports magic scheme prefixes: `http(s)://`, `file://`, `batch://`, and **`provider://my_failover_provider`** (for the Failover System above).                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
 | `username` / `password`   | String | Often    |         | Mandatory for `xtream` and for Stalker inputs using `credentials_only` or `mac_plus_credentials`. Stalker inputs using `mac_only` do not need them. `emby`, `jellyfin` and `silo` inputs may use them instead of a token (login bootstrap).                                                                                                                                                                                                                                                                                                                                                                                  |
 | `enabled`                 | Bool   | No       | `true`  | If `false`, this input is completely ignored in all processing, including all aliases. `account_disabled` (below) excludes only the root account: enabled aliases stay usable.                                                                                                                                                                                                                                                                                                                                                                                                                                               |
@@ -2557,8 +2557,8 @@ Every output block contains at least:
 
 | Parameter | Type   | Required | Default | Technical Impact & Background                                                                                                                                                                        |
 |:----------|:-------|:--------:|:--------|:-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| `type`    | Enum   |   Yes    |         | Output format type. Supported values include `xtream`, `m3u`, `strm`, and `hdhomerun`. This determines how Tuliprox serializes and serves the final playlist to downstream consumers.                |
-| `filter`  | String |    No    |         | Optional output-level filter applied after all target transformations. This allows Tuliprox to derive specialized output subsets from the same target without duplicating upstream processing logic. |
+| `type`    | Enum   |   Yes    |         | Output format type. Supported: `xtream`, `m3u`, `strm`, `hdhomerun`, `plugin`, `subsonic`. Determines serialization and serving of the final playlist.                                               |
+| `filter`  | String |    No    |         | Optional output-level filter applied after all target transformations (not accepted for `subsonic` outputs). Derives specialized output subsets from the same target without duplicating it.         |
 
 **Specific Output Properties** are defined for each type:
 
@@ -2873,6 +2873,38 @@ This binds the target to a configured HDHomeRun virtual tuner device from `confi
 | `device`     | String |   Yes    |         | Must match a device name defined in `config.yml`. This links the playlist target to a specific emulated tuner endpoint.                                                                      |
 | `username`   | String |   Yes    |         | Must match a user from `api-proxy.yml`. This determines which account context, access restrictions, and connection limits apply when clients consume the lineup through the tuner interface. |
 | `use_output` | Enum   |    No    |         | Selects whether the HDHomeRun stream URLs are based on `m3u` or `xtream` output behavior. This affects how playback URLs are generated and which delivery semantics back the tuner lineup.   |
+
+---
+
+### 5. Type `subsonic`
+
+```yaml
+output:
+  - type: subsonic
+```
+
+The `subsonic` output is a marker with no settings. It writes no playlist file; the target run still processes
+the target and persists its music catalog, which the music APIs serve per target. A target counts as having
+music only when it carries a `subsonic` output and at least one music input (`music_library` or `music_radio`):
+the Subsonic `/rest` API, the Web UI music API, and both radio lists then serve the target's music, and stay
+empty without the output. That gate alone does not switch on music browsing: `capabilities.music` and the
+catalog endpoints additionally require catalog tracks, as provided by a `music_library` input. A
+`music_radio`-only target supplies live radio stations, not catalog tracks, so browsing stays off until a
+catalog exists.
+
+The media fit is validated when the config loads:
+
+* A `subsonic` output on a target without a `music_library` or `music_radio` input is an error, and a target
+  takes at most one `subsonic` output.
+* An IPTV output (`xtream`, `m3u`, `strm`, `hdhomerun`) on a target whose inputs are only `music_library`
+  inputs is an error, so such a target takes only `subsonic` (and `plugin`) outputs. A `music_radio` input
+  feeds IPTV outputs too (its stations are live channels), so a radio-only target may carry a `subsonic`
+  output, IPTV outputs, or both.
+* Plugin outputs fit every target, and mixed targets with both music and IPTV inputs may combine every output
+  kind.
+* In the source editor, an output block only connects to a target whose current inputs feed it. When the last
+  fitting input is deleted or disconnected, the editor disconnects the output again (the block stays on the
+  canvas) and shows a note about it.
 
 ---
 

@@ -50,6 +50,7 @@ pub(super) fn playlist_webplayer(
 
 pub(super) async fn playlist_webplayer_stream(
     fingerprint: crate::auth::Fingerprint,
+    method: axum::http::Method,
     axum::extract::Path((token, target_id, cluster, stream_id)): axum::extract::Path<(String, u16, String, String)>,
     axum::extract::State(app_state): axum::extract::State<Arc<AppState>>,
     req_headers: axum::http::HeaderMap,
@@ -59,6 +60,10 @@ pub(super) async fn playlist_webplayer_stream(
     }
 
     let ctxt = try_result_bad_request!(ApiStreamContext::from_str(cluster.as_str()));
+    // Axum routes HEAD to this GET handler: a HEAD probe must
+    // reach the radio and TV branches as a headers-only request
+    // and never admit a user or take a listener slot.
+    let is_head = method == axum::http::Method::HEAD;
     let Some(target) = app_state.app_config.get_target_by_id(target_id) else {
         return axum::http::StatusCode::BAD_REQUEST.into_response();
     };
@@ -70,6 +75,7 @@ pub(super) async fn playlist_webplayer_stream(
             &app_state,
             target_id,
             ApiStreamRequest::from_access_token(ctxt, &token, &stream_id, ""),
+            is_head,
         )
         .await
         .into_response();
@@ -118,6 +124,7 @@ pub(super) async fn playlist_webplayer_stream(
         Some(source),
         Some(resolved_target.clone()),
         false,
+        is_head,
     )
     .await;
 

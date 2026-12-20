@@ -23,6 +23,10 @@ use std::{
 use web_sys::MouseEvent;
 use yew::{create_portal, platform::spawn_local, prelude::*};
 
+/// Whether the bulk discard may toast success: only when no file
+/// conflicted and no file failed or was skipped.
+fn discard_success_toast_visible(had_conflict: bool, had_failure: bool) -> bool { !had_conflict && !had_failure }
+
 fn portal_to_body(content: Html) -> Html {
     if let Some(body) = web_sys::window().and_then(|w| w.document()).and_then(|d| d.body()) {
         create_portal(content, body.into())
@@ -184,7 +188,15 @@ pub fn ExplorerOrphansView(props: &ExplorerOrphansViewProps) -> Html {
             spawn_local(async move {
                 // Fetch file revision; without it the discard would be a blind write.
                 let rev = match services.playlist.get_overrides(entry.scope, &entry.file).await {
-                    Ok(Some(file)) => file.revision,
+                    Ok(Some(file)) => {
+                        if let Some(err) =
+                            crate::app::components::playlist::explorer::bulk_tools::override_file_dto_error(&file)
+                        {
+                            services.toastr.error(err);
+                            return;
+                        }
+                        file.revision
+                    }
                     Ok(None) => String::new(),
                     Err(err) => {
                         services.toastr.error(err.to_string());
@@ -248,12 +260,23 @@ pub fn ExplorerOrphansView(props: &ExplorerOrphansViewProps) -> Html {
                 }
 
                 let mut had_conflict = false;
+                let mut had_failure = false;
                 for ((scope, file), items) in grouped {
                     let rev = match services.playlist.get_overrides(scope, &file).await {
-                        Ok(Some(f)) => f.revision,
+                        Ok(Some(f)) => {
+                            if let Some(err) =
+                                crate::app::components::playlist::explorer::bulk_tools::override_file_dto_error(&f)
+                            {
+                                services.toastr.error(err);
+                                had_failure = true;
+                                continue;
+                            }
+                            f.revision
+                        }
                         Ok(None) => String::new(),
                         Err(err) => {
                             services.toastr.error(err.to_string());
+                            had_failure = true;
                             continue;
                         }
                     };
@@ -267,13 +290,14 @@ pub fn ExplorerOrphansView(props: &ExplorerOrphansViewProps) -> Html {
                         }
                         Err(e) => {
                             services.toastr.error(e.to_string());
+                            had_failure = true;
                         }
                     }
                 }
 
                 if had_conflict {
                     services.toastr.warning(translate.t("MESSAGES.PLAYLIST_EXPLORER.SAVE_CONFLICT"));
-                } else {
+                } else if discard_success_toast_visible(had_conflict, had_failure) {
                     services.toastr.info(translate.t("LABEL.EXPLORER_DISCARD_SUCCESS"));
                 }
                 load_orphans.emit(());
@@ -640,6 +664,8 @@ pub fn ExplorerOrphansView(props: &ExplorerOrphansViewProps) -> Html {
 
 #[cfg(test)]
 mod tests {
+    use super::discard_success_toast_visible;
+
     #[test]
     fn orphan_file_classes_match_stylesheet() {
         let source = include_str!("orphans_view.rs").split("#[cfg(test)]").next().unwrap();
@@ -648,5 +674,13 @@ mod tests {
             assert!(source.contains(&format!("class=\"{class}\"")), "component does not use {class}");
             assert!(styles.contains(&format!(".{class}")), "stylesheet does not define .{class}");
         }
+    }
+
+    #[test]
+    fn discard_success_toast_needs_no_conflict_and_no_failure() {
+        assert!(discard_success_toast_visible(false, false));
+        assert!(!discard_success_toast_visible(true, false));
+        assert!(!discard_success_toast_visible(false, true));
+        assert!(!discard_success_toast_visible(true, true));
     }
 }

@@ -1,0 +1,82 @@
+schema_version: 1
+name: radio-station-shared-encoder
+tuliprox:
+  base_url: http://fixture.invalid
+  execution_mode: isolated_fixture
+  update_on_boot: true
+  bootstrap:
+    command: "${env:TULIPROX_TESTKIT_SUT_BINARY}"
+    arguments: ["-s", "-c", "{config_file}", "-i", "{source_file}", "-a", "{api_proxy_file}"]
+    readiness_url: "{base_url}/healthcheck"
+origin:
+  run_id: radio-station-shared-encoder
+actors:
+  - id: listener-a
+    agent: local
+    username: listener-one
+    user_agent: tuliprox-testkit/listener-a
+    client_ip: { mode: forwarded, value: 10.20.1.10 }
+  - id: listener-b
+    agent: local
+    username: listener-one
+    user_agent: tuliprox-testkit/listener-b
+    client_ip: { mode: forwarded, value: 10.20.1.11 }
+  - id: listener-c
+    agent: local
+    username: listener-one
+    user_agent: tuliprox-testkit/listener-c
+    client_ip: { mode: forwarded, value: 10.20.1.12 }
+  - id: limited-a
+    agent: local
+    username: limited-user
+    user_agent: tuliprox-testkit/limited-a
+    client_ip: { mode: forwarded, value: 10.20.1.20 }
+  - id: limited-b
+    agent: local
+    username: limited-user
+    user_agent: tuliprox-testkit/limited-b
+    client_ip: { mode: forwarded, value: 10.20.1.21 }
+radio:
+  station_name: Test Radio
+  artist: Testkit Artist
+  title: Test Tone
+steps:
+  - command_id: listen-1
+    radio_listen: { actor: listener-a, playback_id: pb-1 }
+  - command_id: listen-2
+    radio_listen: { actor: listener-b, playback_id: pb-2 }
+  - command_id: listen-3
+    radio_listen: { actor: listener-c, playback_id: pb-3 }
+  - command_id: check-icy
+    assert_icy: { playback_id: pb-1, stream_title_contains: "Testkit Artist - Test Tone" }
+  - command_id: check-icy-2
+    assert_icy: { playback_id: pb-2, stream_title_contains: "Testkit Artist - Test Tone" }
+  - command_id: check-icy-3
+    assert_icy: { playback_id: pb-3, stream_title_contains: "Testkit Artist - Test Tone" }
+  - command_id: check-one-encoder
+    assert_encoder_count: { equals: 1, timeout_millis: 10000 }
+  - command_id: limited-listen-1
+    radio_listen: { actor: limited-a, playback_id: pb-limited-1 }
+  - command_id: limited-listen-2
+    expect: rejected
+    radio_listen: { actor: limited-b, playback_id: pb-limited-2 }
+  - command_id: stop-limited-1
+    stop: { playback_id: pb-limited-1 }
+  - command_id: stop-1
+    stop: { playback_id: pb-1 }
+  - command_id: stop-2
+    stop: { playback_id: pb-2 }
+  - command_id: stop-3
+    stop: { playback_id: pb-3 }
+  - command_id: check-encoders-off
+    assert_encoder_count: { equals: 0, timeout_millis: 60000 }
+policy_contract:
+  user_access_control: true
+  users:
+    listener-one:
+      max_connections: 3
+      soft_connections: 0
+    limited-user:
+      max_connections: 1
+      soft_connections: 0
+  admission_strategies: []

@@ -24,6 +24,7 @@
     - [Metadata Updater & FFprobe](./configuration/metadata-update.md)
     - [Local Media Library](./configuration/local-library.md)
     - [Music API (Subsonic)](./configuration/music-api.md)
+    - [Radio Stations](./configuration/radio.md)
     - [Background Job Queue](./configuration/jobs.md)
   - [source.yml (Inputs, Panel API & Targets)](./configuration/source.md)
     - [Failover Groups & Stream Failover](./configuration/failover-groups.md)

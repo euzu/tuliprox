@@ -29,6 +29,20 @@ pub(crate) struct PlaybackIdReplacementEffect {
     pub(crate) ended_session_tokens: Vec<String>,
 }
 
+/// Work the replacement commit produced beyond the effect itself:
+/// the divergence snapshot, the active-user log flag, the capacity
+/// promotions, and the pending-binding generation captured with
+/// the placeholder. The caller runs it through
+/// [`ActiveUserManager::run_replacement_post_commit`] after it owns
+/// the effect, so a cancel in these awaits cannot drop the effect
+/// whose rows are already gone from the table.
+pub(crate) struct ReplacementPostCommit {
+    pub(crate) divergence_snapshot: Option<super::observability::DivergenceSnapshot>,
+    pub(crate) connection_changed: bool,
+    pub(crate) promotions: Vec<PromotionAction>,
+    pub(crate) placeholder_pending_generation: Option<u64>,
+}
+
 impl PlaybackLifecycle {
     /// Returns true for lifecycle states that own a counted admission lease.
     /// Both `Active` and `GraceActive` count — `GraceActive` is a provisional
@@ -696,7 +710,7 @@ impl ActiveUserManager {
         reason = "Replacing an old playback-id connection, creating/tagging the caller placeholder, and admitting it must share one write_connections critical section."
     )]
     pub(crate) async fn replace_playback_id_and_connection_admission_with_placeholder(
-        &self,
+        self: &Arc<Self>,
         username: &str,
         max_connections: u32,
         soft_connections: u16,
@@ -706,8 +720,13 @@ impl ActiveUserManager {
         session_token: Option<&str>,
         activate_unbound_session: bool,
         placeholder: Option<CreateUserSessionParams<'_>>,
-    ) -> (ConnectionAdmission, PlaybackIdReplacementEffect, Option<(u64, SessionIdentity)>) {
+    ) -> (ConnectionAdmission, PlaybackIdReplacementEffect, Option<(u64, SessionIdentity, bool)>, ReplacementPostCommit)
+    {
         self.gc();
+        let guard_token = crate::admission::placeholder_guard_token(
+            session_token,
+            placeholder.as_ref().map(|params| params.session_token),
+        );
 
         let (
             admission,
@@ -718,6 +737,7 @@ impl ActiveUserManager {
             promotions,
             divergence_snapshot,
             placeholder_info,
+            placeholder_pending_generation,
         ) = {
             let mut user_connections = self.write_connections().await;
             let mut matched_session_tokens: Vec<String> = Vec::new();
@@ -803,18 +823,20 @@ impl ActiveUserManager {
                 user_connections.mark_sessions_ended(matched_session_tokens.iter().cloned());
             }
 
-            let placeholder_info = if let Some(ref placeholder_params) = placeholder {
-                let (version, identity, placeholder_divergence) = self.ensure_user_session_placeholder_in_data(
-                    &mut user_connections,
-                    placeholder_params,
-                    Some(playback_id),
-                    true,
-                );
-                divergence_snapshot = placeholder_divergence;
-                Some((version, identity))
-            } else {
-                None
-            };
+            let (mut placeholder_info, placeholder_pending_generation) =
+                if let Some(ref placeholder_params) = placeholder {
+                    let (version, identity, placeholder_divergence, created, pending_generation) = self
+                        .ensure_user_session_placeholder_in_data(
+                            &mut user_connections,
+                            placeholder_params,
+                            Some(playback_id),
+                            true,
+                        );
+                    divergence_snapshot = placeholder_divergence;
+                    (Some((version, identity, created)), pending_generation)
+                } else {
+                    (None, None)
+                };
 
             if let Some(connection_data) = user_connections.by_key.get_mut(username) {
                 divergence_snapshot = Self::collect_divergence_snapshot(connection_data, username);
@@ -849,6 +871,20 @@ impl ActiveUserManager {
                     if let Some(kind) = reserved_kind {
                         connection_data.decrement_kind(kind);
                     }
+                }
+            }
+
+            // Admission and promotion writes above may have
+            // advanced the inserted placeholder's version: report
+            // the version as committed, so every guard armed from
+            // this info fences the session as it now stands.
+            if let Some((version, _, true)) = placeholder_info.as_mut() {
+                if let Some(session) = user_connections
+                    .by_key
+                    .get(username)
+                    .and_then(|data| data.sessions.iter().find(|session| session.token == guard_token))
+                {
+                    *version = session.transition_version;
                 }
             }
 
@@ -895,23 +931,41 @@ impl ActiveUserManager {
                 promotions,
                 divergence_snapshot,
                 placeholder_info,
+                placeholder_pending_generation,
             )
         };
 
         let _ = disconnected_addrs;
-        self.log_divergence_snapshot(divergence_snapshot).await;
-        if connection_changed {
-            self.log_active_user().await;
-        }
-        for action in promotions {
-            self.emit_promotion_update(username, action).await;
-        }
-
+        // Return the effect before any post-commit await: the old
+        // rows are already gone, so a cancel here would drop the
+        // teardown duties with nobody able to rebuild them. The
+        // caller owns the effect from this return and runs the
+        // post-commit work after its teardown.
         (
             admission,
             PlaybackIdReplacementEffect { removed_streams, ended_session_tokens: matched_session_tokens },
             placeholder_info,
+            ReplacementPostCommit {
+                divergence_snapshot,
+                connection_changed,
+                promotions,
+                placeholder_pending_generation,
+            },
         )
+    }
+
+    /// Runs the post-commit logs and promotions of one playback-id
+    /// replacement. Callers run this only after they own and tore
+    /// down the replacement effect, so a cancel here loses log
+    /// lines at most, never provider slots or sockets.
+    pub(crate) async fn run_replacement_post_commit(&self, username: &str, post_commit: ReplacementPostCommit) {
+        self.log_divergence_snapshot(post_commit.divergence_snapshot).await;
+        if post_commit.connection_changed {
+            self.log_active_user().await;
+        }
+        for action in post_commit.promotions {
+            self.emit_promotion_update(username, action).await;
+        }
     }
 
     pub async fn release_unbound_session_reservation(
@@ -923,8 +977,23 @@ impl ActiveUserManager {
     ) {
         let (connection_changed, user_removed, promotions, divergence_snapshot) = {
             let mut user_connections = self.write_connections().await;
-            user_connections.pending_member_bindings.remove(session_token);
-            let (connection_changed, user_removed, promotions, divergence_snapshot) = {
+            // Without the user or the session only an unfenced
+            // release may remove the binding: a versioned release
+            // cannot prove the standing binding is not a newer
+            // same-token staging, so it preserves it (it expires
+            // on its own). A live stream or a stale transition
+            // version below keeps it, behind the fence.
+            let session_missing = user_connections
+                .by_key
+                .get(username)
+                .is_none_or(|data| !data.sessions.iter().any(|session| session.token == session_token));
+            if session_missing {
+                if expected_transition_version.is_none() {
+                    user_connections.pending_member_bindings.remove(session_token);
+                }
+                return;
+            }
+            let (connection_changed, user_removed, promotions, divergence_snapshot, clear_pending_binding) = {
                 let Some(connection_data) = user_connections.by_key.get_mut(username) else {
                     return;
                 };
@@ -944,7 +1013,6 @@ impl ActiveUserManager {
                 {
                     return;
                 }
-
                 let mut connection_changed = false;
                 if connection_data.sessions[session_index].lifecycle.is_counted() {
                     let kind =
@@ -981,9 +1049,14 @@ impl ActiveUserManager {
                     && connection_data.sessions.is_empty();
                 let divergence_snapshot = Self::collect_divergence_snapshot(connection_data, username);
 
-                (connection_changed, user_removed, promotions, divergence_snapshot)
+                // Every fence passed to reach this point, so this
+                // release owns the token and its pending binding.
+                (connection_changed, user_removed, promotions, divergence_snapshot, true)
             };
 
+            if clear_pending_binding {
+                user_connections.pending_member_bindings.remove(session_token);
+            }
             if user_removed {
                 user_connections.by_key.remove(username);
             }

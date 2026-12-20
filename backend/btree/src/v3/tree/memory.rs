@@ -79,12 +79,14 @@ where
         filepath: &Path,
         sync_published_directory: impl FnOnce(&Path) -> io::Result<()>,
     ) -> io::Result<StoredDatabase> {
+        let mut ignored_published = false;
         let (stored, _) = Self::store_stream_exclusive_with_directory_sync(
             filepath,
             self.metadata.clone(),
             self.entries.iter(),
             &mut NoLeafIndex,
             sync_published_directory,
+            &mut ignored_published,
         )?;
         self.dirty = false;
         Ok(stored)
@@ -95,17 +97,36 @@ where
         metadata: BPlusTreeMetadata,
         entries: impl IntoIterator<Item = (K, V)>,
     ) -> io::Result<u64> {
-        with_exclusive_sidecar(filepath, || {
+        Self::store_sorted_published(filepath, metadata, entries).1
+    }
+
+    /// Like [`Self::store_sorted`], but the boolean reports whether
+    /// the database was renamed into place before any error, so a
+    /// committed database is never mistaken for an unpublished one.
+    pub fn store_sorted_published(
+        filepath: &Path,
+        metadata: BPlusTreeMetadata,
+        entries: impl IntoIterator<Item = (K, V)>,
+    ) -> (bool, io::Result<u64>) {
+        match with_exclusive_sidecar(filepath, || {
             recover_pending_under_existing_lock(filepath)?;
-            let (stored, _) = Self::store_stream_exclusive_with_directory_sync(
+            let mut published = false;
+            let stored = Self::store_stream_exclusive_with_directory_sync(
                 filepath,
                 metadata,
                 entries,
                 &mut NoLeafIndex,
                 sync_parent_directory,
-            )?;
-            Ok(stored.root_page_id)
-        })
+                &mut published,
+            );
+            match stored {
+                Ok((stored, _)) => Ok((published, Ok(stored.root_page_id))),
+                Err(error) => Ok((published, Err(error))),
+            }
+        }) {
+            Ok(outcome) => outcome,
+            Err(error) => (false, Err(error)),
+        }
     }
 
     pub fn store_sorted_with_index<SortKey: Ord + Serialize>(
@@ -114,7 +135,19 @@ where
         entries: impl IntoIterator<Item = (K, V)>,
         sort_key_extractor: impl Fn(&V) -> SortKey,
     ) -> io::Result<u64> {
-        with_exclusive_sidecar(filepath, || {
+        Self::store_sorted_with_index_published(filepath, metadata, entries, sort_key_extractor).1
+    }
+
+    /// Like [`Self::store_sorted_with_index`], but the boolean
+    /// reports whether the database rename landed before any error
+    /// (including a sorted-index publish failure after the rename).
+    pub fn store_sorted_with_index_published<SortKey: Ord + Serialize>(
+        filepath: &Path,
+        metadata: BPlusTreeMetadata,
+        entries: impl IntoIterator<Item = (K, V)>,
+        sort_key_extractor: impl Fn(&V) -> SortKey,
+    ) -> (bool, io::Result<u64>) {
+        match with_exclusive_sidecar(filepath, || {
             recover_pending_under_existing_lock(filepath)?;
             let iter = entries.into_iter();
             let capacity_hint = match iter.size_hint() {
@@ -122,23 +155,35 @@ where
                 _ => 0,
             };
             let mut collector = SortedLeafIndexCollector::new(sort_key_extractor, capacity_hint);
-            let (stored, identity) = Self::store_stream_exclusive_with_directory_sync(
+            let mut published = false;
+            let stored = Self::store_stream_exclusive_with_directory_sync(
                 filepath,
                 metadata,
                 iter,
                 &mut collector,
                 sync_parent_directory,
-            )?;
+                &mut published,
+            );
+            let (stored, identity) = match stored {
+                Ok(stored) => stored,
+                Err(error) => return Ok((published, Err(error))),
+            };
             let mut index_entries = collector.into_entries();
-            Self::publish_sorted_index_entries(
+            let indexed = Self::publish_sorted_index_entries(
                 filepath,
                 identity.database_id,
                 identity.generation,
                 stored.verification.live_entries,
                 &mut index_entries,
-            )?;
-            Ok(stored.root_page_id)
-        })
+            );
+            match indexed {
+                Ok(()) => Ok((published, Ok(stored.root_page_id))),
+                Err(error) => Ok((published, Err(error))),
+            }
+        }) {
+            Ok(outcome) => outcome,
+            Err(error) => (false, Err(error)),
+        }
     }
 
     fn store_stream_exclusive_with_directory_sync<KB, VB, I, C>(
@@ -147,6 +192,7 @@ where
         entries: I,
         collector: &mut C,
         sync_published_directory: impl FnOnce(&Path) -> io::Result<()>,
+        published: &mut bool,
     ) -> io::Result<(StoredDatabase, VerifiedIdentity)>
     where
         KB: Borrow<K>,
@@ -187,7 +233,12 @@ where
                 return Err(error);
             }
         };
-        publish_database_and_invalidate_sorted_index(&temp_path, filepath, sync_published_directory)?;
+        let (renamed, publish_result) =
+            publish_database_and_invalidate_sorted_index(&temp_path, filepath, sync_published_directory);
+        if renamed {
+            *published = true;
+        }
+        publish_result?;
         mark_verified(filepath, identity);
         Ok((StoredDatabase { root_page_id, verification }, identity))
     }

@@ -334,7 +334,7 @@ mod tests {
     #[test]
     fn shared_burst_secs_defaults_and_round_trips() -> Result<(), serde_json::Error> {
         let dto: StreamConfigDto = serde_json::from_str("{}")?;
-        assert_eq!(dto.shared_burst_secs, 3);
+        assert_eq!(dto.shared_burst_secs, 10);
         assert!(dto.is_empty());
         assert!(!serde_json::to_string(&dto)?.contains("shared_burst_secs"));
 

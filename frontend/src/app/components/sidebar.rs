@@ -18,6 +18,11 @@ use yew_hooks::use_mount;
 
 const TP_SIDEBAR_COLLAPSED_KEY: &str = "tp-sidebar-collapsed";
 
+/// Gates the 24/7 TV channel feature for this release. The TV views
+/// and editors stay in the tree; navigation, home and the source
+/// editor all check this one flag.
+pub(crate) const TV_CHANNELS_ENABLED: bool = false;
+
 #[derive(Debug, Copy, Clone, PartialEq)]
 enum CollapseState {
     AutoCollapsed,
@@ -159,6 +164,10 @@ fn nav_sections(access: &NavAccess) -> Vec<NavSection> {
                 (
                     access.show_streams_page && access.system_read,
                     NavEntry::new(ViewType::Streams, "Streams", "LABEL.STREAMS"),
+                ),
+                (
+                    access.system_read && TV_CHANNELS_ENABLED,
+                    NavEntry::new(ViewType::TvChannels, "Receiver", "LABEL.TV_CHANNELS"),
                 ),
                 (access.system_read, NavEntry::new(ViewType::Logs, "Log", "LABEL.LOGS")),
                 (access.jobs_read, NavEntry::new(ViewType::Jobs, "Hourglass", "LABEL.JOBS")),
@@ -591,6 +600,8 @@ mod tests {
         );
         let titles: Vec<_> = sections.iter().map(|section| section.title_key).collect();
         assert_eq!(titles, vec![None, Some("LABEL.SETTINGS"), Some("LABEL.PLAYLIST"), Some("LABEL.RECORDING")]);
+        const { assert!(!super::TV_CHANNELS_ENABLED) }
+        assert!(!views(&sections).contains(&ViewType::TvChannels));
     }
 
     #[test]

@@ -74,7 +74,7 @@ pub(super) fn stream_grace_period(
         waker,
         hold_stream,
         capacity_notify,
-        pending_provider_version,
+        pending_provider_fence,
         grace_active_version,
         grace_resolution_context,
         grace_kind,
@@ -304,16 +304,30 @@ pub(super) fn stream_grace_period(
                 // Resolve session lifecycle transitions.
                 // PendingProvider (Hold): activate on success, expire on failure.
                 if hold_stream {
-                    if let (Some(token), Some(version)) = (session_token.as_deref(), pending_provider_version) {
+                    if let (Some(token), Some((version, transition_version))) =
+                        (session_token.as_deref(), pending_provider_fence)
+                    {
                         let _transition_guard =
                             active_users.acquire_playback_transition(&pending_username, token).await;
                         if updated {
                             active_users
-                                .expire_pending_provider(&pending_username, token, version, pending_wake_source)
+                                .expire_pending_provider(
+                                    &pending_username,
+                                    token,
+                                    version,
+                                    transition_version,
+                                    pending_wake_source,
+                                )
                                 .await;
                         } else {
                             active_users
-                                .activate_pending_provider(&pending_username, token, version, pending_wake_source)
+                                .activate_pending_provider(
+                                    &pending_username,
+                                    token,
+                                    version,
+                                    transition_version,
+                                    pending_wake_source,
+                                )
                                 .await;
                         }
                     }
@@ -348,7 +362,9 @@ pub(super) fn stream_grace_period(
                 // Also resolve any session lifecycle to prevent inconsistent state:
                 // a PendingProvider / GraceActive session that was never resolved would cause
                 // the next admission attempt to incorrectly skip re-evaluation.
-                if let (Some(token), Some(version)) = (session_token_timeout.as_deref(), pending_provider_version) {
+                if let (Some(token), Some((version, transition_version))) =
+                    (session_token_timeout.as_deref(), pending_provider_fence)
+                {
                     let _transition_guard =
                         active_users_timeout.acquire_playback_transition(&pending_username_timeout, token).await;
                     active_users_timeout
@@ -356,6 +372,7 @@ pub(super) fn stream_grace_period(
                             &pending_username_timeout,
                             token,
                             version,
+                            transition_version,
                             PendingProviderWakeSource::Timeout,
                         )
                         .await;

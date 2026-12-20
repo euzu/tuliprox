@@ -12,6 +12,7 @@ use super::{
     },
     music_tab::MusicPageProps,
     spotify_import::SpotifyImportDialog,
+    track_metadata::use_music_edit,
     track_table::TrackTable,
 };
 use crate::{
@@ -234,6 +235,7 @@ pub fn AlbumPage(props: &AlbumPageProps) -> Html {
         let retry = retry.clone();
         Callback::from(move |()| retry.set(*retry + 1))
     };
+    let edit = use_music_edit();
     let hero_ref = use_hero_accent((*detail).as_ref().and_then(|loaded| loaded.1.album.cover_url.clone()));
     let detail_handle = detail.clone();
 
@@ -251,6 +253,22 @@ pub fn AlbumPage(props: &AlbumPageProps) -> Html {
 
     let album = &detail.album;
     let tracks = detail.tracks.clone();
+    let select_all_tracks = match &edit {
+        Some(controller) => {
+            let controller = (*controller).clone();
+            let all_tracks: Vec<MusicTrackDto> = detail.tracks.borrow().clone();
+            html! {
+                <TextButton
+                    name="album-select-all"
+                    icon="Check"
+                    class="secondary"
+                    title={translate.t("LABEL.MUSIC_SELECT_ALL_TRACKS")}
+                    onclick={Callback::from(move |_: String| controller.select_all(&all_tracks))}
+                />
+            }
+        }
+        None => html! {},
+    };
     let has_more = tracks.borrow().len() < detail.tracks_total;
     let load_next: Rc<dyn Fn()> = {
         let load_page = load_page.clone();
@@ -354,7 +372,7 @@ pub fn AlbumPage(props: &AlbumPageProps) -> Html {
     html! {
         <div class="tp__music-tab__page">
             <div class="tp__music-tab__hero tp__music-tab__hero--accent" ref={hero_ref}>
-                <CoverImage cover_url={album.cover_url.clone()} size={COVER_SIZE_LARGE} class="tp__music-tab__hero-cover" />
+                <CoverImage cover_url={album.cover_url.clone()} size={COVER_SIZE_LARGE} class="tp__music-tab__hero-cover" generated_id={album.id.clone()} generated_name={album.name.clone()} />
                 <div class="tp__music-tab__hero-text">
                     <h1 class="tp__music-tab__hero-title" title={album.name.clone()}>{ &album.name }</h1>
                     { artist_link }
@@ -363,6 +381,7 @@ pub fn AlbumPage(props: &AlbumPageProps) -> Html {
                         <TextButton name="album-play" icon="Play" class="primary" title={translate.t("LABEL.MUSIC_PLAY")} onclick={play} />
                         <TextButton name="album-shuffle" icon="Shuffle" class="secondary" title={translate.t("LABEL.MUSIC_SHUFFLE")} onclick={shuffle} />
                         <MusicStarButton kind={STAR_KIND_ALBUM} id={album.id.clone()} starred={album.starred} overrides={star_overrides.clone()} on_overrides={on_star_overrides.clone()} />
+                        { select_all_tracks }
                     </div>
                 </div>
             </div>
@@ -637,6 +656,7 @@ pub fn ArtistPage(props: &ArtistPageProps) -> Html {
         Callback::from(move |()| retry.set(*retry + 1))
     };
 
+    let edit = use_music_edit();
     let hero_ref = use_hero_accent((*detail).as_ref().and_then(|loaded| loaded.1.artist.cover_url.clone()));
     let detail_handle = detail.clone();
 
@@ -654,6 +674,22 @@ pub fn ArtistPage(props: &ArtistPageProps) -> Html {
 
     let artist = &detail.artist;
     let top_tracks = detail.top_tracks.clone();
+    let select_all_tracks = match &edit {
+        Some(controller) => {
+            let controller = (*controller).clone();
+            let all_tracks: Vec<MusicTrackDto> = detail.top_tracks.borrow().clone();
+            html! {
+                <TextButton
+                    name="artist-select-all"
+                    icon="Check"
+                    class="secondary"
+                    title={translate.t("LABEL.MUSIC_SELECT_ALL_TRACKS")}
+                    onclick={Callback::from(move |_: String| controller.select_all(&all_tracks))}
+                />
+            }
+        }
+        None => html! {},
+    };
     let has_more_tracks = top_tracks.borrow().len() < detail.top_tracks_total;
     let has_more_albums = detail.albums.borrow().len() < detail.albums_total;
     let has_more = has_more_tracks || has_more_albums;
@@ -709,7 +745,7 @@ pub fn ArtistPage(props: &ArtistPageProps) -> Html {
     html! {
         <div class="tp__music-tab__page">
             <div class="tp__music-tab__hero tp__music-tab__hero--accent" ref={hero_ref}>
-                <CoverImage cover_url={artist.cover_url.clone()} size={COVER_SIZE_LARGE} round=true class="tp__music-tab__hero-cover" />
+                <CoverImage cover_url={artist.cover_url.clone()} size={COVER_SIZE_LARGE} round=true class="tp__music-tab__hero-cover" generated_id={artist.id.clone()} generated_name={artist.name.clone()} />
                 <div class="tp__music-tab__hero-text">
                     <h1 class="tp__music-tab__hero-title" title={artist.name.clone()}>{ &artist.name }</h1>
                     <p class="tp__music-tab__hero-meta">{ meta }</p>
@@ -717,6 +753,7 @@ pub fn ArtistPage(props: &ArtistPageProps) -> Html {
                         <TextButton name="artist-play" icon="Play" class="primary" title={translate.t("LABEL.MUSIC_PLAY")} onclick={play} />
                         <TextButton name="artist-shuffle" icon="Shuffle" class="secondary" title={translate.t("LABEL.MUSIC_SHUFFLE")} onclick={shuffle} />
                         <MusicStarButton kind={STAR_KIND_ARTIST} id={artist.id.clone()} starred={artist.starred} overrides={star_overrides.clone()} on_overrides={on_star_overrides.clone()} />
+                        { select_all_tracks }
                     </div>
                 </div>
             </div>
@@ -1665,7 +1702,7 @@ pub fn PlaylistPage(props: &PlaylistPageProps) -> Html {
 
     let mosaic_covers = mosaic_cover_urls(&loaded.items.borrow(), 4);
     let mosaic = if mosaic_covers.is_empty() {
-        html! { <CoverImage cover_url={None} size={COVER_SIZE_CARD} class="tp__music-tab__hero-cover" /> }
+        html! { <CoverImage cover_url={None} size={COVER_SIZE_CARD} class="tp__music-tab__hero-cover" generated_id={loaded.playlist.id.clone()} generated_name={loaded.playlist.name.clone()} /> }
     } else {
         html! {
             <div class={classes!("tp__music-tab__mosaic", format!("tp__music-tab__mosaic--{}", mosaic_covers.len()))} aria-hidden="true">

@@ -1,7 +1,7 @@
 use super::{response::render_xml, subsonic_api_register};
 use crate::{
     api::model::create_test_app_state,
-    model::{ApiProxyConfig, Config, ConfigSource, ConfigTarget, SourcesConfig, SubsonicConfig},
+    model::{ApiProxyConfig, Config, ConfigInput, ConfigSource, ConfigTarget, SourcesConfig, SubsonicConfig},
 };
 use axum::{
     body::Body,
@@ -11,7 +11,8 @@ use axum::{
 use md5::Digest;
 use serde_json::{json, Value};
 use shared::model::{
-    ApiProxyConfigDto, NetworkAccessDto, PlayerFeaturesDto, ProxyUserCredentialsDto, ProxyUserStatus, TargetUserDto,
+    ApiProxyConfigDto, InputType, NetworkAccessDto, PlayerFeaturesDto, ProxyUserCredentialsDto, ProxyUserStatus,
+    TargetUserDto,
 };
 use std::sync::Arc;
 use tower::ServiceExt;
@@ -45,6 +46,37 @@ fn test_state(enabled: bool, legacy: bool) -> Arc<crate::api::model::AppState> {
     test_state_with_storage(enabled, legacy, None)
 }
 
+fn test_target_outputs() -> Vec<tuliprox_core::model::TargetOutput> {
+    vec![
+        tuliprox_core::model::TargetOutput::Xtream(tuliprox_core::model::XtreamTargetOutput::from(
+            &shared::model::XtreamTargetOutputDto::default(),
+        )),
+        tuliprox_core::model::TargetOutput::M3u(tuliprox_core::model::M3uTargetOutput::from(
+            &shared::model::M3uTargetOutputDto::default(),
+        )),
+        tuliprox_core::model::TargetOutput::Subsonic(tuliprox_core::model::SubsonicTargetOutput::default()),
+    ]
+}
+
+fn radio_test_input() -> Arc<ConfigInput> {
+    Arc::new(ConfigInput {
+        name: Arc::from("test-radio"),
+        input_type: InputType::MusicRadio,
+        enabled: true,
+        options: Some(crate::model::ConfigInputOptions {
+            flags: crate::model::ConfigInputFlags::XtreamLiveStreamUsePrefix.into(),
+            ..crate::model::ConfigInputOptions::defaults().clone()
+        }),
+        radio: Some(tuliprox_core::model::RadioInputConfig {
+            stations: vec![
+                tuliprox_core::model::RadioStation { name: Arc::from("Jazz"), ..Default::default() },
+                tuliprox_core::model::RadioStation { name: Arc::from("Blues"), ..Default::default() },
+            ],
+        }),
+        ..ConfigInput::default()
+    })
+}
+
 fn test_state_with_storage(
     enabled: bool,
     legacy: bool,
@@ -73,7 +105,7 @@ fn test_state_with_storage(
         options: None,
         sort: None,
         filter: tuliprox_core::model::StagedFilter::default(),
-        output: Vec::new(),
+        output: test_target_outputs(),
         rename: None,
         mapping_ids: None,
         mapping: Arc::default(),
@@ -86,9 +118,18 @@ fn test_state_with_storage(
     let mut other = (*target).clone();
     other.id = 2;
     other.name = "other".into();
+    let music_input = Arc::new(ConfigInput {
+        name: Arc::from("musicin"),
+        input_type: InputType::MusicLibrary,
+        ..ConfigInput::default()
+    });
+    let radio_input = radio_test_input();
     let sources = SourcesConfig {
-        inputs: Vec::new(),
-        sources: vec![ConfigSource { inputs: Vec::new(), targets: vec![target, Arc::new(other)] }],
+        inputs: vec![music_input, radio_input],
+        sources: vec![ConfigSource {
+            inputs: vec![Arc::from("musicin"), Arc::from("test-radio")],
+            targets: vec![target, Arc::new(other)],
+        }],
         ..Default::default()
     };
     state.app_config.sources.store(Arc::new(sources));
@@ -529,7 +570,13 @@ fn fixture_track(_path: &str, title: &str, artist: &str, album_artist: &str, alb
 }
 
 fn music_dir(path: String) -> MusicScanDir {
-    MusicScanDir { path, name: String::new(), content_type: shared::model::LibraryContentType::Music, recursive: true }
+    MusicScanDir {
+        path,
+        name: String::new(),
+        content_type: shared::model::LibraryContentType::Music,
+        recursive: true,
+        name_pattern: String::new(),
+    }
 }
 
 fn build_fixture_index() -> MusicIndex {
@@ -1451,12 +1498,14 @@ fn media_state(temp_root: &std::path::Path) -> (Arc<crate::api::model::AppState>
             name: String::new(),
             content_type: shared::model::LibraryContentType::Music,
             recursive: true,
+            name_pattern: String::new(),
         },
         MusicScanDir {
             path: path_text(&foreign),
             name: String::new(),
             content_type: shared::model::LibraryContentType::Music,
             recursive: true,
+            name_pattern: String::new(),
         },
     ];
     let index = MusicIndex::build(&entries, &dirs, "The");
@@ -1485,6 +1534,8 @@ fn media_state(temp_root: &std::path::Path) -> (Arc<crate::api::model::AppState>
                 music_category: Arc::from(""),
             },
             thumbnails: crate::model::ThumbnailConfig { enabled: false, width: 320, height: 180 },
+            max_radio_transcodes: 4,
+            max_channel_transcodes: 2,
         });
         config.storage_dir = path_text(&storage);
         state.app_config.config.store(Arc::new(config));
@@ -1676,6 +1727,7 @@ fn linked_state(temp_root: &std::path::Path, follow_symlinks: bool) -> (Arc<crat
         name: String::new(),
         content_type: shared::model::LibraryContentType::Music,
         recursive: true,
+        name_pattern: String::new(),
     }];
     let index = MusicIndex::build(&entries, &dirs, "The");
     let fixture = Fixture { index: Arc::new(index.clone()), _storage_dir: None };
@@ -1706,6 +1758,8 @@ fn linked_state(temp_root: &std::path::Path, follow_symlinks: bool) -> (Arc<crat
                 music_category: Arc::from(""),
             },
             thumbnails: crate::model::ThumbnailConfig { enabled: false, width: 320, height: 180 },
+            max_radio_transcodes: 4,
+            max_channel_transcodes: 2,
         });
         config.storage_dir = path_text(&storage);
         state.app_config.config.store(Arc::new(config));
@@ -1739,6 +1793,7 @@ fn nested_disabled_state(temp_root: &std::path::Path) -> (Arc<crate::api::model:
         name: String::new(),
         content_type: shared::model::LibraryContentType::Music,
         recursive: true,
+        name_pattern: String::new(),
     }];
     let index = MusicIndex::build(&entries, &dirs, "The");
     let fixture = Fixture { index: Arc::new(index.clone()), _storage_dir: None };
@@ -1771,6 +1826,8 @@ fn nested_disabled_state(temp_root: &std::path::Path) -> (Arc<crate::api::model:
                 music_category: Arc::from(""),
             },
             thumbnails: crate::model::ThumbnailConfig { enabled: false, width: 320, height: 180 },
+            max_radio_transcodes: 4,
+            max_channel_transcodes: 2,
         });
         config.storage_dir = path_text(&storage);
         state.app_config.config.store(Arc::new(config));
@@ -1897,6 +1954,7 @@ fn transcode_state(temp_root: &std::path::Path) -> Option<(Arc<crate::api::model
         name: String::new(),
         content_type: shared::model::LibraryContentType::Music,
         recursive: true,
+        name_pattern: String::new(),
     }];
     let index = MusicIndex::build(&entries, &dirs, "The");
     let fixture = Fixture { index: Arc::new(index.clone()), _storage_dir: None };
@@ -1926,6 +1984,8 @@ fn transcode_state(temp_root: &std::path::Path) -> Option<(Arc<crate::api::model
                 music_category: Arc::from(""),
             },
             thumbnails: crate::model::ThumbnailConfig { enabled: false, width: 320, height: 180 },
+            max_radio_transcodes: 4,
+            max_channel_transcodes: 2,
         });
         config.storage_dir = path_text(&storage);
         state.app_config.config.store(Arc::new(config));
@@ -2205,6 +2265,7 @@ async fn indexes_and_artists_report_the_index_snapshot_articles() {
         name: String::new(),
         content_type: shared::model::LibraryContentType::Music,
         recursive: true,
+        name_pattern: String::new(),
     }];
     let (state, _fixture) = state_with_index(MusicIndex::build(&entries, &dirs, "El"));
     let auth = auth_query("alice", "musicpass");
@@ -2238,12 +2299,14 @@ async fn search_folder_filter_pages_without_shrinking() {
             name: String::new(),
             content_type: shared::model::LibraryContentType::Music,
             recursive: true,
+            name_pattern: String::new(),
         },
         MusicScanDir {
             path: "/two".to_string(),
             name: String::new(),
             content_type: shared::model::LibraryContentType::Music,
             recursive: true,
+            name_pattern: String::new(),
         },
     ];
     let (state, fixture) = state_with_index(MusicIndex::build(&entries, &dirs, "The"));
@@ -2281,6 +2344,7 @@ async fn disc_titles_carry_their_disc_numbers() {
         name: String::new(),
         content_type: shared::model::LibraryContentType::Music,
         recursive: true,
+        name_pattern: String::new(),
     }];
     let (state, fixture) = state_with_index(MusicIndex::build(&entries, &dirs, "The"));
     let auth = auth_query("alice", "musicpass");
@@ -4789,7 +4853,9 @@ fn view_target(name: &str, id: u16) -> Arc<ConfigTarget> {
         options: None,
         sort: None,
         filter: tuliprox_core::model::StagedFilter::default(),
-        output: Vec::new(),
+        output: vec![tuliprox_core::model::TargetOutput::Subsonic(
+            tuliprox_core::model::SubsonicTargetOutput::default(),
+        )],
         rename: None,
         mapping_ids: None,
         mapping: Arc::default(),
@@ -4831,9 +4897,13 @@ fn view_test_state(storage: &std::path::Path) -> (Arc<crate::api::model::AppStat
     };
     let state = create_test_app_state(config);
     let sources = SourcesConfig {
-        inputs: Vec::new(),
+        inputs: vec![Arc::new(ConfigInput {
+            name: Arc::from("musicin"),
+            input_type: InputType::MusicLibrary,
+            ..ConfigInput::default()
+        })],
         sources: vec![ConfigSource {
-            inputs: Vec::new(),
+            inputs: vec![Arc::from("musicin")],
             targets: vec![view_target("genre-target", 1), view_target("url-target", 2), view_target("empty-target", 3)],
         }],
         ..Default::default()
@@ -4883,12 +4953,14 @@ fn view_test_state(storage: &std::path::Path) -> (Arc<crate::api::model::AppStat
             name: "one".to_string(),
             content_type: shared::model::LibraryContentType::Music,
             recursive: true,
+            name_pattern: String::new(),
         },
         MusicScanDir {
             path: "/two".to_string(),
             name: "two".to_string(),
             content_type: shared::model::LibraryContentType::Music,
             recursive: true,
+            name_pattern: String::new(),
         },
     ];
     let index = MusicIndex::build(&entries, &dirs, "The");
@@ -5784,4 +5856,442 @@ async fn subsonic_stream_registers_as_local_audio() {
     assert_eq!(streams.len(), 1, "the stream stays registered while its body lives");
     assert_eq!(streams[0].channel.item_type, shared::model::PlaylistItemType::LocalAudio);
     drop(response);
+}
+
+async fn persist_radio_station(
+    state: &Arc<crate::api::model::AppState>,
+    target_name: &str,
+    station_name: &str,
+    outputs: Vec<tuliprox_core::model::TargetOutput>,
+) {
+    use shared::model::{PlaylistGroup, PlaylistItem, PlaylistItemHeader, PlaylistItemType, XtreamCluster};
+    use std::sync::Arc as StdArc;
+    let station_id = shared::model::radio_station_id("test-radio", station_name);
+    let url: StdArc<str> = shared::model::radio_station_url(&station_id).into();
+    let mut groups = vec![PlaylistGroup {
+        id: 0,
+        title: StdArc::from("test-radio"),
+        channels: vec![PlaylistItem {
+            header: PlaylistItemHeader {
+                uuid: shared::utils::generate_local_playlist_uuid("test-radio", PlaylistItemType::Live, &url),
+                id: station_id.clone().into(),
+                name: StdArc::from(station_name),
+                title: StdArc::from(station_name),
+                group: StdArc::from("test-radio"),
+                logo: StdArc::from(""),
+                input_url: StdArc::clone(&url),
+                url,
+                xtream_cluster: XtreamCluster::Live,
+                item_type: PlaylistItemType::Live,
+                input_name: StdArc::from("test-radio"),
+                ..PlaylistItemHeader::default()
+            },
+        }],
+        xtream_cluster: XtreamCluster::Live,
+    }];
+    let target = Arc::new(ConfigTarget {
+        managed_channels: Vec::new(),
+        curation: None,
+        id: 1,
+        enabled: true,
+        name: target_name.into(),
+        options: None,
+        sort: None,
+        filter: tuliprox_core::model::StagedFilter::default(),
+        output: outputs,
+        rename: None,
+        mapping_ids: None,
+        mapping: Arc::default(),
+        favourites: None,
+        processing_order: shared::model::ProcessingOrder::default(),
+        execution_plan: tuliprox_core::model::TargetExecutionPlan::default(),
+        watch: None,
+        use_memory_cache: false,
+    });
+    tuliprox_repository::persist_playlist(
+        &state.app_config,
+        &mut groups,
+        None,
+        &target,
+        Some(&state.playlists),
+        tuliprox_repository::TargetPlaylistPersistOptions::default(),
+    )
+    .await
+    .expect("radio playlist persists");
+}
+
+#[tokio::test]
+async fn internet_radio_stations_list_visible_stations_per_target() {
+    let dir = tempfile::TempDir::new().expect("temp dir");
+    let state = test_state_with_storage(true, false, Some(dir.path()));
+    let iptv_outputs = || {
+        vec![
+            tuliprox_core::model::TargetOutput::Xtream(tuliprox_core::model::XtreamTargetOutput::from(
+                &shared::model::XtreamTargetOutputDto::default(),
+            )),
+            tuliprox_core::model::TargetOutput::M3u(tuliprox_core::model::M3uTargetOutput::from(
+                &shared::model::M3uTargetOutputDto::default(),
+            )),
+        ]
+    };
+    persist_radio_station(&state, "main", "Jazz", iptv_outputs()).await;
+    persist_radio_station(&state, "other", "Blues", iptv_outputs()).await;
+
+    let auth = auth_query("alice", "musicpass");
+    let (status, body) =
+        call(&state, Method::GET, &format!("/rest/getInternetRadioStations?f=json&{auth}"), None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let stations =
+        payload_of(&body)["internetRadioStations"]["internetRadioStation"].as_array().expect("station list").clone();
+    assert_eq!(stations.len(), 1, "{body}");
+    assert_eq!(stations[0]["id"], "test-radio::Jazz");
+    assert_eq!(stations[0]["name"], "Jazz");
+    assert_eq!(stations[0]["homePageUrl"], "");
+    let stream_url = stations[0]["streamUrl"].as_str().expect("stream url");
+    assert!(stream_url.contains("/rest/stream?id="), "music password user live url: {stream_url}");
+    assert!(stream_url.contains("&u=alice&"), "stream url carries the username: {stream_url}");
+    assert!(!stream_url.contains("alicepass"), "stream url must not leak the IPTV password: {stream_url}");
+
+    let auth = auth_query("mallory", "mallorymusic");
+    let (status, body) =
+        call(&state, Method::GET, &format!("/rest/getInternetRadioStations?f=json&{auth}"), None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let stations =
+        payload_of(&body)["internetRadioStations"]["internetRadioStation"].as_array().expect("station list").clone();
+    assert_eq!(stations.len(), 1, "{body}");
+    assert_eq!(stations[0]["id"], "test-radio::Blues");
+    assert_eq!(stations[0]["name"], "Blues");
+    assert!(stations[0]["streamUrl"].as_str().unwrap().contains("/rest/stream?id="));
+    assert!(!stations[0]["streamUrl"].as_str().unwrap().contains("mallorypass"));
+
+    let auth = auth_query("alice", "musicpass");
+    let (status, _) = call(&state, Method::GET, &format!("/rest/createInternetRadioStation?f=json&{auth}"), None).await;
+    assert_eq!(status, StatusCode::NOT_IMPLEMENTED, "create stays unimplemented");
+    let (status, _) = call(&state, Method::GET, &format!("/rest/deleteInternetRadioStation?f=json&{auth}"), None).await;
+    assert_eq!(status, StatusCode::NOT_IMPLEMENTED, "delete stays unimplemented");
+}
+
+fn remove_subsonic_outputs(state: &Arc<crate::api::model::AppState>) {
+    let mut sources = state.app_config.sources.load_full();
+    for source in &mut Arc::make_mut(&mut sources).sources {
+        for target in &mut source.targets {
+            Arc::make_mut(target)
+                .output
+                .retain(|output| !matches!(output, tuliprox_core::model::TargetOutput::Subsonic(_)));
+        }
+    }
+    state.app_config.sources.store(sources);
+}
+
+#[tokio::test]
+async fn music_folders_empty_without_the_subsonic_output() {
+    let dir = tempfile::TempDir::new().expect("temp dir");
+    let (state, _fixture) = view_test_state(dir.path());
+    let genre = auth_query("genreuser", "genpass");
+
+    let (_, body) = call(&state, Method::GET, &format!("/rest/getMusicFolders?f=json&{genre}"), None).await;
+    assert_eq!(
+        payload_of(&body)["musicFolders"],
+        json!({"musicFolder": [{"id": 1, "name": "one"}, {"id": 2, "name": "two"}]}),
+        "with subsonic output: {body}"
+    );
+
+    remove_subsonic_outputs(&state);
+
+    let (_, body) = call(&state, Method::GET, &format!("/rest/getMusicFolders?f=json&{genre}"), None).await;
+    assert_eq!(payload_of(&body)["musicFolders"], json!({}), "without subsonic output: {body}");
+}
+
+#[tokio::test]
+async fn internet_radio_list_follows_the_subsonic_gate() {
+    let dir = tempfile::TempDir::new().expect("temp dir");
+    let state = test_state_with_storage(true, false, Some(dir.path()));
+    persist_radio_station(
+        &state,
+        "main",
+        "Jazz",
+        vec![tuliprox_core::model::TargetOutput::Subsonic(tuliprox_core::model::SubsonicTargetOutput::default())],
+    )
+    .await;
+
+    let auth = auth_query("alice", "musicpass");
+    let (status, body) =
+        call(&state, Method::GET, &format!("/rest/getInternetRadioStations?f=json&{auth}"), None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let stations =
+        payload_of(&body)["internetRadioStations"]["internetRadioStation"].as_array().expect("station list").clone();
+    assert_eq!(stations.len(), 1, "{body}");
+    assert_eq!(stations[0]["id"], "test-radio::Jazz");
+    assert_eq!(stations[0]["name"], "Jazz");
+
+    remove_subsonic_outputs(&state);
+
+    let (status, body) =
+        call(&state, Method::GET, &format!("/rest/getInternetRadioStations?f=json&{auth}"), None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let stations =
+        payload_of(&body)["internetRadioStations"]["internetRadioStation"].as_array().expect("station list").clone();
+    assert_eq!(stations.len(), 0, "without subsonic output: {body}");
+}
+
+#[tokio::test]
+async fn internet_radio_stations_supports_m3u_only_and_subsonic_only_targets() {
+    use tuliprox_core::model::{M3uTargetOutput, SubsonicTargetOutput, TargetOutput};
+    let dir = tempfile::TempDir::new().expect("tempdir");
+    let state = test_state_with_storage(true, false, Some(dir.path()));
+
+    // M3U-only + Subsonic target: persisted M3U playlist item must produce an HTTP /m3u-stream URL, not radio://.
+    let m3u_subsonic_outputs = vec![
+        TargetOutput::M3u(M3uTargetOutput::from(&shared::model::M3uTargetOutputDto::default())),
+        TargetOutput::Subsonic(SubsonicTargetOutput::default()),
+    ];
+    let mut sources = state.app_config.sources.load_full();
+    {
+        let sources_mut = Arc::make_mut(&mut sources);
+        let main_target = Arc::make_mut(&mut sources_mut.sources[0].targets[0]);
+        main_target.output = m3u_subsonic_outputs.clone();
+        let other_target = Arc::make_mut(&mut sources_mut.sources[0].targets[1]);
+        other_target.output = vec![TargetOutput::Subsonic(SubsonicTargetOutput::default())];
+        sources_mut.sources[0].inputs.push(Arc::from("test-radio"));
+    }
+    state.app_config.sources.store(sources);
+    persist_radio_station(&state, "main", "Jazz", m3u_subsonic_outputs).await;
+
+    let alice_auth = auth_query("alice", "musicpass");
+    let req = Request::builder()
+        .method(Method::GET)
+        .uri(format!("/rest/getInternetRadioStations?f=json&{alice_auth}"))
+        .header("host", "radio.test")
+        .body(Body::empty())
+        .expect("request builds");
+    let resp = router(&state).oneshot(req).await.expect("router answers");
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = String::from_utf8(axum::body::to_bytes(resp.into_body(), 1_000_000).await.unwrap().to_vec()).unwrap();
+    let stations =
+        payload_of(&body)["internetRadioStations"]["internetRadioStation"].as_array().expect("station list").clone();
+    assert_eq!(stations.len(), 1, "{body}");
+    let m3u_url = stations[0]["streamUrl"].as_str().expect("streamUrl");
+    assert!(
+        m3u_url.starts_with("http://radio.test/rest/stream?") && !m3u_url.starts_with("radio://"),
+        "m3u-only target of a music password user must return HTTP /rest/stream URL: {m3u_url}"
+    );
+    assert!(!m3u_url.contains("alicepass"), "m3u URL must not leak the IPTV password: {m3u_url}");
+
+    // Subsonic-only target (`other`): no IPTV playlist exists; stations resolve from music_radio input and stream via /rest/stream.
+    let mallory_auth = auth_query("mallory", "mallorymusic");
+    let req = Request::builder()
+        .method(Method::GET)
+        .uri(format!("/rest/getInternetRadioStations?f=json&{mallory_auth}"))
+        .header("host", "radio.test")
+        .body(Body::empty())
+        .expect("request builds");
+    let resp = router(&state).oneshot(req).await.expect("router answers");
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = String::from_utf8(axum::body::to_bytes(resp.into_body(), 1_000_000).await.unwrap().to_vec()).unwrap();
+    let stations =
+        payload_of(&body)["internetRadioStations"]["internetRadioStation"].as_array().expect("station list").clone();
+    assert_eq!(stations.len(), 2, "subsonic-only target must list configured radio stations: {body}");
+    assert_eq!(stations[0]["id"], "test-radio::Jazz");
+    assert_eq!(stations[1]["id"], "test-radio::Blues");
+    let subsonic_url = stations[0]["streamUrl"].as_str().expect("streamUrl");
+    assert!(subsonic_url.starts_with("http://radio.test/rest/stream?"), "subsonic-only streamUrl: {subsonic_url}");
+    let path_and_query = subsonic_url.strip_prefix("http://radio.test").expect("strip host");
+    let head_req = Request::builder().method(Method::HEAD).uri(path_and_query).body(Body::empty()).unwrap();
+    let head_resp = router(&state).oneshot(head_req).await.expect("router answers");
+    assert_eq!(head_resp.status(), StatusCode::OK, "returned subsonic radio URL must answer HEAD 200 OK");
+    assert_eq!(head_resp.headers().get("content-type").unwrap(), "audio/mpeg");
+    assert_eq!(head_resp.headers().get("icy-name").unwrap(), "Jazz");
+}
+
+#[tokio::test]
+async fn m3u_radio_url_ignores_web_ui_path_and_percent_encodes_spaces() {
+    use tuliprox_core::model::{M3uTargetOutput, SubsonicTargetOutput, TargetOutput, WebUiConfig};
+    let dir = tempfile::TempDir::new().expect("tempdir");
+    let state = test_state_with_storage(true, false, Some(dir.path()));
+
+    let mut config = (*state.app_config.config.load_full()).clone();
+    config.web_ui = Some(WebUiConfig::from(&shared::model::WebUiConfigDto {
+        enabled: true,
+        user_ui_enabled: true,
+        path: Some("ui".to_string()),
+        ..Default::default()
+    }));
+    state.app_config.config.store(Arc::new(config));
+
+    let m3u_subsonic_outputs = vec![
+        TargetOutput::M3u(M3uTargetOutput::from(&shared::model::M3uTargetOutputDto::default())),
+        TargetOutput::Subsonic(SubsonicTargetOutput::default()),
+    ];
+    let mut sources = state.app_config.sources.load_full();
+    {
+        let sources_mut = Arc::make_mut(&mut sources);
+        let main_target = Arc::make_mut(&mut sources_mut.sources[0].targets[0]);
+        main_target.output = m3u_subsonic_outputs.clone();
+    }
+    state.app_config.sources.store(sources);
+
+    let mut spaced = user("alice smith", "pass word", None, true);
+    spaced.proxy = shared::model::ProxyType::Reverse(None);
+    let dto = ApiProxyConfigDto {
+        user: vec![TargetUserDto { target: "main".to_string(), credentials: vec![spaced] }],
+        ..Default::default()
+    };
+    let mut api_proxy = ApiProxyConfig::from(&dto);
+    for target_user in &mut api_proxy.user {
+        for credentials in &mut target_user.credentials {
+            Arc::make_mut(credentials).resolve_plan(&std::collections::HashMap::new());
+        }
+    }
+    state.app_config.set_api_proxy(api_proxy).expect("api proxy stays valid");
+    state.subsonic_users.seed_accounts_for_test(&[("alice smith", Some("spaced-id"))]);
+    persist_radio_station(&state, "main", "Jazz", m3u_subsonic_outputs).await;
+
+    let auth = auth_query("alice smith", "pass word").replace("u=alice smith", "u=alice%20smith");
+    let req = Request::builder()
+        .method(Method::GET)
+        .uri(format!("/rest/getInternetRadioStations?f=json&{auth}"))
+        .header("host", "radio.test")
+        .body(Body::empty())
+        .expect("request builds");
+    let resp = router(&state).oneshot(req).await.expect("router answers");
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = String::from_utf8(axum::body::to_bytes(resp.into_body(), 1_000_000).await.unwrap().to_vec()).unwrap();
+    let stations =
+        payload_of(&body)["internetRadioStations"]["internetRadioStation"].as_array().expect("station list").clone();
+    assert_eq!(stations.len(), 1, "{body}");
+    let url = stations[0]["streamUrl"].as_str().expect("streamUrl");
+    assert!(
+        url.starts_with("http://radio.test/m3u-stream/alice%20smith/pass%20word/"),
+        "m3u URL must omit web_ui.path and percent-encode spaces: {url}"
+    );
+}
+
+#[tokio::test]
+async fn internet_radio_url_for_music_password_user_uses_rest_stream_without_iptv_password() {
+    let dir = tempfile::TempDir::new().expect("tempdir");
+    let state = test_state_with_storage(true, false, Some(dir.path()));
+    let iptv_outputs = vec![
+        tuliprox_core::model::TargetOutput::Xtream(tuliprox_core::model::XtreamTargetOutput::from(
+            &shared::model::XtreamTargetOutputDto::default(),
+        )),
+        tuliprox_core::model::TargetOutput::M3u(tuliprox_core::model::M3uTargetOutput::from(
+            &shared::model::M3uTargetOutputDto::default(),
+        )),
+        tuliprox_core::model::TargetOutput::Subsonic(tuliprox_core::model::SubsonicTargetOutput::default()),
+    ];
+    persist_radio_station(&state, "main", "Jazz", iptv_outputs).await;
+
+    let auth = auth_query("alice", "musicpass");
+    let req = Request::builder()
+        .method(Method::GET)
+        .uri(format!("/rest/getInternetRadioStations?f=json&{auth}"))
+        .header("host", "radio.test")
+        .body(Body::empty())
+        .expect("request builds");
+    let resp = router(&state).oneshot(req).await.expect("router answers");
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = String::from_utf8(axum::body::to_bytes(resp.into_body(), 1_000_000).await.unwrap().to_vec()).unwrap();
+    let stations =
+        payload_of(&body)["internetRadioStations"]["internetRadioStation"].as_array().expect("station list").clone();
+    assert_eq!(stations.len(), 1, "{body}");
+    let url = stations[0]["streamUrl"].as_str().expect("streamUrl");
+    assert!(url.starts_with("http://radio.test/rest/stream?id="), "music password user routes via /rest/stream: {url}");
+    assert!(url.contains("&u=alice&"), "stream url carries the username: {url}");
+    assert!(!url.contains("alicepass"), "stream url must not leak the IPTV password: {url}");
+    let path_and_query = url.strip_prefix("http://radio.test").expect("strip host");
+    let head_req = Request::builder().method(Method::HEAD).uri(path_and_query).body(Body::empty()).unwrap();
+    let head_resp = router(&state).oneshot(head_req).await.expect("router answers");
+    assert_eq!(head_resp.status(), StatusCode::OK, "returned radio URL must answer HEAD 200 OK");
+    assert_eq!(head_resp.headers().get("content-type").unwrap(), "audio/mpeg");
+}
+
+#[tokio::test]
+async fn xtream_radio_url_omits_web_ui_path_and_percent_encodes_credentials() {
+    use tuliprox_core::model::{TargetOutput, WebUiConfig};
+    let dir = tempfile::TempDir::new().expect("tempdir");
+    let state = test_state_with_storage(true, false, Some(dir.path()));
+
+    let mut config = (*state.app_config.config.load_full()).clone();
+    config.web_ui = Some(WebUiConfig::from(&shared::model::WebUiConfigDto {
+        enabled: true,
+        user_ui_enabled: true,
+        path: Some("ui".to_string()),
+        auth: Some(shared::model::WebAuthConfigDto {
+            enabled: true,
+            issuer: "test".to_string(),
+            secret: "test-secret".to_string(),
+            ..Default::default()
+        }),
+        ..Default::default()
+    }));
+    state.app_config.config.store(Arc::new(config));
+
+    let iptv_outputs = vec![
+        TargetOutput::Xtream(tuliprox_core::model::XtreamTargetOutput::from(
+            &shared::model::XtreamTargetOutputDto::default(),
+        )),
+        TargetOutput::M3u(tuliprox_core::model::M3uTargetOutput::from(&shared::model::M3uTargetOutputDto::default())),
+        TargetOutput::Subsonic(tuliprox_core::model::SubsonicTargetOutput::default()),
+    ];
+    let mut sources = state.app_config.sources.load_full();
+    {
+        let sources_mut = Arc::make_mut(&mut sources);
+        let main_target = Arc::make_mut(&mut sources_mut.sources[0].targets[0]);
+        main_target.output = iptv_outputs.clone();
+    }
+    state.app_config.sources.store(sources);
+
+    let mut spaced = user("bob smith", "bob pass", None, true);
+    spaced.ui_enabled = true;
+    spaced.proxy = shared::model::ProxyType::Reverse(None);
+    let dto = ApiProxyConfigDto {
+        user: vec![TargetUserDto { target: "main".to_string(), credentials: vec![spaced] }],
+        ..Default::default()
+    };
+    let mut api_proxy = ApiProxyConfig::from(&dto);
+    for target_user in &mut api_proxy.user {
+        for credentials in &mut target_user.credentials {
+            Arc::make_mut(credentials).resolve_plan(&std::collections::HashMap::new());
+        }
+    }
+    state.app_config.set_api_proxy(api_proxy).expect("api proxy stays valid");
+    state.subsonic_users.seed_accounts_for_test(&[("bob smith", Some("bob-spaced-id"))]);
+    persist_radio_station(&state, "main", "Jazz", iptv_outputs).await;
+
+    let auth = auth_query("bob smith", "bob pass").replace("u=bob smith", "u=bob%20smith");
+    let req = Request::builder()
+        .method(Method::GET)
+        .uri(format!("/rest/getInternetRadioStations?f=json&{auth}"))
+        .header("host", "radio.test")
+        .body(Body::empty())
+        .expect("request builds");
+    let resp = router(&state).oneshot(req).await.expect("router answers");
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = String::from_utf8(axum::body::to_bytes(resp.into_body(), 1_000_000).await.unwrap().to_vec()).unwrap();
+    let stations =
+        payload_of(&body)["internetRadioStations"]["internetRadioStation"].as_array().expect("station list").clone();
+    assert_eq!(stations.len(), 1, "{body}");
+    let url = stations[0]["streamUrl"].as_str().expect("streamUrl");
+    assert!(
+        url.starts_with("http://radio.test/live/bob%20smith/bob%20pass/"),
+        "xtream URL must omit web_ui.path and percent-encode spaces: {url}"
+    );
+}
+
+#[tokio::test]
+async fn music_view_evicts_target_caches_after_music_output_removed() {
+    let dir = tempfile::TempDir::new().expect("tempdir");
+    let state = test_state_with_storage(true, false, Some(dir.path()));
+
+    let view = state.music_view("main", state.music_index.load()).await;
+    assert_eq!(view.index().track_count(), 0, "empty index serves an empty view");
+    assert_eq!(state.music_views.cached_views(), 1, "main view cached while music is enabled");
+    assert_eq!(state.music_target_catalogs.cached_targets(), 1, "main catalog cached while music is enabled");
+
+    remove_subsonic_outputs(&state);
+
+    let view = state.music_view("main", state.music_index.load()).await;
+    assert_eq!(view.index().track_count(), 0, "disabled target serves the empty view");
+    assert_eq!(state.music_views.cached_views(), 1, "only the shared empty view stays cached");
+    assert_eq!(state.music_target_catalogs.cached_targets(), 0, "disabled target keeps no catalog");
 }

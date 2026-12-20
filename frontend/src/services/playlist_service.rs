@@ -10,14 +10,15 @@ use indexmap::IndexMap;
 use log::error;
 use shared::{
     model::{
-        EpgChannel, EpgChannelFilter, EpgGridRequest, EpgGridRow, EpgGroupInfo, EpgGroupsRequest, EpgSearchResultDto,
-        EpgTv, FieldError, InputRefreshOverride, InputRefreshPolicy, OperationRunAccepted, OverrideConflictDto,
-        OverrideDiscardRequest, OverrideFieldErrorsDto, OverrideFileDto, OverrideItemKind, OverrideOrphansDto,
-        OverrideProvenanceDto, OverrideRevisionDto, OverrideSaveRequest, OverrideScopeDto, PlaylistEpgRequest,
-        PlaylistRequest, PlaylistUpdateRequestDto, PlaylistUpdateViewSnapshotDto, PlaylistUrlResolveRequest,
-        SeriesStreamProperties, StreamEpgItemRequest, StreamEpgRequest, StreamEpgResponse, TargetAnalyticsResponseDto,
-        TargetGroupCluster, TargetGroupOrderDto, TargetGroupOrderSaveRequest, TargetGroupOrderSaveResponse,
-        UiPlaylistCategories, UiPlaylistGroup, UiPlaylistItem, XtreamCluster, XtreamSeriesInfoDoc,
+        EpgChannel, EpgChannelFilter, EpgGridRequest, EpgGridRow, EpgGroupInfo, EpgGroupsRequest,
+        EpgProposalRequestDto, EpgProposalsResponseDto, EpgSearchResultDto, EpgTv, FieldError, InputRefreshOverride,
+        InputRefreshPolicy, OperationRunAccepted, OverrideConflictDto, OverrideDiscardRequest, OverrideFieldErrorsDto,
+        OverrideFileDto, OverrideItemKind, OverrideOrphansDto, OverrideProvenanceDto, OverrideRevisionDto,
+        OverrideSaveRequest, OverrideScopeDto, PlaylistEpgRequest, PlaylistRequest, PlaylistUpdateRequestDto,
+        PlaylistUpdateViewSnapshotDto, PlaylistUrlResolveRequest, SeriesStreamProperties, StreamEpgItemRequest,
+        StreamEpgRequest, StreamEpgResponse, TargetAnalyticsResponseDto, TargetGroupCluster, TargetGroupOrderDto,
+        TargetGroupOrderSaveRequest, TargetGroupOrderSaveResponse, UiPlaylistCategories, UiPlaylistGroup,
+        UiPlaylistItem, XtreamCluster, XtreamSeriesInfoDoc,
     },
     utils::{concat_path_leading_slash, HEADER_IF_MATCH, HEADER_PLAYLIST_SCOPE_REVISION},
 };
@@ -98,6 +99,7 @@ pub struct PlaylistService {
     overrides_item_path: String,
     overrides_discard_path: String,
     epg_search_path: String,
+    epg_proposals_path: String,
     overrides_orphans_path: String,
     group_order_path: String,
     imdb_update_api_path: String,
@@ -130,6 +132,7 @@ impl PlaylistService {
             overrides_item_path: api("overrides/item"),
             overrides_discard_path: api("overrides/discard"),
             epg_search_path: api("epg/search"),
+            epg_proposals_path: api("epg/proposals"),
             overrides_orphans_path: api("overrides/orphans"),
             group_order_path: api(GROUP_ORDER_ENDPOINT),
             imdb_update_api_path: concat_path_leading_slash(base_href, "api/v1/imdb/update"),
@@ -538,6 +541,14 @@ impl PlaylistService {
         res.map(Option::unwrap_or_default)
     }
 
+    pub async fn propose_epg(&self, request: &EpgProposalRequestDto) -> Result<EpgProposalsResponseDto, Error> {
+        let res: Result<Option<EpgProposalsResponseDto>, Error> =
+            request_post(&self.epg_proposals_path, &request, None, None).await;
+        res.map(|opt| {
+            opt.unwrap_or(EpgProposalsResponseDto { threshold: 0, proposals: Vec::new(), guide_truncated: false })
+        })
+    }
+
     pub async fn get_orphans(&self, input: Option<&str>) -> Result<Option<OverrideOrphansDto>, Error> {
         let mut url = self.overrides_orphans_path.clone();
         if let Some(input) = input {
@@ -611,11 +622,13 @@ fn build_manual_input_update_request(
         shared::model::InputUpdateAction::Provider(policy) => {
             build_input_playlist_update_request(target_ids, InputRefreshOverride { input_id: request.input_id, policy })
         }
-        shared::model::InputUpdateAction::Rescan => PlaylistUpdateRequestDto {
-            target_ids: Some(target_ids.to_vec()),
-            input_action: Some(request),
-            ..PlaylistUpdateRequestDto::default()
-        },
+        shared::model::InputUpdateAction::Rescan | shared::model::InputUpdateAction::Rebuild => {
+            PlaylistUpdateRequestDto {
+                target_ids: Some(target_ids.to_vec()),
+                input_action: Some(request),
+                ..PlaylistUpdateRequestDto::default()
+            }
+        }
     }
 }
 

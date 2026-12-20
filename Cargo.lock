@@ -5238,6 +5238,7 @@ dependencies = [
  "tower_governor",
  "tuliprox-auth",
  "tuliprox-btree",
+ "tuliprox-channels",
  "tuliprox-config-loader",
  "tuliprox-core",
  "tuliprox-dvr",
@@ -5301,6 +5302,22 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "uuid",
+]
+
+[[package]]
+name = "tuliprox-channels"
+version = "3.3.241"
+dependencies = [
+ "bytes",
+ "chrono",
+ "chrono-tz",
+ "log",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tuliprox-mpegts",
 ]
 
 [[package]]
@@ -5707,6 +5724,7 @@ dependencies = [
  "arc-swap",
  "async-compression",
  "chrono",
+ "chrono-tz",
  "flate2",
  "futures",
  "indexmap",
@@ -5731,6 +5749,7 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "tokio-util",
+ "tuliprox-channels",
  "tuliprox-core",
  "tuliprox-curation",
  "tuliprox-iptv",
