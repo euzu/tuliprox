@@ -3,7 +3,8 @@
 //! One ffmpeg process per channel copies the channel segments
 //! (`-c copy`) into a continuous MPEG-TS stream. A feeder task
 //! writes segment files to the remuxer stdin in origin record
-//! order, starting near the live edge of a warm origin. Feeding the
+//! order, starting one media-time budget behind the live edge
+//! of a warm origin. Feeding the
 //! playlist file instead would let the HLS demuxer jump its
 //! sliding window at encoder chunk bursts: the demuxer skips
 //! ahead or exits on the timestamp jump its snapshot expiry
@@ -37,7 +38,7 @@ use crate::{
     fanout::RingFanout,
     process_util::{log_stderr_tail, shared_vec, spawn_stderr_drain, SessionCore, SharedVec},
     supervisor::{Pipeline, PipelineError},
-    tv::hls::{HlsOrigin, SegmentRecord},
+    tv::hls::{HlsOrigin, SegmentRecord, TvHlsSettings},
 };
 use bytes::Bytes;
 use std::{
@@ -338,6 +339,27 @@ async fn sleep_poll(session: &Session, origin: &HlsOrigin, interval: Duration) {
     }
 }
 
+/// Media-time budget behind the live edge the feeder starts
+/// at on a warm origin. It covers the wait to the next segment
+/// registration (a chunk span at the encoder lead), so the
+/// realtime-paced remuxer does not starve at the live edge.
+/// Retention keeps at least this span on disk.
+fn feeder_start_budget_ms() -> u64 { TvHlsSettings::default().remuxer_lag_ms() }
+
+/// Position of the first record to feed: walk back from the
+/// live edge until the records from there to the edge cover
+/// `budget_ms` of media time. Bounded by the retained records.
+fn feeder_start_position(records: &[SegmentRecord], budget_ms: u64) -> usize {
+    let mut covered_ms = 0u64;
+    for (offset, record) in records.iter().rev().enumerate() {
+        covered_ms = covered_ms.saturating_add(record.duration_ms);
+        if covered_ms >= budget_ms {
+            return records.len().saturating_sub(1).saturating_sub(offset);
+        }
+    }
+    0
+}
+
 /// Opens one origin segment for feeding. The generation check
 /// after the open fences a reset that landed between the feeder
 /// generation check and the open: the path alone cannot tell an
@@ -352,8 +374,9 @@ async fn open_current_segment(origin: &HlsOrigin, name: &str, generation: u64) -
 }
 
 /// Feeder task: writes segment files to the remuxer stdin in
-/// origin record order, starting near the live edge of a warm
-/// origin so eviction stays well ahead of the feeder. The write
+/// origin record order, starting one media-time budget behind
+/// the live edge of a warm origin so eviction stays well ahead
+/// of the feeder. The write
 /// blocks on the pipe, so stdin pace follows remuxer consumption;
 /// between segments the feeder polls the origin at the settings
 /// cadence. A segment that vanished before its open (retention
@@ -408,8 +431,8 @@ async fn run_feeder(
                 return;
             }
         }
-        let start = cursor
-            .map_or(first.index.max(records[records.len().saturating_sub(3)].index), |next| next.max(first.index));
+        let start_position = feeder_start_position(&records, feeder_start_budget_ms());
+        let start = cursor.map_or(records[start_position].index, |next| next.max(first.index));
         let pending: Vec<&SegmentRecord> = records.iter().filter(|record| record.index >= start).collect();
         if pending.is_empty() {
             sleep_poll(&session, &origin, poll_interval).await;
@@ -1032,7 +1055,7 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn feeder_starts_near_the_live_edge_on_a_warm_origin() {
+    async fn feeder_starts_a_media_budget_behind_the_live_edge_on_a_warm_origin() {
         let temp = tempfile::tempdir().unwrap();
         let dir = temp.path().join("chan");
         tokio::fs::create_dir_all(&dir).await.unwrap();
@@ -1053,7 +1076,57 @@ mod tests {
         feeder.abort();
         let _ = cat.kill().await;
         assert_eq!(read.unwrap().unwrap(), 376);
-        assert_eq!(first[0], 26, "feeder starts three segments behind the live edge");
+        assert_eq!(first[0], 2, "feeder starts one media-time budget behind the live edge");
+    }
+
+    #[test]
+    fn feeder_start_position_covers_the_media_budget_from_the_live_edge() {
+        assert_eq!(feeder_start_budget_ms(), TvHlsSettings::default().remuxer_lag_ms());
+        assert_eq!(feeder_start_budget_ms(), 105_000);
+        let records: Vec<SegmentRecord> = (0..29u64).map(|index| SegmentRecord::new(index, 4000, false)).collect();
+        assert_eq!(feeder_start_position(&records, 105_000), 2);
+        assert_eq!(feeder_start_position(&records, 108_000), 2);
+        assert_eq!(feeder_start_position(&records, 108_001), 1);
+        assert_eq!(feeder_start_position(&records, 0), 28);
+        assert_eq!(feeder_start_position(&records, 1_000_000), 0);
+        assert_eq!(feeder_start_position(&[], 105_000), 0);
+        // Short segments: the budget counts media time, not records.
+        let shorts: Vec<SegmentRecord> = (0..100u64).map(|index| SegmentRecord::new(index, 2000, false)).collect();
+        assert_eq!(feeder_start_position(&shorts, 105_000), 47);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn feeder_cursor_survives_the_next_chunk_burst_at_shortest_segments() {
+        // One chunk span registers in a burst right after a feeder
+        // joins a warm origin. Retention must still hold the join
+        // cursor after that burst evicts the oldest records.
+        let settings = TvHlsSettings::default();
+        let retained = settings.retained_segments();
+        let grace = retained.saturating_sub(settings.window_segments.max(1));
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("chan");
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let origin = HlsOrigin::new(dir.clone(), settings.window_segments, grace, 6);
+        write_segment_files(&dir, 0..retained as u64, |_| b'x').await;
+        for index in 0..retained as u64 {
+            assert!(origin.register(SegmentRecord::new(index, 1000, false)).await);
+        }
+        let records = origin.records().await;
+        assert_eq!(records.len(), retained);
+        let budget_records = feeder_start_budget_ms().div_ceil(1000);
+        let cursor = records[feeder_start_position(&records, feeder_start_budget_ms())].index;
+        assert_eq!(cursor, retained as u64 - budget_records);
+
+        let burst = settings.chunk_ms / 1000;
+        write_segment_files(&dir, retained as u64..retained as u64 + burst, |_| b'y').await;
+        for index in retained as u64..retained as u64 + burst {
+            assert!(origin.register(SegmentRecord::new(index, 1000, false)).await);
+        }
+        let records = origin.records().await;
+        assert_eq!(records.len(), retained);
+        assert_eq!(records.first().map(|record| record.index), Some(burst));
+        assert!(cursor >= burst, "feeder cursor {cursor} is evicted by the burst, oldest retained is {burst}");
     }
 
     #[test]
@@ -1468,8 +1541,8 @@ mod tests {
         // new-timeline burst land while it is mid-write, with no poll
         // in between that could observe the empty registry.
         for index in 0..20u64 {
-            // The feeder starts three segments behind the live edge,
-            // so the last three files carry the bulk that blocks it.
+            // The last three files carry the bulk that blocks the
+            // feeder mid-write.
             let size = if index >= 17 { 1024 * 1024 } else { 376 };
             tokio::fs::write(dir.join(crate::tv::hls::segment_file_name(index)), vec![b'x'; size]).await.unwrap();
             assert!(origin.register(SegmentRecord::new(index, 4000, false)).await);
@@ -1603,10 +1676,13 @@ mod tests {
     /// The feeder must end (and log) when retention evicted the
     /// segment it was about to read, instead of silently jumping
     /// to the oldest retained record and feeding a timestamp gap
-    /// into the remuxer.
+    /// into the remuxer. The test reads the cat stdout itself:
+    /// the segments before the megabyte segment arrive first, and
+    /// one byte of the megabyte segment proves the feeder opened
+    /// it and set its cursor past it. The test then stops reading
+    /// (pipe backpressure) while retention bursts ahead.
     #[cfg(unix)]
     #[tokio::test]
-    #[ignore = "times out on loaded CI runners; tv channels are disabled in this release"]
     async fn feeder_ends_when_its_next_segment_was_evicted() {
         let temp = tempfile::tempdir().unwrap();
         let dir = temp.path().join("chan");
@@ -1624,12 +1700,14 @@ mod tests {
         let session = Arc::new(Session::new());
         let feeder =
             tokio::spawn(run_feeder(stdin, Arc::clone(&origin), Arc::clone(&session), Duration::from_millis(10)));
-        // The feeder starts three behind the live edge (26) and
-        // blocks writing its megabyte file to the undrained pipe.
-        // Its first byte on the far side proves it opened 26.
-        let mut head = [0u8; 1];
-        tokio::time::timeout(Duration::from_secs(10), stdout.read_exact(&mut head)).await.unwrap().unwrap();
-        assert_eq!(head[0], 26);
+        // The feeder starts at segment 2 (one media-time budget
+        // behind the live edge). Segments 2..26 are 376 bytes
+        // each; the byte after them is the first byte of segment
+        // 26, which proves the feeder opened segment 26.
+        let mut head = vec![0u8; 24 * 376 + 1];
+        tokio::time::timeout(Duration::from_secs(60), stdout.read_exact(&mut head)).await.unwrap().unwrap();
+        assert_eq!(head[0], 2);
+        assert_eq!(head[24 * 376], 26);
         // The encoder bursts ahead on the same timeline: retention
         // (29 records) now starts at 41, past the feeder cursor.
         write_segment_files(&dir, 29..70, |_| b'z').await;
@@ -1639,11 +1717,14 @@ mod tests {
         let drain = tokio::spawn(async move {
             let mut buf = Vec::new();
             let _ = stdout.read_to_end(&mut buf).await;
+            buf
         });
-        let done = tokio::time::timeout(Duration::from_secs(10), feeder).await;
+        let done = tokio::time::timeout(Duration::from_secs(60), feeder).await;
         session.signal_stop();
-        drain.abort();
+        let drained = tokio::time::timeout(Duration::from_secs(60), drain).await.unwrap().unwrap();
         assert!(done.is_ok(), "feeder must end when its next segment was evicted, not skip silently");
+        assert_eq!(drained.len(), 1024 * 1024 - 1);
+        assert!(drained.iter().all(|byte| *byte == 26), "only the opened segment may be fed");
         let _ = cat.kill().await;
     }
 

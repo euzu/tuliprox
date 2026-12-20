@@ -64,6 +64,7 @@ async fn resolve_admission_with_strategies_prevents_recently_evicted_playback_pi
             provider: "provider-a",
             stream_url: "http://provider-1.example/live/9001.ts",
             addr: &victim_addr,
+            client_ip: "",
             connection_permission: shared::model::UserConnectionPermission::Allowed,
             connection_kind: Some(crate::api::model::ConnectionKind::Normal),
             socket_bound: false,
@@ -78,6 +79,7 @@ async fn resolve_admission_with_strategies_prevents_recently_evicted_playback_pi
             provider: "provider-a",
             stream_url: "http://provider-1.example/live/9002.ts",
             addr: &winner_addr,
+            client_ip: "",
             connection_permission: shared::model::UserConnectionPermission::Allowed,
             connection_kind: Some(crate::api::model::ConnectionKind::Normal),
             socket_bound: false,
@@ -249,6 +251,7 @@ async fn resolve_admission_with_strategies_allows_other_channel_after_recent_evi
             provider: "provider-a",
             stream_url: "http://provider-1.example/live/9101.ts",
             addr: &victim_addr,
+            client_ip: "",
             connection_permission: shared::model::UserConnectionPermission::Allowed,
             connection_kind: Some(crate::api::model::ConnectionKind::Normal),
             socket_bound: false,
@@ -263,6 +266,7 @@ async fn resolve_admission_with_strategies_allows_other_channel_after_recent_evi
             provider: "provider-a",
             stream_url: "http://provider-1.example/live/9102.ts",
             addr: &winner_addr,
+            client_ip: "",
             connection_permission: shared::model::UserConnectionPermission::Allowed,
             connection_kind: Some(crate::api::model::ConnectionKind::Normal),
             socket_bound: false,
@@ -380,6 +384,7 @@ async fn resolve_admission_with_strategies_does_not_suppress_different_session_o
             provider: "provider-a",
             stream_url: "http://provider-1.example/live/9301.m3u8",
             addr: &victim_addr,
+            client_ip: "",
             connection_permission: shared::model::UserConnectionPermission::Allowed,
             connection_kind: Some(crate::api::model::ConnectionKind::Normal),
             socket_bound: false,
@@ -394,6 +399,7 @@ async fn resolve_admission_with_strategies_does_not_suppress_different_session_o
             provider: "provider-a",
             stream_url: "http://provider-1.example/live/9301.m3u8",
             addr: &winner_addr,
+            client_ip: "",
             connection_permission: shared::model::UserConnectionPermission::Allowed,
             connection_kind: Some(crate::api::model::ConnectionKind::Normal),
             socket_bound: false,
@@ -617,6 +623,7 @@ async fn resolve_admission_with_strategies_evicts_preserved_hls_session_for_same
             provider: "provider-a",
             stream_url: "http://provider-1.example/live/5001.m3u8",
             addr: &hls_addr,
+            client_ip: "",
             connection_permission: UserConnectionPermission::Allowed,
             connection_kind: Some(crate::api::model::ConnectionKind::Normal),
             socket_bound: false,
@@ -761,6 +768,7 @@ async fn xtream_hls_then_ts_uses_distinct_tokens_and_evicts_old_hls_session() {
             provider: "provider_1",
             stream_url: hls_channel.url.as_ref(),
             addr: &hls_addr,
+            client_ip: "",
             connection_permission: UserConnectionPermission::Allowed,
             connection_kind: Some(crate::api::model::ConnectionKind::Normal),
             socket_bound: false,
@@ -846,6 +854,7 @@ async fn xtream_hls_then_ts_uses_distinct_tokens_and_evicts_old_hls_session() {
             provider: "provider_1",
             stream_url: ts_channel.url.as_ref(),
             addr: &ts_addr,
+            client_ip: "",
             connection_permission: ts_admission.permission(),
             connection_kind: ts_admission.kind(),
             socket_bound: true,
@@ -948,6 +957,7 @@ async fn test_eviction_strategy_falls_back_when_candidate_protected_by_reentry()
             provider: "provider-a",
             stream_url: "http://provider-1.example/live/9501.ts",
             addr: &victim_addr,
+            client_ip: "",
             connection_permission: shared::model::UserConnectionPermission::Allowed,
             connection_kind: Some(crate::api::model::ConnectionKind::Normal),
             socket_bound: false,
@@ -962,6 +972,7 @@ async fn test_eviction_strategy_falls_back_when_candidate_protected_by_reentry()
             provider: "provider-a",
             stream_url: "http://provider-1.example/live/9502.ts",
             addr: &winner_addr,
+            client_ip: "",
             connection_permission: shared::model::UserConnectionPermission::Allowed,
             connection_kind: Some(crate::api::model::ConnectionKind::Normal),
             socket_bound: false,
@@ -976,6 +987,7 @@ async fn test_eviction_strategy_falls_back_when_candidate_protected_by_reentry()
             provider: "provider-a",
             stream_url: "http://provider-1.example/live/9503.ts",
             addr: &other_ip_addr,
+            client_ip: "",
             connection_permission: shared::model::UserConnectionPermission::Allowed,
             connection_kind: Some(crate::api::model::ConnectionKind::Normal),
             socket_bound: false,
@@ -1155,6 +1167,7 @@ async fn test_mixed_suppressed_and_legitimate_eviction_reports_exhaustion() {
             provider: "provider-a",
             stream_url: "http://provider-1.example/live/9701.ts",
             addr: &victim_addr,
+            client_ip: "",
             connection_permission: shared::model::UserConnectionPermission::Allowed,
             connection_kind: Some(crate::api::model::ConnectionKind::Normal),
             socket_bound: false,
@@ -1188,6 +1201,7 @@ async fn test_mixed_suppressed_and_legitimate_eviction_reports_exhaustion() {
             provider: "provider-a",
             stream_url: "http://provider-1.example/live/9702.ts",
             addr: &protected_addr,
+            client_ip: "",
             connection_permission: shared::model::UserConnectionPermission::Allowed,
             connection_kind: Some(crate::api::model::ConnectionKind::Normal),
             socket_bound: false,
@@ -1331,6 +1345,7 @@ async fn test_reentry_suppression_does_not_emit_connection_denied() {
                 provider: "provider-a",
                 stream_url: url,
                 addr,
+                client_ip: "",
                 connection_permission: shared::model::UserConnectionPermission::Allowed,
                 connection_kind: Some(crate::api::model::ConnectionKind::Normal),
                 socket_bound: false,
@@ -1425,6 +1440,7 @@ async fn test_real_exhaustion_emits_connection_denied() {
             provider: "provider-a",
             stream_url: "http://provider-1.example/live/9721.ts",
             addr: &addr,
+            client_ip: "",
             connection_permission: shared::model::UserConnectionPermission::Allowed,
             connection_kind: Some(crate::api::model::ConnectionKind::Normal),
             socket_bound: false,
@@ -1471,4 +1487,202 @@ async fn test_real_exhaustion_emits_connection_denied() {
         0,
         "a real limit denial must not be counted as reentry suppression"
     );
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn streamless_eviction_on_shared_socket_keeps_winner_session() {
+    let app_state = create_test_app_state_with_stream_config(crate::model::StreamConfig {
+        retry: true,
+        metrics_enabled: true,
+        buffer: None,
+        grace_period_millis: 0,
+        grace_period_timeout_secs: 8,
+        grace_period_hold_stream: false,
+        hls_session_ttl_secs: 10,
+        catchup_session_ttl_secs: 10,
+        provider_affinity_ttl_secs: 120,
+        hls_wrap_media_playlist: true,
+        throttle_str: None,
+        throttle_kbps: 0,
+        shared_burst_buffer_mb: 1,
+        shared_burst_secs: 3,
+        shared_subscriber_idle_timeout_secs: 300,
+        cleanup_queue_capacity: 4096,
+        recent_eviction_reentry_ttl: std::time::Duration::from_millis(1500),
+        admission_strategies: Some(vec![AdmissionStrategy::EvictUserOldest]),
+    });
+
+    let shared_addr: std::net::SocketAddr = "127.0.0.1:55951".parse().unwrap_or_else(|_| unreachable!());
+    let fingerprint = create_test_fingerprint_with_user_agent(shared_addr, "player/1.0");
+    let mut session_user = ProxyUserCredentials::default();
+    session_user.username = "tv-switch-user".to_string();
+    session_user.max_connections = 1;
+
+    app_state.connection_manager.add_connection(&shared_addr).await;
+    // Counted streamless session (TV channel 1 viewer) on the shared socket.
+    app_state
+        .active_users
+        .create_user_session(crate::api::model::CreateUserSessionParams {
+            user: &session_user,
+            session_token: "tok-tv-1",
+            virtual_id: 9101,
+            provider: "provider-a",
+            stream_url: "http://provider-1.example/live/9101.m3u8",
+            addr: &shared_addr,
+            client_ip: "",
+            connection_permission: shared::model::UserConnectionPermission::Allowed,
+            connection_kind: Some(crate::api::model::ConnectionKind::Normal),
+            socket_bound: false,
+        })
+        .await;
+    app_state.active_users.mark_grace_active("tv-switch-user", "tok-tv-1").await;
+    // Prepared winner session (TV channel 2) inserted on the same
+    // keep-alive socket before its admission runs.
+    app_state
+        .active_users
+        .create_user_session(crate::api::model::CreateUserSessionParams {
+            user: &session_user,
+            session_token: "tok-tv-2",
+            virtual_id: 9102,
+            provider: "provider-a",
+            stream_url: "http://provider-1.example/live/9102.m3u8",
+            addr: &shared_addr,
+            client_ip: "",
+            connection_permission: shared::model::UserConnectionPermission::Allowed,
+            connection_kind: Some(crate::api::model::ConnectionKind::Normal),
+            socket_bound: false,
+        })
+        .await;
+
+    let result = resolve_admission_with_strategies(
+        &app_state.admission_ctx(),
+        AdmissionRequest {
+            username: "tv-switch-user",
+            max_connections: 1,
+            soft_connections: 0,
+            client_ip: &fingerprint.client_ip,
+            request_addr: &shared_addr,
+            use_session_admission: true,
+            session_token: Some("tok-tv-2"),
+            activate_unbound_session: true,
+            eviction_reentry_guard: EvictionReentryGuard::Session("tok-tv-2"),
+        },
+    )
+    .await;
+
+    assert_eq!(result.admission.permission(), UserConnectionPermission::Allowed);
+    assert!(
+        app_state.active_users.get_user_session("tv-switch-user", "tok-tv-2").await.is_some(),
+        "evicting the streamless session must not end the winner session on the shared socket"
+    );
+    assert!(app_state.active_users.get_user_session("tv-switch-user", "tok-tv-1").await.is_none());
+    assert_eq!(app_state.active_users.user_connections("tv-switch-user").await, 0);
+}
+
+#[tokio::test]
+async fn streamless_eviction_on_shared_socket_keeps_other_user_session() {
+    async fn streamless_session(
+        app_state: &crate::api::model::AppState,
+        user: &ProxyUserCredentials,
+        token: &str,
+        virtual_id: u32,
+        addr: &std::net::SocketAddr,
+        counted: bool,
+    ) {
+        app_state
+            .active_users
+            .create_user_session(crate::api::model::CreateUserSessionParams {
+                user,
+                session_token: token,
+                virtual_id,
+                provider: "provider-a",
+                stream_url: "http://provider-1.example/live/x.m3u8",
+                addr,
+                client_ip: "",
+                connection_permission: shared::model::UserConnectionPermission::Allowed,
+                connection_kind: Some(crate::api::model::ConnectionKind::Normal),
+                socket_bound: false,
+            })
+            .await;
+        if counted {
+            app_state.active_users.mark_grace_active(&user.username, token).await;
+        }
+    }
+
+    let app_state = create_test_app_state_with_stream_config(crate::model::StreamConfig {
+        retry: true,
+        metrics_enabled: true,
+        buffer: None,
+        grace_period_millis: 0,
+        grace_period_timeout_secs: 8,
+        grace_period_hold_stream: false,
+        hls_session_ttl_secs: 10,
+        catchup_session_ttl_secs: 10,
+        provider_affinity_ttl_secs: 120,
+        hls_wrap_media_playlist: true,
+        throttle_str: None,
+        throttle_kbps: 0,
+        shared_burst_buffer_mb: 1,
+        shared_burst_secs: 3,
+        shared_subscriber_idle_timeout_secs: 300,
+        cleanup_queue_capacity: 4096,
+        recent_eviction_reentry_ttl: std::time::Duration::from_secs(3),
+        admission_strategies: Some(vec![AdmissionStrategy::EvictUserOldest]),
+    });
+
+    let shared_addr: std::net::SocketAddr = "127.0.0.1:55963".parse().unwrap_or_else(|_| unreachable!());
+    let request_addr: std::net::SocketAddr = "127.0.0.1:55964".parse().unwrap_or_else(|_| unreachable!());
+    let fingerprint = create_test_fingerprint_with_user_agent(request_addr, "player/1.0");
+    let mut evicted_user = ProxyUserCredentials::default();
+    evicted_user.username = "tv-evicted-user".to_string();
+    evicted_user.max_connections = 1;
+    let mut other_user = ProxyUserCredentials::default();
+    other_user.username = "tv-other-user".to_string();
+    other_user.max_connections = 1;
+
+    app_state.connection_manager.add_connection(&shared_addr).await;
+    app_state.connection_manager.add_connection(&request_addr).await;
+    // Counted streamless victim of the evicted user on the shared socket.
+    streamless_session(&app_state, &evicted_user, "tok-a-victim", 9103, &shared_addr, true).await;
+    // Counted streamless session of another user on the same socket.
+    streamless_session(&app_state, &other_user, "tok-b-other", 9104, &shared_addr, true).await;
+    let other_identity =
+        app_state.active_users.session_identity("tv-other-user", "tok-b-other").await.expect("other session exists");
+    // Prepared winner session of the evicted user on the requesting socket.
+    streamless_session(&app_state, &evicted_user, "tok-a-winner", 9105, &request_addr, false).await;
+
+    let result = resolve_admission_with_strategies(
+        &app_state.admission_ctx(),
+        AdmissionRequest {
+            username: "tv-evicted-user",
+            max_connections: 1,
+            soft_connections: 0,
+            client_ip: &fingerprint.client_ip,
+            request_addr: &request_addr,
+            use_session_admission: true,
+            session_token: Some("tok-a-winner"),
+            activate_unbound_session: true,
+            eviction_reentry_guard: EvictionReentryGuard::Session("tok-a-winner"),
+        },
+    )
+    .await;
+
+    assert_eq!(result.admission.permission(), UserConnectionPermission::Allowed);
+    assert!(app_state.active_users.get_user_session("tv-evicted-user", "tok-a-victim").await.is_none());
+    assert_eq!(
+        app_state.active_users.recently_evicted_session_protected_addr("tok-a-victim").await,
+        Some(request_addr),
+        "only the evicted session is reentry-guarded"
+    );
+    let surviving = app_state
+        .active_users
+        .get_user_session("tv-other-user", "tok-b-other")
+        .await
+        .expect("the other user session on the shared socket stays live");
+    assert_eq!(surviving.identity(), other_identity);
+    assert!(!app_state.active_users.is_session_ended("tok-b-other").await);
+    assert_eq!(app_state.active_users.recently_evicted_session_protected_addr("tok-b-other").await, None);
+    assert_eq!(app_state.active_users.user_connections("tv-other-user").await, 1);
+    assert_eq!(app_state.active_users.user_connections("tv-evicted-user").await, 0);
 }

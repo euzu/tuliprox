@@ -1672,6 +1672,7 @@ pub(super) async fn prepare_hls_cache_user_session(
                 provider: input.name.as_ref(),
                 stream_url: request_url,
                 addr: &fingerprint.addr,
+                client_ip: &fingerprint.client_ip,
                 connection_permission,
                 connection_kind,
                 socket_bound: PlaylistItemType::LiveHls.uses_socket_bound_session(),

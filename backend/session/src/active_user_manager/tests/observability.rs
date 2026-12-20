@@ -37,6 +37,7 @@ async fn test_release_stream_preserved_path_emits_connection_update_event() {
             provider: "provider-a",
             stream_url: "http://localhost/live.m3u8",
             addr: &addr,
+            client_ip: "",
             connection_permission: UserConnectionPermission::Allowed,
             connection_kind: Some(ConnectionKind::Normal),
             socket_bound: false,

@@ -24,6 +24,7 @@ async fn viewer(manager: &ActiveUserManager, uid: u32, username: &str, shared_id
             provider: "account-a",
             stream_url: "http://origin.test/live.m3u8",
             addr: &addr,
+            client_ip: "",
             connection_permission: UserConnectionPermission::Allowed,
             connection_kind: Some(ConnectionKind::Normal),
             socket_bound: false,

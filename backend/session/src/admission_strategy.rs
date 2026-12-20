@@ -2,7 +2,7 @@ use log::debug;
 use shared::model::{AdmissionStrategy, VirtualId};
 use std::{net::SocketAddr, sync::Arc};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AdmissionDecision {
     NoMatch,
     Evict(EvictionTarget),
@@ -15,11 +15,19 @@ pub enum GraceMode {
     Hold,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EvictionTarget {
     pub addr: SocketAddr,
     pub virtual_id: VirtualId,
     pub uid: u32,
+    /// Counted session behind this target when the candidate holds
+    /// no stream row (a TV viewer session). Evicting the target
+    /// ends that session by identity.
+    pub session_token: Option<String>,
+    pub session_identity: Option<super::SessionIdentity>,
+    /// Socket binding of the streamless candidate session; stream-row
+    /// candidates leave this false.
+    pub session_socket_bound: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -94,6 +102,9 @@ fn evaluate_evict_same_ip(
             addr: candidate.addr,
             virtual_id: candidate.virtual_id,
             uid: candidate.uid,
+            session_token: candidate.session_token.clone(),
+            session_identity: candidate.session_identity,
+            session_socket_bound: candidate.session_socket_bound,
         }),
         None => AdmissionDecision::NoMatch,
     }
@@ -105,6 +116,9 @@ fn evaluate_evict_user(candidates: &[EvictionCandidate], order: EvictionOrder) -
             addr: candidate.addr,
             virtual_id: candidate.virtual_id,
             uid: candidate.uid,
+            session_token: candidate.session_token.clone(),
+            session_identity: candidate.session_identity,
+            session_socket_bound: candidate.session_socket_bound,
         }),
         None => AdmissionDecision::NoMatch,
     }
@@ -137,7 +151,13 @@ pub struct EvictionCandidate {
     pub virtual_id: VirtualId,
     pub ts: u64,
     /// Monotonic stream identity used to order streams created in the same second.
+    /// A streamless counted session carries its incarnation here.
     pub uid: u32,
+    /// Token of the counted session behind a streamless candidate.
+    /// Stream-row candidates leave this empty.
+    pub session_token: Option<String>,
+    pub session_identity: Option<super::SessionIdentity>,
+    pub session_socket_bound: bool,
 }
 
 #[cfg(test)]
@@ -154,6 +174,9 @@ mod tests {
             virtual_id: VirtualId::new(u32::from(port)),
             ts,
             uid: u32::from(port),
+            session_token: None,
+            session_identity: None,
+            session_socket_bound: false,
         }
     }
 

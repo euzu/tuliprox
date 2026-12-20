@@ -409,6 +409,27 @@ async fn pending_provider_release_ready(adm: &AdmissionCtx, username: &str) -> b
     adm.active_users.clear_pending_provider_release(username, &snapshot).await
 }
 
+/// Snapshots the evicted address provider release to wait for,
+/// unless the eviction skips the socket release or targets the
+/// requesting address itself.
+async fn snapshot_pending_provider_release(
+    adm: &AdmissionCtx,
+    username: &str,
+    target: &crate::EvictionTarget,
+    skip_socket_release: bool,
+    request_addr: &std::net::SocketAddr,
+) -> Option<crate::active_provider_manager::ProviderReleaseSnapshot> {
+    if skip_socket_release || target.addr == *request_addr {
+        return None;
+    }
+    let snapshot = adm.connection_manager.provider_manager.release_snapshot_for_addr(&target.addr);
+    if snapshot.is_empty() {
+        return None;
+    }
+    adm.active_users.set_pending_provider_release(username, snapshot.clone()).await;
+    Some(snapshot)
+}
+
 /// Shared strategy-evaluation loop used by both the initial admission path
 /// (`resolve_admission_with_strategies`) and the remaining-strategies path
 /// (`evaluate_remaining_strategies_after_grace`).
@@ -475,26 +496,35 @@ where
                         target.addr
                     );
                     suppressed_candidate = true;
-                    // Exclude this specific stream candidate so subsequent strategies can evaluate other candidates
-                    candidates.retain(|c| c.uid != target.uid);
+                    // Exclude this specific candidate so subsequent strategies can evaluate other candidates
+                    candidates.retain(|c| c.uid != target.uid || c.session_token != target.session_token);
                     continue;
                 }
                 debug!("Evicting connection {} for user {username}", target.addr);
                 let connections_before = adm.active_users.user_connections(username).await;
                 let ttl = get_reentry_ttl(adm);
-                adm.active_users.mark_recent_eviction_guard_for_addr(&target.addr, *request_addr, ttl).await;
-                let pending_release = if target.addr == *request_addr {
-                    None
+                // A non-socket-bound streamless target ends by session
+                // only: releasing its address would close a socket the
+                // requesting session may already own. The same address
+                // as the request never waits for its own transport either.
+                let skip_socket_release =
+                    target.session_token.is_some() && (!target.session_socket_bound || target.addr == *request_addr);
+                // Without the socket release the guard stays scoped to
+                // the evicted session; other sessions on the shared
+                // address keep their playback.
+                if skip_socket_release && target.session_identity.is_some() {
+                    adm.active_users
+                        .mark_recent_eviction_guard_for_session(username, &target, *request_addr, ttl)
+                        .await;
                 } else {
-                    let snapshot = adm.connection_manager.provider_manager.release_snapshot_for_addr(&target.addr);
-                    if snapshot.is_empty() {
-                        None
-                    } else {
-                        adm.active_users.set_pending_provider_release(username, snapshot.clone()).await;
-                        Some(snapshot)
-                    }
-                };
-                adm.connection_manager.release_connection_as_preempted(&target.addr).await;
+                    adm.active_users.mark_recent_eviction_guard_for_addr(&target.addr, *request_addr, ttl).await;
+                }
+                let pending_release =
+                    snapshot_pending_provider_release(adm, username, &target, skip_socket_release, request_addr).await;
+                if !skip_socket_release {
+                    adm.connection_manager.release_connection_as_preempted(&target.addr).await;
+                }
+                adm.active_users.terminate_eviction_session(username, &target).await;
                 // This request cannot wait for its own transport to close.
                 if let Some(snapshot) = pending_release {
                     let released = adm

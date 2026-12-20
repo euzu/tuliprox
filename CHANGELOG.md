@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- **24/7 TV channels are available.** A `tv_channel` input turns matching local library entries into
+  continuous live channels with a schedule, served as HLS or MPEG-TS. See
+  [TV Channels](docs/src/configuration/tv-channels.md).
+- TS TV viewers start further behind the live edge, so playback no longer stalls between encoder chunks.
+- The per-user connection limit now counts TV viewers correctly, and eviction can replace a TV viewer
+  to free a slot.
+
 - An interrupted first music override save no longer leaves a populated marker without a store file.
 - An unreadable music stamp reset file no longer keeps live override stamps from clearing.
 - Hidden playlist candidates keep the channel number from the view before the persist filter runs.

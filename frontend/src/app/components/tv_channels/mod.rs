@@ -148,14 +148,84 @@ fn preview_completion_should_open(is_active: bool, is_current: bool) -> bool { i
 fn status_poll_should_supersede(in_flight: bool, manual_refresh: bool) -> bool { in_flight && manual_refresh }
 
 /// The guide page kept after a failed fetch: the last
-/// successful page of the requested channel stays (with its
-/// cursor) so paging remains usable; a page of another channel
-/// never survives a channel switch.
+/// successful page of the requested channel and window stays
+/// (with its cursor) so paging remains usable; a page of
+/// another channel or window never survives, because its
+/// cursor is invalid under the requested selection.
 fn guide_page_after_error(
     page: Option<TvChannelGuidePageDto>,
     requested_channel_id: &str,
+    requested_window_hours: u64,
 ) -> Option<TvChannelGuidePageDto> {
-    page.filter(|page| page.channel_id == requested_channel_id)
+    page.filter(|page| page.channel_id == requested_channel_id && page.window_hours == requested_window_hours)
+}
+
+/// Whether the displayed guide page may drive paging: it must
+/// belong to the selected channel and the requested window,
+/// and no fetch for that selection may still be running.
+fn guide_page_matches_selection(
+    page: Option<&TvChannelGuidePageDto>,
+    selected_channel_id: Option<&str>,
+    requested_window_hours: u64,
+    loading: bool,
+) -> bool {
+    !loading
+        && page.is_some_and(|page| {
+            Some(page.channel_id.as_str()) == selected_channel_id && page.window_hours == requested_window_hours
+        })
+}
+
+/// Accessible name for a row actions button: the translated
+/// actions label plus the channel it acts on.
+fn channel_actions_aria_label(actions_label: &str, channel_name: &str) -> String {
+    format!("{actions_label}: {channel_name}")
+}
+
+/// Server guide time anchored when a page arrived: the server
+/// timestamp plus monotonic elapsed time since receipt, so a
+/// fast or slow workstation clock cannot move the LIVE
+/// marker. A reading before receipt counts as zero elapsed.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct GuideClockAnchor {
+    server_now_utc_ms: u64,
+    received_at_ms: f64,
+}
+
+fn guide_now_utc_ms(anchor: Option<GuideClockAnchor>, current_ms: f64) -> u64 {
+    anchor.map_or(0, |anchor| {
+        let elapsed_ms = (current_ms - anchor.received_at_ms).max(0.0);
+        anchor.server_now_utc_ms.saturating_add(elapsed_ms as u64)
+    })
+}
+
+fn monotonic_now_ms() -> f64 {
+    web_sys::window()
+        .and_then(|window| window.performance())
+        .map_or_else(js_sys::Date::now, |performance| performance.now())
+}
+
+/// Whether the config reload after a successful save failed
+/// to deliver a fresh revision. The config service returns
+/// its cached config when the reload request fails, so a
+/// present config alone does not prove a fresh reload: it
+/// counts as fresh when it lands past the submitted revision,
+/// past the saved one too when another edit saved in between.
+fn edit_save_reload_failed(
+    saved_revision: Option<&str>,
+    submitted_revision: Option<&str>,
+    reloaded_revision: Option<&str>,
+) -> bool {
+    reloaded_revision.is_none() || (reloaded_revision == submitted_revision && reloaded_revision != saved_revision)
+}
+
+/// A save that landed on the server while its config reload
+/// failed: the dialog stays open with the retry notice until
+/// a reload delivers a fresh revision.
+#[derive(Clone, Debug, PartialEq)]
+struct EditReloadPending {
+    open_id: u64,
+    submitted_revision: Option<String>,
+    saved_revision: Option<String>,
 }
 
 /// The sibling channels the editor dialog validates against:
@@ -409,6 +479,16 @@ pub fn TvChannelsView(props: &TvChannelsViewProps) -> Html {
     let guide_revision = use_state(|| 0u32);
     let guide_revision_counter = use_mut_ref(|| 0u32);
     let edit_saving = use_state(|| false);
+    let edit_reload_pending = use_state(|| None::<EditReloadPending>);
+    let edit_reload_retrying = use_state(|| false);
+    // The open dialog identity the async completions check: a
+    // state handle captured by an async task can hold a stale
+    // snapshot, so every render refreshes the cells.
+    let edit_open_id_ref = use_mut_ref(|| None::<u64>);
+    let edit_pending_open_id_ref = use_mut_ref(|| None::<u64>);
+    *edit_open_id_ref.borrow_mut() = (*edit_target).as_ref().map(|target| target.open_id);
+    *edit_pending_open_id_ref.borrow_mut() = (*edit_reload_pending).as_ref().map(|pending| pending.open_id);
+    let guide_clock = use_state(|| None::<GuideClockAnchor>);
 
     let refresh_statuses = {
         let services = services.clone();
@@ -548,6 +628,7 @@ pub fn TvChannelsView(props: &TvChannelsViewProps) -> Html {
         let guide_loading = guide_loading.clone();
         let guide_generation = guide_generation.clone();
         let guide_anchor = guide_anchor.clone();
+        let guide_clock = guide_clock.clone();
         use_effect_with(
             (props.active, (*selected_channel_id).clone(), *guide_hours, *guide_since, *guide_revision),
             move |(active, channel_id, hours, since, _revision)| {
@@ -564,6 +645,7 @@ pub fn TvChannelsView(props: &TvChannelsViewProps) -> Html {
                         let guide_loading = guide_loading.clone();
                         let guide_generation = guide_generation.clone();
                         let guide_anchor = guide_anchor.clone();
+                        let guide_clock = guide_clock.clone();
                         let hours = *hours;
                         let since = *since;
                         let anchor = *guide_anchor.borrow();
@@ -579,17 +661,27 @@ pub fn TvChannelsView(props: &TvChannelsViewProps) -> Html {
                                     if anchor.is_none() {
                                         *guide_anchor.borrow_mut() = Some(page.now_utc_ms);
                                     }
+                                    // Resync the LIVE clock on every
+                                    // page: server time plus monotonic
+                                    // elapsed since this page arrived.
+                                    guide_clock.set(Some(GuideClockAnchor {
+                                        server_now_utc_ms: page.now_utc_ms,
+                                        received_at_ms: monotonic_now_ms(),
+                                    }));
                                     guide_page.set(Some(page));
                                 }
-                                Ok(None) => guide_page.set(None),
+                                Ok(None) => {
+                                    guide_clock.set(None);
+                                    guide_page.set(None);
+                                }
                                 Err(err) => {
                                     services.toastr.error(err.to_string());
                                     // Keep the last successful page
-                                    // of this channel (and its
-                                    // cursor) so paging stays
-                                    // usable; another channel's
-                                    // page never survives.
-                                    guide_page.set(guide_page_after_error((*guide_page).clone(), &id));
+                                    // of this channel and window (and
+                                    // its cursor) so paging stays
+                                    // usable; another channel's or
+                                    // window's page never survives.
+                                    guide_page.set(guide_page_after_error((*guide_page).clone(), &id, hours));
                                 }
                             }
                             guide_loading.set(false);
@@ -709,7 +801,13 @@ pub fn TvChannelsView(props: &TvChannelsViewProps) -> Html {
         Callback::<(usize, usize, Rc<TvChannelStatusDto>), Html>::from(
             move |(_row, col, item): (usize, usize, Rc<TvChannelStatusDto>)| match col {
                 0 => html! {
-                    <IconButton name={item.id.clone()} icon="Popup" class="tp__icon-button" onclick={on_popup.clone()} />
+                    <IconButton
+                        name={item.id.clone()}
+                        icon="Popup"
+                        class="tp__icon-button"
+                        aria_label={Some(channel_actions_aria_label(&translate.t("LABEL.ACTIONS"), &item.name))}
+                        onclick={on_popup.clone()}
+                    />
                 },
                 1 => html! {
                     { item.number.map_or_else(|| "-".to_string(), |n| n.to_string()) }
@@ -788,6 +886,7 @@ pub fn TvChannelsView(props: &TvChannelsViewProps) -> Html {
         let active_ref = active_ref.clone();
         let edit_open_counter = edit_open_counter.clone();
         let edit_target = edit_target.clone();
+        let edit_reload_pending = edit_reload_pending.clone();
         let config_ctx = config_ctx.clone();
         let services = services.clone();
         let refresh_statuses = refresh_statuses.clone();
@@ -881,6 +980,7 @@ pub fn TvChannelsView(props: &TvChannelsViewProps) -> Html {
                                 *counter += 1;
                                 *counter
                             };
+                            edit_reload_pending.set(None);
                             edit_target.set(Some(EditChannelTarget {
                                 input_name: status.input_name.clone(),
                                 original_channel_name: status.name.clone(),
@@ -900,6 +1000,8 @@ pub fn TvChannelsView(props: &TvChannelsViewProps) -> Html {
     let on_edit_save = {
         let edit_target = edit_target.clone();
         let edit_saving = edit_saving.clone();
+        let edit_reload_pending = edit_reload_pending.clone();
+        let edit_open_id_ref = edit_open_id_ref.clone();
         let guide_revision = guide_revision.clone();
         let guide_revision_counter = guide_revision_counter.clone();
         let config_ctx = config_ctx.clone();
@@ -911,6 +1013,12 @@ pub fn TvChannelsView(props: &TvChannelsViewProps) -> Html {
             // would resend the same revision and toast a
             // spurious conflict after the first save landed.
             if *edit_saving {
+                return;
+            }
+            // A save whose reload failed already landed on the
+            // server: resending the draft would only conflict
+            // with it. The notice retry reloads instead.
+            if (*edit_reload_pending).is_some() {
                 return;
             }
             let Some(target) = (*edit_target).clone() else {
@@ -934,6 +1042,8 @@ pub fn TvChannelsView(props: &TvChannelsViewProps) -> Html {
             let services = services.clone();
             let edit_target = edit_target.clone();
             let edit_saving = edit_saving.clone();
+            let edit_reload_pending = edit_reload_pending.clone();
+            let edit_open_id_ref = edit_open_id_ref.clone();
             let guide_revision = guide_revision.clone();
             let guide_revision_counter = guide_revision_counter.clone();
             let refresh_statuses = refresh_statuses.clone();
@@ -941,17 +1051,34 @@ pub fn TvChannelsView(props: &TvChannelsViewProps) -> Html {
             let submitted_open_id = target.open_id;
             edit_saving.set(true);
             yew::platform::spawn_local(async move {
-                match services.config.save_sources(next_sources, revision).await {
-                    Ok(_) => {
-                        services.toastr.success(success_msg);
-                        let _ = services.config.get_server_config().await;
-                        // Close only the exact draft that was
-                        // submitted: a completion landing after
-                        // the operator moved on must not dismiss
-                        // a dialog opened in the meantime.
-                        let current_open_id = (*edit_target).as_ref().map(|current| current.open_id);
-                        if edit_save_should_close(current_open_id, submitted_open_id) {
-                            edit_target.set(None);
+                match services.config.save_sources(next_sources, revision.clone()).await {
+                    Ok(saved_revision) => {
+                        let (reloaded_config, _api_proxy_config) = services.config.get_server_config().await;
+                        let reloaded_revision =
+                            reloaded_config.as_ref().and_then(|cfg| services.config.sources_revision_for(cfg));
+                        if edit_save_reload_failed(
+                            saved_revision.as_deref(),
+                            revision.as_deref(),
+                            reloaded_revision.as_deref(),
+                        ) {
+                            // The save landed but the reload kept
+                            // the cached config: stay open with the
+                            // retry notice instead of closing as a
+                            // plain success on a stale revision.
+                            edit_reload_pending.set(Some(EditReloadPending {
+                                open_id: submitted_open_id,
+                                submitted_revision: revision,
+                                saved_revision,
+                            }));
+                        } else {
+                            services.toastr.success(success_msg);
+                            // Close only the exact draft that was
+                            // submitted: a completion landing after
+                            // the operator moved on must not dismiss
+                            // a dialog opened in the meantime.
+                            if edit_save_should_close(*edit_open_id_ref.borrow(), submitted_open_id) {
+                                edit_target.set(None);
+                            }
                         }
                         refresh_statuses.emit(false);
                         bump_guide_revision(&guide_revision_counter, &guide_revision);
@@ -959,6 +1086,64 @@ pub fn TvChannelsView(props: &TvChannelsViewProps) -> Html {
                     Err(err) => services.toastr.error(err.to_string()),
                 }
                 edit_saving.set(false);
+            });
+        })
+    };
+
+    let on_edit_reload_retry = {
+        let services = services.clone();
+        let edit_target = edit_target.clone();
+        let edit_reload_pending = edit_reload_pending.clone();
+        let edit_reload_retrying = edit_reload_retrying.clone();
+        let edit_open_id_ref = edit_open_id_ref.clone();
+        let edit_pending_open_id_ref = edit_pending_open_id_ref.clone();
+        let guide_revision = guide_revision.clone();
+        let guide_revision_counter = guide_revision_counter.clone();
+        let refresh_statuses = refresh_statuses.clone();
+        let translate = translate.clone();
+        Callback::from(move |()| {
+            if *edit_reload_retrying {
+                return;
+            }
+            let Some(pending) = (*edit_reload_pending).clone() else {
+                return;
+            };
+            let services = services.clone();
+            let edit_target = edit_target.clone();
+            let edit_reload_pending = edit_reload_pending.clone();
+            let edit_reload_retrying = edit_reload_retrying.clone();
+            let edit_open_id_ref = edit_open_id_ref.clone();
+            let edit_pending_open_id_ref = edit_pending_open_id_ref.clone();
+            let guide_revision = guide_revision.clone();
+            let guide_revision_counter = guide_revision_counter.clone();
+            let refresh_statuses = refresh_statuses.clone();
+            let success_msg = translate.t("MESSAGES.SAVE.SOURCES_CONFIG.SUCCESS");
+            let reload_failed_msg = translate.t("MESSAGES.TV_CHANNEL_SAVE_RELOAD_FAILED");
+            edit_reload_retrying.set(true);
+            yew::platform::spawn_local(async move {
+                let (reloaded_config, _api_proxy_config) = services.config.get_server_config().await;
+                let reloaded_revision =
+                    reloaded_config.as_ref().and_then(|cfg| services.config.sources_revision_for(cfg));
+                edit_reload_retrying.set(false);
+                if edit_save_reload_failed(
+                    pending.saved_revision.as_deref(),
+                    pending.submitted_revision.as_deref(),
+                    reloaded_revision.as_deref(),
+                ) {
+                    services.toastr.warning(reload_failed_msg);
+                } else {
+                    // Clear only this retry's own pending entry:
+                    // a newer dialog may own the pending slot now.
+                    if *edit_pending_open_id_ref.borrow() == Some(pending.open_id) {
+                        edit_reload_pending.set(None);
+                    }
+                    services.toastr.success(success_msg);
+                    if edit_save_should_close(*edit_open_id_ref.borrow(), pending.open_id) {
+                        edit_target.set(None);
+                    }
+                    refresh_statuses.emit(false);
+                    bump_guide_revision(&guide_revision_counter, &guide_revision);
+                }
             });
         })
     };
@@ -1039,6 +1224,8 @@ pub fn TvChannelsView(props: &TvChannelsViewProps) -> Html {
     let edit_dialog = if let Some(target) = (*edit_target).clone() {
         let edit_target_close = edit_target.clone();
         let edit_saving_close = edit_saving.clone();
+        let edit_reload_pending_close = edit_reload_pending.clone();
+        let edit_reload_retrying_close = edit_reload_retrying.clone();
         let live_siblings = config_ctx
             .as_ref()
             .and_then(|ctx| ctx.config.as_ref())
@@ -1049,12 +1236,19 @@ pub fn TvChannelsView(props: &TvChannelsViewProps) -> Html {
                 siblings={live_siblings}
                 directories={target.directories}
                 saving={*edit_saving}
+                reload_failed={(*edit_reload_pending)
+                    .as_ref()
+                    .is_some_and(|pending| pending.open_id == target.open_id)}
+                reload_retrying={*edit_reload_retrying}
+                on_reload_retry={on_edit_reload_retry.clone()}
                 on_save={on_edit_save}
                 on_close={Callback::from(move |()| {
-                    // While a save runs the dialog stays open: its
-                    // completion closes the submitted draft, and a
-                    // dismissal in between must not strand it.
-                    if !*edit_saving_close {
+                    // While a save or a reload retry runs the
+                    // dialog stays open: its completion closes the
+                    // submitted draft, and a dismissal in between
+                    // must not strand it or dismiss a newer dialog.
+                    if !*edit_saving_close && !*edit_reload_retrying_close {
+                        edit_reload_pending_close.set(None);
                         edit_target_close.set(None);
                     }
                 })}
@@ -1072,12 +1266,11 @@ pub fn TvChannelsView(props: &TvChannelsViewProps) -> Html {
     );
 
     // Paging stays disabled until the displayed page belongs to
-    // the selected channel, so paging never applies the previous
-    // channel's offset to the new selection.
-    let guide_matches_selection = !*guide_loading
-        && guide_page
-            .as_ref()
-            .is_some_and(|page| selected_channel_id.as_ref().is_some_and(|id| id == &page.channel_id));
+    // the selected channel and the requested window, so paging
+    // never applies a cursor from another channel or window to
+    // the new selection.
+    let guide_matches_selection =
+        guide_page_matches_selection(guide_page.as_ref(), selected_channel_id.as_deref(), *guide_hours, *guide_loading);
     let guide_has_next = guide_matches_selection
         && guide_page.as_ref().is_some_and(|page| can_next_page(page.offset, page.items.len(), page.total));
     let guide_has_prev = guide_matches_selection && !guide_since_stack.borrow().is_empty();
@@ -1085,8 +1278,19 @@ pub fn TvChannelsView(props: &TvChannelsViewProps) -> Html {
         let guide_since = guide_since.clone();
         let guide_since_stack = guide_since_stack.clone();
         let guide_page = guide_page.clone();
+        let guide_hours_next = guide_hours.clone();
+        let guide_loading_next = guide_loading.clone();
+        let selected_channel_id_next = selected_channel_id.clone();
         Callback::from(move |()| {
+            if *guide_loading_next {
+                return;
+            }
             let Some(page) = (*guide_page).clone() else { return };
+            if Some(page.channel_id.as_str()) != selected_channel_id_next.as_deref()
+                || page.window_hours != *guide_hours_next
+            {
+                return;
+            }
             let Some(last) = page.items.last() else { return };
             guide_since_stack.borrow_mut().push(*guide_since);
             guide_since.set(Some(last.stop_utc_ms));
@@ -1095,7 +1299,20 @@ pub fn TvChannelsView(props: &TvChannelsViewProps) -> Html {
     let on_guide_prev = {
         let guide_since = guide_since.clone();
         let guide_since_stack = guide_since_stack.clone();
+        let guide_page = guide_page.clone();
+        let guide_hours_prev = guide_hours.clone();
+        let guide_loading_prev = guide_loading.clone();
+        let selected_channel_id_prev = selected_channel_id.clone();
         Callback::from(move |()| {
+            if *guide_loading_prev {
+                return;
+            }
+            let Some(page) = (*guide_page).clone() else { return };
+            if Some(page.channel_id.as_str()) != selected_channel_id_prev.as_deref()
+                || page.window_hours != *guide_hours_prev
+            {
+                return;
+            }
             if let Some(previous) = guide_since_stack.borrow_mut().pop() {
                 guide_since.set(previous);
             }
@@ -1117,7 +1334,10 @@ pub fn TvChannelsView(props: &TvChannelsViewProps) -> Html {
             }
         })
     };
-    let now_utc_ms = u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap_or(0);
+    // The LIVE marker follows server time from the last page,
+    // advanced by monotonic elapsed time; the status poll
+    // rerenders advance it between page fetches.
+    let now_utc_ms = guide_now_utc_ms(*guide_clock, monotonic_now_ms());
     let guide_panel = render_guide_panel(
         &translate,
         &guide_page,
@@ -1597,26 +1817,99 @@ mod tests {
         assert!(!generation_is_current(1, generation), "the stalled result is fenced out");
     }
 
-    #[test]
-    fn guide_error_keeps_only_the_requested_channels_page() {
-        let page = TvChannelGuidePageDto {
-            channel_id: "ch-a".to_string(),
+    fn guide_page(channel_id: &str, window_hours: u64) -> TvChannelGuidePageDto {
+        TvChannelGuidePageDto {
+            channel_id: channel_id.to_string(),
             channel_name: "A".to_string(),
             time_zone: None,
             now_utc_ms: 0,
-            window_hours: 12,
+            window_hours,
             offset: 20,
             limit: 20,
             total: 45,
             items: vec![],
-        };
+        }
+    }
+
+    #[test]
+    fn guide_error_keeps_only_the_requested_channels_page() {
+        let page = guide_page("ch-a", 12);
         assert_eq!(
-            guide_page_after_error(Some(page.clone()), "ch-a").map(|kept| kept.channel_id),
+            guide_page_after_error(Some(page.clone()), "ch-a", 12).map(|kept| kept.channel_id),
             Some("ch-a".to_string()),
             "the last successful page of the channel survives a failed fetch"
         );
-        assert_eq!(guide_page_after_error(Some(page), "ch-b"), None, "another channel's page never survives");
-        assert_eq!(guide_page_after_error(None, "ch-a"), None);
+        assert_eq!(
+            guide_page_after_error(Some(page.clone()), "ch-b", 12),
+            None,
+            "another channel's page never survives"
+        );
+        assert_eq!(
+            guide_page_after_error(Some(page), "ch-a", 6),
+            None,
+            "a page of another window never survives: its cursor is invalid under the requested window"
+        );
+        assert_eq!(guide_page_after_error(None, "ch-a", 12), None);
+    }
+
+    #[test]
+    fn guide_paging_requires_the_selected_channel_and_window() {
+        let page = guide_page("ch-a", 6);
+        assert!(guide_page_matches_selection(Some(&page), Some("ch-a"), 6, false));
+        assert!(
+            !guide_page_matches_selection(Some(&page), Some("ch-a"), 48, false),
+            "a 48h cursor must not page under a 6h window"
+        );
+        assert!(!guide_page_matches_selection(Some(&page), Some("ch-b"), 6, false));
+        assert!(!guide_page_matches_selection(Some(&page), None, 6, false));
+        assert!(!guide_page_matches_selection(None, Some("ch-a"), 6, false));
+        assert!(!guide_page_matches_selection(Some(&page), Some("ch-a"), 6, true), "no paging while loading");
+    }
+
+    #[test]
+    fn guide_now_advances_server_time_by_monotonic_elapsed_only() {
+        let anchor = GuideClockAnchor { server_now_utc_ms: 1_000_000, received_at_ms: 500.0 };
+        assert_eq!(guide_now_utc_ms(Some(anchor), 500.0), 1_000_000);
+        assert_eq!(guide_now_utc_ms(Some(anchor), 3_500.0), 1_003_000);
+        assert_eq!(
+            guide_now_utc_ms(Some(anchor), 400.0),
+            1_000_000,
+            "a reading before receipt clamps elapsed time to zero"
+        );
+        assert_eq!(guide_now_utc_ms(Some(anchor), 2_000.9), 1_001_500);
+        assert_eq!(guide_now_utc_ms(None, 3_500.0), 0);
+        let max_anchor = GuideClockAnchor { server_now_utc_ms: u64::MAX - 10, received_at_ms: 0.0 };
+        assert_eq!(guide_now_utc_ms(Some(max_anchor), 100.0), u64::MAX);
+        // A later page resyncs the anchor to its own server time.
+        let resynced = GuideClockAnchor { server_now_utc_ms: 2_000_000, received_at_ms: 10_000.0 };
+        assert_eq!(guide_now_utc_ms(Some(resynced), 11_000.0), 2_001_000);
+    }
+
+    #[test]
+    fn save_reload_failed_unless_the_reload_is_fresh() {
+        assert!(!edit_save_reload_failed(Some("rev-2"), Some("rev-1"), Some("rev-2")));
+        assert!(
+            !edit_save_reload_failed(Some("rev-2"), Some("rev-1"), Some("rev-3")),
+            "a newer revision from another edit is a fresh reload"
+        );
+        assert!(
+            edit_save_reload_failed(Some("rev-2"), Some("rev-1"), Some("rev-1")),
+            "the cached fallback keeps the submitted revision"
+        );
+        assert!(
+            !edit_save_reload_failed(Some("rev-1"), Some("rev-1"), Some("rev-1")),
+            "an unchanged revision still counts as delivered"
+        );
+        assert!(edit_save_reload_failed(Some("rev-2"), Some("rev-1"), None));
+        assert!(!edit_save_reload_failed(None, Some("rev-1"), Some("rev-2")));
+        assert!(edit_save_reload_failed(None, Some("rev-1"), Some("rev-1")));
+        assert!(edit_save_reload_failed(None, Some("rev-1"), None));
+    }
+
+    #[test]
+    fn channel_actions_aria_label_names_the_channel() {
+        assert_eq!(channel_actions_aria_label("Actions", "Alpha"), "Actions: Alpha");
+        assert_eq!(channel_actions_aria_label("Aktionen", "Beta Kanal"), "Aktionen: Beta Kanal");
     }
 
     #[test]

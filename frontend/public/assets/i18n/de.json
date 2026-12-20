@@ -3716,6 +3716,7 @@
     "SCROBBLING_DISCONNECTED": "Last.fm wurde getrennt.",
     "SUBSONIC_PASSWORD_GENERATE_FAILED": "Musikpasswort konnte nicht erzeugt werden. Der sichere Zufallsgenerator des Browsers ist nicht verfügbar; bitte ein Passwort manuell eingeben.",
     "TV_CHANNEL_RESTARTED": "Neustart des TV-Kanals angefordert",
+    "TV_CHANNEL_SAVE_RELOAD_FAILED": "TV-Kanal gespeichert, aber die aktualisierte Konfiguration konnte nicht neu geladen werden. Wiederholen, um die neueste Revision zu laden, bevor erneut bearbeitet wird.",
     "RADIO_STATION_REQUIRED": "Füge vor dem Übernehmen mindestens einen Radiosender hinzu."
   },
   "SETUP": {

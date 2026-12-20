@@ -22,7 +22,7 @@ use std::{
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         Arc,
     },
-    time::Instant,
+    time::{Duration, Instant},
 };
 use tokio::sync::{mpsc, Mutex, Notify, RwLock};
 use tokio_util::sync::CancellationToken;
@@ -337,6 +337,31 @@ impl UserConnections {
             }
         }
         self.ended_sessions.extend(tokens.into_iter().map(|token| (token, expires_at)));
+    }
+
+    /// Ends the given sessions and records their reentry guard.
+    /// Evicted sessions stay ended even when the guard ttl is zero.
+    pub(super) fn insert_recent_eviction_guard(
+        &mut self,
+        session_tokens: Vec<String>,
+        socket_guard_keys: Vec<String>,
+        protected_addr: SocketAddr,
+        ttl: Duration,
+    ) {
+        let now = Instant::now();
+        self.recently_evicted_sessions.retain(|_, protection| protection.expires_at > now);
+        self.recent_socket_reentry_guards.retain(|_, protection| protection.expires_at > now);
+        let protection = RecentWinnerProtection { protected_addr, expires_at: now + ttl };
+        self.mark_sessions_ended(session_tokens.iter().cloned());
+        if ttl.is_zero() {
+            return;
+        }
+        for session_token in session_tokens {
+            self.recently_evicted_sessions.insert(session_token, protection);
+        }
+        for key in socket_guard_keys {
+            self.recent_socket_reentry_guards.insert(key, protection);
+        }
     }
 
     pub(super) fn is_token_ended(&self, token: &str) -> bool {

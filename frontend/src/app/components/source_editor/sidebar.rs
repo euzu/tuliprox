@@ -10,8 +10,8 @@ use crate::{
 };
 use yew::prelude::*;
 
-/// Input bricks the editor offers. The TV channel brick stays
-/// hidden while the TV gate is off.
+/// Input bricks the editor offers. The TV channel brick follows
+/// the TV gate.
 pub fn visible_input_block_types() -> Vec<BlockType> {
     BLOCK_TYPES_INPUT
         .iter()
@@ -53,12 +53,12 @@ mod tests {
     }
 
     #[test]
-    fn visible_input_blocks_hide_tv_channel_while_the_gate_is_off() {
-        const { assert!(!crate::app::components::sidebar::TV_CHANNELS_ENABLED) }
+    fn visible_input_blocks_show_tv_channel_while_the_gate_is_on() {
+        const { assert!(crate::app::components::sidebar::TV_CHANNELS_ENABLED) }
         let visible = visible_input_block_types();
-        assert!(!visible.contains(&BlockType::InputTvChannel));
+        assert!(visible.contains(&BlockType::InputTvChannel));
         assert!(visible.contains(&BlockType::InputMusicRadio));
-        assert_eq!(visible.len(), BLOCK_TYPES_INPUT.len() - 1);
+        assert_eq!(visible.len(), BLOCK_TYPES_INPUT.len());
     }
 
     #[test]
@@ -86,6 +86,7 @@ mod tests {
                 BlockType::InputLibrary,
                 BlockType::InputMusicLibrary,
                 BlockType::InputMusicRadio,
+                BlockType::InputTvChannel,
                 BlockType::InputPlugin,
             ]
         );

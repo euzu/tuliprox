@@ -244,6 +244,7 @@ async fn resolve_playback_request_admission_terminate_returns_terminate_class() 
             provider: "test-provider",
             stream_url: "http://provider.example/test.ts",
             addr: &addr,
+            client_ip: "",
             connection_permission: UserConnectionPermission::Allowed,
             connection_kind: Some(crate::api::model::ConnectionKind::Normal),
             socket_bound: false,

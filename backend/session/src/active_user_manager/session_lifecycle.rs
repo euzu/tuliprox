@@ -82,6 +82,7 @@ impl Default for UserSession {
             media_started: Arc::new(AtomicBool::new(false)),
             user_agent_stream_index: None,
             addr: SocketAddr::from(([0, 0, 0, 0], 0)),
+            client_ip: String::new(),
             socket_bound: false,
             active_addrs: Vec::new(),
             ts: 0,
@@ -203,6 +204,7 @@ pub(super) struct UserSessionParams<'a> {
     pub(super) provider: &'a str,
     pub(super) stream_url: &'a str,
     pub(super) addr: &'a SocketAddr,
+    pub(super) client_ip: &'a str,
     pub(super) connection_permission: UserConnectionPermission,
     pub(super) connection_kind: Option<ConnectionKind>,
     pub(super) socket_bound: bool,
@@ -488,6 +490,7 @@ impl ActiveUserManager {
             provider,
             stream_url,
             addr,
+            client_ip,
             connection_permission,
             connection_kind,
             socket_bound,
@@ -504,6 +507,9 @@ impl ActiveUserManager {
         if let Some(session) = connection_data.sessions.iter_mut().find(|session| session.token == session_token) {
             session.ts = current_time_secs();
             session.socket_bound = socket_bound;
+            if !client_ip.is_empty() {
+                session.client_ip = client_ip.to_string();
+            }
             remember_session_addr(session, *addr);
             if session.connection_kind.is_none() {
                 session.connection_kind = connection_kind;
@@ -530,6 +536,7 @@ impl ActiveUserManager {
             provider,
             stream_url,
             addr,
+            client_ip,
             connection_permission,
             connection_kind,
             socket_bound,

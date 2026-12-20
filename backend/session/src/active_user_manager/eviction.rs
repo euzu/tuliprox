@@ -1,10 +1,19 @@
 use super::{
-    create_socket_reentry_guard_key, uses_session_reentry_guard, ActiveUserManager, RecentWinnerProtection,
-    SocketRegistration,
+    create_socket_reentry_guard_key, uses_session_reentry_guard, ActiveUserManager, SocketRegistration, UserSession,
 };
+
+/// Forwarded client IP stored on the session; falls back to the
+/// TCP peer IP for sessions created without one.
+fn session_client_ip(session: &UserSession) -> String {
+    if session.client_ip.is_empty() {
+        session.addr.ip().to_string()
+    } else {
+        session.client_ip.clone()
+    }
+}
 use shared::{model::VirtualId, utils::current_time_secs};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     net::SocketAddr,
     time::{Duration, Instant},
 };
@@ -26,7 +35,22 @@ impl ActiveUserManager {
                     .or_insert(1_u8);
             }
         }
-        let candidates: Vec<_> = connection_data
+        // A counted session without a stream row holds its slot on
+        // the session alone (a TV viewer). It joins the same
+        // per-address counting, so the singleton rule below sees
+        // every charged slot at the address.
+        let stream_tokens: HashSet<&str> =
+            connection_data.streams.iter().filter_map(|stream| stream.session_token.as_deref()).collect();
+        let streamless_counted = |session: &super::UserSession| {
+            session.lifecycle.is_counted() && !stream_tokens.contains(session.token.as_str())
+        };
+        for session in connection_data.sessions.iter().filter(|session| streamless_counted(session)) {
+            addr_counts
+                .entry(session.addr)
+                .and_modify(|count: &mut u8| *count = count.saturating_add(1))
+                .or_insert(1_u8);
+        }
+        let mut candidates: Vec<_> = connection_data
             .streams
             .iter()
             .filter(|stream| stream.preserved || connection_data.stream_kinds.contains_key(&stream.uid))
@@ -52,9 +76,43 @@ impl ActiveUserManager {
                 virtual_id: shared::model::VirtualId::new(s.channel.virtual_id),
                 ts: s.ts,
                 uid: s.uid,
+                session_token: None,
+                session_identity: None,
+                session_socket_bound: false,
             })
             .collect();
+        // Streamless counted sessions on singleton addresses join
+        // the same candidate pool, carrying their token and
+        // incarnation so the eviction ends exactly this session.
+        candidates.extend(
+            connection_data
+                .sessions
+                .iter()
+                .filter(|session| streamless_counted(session))
+                .filter(|session| addr_counts.get(&session.addr).copied().unwrap_or(0) == 1)
+                .map(|session| crate::EvictionCandidate {
+                    addr: session.addr,
+                    client_ip: session_client_ip(session),
+                    virtual_id: shared::model::VirtualId::new(session.virtual_id),
+                    ts: session.ts,
+                    uid: u32::try_from(session.incarnation).unwrap_or(u32::MAX),
+                    session_token: Some(session.token.clone()),
+                    session_identity: Some(session.identity()),
+                    session_socket_bound: session.socket_bound,
+                }),
+        );
         candidates
+    }
+
+    /// Ends the streamless counted session behind an eviction
+    /// target, fenced by incarnation. A stream-row target holds no
+    /// session here: the socket release already ended it.
+    pub async fn terminate_eviction_session(&self, username: &str, target: &crate::EvictionTarget) {
+        if let (Some(session_token), Some(session_identity)) =
+            (target.session_token.as_deref(), target.session_identity)
+        {
+            self.terminate_session_if_identity(username, session_token, session_identity).await;
+        }
     }
 
     pub async fn is_user_blocked_for_stream(&self, username: &str, virtual_id: VirtualId) -> bool {
@@ -145,16 +203,25 @@ impl ActiveUserManager {
         ttl: Duration,
     ) {
         let mut connections = self.write_connections().await;
-        let now = Instant::now();
-        connections.recently_evicted_sessions.retain(|_, protection| protection.expires_at > now);
-        connections.recent_socket_reentry_guards.retain(|_, protection| protection.expires_at > now);
 
-        let usernames = connections.key_by_addr.get(addr).map(SocketRegistration::all_usernames).unwrap_or_default();
+        let mut usernames =
+            connections.key_by_addr.get(addr).map(SocketRegistration::all_usernames).unwrap_or_default();
+        // A session at this address may have no socket registration yet
+        // (streamless viewers, grace sessions before stream registration).
+        for username in connections
+            .by_key
+            .iter()
+            .filter(|(_, connection_data)| connection_data.has_session_addr(addr))
+            .map(|(username, _)| username.clone())
+        {
+            if !usernames.contains(&username) {
+                usernames.push(username);
+            }
+        }
         if usernames.is_empty() {
             return;
         }
 
-        let protection = RecentWinnerProtection { protected_addr, expires_at: now + ttl };
         let mut session_tokens = Vec::new();
         let mut socket_guard_keys = Vec::new();
 
@@ -174,19 +241,69 @@ impl ActiveUserManager {
                         ));
                     }
                 }
+                // A counted streamless session at this address (a TV
+                // viewer) always guards by token; only a socket-bound
+                // session also guards by socket, matching the session-only
+                // guard rule for non-socket-bound playbacks.
+                let stream_tokens: HashSet<&str> =
+                    connection_data.streams.iter().filter_map(|stream| stream.session_token.as_deref()).collect();
+                for session in connection_data.sessions.iter().filter(|session| {
+                    (session.addr == *addr || session.active_addrs.contains(addr))
+                        && session.lifecycle.is_counted()
+                        && !stream_tokens.contains(session.token.as_str())
+                }) {
+                    session_tokens.push(session.token.clone());
+                    if session.socket_bound {
+                        socket_guard_keys.push(create_socket_reentry_guard_key(
+                            username,
+                            &session_client_ip(session),
+                            shared::model::VirtualId::new(session.virtual_id),
+                        ));
+                    }
+                }
             }
         }
 
-        // Evicted sessions stay ended even when the reentry guard itself is disabled.
-        connections.mark_sessions_ended(session_tokens.iter().cloned());
-        if ttl.is_zero() {
+        connections.insert_recent_eviction_guard(session_tokens, socket_guard_keys, protected_addr, ttl);
+    }
+
+    /// Guards and ends only the streamless session behind one eviction
+    /// target. Sessions of other users on the same address stay live.
+    pub async fn mark_recent_eviction_guard_for_session(
+        &self,
+        username: &str,
+        target: &crate::EvictionTarget,
+        protected_addr: SocketAddr,
+        ttl: Duration,
+    ) {
+        let (Some(session_token), Some(session_identity)) = (target.session_token.as_deref(), target.session_identity)
+        else {
             return;
-        }
-        for session_token in session_tokens {
-            connections.recently_evicted_sessions.insert(session_token, protection);
-        }
-        for key in socket_guard_keys {
-            connections.recent_socket_reentry_guards.insert(key, protection);
-        }
+        };
+        let mut connections = self.write_connections().await;
+        let socket_guard_keys = {
+            let Some(session) = connections.by_key.get(username).and_then(|data| {
+                data.sessions
+                    .iter()
+                    .find(|session| session.token == session_token && session.identity() == session_identity)
+            }) else {
+                return;
+            };
+            if session.socket_bound {
+                vec![create_socket_reentry_guard_key(
+                    username,
+                    &session_client_ip(session),
+                    shared::model::VirtualId::new(session.virtual_id),
+                )]
+            } else {
+                Vec::new()
+            }
+        };
+        connections.insert_recent_eviction_guard(
+            vec![session_token.to_string()],
+            socket_guard_keys,
+            protected_addr,
+            ttl,
+        );
     }
 }

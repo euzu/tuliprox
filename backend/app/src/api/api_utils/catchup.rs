@@ -120,6 +120,7 @@ pub(super) async fn detected_catchup_hls_response(
         provider: &provider,
         stream_url: request_url,
         addr: &fingerprint.addr,
+        client_ip: &fingerprint.client_ip,
         connection_permission,
         connection_kind: Some(connection_kind),
         socket_bound: false,

@@ -72,6 +72,53 @@ fn response_http_admission_evidence(status: u16, headers: &reqwest::header::Head
     quiet_suppression_outcome(status).is_some() || is_rejection_http_status(status, headers)
 }
 
+/// How one TV HLS listen answer is judged.
+#[derive(Debug, PartialEq, Eq)]
+enum TvHlsListenVerdict {
+    Rejected,
+    Retry,
+    Started,
+    Failed,
+}
+
+/// Whether the answer is a 503 with `Retry-After`.
+fn tv_retry_after_evidence(status: u16, headers: &reqwest::header::HeaderMap) -> bool {
+    status == 503 && headers.contains_key(reqwest::header::RETRY_AFTER)
+}
+
+/// Judges one TV HLS listen answer: admission failures answer a
+/// manifest without channel segments, and only a playlist with
+/// segment lines counts as accepted playback. A 503 with
+/// `Retry-After` comes from encoder and watch failures, so it
+/// never counts as rejection evidence here; it only retries a
+/// listen that expects success. The TS listen keeps it as
+/// rejection evidence because TS admission exhaustion answers
+/// exactly that pair.
+fn tv_hls_listen_verdict(
+    status: u16,
+    headers: &reqwest::header::HeaderMap,
+    has_segments: bool,
+    rejected_expected: bool,
+    can_retry: bool,
+) -> TvHlsListenVerdict {
+    let http_evidence = response_http_admission_evidence(status, headers);
+    let success = (200..300).contains(&status);
+    let manifest_evidence = success && !has_segments;
+    if rejected_expected && (http_evidence || manifest_evidence) {
+        return TvHlsListenVerdict::Rejected;
+    }
+    if !rejected_expected
+        && can_retry
+        && (http_evidence || manifest_evidence || tv_retry_after_evidence(status, headers))
+    {
+        return TvHlsListenVerdict::Retry;
+    }
+    if !rejected_expected && success && has_segments {
+        return TvHlsListenVerdict::Started;
+    }
+    TvHlsListenVerdict::Failed
+}
+
 /// Whether the body of a successful response is the admission
 /// error stream: the wire marker must name an admission kind.
 async fn response_body_shows_admission_rejection(response: reqwest::Response) -> bool {
@@ -4370,6 +4417,12 @@ async fn execute_scenario_steps_with_probe<'a>(
                     };
                     match resolved {
                         Ok(url) => {
+                            // A success-expected listen retries admission
+                            // rejections for a bounded window: a reopen
+                            // right after a stop can race the asynchronous
+                            // release of the stopped viewer's slot.
+                            let retry_deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+                            loop {
                             match http_client.get(&url).header("User-Agent", &user_agent).send().await {
                                 Ok(response) => {
                                     let status = response.status();
@@ -4384,14 +4437,26 @@ async fn execute_scenario_steps_with_probe<'a>(
                                     // body. Anything else fails.
                                     let http_evidence =
                                         response_http_admission_evidence(status.as_u16(), response.headers());
+                                    // TV admission exhaustion answers 503 with
+                                    // `Retry-After` (no rejection header); for a
+                                    // TV listen that pair is the rejection evidence.
+                                    let http_evidence = http_evidence
+                                        || (status.as_u16() == 503
+                                            && response.headers().contains_key(reqwest::header::RETRY_AFTER));
                                     let (response, body_evidence) =
-                                        if rejected_expected && !http_evidence && status.is_success() {
+                                        if status.is_success() && !http_evidence && (rejected_expected || !is_ts) {
                                             (None, response_body_shows_admission_rejection(response).await)
                                         } else {
                                             (Some(response), false)
                                         };
                                     if rejected_expected && (http_evidence || body_evidence) {
                                         events.push((step.command_id.as_str(), "tv_ts_listen_rejected"));
+                                    } else if !rejected_expected
+                                        && (http_evidence || body_evidence)
+                                        && tokio::time::Instant::now() < retry_deadline
+                                    {
+                                        tokio::time::sleep(Duration::from_millis(500)).await;
+                                        continue;
                                     } else if !rejected_expected && status.is_success() && is_ts {
                                         let buffer = Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
                                         let total_bytes = Arc::new(std::sync::atomic::AtomicU64::new(0));
@@ -4445,6 +4510,8 @@ async fn execute_scenario_steps_with_probe<'a>(
                                     events.push((step.command_id.as_str(), "tv_ts_listen_failed"));
                                 }
                             }
+                            break;
+                            }
                         }
                         Err(error) => {
                             eprintln!("tv_ts_listen step {} failed: {error}", step.command_id);
@@ -4470,24 +4537,32 @@ async fn execute_scenario_steps_with_probe<'a>(
                 };
                 match resolved {
                     Ok(url) => {
+                        // Same bounded admission-rejection retry as the
+                        // TS listen above, for a reopen after a stop.
+                        let retry_deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+                        loop {
                         match http_client.get(&url).header("User-Agent", &user_agent).send().await {
                             Ok(response) => {
                                 let status = response.status();
-                                let http_evidence = response_http_admission_evidence(status.as_u16(), response.headers());
-                                // Admission failures answer a manifest
-                                // without channel segments; only a
-                                // playlist with `#EXTINF` segment lines
-                                // counts as accepted TV playback here.
-                                // A rejection needs evidence: a
-                                // rejection status, the quiet 204, or
-                                // such a segment-less success manifest.
-                                // A bare server error never passes.
+                                let headers = response.headers().clone();
                                 let body = response.text().await.unwrap_or_default();
                                 let has_segments = playlist_has_tv_segments(&body);
-                                let manifest_evidence = status.is_success() && !has_segments;
-                                if rejected_expected && (http_evidence || manifest_evidence) {
-                                    events.push((step.command_id.as_str(), "tv_listen_rejected"));
-                                } else if !rejected_expected && status.is_success() && has_segments {
+                                let verdict = tv_hls_listen_verdict(
+                                    status.as_u16(),
+                                    &headers,
+                                    has_segments,
+                                    rejected_expected,
+                                    tokio::time::Instant::now() < retry_deadline,
+                                );
+                                match verdict {
+                                    TvHlsListenVerdict::Rejected => {
+                                        events.push((step.command_id.as_str(), "tv_listen_rejected"));
+                                    }
+                                    TvHlsListenVerdict::Retry => {
+                                        tokio::time::sleep(Duration::from_millis(500)).await;
+                                        continue;
+                                    }
+                                    TvHlsListenVerdict::Started => {
                                     let base = scenario.tuliprox.base_url.trim_end_matches('/').to_owned();
                                     let segment_urls = body
                                         .lines()
@@ -4506,13 +4581,15 @@ async fn execute_scenario_steps_with_probe<'a>(
                                         TvPlayback { segment_urls, user_agent: user_agent.clone() },
                                     );
                                     events.push((step.command_id.as_str(), "tv_listen_started"));
-                                } else {
+                                    }
+                                    TvHlsListenVerdict::Failed => {
                                     eprintln!(
                                         "tv_listen step {} got HTTP {} segments={has_segments} (expect rejected: {rejected_expected})",
                                         step.command_id, status
                                     );
                                     any_failed = true;
                                     events.push((step.command_id.as_str(), "tv_listen_failed"));
+                                    }
                                 }
                             }
                             Err(error) => {
@@ -4520,6 +4597,8 @@ async fn execute_scenario_steps_with_probe<'a>(
                                 any_failed = true;
                                 events.push((step.command_id.as_str(), "tv_listen_failed"));
                             }
+                        }
+                        break;
                         }
                     }
                     Err(error) => {
@@ -5773,6 +5852,24 @@ mod tests {
         assert!(response_http_admission_evidence(503, &marked));
         assert!(response_http_admission_evidence(502, &marked));
         assert!(!response_http_admission_evidence(500, &marked), "the header only counts on 502/503");
+    }
+
+    #[test]
+    fn tv_hls_503_retry_after_is_retry_only_not_rejection_evidence() {
+        let mut retry_after = reqwest::header::HeaderMap::new();
+        retry_after.insert("retry-after", reqwest::header::HeaderValue::from_static("5"));
+        let plain = reqwest::header::HeaderMap::new();
+        assert_eq!(
+            tv_hls_listen_verdict(503, &retry_after, false, true, true),
+            TvHlsListenVerdict::Failed,
+            "an encoder 503 must not pass an expect-rejected HLS listen"
+        );
+        assert_eq!(tv_hls_listen_verdict(503, &retry_after, false, false, true), TvHlsListenVerdict::Retry);
+        assert_eq!(tv_hls_listen_verdict(503, &retry_after, false, false, false), TvHlsListenVerdict::Failed);
+        assert_eq!(tv_hls_listen_verdict(403, &plain, false, true, true), TvHlsListenVerdict::Rejected);
+        assert_eq!(tv_hls_listen_verdict(200, &plain, false, true, true), TvHlsListenVerdict::Rejected);
+        assert_eq!(tv_hls_listen_verdict(200, &plain, true, false, true), TvHlsListenVerdict::Started);
+        assert_eq!(tv_hls_listen_verdict(500, &plain, false, true, true), TvHlsListenVerdict::Failed);
     }
 
     #[test]

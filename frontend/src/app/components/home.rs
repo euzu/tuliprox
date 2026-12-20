@@ -973,10 +973,8 @@ mod tests {
     #[test]
     fn is_allowed_home_view_tv_channels_requires_system_read() {
         let mut access = full_access();
-        // The TV page stays hidden while the feature gate is off,
-        // even for a reader with system status access.
-        const { assert!(!crate::app::components::sidebar::TV_CHANNELS_ENABLED) }
-        assert!(!is_allowed_home_view(ViewType::TvChannels, access));
+        const { assert!(crate::app::components::sidebar::TV_CHANNELS_ENABLED) }
+        assert!(is_allowed_home_view(ViewType::TvChannels, access));
 
         access.can_read_system_status = false;
         assert!(!is_allowed_home_view(ViewType::TvChannels, access));

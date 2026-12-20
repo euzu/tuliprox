@@ -3708,6 +3708,7 @@
     "SCROBBLING_DISCONNECTED": "Last.fm desconectado.",
     "SUBSONIC_PASSWORD_GENERATE_FAILED": "No se pudo generar la contraseña de música. El generador aleatorio seguro del navegador no está disponible; introduce una contraseña manualmente.",
     "TV_CHANNEL_RESTARTED": "Reinicio del canal de TV solicitado",
+    "TV_CHANNEL_SAVE_RELOAD_FAILED": "Canal de TV guardado, pero no se pudo recargar la configuración actualizada. Reintenta para cargar la revisión más reciente antes de editar de nuevo.",
     "RADIO_STATION_REQUIRED": "Añade al menos una estación de radio antes de aplicar."
   },
   "SETUP": {

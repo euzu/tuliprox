@@ -30,10 +30,9 @@ use std::{
 };
 use tuliprox_mpegts::transport_stream_buffer::TransportStreamBuffer;
 
-/// Gates the 24/7 TV channel feature for this release. The TV code
-/// stays in the tree; config validation, route mounting and channel
-/// startup all check this one flag.
-pub const TV_CHANNELS_ENABLED: bool = false;
+/// Gates the 24/7 TV channel feature. Config validation, route
+/// mounting and channel startup all check this one flag.
+pub const TV_CHANNELS_ENABLED: bool = true;
 
 fn generate_secret() -> [u8; 32] {
     let mut secret = [0u8; 32];
@@ -1019,10 +1018,10 @@ mod tests {
     }
 
     #[test]
-    fn set_sources_rejects_tv_channel_inputs_while_tv_channels_are_disabled() {
+    fn set_sources_accepts_tv_channel_inputs() {
         use shared::model::InputType;
 
-        const { assert!(!TV_CHANNELS_ENABLED) }
+        const { assert!(TV_CHANNELS_ENABLED) }
         let app_config = test_app_config_with_target(target_with_mapping_id("map1"));
         let previous = app_config.sources.load_full();
 
@@ -1040,19 +1039,16 @@ mod tests {
             ..ConfigInput::default()
         });
         let candidate = SourcesConfig { inputs: vec![tv_input], ..SourcesConfig::default() };
-        let err = app_config.set_sources(candidate).expect_err("tv_channel input must fail while disabled");
-        assert_eq!(
-            err.to_string(),
-            "config input error: tv_channel inputs are not available in this release (input: tv)"
-        );
-        assert!(Arc::ptr_eq(&app_config.sources.load_full(), &previous), "rejected candidate stays unpublished");
+        app_config.set_sources(candidate).expect("tv_channel input passes while tv channels are enabled");
+        assert!(!Arc::ptr_eq(&app_config.sources.load_full(), &previous), "accepted candidate is published");
+        assert_eq!(app_config.sources.load().inputs[0].name.as_ref(), "tv");
     }
 
     #[test]
-    fn prepare_rejects_tv_channel_inputs_while_tv_channels_are_disabled() {
+    fn prepare_accepts_tv_channel_inputs() {
         use shared::model::InputType;
 
-        const { assert!(!TV_CHANNELS_ENABLED) }
+        const { assert!(TV_CHANNELS_ENABLED) }
         let mut app_config = test_app_config_with_target(target_with_mapping_id("map1"));
         let tv_input = Arc::new(ConfigInput {
             id: 1,
@@ -1071,11 +1067,7 @@ mod tests {
         // initial load path (used by the one-shot CLI) reaches
         // validate_sources through prepare instead.
         app_config.sources.store(Arc::new(SourcesConfig { inputs: vec![tv_input], ..SourcesConfig::default() }));
-        let err = app_config.prepare(false).expect_err("prepare must fail while tv channels are disabled");
-        assert_eq!(
-            err.to_string(),
-            "config input error: tv_channel inputs are not available in this release (input: tv)"
-        );
+        app_config.prepare(false).expect("prepare passes while tv channels are enabled");
     }
 
     #[test]

@@ -207,6 +207,8 @@ pub struct UserSession {
     /// Stable suffix appended to upstream User-Agent headers for this playback session.
     pub user_agent_stream_index: Option<u64>,
     pub addr: SocketAddr,
+    /// Forwarded client IP from the creating request; empty when unknown.
+    pub client_ip: String,
     pub socket_bound: bool,
     pub active_addrs: Vec<SocketAddr>,
     pub ts: u64,
@@ -290,6 +292,7 @@ pub struct CreateUserSessionParams<'a> {
     pub provider: &'a str,
     pub stream_url: &'a str,
     pub addr: &'a SocketAddr,
+    pub client_ip: &'a str,
     pub connection_permission: UserConnectionPermission,
     pub connection_kind: Option<ConnectionKind>,
     pub socket_bound: bool,
@@ -347,8 +350,8 @@ use self::observability::divergence_key;
 use self::observability::DivergenceKind;
 use self::{
     connections::{
-        create_socket_reentry_guard_key, decide_connection_kind, url_host_key, PromotionAction, RecentWinnerProtection,
-        SocketRegistration, UserConnectionCounts, UserConnectionData, UserConnections, UserConnectionsWriteGuard,
+        create_socket_reentry_guard_key, decide_connection_kind, url_host_key, PromotionAction, SocketRegistration,
+        UserConnectionCounts, UserConnectionData, UserConnections, UserConnectionsWriteGuard,
     },
     expiry::{AdaptiveExpiryEntry, AdaptiveExpiryKey},
     observability::DivergenceEntry,

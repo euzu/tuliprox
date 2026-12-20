@@ -105,6 +105,7 @@ pub(in crate::api::endpoints::hls_api) async fn try_reserve_hls_entry_origin_acc
                     provider: &provider_config.name,
                     stream_url: &stream_url,
                     addr: &fingerprint.addr,
+                    client_ip: &fingerprint.client_ip,
                     connection_permission,
                     connection_kind: Some(connection_kind),
                     socket_bound: PlaylistItemType::LiveHls.uses_socket_bound_session(),

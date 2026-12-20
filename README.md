@@ -95,6 +95,8 @@ Different upstream technologies feed one catalog, so downstream players never ne
   and live streams, plus any source added as a WebAssembly plugin.
 - **Local Media Library** - scan movies and series from disk recursively, with automatic classification,
   NFO/TMDB/filename metadata, incremental and scheduled rescans, and stable virtual IDs.
+- **TV Channels** - a `tv_channel` input turns matching library entries into 24/7 live channels with
+  a schedule, served as HLS or MPEG-TS from one encoder per channel.
 - **Staged sources** - overlay a prepared live, VOD, or series catalog while the original provider
   keeps delivering the actual streams.
 - **Large catalogs stream incrementally** - processing does not need the complete catalog in memory first.
@@ -425,6 +427,7 @@ The detailed documentation lives in Markdown under `docs/` and renders as a stat
   [Local Media Library](docs/src/configuration/local-library.md),
   [Music API](docs/src/configuration/music-api.md),
   [Radio Stations](docs/src/configuration/radio.md),
+  [TV Channels](docs/src/configuration/tv-channels.md),
   [Playlist Overrides](docs/src/configuration/playlist-overrides.md),
   [Metadata Update](docs/src/configuration/metadata-update.md),
   [Mapping and Templates](docs/src/configuration/template.md),

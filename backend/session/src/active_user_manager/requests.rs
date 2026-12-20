@@ -132,6 +132,9 @@ impl ActiveUserManager {
             if let Some(token) = session_token {
                 if let Some(session) = connection_data.sessions.iter_mut().find(|session| session.token == token) {
                     session.ts = now;
+                    if !fingerprint.client_ip.is_empty() {
+                        session.client_ip.clone_from(&fingerprint.client_ip);
+                    }
                     remember_session_addr(session, fingerprint.addr);
                     Self::bump_session_transition_version(session);
                 }

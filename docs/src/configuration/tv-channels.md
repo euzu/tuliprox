@@ -5,9 +5,10 @@ stream. You define channels in a `tv_channel` input in `source.yml`. The input e
 per channel; streaming that item never reaches a provider. One encoder per channel serves every
 viewer, whatever delivery format a client asks for.
 
-Channels need the video catalog from a scan directory with `content_type: auto` under `library:` in
-`config.yml` (see [Local Media Library](./local-library.md)) and a library scan. The schedule filter
-matches catalog entries the same way target filters do.
+Channels need the video catalog from an enabled scan directory under `library:` in `config.yml`
+whose `content_type` catalogs video files: `auto`, `movie`, `series`, or `recording` (see
+[Local Media Library](./local-library.md)) and a library scan. The schedule filter matches
+catalog entries the same way target filters do.
 
 ## YAML example
 
@@ -54,7 +55,8 @@ library, so it also works while the local library is disabled. Fixed starts are 
 `one`, `multiple` or `duration` block plays its committed items whole even when they overrun
 the next fixed start, and that fixed block then takes its next wall-clock occurrence (the
 following day for a daily start) instead of starting late. Only `flood` stops at the next
-fixed start.
+fixed start, and that bound applies only when the fixed block immediately follows the flood
+block; a dynamic block in between lets the flood block fill the horizon.
 
 A fuller example with a fixed start, a duration block (in minutes), and gap filling:
 
@@ -230,14 +232,14 @@ Run these checks against your running container:
 
 ```bash
 # List available hardware acceleration methods and H.264 encoders
-docker exec tuliprox ffmpeg -hide_banner -hwaccels
-docker exec tuliprox ffmpeg -hide_banner -encoders | grep -E "vaapi|qsv|nvenc|libx264"
+docker compose exec tuliprox ffmpeg -hide_banner -hwaccels
+docker compose exec tuliprox ffmpeg -hide_banner -encoders | grep -E "vaapi|qsv|nvenc|libx264"
 
 # Check VAAPI / QSV render nodes (run vainfo if installed on the image/host)
-docker exec tuliprox sh -c 'command -v vainfo >/dev/null && vainfo || ls -l /dev/dri'
+docker compose exec tuliprox sh -c 'command -v vainfo >/dev/null && vainfo || ls -l /dev/dri'
 
 # Check NVIDIA GPU visibility (when using NVIDIA Container Toolkit)
-docker exec tuliprox nvidia-smi
+docker compose exec tuliprox nvidia-smi
 ```
 
 ## Web UI
