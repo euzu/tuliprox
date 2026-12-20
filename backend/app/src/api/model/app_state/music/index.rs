@@ -60,6 +60,17 @@ fn override_candidates_exist(
     !candidates_from_scan_dirs(&effective, scan_dirs).is_empty()
 }
 
+/// Outcome of clearing live override stamps before a rebuild.
+#[derive(Debug, PartialEq, Eq)]
+enum StampReset {
+    /// The stamps clear and the obligation clears with them.
+    Cleared,
+    /// The persisted owed set stays unreadable, so pruning waits.
+    ClearedPruneBlocked,
+    /// The clear save fails, so the obligation stays for a retry.
+    Failed,
+}
+
 impl AppState {
     /// The music override store for the resolved metadata storage
     /// path, sharing this state's mutation lock.
@@ -99,25 +110,6 @@ impl AppState {
         });
     }
 
-    /// Stamp resets still owed for one metadata storage path: the
-    /// in-memory set plus the set persisted in the override store,
-    /// so an obligation owed before a restart is still honored.
-    async fn pending_stamp_resets_for(
-        &self,
-        storage_path: &std::path::Path,
-    ) -> std::io::Result<std::collections::HashSet<String>> {
-        let mut owed = self
-            .music_pending_stamp_resets
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(storage_path)
-            .cloned()
-            .unwrap_or_default();
-        let store = MusicOverrideStore::new(storage_path.to_path_buf(), Arc::clone(&self.music_override_lock));
-        owed.extend(store.load_pending_stamp_resets().await?);
-        Ok(owed)
-    }
-
     async fn remember_pending_stamp_resets(
         &self,
         storage_path: &std::path::Path,
@@ -153,26 +145,43 @@ impl AppState {
 
     /// Clears the missing stamps of every live path plus any reset
     /// still owed from an earlier failed save, scoped to the
-    /// captured storage path. Returns false when the save failed:
-    /// the obligation is retained for the retry rebuild, whose
+    /// captured storage path. Returns `Failed` when the save
+    /// fails: the obligation stays for the retry rebuild, whose
     /// prune must not count an absence from the old stamp.
+    /// Returns `ClearedPruneBlocked` when the persisted owed set
+    /// stays unreadable: the known paths clear, but the file and
+    /// the in-memory obligation stay, so the caller skips pruning
+    /// for this rebuild. Returns `Cleared` otherwise, with the
+    /// obligation forgotten.
     async fn reset_live_override_stamps(
         &self,
         storage_path: &std::path::Path,
         live_paths: &std::collections::HashSet<String>,
-    ) -> bool {
+    ) -> StampReset {
         let overrides_store =
             MusicOverrideStore::new(storage_path.to_path_buf(), Arc::clone(&self.music_override_lock));
         let mut clear_paths = live_paths.clone();
-        // An unreadable owed set fails the reset: the retry rebuild
-        // must not prune, and the file stays for a later read.
-        match self.pending_stamp_resets_for(storage_path).await {
-            Ok(owed) => clear_paths.extend(owed),
+        let memory_owed = self
+            .music_pending_stamp_resets
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(storage_path)
+            .cloned()
+            .unwrap_or_default();
+        clear_paths.extend(memory_owed);
+        // An unreadable persisted set does not abort the reset:
+        // the known paths still clear, the file stays for a later
+        // read, and the reset reports the blocked prune.
+        let persisted_unreadable = match overrides_store.load_pending_stamp_resets().await {
+            Ok(persisted) => {
+                clear_paths.extend(persisted);
+                false
+            }
             Err(err) => {
                 error!("Music override stamp resets unreadable: {err}");
-                return false;
+                true
             }
-        }
+        };
         if let Err(err) = overrides_store.clear_live_stamps(&clear_paths).await {
             error!("Music override stamp reset failed: {err}");
             let owed: std::collections::HashSet<String> = match overrides_store.load().await {
@@ -184,10 +193,13 @@ impl AppState {
                 Err(_) => clear_paths,
             };
             self.remember_pending_stamp_resets(storage_path, owed).await;
-            return false;
+            return StampReset::Failed;
+        }
+        if persisted_unreadable {
+            return StampReset::ClearedPruneBlocked;
         }
         self.forget_pending_stamp_resets(storage_path).await;
-        true
+        StampReset::Cleared
     }
 
     async fn forget_pending_stamp_resets(&self, storage_path: &std::path::Path) {
@@ -303,16 +315,20 @@ impl AppState {
         let overrides_store = MusicOverrideStore::new(storage_path.clone(), Arc::clone(&self.music_override_lock));
         let live_paths: std::collections::HashSet<String> =
             entries.iter().map(|entry| entry.file_path.clone()).collect();
-        if !self.reset_live_override_stamps(&storage_path, &live_paths).await {
-            return false;
-        }
-        if catalog_complete {
+        let prune_blocked = match self.reset_live_override_stamps(&storage_path, &live_paths).await {
+            StampReset::Cleared => false,
+            StampReset::ClearedPruneBlocked => true,
+            StampReset::Failed => return false,
+        };
+        if catalog_complete && !prune_blocked {
             let now_ms = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_or(0, |duration| i64::try_from(duration.as_millis()).unwrap_or(i64::MAX));
             if let Err(err) = overrides_store.prune_orphans(&live_paths, now_ms).await {
                 error!("Music override prune failed: {err}");
             }
+        } else if prune_blocked {
+            debug!("Music index rebuild skips override pruning until the stamp-reset file is readable");
         } else {
             debug!("Music index rebuild skips override pruning on an unreadable catalog row");
         }
@@ -547,7 +563,9 @@ fn library_rescan_action(message: &EventMessage) -> LibraryRescanAction {
 
 #[cfg(test)]
 mod tests {
-    use super::{deezer_outcome_needs_rebuild, library_rescan_action, override_candidates_exist, LibraryRescanAction};
+    use super::{
+        deezer_outcome_needs_rebuild, library_rescan_action, override_candidates_exist, LibraryRescanAction, StampReset,
+    };
     use shared::model::{
         EventMessage, LibraryScanResult, PlaylistUpdateProgressDetail, PlaylistUpdateProgressEvent,
         PlaylistUpdateRunId, PlaylistUpdateRunOrder,
@@ -925,6 +943,94 @@ mod tests {
         let fresh_stamp = kept.missing_since_ms.expect("the new absence starts a fresh retention period");
         assert!(fresh_stamp > 1000, "the retry must not prune from the aged stamp, got {fresh_stamp}");
         let _ = stamp;
+    }
+
+    #[tokio::test]
+    async fn unreadable_persisted_stamp_resets_clear_known_paths_and_keep_the_obligation() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let music_root = dir.path().join("music");
+        let config = music_test_config(dir.path(), &music_root);
+        let state = crate::api::model::create_test_app_state(config);
+        let storage_path = dir.path().join("storage");
+        let store =
+            crate::library::MusicOverrideStore::new(storage_path.clone(), Arc::new(tokio::sync::Mutex::new(())));
+        let patch =
+            crate::library::TrackMetadataPatch { title: Some(Some("Edited".to_string())), ..Default::default() };
+        for path in ["/music/live.mp3", "/music/owed.mp3", "/music/other.mp3"] {
+            store.apply(path, &patch, 0).await.expect("override applies");
+        }
+        let empty: std::collections::HashSet<String> = std::collections::HashSet::new();
+        assert_eq!(store.prune_orphans(&empty, 1000).await.expect("prune stamps all"), 0);
+        // A torn persisted set stands in for an unreadable file. The
+        // in-memory set still holds the owed path.
+        let pending_file = storage_path.join(crate::library::PENDING_STAMP_RESETS_FILE);
+        tokio::fs::create_dir_all(&storage_path).await.expect("storage dir creates");
+        tokio::fs::write(&pending_file, b"[\"/music/owed.mp3\"").await.expect("torn pending file writes");
+        {
+            let mut pending =
+                state.music_pending_stamp_resets.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            pending.entry(storage_path.clone()).or_default().insert("/music/owed.mp3".to_string());
+        }
+        let live_paths: std::collections::HashSet<String> = ["/music/live.mp3".to_string()].into_iter().collect();
+
+        let cleared = state.reset_live_override_stamps(&storage_path, &live_paths).await;
+
+        assert_eq!(
+            cleared,
+            StampReset::ClearedPruneBlocked,
+            "an unreadable persisted set clears the known paths and blocks pruning"
+        );
+        let live = store.get("/music/live.mp3").await.expect("live override loads").expect("live override kept");
+        assert_eq!(live.missing_since_ms, None, "a live path clears its stamp");
+        let owed = store.get("/music/owed.mp3").await.expect("owed override loads").expect("owed override kept");
+        assert_eq!(owed.missing_since_ms, None, "an in-memory owed path clears its stamp");
+        let other = store.get("/music/other.mp3").await.expect("other override loads").expect("other override kept");
+        assert_eq!(other.missing_since_ms, Some(1000), "an unknown path keeps its stamp");
+        assert_eq!(
+            tokio::fs::read(&pending_file).await.expect("pending file stays"),
+            b"[\"/music/owed.mp3\"",
+            "the unreadable persisted set stays for a later read"
+        );
+        let pending = state.music_pending_stamp_resets.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let owed_expected: std::collections::HashSet<String> = ["/music/owed.mp3".to_string()].into_iter().collect();
+        assert_eq!(
+            pending.get(&storage_path).cloned().unwrap_or_default(),
+            owed_expected,
+            "the in-memory obligation stays for the retry"
+        );
+    }
+
+    #[tokio::test]
+    async fn rebuild_publishes_with_an_unreadable_stamp_reset_file_and_skips_pruning() {
+        let (dir, state) = state_with_one_stored_track(None).await;
+        state.app_config.sources.store(Arc::new(music_target_sources(true)));
+        let track_path = dir.path().join("music").join("Artist").join("Album").join("01 - Song.mp3");
+        let track_path = track_path.to_string_lossy().into_owned();
+        let gone_path = dir.path().join("music").join("Gone.mp3");
+        let gone_path = gone_path.to_string_lossy().into_owned();
+        let store = state.music_override_store();
+        let patch =
+            crate::library::TrackMetadataPatch { title: Some(Some("Edited Song".to_string())), ..Default::default() };
+        store.apply(&track_path, &patch, 1000).await.expect("live override applies");
+        store.apply(&gone_path, &patch, 1000).await.expect("gone override applies");
+        let empty: std::collections::HashSet<String> = std::collections::HashSet::new();
+        assert_eq!(store.prune_orphans(&empty, 1000).await.expect("prune stamps all"), 0);
+
+        // A torn stamp-reset file stands in for an unreadable one.
+        // The aged gone stamp would prune if this rebuild pruned.
+        let storage_path =
+            crate::library::resolve_metadata_storage_path(None, dir.path().to_str().expect("utf8 temp path"));
+        tokio::fs::create_dir_all(&storage_path).await.expect("storage dir creates");
+        tokio::fs::write(storage_path.join(crate::library::PENDING_STAMP_RESETS_FILE), b"[\"/music/Gone.mp3\"")
+            .await
+            .expect("torn pending file writes");
+
+        let completed = state.rebuild_music_index_once(state.music_index.begin_rebuild()).await;
+
+        assert!(completed, "an unreadable stamp-reset file must not abort the rebuild");
+        assert_eq!(state.music_index.track_count(), 1, "the rebuild publishes the stored track");
+        let gone = store.get(&gone_path).await.expect("gone override loads").expect("gone override kept");
+        assert_eq!(gone.missing_since_ms, Some(1000), "a blocked rebuild does not prune the aged override");
     }
 
     #[tokio::test]

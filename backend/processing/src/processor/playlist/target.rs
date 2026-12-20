@@ -1348,7 +1348,9 @@ pub(crate) fn admitted_hidden_per_view(
 /// sync arm that consumes them.
 ///
 /// `locked` holds the target's manual overrides, re-applied after the appearance merge and
-/// before channel numbers are assigned so no later stage can undo them.
+/// before channel numbers are assigned so no later stage can undo them. The returned view
+/// is unfiltered: callers number hidden candidates against it and then apply the persist
+/// filter.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn finalize_playlist_view<P: PluginHost>(
     plugins: &P,
@@ -1439,7 +1441,6 @@ pub(super) async fn finalize_playlist_view<P: PluginHost>(
         }
     }
 
-    apply_persist_filter(target, &mut playlist);
     Ok(playlist)
 }
 
@@ -1779,6 +1780,10 @@ async fn finalize_target_views<E: EventSink + Clone + 'static, M: MetadataUpdate
         chnos.as_ref(),
         locked,
     );
+    apply_persist_filter(target, &mut finalized_base);
+    if let Some(xtream) = &mut finalized_xtream {
+        apply_persist_filter(target, xtream);
+    }
     drop(locked_map);
     let persist_admitted_hidden: Vec<&PlaylistItem> = persist_admitted_hidden_owned.iter().collect();
     let persist_admitted_xtream: Option<Vec<&PlaylistItem>> =
@@ -2677,7 +2682,7 @@ pub(crate) async fn run_finalize_until_persist_with_locked(
     let eligible = prepare_eligible_catalog(&NoPlugins, target, playlist, &group_uuids, &mut step, &mut report)
         .await
         .expect("no plugin to abort");
-    let finalized = finalize_playlist_view(
+    let mut finalized = finalize_playlist_view(
         &NoPlugins,
         target,
         eligible,
@@ -2689,6 +2694,7 @@ pub(crate) async fn run_finalize_until_persist_with_locked(
     )
     .await
     .expect("no plugin to abort");
+    apply_persist_filter(target, &mut finalized);
     (finalized, pending)
 }
 

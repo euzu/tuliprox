@@ -691,12 +691,14 @@ impl MusicOverrideStore {
         let store_file = self.overrides_file();
         let marker = overrides_marker_path(&store_file);
         let had_store_file = tokio::fs::metadata(&store_file).await.is_ok_and(|meta| meta.is_file());
-        // Stage the new store beside the live file first, so the
-        // marker only lands once the commit is a single rename
-        // away. The old store stays readable throughout staging,
-        // and a marker failure discards the staged file without
-        // touching the live store. A failed rename on a first save
-        // removes the fresh marker again.
+        // Stage the new store beside the live file first. A later
+        // save writes the marker before the rename, so a marker
+        // failure discards the staged file without touching the
+        // live store. A first save writes the marker only after
+        // the rename, so a marker exists only when a store file
+        // has existed at least once. A failed marker write keeps
+        // the renamed store: a store without a marker loads fine
+        // and the next save writes the marker.
         let staged = create_unique_temp_path(&store_file);
         let ops = OwnerOnlyAtomicWriteOps;
         if let Err(err) = ops.write_temp(&staged, json.as_bytes()).await {
@@ -707,22 +709,27 @@ impl MusicOverrideStore {
             let _ = tokio::fs::remove_file(&staged).await;
             return Err(err.into());
         }
-        if let Some(marker) = &marker {
-            if let Err(err) = write_file_atomic_owner_only(marker, b"").await {
-                let _ = tokio::fs::remove_file(&staged).await;
-                return Err(err);
+        if had_store_file {
+            if let Some(marker) = &marker {
+                if let Err(err) = write_file_atomic_owner_only(marker, b"").await {
+                    let _ = tokio::fs::remove_file(&staged).await;
+                    return Err(err);
+                }
             }
         }
         if let Err(err) = ops.rename(&staged, &store_file).await {
             let _ = tokio::fs::remove_file(&staged).await;
-            if !had_store_file {
-                if let Some(marker) = &marker {
-                    let _ = tokio::fs::remove_file(marker).await;
-                }
-            }
             return Err(err.into());
         }
-        ops.sync_parent(&self.storage_dir).await.map_err(std::io::Error::from)
+        ops.sync_parent(&self.storage_dir).await.map_err(std::io::Error::from)?;
+        if !had_store_file {
+            if let Some(marker) = &marker {
+                if let Err(err) = write_file_atomic_owner_only(marker, b"").await {
+                    warn!("Failed to write music overrides marker {}: {err}; keeping the store file", marker.display());
+                }
+            }
+        }
+        Ok(())
     }
 
     /// The override of one file path, when it carries one.
@@ -1399,6 +1406,28 @@ mod tests {
             load_music_overrides(dir.path()).await.expect("missing store loads empty").is_empty(),
             "strict loads keep reading the never-populated store as empty"
         );
+    }
+
+    #[tokio::test]
+    async fn failed_marker_write_after_first_rename_keeps_the_new_store() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let store = MusicOverrideStore::new(dir.path().to_path_buf(), Arc::new(Mutex::new(())));
+        // A directory at the marker path makes the marker write fail.
+        let marker = dir.path().join(OVERRIDES_MARKER_FILE);
+        tokio::fs::create_dir(&marker).await.expect("marker directory created");
+        let mut map = BTreeMap::new();
+        map.insert(
+            "/music/a.mp3".to_string(),
+            TrackMetadataOverride { title: Some("First".to_string()), ..TrackMetadataOverride::default() },
+        );
+        store.save_unlocked(&map).await.expect("first save keeps the store despite the marker failure");
+        assert!(!marker.is_file(), "no marker file is written");
+        let loaded = load_music_overrides(dir.path()).await.expect("strict load");
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded["/music/a.mp3"].title.as_deref(), Some("First"));
+        tokio::fs::remove_dir(&marker).await.expect("marker directory removed");
+        store.save_unlocked(&map).await.expect("second save");
+        assert!(marker.is_file(), "the next save writes the marker");
     }
 
     #[cfg(unix)]
