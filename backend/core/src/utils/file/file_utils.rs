@@ -514,11 +514,15 @@ fn move_file_no_replace_linux(source: &Path, destination: &Path) -> std::io::Res
     };
     let source_encoded = to_c_string(source)?;
     let destination_encoded = to_c_string(destination)?;
+    // The raw syscall instead of the libc wrapper: the musl
+    // toolchains of the static release builds do not export
+    // renameat2.
     // SAFETY: both buffers are live, immutable and NUL-terminated
     // for the duration of the call, and AT_FDCWD resolves relative
     // paths against the current directory.
     let result = unsafe {
-        libc::renameat2(
+        libc::syscall(
+            libc::SYS_renameat2,
             libc::AT_FDCWD,
             source_encoded.as_ptr(),
             libc::AT_FDCWD,
