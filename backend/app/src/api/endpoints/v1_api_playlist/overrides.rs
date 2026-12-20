@@ -1527,7 +1527,7 @@ async fn orphan_entries(
                 }
             }
             let mut seen_items = HashSet::new();
-            let mut index = start;
+            let mut index = 0;
             entries.retain(|entry| {
                 let keep = index < start || seen_items.insert((entry.kind, entry.id.clone()));
                 index += 1;

@@ -1451,6 +1451,13 @@ fn merge_undo_payloads(
         (Some(prev), None) => Some(prev),
         (Some(None), Some(_)) | (Some(_), Some(None)) => Some(None),
         (Some(Some(mut prev)), Some(Some(cur))) => {
+            // A retry that saved into a file the retained patches
+            // already cover would advance their revision past any
+            // edit in between, letting the old inverses overwrite it.
+            // Such a save offers no Undo.
+            if cur.revisions.keys().any(|file| prev.revisions.contains_key(file)) {
+                return Some(None);
+            }
             prev.patches.extend(cur.patches);
             prev.revisions.extend(cur.revisions);
             Some(Some(prev))
