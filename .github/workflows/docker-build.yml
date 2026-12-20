@@ -205,6 +205,28 @@ jobs:
             git tag -a "v$VERSION" -m "v$VERSION"
           fi
 
+      - name: Add swap for the release link
+        # The fat LTO link of the release binary peaks close to the runner RAM and the
+        # kernel kills rustc when it runs out. Swap gives it room; it is used only at
+        # the peak.
+        run: |
+          free -h
+          sudo swapoff -a
+          sudo rm -f /mnt/swapfile
+          avail_gb=$(df --output=avail -BG /mnt | tail -n1 | tr -dc '0-9')
+          size_gb=$(( avail_gb - 8 ))
+          if (( size_gb > 16 )); then size_gb=16; fi
+          if (( size_gb < 4 )); then size_gb=4; fi
+          if (( avail_gb < size_gb + 2 )); then
+            echo "Not enough space on /mnt for swap (${avail_gb}G free)."
+            exit 1
+          fi
+          sudo fallocate -l "${size_gb}G" /mnt/swapfile
+          sudo chmod 600 /mnt/swapfile
+          sudo mkswap /mnt/swapfile
+          sudo swapon /mnt/swapfile
+          free -h
+
       - name: Build release bundles and Docker context
         env:
           RELEASE_BRANCH: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.branch || github.ref_name }}
