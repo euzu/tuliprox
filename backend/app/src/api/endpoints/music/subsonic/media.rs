@@ -20,9 +20,9 @@ use crate::{
     api::{
         api_utils::{
             activate_local_file_stream, admit_local_file_connection, allowed_library_roots, apply_stream_throttle,
-            create_session_fingerprint_u64, library_path_open_nofollow, local_stream_response_guarded,
-            mark_response_as_uncompressed, resolve_playback_request_admission, resolve_token_for_route,
-            AllowedLibraryRoot, EvictionReentryGuard, PlaybackRequestClass,
+            create_session_fingerprint_u64_with_identity, library_path_open_nofollow, local_stream_response_guarded,
+            mark_response_as_uncompressed, resolve_playback_request_admission, AllowedLibraryRoot,
+            EvictionReentryGuard, PlaybackRequestClass,
         },
         model::{AppState, BoxedProviderStream, ConnectionKind, StreamError, TranscodePermit},
     },
@@ -352,8 +352,8 @@ fn head_raw_response(req: &SubsonicRequest, track: &MusicTrack, file_size: u64, 
 
 /// Playback session token of one track stream. The raw and the
 /// transcoded paths share it, so both take the same transition guard.
-fn track_session_token(fingerprint: &Fingerprint, username: &str, track: &MusicTrack) -> String {
-    create_session_fingerprint_u64(fingerprint, username, track_hash64(track), false)
+fn track_session_token(identity: &str, fingerprint: &Fingerprint, username: &str, track: &MusicTrack) -> String {
+    create_session_fingerprint_u64_with_identity(identity, fingerprint, username, track_hash64(track), false)
 }
 
 /// 64-bit FNV-1a hash of the track path for the session token. The
@@ -413,8 +413,8 @@ async fn track_stream_setup(
 ) -> Result<TrackStreamSetup, Box<Response>> {
     let credentials = &user.credentials;
     let virtual_id = track_virtual_id(track);
-    let token = track_session_token(&req.fingerprint, &user.username, track);
-    let token = resolve_token_for_route(&req.state, &req.fingerprint, &user.username, virtual_id, &token, false).await;
+    let identity = req.state.active_users.resolve_identity(&user.username, &req.fingerprint).await;
+    let token = track_session_token(&identity, &req.fingerprint, &user.username, track);
     let user_session = req.state.active_users.get_and_update_user_session(&user.username, &token).await;
     let (admission, grace_mode, request_class) = resolve_playback_request_admission(
         &req.state.admission_ctx(),
@@ -474,16 +474,8 @@ async fn serve_track_file(
     // Take the transition guard before admission, like the transcode
     // path, and hand it to the local stream path so admission and
     // activation stay inside one guard hold.
-    let session_token = track_session_token(&req.fingerprint, &user.username, track);
-    let session_token = resolve_token_for_route(
-        &req.state,
-        &req.fingerprint,
-        &user.username,
-        track_virtual_id(track),
-        &session_token,
-        false,
-    )
-    .await;
+    let identity = req.state.active_users.resolve_identity(&user.username, &req.fingerprint).await;
+    let session_token = track_session_token(&identity, &req.fingerprint, &user.username, track);
     let transition_guard = acquire_track_transition(&req.state, &user.username, &session_token).await;
     let setup = match track_stream_setup(req, track, user, checked_path).await {
         Ok(setup) => setup,
@@ -673,10 +665,8 @@ async fn serve_transcoded(
 ) -> Response {
     let source_path = checked_file.path.clone();
     let credentials = &user.credentials;
-    let token = track_session_token(&req.fingerprint, &user.username, track);
-    let token =
-        resolve_token_for_route(&req.state, &req.fingerprint, &user.username, track_virtual_id(track), &token, false)
-            .await;
+    let identity = req.state.active_users.resolve_identity(&user.username, &req.fingerprint).await;
+    let token = track_session_token(&identity, &req.fingerprint, &user.username, track);
     // One deadline covers the transition guard and the permit wait,
     // so the two waits cannot stack past TRANSCODE_WAIT.
     let deadline = tokio::time::Instant::now() + TRANSCODE_WAIT;
@@ -1626,7 +1616,7 @@ mod tests {
             std::net::SocketAddr::from(([127, 0, 0, 1], 12345)),
         );
         let track = plan_track("flac", Some(900));
-        let token = track_session_token(&fingerprint, "alice", &track);
+        let token = track_session_token(&fingerprint.key, &fingerprint, "alice", &track);
         assert_eq!(
             token,
             crate::api::api_utils::create_session_fingerprint_u64(
@@ -1993,7 +1983,7 @@ mod tests {
             std::net::SocketAddr::from(([127, 0, 0, 1], 12345)),
         );
         let track = plan_track("flac", Some(900));
-        let token = track_session_token(&fingerprint, "alice", &track);
+        let token = track_session_token(&fingerprint.key, &fingerprint, "alice", &track);
         let first = acquire_track_transition(&state, "alice", &token).await;
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
         assert!(acquire_track_transition_at(&state, "alice", &token, deadline).await.is_none());
@@ -2025,8 +2015,8 @@ mod tests {
         second.path = Arc::from("/music/track-739192.flac");
         assert_eq!(track_virtual_id(&first), track_virtual_id(&second));
         assert_ne!(
-            track_session_token(&fingerprint, "alice", &first),
-            track_session_token(&fingerprint, "alice", &second)
+            track_session_token(&fingerprint.key, &fingerprint, "alice", &first),
+            track_session_token(&fingerprint.key, &fingerprint, "alice", &second)
         );
     }
 

@@ -13,9 +13,9 @@ use super::{
     probe_catchup_payload, record_connect_failed_attempt, reentry_suppressed_response, resolve_request_url_for_logging,
     resolve_stalker_stream_for_account, resolve_xtream_vod_provider_url, select_provider_stream_url,
     should_pin_provider_for_session, stalker_stream_kind, stream_admission_rejected_response,
-    tp_link_for_session_token, try_shared_stream_response_if_any, try_unwrap_body, CatchupPayload,
-    ConnectFailedAttempt, DetectedCatchupHlsResponseParams, ExactProviderAcquire, PlaybackRequestClass,
-    SessionActivationRequest, StreamResponseMode, StreamingAcquireOptions, LEASE_EXPIRY_RECHECK_FLOOR,
+    try_shared_stream_response_if_any, try_unwrap_body, CatchupPayload, ConnectFailedAttempt,
+    DetectedCatchupHlsResponseParams, ExactProviderAcquire, PlaybackRequestClass, SessionActivationRequest,
+    StreamResponseMode, StreamingAcquireOptions, LEASE_EXPIRY_RECHECK_FLOOR,
 };
 use crate::{
     api::model::{
@@ -531,8 +531,6 @@ pub(crate) async fn stream_response_with_provider_handle(
         playback_id,
     )
     .await;
-    let mut session_token_owned = activation.session_token.clone();
-    let session_token = session_token_owned.as_str();
     let grace_mode = activation.grace_mode.or(grace_mode);
     connection_permission = activation.admission.permission();
     connection_kind = activation.admission.kind().unwrap_or(connection_kind);
@@ -1172,7 +1170,6 @@ pub(crate) async fn stream_response_with_provider_handle(
         // an adopter must not terminate it on a later registration error.
         let mut created_media_session: Option<(tuliprox_session::SessionIdentity, u64)> = None;
         let mut adopted_media_version: Option<u64> = None;
-        let mut media_token: Option<String> = None;
         if !is_stream_shared
             && !item_type.is_live()
             && item_type.requires_provider_affinity()
@@ -1181,7 +1178,7 @@ pub(crate) async fn stream_response_with_provider_handle(
             && app_state.active_users.media_started_flag(&user.username, session_token).await.is_none()
         {
             if let Some(provider) = provider_name.as_deref() {
-                let (version, identity, created, token) = app_state
+                let (version, identity, created) = app_state
                     .active_users
                     .ensure_user_session_placeholder_with_identity(
                         crate::api::model::CreateUserSessionParams {
@@ -1195,16 +1192,12 @@ pub(crate) async fn stream_response_with_provider_handle(
                             connection_permission,
                             connection_kind: Some(connection_kind),
                             socket_bound,
-                            tp_session_id: tp_link_for_session_token(fingerprint, session_token, socket_bound).0,
-                            classic_fallback_token: tp_link_for_session_token(fingerprint, session_token, socket_bound)
-                                .1,
                         },
                         playback_id,
                         false,
                     )
                     .await;
                 placeholder_identity = Some(identity);
-                media_token = Some(token);
                 if created {
                     created_media_session = Some((identity, version));
                 } else {
@@ -1212,10 +1205,6 @@ pub(crate) async fn stream_response_with_provider_handle(
                 }
             }
         }
-        if let Some(token) = media_token {
-            session_token_owned = token;
-        }
-        let session_token = session_token_owned.as_str();
         let has_group_runtime = group_runtime.is_some();
         let has_provider_stream = stream_details.stream.is_some() && stream_details.custom_reason.is_none();
         let group_driver = group_runtime.filter(|_| has_provider_stream).map(|(group, index, playback)| {
@@ -1421,8 +1410,6 @@ pub(crate) async fn stream_response_with_provider_handle(
                         | PlaylistItemType::LocalSeriesInfo
                         | PlaylistItemType::Catchup
                 ) {
-                    let (tp_session_id, classic_fallback_token) =
-                        tp_link_for_session_token(fingerprint, session_token, socket_bound);
                     if let Err(error) = finalize_direct_playback_session(DirectPlaybackSessionCommit {
                         app_state,
                         user,
@@ -1435,8 +1422,6 @@ pub(crate) async fn stream_response_with_provider_handle(
                         connection_permission,
                         connection_kind,
                         socket_bound,
-                        tp_session_id,
-                        classic_fallback_token,
                         placeholder_identity,
                         bound_member: bound_member.as_ref(),
                         playback_id,
@@ -1548,8 +1533,6 @@ struct DirectPlaybackSessionCommit<'a> {
     connection_permission: UserConnectionPermission,
     connection_kind: crate::api::model::ConnectionKind,
     socket_bound: bool,
-    tp_session_id: Option<Arc<str>>,
-    classic_fallback_token: Option<String>,
     placeholder_identity: Option<tuliprox_session::SessionIdentity>,
     bound_member: Option<&'a tuliprox_session::MemberBinding>,
     playback_id: Option<&'a str>,
@@ -1572,8 +1555,6 @@ async fn finalize_direct_playback_session(params: DirectPlaybackSessionCommit<'_
         connection_permission,
         connection_kind,
         socket_bound,
-        tp_session_id,
-        classic_fallback_token,
         placeholder_identity,
         bound_member,
         playback_id,
@@ -1593,22 +1574,19 @@ async fn finalize_direct_playback_session(params: DirectPlaybackSessionCommit<'_
         connection_permission,
         connection_kind: Some(connection_kind),
         socket_bound,
-        tp_session_id,
-        classic_fallback_token,
     };
-    let created_token = if let Some(identity) = placeholder_identity {
-        let Some((token, _)) = app_state
+    if let Some(identity) = placeholder_identity {
+        if app_state
             .active_users
             .create_user_session_checked_with_playback_id(session_params, Some((identity, bound_member)), playback_id)
             .await
-        else {
+            .is_none()
+        {
             return Err(StreamAdmissionError::RegistrationRejected);
-        };
-        token
+        }
     } else {
-        app_state.active_users.create_user_session_with_playback_id(session_params, playback_id).await
-    };
-    let session_token = created_token.as_str();
+        let _ = app_state.active_users.create_user_session_with_playback_id(session_params, playback_id).await;
+    }
     if let Some(stream_index) = user_agent_stream_index {
         app_state.active_users.set_user_agent_stream_index_if_absent(&user.username, session_token, stream_index).await;
     }
@@ -1841,7 +1819,7 @@ mod tests {
         let initial_url = "http://provider-1.example/movie/101.mp4";
         let winning_url = "http://provider-1.example/movie/winner.mp4";
 
-        let (_, stale_identity, _, _) = app_state
+        let (_, stale_identity, _) = app_state
             .active_users
             .ensure_user_session_placeholder_with_identity(
                 crate::api::model::CreateUserSessionParams {
@@ -1855,8 +1833,6 @@ mod tests {
                     connection_permission: UserConnectionPermission::Allowed,
                     connection_kind: Some(crate::api::model::ConnectionKind::Normal),
                     socket_bound: false,
-                    tp_session_id: None,
-                    classic_fallback_token: None,
                 },
                 Some("pb-vod"),
                 false,
@@ -1877,8 +1853,6 @@ mod tests {
                     connection_permission: UserConnectionPermission::Allowed,
                     connection_kind: Some(crate::api::model::ConnectionKind::Normal),
                     socket_bound: false,
-                    tp_session_id: None,
-                    classic_fallback_token: None,
                 },
                 Some("pb-vod"),
             )
@@ -1896,8 +1870,6 @@ mod tests {
             connection_permission: UserConnectionPermission::Allowed,
             connection_kind: crate::api::model::ConnectionKind::Normal,
             socket_bound: false,
-            tp_session_id: None,
-            classic_fallback_token: None,
             placeholder_identity: Some(stale_identity),
             bound_member: None,
             playback_id: Some("pb-vod"),
@@ -1946,8 +1918,6 @@ mod tests {
             connection_permission: UserConnectionPermission::Allowed,
             connection_kind: crate::api::model::ConnectionKind::Normal,
             socket_bound: false,
-            tp_session_id: None,
-            classic_fallback_token: None,
             placeholder_identity: None,
             bound_member: None,
             playback_id: None,
@@ -1974,7 +1944,7 @@ mod tests {
         user.max_connections = 2;
         let addr = std::net::SocketAddr::from(([127, 0, 0, 1], 55_241));
         let session_token = "tok-media-cleanup";
-        let (first_version, first_identity, first_created, _) = app_state
+        let (first_version, first_identity, first_created) = app_state
             .active_users
             .ensure_user_session_placeholder_with_identity(
                 crate::api::model::CreateUserSessionParams {
@@ -1988,15 +1958,13 @@ mod tests {
                     connection_permission: UserConnectionPermission::Allowed,
                     connection_kind: Some(crate::api::model::ConnectionKind::Normal),
                     socket_bound: false,
-                    tp_session_id: None,
-                    classic_fallback_token: None,
                 },
                 Some("pb-media"),
                 false,
             )
             .await;
         assert_eq!((first_version, first_created), (1, true), "the inserting call reports created");
-        let (second_version, second_identity, second_created, _) = app_state
+        let (second_version, second_identity, second_created) = app_state
             .active_users
             .ensure_user_session_placeholder_with_identity(
                 crate::api::model::CreateUserSessionParams {
@@ -2010,8 +1978,6 @@ mod tests {
                     connection_permission: UserConnectionPermission::Allowed,
                     connection_kind: Some(crate::api::model::ConnectionKind::Normal),
                     socket_bound: false,
-                    tp_session_id: None,
-                    classic_fallback_token: None,
                 },
                 Some("pb-media"),
                 false,
@@ -2075,7 +2041,7 @@ mod tests {
         user.max_connections = 2;
         let addr = std::net::SocketAddr::from(([127, 0, 0, 1], 55_242));
         let session_token = "tok-media-cleanup-unfenced";
-        let (version, identity, created, _) = app_state
+        let (version, identity, created) = app_state
             .active_users
             .ensure_user_session_placeholder_with_identity(
                 crate::api::model::CreateUserSessionParams {
@@ -2089,8 +2055,6 @@ mod tests {
                     connection_permission: UserConnectionPermission::Allowed,
                     connection_kind: Some(crate::api::model::ConnectionKind::Normal),
                     socket_bound: false,
-                    tp_session_id: None,
-                    classic_fallback_token: None,
                 },
                 Some("pb-media-unfenced"),
                 false,

@@ -49,8 +49,6 @@ async fn recently_evicted_vod_uses_session_reentry_guard() {
             connection_permission: UserConnectionPermission::Allowed,
             connection_kind: Some(ConnectionKind::Normal),
             socket_bound: false,
-            tp_session_id: None,
-            classic_fallback_token: None,
         })
         .await;
     manager
@@ -263,8 +261,6 @@ async fn streamless_grace_active_session_gets_eviction_guard_without_socket_regi
             connection_permission: UserConnectionPermission::Allowed,
             connection_kind: Some(ConnectionKind::Normal),
             socket_bound: false,
-            tp_session_id: None,
-            classic_fallback_token: None,
         })
         .await;
     manager.mark_grace_active("streamless-guard-user", "tok-guard-streamless").await;
@@ -300,8 +296,6 @@ async fn non_socket_bound_grace_active_session_gets_no_socket_reentry_guard() {
             connection_permission: UserConnectionPermission::Allowed,
             connection_kind: Some(ConnectionKind::Normal),
             socket_bound: false,
-            tp_session_id: None,
-            classic_fallback_token: None,
         })
         .await;
     manager.mark_grace_active("grace-active-guard-user", "tok-guard-grace").await;

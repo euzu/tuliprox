@@ -194,8 +194,8 @@ pub(in crate::api) fn user_allows_playlist_filter(
 
 /// Checks that a sealed session token belongs to the requesting user, `virtual_id` and user agent.
 /// Only the client IP may differ: that is the identity change the sealed token survives.
-/// A header token carries no client identity: it matches the same user and `virtual_id`
-/// when the request carries the same header id, or no header id at all.
+/// A header token carries no client identity: it matches only a request that
+/// carries the same header id. Classic hints match as before.
 pub(super) fn hls_session_hint_matches_requester(
     fingerprint: &Fingerprint,
     username: &str,
@@ -225,7 +225,7 @@ pub(super) fn hls_session_hint_matches_requester(
         return hint_is_tp
             && archive_at(&tp_identity)
             && match &fingerprint.tp_session_id {
-                None => true,
+                None => false,
                 Some(id) => tp_hint_id(catchup) == Some(id.as_ref()),
             };
     }
@@ -244,7 +244,7 @@ pub(super) fn hls_session_hint_matches_requester(
     base.starts_with("tp:")
         && hint_identity == tp_identity
         && match &fingerprint.tp_session_id {
-            None => true,
+            None => false,
             Some(id) => tp_hint_id(base) == Some(id.as_ref()),
         }
 }
@@ -532,7 +532,7 @@ mod tests {
     }
 
     #[test]
-    fn tp_sealed_hint_matches_same_header_or_no_header_but_not_other_header() {
+    fn tp_sealed_hint_matches_only_the_same_header_id() {
         let hint = "tp:start-1|alice|42|hls|0123456789abcdef";
         let same_header_other_identity =
             hint_fingerprint("198.51.100.9|agent-b", "198.51.100.9", "198.51.100.9:6000", Some("start-1"));
@@ -540,7 +540,7 @@ mod tests {
         let other_header = hint_fingerprint("203.0.113.7|agent-a", "203.0.113.7", "203.0.113.7:5000", Some("start-2"));
 
         assert!(hls_session_hint_matches_requester(&same_header_other_identity, "alice", 42, hint));
-        assert!(hls_session_hint_matches_requester(&header_less, "alice", 42, hint));
+        assert!(!hls_session_hint_matches_requester(&header_less, "alice", 42, hint));
         assert!(!hls_session_hint_matches_requester(&other_header, "alice", 42, hint));
         assert!(!hls_session_hint_matches_requester(&header_less, "alice", 43, hint));
         assert!(!hls_session_hint_matches_requester(&header_less, "bob", 42, hint));

@@ -5962,8 +5962,6 @@ mod tests {
                 connection_permission: shared::model::UserConnectionPermission::Allowed,
                 connection_kind: Some(crate::api::model::ConnectionKind::Normal),
                 socket_bound: true,
-                tp_session_id: None,
-                classic_fallback_token: None,
             })
             .await;
         assert!(

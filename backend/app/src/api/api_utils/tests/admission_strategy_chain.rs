@@ -126,8 +126,6 @@ async fn evaluate_remaining_strategies_evicts_after_used_grace() {
             connection_permission: UserConnectionPermission::Allowed,
             connection_kind: Some(crate::api::model::ConnectionKind::Normal),
             socket_bound: false,
-            tp_session_id: None,
-            classic_fallback_token: None,
         })
         .await;
 
@@ -305,8 +303,6 @@ async fn evaluate_remaining_strategies_skips_no_match_and_uses_later_eviction() 
             connection_permission: UserConnectionPermission::Allowed,
             connection_kind: Some(crate::api::model::ConnectionKind::Normal),
             socket_bound: false,
-            tp_session_id: None,
-            classic_fallback_token: None,
         })
         .await;
 
@@ -529,8 +525,6 @@ async fn evaluate_remaining_strategies_does_not_retry_used_prefix() {
             connection_permission: UserConnectionPermission::Allowed,
             connection_kind: Some(crate::api::model::ConnectionKind::Normal),
             socket_bound: false,
-            tp_session_id: None,
-            classic_fallback_token: None,
         })
         .await;
 
@@ -705,8 +699,6 @@ async fn evaluate_remaining_strategies_later_grace_uses_original_kind_not_contex
             connection_permission: UserConnectionPermission::Allowed,
             connection_kind: Some(crate::api::model::ConnectionKind::Normal),
             socket_bound: false,
-            tp_session_id: None,
-            classic_fallback_token: None,
         })
         .await;
 
@@ -811,8 +803,6 @@ async fn resolve_admission_with_strategies_falls_through_after_failed_grace_gran
             connection_permission: UserConnectionPermission::Allowed,
             connection_kind: Some(crate::api::model::ConnectionKind::Normal),
             socket_bound: false,
-            tp_session_id: None,
-            classic_fallback_token: None,
         })
         .await;
 
@@ -849,8 +839,6 @@ async fn resolve_admission_with_strategies_falls_through_after_failed_grace_gran
             connection_permission: UserConnectionPermission::Allowed,
             connection_kind: Some(crate::api::model::ConnectionKind::Soft),
             socket_bound: false,
-            tp_session_id: None,
-            classic_fallback_token: None,
         })
         .await;
 

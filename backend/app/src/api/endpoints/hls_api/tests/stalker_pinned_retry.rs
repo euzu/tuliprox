@@ -395,8 +395,6 @@ async fn pinned_stalker_playlist_does_not_overwrite_rebound_session_or_store_ret
                     connection_permission: UserConnectionPermission::Allowed,
                     connection_kind: Some(ConnectionKind::Normal),
                     socket_bound: PlaylistItemType::LiveHls.uses_socket_bound_session(),
-                    tp_session_id: None,
-                    classic_fallback_token: None,
                 })
                 .await;
         })

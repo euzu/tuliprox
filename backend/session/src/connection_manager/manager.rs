@@ -298,7 +298,7 @@ impl ConnectionManager {
         session_token: Option<&str>,
         activate_unbound_session: bool,
         placeholder: Option<crate::CreateUserSessionParams<'_>>,
-    ) -> (crate::ConnectionAdmission, Option<(u64, crate::SessionIdentity, bool, String)>) {
+    ) -> (crate::ConnectionAdmission, Option<(u64, crate::SessionIdentity, bool)>) {
         let guard_token = crate::admission::placeholder_guard_token(
             session_token,
             placeholder.as_ref().map(|params| params.session_token),
@@ -322,12 +322,9 @@ impl ConnectionManager {
         // passes on, so a cancel removes this incarnation only.
         // The created bit from the write lock decides the arming;
         // a session that already stood belongs to its owner.
-        let effective_token =
-            placeholder_info.as_ref().map_or_else(|| guard_token.clone(), |(_, _, _, token)| token.clone());
-        let mut cleanup_guard =
-            PlaceholderCleanupGuard::new(Arc::clone(&self.user_manager), username, &effective_token);
-        if let Some((version, identity, true, _)) = &placeholder_info {
-            cleanup_guard.arm_with_pending_generation(*identity, *version, post_commit.placeholder_pending_generation);
+        let mut cleanup_guard = PlaceholderCleanupGuard::new(Arc::clone(&self.user_manager), username, &guard_token);
+        if let Some((version, identity, true)) = placeholder_info {
+            cleanup_guard.arm_with_pending_generation(identity, version, post_commit.placeholder_pending_generation);
         }
 
         let had_effect = !effect.removed_streams.is_empty() || !effect.ended_session_tokens.is_empty();

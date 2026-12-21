@@ -353,6 +353,25 @@ impl ActiveUserManager {
                     user_connections.by_key.retain(|_k, v| {
                         v.connections > 0 || !v.streams.is_empty() || now.saturating_sub(v.ts) < USER_CON_TTL
                     });
+                    // Prune header bindings no live session carries; users without sessions lose theirs.
+                    {
+                        let UserConnections { ref by_key, ref mut tp_bindings, .. } = *user_connections;
+                        tp_bindings.retain(|username, bindings| {
+                            let Some(data) = by_key.get(username) else {
+                                return false;
+                            };
+                            bindings.retain(|_, ids| {
+                                ids.retain(|id| {
+                                    data.sessions.iter().any(|session| {
+                                        session.is_live()
+                                            && super::connections::tp_id_in_token(&session.token) == Some(id.as_str())
+                                    })
+                                });
+                                !ids.is_empty()
+                            });
+                            !bindings.is_empty()
+                        });
+                    }
                     let UserConnections { ref by_key, ref mut key_by_addr, .. } = *user_connections;
                     key_by_addr.retain(|addr, registration| {
                         registration.usernames.retain(|u| {

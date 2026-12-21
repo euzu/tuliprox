@@ -1094,8 +1094,6 @@ async fn shared_stream_join_handles_bound_unbound_and_stale_member_binding_fence
                 connection_permission: UserConnectionPermission::Allowed,
                 connection_kind: Some(crate::api::model::ConnectionKind::Normal),
                 socket_bound: false,
-                tp_session_id: None,
-                classic_fallback_token: None,
             },
             None,
             false,
@@ -1141,7 +1139,7 @@ async fn shared_stream_join_handles_bound_unbound_and_stale_member_binding_fence
     let unbound_fp = create_test_fingerprint(unbound_addr);
     let unbound_token = "tok-unbound-join";
     app_state.active_users.add_connection(&unbound_addr).await;
-    let (unbound_ver, unbound_identity, _, _) = app_state
+    let (unbound_ver, unbound_identity, _) = app_state
         .active_users
         .ensure_user_session_placeholder_with_identity(
             crate::api::model::CreateUserSessionParams {
@@ -1155,8 +1153,6 @@ async fn shared_stream_join_handles_bound_unbound_and_stale_member_binding_fence
                 connection_permission: UserConnectionPermission::Allowed,
                 connection_kind: Some(crate::api::model::ConnectionKind::Normal),
                 socket_bound: false,
-                tp_session_id: None,
-                classic_fallback_token: None,
             },
             None,
             false,
@@ -1187,7 +1183,7 @@ async fn shared_stream_join_handles_bound_unbound_and_stale_member_binding_fence
     let stale_fp = create_test_fingerprint(stale_addr);
     let stale_token = "tok-stale-join";
     app_state.active_users.add_connection(&stale_addr).await;
-    let (stale_ver, stale_identity, _, _) = app_state
+    let (stale_ver, stale_identity, _) = app_state
         .active_users
         .ensure_user_session_placeholder_with_identity(
             crate::api::model::CreateUserSessionParams {
@@ -1201,8 +1197,6 @@ async fn shared_stream_join_handles_bound_unbound_and_stale_member_binding_fence
                 connection_permission: UserConnectionPermission::Allowed,
                 connection_kind: Some(crate::api::model::ConnectionKind::Normal),
                 socket_bound: false,
-                tp_session_id: None,
-                classic_fallback_token: None,
             },
             None,
             false,

@@ -217,8 +217,6 @@ pub(in crate::active_user_manager::tests) async fn commit_and_preserve_adaptive_
             connection_permission: UserConnectionPermission::Allowed,
             connection_kind: Some(connection_kind),
             socket_bound: false,
-            tp_session_id: None,
-            classic_fallback_token: None,
         })
         .await;
     manager
@@ -286,8 +284,6 @@ pub(in crate::active_user_manager::tests) async fn create_provider_header_sessio
             connection_permission: UserConnectionPermission::Allowed,
             connection_kind: Some(ConnectionKind::Normal),
             socket_bound: false,
-            tp_session_id: None,
-            classic_fallback_token: None,
         })
         .await;
 }

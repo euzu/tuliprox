@@ -232,14 +232,21 @@ pub(in crate::api::endpoints::hls_api) async fn hls_live_lease_identity_is_curre
 }
 
 pub(in crate::api::endpoints::hls_api) fn create_hls_cache_user_session_token(
+    identity: &str,
     fingerprint: &Fingerprint,
     username: &str,
     virtual_id: u32,
     existing_session_token: Option<&str>,
     archive_reference: Option<i64>,
 ) -> String {
-    let base =
-        hls_entry_user_session_token(fingerprint, username, virtual_id, existing_session_token, archive_reference);
+    let base = hls_entry_user_session_token(
+        identity,
+        fingerprint,
+        username,
+        virtual_id,
+        existing_session_token,
+        archive_reference,
+    );
     format!("{base}|hls-cache|{}", generate_random_string(16))
 }
 

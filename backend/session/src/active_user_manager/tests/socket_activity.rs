@@ -108,8 +108,6 @@ async fn terminate_sessions_for_addr_expires_all_sessions_at_addr() {
             connection_permission: UserConnectionPermission::Allowed,
             connection_kind: Some(ConnectionKind::Normal),
             socket_bound: false,
-            tp_session_id: None,
-            classic_fallback_token: None,
         })
         .await;
 
@@ -126,8 +124,6 @@ async fn terminate_sessions_for_addr_expires_all_sessions_at_addr() {
             connection_permission: UserConnectionPermission::Allowed,
             connection_kind: Some(ConnectionKind::Normal),
             socket_bound: false,
-            tp_session_id: None,
-            classic_fallback_token: None,
         })
         .await;
 
@@ -196,8 +192,6 @@ async fn eviction_candidates_ignore_ambiguous_socket_addrs() {
                 connection_permission: UserConnectionPermission::Allowed,
                 connection_kind: Some(ConnectionKind::Normal),
                 socket_bound: false,
-                tp_session_id: None,
-                classic_fallback_token: None,
             })
             .await;
     }
@@ -272,8 +266,6 @@ async fn kicked_release_removes_preserved_adaptive_stream_without_socket_registr
             connection_permission: UserConnectionPermission::Allowed,
             connection_kind: Some(ConnectionKind::Normal),
             socket_bound: false,
-            tp_session_id: None,
-            classic_fallback_token: None,
         })
         .await;
     manager
@@ -333,8 +325,6 @@ async fn test_same_session_token_on_new_addr_reuses_logical_connection() {
             connection_permission: UserConnectionPermission::Allowed,
             connection_kind: Some(ConnectionKind::Normal),
             socket_bound: false,
-            tp_session_id: None,
-            classic_fallback_token: None,
         })
         .await;
     manager
@@ -416,8 +406,6 @@ async fn adaptive_session_stream_cleanup_addrs_excludes_manifest_addr_and_curren
             connection_permission: UserConnectionPermission::Allowed,
             connection_kind: Some(ConnectionKind::Normal),
             socket_bound: false,
-            tp_session_id: None,
-            classic_fallback_token: None,
         })
         .await;
     manager
@@ -471,8 +459,6 @@ async fn adaptive_session_stream_cleanup_addrs_falls_back_to_same_ip_session_add
             connection_permission: UserConnectionPermission::Allowed,
             connection_kind: Some(ConnectionKind::Normal),
             socket_bound: false,
-            tp_session_id: None,
-            classic_fallback_token: None,
         })
         .await;
     manager.update_session_addr("user2", "tok-hls-cleanup-fallback", &first_segment_addr).await;
@@ -696,8 +682,6 @@ async fn touch_http_activity_refreshes_session_and_registration_without_stream()
             connection_permission: UserConnectionPermission::Allowed,
             connection_kind: Some(ConnectionKind::Normal),
             socket_bound: false,
-            tp_session_id: None,
-            classic_fallback_token: None,
         })
         .await;
 
@@ -749,8 +733,6 @@ async fn touch_http_activity_does_not_reset_stream_started_at_ts() {
             connection_permission: UserConnectionPermission::Allowed,
             connection_kind: Some(ConnectionKind::Normal),
             socket_bound: false,
-            tp_session_id: None,
-            classic_fallback_token: None,
         })
         .await;
 
@@ -828,8 +810,6 @@ async fn touch_http_activity_does_not_migrate_adaptive_stream_to_manifest_addr_o
             connection_permission: UserConnectionPermission::Allowed,
             connection_kind: Some(ConnectionKind::Normal),
             socket_bound: false,
-            tp_session_id: None,
-            classic_fallback_token: None,
         })
         .await;
     manager
@@ -915,8 +895,6 @@ async fn clear_unbound_session_addr_prunes_manifest_addr_while_stream_is_active_
             connection_permission: UserConnectionPermission::Allowed,
             connection_kind: Some(ConnectionKind::Normal),
             socket_bound: false,
-            tp_session_id: None,
-            classic_fallback_token: None,
         })
         .await;
     manager
@@ -951,8 +929,6 @@ async fn clear_unbound_session_addr_prunes_manifest_addr_while_stream_is_active_
             connection_permission: UserConnectionPermission::Allowed,
             connection_kind: Some(ConnectionKind::Normal),
             socket_bound: false,
-            tp_session_id: None,
-            classic_fallback_token: None,
         })
         .await;
 
@@ -992,8 +968,6 @@ async fn clear_unbound_session_addr_prunes_touch_only_manifest_addr() {
             connection_permission: UserConnectionPermission::Allowed,
             connection_kind: Some(ConnectionKind::Normal),
             socket_bound: false,
-            tp_session_id: None,
-            classic_fallback_token: None,
         })
         .await;
     manager
@@ -1117,8 +1091,6 @@ async fn update_session_addr_prunes_previous_registration_for_socket_bound_sessi
             connection_permission: UserConnectionPermission::Allowed,
             connection_kind: Some(ConnectionKind::Normal),
             socket_bound: true,
-            tp_session_id: None,
-            classic_fallback_token: None,
         })
         .await;
     manager
@@ -1186,8 +1158,6 @@ async fn vod_session_survives_overlapping_and_seek_sockets() {
             connection_permission: UserConnectionPermission::Allowed,
             connection_kind: Some(ConnectionKind::Normal),
             socket_bound: false,
-            tp_session_id: None,
-            classic_fallback_token: None,
         })
         .await;
     manager
@@ -1297,8 +1267,6 @@ async fn clear_unbound_session_addr_prunes_manifest_addr_without_stream() {
             connection_permission: UserConnectionPermission::Allowed,
             connection_kind: Some(ConnectionKind::Normal),
             socket_bound: false,
-            tp_session_id: None,
-            classic_fallback_token: None,
         })
         .await;
     manager
@@ -1313,8 +1281,6 @@ async fn clear_unbound_session_addr_prunes_manifest_addr_without_stream() {
             connection_permission: UserConnectionPermission::Allowed,
             connection_kind: Some(ConnectionKind::Normal),
             socket_bound: false,
-            tp_session_id: None,
-            classic_fallback_token: None,
         })
         .await;
 
@@ -1357,8 +1323,6 @@ async fn get_eviction_candidates_does_not_count_preserved_streams_in_addr_counts
             connection_permission: UserConnectionPermission::Allowed,
             connection_kind: Some(ConnectionKind::Normal),
             socket_bound: false,
-            tp_session_id: None,
-            classic_fallback_token: None,
         })
         .await;
     manager

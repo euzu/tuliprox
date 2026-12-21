@@ -8,8 +8,8 @@
 //! and the subscription.
 
 use super::{
-    activate_local_file_stream, admit_local_file_connection, create_session_fingerprint_u64,
-    mark_response_as_uncompressed, resolve_playback_request_admission, resolve_token_for_route, EvictionReentryGuard,
+    activate_local_file_stream, admit_local_file_connection, create_session_fingerprint_u64_with_identity,
+    mark_response_as_uncompressed, resolve_playback_request_admission, EvictionReentryGuard,
 };
 use crate::{
     api::model::{AppState, BoxedProviderStream, VisibleRadioStation},
@@ -307,7 +307,12 @@ pub(crate) async fn radio_head_info_for_station(
     radio_head_info_for_id(state, &station.id).await
 }
 
-fn station_session_token(fingerprint: &Fingerprint, username: &str, station: &VisibleRadioStation) -> String {
+fn station_session_token(
+    identity: &str,
+    fingerprint: &Fingerprint,
+    username: &str,
+    station: &VisibleRadioStation,
+) -> String {
     let key_id = if station.virtual_id != 0 {
         u64::from(station.virtual_id)
     } else {
@@ -318,7 +323,7 @@ fn station_session_token(fingerprint: &Fingerprint, username: &str, station: &Vi
         }
         hash
     };
-    create_session_fingerprint_u64(fingerprint, username, key_id, false)
+    create_session_fingerprint_u64_with_identity(identity, fingerprint, username, key_id, false)
 }
 
 /// Serves `HEAD` or `GET` for a visible radio station outside the IPTV
@@ -368,10 +373,8 @@ pub(crate) async fn serve_visible_radio_station(
             ..ConfigInput::default()
         })
     });
-    let session_token = station_session_token(fingerprint, &credentials.username, station);
-    let session_token =
-        resolve_token_for_route(state, fingerprint, &credentials.username, station.virtual_id, &session_token, false)
-            .await;
+    let identity = state.active_users.resolve_identity(&credentials.username, fingerprint).await;
+    let session_token = station_session_token(&identity, fingerprint, &credentials.username, station);
     let transition_guard = state.active_users.acquire_playback_transition(&credentials.username, &session_token).await;
     let user_session = state.active_users.get_and_update_user_session(&credentials.username, &session_token).await;
     if !radio_station_request_valid(state, &input, &station.id).await {
@@ -491,8 +494,8 @@ mod tests {
             m3u_item: None,
         };
         assert_ne!(
-            station_session_token(&fp, "alice", &jazz),
-            station_session_token(&fp, "alice", &blues),
+            station_session_token(&fp.key, &fp, "alice", &jazz),
+            station_session_token(&fp.key, &fp, "alice", &blues),
             "distinct subsonic-only stations must not collide on virtual_id 0"
         );
     }
@@ -548,8 +551,6 @@ mod tests {
                 connection_permission: UserConnectionPermission::Allowed,
                 connection_kind: Some(crate::api::model::ConnectionKind::Normal),
                 socket_bound: false,
-                tp_session_id: None,
-                classic_fallback_token: None,
             })
             .await;
         state.active_users.mark_grace_active(&user.username, "victim-token").await;
@@ -725,8 +726,6 @@ mod tests {
                 connection_permission: UserConnectionPermission::Allowed,
                 connection_kind: Some(crate::api::model::ConnectionKind::Normal),
                 socket_bound: false,
-                tp_session_id: None,
-                classic_fallback_token: None,
             })
             .await;
         state.active_users.mark_grace_active(&user.username, "victim-token").await;
@@ -885,8 +884,6 @@ mod tests {
                 connection_permission: UserConnectionPermission::Allowed,
                 connection_kind: Some(crate::api::model::ConnectionKind::Normal),
                 socket_bound: false,
-                tp_session_id: None,
-                classic_fallback_token: None,
             })
             .await;
         state.active_users.mark_grace_active(&user.username, "victim-token").await;
@@ -1015,8 +1012,6 @@ mod tests {
                 connection_permission: UserConnectionPermission::Allowed,
                 connection_kind: Some(crate::api::model::ConnectionKind::Normal),
                 socket_bound: false,
-                tp_session_id: None,
-                classic_fallback_token: None,
             })
             .await;
         state.active_users.mark_grace_active(&user.username, "victim-token").await;
@@ -1090,8 +1085,6 @@ mod tests {
                 connection_permission: UserConnectionPermission::Allowed,
                 connection_kind: Some(crate::api::model::ConnectionKind::Soft),
                 socket_bound: false,
-                tp_session_id: None,
-                classic_fallback_token: None,
             })
             .await;
         state.active_users.mark_grace_active(&user.username, "victim-soft-token").await;

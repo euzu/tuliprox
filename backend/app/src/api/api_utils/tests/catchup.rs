@@ -262,10 +262,10 @@ fn catchup_session_key_is_sticky_only_within_the_same_archive_window() {
     let addr: SocketAddr = "127.0.0.1:55181".parse().unwrap_or_else(|_| unreachable!());
     let fingerprint = Fingerprint::new("10.0.0.8|player".to_string(), "10.0.0.8".to_string(), addr);
 
-    let first = create_catchup_session_key(&fingerprint, "user1", 7004, "/timeshift/3600/1700000000/");
-    let same = create_catchup_session_key(&fingerprint, "user1", 7004, "timeshift/3600/1700000000");
-    let seeked = create_catchup_session_key(&fingerprint, "user1", 7004, "timeshift/3600/1700000300");
-    let resized = create_catchup_session_key(&fingerprint, "user1", 7004, "timeshift/1800/1700000000");
+    let first = create_catchup_session_key(&fingerprint.key, "user1", 7004, "/timeshift/3600/1700000000/");
+    let same = create_catchup_session_key(&fingerprint.key, "user1", 7004, "timeshift/3600/1700000000");
+    let seeked = create_catchup_session_key(&fingerprint.key, "user1", 7004, "timeshift/3600/1700000300");
+    let resized = create_catchup_session_key(&fingerprint.key, "user1", 7004, "timeshift/1800/1700000000");
 
     assert_eq!(first, same, "cosmetic path separators must not break provider stickiness");
     assert_ne!(first, seeked, "seeking must identify the new archive window");
@@ -312,7 +312,7 @@ async fn detected_catchup_hls_fence_rejection_leaves_winning_session_and_reserva
     let session_token = "catchup-race-token";
     let initial_url = "http://provider-1.example/timeshift/1.ts";
 
-    let (_, stale_identity, _, _) = app_state
+    let (_, stale_identity, _) = app_state
         .active_users
         .ensure_user_session_placeholder_with_identity(
             CreateUserSessionParams {
@@ -326,8 +326,6 @@ async fn detected_catchup_hls_fence_rejection_leaves_winning_session_and_reserva
                 connection_permission: UserConnectionPermission::Allowed,
                 connection_kind: Some(crate::api::model::ConnectionKind::Normal),
                 socket_bound: false,
-                tp_session_id: None,
-                classic_fallback_token: None,
             },
             Some("pb-catchup"),
             false,
@@ -350,8 +348,6 @@ async fn detected_catchup_hls_fence_rejection_leaves_winning_session_and_reserva
                 connection_permission: UserConnectionPermission::Allowed,
                 connection_kind: Some(crate::api::model::ConnectionKind::Normal),
                 socket_bound: false,
-                tp_session_id: None,
-                classic_fallback_token: None,
             },
             Some("pb-catchup"),
         )

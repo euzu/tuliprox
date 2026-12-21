@@ -2,7 +2,7 @@ use crate::{
     api::{
         api_utils::{
             admission_failure_response, archive_member_order, blocks_new_playback, coalesce_byte_stream,
-            create_m3u_catchup_session_key, create_playback_session_fingerprint, evaluate_free_join,
+            create_m3u_catchup_session_key, create_playback_session_fingerprint_with_identity, evaluate_free_join,
             failover_group::{handle_stream_failure_for_group, resolve_playback_source},
             force_provider_stream_response, get_session_reservation_ttl_secs, get_user_target,
             get_user_target_by_credentials, is_running_playback, is_seekable_media_request, is_session_based_playback,
@@ -159,6 +159,7 @@ fn effective_playback_extension<'a>(
 }
 
 pub(crate) fn m3u_stream_session_key(
+    identity: &str,
     fingerprint: &Fingerprint,
     username: &str,
     session_vid: u32,
@@ -169,9 +170,16 @@ pub(crate) fn m3u_stream_session_key(
     let effective_stream_ext = effective_playback_extension(pli.item_type, &pli.url, stream_ext);
     let extension = effective_stream_ext.unwrap_or_default();
     if pli.item_type == PlaylistItemType::Catchup {
-        create_m3u_catchup_session_key(fingerprint, username, session_vid, archive_discriminator.unwrap_or("live"))
+        create_m3u_catchup_session_key(identity, username, session_vid, archive_discriminator.unwrap_or("live"))
     } else {
-        create_playback_session_fingerprint(fingerprint, username, session_vid, pli.item_type, Some(extension))
+        create_playback_session_fingerprint_with_identity(
+            identity,
+            fingerprint,
+            username,
+            session_vid,
+            pli.item_type,
+            Some(extension),
+        )
     }
 }
 
@@ -490,18 +498,16 @@ pub(in crate::api) async fn m3u_api_stream_loaded_dedicated(
     let effective_stream_ext = effective_playback_extension(pli.item_type, &pli.url, stream_ext);
     let extension = effective_stream_ext.unwrap_or_default();
     let session_vid = resolved_target.group().map_or(virtual_id.get(), |g| g.group_vid.get());
-    let session_key =
-        m3u_stream_session_key(fingerprint, &user.username, session_vid, &pli, stream_ext, archive_discriminator);
-    let session_key = crate::api::api_utils::resolve_token_for_route(
-        app_state,
+    let identity = app_state.active_users.resolve_identity(&user.username, fingerprint).await;
+    let session_key = m3u_stream_session_key(
+        &identity,
         fingerprint,
         &user.username,
         session_vid,
-        &session_key,
-        pli.item_type != PlaylistItemType::Catchup
-            && crate::api::api_utils::is_socket_bound_playback_session(pli.item_type, Some(extension)),
-    )
-    .await;
+        &pli,
+        stream_ext,
+        archive_discriminator,
+    );
     let eviction_reentry_guard = if pli.item_type == PlaylistItemType::Catchup
         || !crate::api::api_utils::is_socket_bound_playback_session(pli.item_type, Some(extension))
     {
@@ -1554,17 +1560,9 @@ async fn m3u_api_catchup(
         }
 
         let session_vid = classified.group().map_or(cand_pli.virtual_id.get(), |g| g.group_vid.get());
+        let identity = app_state.active_users.resolve_identity(&user.username, &fingerprint).await;
         let session_key =
-            create_m3u_catchup_session_key(&fingerprint, &user.username, session_vid, &archive_discriminator);
-        let session_key = crate::api::api_utils::resolve_token_for_route(
-            &app_state,
-            &fingerprint,
-            &user.username,
-            session_vid,
-            &session_key,
-            false,
-        )
-        .await;
+            create_m3u_catchup_session_key(&identity, &user.username, session_vid, &archive_discriminator);
         handle_stream_failure_for_group(
             &app_state,
             &user.username,

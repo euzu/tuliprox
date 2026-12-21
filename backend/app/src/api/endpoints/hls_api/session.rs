@@ -1676,18 +1676,6 @@ pub(super) async fn prepare_hls_cache_user_session(
                 connection_permission,
                 connection_kind,
                 socket_bound: PlaylistItemType::LiveHls.uses_socket_bound_session(),
-                tp_session_id: crate::api::api_utils::tp_link_for_session_token(
-                    fingerprint,
-                    session_token,
-                    PlaylistItemType::LiveHls.uses_socket_bound_session(),
-                )
-                .0,
-                classic_fallback_token: crate::api::api_utils::tp_link_for_session_token(
-                    fingerprint,
-                    session_token,
-                    PlaylistItemType::LiveHls.uses_socket_bound_session(),
-                )
-                .1,
             },
             playback_id,
         )
@@ -1821,7 +1809,9 @@ pub(super) async fn create_hls_cache_entry_master_playlist_response_with_key_and
     let origin_connection_kind = hls_entry_origin_connection_kind(connection_permission, connection_kind);
     let access_lease_id = new_hls_access_lease_id();
     let existing_token = existing_user_session.map(|session| session.token.as_str()).or(session_token_hint);
+    let identity = app_state.active_users.resolve_identity(&user.username, fingerprint).await;
     let session_token = create_hls_cache_user_session_token(
+        &identity,
         fingerprint,
         &user.username,
         virtual_id,

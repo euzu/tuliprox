@@ -110,8 +110,6 @@ async fn stalker_group_member_refresh_resolves_its_own_link_instead_of_replaying
             connection_permission: UserConnectionPermission::Allowed,
             connection_kind: Some(ConnectionKind::Normal),
             socket_bound: false,
-            tp_session_id: None,
-            classic_fallback_token: None,
         })
         .await;
     env.app_state
@@ -1985,8 +1983,6 @@ async fn legacy_removed_bound_member_does_not_panic() {
             connection_permission: UserConnectionPermission::Allowed,
             connection_kind: Some(ConnectionKind::Normal),
             socket_bound: false,
-            tp_session_id: None,
-            classic_fallback_token: None,
         })
         .await;
     // A stale binding whose member is no longer in the group and whose index is out of bounds.
@@ -2056,8 +2052,6 @@ async fn manifest_success_with_rebound_session_does_not_commit_stale_failover_st
             connection_permission: UserConnectionPermission::Allowed,
             connection_kind: Some(ConnectionKind::Normal),
             socket_bound: false,
-            tp_session_id: None,
-            classic_fallback_token: None,
         })
         .await;
     env.app_state
@@ -2150,8 +2144,6 @@ async fn same_provider_member_switch_away_and_back_rejects_a_pre_switch_manifest
             connection_permission: UserConnectionPermission::Allowed,
             connection_kind: Some(ConnectionKind::Normal),
             socket_bound: false,
-            tp_session_id: None,
-            classic_fallback_token: None,
         })
         .await;
     // Both members run on the same provider account, so the provider never changes and only the

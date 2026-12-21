@@ -41,8 +41,6 @@ async fn terminate_session_removes_preserved_adaptive_stream() {
             connection_permission: UserConnectionPermission::Allowed,
             connection_kind: Some(ConnectionKind::Normal),
             socket_bound: false,
-            tp_session_id: None,
-            classic_fallback_token: None,
         })
         .await;
 
@@ -127,8 +125,6 @@ async fn eviction_candidates_include_preserved_adaptive_streams() {
             connection_permission: UserConnectionPermission::Allowed,
             connection_kind: Some(ConnectionKind::Normal),
             socket_bound: false,
-            tp_session_id: None,
-            classic_fallback_token: None,
         })
         .await;
     manager
@@ -184,8 +180,6 @@ async fn test_kicked_release_does_not_preserve_adaptive_stream() {
             connection_permission: UserConnectionPermission::Allowed,
             connection_kind: Some(ConnectionKind::Normal),
             socket_bound: false,
-            tp_session_id: None,
-            classic_fallback_token: None,
         })
         .await;
     manager
@@ -238,8 +232,6 @@ async fn test_reused_logical_stream_refreshes_normal_priority() {
             connection_permission: UserConnectionPermission::Allowed,
             connection_kind: Some(ConnectionKind::Soft),
             socket_bound: true,
-            tp_session_id: None,
-            classic_fallback_token: None,
         })
         .await;
     manager
@@ -310,8 +302,6 @@ async fn test_adaptive_session_release_connection_preserves_logical_stream_and_s
             connection_permission: UserConnectionPermission::Allowed,
             connection_kind: Some(ConnectionKind::Normal),
             socket_bound: false,
-            tp_session_id: None,
-            classic_fallback_token: None,
         })
         .await;
     let first = manager
@@ -407,8 +397,6 @@ async fn test_release_stream_ignores_preserved_adaptive_entry() {
             connection_permission: UserConnectionPermission::Allowed,
             connection_kind: Some(ConnectionKind::Normal),
             socket_bound: false,
-            tp_session_id: None,
-            classic_fallback_token: None,
         })
         .await;
     manager
@@ -497,8 +485,6 @@ async fn test_preserved_adaptive_stream_reconnect_across_day_sets_previous_sessi
             connection_permission: UserConnectionPermission::Allowed,
             connection_kind: Some(ConnectionKind::Normal),
             socket_bound: false,
-            tp_session_id: None,
-            classic_fallback_token: None,
         })
         .await;
     let first = manager
@@ -590,8 +576,6 @@ async fn catchup_release_connection_preserves_logical_stream_until_session_expir
             connection_permission: UserConnectionPermission::Allowed,
             connection_kind: Some(ConnectionKind::Normal),
             socket_bound: false,
-            tp_session_id: None,
-            classic_fallback_token: None,
         })
         .await;
     let first = manager
@@ -954,8 +938,6 @@ async fn get_eviction_candidates_keeps_preserved_streams_evictable() {
             connection_permission: UserConnectionPermission::Allowed,
             connection_kind: Some(ConnectionKind::Normal),
             socket_bound: false,
-            tp_session_id: None,
-            classic_fallback_token: None,
         })
         .await;
 
@@ -1019,8 +1001,6 @@ async fn connection_admission_treats_preserved_stream_as_reserved_capacity() {
             connection_permission: UserConnectionPermission::Allowed,
             connection_kind: Some(ConnectionKind::Normal),
             socket_bound: false,
-            tp_session_id: None,
-            classic_fallback_token: None,
         })
         .await;
     manager
@@ -1082,8 +1062,6 @@ async fn register_active_adaptive_stream(
             connection_permission: UserConnectionPermission::Allowed,
             connection_kind: Some(ConnectionKind::Normal),
             socket_bound: false,
-            tp_session_id: None,
-            classic_fallback_token: None,
         })
         .await;
     register_session_stream(manager, user, &token, uid, addr, &test_adaptive_channel(uid)).await;
@@ -1238,8 +1216,6 @@ async fn expire_grace_active_removes_every_row_of_the_expired_session() {
             connection_permission: UserConnectionPermission::Allowed,
             connection_kind: Some(ConnectionKind::Normal),
             socket_bound: false,
-            tp_session_id: None,
-            classic_fallback_token: None,
         })
         .await;
     register_session_stream(&manager, &user, &token, 9107, addr, &test_channel(9107)).await;

@@ -54,9 +54,10 @@ stable until the app exits. Values must be 1 to 128 visible ASCII characters. In
 
 When the header is present, it is the master session identity: requests with the same id resolve to the same
 session even when the client IP or user agent changes. The classic IP and user-agent fingerprint stays as the
-fallback. A request without the header adopts the unique live session whose classic fingerprint matches. A header
-request that arrives before any session with its id adopts the unique live classic session for the same
-fingerprint and binds the id to it. If the fallback match is ambiguous, no adoption happens.
+fallback. A header request records which header id belongs to its fingerprint. A request without the header maps
+to the bound id of the same client fingerprint when exactly one id is bound; with none or several bound ids it
+uses the classic fingerprint identity. A session started without the header is not merged into a later header
+session.
 
 The header id only keys sessions. It is not a credential, it never triggers playback replacement, and the
 same-device rules (such as Same-IP eviction and socket reentry guards) keep using the client IP and fingerprint as

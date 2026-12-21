@@ -10,10 +10,9 @@ use super::{
 use crate::{
     api::{
         api_utils::{
-            create_api_proxy_user, create_m3u_catchup_session_key, create_playback_session_fingerprint,
-            create_recording_proxy_user, create_session_fingerprint, force_hls_resource_response,
-            get_hls_session_ttl_secs, input_for_user, local_stream_response, resolve_token_for_route,
-            try_option_bad_request,
+            create_api_proxy_user, create_m3u_catchup_session_key, create_playback_session_fingerprint_with_identity,
+            create_recording_proxy_user, create_session_fingerprint_with_identity, force_hls_resource_response,
+            get_hls_session_ttl_secs, input_for_user, local_stream_response, try_option_bad_request,
         },
         model::{AppState, CustomVideoStreamType},
     },
@@ -201,6 +200,7 @@ pub(in crate::api::endpoints::hls_api) async fn resolve_stream_channel(
 }
 
 pub(in crate::api::endpoints::hls_api) fn hls_entry_user_session_token(
+    identity: &str,
     fingerprint: &Fingerprint,
     username: &str,
     virtual_id: u32,
@@ -215,9 +215,16 @@ pub(in crate::api::endpoints::hls_api) fn hls_entry_user_session_token(
         return hint.to_string();
     }
     if let Some(timestamp) = archive_reference {
-        return create_m3u_catchup_session_key(fingerprint, username, virtual_id, &format!("archive|{timestamp}|0"));
+        return create_m3u_catchup_session_key(identity, username, virtual_id, &format!("archive|{timestamp}|0"));
     }
-    let base = create_playback_session_fingerprint(fingerprint, username, virtual_id, PlaylistItemType::LiveHls, None);
+    let base = create_playback_session_fingerprint_with_identity(
+        identity,
+        fingerprint,
+        username,
+        virtual_id,
+        PlaylistItemType::LiveHls,
+        None,
+    );
     format!("{base}|hls|{}", generate_random_string(16))
 }
 
@@ -261,19 +268,12 @@ pub(in crate::api::endpoints::hls_api) async fn hls_api_stream(
         let Some(decoded_hls_token) = get_hls_session_token_and_url_from_token(&encrypt_secret, token) else {
             return StatusCode::BAD_REQUEST.into_response();
         };
-        let lookup_session_token = decoded_hls_token
-            .session_token
-            .clone()
-            .unwrap_or_else(|| create_session_fingerprint(&fingerprint, &user.username, params.stream_id, false));
-        let lookup_session_token = resolve_token_for_route(
-            &app_state,
-            &fingerprint,
-            &user.username,
-            params.stream_id,
-            &lookup_session_token,
-            false,
-        )
-        .await;
+        let lookup_session_token = if let Some(token) = &decoded_hls_token.session_token {
+            token.clone()
+        } else {
+            let identity = app_state.active_users.resolve_identity(&user.username, &fingerprint).await;
+            create_session_fingerprint_with_identity(&identity, &fingerprint, &user.username, params.stream_id, false)
+        };
         let Some(input) = app_state.app_config.get_input_by_id(params.input_id) else {
             return StatusCode::BAD_REQUEST.into_response();
         };
@@ -400,13 +400,12 @@ pub(in crate::api::endpoints::hls_api) async fn hls_api_stream_resolved(
     }
     // Manifest vs. media is decided once from the token kind; legacy tokens use the URL heuristic.
     let is_manifest = decoded_hls_token.is_manifest();
-    let lookup_session_token = decoded_hls_token
-        .session_token
-        .clone()
-        .unwrap_or_else(|| create_session_fingerprint(&fingerprint, &user.username, virtual_id, false));
-    let lookup_session_token =
-        resolve_token_for_route(&app_state, &fingerprint, &user.username, virtual_id, &lookup_session_token, false)
-            .await;
+    let lookup_session_token = if let Some(token) = &decoded_hls_token.session_token {
+        token.clone()
+    } else {
+        let identity = app_state.active_users.resolve_identity(&user.username, &fingerprint).await;
+        create_session_fingerprint_with_identity(&identity, &fingerprint, &user.username, virtual_id, false)
+    };
     let mut user_session =
         app_state.active_users.get_and_update_user_session(&user.username, &lookup_session_token).await;
     if !legacy_hls_route_allowed_with_cache(

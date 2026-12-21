@@ -152,16 +152,6 @@ impl UserSession {
         self.change_signal.signal();
     }
 
-    /// Binds the header session id to a session that has none yet. An id that is
-    /// already bound never changes: a different header id never adopts this session.
-    pub(super) fn bind_tp_session_id(&mut self, tp_session_id: Option<&Arc<str>>) {
-        if self.tp_session_id.is_none() {
-            if let Some(id) = tp_session_id {
-                self.tp_session_id = Some(Arc::clone(id));
-            }
-        }
-    }
-
     /// Whether the session may still serve requests: neither expired nor exhausted.
     pub(super) fn is_live(&self) -> bool {
         !matches!(self.lifecycle, PlaybackLifecycle::Expired) && self.permission != UserConnectionPermission::Exhausted
@@ -331,6 +321,21 @@ impl UserConnectionData {
     }
 }
 
+/// The header id carried by a session token (`tp:<id>` component), if any.
+pub(super) fn tp_id_in_token(token: &str) -> Option<&str> {
+    let rest = token
+        .strip_prefix("m3u-catchup|tp:")
+        .or_else(|| token.strip_prefix("catchup|tp:"))
+        .or_else(|| token.strip_prefix("tp:"))?;
+    let end = rest.find(['|', '@']).unwrap_or(rest.len());
+    let id = &rest[..end];
+    if id.is_empty() {
+        None
+    } else {
+        Some(id)
+    }
+}
+
 pub(super) fn create_socket_reentry_guard_key(username: &str, client_ip: &str, virtual_id: VirtualId) -> String {
     shared::concat_string!(username, "|", client_ip, "|", &virtual_id.to_string())
 }
@@ -372,88 +377,6 @@ impl UserConnections {
         for key in socket_guard_keys {
             self.recent_socket_reentry_guards.insert(key, protection);
         }
-    }
-
-    /// Resolves the effective session token for one request. A session token never
-    /// changes after creation, so every request first resolves to the token of an
-    /// existing session or to the token a new session gets. Only live sessions that
-    /// are not ended count as candidates; expired rows never shadow a live session.
-    /// With a header id: a live session bound to the id wins, an ended desired token
-    /// never adopts, and the unique live classic session without a bound id adopts
-    /// the id in this same write. Without a header id: a live classic session wins,
-    /// else the unique live session with the classic fallback token. Ambiguity never
-    /// adopts; the desired token stands.
-    pub(super) fn resolve_effective_token(
-        &mut self,
-        username: &str,
-        virtual_id: u32,
-        desired_token: &str,
-        classic_token: &str,
-        tp_session_id: Option<&str>,
-    ) -> String {
-        let Some(data) = self.by_key.get(username) else {
-            return desired_token.to_string();
-        };
-        let is_candidate = |session: &UserSession| session.is_live() && !self.is_token_ended(&session.token);
-        if let Some(tp_session_id) = tp_session_id {
-            let mut bound: Option<&str> = None;
-            for session in &data.sessions {
-                if !is_candidate(session) || session.virtual_id != virtual_id {
-                    continue;
-                }
-                if session.tp_session_id.as_deref() == Some(tp_session_id) {
-                    if bound.is_some() {
-                        return desired_token.to_string();
-                    }
-                    bound = Some(session.token.as_str());
-                }
-            }
-            if let Some(token) = bound {
-                return token.to_string();
-            }
-            if self.is_token_ended(desired_token) {
-                return desired_token.to_string();
-            }
-            let mut adopt: Option<String> = None;
-            for session in &data.sessions {
-                if !is_candidate(session)
-                    || session.tp_session_id.is_some()
-                    || session.classic_fallback_token != classic_token
-                {
-                    continue;
-                }
-                if adopt.is_some() {
-                    return desired_token.to_string();
-                }
-                adopt = Some(session.token.clone());
-            }
-            if let Some(token) = adopt {
-                let Some(data) = self.by_key.get_mut(username) else {
-                    return token;
-                };
-                if let Some(session) =
-                    data.sessions.iter_mut().find(|session| session.token == token && session.tp_session_id.is_none())
-                {
-                    session.tp_session_id = Some(Arc::from(tp_session_id));
-                }
-                return token;
-            }
-            return desired_token.to_string();
-        }
-        if data.sessions.iter().any(|session| is_candidate(session) && session.token == classic_token) {
-            return classic_token.to_string();
-        }
-        let mut candidate: Option<&str> = None;
-        for session in &data.sessions {
-            if !is_candidate(session) || session.classic_fallback_token != classic_token {
-                continue;
-            }
-            match candidate {
-                None => candidate = Some(session.token.as_str()),
-                Some(_) => return classic_token.to_string(),
-            }
-        }
-        candidate.map_or_else(|| classic_token.to_string(), str::to_string)
     }
 
     pub(super) fn is_token_ended(&self, token: &str) -> bool {
@@ -509,6 +432,12 @@ pub(super) struct UserConnections {
     pub(super) ended_sessions: HashMap<String, Instant>,
     pub(super) recent_socket_reentry_guards: HashMap<String, RecentWinnerProtection>,
     pub(super) pending_member_bindings: HashMap<String, (Instant, MemberBinding, u64)>,
+    /// Header session bindings per user: classic fingerprint key to header ids.
+    /// One entry per (user, classic key, header id). The session GC prunes an
+    /// entry when no live session of the user carries the header id, and drops
+    /// a user with no live sessions, so the table stays within the per-user
+    /// session cap in live use.
+    pub(super) tp_bindings: HashMap<String, HashMap<String, HashSet<String>>>,
     pub(super) by_key: HashMap<String, UserConnectionData>,
     pub(super) key_by_addr: HashMap<SocketAddr, SocketRegistration>,
 }

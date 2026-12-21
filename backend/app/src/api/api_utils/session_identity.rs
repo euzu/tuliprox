@@ -70,21 +70,9 @@ pub(crate) async fn resolve_guarded_admission(
     virtual_id: u32,
     req_headers: &HeaderMap,
 ) -> GuardedAdmission {
-    let desired_token = create_session_fingerprint(fingerprint, &user.username, virtual_id, false);
-    let classic_token = create_classic_session_fingerprint(fingerprint, &user.username, virtual_id, false);
-    // Resolve before the transition gate so a header request and a header-less
-    // request for one client start share one gate and one session. Creation
-    // re-resolves under the connections write lock.
-    let playback_session_token = app_state
-        .active_users
-        .resolve_session_token(
-            &user.username,
-            virtual_id,
-            &desired_token,
-            &classic_token,
-            fingerprint.tp_session_id.as_deref(),
-        )
-        .await;
+    let identity = app_state.active_users.resolve_identity(&user.username, fingerprint).await;
+    let playback_session_token =
+        create_session_fingerprint_with_identity(&identity, fingerprint, &user.username, virtual_id, false);
     let transition_guard =
         app_state.active_users.acquire_playback_transition(&user.username, &playback_session_token).await;
     let user_session =
@@ -104,32 +92,6 @@ pub(crate) async fn resolve_guarded_admission(
     )
     .await;
     GuardedAdmission { playback_session_token, transition_guard, admission, grace_mode, request_class }
-}
-
-/// Resolves the effective session token at route entry, before any transition
-/// gate or session lookup. The classic token is the counterpart of the desired
-/// token, or the desired token itself when it carries no header component.
-/// Callers thread the returned token through every later call.
-pub(crate) async fn resolve_token_for_route(
-    app_state: &AppState,
-    fingerprint: &Fingerprint,
-    username: &str,
-    virtual_id: u32,
-    desired_token: &str,
-    socket_bound: bool,
-) -> String {
-    let classic_token = classic_counterpart_token(fingerprint, desired_token, socket_bound)
-        .unwrap_or_else(|| desired_token.to_string());
-    app_state
-        .active_users
-        .resolve_session_token(
-            username,
-            virtual_id,
-            desired_token,
-            &classic_token,
-            fingerprint.tp_session_id.as_deref(),
-        )
-        .await
 }
 
 pub(crate) fn get_hls_session_ttl_secs(app_state: &Arc<AppState>) -> u64 {
@@ -188,7 +150,7 @@ pub fn create_session_fingerprint_u64(
 }
 
 /// The classic fingerprint token for the same identity, ignoring any header session id.
-/// A request without the header derives this token and resolves it to the header session.
+#[cfg(test)]
 pub fn create_classic_session_fingerprint(
     fingerprint: &Fingerprint,
     username: &str,
@@ -207,48 +169,61 @@ pub fn create_classic_session_fingerprint_u64(
     concat_string!(&fingerprint.classic_component(socket_bound), "|", username, "|", &virtual_id.to_string())
 }
 
-/// Returns the classic counterpart of a master token built from `fingerprint`, when
-/// the token carries a header component. Classic and sealed tokens return `None`.
-pub(crate) fn classic_counterpart_token(fingerprint: &Fingerprint, token: &str, socket_bound: bool) -> Option<String> {
-    let classic = fingerprint.classic_component(socket_bound);
-    if let Some(rest) = token.strip_prefix("tp:") {
-        let (_, tail) = rest.split_once('|')?;
-        Some(concat_string!(&classic, "|", tail))
-    } else if let Some(rest) = token.strip_prefix("catchup|tp:") {
-        let (_, tail) = rest.split_once('|')?;
-        Some(concat_string!("catchup|", &classic, "|", tail))
-    } else if let Some(rest) = token.strip_prefix("m3u-catchup|tp:") {
-        let (_, tail) = rest.split_once('|')?;
-        Some(concat_string!("m3u-catchup|", &classic, "|", tail))
-    } else {
-        None
+/// The socket-aware identity component built from a resolved identity:
+/// a header identity keeps `tp:<id>` plus the peer address, the classic
+/// identity becomes the peer address itself.
+fn identity_component(identity: &str, fingerprint: &Fingerprint, socket_bound: bool) -> String {
+    if !socket_bound {
+        return identity.to_string();
+    }
+    match identity.strip_prefix("tp:") {
+        Some(id) => format!("tp:{id}@{}", fingerprint.addr),
+        None => fingerprint.addr.to_string(),
     }
 }
 
-/// The header link to store on a newly created session: the fingerprint header id
-/// and the classic fallback token derived from the session token itself.
-pub(crate) fn tp_link_for_session_token(
+/// Builds a session token from the identity resolved at route entry
+/// (`tp:<id>` or the classic fingerprint key) instead of the fingerprint alone.
+pub fn create_session_fingerprint_with_identity(
+    identity: &str,
     fingerprint: &Fingerprint,
-    token: &str,
+    username: &str,
+    virtual_id: u32,
     socket_bound: bool,
-) -> (Option<Arc<str>>, Option<String>) {
-    // A token that carries another header id never links this fingerprint.
-    let token_tp_id = token
-        .strip_prefix("m3u-catchup|tp:")
-        .or_else(|| token.strip_prefix("catchup|tp:"))
-        .or_else(|| token.strip_prefix("tp:"))
-        .map(|rest| rest.split(['|', '@']).next().unwrap_or_default().to_string());
-    if let (Some(own), Some(token_id)) = (&fingerprint.tp_session_id, &token_tp_id) {
-        if own.as_ref() != token_id {
-            return (None, None);
-        }
-    }
-    // Without a header the id carried by the token itself binds the session,
-    // so a header-less recreate of a tp token stays bound to that id.
-    let tp_session_id = fingerprint.tp_session_id.clone().or_else(|| token_tp_id.map(|id| Arc::from(id.as_str())));
-    (tp_session_id, classic_counterpart_token(fingerprint, token, socket_bound))
+) -> String {
+    create_session_fingerprint_u64_with_identity(identity, fingerprint, username, u64::from(virtual_id), socket_bound)
 }
 
+pub fn create_session_fingerprint_u64_with_identity(
+    identity: &str,
+    fingerprint: &Fingerprint,
+    username: &str,
+    virtual_id: u64,
+    socket_bound: bool,
+) -> String {
+    concat_string!(
+        &identity_component(identity, fingerprint, socket_bound),
+        "|",
+        username,
+        "|",
+        &virtual_id.to_string()
+    )
+}
+
+pub(crate) fn create_playback_session_fingerprint_with_identity(
+    identity: &str,
+    fingerprint: &Fingerprint,
+    username: &str,
+    virtual_id: u32,
+    item_type: PlaylistItemType,
+    extension: Option<&str>,
+) -> String {
+    let session_bound = is_session_based_playback(item_type, extension);
+    let socket_bound = !session_bound && is_socket_bound_playback_session(item_type, extension);
+    create_session_fingerprint_with_identity(identity, fingerprint, username, virtual_id, socket_bound)
+}
+
+#[cfg(test)]
 pub(crate) fn create_playback_session_fingerprint(
     fingerprint: &Fingerprint,
     username: &str,

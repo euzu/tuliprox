@@ -1,8 +1,8 @@
 use super::{
     allows_provider_pool_failover, create_catchup_session_key, create_classic_session_fingerprint,
     create_m3u_catchup_session_key, create_playback_session_fingerprint, create_session_fingerprint,
-    create_test_app_state, create_test_fingerprint, create_test_live_channel, get_session_reservation_ttl_secs,
-    is_session_based_playback, is_socket_bound_playback_session, tp_link_for_session_token,
+    create_session_fingerprint_with_identity, create_test_app_state, create_test_fingerprint, create_test_live_channel,
+    get_session_reservation_ttl_secs, is_session_based_playback, is_socket_bound_playback_session,
 };
 use crate::{auth::Fingerprint, model::ProxyUserCredentials};
 use shared::{
@@ -68,8 +68,6 @@ async fn socket_bound_playback_sessions_enforce_hard_limits_per_socket() {
             connection_permission: UserConnectionPermission::Allowed,
             connection_kind: Some(crate::api::model::ConnectionKind::Normal),
             socket_bound: true,
-            tp_session_id: None,
-            classic_fallback_token: None,
         })
         .await;
 
@@ -135,8 +133,6 @@ async fn socket_bound_playback_sessions_still_allow_soft_slots() {
             connection_permission: UserConnectionPermission::Allowed,
             connection_kind: Some(crate::api::model::ConnectionKind::Normal),
             socket_bound: true,
-            tp_session_id: None,
-            classic_fallback_token: None,
         })
         .await;
     app_state
@@ -178,8 +174,6 @@ async fn socket_bound_playback_sessions_still_allow_soft_slots() {
             connection_permission: UserConnectionPermission::Allowed,
             connection_kind: Some(crate::api::model::ConnectionKind::Soft),
             socket_bound: true,
-            tp_session_id: None,
-            classic_fallback_token: None,
         })
         .await;
     app_state
@@ -307,7 +301,7 @@ fn fingerprint_only_tokens_are_byte_identical_to_classic_form() {
     assert_eq!(create_session_fingerprint(&fp, "alice", 42, false), "203.0.113.7|agent-a|alice|42");
     assert_eq!(create_session_fingerprint(&fp, "alice", 42, true), "203.0.113.7:5000|alice|42");
     assert_eq!(
-        create_catchup_session_key(&fp, "alice", 42, "/timeshift/3600/1700000000/"),
+        create_catchup_session_key(&fp.key, "alice", 42, "/timeshift/3600/1700000000/"),
         "catchup|203.0.113.7|agent-a|alice|42|timeshift/3600/1700000000"
     );
 }
@@ -322,31 +316,30 @@ fn socket_bound_header_token_keeps_address_component() {
 }
 
 #[test]
-fn catchup_keys_use_master_component_after_prefix() {
-    let addr: SocketAddr = "203.0.113.7:5000".parse().unwrap();
-    let fp = fingerprint_with("203.0.113.7|agent-a", "203.0.113.7", addr, Some("start-1"));
-
+fn catchup_keys_use_identity_after_prefix() {
     assert_eq!(
-        create_catchup_session_key(&fp, "alice", 42, "/timeshift/3600/1700000000/"),
+        create_catchup_session_key("tp:start-1", "alice", 42, "/timeshift/3600/1700000000/"),
         "catchup|tp:start-1|alice|42|timeshift/3600/1700000000"
     );
     assert_eq!(
-        create_m3u_catchup_session_key(&fp, "alice", 42, "archive|1700000000|0"),
+        create_m3u_catchup_session_key("tp:start-1", "alice", 42, "archive|1700000000|0"),
         "m3u-catchup|tp:start-1|alice|42|archive|1700000000|0"
     );
 }
 
 #[test]
-fn tp_link_without_header_takes_id_from_tp_token() {
+fn identity_builders_keep_socket_address_and_classic_form() {
     let addr: SocketAddr = "203.0.113.7:5000".parse().unwrap();
     let fp = fingerprint_with("203.0.113.7|agent-a", "203.0.113.7", addr, None);
 
-    let (tp_session_id, classic_fallback_token) = tp_link_for_session_token(&fp, "tp:start-1|alice|42", false);
-    assert_eq!(tp_session_id.as_deref(), Some("start-1"));
-    assert_eq!(classic_fallback_token.as_deref(), Some("203.0.113.7|agent-a|alice|42"));
-
-    let (tp_session_id, classic_fallback_token) =
-        tp_link_for_session_token(&fp, "m3u-catchup|tp:start-1|alice|42|archive|1", false);
-    assert_eq!(tp_session_id.as_deref(), Some("start-1"));
-    assert_eq!(classic_fallback_token.as_deref(), Some("m3u-catchup|203.0.113.7|agent-a|alice|42|archive|1"));
+    assert_eq!(
+        create_session_fingerprint_with_identity("tp:start-1", &fp, "alice", 42, true),
+        "tp:start-1@203.0.113.7:5000|alice|42"
+    );
+    assert_eq!(create_session_fingerprint_with_identity("tp:start-1", &fp, "alice", 42, false), "tp:start-1|alice|42");
+    assert_eq!(create_session_fingerprint_with_identity(&fp.key, &fp, "alice", 42, true), "203.0.113.7:5000|alice|42");
+    assert_eq!(
+        create_session_fingerprint_with_identity(&fp.key, &fp, "alice", 42, false),
+        "203.0.113.7|agent-a|alice|42"
+    );
 }

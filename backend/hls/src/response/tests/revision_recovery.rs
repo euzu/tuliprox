@@ -36,8 +36,6 @@ async fn permanent_failure_with_counted_user(fixture: &CachedSegmentFixture) -> 
             connection_permission: shared::model::UserConnectionPermission::Allowed,
             connection_kind: Some(tuliprox_session::ConnectionKind::Normal),
             socket_bound: false,
-            tp_session_id: None,
-            classic_fallback_token: None,
         })
         .await;
     fixture.active_users.mark_grace_active(&lease.username, &lease.user_session_token).await;
@@ -86,8 +84,6 @@ async fn reentry_completion_preserves_another_counted_session_of_the_same_user()
             connection_permission: shared::model::UserConnectionPermission::Allowed,
             connection_kind: Some(tuliprox_session::ConnectionKind::Normal),
             socket_bound: false,
-            tp_session_id: None,
-            classic_fallback_token: None,
         })
         .await;
     fixture.active_users.mark_grace_active(&user.username, token).await;

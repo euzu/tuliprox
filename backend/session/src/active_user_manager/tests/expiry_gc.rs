@@ -50,8 +50,6 @@ async fn recently_evicted_session_guard_survives_ttl_while_protected_addr_is_sti
             connection_permission: UserConnectionPermission::Allowed,
             connection_kind: Some(ConnectionKind::Normal),
             socket_bound: false,
-            tp_session_id: None,
-            classic_fallback_token: None,
         })
         .await;
     manager
@@ -114,8 +112,6 @@ async fn test_preserved_adaptive_stream_is_pruned_after_session_ttl() {
             connection_permission: UserConnectionPermission::Allowed,
             connection_kind: Some(ConnectionKind::Normal),
             socket_bound: false,
-            tp_session_id: None,
-            classic_fallback_token: None,
         })
         .await;
     manager
@@ -186,8 +182,6 @@ async fn test_due_adaptive_expiry_removal_promotes_soft_stream() {
             connection_permission: UserConnectionPermission::Allowed,
             connection_kind: Some(ConnectionKind::Normal),
             socket_bound: false,
-            tp_session_id: None,
-            classic_fallback_token: None,
         })
         .await;
     manager
@@ -273,8 +267,6 @@ async fn test_repeated_preserve_for_same_adaptive_session_keeps_single_current_e
             connection_permission: UserConnectionPermission::Allowed,
             connection_kind: Some(ConnectionKind::Normal),
             socket_bound: false,
-            tp_session_id: None,
-            classic_fallback_token: None,
         })
         .await;
     manager
@@ -353,8 +345,6 @@ async fn test_due_adaptive_expiry_reschedules_when_session_timestamp_changes() {
             connection_permission: UserConnectionPermission::Allowed,
             connection_kind: Some(ConnectionKind::Normal),
             socket_bound: false,
-            tp_session_id: None,
-            classic_fallback_token: None,
         })
         .await;
     manager
@@ -433,8 +423,6 @@ async fn test_due_adaptive_expiry_removes_stale_index_when_preserved_stream_miss
             connection_permission: UserConnectionPermission::Allowed,
             connection_kind: Some(ConnectionKind::Normal),
             socket_bound: false,
-            tp_session_id: None,
-            classic_fallback_token: None,
         })
         .await;
     manager
@@ -501,8 +489,6 @@ async fn test_due_adaptive_expiry_does_not_block_on_full_cleanup_channel() {
             connection_permission: UserConnectionPermission::Allowed,
             connection_kind: Some(ConnectionKind::Normal),
             socket_bound: false,
-            tp_session_id: None,
-            classic_fallback_token: None,
         })
         .await;
     manager
@@ -589,8 +575,6 @@ async fn named_socket_registration_exposes_expiry_deadline() {
             connection_permission: UserConnectionPermission::Allowed,
             connection_kind: Some(ConnectionKind::Normal),
             socket_bound: false,
-            tp_session_id: None,
-            classic_fallback_token: None,
         })
         .await;
     manager
@@ -605,8 +589,6 @@ async fn named_socket_registration_exposes_expiry_deadline() {
             connection_permission: UserConnectionPermission::Allowed,
             connection_kind: Some(ConnectionKind::Normal),
             socket_bound: false,
-            tp_session_id: None,
-            classic_fallback_token: None,
         })
         .await;
     manager
@@ -685,8 +667,6 @@ async fn socket_expiry_deadline_extends_direct_body_streams_to_the_idle_timeout(
             connection_permission: UserConnectionPermission::Allowed,
             connection_kind: Some(ConnectionKind::Normal),
             socket_bound: false,
-            tp_session_id: None,
-            classic_fallback_token: None,
         })
         .await;
 
@@ -770,8 +750,6 @@ async fn socket_expiry_deadline_keeps_hls_session_ttl_for_adaptive_streams() {
             connection_permission: UserConnectionPermission::Allowed,
             connection_kind: Some(ConnectionKind::Normal),
             socket_bound: false,
-            tp_session_id: None,
-            classic_fallback_token: None,
         })
         .await;
 

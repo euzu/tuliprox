@@ -282,8 +282,6 @@ async fn test_provider_grace_resolution_clears_pending_provider_on_capacity_noti
             connection_permission: UserConnectionPermission::GracePeriod,
             connection_kind: Some(crate::api::model::ConnectionKind::Normal),
             socket_bound: false,
-            tp_session_id: None,
-            classic_fallback_token: None,
         })
         .await;
     let _ = app_state
@@ -343,8 +341,6 @@ async fn test_provider_grace_resolution_ignores_stale_pending_version_on_capacit
             connection_permission: UserConnectionPermission::GracePeriod,
             connection_kind: Some(crate::api::model::ConnectionKind::Normal),
             socket_bound: false,
-            tp_session_id: None,
-            classic_fallback_token: None,
         })
         .await;
     let _ = app_state
@@ -580,8 +576,6 @@ async fn test_provider_grace_resolution_transitions_from_grace_pending_to_provid
             connection_permission: UserConnectionPermission::GracePeriod,
             connection_kind: Some(crate::api::model::ConnectionKind::Normal),
             socket_bound: false,
-            tp_session_id: None,
-            classic_fallback_token: None,
         })
         .await;
     let _ = app_state
@@ -700,8 +694,6 @@ async fn test_user_grace_failure_preserves_soft_kind_on_exhausted() {
             connection_permission: UserConnectionPermission::Allowed,
             connection_kind: Some(crate::api::model::ConnectionKind::Normal),
             socket_bound: false,
-            tp_session_id: None,
-            classic_fallback_token: None,
         })
         .await;
     app_state
@@ -782,8 +774,6 @@ async fn test_user_grace_failure_preserves_soft_kind_on_exhausted() {
             connection_permission: UserConnectionPermission::Allowed,
             connection_kind: Some(crate::api::model::ConnectionKind::Normal),
             socket_bound: false,
-            tp_session_id: None,
-            classic_fallback_token: None,
         })
         .await;
     app_state
@@ -819,8 +809,6 @@ async fn test_user_grace_failure_preserves_soft_kind_on_exhausted() {
             connection_permission: UserConnectionPermission::GracePeriod,
             connection_kind: Some(crate::api::model::ConnectionKind::Soft),
             socket_bound: false,
-            tp_session_id: None,
-            classic_fallback_token: None,
         })
         .await;
 
@@ -991,8 +979,6 @@ async fn test_user_grace_failure_reentry_suppression_terminates_quietly() {
             connection_permission: UserConnectionPermission::Allowed,
             connection_kind: Some(crate::api::model::ConnectionKind::Normal),
             socket_bound: false,
-            tp_session_id: None,
-            classic_fallback_token: None,
         })
         .await;
     app_state
@@ -1025,8 +1011,6 @@ async fn test_user_grace_failure_reentry_suppression_terminates_quietly() {
             connection_permission: UserConnectionPermission::Allowed,
             connection_kind: Some(crate::api::model::ConnectionKind::Normal),
             socket_bound: false,
-            tp_session_id: None,
-            classic_fallback_token: None,
         })
         .await;
     app_state
@@ -1062,8 +1046,6 @@ async fn test_user_grace_failure_reentry_suppression_terminates_quietly() {
             connection_permission: UserConnectionPermission::GracePeriod,
             connection_kind: Some(crate::api::model::ConnectionKind::Soft),
             socket_bound: false,
-            tp_session_id: None,
-            classic_fallback_token: None,
         })
         .await;
     app_state
@@ -1188,7 +1170,7 @@ async fn shared_cleanup_registration_with_stale_identity_is_rejected() {
     let stream_url = "http://provider-1.example/live/shared_stale.ts";
 
     app_state.active_users.add_connection(&addr).await;
-    let (_, stale_identity, _, _) = app_state
+    let (_, stale_identity, _) = app_state
         .active_users
         .ensure_user_session_placeholder_with_identity(
             CreateUserSessionParams {
@@ -1202,8 +1184,6 @@ async fn shared_cleanup_registration_with_stale_identity_is_rejected() {
                 connection_permission: UserConnectionPermission::Allowed,
                 connection_kind: Some(crate::api::model::ConnectionKind::Normal),
                 socket_bound: false,
-                tp_session_id: None,
-                classic_fallback_token: None,
             },
             None,
             false,

@@ -15,7 +15,7 @@ use crate::{
             blocks_new_playback, connection_priority_for_kind, effective_playback_id_for_user,
             failover_group::record_member_failure, get_hls_playback_ttl_secs, group_playback_settings,
             is_running_playback, resolve_stalker_stream_for_account, select_provider_stream_url, stalker_stream_kind,
-            tp_link_for_session_token, GroupSelectionRequest,
+            GroupSelectionRequest,
         },
         model::{AppState, CustomVideoStreamType, PlaybackLeaseRef, UserSession},
     },
@@ -637,18 +637,6 @@ pub(in crate::api) async fn handle_hls_stream_request(
                     connection_permission,
                     connection_kind: session.connection_kind.or(connection_kind),
                     socket_bound: PlaylistItemType::LiveHls.uses_socket_bound_session(),
-                    tp_session_id: tp_link_for_session_token(
-                        fingerprint,
-                        &session.token,
-                        PlaylistItemType::LiveHls.uses_socket_bound_session(),
-                    )
-                    .0,
-                    classic_fallback_token: tp_link_for_session_token(
-                        fingerprint,
-                        &session.token,
-                        PlaylistItemType::LiveHls.uses_socket_bound_session(),
-                    )
-                    .1,
                 },
                 Some((session.identity(), session.member_binding.as_ref())),
             )
@@ -681,7 +669,9 @@ pub(in crate::api) async fn handle_hls_stream_request(
             Some(post_refresh_identity),
         )
     } else if let Some(group) = entry_group {
+        let identity = app_state.active_users.resolve_identity(&user.username, fingerprint).await;
         let user_session_token = hls_entry_user_session_token(
+            &identity,
             fingerprint,
             &user.username,
             virtual_id,
@@ -791,18 +781,6 @@ pub(in crate::api) async fn handle_hls_stream_request(
                     connection_permission,
                     connection_kind: Some(fallback_connection_kind),
                     socket_bound: PlaylistItemType::LiveHls.uses_socket_bound_session(),
-                    tp_session_id: tp_link_for_session_token(
-                        fingerprint,
-                        &user_session_token,
-                        PlaylistItemType::LiveHls.uses_socket_bound_session(),
-                    )
-                    .0,
-                    classic_fallback_token: tp_link_for_session_token(
-                        fingerprint,
-                        &user_session_token,
-                        PlaylistItemType::LiveHls.uses_socket_bound_session(),
-                    )
-                    .1,
                 },
                 playback_id,
             )
@@ -863,7 +841,9 @@ pub(in crate::api) async fn handle_hls_stream_request(
     } else {
         // Append/shift catchup must keep an m3u-catchup session token even when shared HLS
         // cache is off; otherwise rewritten segments register as LiveHls in the panel.
+        let identity = app_state.active_users.resolve_identity(&user.username, fingerprint).await;
         let user_session_token = hls_entry_user_session_token(
+            &identity,
             fingerprint,
             &user.username,
             virtual_id,
@@ -2362,8 +2342,6 @@ mod playback_provider_tests {
                 connection_permission: shared::model::UserConnectionPermission::Allowed,
                 connection_kind: Some(crate::api::model::ConnectionKind::Normal),
                 socket_bound: false,
-                tp_session_id: None,
-                classic_fallback_token: None,
             })
             .await;
         env.app_state
@@ -2529,8 +2507,6 @@ mod playback_provider_tests {
                 connection_permission: shared::model::UserConnectionPermission::Allowed,
                 connection_kind: Some(crate::api::model::ConnectionKind::Normal),
                 socket_bound: false,
-                tp_session_id: None,
-                classic_fallback_token: None,
             })
             .await;
         env.app_state
@@ -2655,8 +2631,6 @@ mod playback_provider_tests {
                 connection_permission: shared::model::UserConnectionPermission::Allowed,
                 connection_kind: Some(crate::api::model::ConnectionKind::Normal),
                 socket_bound: false,
-                tp_session_id: None,
-                classic_fallback_token: None,
             })
             .await;
         env.app_state
@@ -2770,8 +2744,6 @@ mod playback_provider_tests {
                 connection_permission: shared::model::UserConnectionPermission::Allowed,
                 connection_kind: Some(crate::api::model::ConnectionKind::Normal),
                 socket_bound: false,
-                tp_session_id: None,
-                classic_fallback_token: None,
             })
             .await;
         let non_group_session =
@@ -3438,8 +3410,6 @@ mod legacy_rebase_tests {
                 connection_permission: shared::model::UserConnectionPermission::Allowed,
                 connection_kind: Some(crate::api::model::ConnectionKind::Normal),
                 socket_bound: false,
-                tp_session_id: None,
-                classic_fallback_token: None,
             })
             .await;
         env.app_state

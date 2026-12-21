@@ -20,8 +20,6 @@ async fn touch_http_activity_is_processed_by_socket_activity_worker() {
             connection_permission: UserConnectionPermission::Allowed,
             connection_kind: Some(crate::ConnectionKind::Normal),
             socket_bound: true,
-            tp_session_id: None,
-            classic_fallback_token: None,
         })
         .await;
 

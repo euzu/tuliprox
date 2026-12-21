@@ -914,8 +914,8 @@ fn m3u_timeshift_resolver_distinguishes_time_windows() {
     assert_ne!(first.discriminator, second.discriminator);
     let fp = Fingerprint::new("fp".to_string(), "127.0.0.1".to_string(), "127.0.0.1:0".parse().unwrap());
     assert_ne!(
-        crate::api::api_utils::create_m3u_catchup_session_key(&fp, "alice", 100, &first.discriminator),
-        crate::api::api_utils::create_m3u_catchup_session_key(&fp, "alice", 100, &second.discriminator),
+        crate::api::api_utils::create_m3u_catchup_session_key(&fp.key, "alice", 100, &first.discriminator),
+        crate::api::api_utils::create_m3u_catchup_session_key(&fp.key, "alice", 100, &second.discriminator),
     );
 }
 
@@ -1918,8 +1918,6 @@ async fn occupy_the_only_connection(app_state: &Arc<AppState>, user: &ProxyUserC
             connection_permission: shared::model::UserConnectionPermission::Allowed,
             connection_kind: Some(crate::api::model::ConnectionKind::Normal),
             socket_bound: false,
-            tp_session_id: None,
-            classic_fallback_token: None,
         })
         .await;
     let channel = shared::model::StreamChannel {
@@ -2643,8 +2641,6 @@ mod recording_vod {
                 connection_permission: shared::model::UserConnectionPermission::Allowed,
                 connection_kind: Some(crate::api::model::ConnectionKind::Normal),
                 socket_bound: false,
-                tp_session_id: None,
-                classic_fallback_token: None,
             })
             .await;
         let channel = shared::model::StreamChannel {

@@ -8,10 +8,10 @@ use super::{
 use crate::{
     api::{
         api_utils::{
-            connection_priority_for_kind, create_m3u_catchup_session_key, create_playback_session_fingerprint,
-            failover_group::SelectionMode, get_hls_session_ttl_secs, resolve_playback_request_admission,
-            resolve_stalker_stream_for_account, resolve_token_for_route, select_provider_stream_url,
-            tp_link_for_session_token, EvictionReentryGuard,
+            connection_priority_for_kind, create_m3u_catchup_session_key,
+            create_playback_session_fingerprint_with_identity, failover_group::SelectionMode, get_hls_session_ttl_secs,
+            resolve_playback_request_admission, resolve_stalker_stream_for_account, select_provider_stream_url,
+            EvictionReentryGuard,
         },
         model::{
             hls_custom_video_manifest_response_with_virtual_id, hls_provisioning_discontinuity_sequence,
@@ -110,18 +110,6 @@ pub(in crate::api::endpoints::hls_api) async fn try_reserve_hls_entry_origin_acc
                     connection_permission,
                     connection_kind: Some(connection_kind),
                     socket_bound: PlaylistItemType::LiveHls.uses_socket_bound_session(),
-                    tp_session_id: tp_link_for_session_token(
-                        fingerprint,
-                        user_session_token,
-                        PlaylistItemType::LiveHls.uses_socket_bound_session(),
-                    )
-                    .0,
-                    classic_fallback_token: tp_link_for_session_token(
-                        fingerprint,
-                        user_session_token,
-                        PlaylistItemType::LiveHls.uses_socket_bound_session(),
-                    )
-                    .1,
                 },
                 playback_id,
             )
@@ -176,9 +164,11 @@ pub(in crate::api::endpoints::hls_api) async fn try_reserve_hls_virtual_entry_or
     let is_live = archive_reference.is_none()
         && hls_playback_kind(archive_reference, ready_redirect_path, None) == PlaybackKind::LiveHls;
     let playback_kind = if is_live { PlaybackKind::LiveHls } else { PlaybackKind::Catchup };
+    let identity = app_state.active_users.resolve_identity(&user.username, fingerprint).await;
     let session_token = archive_reference.map_or_else(
         || {
-            create_playback_session_fingerprint(
+            create_playback_session_fingerprint_with_identity(
+                &identity,
                 fingerprint,
                 &user.username,
                 virtual_id,
@@ -187,11 +177,9 @@ pub(in crate::api::endpoints::hls_api) async fn try_reserve_hls_virtual_entry_or
             )
         },
         |timestamp| {
-            create_m3u_catchup_session_key(fingerprint, &user.username, virtual_id, &format!("archive|{timestamp}|0"))
+            create_m3u_catchup_session_key(&identity, &user.username, virtual_id, &format!("archive|{timestamp}|0"))
         },
     );
-    let session_token =
-        resolve_token_for_route(app_state, fingerprint, &user.username, virtual_id, &session_token, false).await;
     let (connection_admission, _, _) = resolve_playback_request_admission(
         &app_state.admission_ctx(),
         user,

@@ -130,7 +130,9 @@ pub(super) async fn playlist_webplayer_stream(
 
     if !outcome.is_success() {
         let session_vid = resolved_target.group().map_or(pli.virtual_id.get(), |g| g.group_vid.get());
+        let identity = app_state.active_users.resolve_identity(&user.username, &fingerprint).await;
         let session_key = crate::api::endpoints::m3u_api::m3u_stream_session_key(
+            &identity,
             &fingerprint,
             &user.username,
             session_vid,

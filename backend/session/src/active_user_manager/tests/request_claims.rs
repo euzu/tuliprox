@@ -117,8 +117,6 @@ async fn create_device_session(manager: &ActiveUserManager, session_token: &str,
             connection_permission: shared::model::UserConnectionPermission::Allowed,
             connection_kind: Some(ConnectionKind::Normal),
             socket_bound: false,
-            tp_session_id: None,
-            classic_fallback_token: None,
         })
         .await;
 }

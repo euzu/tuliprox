@@ -1,7 +1,4 @@
-use super::{
-    get_stream_config_u64, mark_response_as_uncompressed, resolve_token_for_route, tp_link_for_session_token,
-    try_unwrap_body,
-};
+use super::{get_stream_config_u64, mark_response_as_uncompressed, try_unwrap_body};
 use crate::{
     api::{
         endpoints::hls_api::{hls_media_playlist_wrap_enabled, wrap_media_playlist, HlsMediaPlaylistWrap},
@@ -71,10 +68,6 @@ pub(super) async fn detected_catchup_hls_response(
         placeholder_identity,
         bound_member,
     } = params;
-    let resolved_token =
-        resolve_token_for_route(app_state, fingerprint, &user.username, virtual_id.get(), session_token, false).await;
-    let session_token = resolved_token.as_str();
-
     let Some(provider) = stream_details.provider_name.clone() else {
         cleanup_failed_detected_catchup_hls(app_state, &mut stream_details, &user.username, session_token).await;
         return StatusCode::BAD_GATEWAY.into_response();
@@ -119,7 +112,6 @@ pub(super) async fn detected_catchup_hls_response(
     );
 
     let request_url = stream_details.request_url.as_deref().unwrap_or(fallback_stream_url);
-    let (tp_session_id, classic_fallback_token) = tp_link_for_session_token(fingerprint, session_token, false);
     let session_params = crate::api::model::CreateUserSessionParams {
         user,
         session_token,
@@ -131,8 +123,6 @@ pub(super) async fn detected_catchup_hls_response(
         connection_permission,
         connection_kind: Some(connection_kind),
         socket_bound: false,
-        tp_session_id,
-        classic_fallback_token,
     };
     let created_session_token = if let Some(identity) = placeholder_identity {
         let Some((token, _)) = app_state
@@ -279,14 +269,14 @@ pub(crate) fn get_catchup_session_ttl_secs(app_state: &Arc<AppState>) -> u64 {
 }
 
 pub fn create_catchup_session_key(
-    fingerprint: &Fingerprint,
+    identity: &str,
     username: &str,
     virtual_id: u32,
     archive_discriminator: &str,
 ) -> String {
     concat_string!(
         "catchup|",
-        &fingerprint.master_component(false),
+        identity,
         "|",
         username,
         "|",
@@ -297,19 +287,10 @@ pub fn create_catchup_session_key(
 }
 
 pub fn create_m3u_catchup_session_key(
-    fingerprint: &Fingerprint,
+    identity: &str,
     username: &str,
     virtual_id: u32,
     archive_discriminator: &str,
 ) -> String {
-    concat_string!(
-        "m3u-catchup|",
-        &fingerprint.master_component(false),
-        "|",
-        username,
-        "|",
-        &virtual_id.to_string(),
-        "|",
-        archive_discriminator
-    )
+    concat_string!("m3u-catchup|", identity, "|", username, "|", &virtual_id.to_string(), "|", archive_discriminator)
 }

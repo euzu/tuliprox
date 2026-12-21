@@ -187,9 +187,6 @@ pub struct LegacyHlsRebase {
 pub struct UserSession {
     pub token: String,
     pub playback_id: Option<Arc<str>>,
-    pub tp_session_id: Option<Arc<str>>,
-    /// Classic fingerprint token this session answers to when a request arrives without the header id.
-    pub classic_fallback_token: String,
     pub transition_version: u64,
     pub virtual_id: u32,
     pub provider: Arc<str>,
@@ -299,8 +296,6 @@ pub struct CreateUserSessionParams<'a> {
     pub connection_permission: UserConnectionPermission,
     pub connection_kind: Option<ConnectionKind>,
     pub socket_bound: bool,
-    pub tp_session_id: Option<Arc<str>>,
-    pub classic_fallback_token: Option<String>,
 }
 
 pub struct ActiveUserManager {

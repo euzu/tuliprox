@@ -1,7 +1,7 @@
 use super::{
     classify_playback_request, resolve_admission_with_strategies_with_placeholder,
-    resolve_playback_request_admission_with_placeholder, resolve_token_for_route, tp_link_for_session_token,
-    AdmissionRequest, EvictionReentryGuard, PlaybackRequestClass, PlaybackRequestFacts,
+    resolve_playback_request_admission_with_placeholder, AdmissionRequest, EvictionReentryGuard, PlaybackRequestClass,
+    PlaybackRequestFacts,
 };
 use crate::{
     api::model::{AppState, PendingProviderReason},
@@ -30,8 +30,6 @@ pub(super) struct SessionActivationRequest<'a> {
 }
 
 pub(super) struct PlaybackActivationResult {
-    /// The resolved session token: every downstream call uses this token.
-    pub(super) session_token: String,
     pub(super) admission: crate::api::model::ConnectionAdmission,
     pub(super) grace_mode: Option<crate::api::model::GraceMode>,
     pub(super) grace_context: Option<crate::api::model::GraceResolutionContext>,
@@ -74,13 +72,6 @@ pub(super) async fn activate_session_before_stream_open_with_playback_id(
         granted_grace_mode,
         socket_bound,
     } = request;
-    // Resolve first: gates, lookups, placeholders and cleanup guards below
-    // all use the resolved token. Creation re-resolves under the write lock.
-    let resolved_token =
-        resolve_token_for_route(app_state, fingerprint, &user.username, virtual_id.get(), session_token, socket_bound)
-            .await;
-    let session_token = resolved_token.as_str();
-    let mut result_token = resolved_token.clone();
     // Ends a placeholder this activation created when the caller
     // is cancelled before ownership passes on with the result.
     // Each creation point below arms it synchronously with the
@@ -132,7 +123,6 @@ pub(super) async fn activate_session_before_stream_open_with_playback_id(
     // GracePeriod permission is already resolved — skip admission strategies (re-run
     // would evict the same session again). But we must still materialize the grace
     // lifecycle (PendingProvider / GraceActive) so the session state is consistent.
-    let (tp_session_id, classic_fallback_token) = tp_link_for_session_token(fingerprint, session_token, socket_bound);
     let placeholder_params = crate::api::model::CreateUserSessionParams {
         user,
         session_token,
@@ -144,8 +134,6 @@ pub(super) async fn activate_session_before_stream_open_with_playback_id(
         connection_permission,
         connection_kind: Some(connection_kind),
         socket_bound,
-        tp_session_id,
-        classic_fallback_token,
     };
 
     if connection_permission == UserConnectionPermission::GracePeriod {
@@ -153,14 +141,11 @@ pub(super) async fn activate_session_before_stream_open_with_playback_id(
         // adopting advances the transition version under the
         // write lock, so a racing creator's late cleanup (fenced
         // by the insertion version) cannot end this retry.
-        let (version, identity, created, placeholder_token) = app_state
+        let (version, identity, created) = app_state
             .active_users
             .ensure_user_session_placeholder_with_identity(placeholder_params, playback_id, true)
             .await;
-        result_token = placeholder_token;
-        let session_token = result_token.as_str();
         if created {
-            cleanup_guard.retarget(&result_token);
             cleanup_guard.arm(identity, version);
         }
         let placeholder_identity = Some(identity);
@@ -171,7 +156,7 @@ pub(super) async fn activate_session_before_stream_open_with_playback_id(
         // that finds no session reports no grace success.
         let current_session = app_state
             .active_users
-            .get_and_update_user_session(&user.username, &result_token)
+            .get_and_update_user_session(&user.username, session_token)
             .await
             .filter(|session| session.identity() == identity);
         let (resolved_grace, materialized) = match current_session.as_ref().map(|s| &s.lifecycle) {
@@ -243,7 +228,6 @@ pub(super) async fn activate_session_before_stream_open_with_playback_id(
         cleanup_guard.disarm();
         if !materialized {
             return PlaybackActivationResult {
-                session_token: result_token,
                 admission: crate::api::model::ConnectionAdmission::exhausted(
                     tuliprox_session::AdmissionRejectionReason::UserConnectionsExhausted,
                     Some(connection_kind),
@@ -256,7 +240,6 @@ pub(super) async fn activate_session_before_stream_open_with_playback_id(
             };
         }
         return PlaybackActivationResult {
-            session_token: result_token,
             admission: crate::api::model::ConnectionAdmission::from_permission(
                 connection_permission,
                 Some(connection_kind),
@@ -294,14 +277,10 @@ pub(super) async fn activate_session_before_stream_open_with_playback_id(
             )
             .await;
             let (placeholder_transition_version, placeholder_identity, placeholder_created) = match placeholder_info {
-                Some((version, identity, created, token)) => {
-                    result_token = token;
-                    (Some(version), Some(identity), created)
-                }
+                Some((version, identity, created)) => (Some(version), Some(identity), created),
                 None => (None, None, false),
             };
             return PlaybackActivationResult {
-                session_token: result_token,
                 admission,
                 grace_mode: None,
                 grace_context: None,
@@ -320,7 +299,6 @@ pub(super) async fn activate_session_before_stream_open_with_playback_id(
         let existing_identity =
             loaded_session.as_ref().and_then(|s| s.as_ref().map(tuliprox_session::UserSession::identity));
         return PlaybackActivationResult {
-            session_token: result_token,
             admission: crate::api::model::ConnectionAdmission::from_permission(
                 connection_permission,
                 Some(connection_kind),
@@ -353,27 +331,21 @@ pub(super) async fn activate_session_before_stream_open_with_playback_id(
         )
         .await;
         let (version, identity, created) = match placeholder_info {
-            Some((version, identity, created, token)) => {
-                result_token = token;
-                (Some(version), Some(identity), created)
-            }
+            Some((version, identity, created)) => (Some(version), Some(identity), created),
             None => (None, None, false),
         };
         if created {
             if let Some(identity) = identity {
                 if let Some(version) = version {
-                    cleanup_guard.retarget(&result_token);
                     cleanup_guard.arm(identity, version);
                 }
             }
         }
         (result, version, identity, created)
     } else {
-        let (version, identity, created, token) =
+        let (version, identity, created) =
             app_state.active_users.ensure_user_session_placeholder_with_identity(placeholder_params, None, true).await;
-        result_token = token;
         if created {
-            cleanup_guard.retarget(&result_token);
             cleanup_guard.arm(identity, version);
         }
         let (result, _) = resolve_admission_with_strategies_with_placeholder(
@@ -389,7 +361,6 @@ pub(super) async fn activate_session_before_stream_open_with_playback_id(
     let mut grace_mode = result.grace_mode;
     let mut grace_context = result.grace_context;
     let mut placeholder_transition_version = placeholder_transition_version;
-    let session_token = result_token.as_str();
 
     if admission.permission() == UserConnectionPermission::GracePeriod {
         // Each mark advances the transition version this
@@ -439,7 +410,6 @@ pub(super) async fn activate_session_before_stream_open_with_playback_id(
 
     cleanup_guard.disarm();
     PlaybackActivationResult {
-        session_token: result_token,
         admission,
         grace_mode,
         grace_context,

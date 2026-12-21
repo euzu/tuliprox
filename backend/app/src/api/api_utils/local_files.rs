@@ -2,7 +2,7 @@ use super::{
     activate_session_before_stream_open_with_playback_id, effective_playback_id_for_user, get_stream_throttle,
     is_socket_bound_playback_session, is_throttled_stream, mark_response_as_uncompressed, prepare_stream_metering,
     record_connect_failed_attempt, release_reservation_and_exhausted_response, stream_admission_rejected_response,
-    tp_link_for_session_token, try_unwrap_body, ConnectFailedAttempt, PlaybackRequestClass, SessionActivationRequest,
+    try_unwrap_body, ConnectFailedAttempt, PlaybackRequestClass, SessionActivationRequest,
 };
 use crate::{
     api::{
@@ -184,25 +184,20 @@ pub(crate) async fn activate_local_file_stream(
             placeholder_identity: None,
             connection_permission,
             connection_kind,
-            session_token: None,
         }
     };
-    let mut playback_token_owned = admission.session_token;
-    let LocalFileStreamAdmission {
-        grace_mode, mut placeholder_identity, connection_permission, connection_kind, ..
-    } = admission;
+    let LocalFileStreamAdmission { grace_mode, mut placeholder_identity, connection_permission, connection_kind } =
+        admission;
     let (grace_period_options, resolved_connection_kind) = resolve_local_file_stream_options(
         app_state,
         user,
-        playback_token_owned.as_deref().or(playback_session_token),
+        playback_session_token,
         connection_permission,
         connection_kind,
         grace_mode,
     )
     .await;
-    if let Some(session_token) = playback_token_owned.as_deref().or(playback_session_token) {
-        let (tp_session_id, classic_fallback_token) =
-            tp_link_for_session_token(fingerprint, session_token, socket_bound);
+    if let Some(session_token) = playback_session_token {
         let session_params = crate::api::model::CreateUserSessionParams {
             user,
             session_token,
@@ -214,14 +209,11 @@ pub(crate) async fn activate_local_file_stream(
             connection_permission,
             connection_kind: Some(resolved_connection_kind),
             socket_bound,
-            tp_session_id,
-            classic_fallback_token,
         };
-        let (registered_identity, registered_token) =
+        placeholder_identity =
             register_local_file_session(app_state, session_params, placeholder_identity, playback_id)
                 .await
                 .map_err(|error| Box::new(stream_admission_rejected_response(error, &user.username)))?;
-        (placeholder_identity, playback_token_owned) = (registered_identity, Some(registered_token));
     }
     let metering = prepare_stream_metering(app_state, &pli.url, false, true, false);
     let mut stream_details = StreamDetails::from_stream(stream, grace_period_options);
@@ -243,7 +235,7 @@ pub(crate) async fn activate_local_file_stream(
         fingerprint,
         stream_channel: pli.clone(),
         socket_bound,
-        session_token: playback_token_owned.as_deref(),
+        session_token: playback_session_token,
         req_headers,
         meter_uid: metering.meter_uid,
         meter_stream: metering.meter_stream,
@@ -260,7 +252,6 @@ struct LocalFileStreamAdmission {
     placeholder_identity: Option<tuliprox_session::SessionIdentity>,
     connection_permission: UserConnectionPermission,
     connection_kind: crate::api::model::ConnectionKind,
-    session_token: Option<String>,
 }
 
 /// Activates the local-file playback session before its first byte is served.
@@ -274,9 +265,9 @@ async fn activate_local_file_session(
 ) -> Result<LocalFileStreamAdmission, Box<Response<Body>>> {
     let fingerprint = request.fingerprint;
     let user = request.user;
+    let session_token = request.session_token;
     let fallback_kind = request.connection_kind;
     let activation = activate_session_before_stream_open_with_playback_id(app_state, request, playback_id).await;
-    let session_token = &activation.session_token;
     let connection_permission = activation.admission.permission();
     let connection_kind = activation.admission.kind().unwrap_or(fallback_kind);
     if connection_permission == UserConnectionPermission::Exhausted {
@@ -296,7 +287,6 @@ async fn activate_local_file_session(
         placeholder_identity: activation.placeholder_identity,
         connection_permission,
         connection_kind,
-        session_token: Some(activation.session_token),
     })
 }
 
@@ -341,19 +331,19 @@ async fn register_local_file_session(
     session_params: crate::api::model::CreateUserSessionParams<'_>,
     placeholder_identity: Option<tuliprox_session::SessionIdentity>,
     playback_id: Option<&str>,
-) -> Result<(Option<tuliprox_session::SessionIdentity>, String), crate::api::model::StreamAdmissionError> {
+) -> Result<Option<tuliprox_session::SessionIdentity>, crate::api::model::StreamAdmissionError> {
     let Some(identity) = placeholder_identity else {
-        let token = app_state.active_users.create_user_session_with_playback_id(session_params, playback_id).await;
-        return Ok((None, token));
+        let _ = app_state.active_users.create_user_session_with_playback_id(session_params, playback_id).await;
+        return Ok(None);
     };
-    let Some((token, refreshed_identity)) = app_state
+    let Some((_, refreshed_identity)) = app_state
         .active_users
         .create_user_session_checked_with_playback_id(session_params, Some((identity, None)), playback_id)
         .await
     else {
         return Err(crate::api::model::StreamAdmissionError::RegistrationRejected);
     };
-    Ok((Some(refreshed_identity), token))
+    Ok(Some(refreshed_identity))
 }
 
 /// Applies the configured stream throttle to a local byte stream.

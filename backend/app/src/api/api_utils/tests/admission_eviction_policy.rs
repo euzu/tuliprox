@@ -68,8 +68,6 @@ async fn resolve_admission_with_strategies_prevents_recently_evicted_playback_pi
             connection_permission: shared::model::UserConnectionPermission::Allowed,
             connection_kind: Some(crate::api::model::ConnectionKind::Normal),
             socket_bound: false,
-            tp_session_id: None,
-            classic_fallback_token: None,
         })
         .await;
     app_state
@@ -85,8 +83,6 @@ async fn resolve_admission_with_strategies_prevents_recently_evicted_playback_pi
             connection_permission: shared::model::UserConnectionPermission::Allowed,
             connection_kind: Some(crate::api::model::ConnectionKind::Normal),
             socket_bound: false,
-            tp_session_id: None,
-            classic_fallback_token: None,
         })
         .await;
 
@@ -259,8 +255,6 @@ async fn resolve_admission_with_strategies_allows_other_channel_after_recent_evi
             connection_permission: shared::model::UserConnectionPermission::Allowed,
             connection_kind: Some(crate::api::model::ConnectionKind::Normal),
             socket_bound: false,
-            tp_session_id: None,
-            classic_fallback_token: None,
         })
         .await;
     app_state
@@ -276,8 +270,6 @@ async fn resolve_admission_with_strategies_allows_other_channel_after_recent_evi
             connection_permission: shared::model::UserConnectionPermission::Allowed,
             connection_kind: Some(crate::api::model::ConnectionKind::Normal),
             socket_bound: false,
-            tp_session_id: None,
-            classic_fallback_token: None,
         })
         .await;
 
@@ -396,8 +388,6 @@ async fn resolve_admission_with_strategies_does_not_suppress_different_session_o
             connection_permission: shared::model::UserConnectionPermission::Allowed,
             connection_kind: Some(crate::api::model::ConnectionKind::Normal),
             socket_bound: false,
-            tp_session_id: None,
-            classic_fallback_token: None,
         })
         .await;
     app_state
@@ -413,8 +403,6 @@ async fn resolve_admission_with_strategies_does_not_suppress_different_session_o
             connection_permission: shared::model::UserConnectionPermission::Allowed,
             connection_kind: Some(crate::api::model::ConnectionKind::Normal),
             socket_bound: false,
-            tp_session_id: None,
-            classic_fallback_token: None,
         })
         .await;
 
@@ -639,8 +627,6 @@ async fn resolve_admission_with_strategies_evicts_preserved_hls_session_for_same
             connection_permission: UserConnectionPermission::Allowed,
             connection_kind: Some(crate::api::model::ConnectionKind::Normal),
             socket_bound: false,
-            tp_session_id: None,
-            classic_fallback_token: None,
         })
         .await;
     app_state
@@ -786,8 +772,6 @@ async fn xtream_hls_then_ts_uses_distinct_tokens_and_evicts_old_hls_session() {
             connection_permission: UserConnectionPermission::Allowed,
             connection_kind: Some(crate::api::model::ConnectionKind::Normal),
             socket_bound: false,
-            tp_session_id: None,
-            classic_fallback_token: None,
         })
         .await;
     app_state
@@ -874,8 +858,6 @@ async fn xtream_hls_then_ts_uses_distinct_tokens_and_evicts_old_hls_session() {
             connection_permission: ts_admission.permission(),
             connection_kind: ts_admission.kind(),
             socket_bound: true,
-            tp_session_id: None,
-            classic_fallback_token: None,
         })
         .await;
     app_state
@@ -979,8 +961,6 @@ async fn test_eviction_strategy_falls_back_when_candidate_protected_by_reentry()
             connection_permission: shared::model::UserConnectionPermission::Allowed,
             connection_kind: Some(crate::api::model::ConnectionKind::Normal),
             socket_bound: false,
-            tp_session_id: None,
-            classic_fallback_token: None,
         })
         .await;
     app_state
@@ -996,8 +976,6 @@ async fn test_eviction_strategy_falls_back_when_candidate_protected_by_reentry()
             connection_permission: shared::model::UserConnectionPermission::Allowed,
             connection_kind: Some(crate::api::model::ConnectionKind::Normal),
             socket_bound: false,
-            tp_session_id: None,
-            classic_fallback_token: None,
         })
         .await;
     app_state
@@ -1013,8 +991,6 @@ async fn test_eviction_strategy_falls_back_when_candidate_protected_by_reentry()
             connection_permission: shared::model::UserConnectionPermission::Allowed,
             connection_kind: Some(crate::api::model::ConnectionKind::Normal),
             socket_bound: false,
-            tp_session_id: None,
-            classic_fallback_token: None,
         })
         .await;
 
@@ -1195,8 +1171,6 @@ async fn test_mixed_suppressed_and_legitimate_eviction_reports_exhaustion() {
             connection_permission: shared::model::UserConnectionPermission::Allowed,
             connection_kind: Some(crate::api::model::ConnectionKind::Normal),
             socket_bound: false,
-            tp_session_id: None,
-            classic_fallback_token: None,
         })
         .await;
     app_state
@@ -1231,8 +1205,6 @@ async fn test_mixed_suppressed_and_legitimate_eviction_reports_exhaustion() {
             connection_permission: shared::model::UserConnectionPermission::Allowed,
             connection_kind: Some(crate::api::model::ConnectionKind::Normal),
             socket_bound: false,
-            tp_session_id: None,
-            classic_fallback_token: None,
         })
         .await;
     app_state
@@ -1377,8 +1349,6 @@ async fn test_reentry_suppression_does_not_emit_connection_denied() {
                 connection_permission: shared::model::UserConnectionPermission::Allowed,
                 connection_kind: Some(crate::api::model::ConnectionKind::Normal),
                 socket_bound: false,
-                tp_session_id: None,
-                classic_fallback_token: None,
             })
             .await;
         app_state
@@ -1474,8 +1444,6 @@ async fn test_real_exhaustion_emits_connection_denied() {
             connection_permission: shared::model::UserConnectionPermission::Allowed,
             connection_kind: Some(crate::api::model::ConnectionKind::Normal),
             socket_bound: false,
-            tp_session_id: None,
-            classic_fallback_token: None,
         })
         .await;
     // A stream row is what makes the session count towards `max_connections`.
@@ -1566,8 +1534,6 @@ async fn streamless_eviction_on_shared_socket_keeps_winner_session() {
             connection_permission: shared::model::UserConnectionPermission::Allowed,
             connection_kind: Some(crate::api::model::ConnectionKind::Normal),
             socket_bound: false,
-            tp_session_id: None,
-            classic_fallback_token: None,
         })
         .await;
     app_state.active_users.mark_grace_active("tv-switch-user", "tok-tv-1").await;
@@ -1586,8 +1552,6 @@ async fn streamless_eviction_on_shared_socket_keeps_winner_session() {
             connection_permission: shared::model::UserConnectionPermission::Allowed,
             connection_kind: Some(crate::api::model::ConnectionKind::Normal),
             socket_bound: false,
-            tp_session_id: None,
-            classic_fallback_token: None,
         })
         .await;
 
@@ -1639,8 +1603,6 @@ async fn streamless_eviction_on_shared_socket_keeps_other_user_session() {
                 connection_permission: shared::model::UserConnectionPermission::Allowed,
                 connection_kind: Some(crate::api::model::ConnectionKind::Normal),
                 socket_bound: false,
-                tp_session_id: None,
-                classic_fallback_token: None,
             })
             .await;
         if counted {

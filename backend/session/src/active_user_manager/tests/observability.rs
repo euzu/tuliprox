@@ -41,8 +41,6 @@ async fn test_release_stream_preserved_path_emits_connection_update_event() {
             connection_permission: UserConnectionPermission::Allowed,
             connection_kind: Some(ConnectionKind::Normal),
             socket_bound: false,
-            tp_session_id: None,
-            classic_fallback_token: None,
         })
         .await;
     manager

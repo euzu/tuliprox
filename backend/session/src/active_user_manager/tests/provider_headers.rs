@@ -33,8 +33,6 @@ async fn user_agent_stream_index_is_stable_per_session_and_unique_between_sessio
                 connection_permission: UserConnectionPermission::Allowed,
                 connection_kind: Some(ConnectionKind::Normal),
                 socket_bound: false,
-                tp_session_id: None,
-                classic_fallback_token: None,
             })
             .await;
     }
@@ -72,8 +70,6 @@ async fn update_session_provider_headers_updates_existing_session_and_timestamp(
             connection_permission: UserConnectionPermission::Allowed,
             connection_kind: Some(ConnectionKind::Normal),
             socket_bound: false,
-            tp_session_id: None,
-            classic_fallback_token: None,
         })
         .await;
 
@@ -119,8 +115,6 @@ async fn update_session_provider_headers_returns_false_for_missing_user_or_token
             connection_permission: UserConnectionPermission::Allowed,
             connection_kind: Some(ConnectionKind::Normal),
             socket_bound: false,
-            tp_session_id: None,
-            classic_fallback_token: None,
         })
         .await;
 
@@ -151,8 +145,6 @@ async fn create_user_session_clears_provider_headers_when_provider_or_stream_url
             connection_permission: UserConnectionPermission::Allowed,
             connection_kind: Some(ConnectionKind::Normal),
             socket_bound: false,
-            tp_session_id: None,
-            classic_fallback_token: None,
         })
         .await;
     assert!(manager.update_session_provider_headers(&user.username, "tok-reset", &headers).await);
@@ -169,8 +161,6 @@ async fn create_user_session_clears_provider_headers_when_provider_or_stream_url
             connection_permission: UserConnectionPermission::Allowed,
             connection_kind: Some(ConnectionKind::Normal),
             socket_bound: false,
-            tp_session_id: None,
-            classic_fallback_token: None,
         })
         .await;
 
@@ -267,8 +257,6 @@ async fn account_switch_ends_resource_identity_and_rejects_stale_cookie_updates(
             connection_permission: UserConnectionPermission::Allowed,
             connection_kind: Some(ConnectionKind::Normal),
             socket_bound: false,
-            tp_session_id: None,
-            classic_fallback_token: None,
         })
         .await;
     assert!(manager.terminate_session(&other.username, "tok-other").await);

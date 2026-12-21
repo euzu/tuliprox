@@ -79,8 +79,6 @@ impl Default for UserSession {
         Self {
             token: String::new(),
             playback_id: None,
-            tp_session_id: None,
-            classic_fallback_token: String::new(),
             transition_version: 1,
             virtual_id: 0,
             provider: Arc::from(""),
@@ -220,8 +218,6 @@ pub(super) struct UserSessionParams<'a> {
     pub(super) connection_permission: UserConnectionPermission,
     pub(super) connection_kind: Option<ConnectionKind>,
     pub(super) socket_bound: bool,
-    pub(super) tp_session_id: Option<Arc<str>>,
-    pub(super) classic_fallback_token: Option<String>,
 }
 
 /// How a terminate may remove a pending member binding when
@@ -271,9 +267,6 @@ impl PlaceholderCleanupGuard {
             handle: tokio::runtime::Handle::try_current().ok(),
         }
     }
-
-    /// Points the guard at the resolved session token before arming.
-    pub fn retarget(&mut self, session_token: &str) { self.session_token = session_token.to_string(); }
 
     pub fn arm(&mut self, identity: SessionIdentity, transition_version: u64) {
         self.armed = Some((identity, transition_version, PendingBindingFence::Preserve));
@@ -436,7 +429,7 @@ impl ActiveUserManager {
         connection_data.streams.iter().any(|stream| stream.session_token.as_deref() == Some(session_token))
     }
 
-    pub async fn ensure_user_session_placeholder(&self, request: CreateUserSessionParams<'_>) -> (u64, String) {
+    pub async fn ensure_user_session_placeholder(&self, request: CreateUserSessionParams<'_>) -> u64 {
         self.ensure_user_session_placeholder_with_playback_id(request, None).await
     }
 
@@ -444,25 +437,21 @@ impl ActiveUserManager {
         &self,
         request: CreateUserSessionParams<'_>,
         playback_id: Option<&str>,
-    ) -> (u64, String) {
-        let (version, _, _, token) =
-            self.ensure_user_session_placeholder_impl(None, &request, playback_id, false).await;
-        (version, token)
+    ) -> u64 {
+        self.ensure_user_session_placeholder_impl(None, &request, playback_id, false).await.0
     }
 
-    /// Returns the transition version, the session identity, whether
-    /// this call inserted the session, and the effective session token.
-    /// The insertion bit is decided under the write lock, so only the
-    /// inserting call may arm cleanup for the placeholder; an adopter
-    /// that found the session already standing must not end another
-    /// call's work. The effective token is the resolved session token:
-    /// callers thread it through every later call.
+    /// Returns the transition version, the session identity, and
+    /// whether this call inserted the session. The insertion bit is
+    /// decided under the write lock, so only the inserting call may
+    /// arm cleanup for the placeholder; an adopter that found the
+    /// session already standing must not end another call's work.
     pub async fn ensure_user_session_placeholder_with_identity(
         self: &Arc<Self>,
         request: CreateUserSessionParams<'_>,
         playback_id: Option<&str>,
         clear_ended: bool,
-    ) -> (u64, SessionIdentity, bool, String) {
+    ) -> (u64, SessionIdentity, bool) {
         self.ensure_user_session_placeholder_impl(Some(Arc::clone(self)), &request, playback_id, clear_ended).await
     }
 
@@ -472,11 +461,11 @@ impl ActiveUserManager {
         request: &CreateUserSessionParams<'_>,
         playback_id: Option<&str>,
         clear_ended: bool,
-    ) -> (u64, SessionIdentity, bool, String) {
+    ) -> (u64, SessionIdentity, bool) {
         self.gc();
 
         let mut user_connections = self.write_connections().await;
-        let (version, identity, divergence_snapshot, created, pending_generation, effective_token) =
+        let (version, identity, divergence_snapshot, created, pending_generation) =
             self.ensure_user_session_placeholder_in_data(&mut user_connections, request, playback_id, clear_ended);
         drop(user_connections);
         // Guard the committed placeholder across the log await: a
@@ -484,7 +473,7 @@ impl ActiveUserManager {
         // caller never received. The plain &self entries above pass
         // no owner and cannot spawn that cleanup.
         let mut cleanup_guard =
-            owner.map(|users| PlaceholderCleanupGuard::new(users, &request.user.username, &effective_token));
+            owner.map(|users| PlaceholderCleanupGuard::new(users, &request.user.username, request.session_token));
         if created {
             if let Some(guard) = cleanup_guard.as_mut() {
                 guard.arm_with_pending_generation(identity, version, pending_generation);
@@ -494,7 +483,7 @@ impl ActiveUserManager {
         if let Some(guard) = cleanup_guard.as_mut() {
             guard.disarm();
         }
-        (version, identity, created, effective_token)
+        (version, identity, created)
     }
 
     pub(super) fn ensure_user_session_placeholder_in_data(
@@ -503,9 +492,7 @@ impl ActiveUserManager {
         request: &CreateUserSessionParams<'_>,
         playback_id: Option<&str>,
         clear_ended: bool,
-    ) -> (u64, SessionIdentity, Option<DivergenceSnapshot>, bool, Option<u64>, String) {
-        let tp_session_id = request.tp_session_id.clone();
-        let classic_fallback_token = request.classic_fallback_token.clone();
+    ) -> (u64, SessionIdentity, Option<DivergenceSnapshot>, bool, Option<u64>) {
         let CreateUserSessionParams {
             user,
             session_token,
@@ -517,28 +504,17 @@ impl ActiveUserManager {
             connection_permission,
             connection_kind,
             socket_bound,
-            tp_session_id: _,
-            classic_fallback_token: _,
         } = *request;
         if clear_ended {
             user_connections.ended_sessions.remove(session_token);
         }
         let username = &user.username;
-        // Re-resolve under the write lock held by the caller of this data helper.
-        let classic_token = classic_fallback_token.as_deref().unwrap_or(session_token);
-        let effective_token = user_connections.resolve_effective_token(
-            username,
-            virtual_id,
-            session_token,
-            classic_token,
-            tp_session_id.as_deref(),
-        );
         let connection_data = user_connections
             .by_key
             .entry(username.clone())
             .or_insert_with(|| UserConnectionData::new(0, user.max_connections, user.soft_connections));
 
-        if let Some(session) = connection_data.sessions.iter_mut().find(|session| session.token == effective_token) {
+        if let Some(session) = connection_data.sessions.iter_mut().find(|session| session.token == session_token) {
             session.ts = current_time_secs();
             session.socket_bound = socket_bound;
             if !client_ip.is_empty() {
@@ -551,24 +527,20 @@ impl ActiveUserManager {
             if let Some(playback_id) = playback_id {
                 session.playback_id = Some(Arc::from(playback_id));
             }
-            // Binding an adopted classic session happens in this same write.
-            session.bind_tp_session_id(tp_session_id.as_ref());
             if session.permission == UserConnectionPermission::Exhausted {
                 Self::update_session_admission(session, connection_permission, None);
             }
             let version = Self::bump_session_transition_version(session);
             let identity = session.identity();
             let divergence_snapshot = Self::collect_divergence_snapshot(connection_data, username);
-            let pending_generation = user_connections
-                .pending_member_bindings
-                .get(effective_token.as_str())
-                .map(|(_, _, generation)| *generation);
-            return (version, identity, divergence_snapshot, false, pending_generation, effective_token);
+            let pending_generation =
+                user_connections.pending_member_bindings.get(session_token).map(|(_, _, generation)| *generation);
+            return (version, identity, divergence_snapshot, false, pending_generation);
         }
 
         let session = Self::new_user_session(&UserSessionParams {
             change_wakes: &self.deferred_wakes,
-            session_token: &effective_token,
+            session_token,
             playback_id,
             virtual_id,
             provider,
@@ -578,18 +550,14 @@ impl ActiveUserManager {
             connection_permission,
             connection_kind,
             socket_bound,
-            tp_session_id: tp_session_id.clone(),
-            classic_fallback_token: classic_fallback_token.clone(),
         });
         let version = session.transition_version;
         let identity = session.identity();
         connection_data.add_session(session);
         let divergence_snapshot = Self::collect_divergence_snapshot(connection_data, username);
-        let pending_generation = user_connections
-            .pending_member_bindings
-            .get(effective_token.as_str())
-            .map(|(_, _, generation)| *generation);
-        (version, identity, divergence_snapshot, true, pending_generation, effective_token)
+        let pending_generation =
+            user_connections.pending_member_bindings.get(session_token).map(|(_, _, generation)| *generation);
+        (version, identity, divergence_snapshot, true, pending_generation)
     }
 
     pub async fn clear_ended_session_for_activation(&self, token: &str) {

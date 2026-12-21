@@ -173,8 +173,6 @@ async fn seed_playback_session(
                 connection_permission: UserConnectionPermission::Allowed,
                 connection_kind: Some(crate::ConnectionKind::Normal),
                 socket_bound,
-                tp_session_id: None,
-                classic_fallback_token: None,
             },
             playback_id,
         )
@@ -732,7 +730,7 @@ async fn replaced_placeholder_cannot_register_stream_afterwards() {
     user.username = "stale-placeholder-user".to_string();
     user.max_connections = 1;
 
-    let (_, identity1, _, _) = manager
+    let (_, identity1, _) = manager
         .user_manager
         .ensure_user_session_placeholder_with_identity(
             CreateUserSessionParams {
@@ -746,8 +744,6 @@ async fn replaced_placeholder_cannot_register_stream_afterwards() {
                 connection_permission: UserConnectionPermission::Allowed,
                 connection_kind: Some(crate::ConnectionKind::Normal),
                 socket_bound: false,
-                tp_session_id: None,
-                classic_fallback_token: None,
             },
             Some("same-playback-id"),
             true,
@@ -775,8 +771,6 @@ async fn replaced_placeholder_cannot_register_stream_afterwards() {
                 connection_permission: UserConnectionPermission::Allowed,
                 connection_kind: Some(crate::ConnectionKind::Normal),
                 socket_bound: false,
-                tp_session_id: None,
-                classic_fallback_token: None,
             }),
         )
         .await;
