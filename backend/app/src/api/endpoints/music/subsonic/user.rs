@@ -17,9 +17,10 @@ use super::{
     SubsonicRequest,
 };
 use crate::api::model::{
-    ensure_bookmark_room, ensure_comment_len, ensure_name_len, ensure_playlist_entries, ensure_playlist_room,
-    ensure_queue_entries, ensure_scrobble_batch, AppState, BookmarkData, MusicView, NowPlayingEntry, PlaylistData,
-    QueueData, ScrobbleEvent, UserStateData, UserStateError,
+    ensure_bookmark_room, ensure_comment_len, ensure_name_len, ensure_play_room, ensure_playlist_entries,
+    ensure_playlist_room, ensure_queue_entries, ensure_rating_room, ensure_scrobble_batch, ensure_starred_room,
+    AppState, BookmarkData, MusicView, NowPlayingEntry, PlaylistData, QueueData, ScrobbleEvent, UserStateData,
+    UserStateError,
 };
 use serde::Serialize;
 use serde_json::Value;
@@ -226,19 +227,19 @@ async fn other_public_playlists(state: &AppState, view: &MusicView, name: &str) 
             result.extend(wires);
         }
     }
-    for (owner, data) in store.disk_snapshots_cached().await {
-        if handled.contains(&owner) {
+    for listing in store.disk_snapshots_cached().await {
+        if handled.contains(&listing.username) {
             continue;
         }
-        let Some(key) = store.key_for_username(&owner) else { continue };
-        handled.insert(owner.clone());
+        let Some(key) = store.key_for_username(&listing.username) else { continue };
+        handled.insert(listing.username.clone());
         if store.is_loaded(&key) {
             if let Ok(wires) = store
                 .read(&key, |data| {
                     data.playlists
                         .iter()
                         .filter(|playlist| playlist.public)
-                        .map(|playlist| playlist_wire(view, playlist, &owner))
+                        .map(|playlist| playlist_wire(view, playlist, &listing.username))
                         .collect::<Vec<_>>()
                 })
                 .await
@@ -247,9 +248,13 @@ async fn other_public_playlists(state: &AppState, view: &MusicView, name: &str) 
             }
             continue;
         }
-        for playlist in &data.playlists {
-            if playlist.public {
-                result.push(playlist_wire(view, playlist, &owner));
+        // An unloaded owner contributes its public headers; each
+        // wire reads that one playlist's entries from disk.
+        for header in &listing.playlists {
+            if header.public {
+                if let Some((_, playlist)) = store.disk_playlist(&header.id).await {
+                    result.push(playlist_wire(view, &playlist, &listing.username));
+                }
             }
         }
     }
@@ -745,6 +750,16 @@ async fn set_star(req: &SubsonicRequest, star: bool) -> SubsonicResult<Value> {
         .subsonic_users
         .update_if_epoch(&key, epoch, |data| {
             if star {
+                // The room check runs before any insert, so a call
+                // past the limit leaves the stars unchanged.
+                let mut count = data.starred.len();
+                let mut fresh: HashSet<&str> = HashSet::new();
+                for id in &known {
+                    if !data.starred.contains_key(id.as_str()) && fresh.insert(id.as_str()) {
+                        ensure_starred_room(count)?;
+                        count += 1;
+                    }
+                }
                 for id in &known {
                     data.set_starred(id.clone(), now);
                 }
@@ -929,6 +944,9 @@ pub async fn set_rating(req: SubsonicRequest) -> SubsonicResult<Value> {
             if rating == 0 {
                 data.remove_rating(&id);
             } else {
+                if !data.ratings.contains_key(&id) {
+                    ensure_rating_room(data.ratings.len())?;
+                }
                 data.set_rating(id.clone(), rating);
             }
             Ok(())
@@ -941,6 +959,33 @@ pub async fn set_rating(req: SubsonicRequest) -> SubsonicResult<Value> {
 fn parse_scrobble_time(raw: &str) -> SubsonicResult<i64> {
     raw.parse::<i64>()
         .map_err(|_| SubsonicError::generic(format!("invalid parameter 'time': expected integer, got '{raw}'")))
+}
+
+/// Fails when counting the known plays would pass the play stats
+/// limit with a track never counted before. Runs before any count,
+/// so a rejected batch leaves the stats unchanged.
+fn ensure_play_room_for_batch(data: &UserStateData, known: &[(String, i64)]) -> Result<(), UserStateError> {
+    let mut count = data.plays.len();
+    let mut fresh: HashSet<&str> = HashSet::new();
+    for (id, _) in known {
+        if !data.plays.contains_key(id.as_str()) && fresh.insert(id.as_str()) {
+            ensure_play_room(count)?;
+            count += 1;
+        }
+    }
+    Ok(())
+}
+
+/// The visible submitted plays with their times, in submission
+/// order. A missing per-id time takes `now`.
+fn visible_plays(view: &MusicView, ids: &[String], times: &[i64], now: i64) -> Vec<(String, i64)> {
+    let mut known = Vec::new();
+    for (index, id) in ids.iter().enumerate() {
+        if view.track_visible(id.as_str()) {
+            known.push((id.clone(), if times.is_empty() { now } else { times[index] }));
+        }
+    }
+    known
 }
 
 pub async fn scrobble(req: SubsonicRequest) -> SubsonicResult<Value> {
@@ -980,12 +1025,7 @@ pub async fn scrobble(req: SubsonicRequest) -> SubsonicResult<Value> {
     let now = now_ms();
     let played_at = |index: usize| if times.is_empty() { now } else { times[index] };
     if submission {
-        let mut known: Vec<(String, i64)> = Vec::new();
-        for (index, id) in ids.iter().enumerate() {
-            if req.view.track_visible(id.as_str()) {
-                known.push((id.clone(), played_at(index)));
-            }
-        }
+        let known = visible_plays(&req.view, &ids, &times, now);
         // The Web adapter passes its playback id along so the
         // recorded play carries it and a retry can dedup on the
         // history. The trusted adapter flag decides the stored
@@ -997,6 +1037,7 @@ pub async fn scrobble(req: SubsonicRequest) -> SubsonicResult<Value> {
         req.state
             .subsonic_users
             .update_if_epoch(&key, auth_epoch, |data| {
+                ensure_play_room_for_batch(data, &known)?;
                 for (id, at) in &known {
                     data.record_play(id, *at);
                 }

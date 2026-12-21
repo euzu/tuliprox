@@ -3345,7 +3345,9 @@ async fn get_playlists_disk_pass_skips_owner_loaded_mid_call() {
     let primed = state.subsonic_users.disk_snapshots_cached().await;
     for (owner, key) in [("bob", "music:bob-id"), ("carol", "music:carol-id")] {
         assert!(
-            primed.iter().any(|(name, data)| name == owner && data.playlists.iter().any(|playlist| playlist.public)),
+            primed
+                .iter()
+                .any(|listing| listing.username == owner && listing.playlists.iter().any(|header| header.public)),
             "primed listing holds {owner} public copy: {primed:?}"
         );
         assert!(!state.subsonic_users.is_loaded(key), "{owner} is not loaded in the fixture store");
@@ -3432,8 +3434,8 @@ async fn get_playlists_disk_pass_skips_owner_loaded_mid_call() {
     state.subsonic_users.inject_disk_listing_for_test(primed);
     let at_boundary = state.subsonic_users.disk_snapshots_cached().await;
     assert!(
-        at_boundary.iter().any(|(name, data)| name == "bob"
-            && data.playlists.iter().any(|playlist| playlist.id == "pl-bob" && playlist.public)),
+        at_boundary.iter().any(|listing| listing.username == "bob"
+            && listing.playlists.iter().any(|header| header.id == "pl-bob" && header.public)),
         "the listing at the handler boundary still holds bob public copy: {at_boundary:?}"
     );
     hold.release();
@@ -3455,6 +3457,48 @@ async fn get_playlists_disk_pass_skips_owner_loaded_mid_call() {
     assert!(ids.contains(&"pl-carol"), "the injected listing reaches the handler through carol: {body}");
     assert!(!ids.contains(&"pl-bob"), "the use-time filter drops the loaded owner stale copy: {body}");
     assert_eq!(ids, vec!["pl-carol"], "only the unloaded owner public playlist lists: {body}");
+}
+
+#[tokio::test]
+async fn starred_rating_and_play_caps_reject_one_past_the_limit() {
+    let (state, fixture) = state_with_fixture();
+    let alpha = fixture.track_id("Alpha Song");
+    let auth = auth_query("alice", "musicpass");
+    let key = "music:alice-id";
+    state
+        .subsonic_users
+        .update(key, |data| {
+            for index in 0..50_000 {
+                data.starred.insert(format!("seed-star-{index}"), 1);
+                data.ratings.insert(format!("seed-rating-{index}"), 3);
+                data.plays.insert(format!("seed-play-{index}"), crate::api::model::PlayStat::default());
+            }
+            Ok(())
+        })
+        .await
+        .expect("seed caps");
+
+    let (_, body) = call(&state, Method::GET, &format!("/rest/star?f=json&id={alpha}&{auth}"), None).await;
+    assert_eq!(status_field(&body), "failed", "star past the cap fails: {body}");
+    assert!(body.contains("starred limit of 50000 reached"), "the limit message reaches the client: {body}");
+
+    let (_, body) =
+        call(&state, Method::GET, &format!("/rest/setRating?f=json&id={alpha}&rating=5&{auth}"), None).await;
+    assert_eq!(status_field(&body), "failed", "rating past the cap fails: {body}");
+    assert!(body.contains("rating limit of 50000 reached"), "the limit message reaches the client: {body}");
+
+    let (_, body) =
+        call(&state, Method::GET, &format!("/rest/scrobble?f=json&id={alpha}&submission=true&{auth}"), None).await;
+    assert_eq!(status_field(&body), "failed", "a play past the cap fails: {body}");
+    assert!(body.contains("play stats limit of 50000 reached"), "the limit message reaches the client: {body}");
+
+    let data = state.subsonic_users.snapshot(key).await.expect("snapshot");
+    assert_eq!(data.starred.len(), 50_000);
+    assert!(!data.starred.contains_key(&alpha), "no star lands past the cap");
+    assert_eq!(data.ratings.len(), 50_000);
+    assert!(!data.ratings.contains_key(&alpha), "no rating lands past the cap");
+    assert_eq!(data.plays.len(), 50_000);
+    assert!(!data.plays.contains_key(&alpha), "no play counts past the cap");
 }
 
 #[tokio::test]

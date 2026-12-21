@@ -9,9 +9,12 @@
 //! An account without a music id has no key and no music state access.
 //! The watch progress store follows
 //! the same one-file-per-user pattern, but it reloads the file on
-//! every operation; this store keeps the state in memory instead,
-//! because browsing reads annotations on every request and scrobble
-//! bursts must not rewrite a file each time.
+//! every operation; this store keeps the state in memory while it
+//! is touched, because browsing reads annotations on every request
+//! and scrobble bursts must not rewrite a file each time. A sweep
+//! task unloads a state after five idle minutes: it flushes dirty
+//! records first, then drops the resident copy, and the next
+//! access loads it again from disk.
 //!
 //! Invariant: every read-modify-write runs as one synchronous closure
 //! under the per-user lock, so no std lock is held across an await.
@@ -37,10 +40,17 @@ use tuliprox_repository::{BPlusTree, BPlusTreeQuery, BPlusTreeUpdate, FlushPolic
 pub const LASTFM_PENDING_TTL_MS: i64 = 10 * 60 * 1000;
 use tokio_util::sync::CancellationToken;
 
-pub const MAX_PLAYLISTS: usize = 1000;
-pub const MAX_PLAYLIST_ENTRIES: usize = 10000;
+pub const MAX_PLAYLISTS: usize = 200;
+pub const MAX_PLAYLIST_ENTRIES: usize = 5000;
 pub const MAX_PLAY_QUEUE_ENTRIES: usize = 5000;
 pub const MAX_BOOKMARKS: usize = 1000;
+/// Starred items kept per user. One record per item on disk; the
+/// resident copy leaves with the idle unload.
+pub const MAX_STARRED: usize = 50000;
+/// Ratings kept per user, same residency as the stars.
+pub const MAX_RATINGS: usize = 50000;
+/// Play stats kept per user, same residency as the stars.
+pub const MAX_PLAY_STATS: usize = 50000;
 pub const MAX_NOW_PLAYING_PER_USER: usize = 100;
 pub const MAX_NOW_PLAYING_TOTAL: usize = 1000;
 pub const MAX_NAME_CHARS: usize = 256;
@@ -65,6 +75,13 @@ pub const MAX_PLAYBACK_ID_CHARS: usize = 128;
 /// queue renumbers in one batch when no gap is left.
 pub const QUEUE_ORDER_STEP: u64 = 1 << 20;
 const FLUSH_DELAY: std::time::Duration = std::time::Duration::from_secs(2);
+/// How often the idle sweep looks for unloadable states.
+const IDLE_SWEEP_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
+/// How long a loaded state may idle before the sweep unloads it.
+/// While loaded, its maps, tracking sets and playlist baselines
+/// stay resident, bounded by the per-user caps; the unload drops
+/// every one of them.
+const IDLE_UNLOAD_AFTER: std::time::Duration = std::time::Duration::from_secs(300);
 /// How long one disk listing stays reusable. Writes in this process
 /// land in loaded memory first, so a short listing cache only delays
 /// files that appear on disk from outside.
@@ -627,6 +644,13 @@ pub struct UserStateData {
     /// never answers a Web submission.
     #[serde(skip)]
     pub recent_playback_from_web: Vec<bool>,
+    /// Entry list of each playlist as of its last tracked edit,
+    /// so an edit tracks only the entry records it touched.
+    /// Resident only while the state is loaded; the idle unload
+    /// drops it with the rest of the state. Its size mirrors the
+    /// playlist entries, bounded by the playlist caps.
+    #[serde(skip)]
+    pub(crate) playlist_entry_baseline: HashMap<String, Vec<String>>,
     /// Records this state changed since the last flush took them.
     /// Memory only; equality ignores both tracking sets.
     #[serde(skip)]
@@ -723,10 +747,30 @@ impl UserStateData {
         self.mark_dirty((KIND_PLAY, id.to_string()));
     }
 
+    /// Tracks the entry records one playlist edit touched: the
+    /// positions whose track changed against the tracked
+    /// baseline, plus the vanished tail positions. The baseline
+    /// then advances to the current entries, so the next edit
+    /// diffs against them.
+    fn track_playlist_entries(&mut self, id: &str, current: &[String]) {
+        let baseline = self.playlist_entry_baseline.remove(id).unwrap_or_default();
+        let span = baseline.len().max(current.len());
+        for position in 0..span {
+            match (baseline.get(position), current.get(position)) {
+                (Some(old), Some(new)) if old == new => {}
+                (_, Some(_)) => self.mark_dirty(playlist_entry_key(id, position)),
+                (Some(_), None) => self.mark_removed(playlist_entry_key(id, position)),
+                (None, None) => {}
+            }
+        }
+        self.playlist_entry_baseline.insert(id.to_string(), current.to_vec());
+    }
+
     /// Inserts one playlist or replaces the one with its id, and
-    /// tracks its record.
+    /// tracks its header plus the entry records that changed.
     pub fn upsert_playlist(&mut self, playlist: PlaylistData) {
         let key = (KIND_PLAYLIST, playlist.id.clone());
+        self.track_playlist_entries(&playlist.id, &playlist.entries);
         match self.playlists.iter_mut().find(|existing| existing.id == playlist.id) {
             Some(existing) => *existing = playlist,
             None => self.playlists.push(playlist),
@@ -734,21 +778,35 @@ impl UserStateData {
         self.mark_dirty(key);
     }
 
-    /// Removes one playlist and tracks the removal. Answers
-    /// whether the playlist was present.
+    /// Removes one playlist and tracks the removal of its header
+    /// and entry records. Answers whether the playlist was present.
     pub fn remove_playlist(&mut self, id: &str) -> bool {
+        let tracked = self.playlist_entry_baseline.remove(id);
         let before = self.playlists.len();
-        self.playlists.retain(|playlist| playlist.id != id);
+        let mut stored_len = 0_usize;
+        self.playlists.retain(|playlist| {
+            if playlist.id == id {
+                stored_len = playlist.entries.len();
+            }
+            playlist.id != id
+        });
         let removed = self.playlists.len() != before;
         if removed {
             self.mark_removed((KIND_PLAYLIST, id.to_string()));
+            let span = tracked.as_ref().map_or(stored_len, Vec::len).max(stored_len);
+            for position in 0..span {
+                self.mark_removed(playlist_entry_key(id, position));
+            }
         }
         removed
     }
 
-    /// Tracks the playlist one `iter_mut` edit just changed.
+    /// Tracks the playlist one `iter_mut` edit just changed: its
+    /// header plus the entry records the edit touched.
     pub fn touch_playlist(&mut self, id: &str) {
-        if self.playlists.iter().any(|playlist| playlist.id == id) {
+        let current = self.playlists.iter().find(|playlist| playlist.id == id).map(|playlist| playlist.entries.clone());
+        if let Some(current) = current {
+            self.track_playlist_entries(id, &current);
             self.mark_dirty((KIND_PLAYLIST, id.to_string()));
         }
     }
@@ -1085,6 +1143,7 @@ impl fmt::Debug for UserStateData {
             .field("recent_play_seqs", &self.recent_play_seqs)
             .field("recent_playback_ids", &self.recent_playback_ids)
             .field("recent_playback_from_web", &self.recent_playback_from_web)
+            .field("playlist_entry_baseline", &self.playlist_entry_baseline)
             .field("dirty_records", &self.dirty_records)
             .field("removed_records", &self.removed_records)
             .finish()
@@ -1107,6 +1166,7 @@ const KIND_BOOKMARK: u8 = 6;
 const KIND_LISTENBRAINZ: u8 = 7;
 const KIND_LASTFM: u8 = 8;
 const KIND_RECENT_PLAY: u8 = 9;
+const KIND_PLAYLIST_ENTRY: u8 = 10;
 
 type StateKey = (u8, String);
 
@@ -1168,10 +1228,15 @@ struct StoredQueueEntry {
     track_id: String,
 }
 
-/// One playlist as stored. `order` keeps the playlist list order
-/// across a reload; the record key alone would sort by playlist id.
+/// One playlist header as stored, without its entries. `order`
+/// keeps the playlist list order across a reload; the record key
+/// alone would sort by playlist id. The entries live in their own
+/// records keyed by playlist id and position, so a header read
+/// never touches them. `entry_count` counts those records and
+/// rides every header write, so listings answer counts from the
+/// header alone.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-struct StoredPlaylist {
+struct StoredPlaylistHeader {
     order: u64,
     id: String,
     name: String,
@@ -1179,11 +1244,20 @@ struct StoredPlaylist {
     public: bool,
     created_ms: i64,
     changed_ms: i64,
-    entries: Vec<String>,
     source_url: Option<String>,
     /// Edit revision, appended last so older records decode at zero.
     #[serde(default)]
     revision: u64,
+    /// Entry record count, appended last with the header split.
+    #[serde(default)]
+    entry_count: usize,
+}
+
+/// The record key of one playlist entry: playlist id, a NUL
+/// separator, and the zero-padded position, so the sorted record
+/// order is the playlist order inside one playlist.
+fn playlist_entry_key(playlist_id: &str, position: usize) -> StateKey {
+    (KIND_PLAYLIST_ENTRY, format!("{playlist_id}\u{0}{position:020}"))
 }
 
 /// One bookmark as stored, without serialization skips.
@@ -1238,7 +1312,8 @@ enum StateRecord {
     Star(i64),
     Rating(i64),
     Play(PlayStat),
-    Playlist(StoredPlaylist),
+    Playlist(StoredPlaylistHeader),
+    PlaylistEntry(String),
     QueueEntry(StoredQueueEntry),
     Bookmark(StoredBookmark),
     ListenBrainz(String),
@@ -1254,6 +1329,7 @@ impl fmt::Debug for StateRecord {
             Self::Rating(value) => f.debug_tuple("Rating").field(value).finish(),
             Self::Play(value) => f.debug_tuple("Play").field(value).finish(),
             Self::Playlist(value) => f.debug_tuple("Playlist").field(value).finish(),
+            Self::PlaylistEntry(value) => f.debug_tuple("PlaylistEntry").field(value).finish(),
             Self::QueueEntry(value) => f.debug_tuple("QueueEntry").field(value).finish(),
             Self::Bookmark(value) => f.debug_tuple("Bookmark").field(value).finish(),
             Self::ListenBrainz(_) => f.write_str("ListenBrainz(<redacted>)"),
@@ -1441,6 +1517,30 @@ pub fn ensure_scrobble_batch(count: usize) -> Result<(), UserStateError> {
 pub fn ensure_queue_entries(count: usize) -> Result<(), UserStateError> {
     if count > MAX_PLAY_QUEUE_ENTRIES {
         return Err(UserStateError::limit(format!("play queue limit of {MAX_PLAY_QUEUE_ENTRIES} entries exceeded")));
+    }
+    Ok(())
+}
+
+/// Fails when `count` reaches the starred limit.
+pub fn ensure_starred_room(count: usize) -> Result<(), UserStateError> {
+    if count >= MAX_STARRED {
+        return Err(UserStateError::limit(format!("starred limit of {MAX_STARRED} reached")));
+    }
+    Ok(())
+}
+
+/// Fails when `count` reaches the ratings limit.
+pub fn ensure_rating_room(count: usize) -> Result<(), UserStateError> {
+    if count >= MAX_RATINGS {
+        return Err(UserStateError::limit(format!("rating limit of {MAX_RATINGS} reached")));
+    }
+    Ok(())
+}
+
+/// Fails when `count` reaches the play stats limit.
+pub fn ensure_play_room(count: usize) -> Result<(), UserStateError> {
+    if count >= MAX_PLAY_STATS {
+        return Err(UserStateError::limit(format!("play stats limit of {MAX_PLAY_STATS} reached")));
     }
     Ok(())
 }
@@ -1640,6 +1740,10 @@ struct UserEntry {
     /// Set when the key left the configured accounts. A delayed
     /// flush of such an entry must never recreate its file.
     retired: AtomicBool,
+    /// Last read or update access, on the Tokio clock so tests
+    /// can pause it. The idle sweep unloads the resident state
+    /// once this passes the idle bound.
+    last_access: Mutex<tokio::time::Instant>,
     /// The write gate of the entry key. The store keeps one gate per
     /// key across retire and reactivation, so a reactivated entry
     /// waits for a retired writer of the same key.
@@ -1666,6 +1770,7 @@ impl UserEntry {
             rollover_generation: AtomicU64::new(0),
             flush_generation: AtomicU64::new(0),
             retired: AtomicBool::new(false),
+            last_access: Mutex::new(tokio::time::Instant::now()),
             write_lock,
             capture_lock: tokio::sync::Mutex::new(()),
             #[cfg(test)]
@@ -1676,6 +1781,12 @@ impl UserEntry {
             test_fail_dir_sync: AtomicBool::new(false),
         }
     }
+
+    /// Marks one read or update access at the entry point, so a
+    /// state in active use never reads idle at the sweep recheck.
+    fn touch_access(&self) { *lock(&self.last_access) = tokio::time::Instant::now(); }
+
+    fn last_access_at(&self) -> tokio::time::Instant { *lock(&self.last_access) }
 
     fn persisted_marker(&self) -> (u64, u64) { *lock(&self.persisted) }
 
@@ -1753,13 +1864,12 @@ struct FlushSnapshot {
     removed_keys: BTreeSet<StateKey>,
 }
 
-/// One parsed disk file kept for reuse while its mtime and length
-/// stay unchanged.
-type DiskListingCache = Mutex<Option<(tokio::time::Instant, Arc<Vec<(String, Arc<UserStateData>)>>)>>;
+/// One parsed disk listing kept for reuse inside its TTL.
+type DiskListingCache = Mutex<Option<(tokio::time::Instant, Arc<Vec<DiskUserListing>>)>>;
 
 /// One injected disk listing in tests.
 #[cfg(test)]
-type TestDiskListing = Mutex<Option<Vec<(String, Arc<UserStateData>)>>>;
+type TestDiskListing = Mutex<Option<Vec<DiskUserListing>>>;
 
 /// Header fields of one playlist without its entries, for list
 /// paging that must not clone whole user states.
@@ -1773,6 +1883,9 @@ pub struct PlaylistHeaderInfo {
     pub changed_ms: i64,
     pub source_url: Option<String>,
     pub revision: u64,
+    /// Entry count from the header record, so a listing answers
+    /// counts without reading any entry record.
+    pub entry_count: usize,
 }
 
 impl PlaylistHeaderInfo {
@@ -1786,14 +1899,91 @@ impl PlaylistHeaderInfo {
             changed_ms: playlist.changed_ms,
             source_url: playlist.source_url.clone(),
             revision: playlist.revision,
+            entry_count: playlist.entries.len(),
+        }
+    }
+
+    fn from_header(header: &StoredPlaylistHeader) -> Self {
+        Self {
+            id: header.id.clone(),
+            name: header.name.clone(),
+            comment: header.comment.clone(),
+            public: header.public,
+            created_ms: header.created_ms,
+            changed_ms: header.changed_ms,
+            source_url: header.source_url.clone(),
+            revision: header.revision,
+            entry_count: header.entry_count,
         }
     }
 }
 
+/// One unloaded user's playlists as the disk listing sees them:
+/// headers only, in stored list order. Entry lists stay on disk
+/// until a caller reads one playlist.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiskUserListing {
+    pub username: String,
+    pub playlists: Vec<PlaylistHeaderInfo>,
+}
+
+/// Most user files the disk listing cache holds. One entry per
+/// file in least-recently-used order; the 257th file drops the
+/// oldest, so listing memory stays bounded by file count.
+pub const MAX_DISK_LISTING_FILES: usize = 256;
+
 struct CachedDiskSnapshot {
     modified: SystemTime,
     len: u64,
-    data: Arc<UserStateData>,
+    headers: Arc<Vec<PlaylistHeaderInfo>>,
+}
+
+/// The header cache of the disk listing: one entry per user file,
+/// oldest first. A hit moves its file to the back; an insert past
+/// the bound drops the front.
+#[derive(Default)]
+struct DiskHeaderCache {
+    by_path: HashMap<PathBuf, CachedDiskSnapshot>,
+    order: VecDeque<PathBuf>,
+}
+
+impl DiskHeaderCache {
+    fn get(&mut self, path: &Path, modified: SystemTime, len: u64) -> Option<Arc<Vec<PlaylistHeaderInfo>>> {
+        let cached = self.by_path.get(path)?;
+        if cached.modified != modified || cached.len != len {
+            return None;
+        }
+        let headers = Arc::clone(&cached.headers);
+        if let Some(position) = self.order.iter().position(|seen| seen == path) {
+            if let Some(seen) = self.order.remove(position) {
+                self.order.push_back(seen);
+            }
+        }
+        Some(headers)
+    }
+
+    fn insert(&mut self, path: PathBuf, snapshot: CachedDiskSnapshot) {
+        if self.by_path.insert(path.clone(), snapshot).is_none() {
+            self.order.push_back(path);
+        } else if let Some(position) = self.order.iter().position(|seen| *seen == path) {
+            let path = self.order.remove(position).unwrap_or(path);
+            self.order.push_back(path);
+        }
+        while self.by_path.len() > MAX_DISK_LISTING_FILES {
+            let Some(oldest) = self.order.pop_front() else { break };
+            self.by_path.remove(&oldest);
+        }
+    }
+
+    fn remove(&mut self, path: &Path) {
+        self.by_path.remove(path);
+        self.order.retain(|seen| seen != path);
+    }
+
+    fn retain_seen(&mut self, seen: &std::collections::HashSet<PathBuf>) {
+        self.by_path.retain(|path, _| seen.contains(path));
+        self.order.retain(|path| seen.contains(path));
+    }
 }
 
 /// One unloaded state database found by a disk listing pass,
@@ -1910,7 +2100,10 @@ pub struct SubsonicUserState {
     scrobble_hook: Mutex<Option<Arc<dyn ScrobbleHook>>>,
     lastfm_pending: Mutex<HashMap<String, PendingLastFmAuth>>,
     shutdown: Option<CancellationToken>,
-    disk_cache: Mutex<HashMap<PathBuf, CachedDiskSnapshot>>,
+    /// Playlist headers of unloaded user files, keyed by path and
+    /// validated by mtime plus length. Bounded by file count; see
+    /// `DiskHeaderCache`.
+    disk_cache: Mutex<DiskHeaderCache>,
     disk_listing_cache: DiskListingCache,
     disk_listing_generation: AtomicU64,
     disk_reads: AtomicU64,
@@ -1937,9 +2130,99 @@ impl SubsonicUserState {
     /// syncs them at once; otherwise the first sync marks the account
     /// list as loaded.
     pub fn for_app_config(app_config: &Arc<crate::model::AppConfig>, shutdown: Option<CancellationToken>) -> Arc<Self> {
-        let store = Self::open(app_config.resolve_storage_dir(), shutdown);
+        let store = Arc::new(Self::open(app_config.resolve_storage_dir(), shutdown));
         store.sync_from_config(app_config);
-        Arc::new(store)
+        store.spawn_idle_sweep();
+        store
+    }
+
+    /// Starts the one idle sweep task of this store. It unloads
+    /// states idle past the bound and prunes empty Web evidence
+    /// shells, until the shutdown token cancels.
+    fn spawn_idle_sweep(self: &Arc<Self>) {
+        let Ok(handle) = tokio::runtime::Handle::try_current() else { return };
+        let store = Arc::clone(self);
+        let shutdown = self.shutdown.clone();
+        handle.spawn(async move {
+            let mut interval = tokio::time::interval(IDLE_SWEEP_INTERVAL);
+            // The first tick completes at once; the sweep starts
+            // with the first real interval.
+            interval.tick().await;
+            loop {
+                let cancelled = async {
+                    match &shutdown {
+                        Some(token) => token.cancelled().await,
+                        None => std::future::pending::<()>().await,
+                    }
+                };
+                tokio::select! {
+                    () = cancelled => break,
+                    _ = interval.tick() => store.unload_idle_entries().await,
+                }
+            }
+        });
+    }
+
+    /// One idle sweep: prune empty Web report deques and playback
+    /// vectors, then unload every state idle past the bound.
+    pub(crate) async fn unload_idle_entries(&self) {
+        lock(&self.web_reports).retain(|_, reports| !reports.is_empty());
+        lock(&self.web_playbacks).retain(|_, attempts| !attempts.is_empty());
+        let entries: Vec<(String, Arc<UserEntry>)> =
+            lock(&self.users).iter().map(|(key, entry)| (key.clone(), Arc::clone(entry))).collect();
+        for (key, entry) in entries {
+            self.unload_entry(&key, &entry).await;
+        }
+    }
+
+    /// Unloads one idle state. Dirty records flush through the
+    /// existing persist path first, fenced on the epoch captured
+    /// here. The drop then runs under the capture lock and the
+    /// write gate, in the flush path's lock order, and rechecks
+    /// configured, epoch, retirement and idleness under the data
+    /// lock: a writer that committed meanwhile refreshed the
+    /// access time, so the state stays loaded. A writer that
+    /// passed its load before the drop reads `loaded` false under
+    /// the data lock and fences like a retired entry; a writer
+    /// still waiting in its load takes the gate after the drop
+    /// and reloads the flushed state.
+    async fn unload_entry(&self, key: &str, entry: &Arc<UserEntry>) {
+        if entry.retired.load(Ordering::SeqCst)
+            || !entry.loaded.load(Ordering::SeqCst)
+            || !self.is_configured(key)
+            || entry.last_access_at().elapsed() < IDLE_UNLOAD_AFTER
+        {
+            return;
+        }
+        let epoch = self.epoch(key);
+        let dirty = {
+            let data = lock(&entry.data);
+            !data.dirty_records.is_empty() || !data.removed_records.is_empty()
+        };
+        if dirty || entry.baseline_is_unknown() {
+            if let Err(err) = self.flush_user_entry(entry, key, Some(epoch)).await {
+                if !matches!(err, UserStateError::Retired | UserStateError::Stale) {
+                    log::warn!("Subsonic user state unload for {key} keeps the state loaded: flush failed: {err}");
+                }
+                return;
+            }
+        }
+        let _capture_guard = entry.capture_lock.lock().await;
+        let _gate = entry.write_lock.lock().await;
+        let mut data = lock(&entry.data);
+        let idle = entry.last_access_at().elapsed() >= IDLE_UNLOAD_AFTER;
+        if !entry.loaded.load(Ordering::SeqCst)
+            || entry.retired.load(Ordering::SeqCst)
+            || !self.is_configured(key)
+            || self.epoch(key) != epoch
+            || !idle
+            || !data.dirty_records.is_empty()
+            || !data.removed_records.is_empty()
+        {
+            return;
+        }
+        entry.loaded.store(false, Ordering::SeqCst);
+        *data = UserStateData::default();
     }
 
     fn open(storage_dir: PathBuf, shutdown: Option<CancellationToken>) -> Self {
@@ -1958,7 +2241,7 @@ impl SubsonicUserState {
             scrobble_hook: Mutex::new(None),
             lastfm_pending: Mutex::new(HashMap::new()),
             shutdown,
-            disk_cache: Mutex::new(HashMap::new()),
+            disk_cache: Mutex::new(DiskHeaderCache::default()),
             disk_listing_cache: Mutex::new(None),
             disk_listing_generation: AtomicU64::new(0),
             disk_reads: AtomicU64::new(0),
@@ -2643,11 +2926,12 @@ impl SubsonicUserState {
     /// closure runs under the per-key lock and must not await.
     pub async fn read<T>(&self, key: &str, apply: impl FnOnce(&UserStateData) -> T) -> Result<T, UserStateError> {
         let entry = self.entry_for_active(key)?;
+        entry.touch_access();
         self.ensure_loaded(&entry, key).await?;
         #[cfg(test)]
         self.test_gate(key, TestGatePoint::BeforeDataLock).await;
         let data = lock(&entry.data);
-        if entry.retired.load(Ordering::SeqCst) || !self.is_configured(key) {
+        if entry.retired.load(Ordering::SeqCst) || !entry.loaded.load(Ordering::SeqCst) || !self.is_configured(key) {
             return Err(UserStateError::Retired);
         }
         Ok(apply(&data))
@@ -2664,9 +2948,14 @@ impl SubsonicUserState {
         apply: impl FnOnce(&UserStateData) -> T,
     ) -> Result<Option<T>, UserStateError> {
         let entry = self.entry_for_active(key)?;
+        entry.touch_access();
         self.ensure_loaded(&entry, key).await?;
         let data = lock(&entry.data);
-        if entry.retired.load(Ordering::SeqCst) || !self.is_configured(key) || self.epoch(key) != epoch {
+        if entry.retired.load(Ordering::SeqCst)
+            || !entry.loaded.load(Ordering::SeqCst)
+            || !self.is_configured(key)
+            || self.epoch(key) != epoch
+        {
             return Ok(None);
         }
         Ok(Some(apply(&data)))
@@ -2694,12 +2983,14 @@ impl SubsonicUserState {
         apply: impl FnOnce(&mut UserStateData) -> Result<T, UserStateError>,
     ) -> Result<T, UserStateError> {
         let entry = self.entry_for_active(key)?;
+        entry.touch_access();
         self.ensure_loaded(&entry, key).await?;
         #[cfg(test)]
         self.test_gate(key, TestGatePoint::BeforeDataLock).await;
         let result = {
             let mut data = lock(&entry.data);
-            if entry.retired.load(Ordering::SeqCst) || !self.is_configured(key) {
+            if entry.retired.load(Ordering::SeqCst) || !entry.loaded.load(Ordering::SeqCst) || !self.is_configured(key)
+            {
                 Err(UserStateError::Retired)
             } else {
                 let result = apply(&mut data);
@@ -2726,12 +3017,17 @@ impl SubsonicUserState {
         apply: impl FnOnce(&mut UserStateData) -> Result<T, UserStateError>,
     ) -> Result<T, UserStateError> {
         let entry = self.entry_for_active(key)?;
+        entry.touch_access();
         self.ensure_loaded(&entry, key).await?;
         #[cfg(test)]
         self.test_gate(key, TestGatePoint::BeforeCommit).await;
         let result = {
             let mut data = lock(&entry.data);
-            if entry.retired.load(Ordering::SeqCst) || !self.is_configured(key) || self.epoch(key) != epoch {
+            if entry.retired.load(Ordering::SeqCst)
+                || !entry.loaded.load(Ordering::SeqCst)
+                || !self.is_configured(key)
+                || self.epoch(key) != epoch
+            {
                 Err(UserStateError::Stale)
             } else {
                 let result = apply(&mut data);
@@ -2919,7 +3215,13 @@ impl SubsonicUserState {
             } else {
                 tokio::time::sleep(FLUSH_DELAY).await;
             }
-            if entry.flush_generation.load(Ordering::SeqCst) != generation || entry.retired.load(Ordering::SeqCst) {
+            if entry.flush_generation.load(Ordering::SeqCst) != generation
+                || entry.retired.load(Ordering::SeqCst)
+                || !entry.loaded.load(Ordering::SeqCst)
+            {
+                // An unloaded entry flushed clean at its unload,
+                // so nothing waits here; a reload plus a later
+                // commit schedules its own flush.
                 return;
             }
             let _capture_guard = entry.capture_lock.lock().await;
@@ -3304,16 +3606,18 @@ impl SubsonicUserState {
     /// How many user state files this store read from disk.
     pub fn disk_read_count(&self) -> u64 { self.disk_reads.load(Ordering::SeqCst) }
 
-    /// The states found on disk, by the current username of the
-    /// configured account behind each file key. Accounts that never
-    /// touched this process still show up here, so public playlists
-    /// survive a restart. Files whose key belongs to no configured
-    /// account (or to a blocked colliding key) stay out, and while
-    /// the account list has not loaded nothing shows up at all.
-    /// Users already loaded in memory skip the disk pass, and other
-    /// files reuse their cached parse while mtime and length stay
-    /// unchanged.
-    pub async fn disk_snapshots(&self) -> Vec<(String, Arc<UserStateData>)> {
+    /// The playlist headers found on disk, by the current username
+    /// of the configured account behind each file key. Accounts
+    /// that never touched this process still show up here, so
+    /// public playlists survive a restart. Files whose key belongs
+    /// to no configured account (or to a blocked colliding key)
+    /// stay out, and while the account list has not loaded nothing
+    /// shows up at all. Users already loaded in memory skip the
+    /// disk pass, and other files reuse their cached headers while
+    /// mtime and length stay unchanged. No entry record is read:
+    /// a caller that needs one playlist's entries reads them from
+    /// that user's file on demand.
+    pub async fn disk_snapshots(&self) -> Vec<DiskUserListing> {
         let usernames_by_stem: HashMap<String, String> = {
             let accounts = lock(&self.accounts);
             if !accounts.loaded {
@@ -3367,45 +3671,30 @@ impl SubsonicUserState {
         let mut seen_paths = std::collections::HashSet::new();
         let mut to_load: Vec<DiskCandidate> = Vec::new();
         for candidate in candidates {
-            let cached_hit = {
-                let cache = lock(&self.disk_cache);
-                cache
-                    .get(&candidate.path)
-                    .filter(|cached| cached.modified == candidate.modified && cached.len == candidate.len)
-                    .map(|cached| cached.data.clone())
-            };
-            if let Some(cached) = cached_hit {
+            let cached_hit = lock(&self.disk_cache).get(&candidate.path, candidate.modified, candidate.len);
+            if let Some(headers) = cached_hit {
                 seen_paths.insert(candidate.path.clone());
-                // The cached parse stays shared; only a renamed
-                // account pays for one corrected copy here.
-                let data = if cached.username == candidate.username {
-                    cached
-                } else {
-                    let mut copy = (*cached).clone();
-                    copy.username.clone_from(&candidate.username);
-                    Arc::new(copy)
-                };
-                result.push((candidate.username, data));
+                result.push(DiskUserListing { username: candidate.username, playlists: (*headers).clone() });
                 continue;
             }
             to_load.push(candidate);
         }
         self.load_disk_candidates(&dir, to_load, &mut result, &mut seen_paths).await;
-        lock(&self.disk_cache).retain(|path, _| seen_paths.contains(path));
-        result.sort_by(|a, b| a.0.cmp(&b.0));
+        lock(&self.disk_cache).retain_seen(&seen_paths);
+        result.sort_by(|a, b| a.username.cmp(&b.username));
         result
     }
 
-    /// Reads the candidate databases that missed the listing cache
-    /// and folds them into the result and the cache. Opening each
-    /// database, replaying its log and reading its records blocks
-    /// on disk, so the whole pass runs as one task on the blocking
-    /// pool, not per file.
+    /// Reads the playlist headers of the candidate databases that
+    /// missed the listing cache and folds them into the result and
+    /// the cache. Opening each database, replaying its log and
+    /// reading its header records blocks on disk, so the whole
+    /// pass runs as one task on the blocking pool, not per file.
     async fn load_disk_candidates(
         &self,
         dir: &Path,
         to_load: Vec<DiskCandidate>,
-        result: &mut Vec<(String, Arc<UserStateData>)>,
+        result: &mut Vec<DiskUserListing>,
         seen_paths: &mut std::collections::HashSet<PathBuf>,
     ) {
         if to_load.is_empty() {
@@ -3414,30 +3703,28 @@ impl SubsonicUserState {
         self.disk_reads.fetch_add(u64::try_from(to_load.len()).unwrap_or(u64::MAX), Ordering::SeqCst);
         let paths: Vec<PathBuf> = to_load.iter().map(|candidate| candidate.path.clone()).collect();
         let loaded = tokio::task::spawn_blocking(move || {
-            paths.iter().map(|path| (path.clone(), load_user_db(path))).collect::<Vec<_>>()
+            paths.iter().map(|path| (path.clone(), load_playlist_headers(path))).collect::<Vec<_>>()
         })
         .await;
         match loaded {
             Ok(results) if results.len() == to_load.len() => {
                 for (candidate, (_, read)) in to_load.into_iter().zip(results) {
                     match read {
-                        Ok(Some(mut data)) if !data.username.is_empty() => {
+                        Ok(Some(headers)) => {
                             seen_paths.insert(candidate.path.clone());
-                            data.username.clone_from(&candidate.username);
-                            let shared = Arc::new(data);
+                            let infos: Vec<PlaylistHeaderInfo> =
+                                headers.iter().map(PlaylistHeaderInfo::from_header).collect();
                             lock(&self.disk_cache).insert(
                                 candidate.path.clone(),
                                 CachedDiskSnapshot {
                                     modified: candidate.modified,
                                     len: candidate.len,
-                                    data: Arc::clone(&shared),
+                                    headers: Arc::new(infos.clone()),
                                 },
                             );
-                            result.push((candidate.username, shared));
+                            result.push(DiskUserListing { username: candidate.username, playlists: infos });
                         }
-                        Ok(_) => {
-                            log::warn!("Subsonic user state {} has no username. Skipping.", candidate.path.display());
-                        }
+                        Ok(None) => {}
                         Err(err) => {
                             log::warn!(
                                 "Subsonic user state {} is unreadable: {err}. Skipping.",
@@ -3457,14 +3744,13 @@ impl SubsonicUserState {
     /// state directory on every request. An accounts sync during a
     /// scan fences the scan result: it neither lands in the cache nor
     /// goes back to this caller; the call scans again.
-    pub async fn disk_snapshots_cached(&self) -> Vec<(String, Arc<UserStateData>)> {
+    pub async fn disk_snapshots_cached(&self) -> Vec<DiskUserListing> {
         self.disk_listing_shared().await.as_ref().clone()
     }
 
     /// The cached disk listing as a shared handle, so a caller can
-    /// project headers or one playlist out of it without cloning
-    /// every stored state.
-    async fn disk_listing_shared(&self) -> Arc<Vec<(String, Arc<UserStateData>)>> {
+    /// project headers out of it without cloning every listing.
+    async fn disk_listing_shared(&self) -> Arc<Vec<DiskUserListing>> {
         loop {
             #[cfg(test)]
             if let Some(listing) = lock(&self.test_disk_listing).clone() {
@@ -3492,16 +3778,32 @@ impl SubsonicUserState {
         }
     }
 
-    /// One playlist of the disk listing by id. Only that playlist
-    /// clones; the listing itself stays shared.
+    /// One playlist of the disk listing by id, with its entries
+    /// range-read from the owner's file. The listing decides which
+    /// owner holds the id; only that playlist's entry records are
+    /// read.
     pub async fn disk_playlist(&self, playlist_id: &str) -> Option<(String, PlaylistData)> {
         let listing = self.disk_listing_shared().await;
-        listing.iter().find_map(|(owner, data)| {
-            data.playlists
-                .iter()
-                .find(|playlist| playlist.id == playlist_id)
-                .map(|playlist| (owner.clone(), playlist.clone()))
-        })
+        let owner = listing
+            .iter()
+            .find(|listing| listing.playlists.iter().any(|header| header.id == playlist_id))
+            .map(|listing| listing.username.clone())?;
+        let key = self.key_for_username(&owner)?;
+        let path = self.user_path(&key);
+        let playlist_id = playlist_id.to_string();
+        let loaded = tokio::task::spawn_blocking(move || load_playlist_full(&path, &playlist_id)).await;
+        match loaded {
+            Ok(Ok(Some(playlist))) => Some((owner, playlist)),
+            Ok(Ok(None)) => None,
+            Ok(Err(err)) => {
+                log::warn!("Subsonic user state playlist read failed: {err}. Skipping.");
+                None
+            }
+            Err(err) => {
+                log::warn!("Subsonic user state playlist read failed: {err}. Skipping.");
+                None
+            }
+        }
     }
 
     /// The one playlist of one key with the given id, cloned under
@@ -3515,7 +3817,7 @@ impl SubsonicUserState {
     /// taken before an owner loaded. The listing never expires on
     /// the TTL clock, so no rescan can mask the use-time filter.
     #[cfg(test)]
-    pub(crate) fn inject_disk_listing_for_test(&self, listing: Vec<(String, Arc<UserStateData>)>) {
+    pub(crate) fn inject_disk_listing_for_test(&self, listing: Vec<DiskUserListing>) {
         *lock(&self.test_disk_listing) = Some(listing);
     }
 
@@ -4148,9 +4450,9 @@ fn meta_record(data: &UserStateData, username: &str) -> MetaRecord {
     }
 }
 
-/// The stored form of one playlist.
-fn stored_playlist(playlist: &PlaylistData) -> StoredPlaylist {
-    StoredPlaylist {
+/// The stored header form of one playlist.
+fn stored_playlist_header(playlist: &PlaylistData) -> StoredPlaylistHeader {
+    StoredPlaylistHeader {
         order: playlist.order,
         id: playlist.id.clone(),
         name: playlist.name.clone(),
@@ -4158,9 +4460,9 @@ fn stored_playlist(playlist: &PlaylistData) -> StoredPlaylist {
         public: playlist.public,
         created_ms: playlist.created_ms,
         changed_ms: playlist.changed_ms,
-        entries: playlist.entries.clone(),
         source_url: playlist.source_url.clone(),
         revision: playlist.revision,
+        entry_count: playlist.entries.len(),
     }
 }
 
@@ -4232,7 +4534,17 @@ fn record_value(
             .playlists
             .iter()
             .find(|playlist| playlist.id == key.1)
-            .map(|playlist| StateRecord::Playlist(stored_playlist(playlist))),
+            .map(|playlist| StateRecord::Playlist(stored_playlist_header(playlist))),
+        KIND_PLAYLIST_ENTRY => {
+            let separator = key.1.rfind('\u{0}')?;
+            let (playlist_id, position) = key.1.split_at(separator);
+            let position: usize = position[1..].parse().ok()?;
+            data.playlists
+                .iter()
+                .find(|playlist| playlist.id == playlist_id)
+                .and_then(|playlist| playlist.entries.get(position))
+                .map(|track_id| StateRecord::PlaylistEntry(track_id.clone()))
+        }
         // Entries stay sorted by order, so one tracked key
         // resolves by binary search instead of a scan or a
         // whole-queue record map.
@@ -4310,7 +4622,10 @@ fn state_records(data: &UserStateData) -> BTreeMap<StateKey, StateRecord> {
         records.insert((KIND_PLAY, id.clone()), StateRecord::Play(*play));
     }
     for playlist in &data.playlists {
-        records.insert((KIND_PLAYLIST, playlist.id.clone()), StateRecord::Playlist(stored_playlist(playlist)));
+        records.insert((KIND_PLAYLIST, playlist.id.clone()), StateRecord::Playlist(stored_playlist_header(playlist)));
+        for (position, track_id) in playlist.entries.iter().enumerate() {
+            records.insert(playlist_entry_key(&playlist.id, position), StateRecord::PlaylistEntry(track_id.clone()));
+        }
     }
     for entry in &data.play_queue.entries {
         records.insert(queue_entry_key(entry.order), StateRecord::QueueEntry(stored_queue_entry(entry)));
@@ -4416,6 +4731,28 @@ fn apply_meta_record(data: &mut UserStateData, meta: MetaRecord) -> (Option<Stri
     (meta.queue_current, meta.queue_current_index)
 }
 
+/// Sorts the loaded playlist headers into list order, attaches
+/// their entry records, and seeds the entry baselines from them.
+/// Records arrive in sorted key order, so each playlist's
+/// entries already stand in position order. Entries whose header
+/// is gone stay out with it.
+fn attach_playlist_entries(
+    data: &mut UserStateData,
+    mut playlists: Vec<(u64, PlaylistData)>,
+    playlist_entries: Vec<(String, usize, String)>,
+) {
+    playlists.sort_by_key(|(order, _)| *order);
+    data.playlists = playlists.into_iter().map(|(_, playlist)| playlist).collect();
+    for (playlist_id, _, track_id) in playlist_entries {
+        if let Some(playlist) = data.playlists.iter_mut().find(|playlist| playlist.id == playlist_id) {
+            playlist.entries.push(track_id);
+        }
+    }
+    for playlist in &data.playlists {
+        data.playlist_entry_baseline.insert(playlist.id.clone(), playlist.entries.clone());
+    }
+}
+
 /// Assembles a state from its records in sorted key order,
 /// streaming one record at a time so the load never holds a full
 /// second copy of the file next to the state it builds. A record
@@ -4425,6 +4762,7 @@ fn records_to_data(records: impl Iterator<Item = io::Result<(StateKey, StateReco
     let mut legacy_queue_current: Option<String> = None;
     let mut legacy_queue_index: Option<usize> = None;
     let mut playlists: Vec<(u64, PlaylistData)> = Vec::new();
+    let mut playlist_entries: Vec<(String, usize, String)> = Vec::new();
     for entry in records {
         let ((kind, id), record) = entry?;
         match (kind, record) {
@@ -4452,12 +4790,22 @@ fn records_to_data(records: impl Iterator<Item = io::Result<(StateKey, StateReco
                         public: stored.public,
                         created_ms: stored.created_ms,
                         changed_ms: stored.changed_ms,
-                        entries: stored.entries,
+                        entries: Vec::new(),
                         source_url: stored.source_url,
                         order: stored.order,
                         revision: stored.revision,
                     },
                 ));
+            }
+            (KIND_PLAYLIST_ENTRY, StateRecord::PlaylistEntry(track_id)) => {
+                let separator = id.rfind('\u{0}');
+                let parsed = separator.and_then(|at| {
+                    let (playlist_id, position) = id.split_at(at);
+                    position[1..].parse::<usize>().ok().map(|position| (playlist_id.to_string(), position))
+                });
+                if let Some((playlist_id, position)) = parsed {
+                    playlist_entries.push((playlist_id, position, track_id));
+                }
             }
             (KIND_QUEUE_ENTRY, StateRecord::QueueEntry(stored)) => {
                 let order = id.parse::<u64>().unwrap_or(0);
@@ -4498,8 +4846,7 @@ fn records_to_data(records: impl Iterator<Item = io::Result<(StateKey, StateReco
             }
         }
     }
-    playlists.sort_by_key(|(order, _)| *order);
-    data.playlists = playlists.into_iter().map(|(_, playlist)| playlist).collect();
+    attach_playlist_entries(&mut data, playlists, playlist_entries);
     // The counters in the meta record lead their items, but a file
     // written with hand-picked orders or sequences must not hand
     // out an order or sequence that a loaded item already carries.
@@ -4524,21 +4871,28 @@ fn is_corruption_error(err: &io::Error) -> bool {
     matches!(err.kind(), io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof)
 }
 
+/// Replays a pending write-ahead log of one state database, when
+/// one waits. A pending WAL is checked before a missing database
+/// reads as empty: recovery needs the main file, so its failure
+/// keeps the caller from reading an empty state beside a WAL that
+/// still holds committed work.
+fn recover_pending_wal_if_any(path: &Path) -> io::Result<()> {
+    let wal_pending = tuliprox_repository::wal_path(path).try_exists()?
+        || tuliprox_repository::wal_temporary_path(path).try_exists()?;
+    if wal_pending {
+        tuliprox_repository::recover_pending_wal(path)?;
+    }
+    Ok(())
+}
+
 /// Reads every record of one state database. A missing file reads
 /// as `None`. Opening the database replays a pending write-ahead
 /// log first, so an interrupted flush still lands.
 fn load_user_db(path: &Path) -> io::Result<Option<UserStateData>> {
     // Recovery runs as its own step before the database opens, so
     // a WAL failure answers as a recovery failure and never as a
-    // decode failure of the main file. A pending WAL is checked
-    // before a missing database reads as empty: recovery needs
-    // the main file, so its failure keeps the caller from loading
-    // an empty state beside a WAL that still holds committed work.
-    let wal_pending = tuliprox_repository::wal_path(path).try_exists()?
-        || tuliprox_repository::wal_temporary_path(path).try_exists()?;
-    if wal_pending {
-        tuliprox_repository::recover_pending_wal(path)?;
-    }
+    // decode failure of the main file.
+    recover_pending_wal_if_any(path)?;
     match path.try_exists() {
         Ok(false) => return Ok(None),
         Ok(true) => {}
@@ -4552,6 +4906,88 @@ fn load_user_db(path: &Path) -> io::Result<Option<UserStateData>> {
     // The query drops here, at the end of the load, so its memory
     // mapped snapshot is released as soon as the state is built.
     records_to_data(query.iter()).map(Some)
+}
+
+/// Reads only the playlist header records of one state database,
+/// in stored list order. A missing file reads as `None`. Entry
+/// records stay unread, so a listing page never walks them.
+fn load_playlist_headers(path: &Path) -> io::Result<Option<Vec<StoredPlaylistHeader>>> {
+    recover_pending_wal_if_any(path)?;
+    match path.try_exists() {
+        Ok(false) => return Ok(None),
+        Ok(true) => {}
+        Err(err) => return Err(err),
+    }
+    let mut query = match BPlusTreeQuery::<StateKey, StateRecord>::try_new(path) {
+        Ok(query) => query,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err),
+    };
+    let start: StateKey = (KIND_PLAYLIST, String::new());
+    let end: StateKey = (KIND_PLAYLIST + 1, String::new());
+    let mut headers = Vec::new();
+    for entry in query.range_iter(std::ops::Bound::Included(&start), std::ops::Bound::Excluded(&end)) {
+        let (_, record) = entry?;
+        match record {
+            StateRecord::Playlist(header) => headers.push(header),
+            _ => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "playlist header range carries a mismatched value",
+                ));
+            }
+        }
+    }
+    headers.sort_by_key(|header| header.order);
+    Ok(Some(headers))
+}
+
+/// Reads one playlist with its entries from one state database: a
+/// point query for the header plus a range read over that
+/// playlist's entry records. A missing file or header reads as
+/// `None`.
+fn load_playlist_full(path: &Path, playlist_id: &str) -> io::Result<Option<PlaylistData>> {
+    recover_pending_wal_if_any(path)?;
+    match path.try_exists() {
+        Ok(false) => return Ok(None),
+        Ok(true) => {}
+        Err(err) => return Err(err),
+    }
+    let mut query = match BPlusTreeQuery::<StateKey, StateRecord>::try_new(path) {
+        Ok(query) => query,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err),
+    };
+    let header_key = (KIND_PLAYLIST, playlist_id.to_string());
+    let found = query.query(&header_key).map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err.to_string()))?;
+    let Some(StateRecord::Playlist(header)) = found else { return Ok(None) };
+    let start: StateKey = (KIND_PLAYLIST_ENTRY, format!("{playlist_id}\u{0}"));
+    let end: StateKey = (KIND_PLAYLIST_ENTRY, format!("{playlist_id}\u{1}"));
+    let mut entries = Vec::new();
+    for entry in query.range_iter(std::ops::Bound::Included(&start), std::ops::Bound::Excluded(&end)) {
+        let (_, record) = entry?;
+        match record {
+            StateRecord::PlaylistEntry(track_id) => entries.push(track_id),
+            _ => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "playlist entry range carries a mismatched value",
+                ));
+            }
+        }
+    }
+    Ok(Some(PlaylistData {
+        id: header.id,
+        name: header.name,
+        comment: header.comment,
+        public: header.public,
+        created_ms: header.created_ms,
+        changed_ms: header.changed_ms,
+        entries,
+        source_url: header.source_url,
+        order: header.order,
+        revision: header.revision,
+    }))
 }
 
 /// Restricts one file to the owner, like the secret-bearing files
@@ -4808,10 +5244,11 @@ fn write_user_diff_inner(
 #[cfg(test)]
 mod tests {
     use super::{
-        diff_records, ensure_bookmark_room, ensure_comment_len, ensure_name_len, ensure_playlist_entries,
-        ensure_playlist_room, ensure_queue_entries, ensure_scrobble_batch, persist_snapshot, FlushSnapshot,
-        NowPlayingEntry, PersistOutcome, QueueData, QueueEntryData, ScrobbleEvent, ScrobbleHook, SubsonicUserState,
-        UserStateData, UserStateError, WebPlayAdmission, KIND_META, KIND_QUEUE_ENTRY, QUEUE_ORDER_STEP,
+        diff_records, ensure_bookmark_room, ensure_comment_len, ensure_name_len, ensure_play_room,
+        ensure_playlist_entries, ensure_playlist_room, ensure_queue_entries, ensure_rating_room, ensure_scrobble_batch,
+        ensure_starred_room, persist_snapshot, FlushSnapshot, NowPlayingEntry, PersistOutcome, QueueData,
+        QueueEntryData, ScrobbleEvent, ScrobbleHook, SubsonicUserState, UserStateData, UserStateError,
+        WebPlayAdmission, KIND_META, KIND_QUEUE_ENTRY, QUEUE_ORDER_STEP,
     };
     use std::{path::PathBuf, sync::Arc};
     use tempfile::TempDir;
@@ -5077,7 +5514,8 @@ mod tests {
 
         let first = store.disk_snapshots().await;
         assert_eq!(first.len(), 1);
-        assert_eq!(first[0].0, "bob");
+        assert_eq!(first[0].username, "bob");
+        assert_eq!(first[0].playlists.len(), 0);
         assert_eq!(store.disk_read_count(), 1);
         let second = store.disk_snapshots().await;
         assert_eq!(second.len(), 1);
@@ -5085,11 +5523,25 @@ mod tests {
 
         let mut changed = UserStateData { username: "bob".to_string(), version: 2, ..UserStateData::default() };
         changed.starred.insert("song-1".to_string(), 100);
+        changed.playlists.push(super::PlaylistData {
+            id: "pl-bob".to_string(),
+            name: "Changed".to_string(),
+            comment: None,
+            public: true,
+            created_ms: 1,
+            changed_ms: 2,
+            entries: vec!["song-1".to_string(), "song-2".to_string()],
+            source_url: None,
+            order: 0,
+            revision: 1,
+        });
         write_state_db(&path, &changed);
         bump_mtime(&path);
         let third = store.disk_snapshots().await;
         assert_eq!(store.disk_read_count(), 2);
-        assert_eq!(third[0].1.version, 2);
+        assert_eq!(third[0].playlists.len(), 1);
+        assert_eq!(third[0].playlists[0].name, "Changed");
+        assert_eq!(third[0].playlists[0].entry_count, 2);
 
         store.snapshot("music:bob").await.expect("bob loads in memory");
         let after_load = store.disk_snapshots().await;
@@ -5446,7 +5898,7 @@ mod tests {
         // accounts skip the disk pass by design.
         let listing = store.disk_snapshots().await;
         assert_eq!(listing.len(), 1, "blocked files stay out of the disk listing: {listing:?}");
-        assert_eq!(listing[0].0, "bob");
+        assert_eq!(listing[0].username, "bob");
         let bob = store.snapshot("music:bob").await.expect("bob still loads");
         assert_eq!(bob.version, 1);
         assert_eq!(store.usernames(), vec!["bob".to_string()], "only bob lists as a loaded account");
@@ -5514,14 +5966,20 @@ mod tests {
 
     #[test]
     fn limit_helpers_accept_the_boundary_and_reject_past_it() {
-        assert!(ensure_playlist_room(999).is_ok());
-        assert!(ensure_playlist_room(1000).is_err());
-        assert!(ensure_playlist_entries(10000).is_ok());
-        assert!(ensure_playlist_entries(10001).is_err());
+        assert!(ensure_playlist_room(199).is_ok());
+        assert!(ensure_playlist_room(200).is_err());
+        assert!(ensure_playlist_entries(5000).is_ok());
+        assert!(ensure_playlist_entries(5001).is_err());
         assert!(ensure_queue_entries(5000).is_ok());
         assert!(ensure_queue_entries(5001).is_err());
         assert!(ensure_bookmark_room(999).is_ok());
         assert!(ensure_bookmark_room(1000).is_err());
+        assert!(ensure_starred_room(49_999).is_ok());
+        assert!(ensure_starred_room(50_000).is_err());
+        assert!(ensure_rating_room(49_999).is_ok());
+        assert!(ensure_rating_room(50_000).is_err());
+        assert!(ensure_play_room(49_999).is_ok());
+        assert!(ensure_play_room(50_000).is_err());
         assert!(ensure_name_len(&"x".repeat(256)).is_ok());
         assert!(ensure_name_len(&"x".repeat(257)).is_err());
         assert!(ensure_comment_len(&"x".repeat(1024)).is_ok());
@@ -5765,26 +6223,40 @@ mod tests {
         let store = test_store(dir.path());
         let path = user_file(dir.path(), "music:bob");
         std::fs::create_dir_all(path.parent().expect("parent")).expect("users dir");
-        let bob = UserStateData { username: "bob".to_string(), version: 1, ..UserStateData::default() };
+        let playlist = |name: &str, order: u64| super::PlaylistData {
+            id: format!("pl-{name}"),
+            name: name.to_string(),
+            comment: None,
+            public: true,
+            created_ms: 1,
+            changed_ms: 1,
+            entries: Vec::new(),
+            source_url: None,
+            order,
+            revision: 1,
+        };
+        let mut bob = UserStateData { username: "bob".to_string(), version: 1, ..UserStateData::default() };
+        bob.playlists.push(playlist("First", 0));
         write_state_db(&path, &bob);
 
         let first = store.disk_snapshots_cached().await;
         assert_eq!(first.len(), 1);
-        assert_eq!(first[0].1.version, 1);
+        assert_eq!(first[0].playlists[0].name, "First");
         assert_eq!(store.disk_read_count(), 1);
 
         let mut changed = UserStateData { username: "bob".to_string(), version: 2, ..UserStateData::default() };
         changed.starred.insert("song-1".to_string(), 100);
+        changed.playlists.push(playlist("Second", 0));
         write_state_db(&path, &changed);
         bump_mtime(&path);
 
         let second = store.disk_snapshots_cached().await;
-        assert_eq!(second[0].1.version, 1);
+        assert_eq!(second[0].playlists[0].name, "First");
         assert_eq!(store.disk_read_count(), 1);
 
         tokio::time::advance(std::time::Duration::from_secs(2)).await;
         let third = store.disk_snapshots_cached().await;
-        assert_eq!(third[0].1.version, 2);
+        assert_eq!(third[0].playlists[0].name, "Second");
         assert_eq!(store.disk_read_count(), 2);
     }
 
@@ -6162,7 +6634,7 @@ mod tests {
             scrobble_hook: std::sync::Mutex::new(None),
             lastfm_pending: std::sync::Mutex::new(std::collections::HashMap::new()),
             shutdown: Some(token.clone()),
-            disk_cache: std::sync::Mutex::new(std::collections::HashMap::new()),
+            disk_cache: std::sync::Mutex::new(super::DiskHeaderCache::default()),
             disk_listing_cache: std::sync::Mutex::new(None),
             disk_listing_generation: std::sync::atomic::AtomicU64::new(0),
             disk_reads: std::sync::atomic::AtomicU64::new(0),
@@ -6361,8 +6833,8 @@ mod tests {
         fresh.seed_accounts_for_test(&[("alice2", Some("id-1")), ("bob", Some("bob"))]);
         let listing = fresh.disk_snapshots().await;
         assert_eq!(listing.len(), 1);
-        assert_eq!(listing[0].0, "alice2", "disk listing shows the current username");
-        assert_eq!(listing[0].1.username, "alice2");
+        assert_eq!(listing[0].username, "alice2", "disk listing shows the current username");
+        assert_eq!(listing[0].playlists.len(), 0);
     }
 
     #[tokio::test]
@@ -6635,14 +7107,14 @@ mod tests {
             write_state_db(&path, &data);
         }
         let first = store.disk_snapshots_cached().await;
-        let first_names: Vec<&str> = first.iter().map(|(name, _)| name.as_str()).collect();
+        let first_names: Vec<&str> = first.iter().map(|listing| listing.username.as_str()).collect();
         assert_eq!(first_names, vec!["alice"], "bob is not configured yet");
 
         // Bob joins without any removal or rename. The cached
         // listing must not hide his existing file until the TTL.
         store.seed_accounts_for_test(&[("alice", Some("alice")), ("bob", Some("bob"))]);
         let second = store.disk_snapshots_cached().await;
-        let second_names: Vec<&str> = second.iter().map(|(name, _)| name.as_str()).collect();
+        let second_names: Vec<&str> = second.iter().map(|listing| listing.username.as_str()).collect();
         assert_eq!(second_names, vec!["alice", "bob"], "adding a key invalidates the cached listing");
     }
 
@@ -6678,8 +7150,8 @@ mod tests {
         store.seed_accounts_for_test(&[("alice", Some("alice"))]);
         let listing = store.disk_snapshots().await;
         assert_eq!(listing.len(), 1, "only the configured account lists");
-        assert_eq!(listing[0].0, "alice");
-        assert_eq!(listing[0].1.playlists[0].id, "pl-alice");
+        assert_eq!(listing[0].username, "alice");
+        assert_eq!(listing[0].playlists[0].id, "pl-alice");
         assert!(ghost_path.exists(), "listing alone deletes nothing");
     }
 
@@ -6901,6 +7373,382 @@ mod tests {
         );
     }
 
+    /// Backdates the last access of one entry so the idle sweep
+    /// reads it as idle without waiting out the bound.
+    fn backdate_access(entry: &super::UserEntry, idle_secs: u64) {
+        let mut access = super::lock(&entry.last_access);
+        *access -= std::time::Duration::from_secs(idle_secs);
+    }
+
+    #[tokio::test]
+    async fn idle_unload_after_five_minutes_and_reload_gives_identical_data() {
+        let dir = TempDir::new().expect("temp dir");
+        let store = test_store(dir.path());
+        store
+            .update("music:alice", |data| {
+                data.username = "alice".to_string();
+                data.set_starred("song-1".to_string(), 100);
+                data.set_rating("song-2".to_string(), 4);
+                data.record_play("song-1", 1000);
+                let order = data.next_playlist_order;
+                data.next_playlist_order = data.next_playlist_order.saturating_add(1);
+                data.upsert_playlist(super::PlaylistData {
+                    id: "pl-1".to_string(),
+                    name: "Mix".to_string(),
+                    comment: None,
+                    public: true,
+                    created_ms: 1,
+                    changed_ms: 1,
+                    entries: vec!["song-1".to_string(), "song-2".to_string()],
+                    source_url: None,
+                    order,
+                    revision: 1,
+                });
+                Ok(())
+            })
+            .await
+            .expect("commit");
+        store.flush_user("music:alice").await.expect("flush");
+        let before = store.snapshot("music:alice").await.expect("snapshot");
+        assert!(store.is_loaded("music:alice"));
+        store.unload_idle_entries().await;
+        assert!(store.is_loaded("music:alice"), "a fresh state stays loaded");
+        let entry = store.entry_for("music:alice");
+        backdate_access(&entry, 301);
+        store.unload_idle_entries().await;
+        assert!(!store.is_loaded("music:alice"), "the idle state unloads");
+        let after = store.snapshot("music:alice").await.expect("reload");
+        assert_eq!(after, before, "the reloaded state matches the unloaded one");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn idle_sweep_task_unloads_after_five_minutes() {
+        let dir = TempDir::new().expect("temp dir");
+        let store = Arc::new(test_store(dir.path()));
+        let path = user_file(dir.path(), "music:alice");
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("users dir");
+        let mut alice = UserStateData { username: "alice".to_string(), version: 1, ..UserStateData::default() };
+        alice.starred.insert("song-1".to_string(), 100);
+        write_state_db(&path, &alice);
+        store.snapshot("music:alice").await.expect("load");
+        assert!(store.is_loaded("music:alice"));
+        store.spawn_idle_sweep();
+        // Let the sweep task register its timer before the clock
+        // moves, or the interval would start from the advanced time.
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        tokio::time::advance(std::time::Duration::from_secs(300)).await;
+        for _ in 0..500 {
+            if !store.is_loaded("music:alice") {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(!store.is_loaded("music:alice"), "the sweep task unloaded the idle state");
+        let after = store.snapshot("music:alice").await.expect("reload");
+        assert_eq!(after.starred.get("song-1"), Some(&100));
+    }
+
+    #[tokio::test]
+    async fn dirty_entry_flushes_before_unload() {
+        let dir = TempDir::new().expect("temp dir");
+        let store = test_store(dir.path());
+        store
+            .update("music:alice", |data| {
+                data.set_starred("song-1".to_string(), 100);
+                Ok(())
+            })
+            .await
+            .expect("commit");
+        let entry = store.entry_for("music:alice");
+        backdate_access(&entry, 301);
+        store.unload_idle_entries().await;
+        assert!(!store.is_loaded("music:alice"), "the idle state unloads");
+        let on_disk = read_state_db(&user_file(dir.path(), "music:alice"));
+        assert_eq!(on_disk.version, 1);
+        assert_eq!(on_disk.starred.get("song-1"), Some(&100), "the unload flushed the dirty record");
+    }
+
+    #[tokio::test]
+    async fn write_racing_unload_is_not_lost() {
+        let dir = TempDir::new().expect("temp dir");
+        let store = Arc::new(test_store(dir.path()));
+        store
+            .update("music:alice", |data| {
+                data.set_starred("song-1".to_string(), 100);
+                Ok(())
+            })
+            .await
+            .expect("seed commit");
+        store.flush_user("music:alice").await.expect("seed flush");
+        store
+            .update("music:alice", |data| {
+                data.set_starred("song-2".to_string(), 100);
+                Ok(())
+            })
+            .await
+            .expect("dirty commit");
+        // Park the unload inside its flush write, with the write
+        // gate held by the blocking write. A writer committing
+        // meanwhile touches access, so the drop recheck keeps the
+        // state loaded and the racing write survives.
+        let hold = store.arm_test_hold("music:alice", super::TestGatePoint::DuringAtomicWrite);
+        let _release = HoldReleaseGuard(Arc::clone(&hold));
+        let entry = store.entry_for("music:alice");
+        backdate_access(&entry, 301);
+        let unload_store = Arc::clone(&store);
+        let unload = tokio::spawn(async move { unload_store.unload_idle_entries().await });
+        for _ in 0..1000 {
+            if hold.entered_count() >= 1 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        }
+        assert_eq!(hold.entered_count(), 1, "the unload flush parked inside its write");
+        store
+            .update("music:alice", |data| {
+                data.set_starred("song-3".to_string(), 300);
+                Ok(())
+            })
+            .await
+            .expect("racing write commits");
+        hold.release();
+        unload.await.expect("unload task");
+        assert!(store.is_loaded("music:alice"), "the racing write refreshed access, so the state stays loaded");
+        let data = store.snapshot("music:alice").await.expect("snapshot");
+        assert_eq!(data.starred.get("song-1"), Some(&100));
+        assert_eq!(data.starred.get("song-2"), Some(&100));
+        assert_eq!(data.starred.get("song-3"), Some(&300), "the racing write is not lost");
+        store.flush_user("music:alice").await.expect("flush");
+        let on_disk = read_state_db(&user_file(dir.path(), "music:alice"));
+        assert_eq!(on_disk.starred.get("song-3"), Some(&300), "the racing write reaches disk");
+    }
+
+    #[tokio::test]
+    async fn stale_writer_after_unload_is_fenced() {
+        let dir = TempDir::new().expect("temp dir");
+        let store = Arc::new(test_store(dir.path()));
+        store
+            .update("music:alice", |data| {
+                data.set_starred("song-1".to_string(), 100);
+                Ok(())
+            })
+            .await
+            .expect("seed commit");
+        store.flush_user("music:alice").await.expect("seed flush");
+        let epoch = store.epoch("music:alice");
+        let hold = store.arm_test_hold("music:alice", super::TestGatePoint::BeforeCommit);
+        let _release = HoldReleaseGuard(Arc::clone(&hold));
+        let writer_store = Arc::clone(&store);
+        let writer = tokio::spawn(async move {
+            writer_store
+                .update_if_epoch("music:alice", epoch, |data| {
+                    data.set_starred("song-2".to_string(), 200);
+                    Ok(())
+                })
+                .await
+        });
+        for _ in 0..1000 {
+            if hold.entered_count() >= 1 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        }
+        assert_eq!(hold.entered_count(), 1, "the writer parked before its commit");
+        let entry = store.entry_for("music:alice");
+        backdate_access(&entry, 301);
+        store.unload_idle_entries().await;
+        assert!(!store.is_loaded("music:alice"), "the idle state unloads under the parked writer");
+        hold.release();
+        let result = writer.await.expect("writer task");
+        assert!(matches!(result, Err(UserStateError::Stale)), "the stale writer fences: {result:?}");
+        let after = store.snapshot("music:alice").await.expect("reload");
+        assert_eq!(after.starred.get("song-1"), Some(&100));
+        assert_eq!(after.starred.get("song-2"), None, "the fenced write never lands");
+        assert_eq!(after.starred.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn idle_sweep_prunes_empty_web_evidence_shells() {
+        let dir = TempDir::new().expect("temp dir");
+        let store = test_store(dir.path());
+        super::lock(&store.web_reports).insert("music:alice".to_string(), std::collections::VecDeque::new());
+        super::lock(&store.web_reports)
+            .insert("music:bob".to_string(), std::collections::VecDeque::from([std::time::Instant::now()]));
+        super::lock(&store.web_playbacks).insert("music:alice".to_string(), Vec::new());
+        super::lock(&store.web_playbacks).insert("music:bob".to_string(), Vec::new());
+        store.unload_idle_entries().await;
+        assert!(!super::lock(&store.web_reports).contains_key("music:alice"), "empty report deque prunes");
+        assert!(super::lock(&store.web_reports).contains_key("music:bob"), "a live report deque stays");
+        assert!(!super::lock(&store.web_playbacks).contains_key("music:alice"), "empty playback vec prunes");
+        assert!(!super::lock(&store.web_playbacks).contains_key("music:bob"), "empty playback vec prunes");
+    }
+
+    #[tokio::test]
+    async fn playlist_edit_writes_only_the_touched_entry_records_and_header() {
+        let dir = TempDir::new().expect("temp dir");
+        let store = test_store(dir.path());
+        store
+            .update("music:alice", |data| {
+                let order = data.next_playlist_order;
+                data.next_playlist_order = data.next_playlist_order.saturating_add(1);
+                data.upsert_playlist(super::PlaylistData {
+                    id: "pl-1".to_string(),
+                    name: "Mix".to_string(),
+                    comment: None,
+                    public: false,
+                    created_ms: 1,
+                    changed_ms: 1,
+                    entries: vec!["a".to_string(), "b".to_string(), "c".to_string(), "d".to_string()],
+                    source_url: None,
+                    order,
+                    revision: 1,
+                });
+                Ok(())
+            })
+            .await
+            .expect("seed commit");
+        store.flush_user("music:alice").await.expect("seed flush");
+        let entry = store.entry_for("music:alice");
+        store
+            .update("music:alice", |data| {
+                let playlist = data.playlists.iter_mut().find(|playlist| playlist.id == "pl-1").expect("playlist");
+                playlist.entries[1] = "x".to_string();
+                playlist.changed_ms = 2;
+                playlist.bump_revision();
+                data.touch_playlist("pl-1");
+                Ok(())
+            })
+            .await
+            .expect("edit commit");
+        let snapshot = entry.capture("alice");
+        assert_eq!(count_kind(&snapshot.upserts, super::KIND_PLAYLIST), 1, "the header is rewritten");
+        assert_eq!(count_kind(&snapshot.upserts, super::KIND_PLAYLIST_ENTRY), 1, "only the touched entry writes");
+        assert_eq!(count_kind(&snapshot.upserts, super::KIND_META), 1);
+        assert_eq!(snapshot.upserts.len(), 3);
+        assert_eq!(snapshot.deletes.len(), 0);
+        let header = snapshot
+            .upserts
+            .iter()
+            .find(|(key, _)| key.0 == super::KIND_PLAYLIST)
+            .map(|(_, record)| record)
+            .expect("header upsert");
+        match header {
+            super::StateRecord::Playlist(stored) => assert_eq!(stored.entry_count, 4),
+            other => panic!("expected a header record, got {other:?}"),
+        }
+        match persist_snapshot(&store.storage_dir, &store.pending_dir_syncs, &entry, "music:alice", "alice", snapshot)
+            .await
+            .expect("persist")
+        {
+            PersistOutcome::Written { upserts, deletes } => {
+                assert_eq!(upserts, 3);
+                assert_eq!(deletes, 0);
+            }
+            outcome => panic!("expected a written flush, got {outcome:?}"),
+        }
+        store
+            .update("music:alice", |data| {
+                let playlist = data.playlists.iter_mut().find(|playlist| playlist.id == "pl-1").expect("playlist");
+                playlist.entries.pop();
+                playlist.bump_revision();
+                data.touch_playlist("pl-1");
+                Ok(())
+            })
+            .await
+            .expect("tail edit commit");
+        let snapshot = entry.capture("alice");
+        assert_eq!(count_kind(&snapshot.upserts, super::KIND_PLAYLIST_ENTRY), 0, "no entry writes on a tail pop");
+        assert_eq!(count_delete_kind(&snapshot.deletes, super::KIND_PLAYLIST_ENTRY), 1, "the tail entry deletes");
+        assert_eq!(snapshot.deletes.len(), 1);
+        match persist_snapshot(&store.storage_dir, &store.pending_dir_syncs, &entry, "music:alice", "alice", snapshot)
+            .await
+            .expect("persist")
+        {
+            PersistOutcome::Written { upserts, deletes } => {
+                assert_eq!(upserts, 2, "header and meta");
+                assert_eq!(deletes, 1);
+            }
+            outcome => panic!("expected a written flush, got {outcome:?}"),
+        }
+        let fresh = test_store(dir.path());
+        let loaded = fresh.snapshot("music:alice").await.expect("reload");
+        assert_eq!(loaded.playlists.len(), 1);
+        assert_eq!(loaded.playlists[0].entries, ["a".to_string(), "x".to_string(), "c".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn header_listing_of_unloaded_user_reads_no_entry_records() {
+        let dir = TempDir::new().expect("temp dir");
+        let store = test_store(dir.path());
+        let path = user_file(dir.path(), "music:bob");
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("users dir");
+        let bob = UserStateData {
+            username: "bob".to_string(),
+            version: 1,
+            playlists: vec![super::PlaylistData {
+                id: "pl-bob".to_string(),
+                name: "BobList".to_string(),
+                comment: None,
+                public: true,
+                created_ms: 1,
+                changed_ms: 1,
+                entries: vec!["song-1".to_string(), "song-2".to_string()],
+                source_url: None,
+                order: 0,
+                revision: 1,
+            }],
+            ..UserStateData::default()
+        };
+        write_state_db(&path, &bob);
+        // Remove every entry record: the listing must still answer
+        // the header with its stored count, which only the header
+        // record carries.
+        {
+            let mut tree =
+                tuliprox_repository::BPlusTreeUpdate::<super::StateKey, super::StateRecord>::try_new_with_backoff(
+                    &path,
+                )
+                .expect("open state db");
+            let deletes = [super::playlist_entry_key("pl-bob", 0), super::playlist_entry_key("pl-bob", 1)];
+            let refs: Vec<&super::StateKey> = deletes.iter().collect();
+            tree.delete_batch(&refs).expect("delete entry records");
+            tree.commit().expect("commit deletes");
+        }
+        bump_mtime(&path);
+        let listing = store.disk_snapshots().await;
+        assert_eq!(listing.len(), 1);
+        assert_eq!(listing[0].username, "bob");
+        assert_eq!(listing[0].playlists.len(), 1);
+        assert_eq!(listing[0].playlists[0].id, "pl-bob");
+        assert_eq!(listing[0].playlists[0].entry_count, 2, "the count comes from the header record alone");
+        assert!(!store.is_loaded("music:bob"), "the listing loads no state");
+    }
+
+    #[tokio::test]
+    async fn disk_listing_lru_drops_the_oldest_file_at_257() {
+        let dir = TempDir::new().expect("temp dir");
+        let names: Vec<String> = (0..257).map(|index| format!("user-{index}")).collect();
+        let accounts: Vec<(&str, Option<&str>)> =
+            names.iter().map(|name| (name.as_str(), Some(name.as_str()))).collect();
+        let store = SubsonicUserState::open(dir.path().to_path_buf(), None);
+        store.seed_accounts_for_test(&accounts);
+        for name in &names {
+            let path = user_file_for_key(dir.path(), &format!("music:{name}"));
+            std::fs::create_dir_all(path.parent().expect("parent")).expect("users dir");
+            let data = UserStateData { username: name.clone(), version: 1, ..UserStateData::default() };
+            write_state_db(&path, &data);
+        }
+        let first = store.disk_snapshots().await;
+        assert_eq!(first.len(), 257);
+        assert_eq!(store.disk_read_count(), 257);
+        assert_eq!(super::lock(&store.disk_cache).by_path.len(), 256, "the listing cache holds at most 256 files");
+        let second = store.disk_snapshots().await;
+        assert_eq!(second.len(), 257);
+        assert_eq!(store.disk_read_count(), 258, "only the evicted file reads again");
+    }
+
     /// Counts the records of one kind in a diff batch.
     fn count_kind(records: &[(super::StateKey, super::StateRecord)], kind: u8) -> usize {
         records.iter().filter(|((record_kind, _), _)| *record_kind == kind).count()
@@ -7077,7 +7925,7 @@ mod tests {
         {
             PersistOutcome::Written { upserts, deletes } => {
                 assert_eq!(upserts, 1, "only the meta record is written");
-                assert_eq!(deletes, 1);
+                assert_eq!(deletes, 3, "the header plus its two entry records are deleted");
             }
             outcome => panic!("expected a written flush, got {outcome:?}"),
         }

@@ -971,7 +971,7 @@ mod tests {
             .collect();
         assert!(retired.is_empty(), "nothing was moved aside by the delete: {retired:?}");
         let snapshots = app_state.subsonic_users.disk_snapshots().await;
-        assert!(snapshots.iter().all(|(name, _)| name != "bob"), "no bob state lists after the delete");
+        assert!(snapshots.iter().all(|listing| listing.username != "bob"), "no bob state lists after the delete");
         Ok(())
     }
 

@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- **Music user state memory.** Per-user Subsonic state now unloads after five idle minutes (a sweep checks every
+  60 seconds, flushing changed records first, and the next access reloads from disk), playlists store one header
+  record plus one record per entry so edits and disk listings touch only headers and changed entries, the disk
+  listing cache holds at most 256 user files, and per-user caps are now 200 playlists of 5000 entries, 50000
+  starred items, ratings and play stats, a 5000-entry queue, 1000 bookmarks and 1500 recent plays. See
+  [Music API](docs/src/configuration/music-api.md).
+
 - **Client session header.** Clients can send `X-TP-Session-Id` with an id generated once per app start. The id is
   the master session identity and stays stable across IP and user-agent changes, while the classic fingerprint
   remains the fallback for header-less requests. See

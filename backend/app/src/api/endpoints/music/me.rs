@@ -1604,12 +1604,9 @@ async fn admin_get_playlist(
 /// computed at page time from the rechecked playlist entries.
 type PlaylistSummary = (usize, u64, Option<String>);
 
-/// One listed playlist: its owner, its header read without
-/// walking its entries, and the shared disk snapshot when the
-/// owner was unloaded at listing time (`None` for a loaded
-/// owner, rechecked under its lock when the page item is
-/// built).
-type PlaylistListingEntry = (String, crate::api::model::PlaylistHeaderInfo, Option<Arc<UserStateData>>);
+/// One listed playlist: its owner and its header, read without
+/// walking its entries.
+type PlaylistListingEntry = (String, crate::api::model::PlaylistHeaderInfo);
 
 /// Lightweight headers first, summaries only for the page: own
 /// headers come from the epoch read, other owners contribute
@@ -1630,7 +1627,7 @@ async fn playlist_listing(
     })
     .await?;
     let mut headers: Vec<PlaylistListingEntry> =
-        own_headers.into_iter().map(|header| (username.to_string(), header, None)).collect();
+        own_headers.into_iter().map(|header| (username.to_string(), header)).collect();
     if own_only {
         return Ok(headers);
     }
@@ -1656,23 +1653,19 @@ async fn playlist_listing(
             .await
         {
             seen.insert(owner.clone());
-            headers.extend(owned.into_iter().map(|header| (owner.clone(), header, None)));
+            headers.extend(owned.into_iter().map(|header| (owner.clone(), header)));
         }
     }
-    for (owner, data) in state.subsonic_users.disk_snapshots_cached().await {
-        if seen.contains(&owner) {
+    for listing in state.subsonic_users.disk_snapshots_cached().await {
+        if seen.contains(&listing.username) {
             continue;
         }
-        let Some(key) = state.subsonic_users.key_for_username(&owner) else { continue };
+        let Some(key) = state.subsonic_users.key_for_username(&listing.username) else { continue };
         if state.subsonic_users.is_loaded(&key) {
             continue;
         }
-        for playlist in data.playlists.iter().filter(|playlist| playlist.public) {
-            headers.push((
-                owner.clone(),
-                crate::api::model::PlaylistHeaderInfo::from_playlist(playlist),
-                Some(Arc::clone(&data)),
-            ));
+        for header in listing.playlists.into_iter().filter(|header| header.public) {
+            headers.push((listing.username.clone(), header));
         }
     }
     // The listing await can outlive the account: when the
@@ -1711,9 +1704,8 @@ fn playlist_page_entry(
 /// rechecked under its lock at page time: a playlist that
 /// meanwhile turned private or was deleted drops out, and its
 /// summary is computed from that same read. An owner unloaded
-/// at page time keeps its disk snapshot summary; an owner that
-/// was loaded at listing time and is gone by page time drops
-/// out with it.
+/// at page time reads that one playlist's entries from disk for
+/// its summary.
 #[allow(clippy::result_large_err)]
 async fn playlist_page_dto(
     state: &Arc<AppState>,
@@ -1722,7 +1714,6 @@ async fn playlist_page_dto(
     ctx: &CoverCtx,
     owner: &str,
     header: &crate::api::model::PlaylistHeaderInfo,
-    disk: Option<&Arc<UserStateData>>,
 ) -> Result<Option<MusicPlaylistDto>, Response> {
     let view = &access.view;
     let fresh = if owner == username {
@@ -1737,10 +1728,14 @@ async fn playlist_page_dto(
                 .await
                 .ok()
                 .flatten()
-        } else if let Some(snapshot) = disk {
-            playlist_page_entry(view, snapshot, header, false)
         } else {
-            None
+            match state.subsonic_users.disk_playlist(&header.id).await {
+                Some((found_owner, playlist)) if found_owner == owner && playlist.public => {
+                    let summary = playlist_summary(view, &playlist.entries);
+                    Some((crate::api::model::PlaylistHeaderInfo::from_playlist(&playlist), summary))
+                }
+                _ => None,
+            }
         }
     };
     Ok(fresh.map(|(header, summary)| playlist_dto_from_header(view, &header, owner, &summary, ctx)))
@@ -1779,7 +1774,7 @@ fn playlist_page_from_eligible(
 /// the listing order. Each owner is rechecked in one read (the
 /// caller's own record through the epoch-fenced projection, a
 /// loaded owner under its lock, an unloaded owner against its
-/// disk snapshot), so a playlist deleted or turned private
+/// listing headers), so a playlist deleted or turned private
 /// since the listing drops out before total and slice.
 #[allow(clippy::result_large_err)]
 async fn playlist_eligibility_flags(
@@ -1792,7 +1787,7 @@ async fn playlist_eligibility_flags(
     let mut flags = vec![false; headers.len()];
     let mut owners: Vec<String> = Vec::new();
     let mut groups: HashMap<String, Vec<usize>> = HashMap::new();
-    for (index, (owner, _, _)) in headers.iter().enumerate() {
+    for (index, (owner, _)) in headers.iter().enumerate() {
         match groups.entry(owner.clone()) {
             Entry::Vacant(entry) => {
                 owners.push(owner.clone());
@@ -1813,12 +1808,14 @@ async fn playlist_eligibility_flags(
                     .read(&key, |data| eligible_playlist_ids(data, &wanted, false))
                     .await
                     .unwrap_or_default()
-            } else if let Some(snapshot) =
-                indices.first().and_then(|&index| headers.get(index)).and_then(|(_, _, disk)| disk.as_ref())
-            {
-                eligible_playlist_ids(snapshot, &wanted, false)
             } else {
-                HashSet::new()
+                // An unloaded owner answers from the listing
+                // headers themselves: eligible while public.
+                indices
+                    .iter()
+                    .filter(|&&index| headers[index].1.public)
+                    .map(|&index| headers[index].1.id.clone())
+                    .collect()
             }
         } else {
             HashSet::new()
@@ -1862,8 +1859,8 @@ async fn get_playlists(
     };
     let (total, page) = playlist_page_from_eligible(headers, &flags, offset, limit);
     let mut items: Vec<MusicPlaylistDto> = Vec::new();
-    for (owner, header, disk) in page {
-        let dto = match playlist_page_dto(&state, &access, &username, &ctx, &owner, &header, disk.as_ref()).await {
+    for (owner, header) in page {
+        let dto = match playlist_page_dto(&state, &access, &username, &ctx, &owner, &header).await {
             Ok(dto) => dto,
             Err(response) => return response,
         };
@@ -5628,6 +5625,7 @@ mod tests {
             changed_ms: 2,
             source_url: None,
             revision: 3,
+            entry_count: 1,
         };
         let data_with =
             |playlist: PlaylistData| UserStateData { playlists: vec![playlist], ..UserStateData::default() };
@@ -5714,12 +5712,12 @@ mod tests {
                     changed_ms: 1,
                     source_url: None,
                     revision: 1,
+                    entry_count: 0,
                 },
-                None,
             )
         };
         let ids_of =
-            |page: Vec<PlaylistListingEntry>| page.into_iter().map(|(_, listed, _)| listed.id).collect::<Vec<_>>();
+            |page: Vec<PlaylistListingEntry>| page.into_iter().map(|(_, listed)| listed.id).collect::<Vec<_>>();
         let eligible = [true, false, true, false];
         let (total, page) = playlist_page_from_eligible(
             vec![header("pl-1"), header("pl-2"), header("pl-3"), header("pl-4")],
@@ -8808,7 +8806,7 @@ mod tests {
                     public: false,
                     created_ms: 1_000,
                     changed_ms: 2_000,
-                    entries: vec![hidden; 9_999],
+                    entries: vec![hidden; 4_999],
                     source_url: None,
                     order: 99,
                     revision: 0,
@@ -8832,12 +8830,12 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
-        assert_eq!(body, serde_json::json!({ "error": "playlist entry limit of 10000 exceeded" }));
+        assert_eq!(body, serde_json::json!({ "error": "playlist entry limit of 5000 exceeded" }));
         let snapshot = env.state.subsonic_users.snapshot("music:alice-id").await.expect("snapshot");
         let playlist = snapshot.playlists.iter().find(|playlist| playlist.id == "pl-f1").expect("playlist");
         assert_eq!(playlist.name, "Mine F1", "a rejected update keeps the old name");
         assert!(!playlist.public, "a rejected update keeps the playlist private");
-        assert_eq!(playlist.entries.len(), 9_999, "a rejected update keeps the stored entries");
+        assert_eq!(playlist.entries.len(), 4_999, "a rejected update keeps the stored entries");
     }
 
     #[tokio::test]
