@@ -177,6 +177,17 @@ where
         }
     }
 
+    /// Whether the action target for the shown filter holds nothing:
+    /// no explicit ids, or a stale filter snapshot. A filter-mode
+    /// target with a matching filter is never empty here, because the
+    /// match set size lives outside the selection.
+    pub fn is_empty_target(&self, current_filter: &F) -> bool {
+        match &self.mode {
+            SelectionMode::Ids(ids) => ids.is_empty(),
+            SelectionMode::AllMatches { filter, .. } => filter != current_filter,
+        }
+    }
+
     /// The selected ids in `Ids` mode; empty in filter mode.
     pub fn selected_ids(&self) -> Vec<I> {
         match &self.mode {
@@ -217,6 +228,25 @@ mod tests {
         selection.toggle_page(&page);
         assert!(!selection.page_all_selected(&page));
         assert_eq!(selection.selected_ids(), vec!["d".to_string()]);
+    }
+
+    #[test]
+    fn selection_empty_target_depends_on_mode_and_shown_filter() {
+        let mut selection = text_selection();
+        assert!(selection.is_empty_target(&"input:input_a".to_string()));
+        selection.toggle("a".to_string());
+        assert!(!selection.is_empty_target(&"input:input_a".to_string()));
+
+        selection.select_all_matches("input:input_a".to_string());
+        selection.toggle("b".to_string());
+        assert!(
+            !selection.is_empty_target(&"input:input_a".to_string()),
+            "filter mode with an exclusion stays a target"
+        );
+        assert!(selection.is_empty_target(&"input:input_b".to_string()), "a stale filter snapshot is an empty target");
+
+        selection.clear();
+        assert!(selection.is_empty_target(&"input:input_a".to_string()));
     }
 
     #[test]

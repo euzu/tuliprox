@@ -5,9 +5,10 @@
 //! and a generation guard drops stale answers.
 
 use super::format::{
-    actions_visible, bump_reload_tick, clamped_page, displayed_selected_count, format_age_secs, format_enqueued_age,
-    input_is_paused, kind_label_key, pause_input_target as pause_input_for, pause_type_target as pause_type_for,
-    row_actions, selector_dto, stable_queue_entry_key, RowAction,
+    actions_visible, bulk_actions_enabled, bulk_bar_visible, bump_reload_tick, clamped_page, displayed_selected_count,
+    format_age_secs, format_enqueued_age, input_is_paused, kind_label_key, pause_input_target as pause_input_for,
+    pause_type_target as pause_type_for, row_actions, selector_dto, server_count_at_count_start,
+    stable_queue_entry_key, RowAction,
 };
 use crate::{
     app::components::{
@@ -241,6 +242,7 @@ pub fn MetadataQueueView() -> Html {
     let reload_counter = use_mut_ref(|| 0u32);
     let request_generation = use_mut_ref(|| 0u64);
     let server_selected_count = use_state(|| None::<u64>);
+    let counted_selector = use_mut_ref(|| None::<MetadataQueueSelectorDto>);
     let count_generation = use_mut_ref(|| 0u64);
     let count_timer = use_mut_ref(|| None::<Timeout>);
 
@@ -433,8 +435,9 @@ pub fn MetadataQueueView() -> Html {
 
     // The filter-mode count comes from the server, debounced and
     // generation guarded. It re-reads when the selection, its
-    // exclusions or the queue change; the last answer stays shown
-    // while a new one loads.
+    // exclusions or the queue change. A new selector clears the
+    // stored count at count start, so the client estimate shows
+    // meanwhile and a failed request leaves no stale value.
     {
         let count_query_current = query_is_current((*data_filter).as_ref(), &filter);
         let count_selector = if count_query_current && current_selection.is_all_matches() {
@@ -443,6 +446,7 @@ pub fn MetadataQueueView() -> Html {
             None
         };
         let server_selected_count = server_selected_count.clone();
+        let counted_selector = counted_selector.clone();
         let count_generation = count_generation.clone();
         let count_timer = count_timer.clone();
         use_effect_with((count_selector, *reload_tick), move |(selector, _tick)| {
@@ -452,6 +456,13 @@ pub fn MetadataQueueView() -> Html {
                 *current
             };
             *count_timer.borrow_mut() = None;
+            let stored_count = server_count_at_count_start(
+                (*counted_selector.borrow()).as_ref(),
+                selector.as_ref(),
+                *server_selected_count,
+            );
+            *counted_selector.borrow_mut() = selector.clone();
+            server_selected_count.set(stored_count);
             if let Some(selector) = selector.clone() {
                 let server_selected_count = server_selected_count.clone();
                 let count_generation = count_generation.clone();
@@ -891,10 +902,11 @@ pub fn MetadataQueueView() -> Html {
         DropDownOption::new("resume_type", html! { translate.t("LABEL.METADATA_QUEUE_RESUME_TYPE") }, false),
         DropDownOption::new("resume_input", html! { translate.t("LABEL.METADATA_QUEUE_RESUME_INPUT") }, false),
     ]);
+    let bulk_enabled = bulk_actions_enabled(&current_selection, &filter, *server_selected_count);
     let bulk_children = html! {
         <>
-            <TextButton name="bulk_delete" icon="Delete" title={translate.t("LABEL.DELETE")} onclick={on_bulk_action.clone()} />
-            <TextButton name="bulk_ignore" title={translate.t("LABEL.METADATA_QUEUE_IGNORE")} onclick={on_bulk_action.clone()} />
+            <TextButton name="bulk_delete" icon="Delete" title={translate.t("LABEL.DELETE")} onclick={on_bulk_action.clone()} disabled={!bulk_enabled} />
+            <TextButton name="bulk_ignore" title={translate.t("LABEL.METADATA_QUEUE_IGNORE")} onclick={on_bulk_action.clone()} disabled={!bulk_enabled} />
             <DropDownIconButton name="bulk_pause_menu" icon="Pause"
                 aria_label={Some(translate.t("LABEL.METADATA_QUEUE_PAUSE_MENU"))}
                 options={pause_options.clone()}
@@ -942,7 +954,7 @@ pub fn MetadataQueueView() -> Html {
             } else {
                 html! {}
             } }
-            if actions_visible(can_write) && query_current && selected_count > 0 {
+            if actions_visible(can_write) && query_current && bulk_bar_visible(&current_selection, &filter) {
                 <BulkActionBar
                     count_label={t_fmt(&translate, "LABEL.METADATA_QUEUE_SELECTED_COUNT", &[("count", &selected_count.to_string())])}
                     select_all_label={select_all_label.clone()}

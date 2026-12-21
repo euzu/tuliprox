@@ -263,6 +263,29 @@ fn delete_skips_stale_generation_and_missing_entries() {
 }
 
 #[test]
+fn count_deduplicates_duplicate_entries_like_delete() {
+    let manager = MetadataUpdateManager::new(CancellationToken::new());
+    let valid = insert_pending(&manager, "input_count", vod_task(32, ResolveReason::Info.into()), 5);
+    let stale = QueueEntryId { generation: 4, ..valid.clone() };
+
+    // Two copies of one entry count once, and delete removes it once.
+    assert_eq!(manager.count_queue_entries(&[valid.clone(), valid.clone(), stale]), 1);
+    let deleted = manager.delete_queue_entries(&[valid.clone(), valid]);
+    assert_eq!(deleted, QueueActionResult { matched: 1, skipped: 1 });
+    assert_eq!(pending_count(&manager, "input_count"), 0);
+
+    // A stream digest and its concrete key resolve to one entry.
+    let url = "http://cdn.example/count-dup.ts";
+    let stream = insert_pending(&manager, "input_count_stream", stream_task("", url), 3);
+    let digest_id = QueueEntryId {
+        input_name: Arc::clone(&stream.input_name),
+        key: QueueEntryKey::StreamDigest(stream_key_digest("portal", url)),
+        generation: 3,
+    };
+    assert_eq!(manager.count_queue_entries(&[stream, digest_id]), 1);
+}
+
+#[test]
 fn stream_key_digest_is_64_hex_and_binds_scope_and_id() {
     let digest = stream_key_digest("portal", "http://user:pass@host/1.ts?token=q");
     assert_eq!(digest.len(), 64);
