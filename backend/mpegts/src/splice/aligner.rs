@@ -76,17 +76,6 @@ struct FirstRapState {
 }
 
 impl FirstRapState {
-    fn new(now: Instant) -> Self {
-        Self {
-            started: Some(now),
-            buffer: BytesMut::new(),
-            first_pat: None,
-            last_pat: None,
-            pmt_after_last_pat: false,
-            open_pes: None,
-        }
-    }
-
     fn pending() -> Self {
         Self {
             started: None,
@@ -192,7 +181,7 @@ impl TsSpliceAligner {
         self.new_member_pending = true;
         let buffered = self.buffer_at(now);
         self.aligning = Some(if self.trim_target.is_zero() {
-            Aligning::FirstRap(FirstRapState::new(now))
+            Aligning::FirstRap(FirstRapState::pending())
         } else {
             let mut trim = TsLiveEdgeTrim::new(self.trim_target, self.trim_budget, self.budget_bytes);
             trim.set_player_buffer(buffered, now);
@@ -319,7 +308,13 @@ impl TsSpliceAligner {
         let mut aligning = self.aligning.take()?;
         let output = match &mut aligning {
             Aligning::FirstRap(state) => {
-                let started = *state.started.get_or_insert(now);
+                if !packets.is_empty() {
+                    state.started.get_or_insert(now);
+                }
+                let Some(started) = state.started else {
+                    self.aligning = Some(aligning);
+                    return None;
+                };
                 let mut start = None;
                 for packet in packets.as_chunks::<TS_PACKET_SIZE>().0 {
                     let position = state.buffer.len();

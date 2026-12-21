@@ -305,7 +305,12 @@ impl GroupFailoverDriver {
     /// Continues on the member a switch opened.
     pub(crate) fn on_switched(&mut self, index: usize) {
         let now = clock_now();
+        // The first member's held packets go out before begin_member replaces its alignment.
+        let held = if self.has_switched { None } else { self.aligner.finish_first_rap_at(now) };
         self.has_switched = true;
+        if held.is_some() {
+            self.pending_output = held;
+        }
         self.budget.on_switched(index, self.current, now);
         self.current = index;
         self.aligner.begin_member(now);
@@ -744,7 +749,7 @@ impl GroupSwitcher {
                                 let _ = resp.send(Err(SwitchError::TargetFailedUnrestored));
                             }
                         }
-                        return GroupPoll::Ended(GroupEnd::SwitchFailed { reason });
+                        return self.end_with_flush(GroupEnd::SwitchFailed { reason });
                     }
                     Poll::Pending => {
                         return match self.driver.poll_keepalive(cx) {

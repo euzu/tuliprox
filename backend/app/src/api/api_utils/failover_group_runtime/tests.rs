@@ -611,6 +611,65 @@ mod switcher {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn first_member_held_packets_emit_before_switched_member_is_polled() {
+        let (_env, mut switcher) = switcher(no_budget()).await;
+        let packet = pcr_packet(0);
+        assert_eq!(
+            switcher.driver.process_chunk(Bytes::from(packet.clone())),
+            None,
+            "packet is held before the first RAP"
+        );
+
+        let polls = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let counted = {
+            let polls = Arc::clone(&polls);
+            futures::stream::poll_fn(move |_cx| {
+                polls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Poll::Pending
+            })
+            .boxed()
+        };
+        let member = RuntimeMember { index: 1, stream: counted, handle: None, cancel: None, allocation_id: None };
+        switcher.switch = Some((Box::pin(async move { Some(member) }), SwitchReason::UpstreamEof));
+
+        let mut host = FakeHost::new(futures::stream::pending().boxed(), false);
+        match poll_once(&mut switcher, &mut host) {
+            GroupPoll::Data(bytes) => assert_eq!(bytes.as_ref(), packet.as_slice(), "held packets go out first"),
+            other => panic!("expected the held packet before the switched member, got {other:?}"),
+        }
+        assert_eq!(host.installed, 1, "the switch installed the replacement member");
+        assert_eq!(switcher.driver.current, 1);
+        assert_eq!(polls.load(std::sync::atomic::Ordering::SeqCst), 0, "replacement body not polled yet");
+
+        assert!(matches!(poll_once(&mut switcher, &mut host), GroupPoll::Pending), "replacement is polled next");
+        assert_eq!(polls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn failed_switch_emits_first_member_held_packets_before_end() {
+        let (_env, mut switcher) = switcher(no_budget()).await;
+        let packet = pcr_packet(0);
+        assert_eq!(
+            switcher.driver.process_chunk(Bytes::from(packet.clone())),
+            None,
+            "packet is held before the first RAP"
+        );
+        switcher.switch = Some((Box::pin(async move { None }), SwitchReason::UpstreamEof));
+
+        let mut host = FakeHost::new(futures::stream::pending().boxed(), false);
+        match poll_once(&mut switcher, &mut host) {
+            GroupPoll::Data(bytes) => {
+                assert_eq!(bytes.as_ref(), packet.as_slice(), "held packets go out before the end");
+            }
+            other => panic!("expected the held packet before the end, got {other:?}"),
+        }
+        assert!(matches!(
+            poll_once(&mut switcher, &mut host),
+            GroupPoll::Ended(GroupEnd::SwitchFailed { reason: SwitchReason::UpstreamEof })
+        ));
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn burst_zero_first_member_holds_until_first_rap() {
         let (_env, mut switcher) = switcher(no_budget()).await;
         assert!(switcher.driver.is_aligning(), "burst 0 still aligns the first member");

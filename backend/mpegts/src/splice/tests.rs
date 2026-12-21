@@ -201,6 +201,52 @@ fn first_rap_timeout_without_pat_emits_from_first_packet_on_poll_hold() {
 }
 
 #[test]
+fn first_rap_budget_ignores_partial_read_before_first_packet() {
+    let now = Instant::now();
+    let budget = Duration::from_secs(5);
+    let packet = join(&[video_cont(false)]);
+
+    // First member: a read shorter than one packet must not start the budget clock.
+    let mut aligner = TsSpliceAligner::new(1024 * 1024, budget, budget, Duration::ZERO);
+    aligner.begin_first_rap();
+    assert!(matches!(aligner.push(Bytes::from(packet[..100].to_vec()), now), SpliceOutput::Hold));
+    assert_eq!(aligner.hold_deadline(now), None, "no clock before the first complete packet");
+
+    // The completing read lands after the budget measured from the partial read; the hold still
+    // runs from the first complete packet.
+    let first_packet = now + budget + Duration::from_secs(6);
+    assert!(matches!(aligner.push(Bytes::from(packet[100..].to_vec()), first_packet), SpliceOutput::Hold));
+    assert_eq!(aligner.poll_hold(first_packet + Duration::from_millis(4999)), None, "holds within the budget");
+    assert_eq!(
+        aligner.poll_hold(first_packet + budget),
+        Some(packet),
+        "released one budget after the first complete packet"
+    );
+}
+
+#[test]
+fn first_rap_budget_starts_at_first_packet_after_begin_member() {
+    let now = Instant::now();
+    let budget = Duration::from_secs(5);
+    let packet = join(&[video_cont(false)]);
+
+    // Switched member: begin_member alone must not start the budget clock either.
+    let mut aligner = switched_aligner(0, now);
+    assert_eq!(aligner.hold_deadline(now), None, "no clock before the new member sends a packet");
+    assert!(matches!(aligner.push(Bytes::from(packet[..100].to_vec()), now), SpliceOutput::Hold));
+    assert_eq!(aligner.hold_deadline(now), None, "no clock before the first complete packet");
+
+    let first_packet = now + budget + Duration::from_secs(6);
+    assert!(matches!(aligner.push(Bytes::from(packet[100..].to_vec()), first_packet), SpliceOutput::Hold));
+    assert_eq!(aligner.poll_hold(first_packet + Duration::from_millis(4999)), None, "holds within the budget");
+    assert_eq!(
+        aligner.poll_hold(first_packet + budget),
+        Some(packet),
+        "released one budget after the first complete packet"
+    );
+}
+
+#[test]
 fn repeated_pat_inside_open_pes_still_completes_first_rap_on_continuation() {
     let now = Instant::now();
     let mut aligner =
