@@ -646,6 +646,26 @@ mod switcher {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn first_member_held_packets_emit_when_the_switch_starts() {
+        let (_env, mut switcher) = switcher(FailoverGroupRuntimeConfig::default()).await;
+        let packet = pcr_packet(0);
+        assert_eq!(
+            switcher.driver.process_chunk(Bytes::from(packet.clone())),
+            None,
+            "packet is held before the first RAP"
+        );
+
+        let mut host = FakeHost::new(futures::stream::empty().boxed(), false);
+        match poll_once(&mut switcher, &mut host) {
+            GroupPoll::Data(bytes) => assert_eq!(bytes.as_ref(), packet.as_slice(), "held packets go out first"),
+            other => panic!("expected the held packet when the switch starts, got {other:?}"),
+        }
+        assert_eq!(host.released, 1, "the failed member was released");
+        assert_eq!(host.installed, 0, "the held packets do not wait for the replacement member");
+        assert!(switcher.switch.is_some(), "the switch is still running");
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn failed_switch_emits_first_member_held_packets_before_end() {
         let (_env, mut switcher) = switcher(no_budget()).await;
         let packet = pcr_packet(0);

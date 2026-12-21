@@ -302,15 +302,23 @@ impl GroupFailoverDriver {
         )))
     }
 
+    /// Queues the first member's held packets when a switch starts, so they go out before the
+    /// switch is polled. Later members keep their terminal policy in `flush_held`.
+    pub(crate) fn release_first_member_held(&mut self) {
+        if self.has_switched {
+            return;
+        }
+        self.has_switched = true;
+        self.hold_deadline = None;
+        if let Some(held) = self.aligner.finish_first_rap_at(clock_now()) {
+            self.pending_output = Some(held);
+        }
+    }
+
     /// Continues on the member a switch opened.
     pub(crate) fn on_switched(&mut self, index: usize) {
         let now = clock_now();
-        // The first member's held packets go out before begin_member replaces its alignment.
-        let held = if self.has_switched { None } else { self.aligner.finish_first_rap_at(now) };
-        self.has_switched = true;
-        if held.is_some() {
-            self.pending_output = held;
-        }
+        self.release_first_member_held();
         self.budget.on_switched(index, self.current, now);
         self.current = index;
         self.aligner.begin_member(now);
@@ -815,6 +823,7 @@ impl GroupSwitcher {
             return false;
         };
         debug_if_enabled!("Group stream {} lost its member ({reason:?}); switching", self.driver.group_vid());
+        self.driver.release_first_member_held();
         host.release_member();
         self.switch = Some((switch, reason));
         true
@@ -839,6 +848,7 @@ impl GroupSwitcher {
         self.driver.keepalive.as_mut().reset(tokio::time::Instant::now() + KEEPALIVE_INTERVAL);
 
         let shared_allocation = self.driver.shared_allocation;
+        self.driver.release_first_member_held();
         host.release_member();
 
         let ctx = Arc::clone(&self.driver.ctx);
