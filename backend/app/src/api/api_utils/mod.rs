@@ -378,7 +378,7 @@ pub(crate) use self::{
     session_identity::{
         create_playback_session_fingerprint, effective_playback_id_for_user, get_hls_session_ttl_secs,
         get_session_reservation_ttl_secs, is_session_based_playback, is_socket_bound_playback_session,
-        resolve_guarded_admission, should_pin_provider_for_session, tp_link_for_session_token,
+        resolve_guarded_admission, resolve_token_for_route, should_pin_provider_for_session, tp_link_for_session_token,
     },
     stalker::{resolve_initial_stalker_playback_url, resolve_stalker_stream_for_account, stalker_stream_kind},
     strategy::{resolve_redirect_location, should_redirect_playback},

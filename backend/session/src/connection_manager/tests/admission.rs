@@ -732,7 +732,7 @@ async fn replaced_placeholder_cannot_register_stream_afterwards() {
     user.username = "stale-placeholder-user".to_string();
     user.max_connections = 1;
 
-    let (_, identity1, _) = manager
+    let (_, identity1, _, _) = manager
         .user_manager
         .ensure_user_session_placeholder_with_identity(
             CreateUserSessionParams {

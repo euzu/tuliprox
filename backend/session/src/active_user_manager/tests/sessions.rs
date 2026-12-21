@@ -2104,7 +2104,7 @@ async fn bind_member_and_provider_with_identity_rejects_stale_binding_generation
     let token = "tok-group-bind-stale";
     let initial_url = "http://provider-rep.example/live/1.ts";
 
-    let (_, snapshot_identity, _) = manager
+    let (_, snapshot_identity, _, _) = manager
         .ensure_user_session_placeholder_with_identity(
             CreateUserSessionParams {
                 user: &user,
@@ -2183,7 +2183,7 @@ async fn bind_member_and_provider_with_identity_updates_both_fields_and_advances
     let addr: SocketAddr = "127.0.0.1:55424".parse().unwrap();
     let token = "tok-group-bind-ok";
 
-    let (_, snapshot_identity, _) = manager
+    let (_, snapshot_identity, _, _) = manager
         .ensure_user_session_placeholder_with_identity(
             CreateUserSessionParams {
                 user: &user,
@@ -2271,7 +2271,7 @@ async fn instant_grace_session_stays_registrable_after_refresh_at_the_limit() ->
 
     // The switch is admitted through an instant grace grant.
     assert!(manager.grant_grace(&user.username).await);
-    let (_, identity, _) = manager
+    let (_, identity, _, _) = manager
         .ensure_user_session_placeholder_with_identity(
             session_params("tok-switch", UserConnectionPermission::GracePeriod),
             None,
@@ -2757,7 +2757,7 @@ async fn ensure_placeholder_reports_created_only_for_the_inserting_call() {
         classic_fallback_token: None,
     };
 
-    let (first_version, first_identity, first_created) =
+    let (first_version, first_identity, first_created, _) =
         manager.ensure_user_session_placeholder_with_identity(params, None, false).await;
     assert_eq!((first_version, first_created), (1, true), "the inserting call reports created");
 
@@ -2775,7 +2775,7 @@ async fn ensure_placeholder_reports_created_only_for_the_inserting_call() {
         tp_session_id: None,
         classic_fallback_token: None,
     };
-    let (second_version, second_identity, second_created) =
+    let (second_version, second_identity, second_created, _) =
         manager.ensure_user_session_placeholder_with_identity(params, None, false).await;
     assert_eq!((second_version, second_created), (2, false), "the adopting call reports not created");
     assert_eq!(second_identity, first_identity, "adoption keeps the same incarnation");

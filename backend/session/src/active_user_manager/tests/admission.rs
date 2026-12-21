@@ -675,7 +675,7 @@ async fn release_unbound_session_reservation_ignores_stale_transition_version() 
     user.username = String::from("user-stale-release");
 
     let addr: SocketAddr = "127.0.0.1:55194".parse().unwrap();
-    let stale_version = manager
+    let (stale_version, _) = manager
         .ensure_user_session_placeholder(CreateUserSessionParams {
             user: &user,
             session_token: "tok-stale-release",
@@ -899,7 +899,7 @@ async fn replace_placeholder_cancel_after_return_removes_placeholder_via_caller_
         "the placeholder is committed when ownership passes to the caller"
     );
     let mut guard = PlaceholderCleanupGuard::new(Arc::clone(&manager), &username, "tok-new");
-    if let Some((version, identity, true)) = placeholder_info {
+    if let Some((version, identity, true, _)) = placeholder_info {
         guard.arm_with_pending_generation(identity, version, post_commit.placeholder_pending_generation);
     }
     drop(guard);

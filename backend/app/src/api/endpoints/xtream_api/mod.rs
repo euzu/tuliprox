@@ -823,6 +823,20 @@ async fn xtream_player_api_stream_with_query(
                 Some(playback_ext),
             )
         };
+        let resolve_vid = if item_type == PlaylistItemType::Catchup || m3u_timeshift.is_some() {
+            session_vid
+        } else {
+            virtual_id.get()
+        };
+        let session_key = crate::api::api_utils::resolve_token_for_route(
+            app_state,
+            fingerprint,
+            &user.username,
+            resolve_vid,
+            &session_key,
+            crate::api::api_utils::is_socket_bound_playback_session(item_type, Some(playback_ext)),
+        )
+        .await;
         let eviction_reentry_guard = if item_type == PlaylistItemType::Catchup
             || !crate::api::api_utils::is_socket_bound_playback_session(item_type, Some(playback_ext))
         {
@@ -1539,6 +1553,15 @@ pub(in crate::api) async fn xtream_player_api_stream_with_resolved_target(
         if let Some(station_id) = radio_station_id_for(&input, pli.override_source_url()) {
             let playback_session_token =
                 create_session_fingerprint(fingerprint, &user.username, virtual_id.get(), false);
+            let playback_session_token = crate::api::api_utils::resolve_token_for_route(
+                app_state,
+                fingerprint,
+                &user.username,
+                virtual_id.get(),
+                &playback_session_token,
+                false,
+            )
+            .await;
             return radio_stream_response_guarded(
                 fingerprint,
                 app_state,
@@ -1563,6 +1586,15 @@ pub(in crate::api) async fn xtream_player_api_stream_with_resolved_target(
         if let Some(channel_id) = tv_channel_id_for(&input, pli.override_source_url()) {
             let playback_session_token =
                 create_session_fingerprint(fingerprint, &user.username, virtual_id.get(), false);
+            let playback_session_token = crate::api::api_utils::resolve_token_for_route(
+                app_state,
+                fingerprint,
+                &user.username,
+                virtual_id.get(),
+                &playback_session_token,
+                false,
+            )
+            .await;
             let is_hls_request = stream_ext == Some(HLS_EXT);
             return tv_stream_response_guarded(
                 fingerprint,
@@ -1589,6 +1621,15 @@ pub(in crate::api) async fn xtream_player_api_stream_with_resolved_target(
         if pli.item_type.is_local() {
             let playback_session_token =
                 create_session_fingerprint(fingerprint, &user.username, virtual_id.get(), false);
+            let playback_session_token = crate::api::api_utils::resolve_token_for_route(
+                app_state,
+                fingerprint,
+                &user.username,
+                virtual_id.get(),
+                &playback_session_token,
+                false,
+            )
+            .await;
             return local_stream_response(
                 fingerprint,
                 app_state,
@@ -1660,6 +1701,16 @@ pub(in crate::api) async fn xtream_player_api_stream_with_resolved_target(
                 playback_ext,
             )
         };
+        let session_key = crate::api::api_utils::resolve_token_for_route(
+            app_state,
+            fingerprint,
+            &user.username,
+            session_vid,
+            &session_key,
+            effective_item_type != PlaylistItemType::Catchup
+                && crate::api::api_utils::is_socket_bound_playback_session(effective_item_type, playback_ext),
+        )
+        .await;
 
         // TODO how should we use fixed provider for hls in multi provider config?
 

@@ -77,7 +77,13 @@ pub(crate) async fn resolve_guarded_admission(
     // re-resolves under the connections write lock.
     let playback_session_token = app_state
         .active_users
-        .resolve_session_token(&user.username, &desired_token, fingerprint.tp_session_id.as_deref(), &classic_token)
+        .resolve_session_token(
+            &user.username,
+            virtual_id,
+            &desired_token,
+            &classic_token,
+            fingerprint.tp_session_id.as_deref(),
+        )
         .await;
     let transition_guard =
         app_state.active_users.acquire_playback_transition(&user.username, &playback_session_token).await;
@@ -98,6 +104,32 @@ pub(crate) async fn resolve_guarded_admission(
     )
     .await;
     GuardedAdmission { playback_session_token, transition_guard, admission, grace_mode, request_class }
+}
+
+/// Resolves the effective session token at route entry, before any transition
+/// gate or session lookup. The classic token is the counterpart of the desired
+/// token, or the desired token itself when it carries no header component.
+/// Callers thread the returned token through every later call.
+pub(crate) async fn resolve_token_for_route(
+    app_state: &AppState,
+    fingerprint: &Fingerprint,
+    username: &str,
+    virtual_id: u32,
+    desired_token: &str,
+    socket_bound: bool,
+) -> String {
+    let classic_token = classic_counterpart_token(fingerprint, desired_token, socket_bound)
+        .unwrap_or_else(|| desired_token.to_string());
+    app_state
+        .active_users
+        .resolve_session_token(
+            username,
+            virtual_id,
+            desired_token,
+            &classic_token,
+            fingerprint.tp_session_id.as_deref(),
+        )
+        .await
 }
 
 pub(crate) fn get_hls_session_ttl_secs(app_state: &Arc<AppState>) -> u64 {
@@ -211,7 +243,10 @@ pub(crate) fn tp_link_for_session_token(
             return (None, None);
         }
     }
-    (fingerprint.tp_session_id.clone(), classic_counterpart_token(fingerprint, token, socket_bound))
+    // Without a header the id carried by the token itself binds the session,
+    // so a header-less recreate of a tp token stays bound to that id.
+    let tp_session_id = fingerprint.tp_session_id.clone().or_else(|| token_tp_id.map(|id| Arc::from(id.as_str())));
+    (tp_session_id, classic_counterpart_token(fingerprint, token, socket_bound))
 }
 
 pub(crate) fn create_playback_session_fingerprint(

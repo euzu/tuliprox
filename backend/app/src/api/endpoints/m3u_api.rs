@@ -492,6 +492,16 @@ pub(in crate::api) async fn m3u_api_stream_loaded_dedicated(
     let session_vid = resolved_target.group().map_or(virtual_id.get(), |g| g.group_vid.get());
     let session_key =
         m3u_stream_session_key(fingerprint, &user.username, session_vid, &pli, stream_ext, archive_discriminator);
+    let session_key = crate::api::api_utils::resolve_token_for_route(
+        app_state,
+        fingerprint,
+        &user.username,
+        session_vid,
+        &session_key,
+        pli.item_type != PlaylistItemType::Catchup
+            && crate::api::api_utils::is_socket_bound_playback_session(pli.item_type, Some(extension)),
+    )
+    .await;
     let eviction_reentry_guard = if pli.item_type == PlaylistItemType::Catchup
         || !crate::api::api_utils::is_socket_bound_playback_session(pli.item_type, Some(extension))
     {
@@ -1546,6 +1556,15 @@ async fn m3u_api_catchup(
         let session_vid = classified.group().map_or(cand_pli.virtual_id.get(), |g| g.group_vid.get());
         let session_key =
             create_m3u_catchup_session_key(&fingerprint, &user.username, session_vid, &archive_discriminator);
+        let session_key = crate::api::api_utils::resolve_token_for_route(
+            &app_state,
+            &fingerprint,
+            &user.username,
+            session_vid,
+            &session_key,
+            false,
+        )
+        .await;
         handle_stream_failure_for_group(
             &app_state,
             &user.username,

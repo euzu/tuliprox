@@ -60,7 +60,8 @@ fingerprint and binds the id to it. If the fallback match is ambiguous, no adopt
 
 The header id only keys sessions. It is not a credential, it never triggers playback replacement, and the
 same-device rules (such as Same-IP eviction and socket reentry guards) keep using the client IP and fingerprint as
-before. Session tokens and logs hash the id before it is shown anywhere.
+before. Logs show only a short hash of a session token. The session token itself is exposed to the session owner
+and to admins, as classic session tokens already are.
 
 ## HLS and why it is especially noticeable
 

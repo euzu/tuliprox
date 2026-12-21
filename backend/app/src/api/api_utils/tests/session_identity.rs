@@ -2,7 +2,7 @@ use super::{
     allows_provider_pool_failover, create_catchup_session_key, create_classic_session_fingerprint,
     create_m3u_catchup_session_key, create_playback_session_fingerprint, create_session_fingerprint,
     create_test_app_state, create_test_fingerprint, create_test_live_channel, get_session_reservation_ttl_secs,
-    is_session_based_playback, is_socket_bound_playback_session,
+    is_session_based_playback, is_socket_bound_playback_session, tp_link_for_session_token,
 };
 use crate::{auth::Fingerprint, model::ProxyUserCredentials};
 use shared::{
@@ -334,4 +334,19 @@ fn catchup_keys_use_master_component_after_prefix() {
         create_m3u_catchup_session_key(&fp, "alice", 42, "archive|1700000000|0"),
         "m3u-catchup|tp:start-1|alice|42|archive|1700000000|0"
     );
+}
+
+#[test]
+fn tp_link_without_header_takes_id_from_tp_token() {
+    let addr: SocketAddr = "203.0.113.7:5000".parse().unwrap();
+    let fp = fingerprint_with("203.0.113.7|agent-a", "203.0.113.7", addr, None);
+
+    let (tp_session_id, classic_fallback_token) = tp_link_for_session_token(&fp, "tp:start-1|alice|42", false);
+    assert_eq!(tp_session_id.as_deref(), Some("start-1"));
+    assert_eq!(classic_fallback_token.as_deref(), Some("203.0.113.7|agent-a|alice|42"));
+
+    let (tp_session_id, classic_fallback_token) =
+        tp_link_for_session_token(&fp, "m3u-catchup|tp:start-1|alice|42|archive|1", false);
+    assert_eq!(tp_session_id.as_deref(), Some("start-1"));
+    assert_eq!(classic_fallback_token.as_deref(), Some("m3u-catchup|203.0.113.7|agent-a|alice|42|archive|1"));
 }

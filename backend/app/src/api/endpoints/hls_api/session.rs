@@ -820,7 +820,7 @@ pub(super) async fn prepare_hls_origin_runtime_with_new_account(
     debug!(
         "HLS origin account binding created: account={} owner={} work={} work_class={} grace={}",
         sanitize_sensitive_info(binding.account_name.as_ref()),
-        sanitize_sensitive_info(&binding.session_owner),
+        tuliprox_core::model::session_token_for_log(&binding.session_owner),
         work_kind.as_log_value(),
         work_class.as_log_value(),
         grace_state

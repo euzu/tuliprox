@@ -868,14 +868,14 @@ pub(super) async fn force_stream_response(
     if cleanup_addrs.is_empty() {
         debug_if_enabled!(
             "Forced reopen cleanup had no stale targets for item_type={item_type:?} session={} current_addr={}",
-            tuliprox_core::model::short_hash_for_log(&user_session.token),
+            tuliprox_core::model::session_token_for_log(&user_session.token),
             sanitize_sensitive_info(&fingerprint.addr.to_string())
         );
     } else {
         debug_if_enabled!(
             "Forced reopen cleanup releasing {} stale target(s) for item_type={item_type:?} session={} current_addr={}",
             cleanup_addrs.len(),
-            tuliprox_core::model::short_hash_for_log(&user_session.token),
+            tuliprox_core::model::session_token_for_log(&user_session.token),
             sanitize_sensitive_info(&fingerprint.addr.to_string())
         );
         cleanup_forced_reopen_addrs(app_state, &user_session.token, &cleanup_addrs).await;
@@ -1364,7 +1364,7 @@ pub(super) async fn try_shared_stream_response_if_any(
             tp_session_id,
             classic_fallback_token,
         };
-        if let Some(identity) = placeholder_identity {
+        let created_token = if let Some(identity) = placeholder_identity {
             let refreshed = if let Some(expected_binding) =
                 app_state.active_users.session_member_binding_if_current(&user.username, session_token, identity).await
             {
@@ -1379,17 +1379,19 @@ pub(super) async fn try_shared_stream_response_if_any(
             } else {
                 None
             };
-            if refreshed.is_none() {
+            let Some((token, _)) = refreshed else {
                 // Fence rejected: a concurrent writer already owns or ended this session.
                 // Dropping `stream_details` releases this request's shared subscription.
                 return Some(stream_admission_rejected_response(
                     crate::api::model::StreamAdmissionError::RegistrationRejected,
                     &user.username,
                 ));
-            }
+            };
+            token
         } else {
-            let _ = app_state.active_users.create_user_session_with_playback_id(session_params, playback_id).await;
-        }
+            app_state.active_users.create_user_session_with_playback_id(session_params, playback_id).await
+        };
+        let session_token = created_token.as_str();
         stream_channel.shared = true;
         stream_channel.shared_joined_existing = Some(true);
         // Joining an existing origin reuses its meter identity. When metrics are disabled

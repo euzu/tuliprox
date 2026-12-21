@@ -810,13 +810,13 @@ impl ActiveUserManager {
         session_token: Option<&str>,
         activate_unbound_session: bool,
         placeholder: Option<CreateUserSessionParams<'_>>,
-    ) -> (ConnectionAdmission, PlaybackIdReplacementEffect, Option<(u64, SessionIdentity, bool)>, ReplacementPostCommit)
-    {
+    ) -> (
+        ConnectionAdmission,
+        PlaybackIdReplacementEffect,
+        Option<(u64, SessionIdentity, bool, String)>,
+        ReplacementPostCommit,
+    ) {
         self.gc();
-        let guard_token = crate::admission::placeholder_guard_token(
-            session_token,
-            placeholder.as_ref().map(|params| params.session_token),
-        );
 
         let (
             admission,
@@ -838,6 +838,20 @@ impl ActiveUserManager {
             let mut divergence_snapshot = None;
             let mut admission = ConnectionAdmission::allowed(Some(ConnectionKind::Normal));
             let mut released_capacity = false;
+            // Resolve before the replacement scan: the session this request
+            // resolved to must never be evicted as the old playback-id owner.
+            let caller_token_owned: Option<String> = placeholder.as_ref().map(|params| {
+                user_connections.ended_sessions.remove(params.session_token);
+                let classic_token = params.classic_fallback_token.as_deref().unwrap_or(params.session_token);
+                user_connections.resolve_effective_token(
+                    username,
+                    params.virtual_id,
+                    params.session_token,
+                    classic_token,
+                    params.tp_session_id.as_deref(),
+                )
+            });
+            let session_token: Option<&str> = caller_token_owned.as_deref().or(session_token);
 
             if let Some(connection_data) = user_connections.by_key.get_mut(username) {
                 for session in &connection_data.sessions {
@@ -915,15 +929,15 @@ impl ActiveUserManager {
 
             let (mut placeholder_info, placeholder_pending_generation) =
                 if let Some(ref placeholder_params) = placeholder {
-                    let (version, identity, placeholder_divergence, created, pending_generation) = self
-                        .ensure_user_session_placeholder_in_data(
+                    let (version, identity, placeholder_divergence, created, pending_generation, effective_token) =
+                        self.ensure_user_session_placeholder_in_data(
                             &mut user_connections,
                             placeholder_params,
                             Some(playback_id),
                             true,
                         );
                     divergence_snapshot = placeholder_divergence;
-                    (Some((version, identity, created)), pending_generation)
+                    (Some((version, identity, created, effective_token)), pending_generation)
                 } else {
                     (None, None)
                 };
@@ -968,11 +982,11 @@ impl ActiveUserManager {
             // advanced the inserted placeholder's version: report
             // the version as committed, so every guard armed from
             // this info fences the session as it now stands.
-            if let Some((version, _, true)) = placeholder_info.as_mut() {
+            if let Some((version, _, true, effective_token)) = placeholder_info.as_mut() {
                 if let Some(session) = user_connections
                     .by_key
                     .get(username)
-                    .and_then(|data| data.sessions.iter().find(|session| session.token == guard_token))
+                    .and_then(|data| data.sessions.iter().find(|session| &session.token == effective_token))
                 {
                     *version = session.transition_version;
                 }

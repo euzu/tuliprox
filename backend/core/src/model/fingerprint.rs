@@ -21,9 +21,13 @@ fn validate_header(value: &str) -> Option<String> {
 }
 
 /// Validates a client-generated identifier value: 1 to 128 visible ASCII characters.
+/// The token delimiters `|` and `@` are rejected: both appear in session tokens.
 pub fn validate_client_id(value: &str) -> Option<&str> {
     let bytes = value.as_bytes();
-    if bytes.is_empty() || bytes.len() > MAX_CLIENT_ID_LEN || !bytes.iter().all(u8::is_ascii_graphic) {
+    if bytes.is_empty()
+        || bytes.len() > MAX_CLIENT_ID_LEN
+        || !bytes.iter().all(|byte| byte.is_ascii_graphic() && *byte != b'|' && *byte != b'@')
+    {
         return None;
     }
     Some(value)
@@ -34,6 +38,22 @@ pub fn short_hash_for_log(value: &str) -> String {
     let digest = blake3::hash(value.as_bytes());
     let bytes = digest.as_bytes();
     format!("{:02x}{:02x}{:02x}{:02x}", bytes[0], bytes[1], bytes[2], bytes[3])
+}
+
+/// Log form of a session token or lease owner: the client id of every
+/// `tp:<id>` component is replaced by its short hash, the rest stays readable.
+pub fn session_token_for_log(token: &str) -> String {
+    let mut out = String::with_capacity(token.len());
+    let mut rest = token;
+    while let Some(start) = rest.find("tp:") {
+        let (head, tail) = rest.split_at(start + 3);
+        out.push_str(head);
+        let end = tail.find(['|', '@']).unwrap_or(tail.len());
+        out.push_str(&short_hash_for_log(&tail[..end]));
+        rest = &tail[end..];
+    }
+    out.push_str(rest);
+    out
 }
 
 /// The client identity a request is attributed to.
@@ -199,10 +219,12 @@ mod tests {
     #[test]
     fn invalid_header_ids_fall_back_to_none() {
         let long = "x".repeat(129);
-        for value in [long.as_str(), "", "has space"] {
+        for value in [long.as_str(), "", "has space", "a|b", "x@1.2.3.4:5000", "x|archive|1"] {
             let fp = Fingerprint::from_headers_and_addr(&headers_with(value), addr());
             assert_eq!(fp.tp_session_id, None, "value: {value:?}");
         }
+        assert_eq!(validate_client_id("a|b"), None);
+        assert_eq!(validate_client_id("x@1.2.3.4:5000"), None);
         assert_eq!(validate_client_id("has space"), None);
         assert_eq!(validate_client_id(""), None);
         assert_eq!(validate_client_id(&"x".repeat(129)), None);
@@ -247,5 +269,20 @@ mod tests {
         assert_eq!(with_id.classic_component(false), "203.0.113.7|agent");
         assert_eq!(with_id.master_component(false), "tp:client-start-1");
         assert_eq!(with_id.master_component(true), "tp:client-start-1@203.0.113.7:5000");
+    }
+}
+
+#[cfg(test)]
+mod session_token_log_tests {
+    use super::{session_token_for_log, short_hash_for_log};
+
+    #[test]
+    fn session_token_for_log_hashes_only_the_client_id() {
+        let hashed = short_hash_for_log("start-1");
+        assert_eq!(session_token_for_log("tp:start-1|alice|42"), format!("tp:{hashed}|alice|42"));
+        assert_eq!(session_token_for_log("tp:start-1@1.2.3.4:5|alice|42"), format!("tp:{hashed}@1.2.3.4:5|alice|42"));
+        assert_eq!(session_token_for_log("catchup|tp:start-1|alice|42"), format!("catchup|tp:{hashed}|alice|42"));
+        assert_eq!(session_token_for_log("hls-cache:abc"), "hls-cache:abc");
+        assert_eq!(session_token_for_log("1.2.3.4|ua|alice|42"), "1.2.3.4|ua|alice|42");
     }
 }

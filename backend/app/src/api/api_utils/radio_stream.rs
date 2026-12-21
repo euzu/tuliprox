@@ -9,7 +9,7 @@
 
 use super::{
     activate_local_file_stream, admit_local_file_connection, create_session_fingerprint_u64,
-    mark_response_as_uncompressed, resolve_playback_request_admission, EvictionReentryGuard,
+    mark_response_as_uncompressed, resolve_playback_request_admission, resolve_token_for_route, EvictionReentryGuard,
 };
 use crate::{
     api::model::{AppState, BoxedProviderStream, VisibleRadioStation},
@@ -369,6 +369,9 @@ pub(crate) async fn serve_visible_radio_station(
         })
     });
     let session_token = station_session_token(fingerprint, &credentials.username, station);
+    let session_token =
+        resolve_token_for_route(state, fingerprint, &credentials.username, station.virtual_id, &session_token, false)
+            .await;
     let transition_guard = state.active_users.acquire_playback_transition(&credentials.username, &session_token).await;
     let user_session = state.active_users.get_and_update_user_session(&credentials.username, &session_token).await;
     if !radio_station_request_valid(state, &input, &station.id).await {

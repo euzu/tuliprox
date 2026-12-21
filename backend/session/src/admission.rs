@@ -189,7 +189,7 @@ pub async fn resolve_playback_request_admission_with_placeholder(
     crate::ConnectionAdmission,
     Option<crate::GraceMode>,
     PlaybackRequestClass,
-    Option<(u64, crate::SessionIdentity, bool)>,
+    Option<(u64, crate::SessionIdentity, bool, String)>,
 ) {
     let request_class =
         classify_playback_request(PlaybackRequestFacts { existing_session: user_session, prepare_only, terminate });
@@ -640,25 +640,25 @@ fn placeholder_cleanup_guard(
     username: &str,
     session_token: Option<&str>,
     placeholder_token: Option<&str>,
-    placeholder_info: Option<(u64, crate::SessionIdentity, bool)>,
+    placeholder_info: Option<&(u64, crate::SessionIdentity, bool, String)>,
 ) -> PlaceholderCleanupGuard {
-    let mut guard = PlaceholderCleanupGuard::new(
-        Arc::clone(&adm.active_users),
-        username,
-        &placeholder_guard_token(session_token, placeholder_token),
-    );
-    if let Some((version, identity, true)) = placeholder_info {
-        guard.arm(identity, version);
+    let effective_token = placeholder_info.map(|(_, _, _, token)| token.as_str());
+    let guard_token =
+        effective_token.map_or_else(|| placeholder_guard_token(session_token, placeholder_token), str::to_string);
+    let mut guard = PlaceholderCleanupGuard::new(Arc::clone(&adm.active_users), username, &guard_token);
+    if let Some((version, identity, true, _)) = placeholder_info {
+        guard.arm(*identity, *version);
     }
     guard
 }
 
+#[expect(clippy::too_many_lines, reason = "Strategy walk and placeholder guard ownership share one flow.")]
 pub async fn resolve_admission_with_strategies_with_placeholder(
     adm: &AdmissionCtx,
     request: AdmissionRequest<'_>,
     playback_id: Option<&str>,
     placeholder: Option<crate::CreateUserSessionParams<'_>>,
-) -> (AdmissionStrategyResolution, Option<(u64, crate::SessionIdentity, bool)>) {
+) -> (AdmissionStrategyResolution, Option<(u64, crate::SessionIdentity, bool, String)>) {
     use shared::model::UserConnectionPermission;
 
     let username = request.username;
@@ -727,8 +727,13 @@ pub async fn resolve_admission_with_strategies_with_placeholder(
     };
     // The strategy walk below suspends before the placeholder info
     // reaches the caller, so guard it until ownership passes on.
-    let mut cleanup_guard =
-        placeholder_cleanup_guard(adm, username, request.session_token, placeholder_token.as_deref(), placeholder_info);
+    let mut cleanup_guard = placeholder_cleanup_guard(
+        adm,
+        username,
+        request.session_token,
+        placeholder_token.as_deref(),
+        placeholder_info.as_ref(),
+    );
 
     if admission.permission() != UserConnectionPermission::Exhausted {
         debug!("Admission became available while waiting on the admission gate for user {username}");

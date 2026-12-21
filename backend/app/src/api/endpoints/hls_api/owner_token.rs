@@ -204,7 +204,7 @@ pub(super) fn hls_session_hint_matches_requester(
 ) -> bool {
     fn without_first_component(identity: &str) -> Option<&str> { identity.split_once('|').map(|(_, rest)| rest) }
     fn tp_hint_id(base: &str) -> Option<&str> {
-        base.strip_prefix("tp:").and_then(|rest| rest.split_once('|')).map(|(id, _)| id)
+        base.strip_prefix("tp:").map(|rest| rest.split(['|', '@']).next().unwrap_or_default())
     }
     let Some((_, user_agent)) = fingerprint.key.split_once('|') else {
         return false;
@@ -218,7 +218,8 @@ pub(super) fn hls_session_hint_matches_requester(
             return false;
         };
         let archive_at = |identity: &str| rest.strip_prefix(identity).is_some_and(|archive| archive.starts_with('|'));
-        if archive_at(&classic_identity) {
+        // A tp hint never matches via the classic identity
+        if !hint_is_tp && archive_at(&classic_identity) {
             return true;
         }
         return hint_is_tp
@@ -237,7 +238,7 @@ pub(super) fn hls_session_hint_matches_requester(
     let Some(hint_identity) = without_first_component(base) else {
         return false;
     };
-    if hint_identity == classic_identity {
+    if !base.starts_with("tp:") && hint_identity == classic_identity {
         return true;
     }
     base.starts_with("tp:")
@@ -368,7 +369,10 @@ pub(super) async fn recreate_hls_session_from_token(
     // Only an expired session comes back; an evicted, kicked or terminated one stays ended,
     // otherwise two devices over the connection limit would keep evicting each other.
     if app_state.active_users.is_session_ended(hint).await {
-        debug_if_enabled!("HLS session recreate refused for ended session {}", sanitize_sensitive_info(hint));
+        debug_if_enabled!(
+            "HLS session recreate refused for ended session {}",
+            tuliprox_core::model::session_token_for_log(hint)
+        );
         return StatusCode::BAD_REQUEST.into_response();
     }
 
@@ -540,6 +544,16 @@ mod tests {
         assert!(!hls_session_hint_matches_requester(&other_header, "alice", 42, hint));
         assert!(!hls_session_hint_matches_requester(&header_less, "alice", 43, hint));
         assert!(!hls_session_hint_matches_requester(&header_less, "bob", 42, hint));
+    }
+
+    #[test]
+    fn tp_hint_never_matches_via_classic_identity() {
+        let other_header = hint_fingerprint("203.0.113.7|agent-a", "203.0.113.7", "203.0.113.7:5000", Some("start-2"));
+        let live_hint = "tp:start-1|agent-a|alice|42|hls|0123456789abcdef";
+        let catchup_hint = "m3u-catchup|tp:start-1|agent-a|alice|42|archive|1";
+
+        assert!(!hls_session_hint_matches_requester(&other_header, "alice", 42, live_hint));
+        assert!(!hls_session_hint_matches_requester(&other_header, "alice", 42, catchup_hint));
     }
 
     #[test]

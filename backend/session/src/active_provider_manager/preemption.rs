@@ -233,7 +233,7 @@ impl ActiveProviderManager {
                         debug_if_enabled!(
                             "Provider affinity kept: provider={} owner={} playback_kind={}",
                             sanitize_sensitive_info(&affinity_provider),
-                            sanitize_sensitive_info(owner),
+                            tuliprox_core::model::session_token_for_log(owner),
                             params.lease.map_or_else(|| "-".to_string(), |lease| lease.kind.to_string())
                         );
                         return Some(handle);
@@ -241,7 +241,7 @@ impl ActiveProviderManager {
                     debug_if_enabled!(
                         "Provider affinity unavailable, using lineup: provider={} owner={}",
                         sanitize_sensitive_info(&affinity_provider),
-                        sanitize_sensitive_info(owner)
+                        tuliprox_core::model::session_token_for_log(owner)
                     );
                 }
                 None => {}

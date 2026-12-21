@@ -14,7 +14,7 @@
 
 use super::{
     activate_session_before_stream_open_with_playback_id, effective_playback_id_for_user, get_hls_session_ttl_secs,
-    mark_response_as_uncompressed, tp_link_for_session_token, SessionActivationRequest,
+    mark_response_as_uncompressed, resolve_token_for_route, tp_link_for_session_token, SessionActivationRequest,
 };
 use crate::{
     api::{
@@ -208,6 +208,9 @@ impl TvViewerSessionGuard {
         }
     }
 
+    /// Points the guard at the resolved session token.
+    fn retarget(&mut self, session_token: &str) { self.session_token = session_token.to_string(); }
+
     /// Records the identity of the session this request created,
     /// before any later suspension point of the activation.
     fn note_created(&mut self, identity: Option<tuliprox_session::SessionIdentity>) {
@@ -361,14 +364,14 @@ async fn tv_ts_response_guarded(
     } else {
         connection_permission
     };
-    let owned_token = match playback_session_token {
+    let mut owned_token = match playback_session_token {
         Some(token) => token.to_string(),
         None => format!("ts:{}:{}", pli.virtual_id, TS_TOKEN_COUNTER.fetch_add(1, Ordering::Relaxed)),
     };
     let guard_token = if playback_session_token.is_some() { Some(owned_token.as_str()) } else { None };
     let mut session_guard = tv_viewer_guard(app_state, &user.username, guard_token, transition_guard);
     if playback_session_token.is_some() {
-        if let Ok((created, identity)) = activate_tv_viewer_session(
+        if let Ok((created, identity, token)) = activate_tv_viewer_session(
             fingerprint,
             app_state,
             &pli,
@@ -384,6 +387,8 @@ async fn tv_ts_response_guarded(
         )
         .await
         {
+            owned_token = token;
+            session_guard.retarget(&owned_token);
             session_guard.activate_completed(created, identity);
         } else {
             // Activation already cleaned up its own session:
@@ -591,6 +596,7 @@ async fn tv_admission_failure_response(
 /// the idle timeout releases it. An exhausted activation answers
 /// the admission failure manifest.
 #[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_lines, reason = "Viewer activation, session creation and counted lease share one flow.")]
 async fn activate_tv_viewer_session(
     fingerprint: &Fingerprint,
     app_state: &Arc<AppState>,
@@ -604,7 +610,17 @@ async fn activate_tv_viewer_session(
     request_class: Option<super::PlaybackRequestClass>,
     granted_grace_mode: Option<crate::api::model::GraceMode>,
     session_guard: &mut TvViewerSessionGuard,
-) -> Result<(bool, Option<tuliprox_session::SessionIdentity>), Box<Response<Body>>> {
+) -> Result<(bool, Option<tuliprox_session::SessionIdentity>, String), Box<Response<Body>>> {
+    let resolved_token = resolve_token_for_route(
+        app_state,
+        fingerprint,
+        &user.username,
+        pli.virtual_id,
+        session_token,
+        PlaylistItemType::LiveHls.uses_socket_bound_session(),
+    )
+    .await;
+    let session_token = resolved_token.as_str();
     let existing_session = app_state.active_users.get_and_update_user_session(&user.username, session_token).await;
     let existed_before = existing_session.is_some();
     // A provisional session of this very request already owns its grace
@@ -619,7 +635,7 @@ async fn activate_tv_viewer_session(
         if provisional_session_matches(session, input.name.as_ref(), pli.virtual_id)
             && connection_permission != UserConnectionPermission::Exhausted
         {
-            return Ok((false, Some(session.identity())));
+            return Ok((false, Some(session.identity()), resolved_token.clone()));
         }
     }
     let socket_bound = PlaylistItemType::LiveHls.uses_socket_bound_session();
@@ -643,6 +659,8 @@ async fn activate_tv_viewer_session(
         playback_id,
     )
     .await;
+    let activated_token = activation.session_token.clone();
+    let session_token = activated_token.as_str();
     if activation.admission.permission() == UserConnectionPermission::Exhausted {
         // Only a placeholder this activation inserted may end here:
         // a reused placeholder belongs to the request that created
@@ -678,11 +696,13 @@ async fn activate_tv_viewer_session(
     };
     let placeholder_created = activation.placeholder_created;
     let has_placeholder = activation.placeholder_identity.is_some();
+    let mut created_token: Option<String> = None;
     let created_identity = if let Some(identity) = activation.placeholder_identity {
         // Publish before the registration suspension, but only for
         // a placeholder this request inserted: a cancel here ends
         // exactly that placeholder, never a reused live session.
         if placeholder_created {
+            session_guard.retarget(session_token);
             session_guard.note_created(Some(identity));
         }
         // A rejected fenced registration means the placeholder
@@ -696,17 +716,28 @@ async fn activate_tv_viewer_session(
         if registered.is_none() {
             return Err(tv_admission_failure_response(app_state, fingerprint, user, pli, input, req_headers).await);
         }
-        registered.map(|(_, session_identity)| session_identity)
+        registered.map(|(token, session_identity)| {
+            created_token = Some(token);
+            session_identity
+        })
     } else {
         // Checked creation returns its identity: no lookup suspension before publishing.
         let created =
             app_state.active_users.create_user_session_checked_with_playback_id(params, None, playback_id).await;
-        let identity = created.map(|(_, identity)| identity);
+        let identity = created.map(|(token, identity)| {
+            created_token = Some(token);
+            identity
+        });
         if !existed_before {
+            if let Some(token) = &created_token {
+                session_guard.retarget(token);
+            }
             session_guard.note_created(identity);
         }
         identity
     };
+    let created_token = created_token.unwrap_or_else(|| activated_token.clone());
+    let session_token = created_token.as_str();
     if !apply_admission_activation(app_state, user, session_token, created_identity, activation.admission.permission())
         .await
     {
@@ -720,7 +751,7 @@ async fn activate_tv_viewer_session(
         return Err(tv_admission_failure_response(app_state, fingerprint, user, pli, input, req_headers).await);
     }
     let session_created = if has_placeholder { placeholder_created } else { !existed_before };
-    Ok((session_created, created_identity))
+    Ok((session_created, created_identity, created_token))
 }
 
 /// Headers-only answer of a HEAD probe on a TV entry or token
@@ -761,6 +792,7 @@ pub(crate) async fn tv_entry_head_response(
 /// playlist. Non-HLS requests (`.ts`, the `HDHomeRun` tune shape
 /// included) stream the shared channel remuxer instead.
 #[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_lines, reason = "TV entry admission, activation and playlist watch share one flow.")]
 pub(crate) async fn tv_stream_response_guarded(
     fingerprint: &Fingerprint,
     app_state: &Arc<AppState>,
@@ -829,6 +861,7 @@ pub(crate) async fn tv_stream_response_guarded(
     };
 
     let mut session_guard = tv_viewer_guard(app_state, &user.username, playback_session_token, transition_guard);
+    let mut resolved_session_token: Option<String> = playback_session_token.map(str::to_string);
     if let Some(session_token) = playback_session_token {
         match activate_tv_viewer_session(
             fingerprint,
@@ -846,7 +879,9 @@ pub(crate) async fn tv_stream_response_guarded(
         )
         .await
         {
-            Ok((created, identity)) => {
+            Ok((created, identity, token)) => {
+                session_guard.retarget(&token);
+                resolved_session_token = Some(token);
                 session_guard.activate_completed(created, identity);
             }
             Err(response) => {
@@ -858,7 +893,7 @@ pub(crate) async fn tv_stream_response_guarded(
         }
     }
 
-    let session_token = playback_session_token.unwrap_or("");
+    let session_token = resolved_session_token.as_deref().unwrap_or("");
     let base_url = app_state.app_config.get_user_server_info(user).map_or_else(String::new, |info| info.get_base_url());
     let target_ref = TvPlaylistTarget {
         base_url: &base_url,
@@ -880,7 +915,7 @@ pub(crate) async fn tv_stream_response_guarded(
         }
         Err(error) => {
             if let Some(identity) = session_guard.armed_identity() {
-                if let Some(session_token) = playback_session_token {
+                if let Some(session_token) = resolved_session_token.as_deref() {
                     app_state.active_users.terminate_session_if_identity(&user.username, session_token, identity).await;
                     session_guard.disarm();
                 }

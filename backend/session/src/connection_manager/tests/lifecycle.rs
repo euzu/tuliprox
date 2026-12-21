@@ -658,7 +658,7 @@ async fn shared_cleanup_registration_with_stale_identity_is_rejected_with_regist
     user.max_connections = 2;
     let session_token = "tok-shared-cleanup-fence";
 
-    let (_, stale_identity, _) = manager
+    let (_, stale_identity, _, _) = manager
         .user_manager
         .ensure_user_session_placeholder_with_identity(
             CreateUserSessionParams {

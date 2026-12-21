@@ -21,8 +21,8 @@ use crate::{
         api_utils::{
             activate_local_file_stream, admit_local_file_connection, allowed_library_roots, apply_stream_throttle,
             create_session_fingerprint_u64, library_path_open_nofollow, local_stream_response_guarded,
-            mark_response_as_uncompressed, resolve_playback_request_admission, AllowedLibraryRoot,
-            EvictionReentryGuard, PlaybackRequestClass,
+            mark_response_as_uncompressed, resolve_playback_request_admission, resolve_token_for_route,
+            AllowedLibraryRoot, EvictionReentryGuard, PlaybackRequestClass,
         },
         model::{AppState, BoxedProviderStream, ConnectionKind, StreamError, TranscodePermit},
     },
@@ -414,6 +414,7 @@ async fn track_stream_setup(
     let credentials = &user.credentials;
     let virtual_id = track_virtual_id(track);
     let token = track_session_token(&req.fingerprint, &user.username, track);
+    let token = resolve_token_for_route(&req.state, &req.fingerprint, &user.username, virtual_id, &token, false).await;
     let user_session = req.state.active_users.get_and_update_user_session(&user.username, &token).await;
     let (admission, grace_mode, request_class) = resolve_playback_request_admission(
         &req.state.admission_ctx(),
@@ -474,6 +475,15 @@ async fn serve_track_file(
     // path, and hand it to the local stream path so admission and
     // activation stay inside one guard hold.
     let session_token = track_session_token(&req.fingerprint, &user.username, track);
+    let session_token = resolve_token_for_route(
+        &req.state,
+        &req.fingerprint,
+        &user.username,
+        track_virtual_id(track),
+        &session_token,
+        false,
+    )
+    .await;
     let transition_guard = acquire_track_transition(&req.state, &user.username, &session_token).await;
     let setup = match track_stream_setup(req, track, user, checked_path).await {
         Ok(setup) => setup,
@@ -664,6 +674,9 @@ async fn serve_transcoded(
     let source_path = checked_file.path.clone();
     let credentials = &user.credentials;
     let token = track_session_token(&req.fingerprint, &user.username, track);
+    let token =
+        resolve_token_for_route(&req.state, &req.fingerprint, &user.username, track_virtual_id(track), &token, false)
+            .await;
     // One deadline covers the transition guard and the permit wait,
     // so the two waits cannot stack past TRANSCODE_WAIT.
     let deadline = tokio::time::Instant::now() + TRANSCODE_WAIT;

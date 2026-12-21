@@ -10,8 +10,8 @@ use crate::{
         api_utils::{
             connection_priority_for_kind, create_m3u_catchup_session_key, create_playback_session_fingerprint,
             failover_group::SelectionMode, get_hls_session_ttl_secs, resolve_playback_request_admission,
-            resolve_stalker_stream_for_account, select_provider_stream_url, tp_link_for_session_token,
-            EvictionReentryGuard,
+            resolve_stalker_stream_for_account, resolve_token_for_route, select_provider_stream_url,
+            tp_link_for_session_token, EvictionReentryGuard,
         },
         model::{
             hls_custom_video_manifest_response_with_virtual_id, hls_provisioning_discontinuity_sequence,
@@ -190,6 +190,8 @@ pub(in crate::api::endpoints::hls_api) async fn try_reserve_hls_virtual_entry_or
             create_m3u_catchup_session_key(fingerprint, &user.username, virtual_id, &format!("archive|{timestamp}|0"))
         },
     );
+    let session_token =
+        resolve_token_for_route(app_state, fingerprint, &user.username, virtual_id, &session_token, false).await;
     let (connection_admission, _, _) = resolve_playback_request_admission(
         &app_state.admission_ctx(),
         user,

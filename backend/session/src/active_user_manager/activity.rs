@@ -126,17 +126,19 @@ impl ActiveUserManager {
         let stream_log_value = || sanitize_sensitive_info(stream_url);
         let username = user.username.clone();
         let mut user_connections = self.write_connections().await;
-        if fence.is_some() && user_connections.is_token_ended(session_token) {
-            return Err(session_token.to_string());
-        }
         // Re-resolve under the write lock: a concurrent request may have committed
         // the session this token adopts or binds since the caller resolved it.
         let classic_token = classic_fallback_token.as_deref().unwrap_or(session_token);
-        let effective_token = if fence.is_some() {
-            session_token.to_string()
-        } else {
-            user_connections.resolve_effective_token(&username, session_token, tp_session_id.as_deref(), classic_token)
-        };
+        let effective_token = user_connections.resolve_effective_token(
+            &username,
+            virtual_id,
+            session_token,
+            classic_token,
+            tp_session_id.as_deref(),
+        );
+        if fence.is_some() && user_connections.is_token_ended(&effective_token) {
+            return Err(effective_token);
+        }
         let entry_created = !user_connections.by_key.contains_key(&username);
         let connection_data = user_connections.by_key.entry(username.clone()).or_insert_with(|| {
             debug_if_enabled!("Creating first session for user {username} {}", stream_log_value());
@@ -171,7 +173,7 @@ impl ActiveUserManager {
                 }) {
                     debug_if_enabled!(
                         "Refusing to refresh stale HLS session {} for user {} (url: {})",
-                        tuliprox_core::model::short_hash_for_log(&session.token),
+                        tuliprox_core::model::session_token_for_log(&session.token),
                         user.username,
                         stream_log_value()
                     );
@@ -241,7 +243,7 @@ impl ActiveUserManager {
         if fence.is_some() {
             debug_if_enabled!(
                 "Refusing to recreate missing HLS session {} for user {} (url: {})",
-                tuliprox_core::model::short_hash_for_log(session_token),
+                tuliprox_core::model::session_token_for_log(session_token),
                 user.username,
                 stream_log_value()
             );
@@ -325,20 +327,23 @@ impl ActiveUserManager {
     }
 
     /// Resolves the effective session token for one request before any transition
-    /// gate is taken. Creation re-resolves under the write lock, so this read only
-    /// needs to steer gate and lookup choices.
+    /// gate is taken, under the connections write lock. Adoption binds the header
+    /// id in the same write. Creation re-resolves under the write lock, so a race
+    /// between this read and creation still lands on the same session.
     pub async fn resolve_session_token(
         &self,
         username: &str,
+        virtual_id: u32,
         desired_token: &str,
+        classic_token: &str,
         tp_session_id: Option<&str>,
-        classic_fallback_token: &str,
     ) -> String {
-        self.connections.read().await.resolve_effective_token(
+        self.write_connections().await.resolve_effective_token(
             username,
+            virtual_id,
             desired_token,
+            classic_token,
             tp_session_id,
-            classic_fallback_token,
         )
     }
 

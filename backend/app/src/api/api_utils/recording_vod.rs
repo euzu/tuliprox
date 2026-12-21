@@ -15,7 +15,8 @@
 
 use super::{
     activate_local_file_stream, admit_local_file_connection, apply_stream_throttle, create_session_fingerprint,
-    effective_playback_id_for_user, resolve_playback_request_admission_with_playback_id, EvictionReentryGuard,
+    effective_playback_id_for_user, resolve_playback_request_admission_with_playback_id, resolve_token_for_route,
+    EvictionReentryGuard,
 };
 use crate::{
     api::{
@@ -331,6 +332,8 @@ pub(crate) async fn serve_recording_vod(
     let item = recording_vod_item(&entry);
     let stream_channel = create_stream_channel_with_type(target.id, &item, PlaylistItemType::Video);
     let playback_session_token = create_session_fingerprint(fingerprint, &user.username, vod_id, false);
+    let playback_session_token =
+        resolve_token_for_route(app_state, fingerprint, &user.username, vod_id, &playback_session_token, false).await;
     // The same transition guard the local-file path takes: admission and activation of
     // one session must not interleave with another request of that session.
     let _transition_guard =

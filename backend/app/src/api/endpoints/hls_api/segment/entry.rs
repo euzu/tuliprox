@@ -608,7 +608,7 @@ pub(in crate::api) async fn handle_hls_stream_request(
         if session_headers == tuliprox_session::SessionProviderHeaders::NoSession {
             debug_if_enabled!(
                 "HLS session {} changed while resolving pinned provider {}",
-                tuliprox_core::model::short_hash_for_log(&session.token),
+                tuliprox_core::model::session_token_for_log(&session.token),
                 sanitize_sensitive_info(&pinned_provider)
             );
             return axum::http::StatusCode::SERVICE_UNAVAILABLE.into_response();
@@ -656,7 +656,7 @@ pub(in crate::api) async fn handle_hls_stream_request(
         let Some((session_token, post_refresh_identity)) = session_refresh else {
             debug_if_enabled!(
                 "HLS session {} changed while resolving pinned provider {}; retrying",
-                tuliprox_core::model::short_hash_for_log(&session.token),
+                tuliprox_core::model::session_token_for_log(&session.token),
                 sanitize_sensitive_info(&pinned_provider)
             );
             return StatusCode::SERVICE_UNAVAILABLE.into_response();
@@ -821,7 +821,7 @@ pub(in crate::api) async fn handle_hls_stream_request(
 
         app_state.active_provider.refresh_adaptive_playback_lease(
             &provider_name,
-            &user_session_token,
+            &session_token,
             playback_kind,
             hls_session_ttl_secs,
         );

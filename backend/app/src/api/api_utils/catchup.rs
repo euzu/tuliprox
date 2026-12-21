@@ -1,4 +1,7 @@
-use super::{get_stream_config_u64, mark_response_as_uncompressed, tp_link_for_session_token, try_unwrap_body};
+use super::{
+    get_stream_config_u64, mark_response_as_uncompressed, resolve_token_for_route, tp_link_for_session_token,
+    try_unwrap_body,
+};
 use crate::{
     api::{
         endpoints::hls_api::{hls_media_playlist_wrap_enabled, wrap_media_playlist, HlsMediaPlaylistWrap},
@@ -68,6 +71,9 @@ pub(super) async fn detected_catchup_hls_response(
         placeholder_identity,
         bound_member,
     } = params;
+    let resolved_token =
+        resolve_token_for_route(app_state, fingerprint, &user.username, virtual_id.get(), session_token, false).await;
+    let session_token = resolved_token.as_str();
 
     let Some(provider) = stream_details.provider_name.clone() else {
         cleanup_failed_detected_catchup_hls(app_state, &mut stream_details, &user.username, session_token).await;

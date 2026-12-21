@@ -312,7 +312,7 @@ async fn detected_catchup_hls_fence_rejection_leaves_winning_session_and_reserva
     let session_token = "catchup-race-token";
     let initial_url = "http://provider-1.example/timeshift/1.ts";
 
-    let (_, stale_identity, _) = app_state
+    let (_, stale_identity, _, _) = app_state
         .active_users
         .ensure_user_session_placeholder_with_identity(
             CreateUserSessionParams {
