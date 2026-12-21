@@ -15,6 +15,8 @@
 - **24/7 TV channels are available.** A `tv_channel` input turns matching local library entries into
   continuous live channels with a schedule, served as HLS or MPEG-TS. See
   [TV Channels](docs/src/configuration/tv-channels.md).
+- Idle TV catalog snapshots now expire after their TTL, and idle radio stations release their playout and
+  runtime after the idle stop; the next watch or listen reloads them.
 - TS TV viewers start further behind the live edge, so playback no longer stalls between encoder chunks.
 - The per-user connection limit now counts TV viewers correctly, and eviction can replace a TV viewer
   to free a slot.

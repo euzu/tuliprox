@@ -2814,10 +2814,15 @@ type CatalogCache =
 pub struct TvRegistry {
     channels: Mutex<HashMap<String, Arc<TvChannel>>>,
     limiter: Mutex<TranscodeLimiter>,
-    catalogs: Mutex<CatalogCache>,
+    /// Per-input catalog snapshots. A snapshot stays resident for
+    /// `CATALOG_TTL` after it is stored; the expiry timer armed at
+    /// store time drops it then. Invalidation and shutdown clear
+    /// every snapshot at once.
+    catalogs: Arc<Mutex<CatalogCache>>,
     /// Bumped by every invalidation. A scan that started before
-    /// the bump never repopulates the cache afterwards.
-    catalog_generation: Mutex<u64>,
+    /// the bump never repopulates the cache afterwards. The
+    /// counter itself stays resident for the registry lifetime.
+    catalog_generation: Arc<Mutex<u64>>,
     /// Serializes sync against shutdown so a reload landing during
     /// teardown cannot re-register drained channels.
     lifecycle_lock: Mutex<()>,
@@ -2834,8 +2839,8 @@ impl TvRegistry {
         Self {
             channels: Mutex::new(HashMap::new()),
             limiter: Mutex::new(TranscodeLimiter::new(permits)),
-            catalogs: Mutex::new(HashMap::new()),
-            catalog_generation: Mutex::new(0),
+            catalogs: Arc::new(Mutex::new(HashMap::new())),
+            catalog_generation: Arc::new(Mutex::new(0)),
             lifecycle_lock: Mutex::new(()),
             shut_down: std::sync::atomic::AtomicBool::new(false),
             storage_dir: Mutex::new(String::new()),
@@ -2917,9 +2922,33 @@ impl TvRegistry {
         if *current != generation {
             return false;
         }
-        let mut catalogs = self.catalogs.lock().await;
-        catalogs.retain(|_, (at, _, _)| at.elapsed() < CATALOG_TTL);
-        catalogs.insert(key, (tokio::time::Instant::now(), entries, videos));
+        let stored_at = tokio::time::Instant::now();
+        {
+            let mut catalogs = self.catalogs.lock().await;
+            catalogs.retain(|_, (at, _, _)| at.elapsed() < CATALOG_TTL);
+            catalogs.insert(key.clone(), (stored_at, entries, videos));
+        }
+        drop(current);
+        // Arm the TTL expiry at store time: an idle server must
+        // not hold catalog snapshots between watches, and no later
+        // call is guaranteed to run the expiry check. The timer
+        // drops only the snapshot it was armed for, fenced on the
+        // generation and the store instant, so a newer snapshot
+        // under the same key keeps its own timer.
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let catalogs = Arc::clone(&self.catalogs);
+            let catalog_generation = Arc::clone(&self.catalog_generation);
+            handle.spawn(async move {
+                tokio::time::sleep_until(stored_at + CATALOG_TTL).await;
+                if *catalog_generation.lock().await != generation {
+                    return;
+                }
+                let mut catalogs = catalogs.lock().await;
+                if catalogs.get(&key).is_some_and(|(at, _, _)| *at == stored_at) {
+                    catalogs.remove(&key);
+                }
+            });
+        }
         true
     }
 
@@ -6106,6 +6135,85 @@ mod tests {
             .await;
         assert!(stored);
         assert_eq!(registry.catalogs.lock().await.get(&("test-tv".to_string(), Vec::new())).unwrap().1.len(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn tv_catalog_snapshot_expires_after_ttl_without_access() {
+        let registry = TvRegistry::new(4);
+        let generation = *registry.catalog_generation.lock().await;
+        let key = ("test-tv".to_string(), Vec::new());
+        let stored = registry
+            .store_catalog_if_current(
+                generation,
+                key.clone(),
+                Arc::new(vec![fake_entry("movie-1", "/media/movie.mp4", 3_600_000)]),
+                Arc::new(HashMap::new()),
+            )
+            .await;
+        assert!(stored);
+        assert_eq!(registry.catalogs.lock().await.get(&key).unwrap().1.len(), 1);
+        tokio::time::advance(CATALOG_TTL + Duration::from_secs(1)).await;
+        for _ in 0..100 {
+            if !registry.catalogs.lock().await.contains_key(&key) {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(
+            registry.catalogs.lock().await.len(),
+            0,
+            "the expiry timer armed at store time drops the snapshot at TTL with no access"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn tv_newer_catalog_survives_the_earlier_snapshot_expiry_timer() {
+        let registry = TvRegistry::new(4);
+        let generation = *registry.catalog_generation.lock().await;
+        let key = ("test-tv".to_string(), Vec::new());
+        let first = registry
+            .store_catalog_if_current(
+                generation,
+                key.clone(),
+                Arc::new(vec![fake_entry("movie-1", "/media/movie.mp4", 3_600_000)]),
+                Arc::new(HashMap::new()),
+            )
+            .await;
+        assert!(first);
+        tokio::time::advance(Duration::from_secs(30)).await;
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        let second = registry
+            .store_catalog_if_current(
+                generation,
+                key.clone(),
+                Arc::new(vec![
+                    fake_entry("movie-1", "/media/movie.mp4", 3_600_000),
+                    fake_entry("movie-2", "/media/movie2.mp4", 3_600_000),
+                ]),
+                Arc::new(HashMap::new()),
+            )
+            .await;
+        assert!(second);
+        // Past the first snapshot deadline, before the second one.
+        tokio::time::advance(Duration::from_secs(31)).await;
+        for _ in 0..20 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(
+            registry.catalogs.lock().await.get(&key).unwrap().1.len(),
+            2,
+            "a newer catalog stored after the timer armed survives the earlier timer"
+        );
+        tokio::time::advance(Duration::from_secs(30)).await;
+        for _ in 0..100 {
+            if !registry.catalogs.lock().await.contains_key(&key) {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(registry.catalogs.lock().await.len(), 0, "the second snapshot expires at its own TTL");
     }
 
     #[tokio::test]
