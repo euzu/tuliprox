@@ -3,7 +3,10 @@
 //! row offers, and the selector a bulk action sends.
 
 use crate::app::components::{Selection, SelectionTarget};
-use shared::model::{MetadataQueueEntryDto, MetadataQueueFilterDto, MetadataQueueKindDto, MetadataQueueSelectorDto};
+use shared::model::{
+    MetadataQueueEntryDto, MetadataQueueFilterDto, MetadataQueueKindDto, MetadataQueueListQueryDto,
+    MetadataQueueSelectorDto,
+};
 use std::rc::Rc;
 
 /// The i18n key of a queue kind's name.
@@ -249,6 +252,65 @@ pub fn server_count_at_count_start(
         (Some(previous), Some(next)) if previous == next => stored_count,
         _ => None,
     }
+}
+
+/// The stored server count after a failed count request. A failure
+/// for the current generation clears the count, so the client
+/// estimate gates the bar again. A stale failure keeps the count a
+/// newer request owns. A successful zero stays authoritative.
+pub fn server_count_after_failed_count(is_current: bool, stored_count: Option<u64>) -> Option<u64> {
+    if is_current {
+        None
+    } else {
+        stored_count
+    }
+}
+
+/// What a listing request does when the effect re-runs: start a fetch
+/// under a new generation, or fold into the in-flight fetch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ListingStart {
+    Start(u64),
+    Coalesce,
+}
+
+/// Coalesces listing requests by query. A request for the in-flight
+/// query marks one pending refresh instead of superseding, so the
+/// in-flight answer still applies. A request for another query
+/// supersedes under a new generation. Settling the current
+/// generation reports the pending refresh once.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct ListingCoalescer {
+    in_flight: Option<MetadataQueueListQueryDto>,
+    generation: u64,
+    pending_refresh: bool,
+}
+
+impl ListingCoalescer {
+    /// Records a listing request and returns its decision.
+    pub fn on_request(&mut self, query: MetadataQueueListQueryDto) -> ListingStart {
+        if self.in_flight.as_ref() == Some(&query) {
+            self.pending_refresh = true;
+            return ListingStart::Coalesce;
+        }
+        self.generation = self.generation.wrapping_add(1);
+        self.in_flight = Some(query);
+        self.pending_refresh = false;
+        ListingStart::Start(self.generation)
+    }
+
+    /// Settles one generation. Returns true once when a refresh pends
+    /// for the settled generation. A stale generation changes nothing.
+    pub fn on_settled(&mut self, generation: u64) -> bool {
+        if generation != self.generation || self.in_flight.is_none() {
+            return false;
+        }
+        self.in_flight = None;
+        std::mem::take(&mut self.pending_refresh)
+    }
+
+    /// The current generation. Responses from older generations drop.
+    pub const fn generation(&self) -> u64 { self.generation }
 }
 
 /// Whether an entry's input is paused under the given pause state.
@@ -538,5 +600,82 @@ mod tests {
             selector_dto(&selection, &filter),
             MetadataQueueSelectorDto::Filter { filter, exclude: vec!["a".to_string(), "b".to_string()] }
         );
+    }
+
+    #[test]
+    fn failed_count_for_current_selection_clears_the_stored_zero() {
+        let filter = MetadataQueueFilterDto { input: Some("input_a".to_string()), ..MetadataQueueFilterDto::default() };
+        let mut selection = queue_selection();
+        selection.select_all_matches(filter.clone());
+        // A successful zero is authoritative and disables the actions.
+        assert!(!bulk_actions_enabled(&selection, &filter, Some(0)));
+        // The same selector recounts it and fails: the stale zero
+        // clears, so the client estimate gates the bar again.
+        let after_failure = server_count_after_failed_count(true, Some(0));
+        assert_eq!(after_failure, None);
+        assert!(bulk_actions_enabled(&selection, &filter, after_failure));
+        assert_eq!(displayed_selected_count(&selection, &filter, after_failure, 7), 7);
+        // A failure for a stale generation keeps the newer count.
+        assert_eq!(server_count_after_failed_count(false, Some(0)), Some(0));
+        assert_eq!(server_count_after_failed_count(false, Some(25)), Some(25));
+        assert_eq!(server_count_after_failed_count(true, Some(25)), None);
+        assert_eq!(server_count_after_failed_count(true, None), None);
+    }
+
+    fn listing_query(filter: MetadataQueueFilterDto, page: u32, page_size: u16) -> MetadataQueueListQueryDto {
+        MetadataQueueListQueryDto { page, page_size, filter }
+    }
+
+    #[test]
+    fn metadata_queue_same_query_ticks_coalesce_behind_the_in_flight_listing() {
+        let query = listing_query(
+            MetadataQueueFilterDto { input: Some("input_a".to_string()), ..MetadataQueueFilterDto::default() },
+            1,
+            25,
+        );
+        let mut coalescer = ListingCoalescer::default();
+        assert_eq!(coalescer.on_request(query.clone()), ListingStart::Start(1));
+        // A steady tick stream folds into one pending refresh and
+        // never supersedes: generation 1 still applies when it lands.
+        assert_eq!(coalescer.on_request(query.clone()), ListingStart::Coalesce);
+        assert_eq!(coalescer.on_request(query.clone()), ListingStart::Coalesce);
+        assert_eq!(coalescer.generation(), 1);
+        assert!(coalescer.on_settled(1), "the pending refresh runs after the applied answer");
+        // The queued refresh starts the next fetch; with no further
+        // ticks its settle queues nothing more.
+        assert_eq!(coalescer.on_request(query.clone()), ListingStart::Start(2));
+        assert!(!coalescer.on_settled(2));
+        // A failed settle runs the pending refresh too: the helper
+        // sees only the settle, never the outcome.
+        assert_eq!(coalescer.on_request(query.clone()), ListingStart::Start(3));
+        assert_eq!(coalescer.on_request(query), ListingStart::Coalesce);
+        assert!(coalescer.on_settled(3));
+        assert!(!coalescer.on_settled(3), "the refresh reports once");
+    }
+
+    #[test]
+    fn metadata_queue_query_change_supersedes_the_in_flight_listing() {
+        let base = listing_query(MetadataQueueFilterDto::default(), 1, 25);
+        let mut coalescer = ListingCoalescer::default();
+        assert_eq!(coalescer.on_request(base.clone()), ListingStart::Start(1));
+        assert_eq!(coalescer.on_request(base.clone()), ListingStart::Coalesce);
+        // A filter change supersedes and drops the pending refresh:
+        // the new fetch already reads the new query.
+        let by_filter = listing_query(
+            MetadataQueueFilterDto { input: Some("input_b".to_string()), ..MetadataQueueFilterDto::default() },
+            1,
+            25,
+        );
+        assert_eq!(coalescer.on_request(by_filter.clone()), ListingStart::Start(2));
+        assert!(!coalescer.on_settled(1), "the superseded answer settles stale");
+        assert_eq!(coalescer.on_request(by_filter.clone()), ListingStart::Coalesce, "the new flight survives");
+        assert!(coalescer.on_settled(2));
+        // Page and page-size changes supersede the same way.
+        let by_page = listing_query(MetadataQueueFilterDto::default(), 2, 25);
+        assert_eq!(coalescer.on_request(by_page), ListingStart::Start(3));
+        let by_size = listing_query(MetadataQueueFilterDto::default(), 2, 50);
+        assert_eq!(coalescer.on_request(by_size), ListingStart::Start(4));
+        assert!(!coalescer.on_settled(3));
+        assert!(!coalescer.on_settled(4));
     }
 }
