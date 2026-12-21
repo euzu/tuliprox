@@ -98,6 +98,15 @@ pub struct InputCircuitEntry {
 }
 
 #[derive(Default)]
+struct GuardState {
+    /// Live half-open guards per member.
+    outstanding: std::collections::HashMap<MemberKey, u64>,
+    /// Generation of a pruned member entry, kept while a guard admitted
+    /// against it can still settle.
+    absent_gens: std::collections::HashMap<MemberKey, u64>,
+}
+
+#[derive(Default)]
 pub struct CircuitSharedState {
     pub circuits: DashMap<MemberKey, CircuitEntry>,
     pub input_circuits: DashMap<Arc<str>, InputCircuitEntry>,
@@ -106,11 +115,69 @@ pub struct CircuitSharedState {
     /// previous entry never matches it. Zero stays the missing-entry
     /// sentinel and is never handed out.
     member_gen_counter: std::sync::atomic::AtomicU64,
+    /// Live guards and pruned-entry generations. One entry per member with
+    /// a live guard; the pruned generation leaves with the last guard drop.
+    guard_state: std::sync::Mutex<GuardState>,
 }
 
 impl CircuitSharedState {
     pub(crate) fn next_member_gen(&self) -> u64 {
         self.member_gen_counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed).wrapping_add(1)
+    }
+
+    fn lock_guard_state(&self) -> std::sync::MutexGuard<'_, GuardState> {
+        match self.guard_state.lock() {
+            Ok(state) => state,
+            Err(poisoned) => poisoned.into_inner(),
+        }
+    }
+
+    /// Generation of the pruned member entry; zero when nothing is kept.
+    pub(crate) fn absent_member_gen(&self, key: &MemberKey) -> u64 {
+        self.lock_guard_state().absent_gens.get(key).copied().unwrap_or(0)
+    }
+
+    /// Registers a guard for a present member entry.
+    pub(crate) fn register_guard(&self, key: &MemberKey) {
+        let mut state = self.lock_guard_state();
+        let count = state.outstanding.entry(key.clone()).or_insert(0);
+        *count = count.saturating_add(1);
+    }
+
+    /// Registers a guard for an absent member and returns its generation:
+    /// the kept pruned generation, or zero when none is kept.
+    pub(crate) fn register_guard_for_absent(&self, key: &MemberKey) -> u64 {
+        let mut state = self.lock_guard_state();
+        let count = state.outstanding.entry(key.clone()).or_insert(0);
+        *count = count.saturating_add(1);
+        state.absent_gens.get(key).copied().unwrap_or(0)
+    }
+
+    fn unregister_guard(&self, key: &MemberKey) {
+        let mut state = self.lock_guard_state();
+        let remaining = match state.outstanding.entry(key.clone()) {
+            std::collections::hash_map::Entry::Occupied(mut entry) => {
+                let count = entry.get_mut();
+                *count = count.saturating_sub(1);
+                *count
+            }
+            std::collections::hash_map::Entry::Vacant(_) => return,
+        };
+        if remaining == 0 {
+            state.outstanding.remove(key);
+            state.absent_gens.remove(key);
+        }
+    }
+
+    /// Keeps the pruned entry generation while a guard can still settle
+    /// against it; without a live guard the entry leaves no identity behind.
+    pub(crate) fn note_pruned_member(&self, key: &MemberKey, gen: u64) {
+        let mut state = self.lock_guard_state();
+        if state.outstanding.contains_key(key) {
+            state.absent_gens.insert(key.clone(), gen);
+        } else {
+            state.absent_gens.remove(key);
+        }
     }
 }
 
@@ -150,6 +217,7 @@ impl Drop for HalfOpenGuard {
                 }
             }
         }
+        self.shared.unregister_guard(&self.member_key);
     }
 }
 
@@ -188,7 +256,7 @@ pub(crate) fn record_input_failure_in_shared(
         }
         let member_stale = match shared.circuits.get(key) {
             Some(member) => member.trial_gen != fence.member_gen,
-            None => fence.member_gen != 0,
+            None => fence.member_gen != shared.absent_member_gen(key),
         };
         if member_stale {
             return;

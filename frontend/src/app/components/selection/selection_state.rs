@@ -71,10 +71,22 @@ where
 
     /// How many entries the selection covers. `total_matches` is the
     /// server-side count for the current filter.
-    pub fn selected_count(&self, total_matches: u64) -> u64 {
+    /// How many entries the selection covers against the shown page.
+    /// Only exclusions on the page are known present; an exclusion outside
+    /// the page may have left the query and stays unsubtracted, while its
+    /// identity remains kept until whole-query evidence prunes it.
+    pub fn selected_count_on_page(&self, total_matches: u64, page_ids: &[I]) -> u64 {
         match &self.mode {
             SelectionMode::Ids(ids) => ids.len() as u64,
-            SelectionMode::AllMatches { excluded, .. } => total_matches.saturating_sub(excluded.len() as u64),
+            SelectionMode::AllMatches { excluded, .. } => {
+                let present = excluded
+                    .iter()
+                    .filter(|candidate| {
+                        page_ids.iter().any(|page_id| Self::stable_matches(self.stable_key, candidate, page_id))
+                    })
+                    .count() as u64;
+                total_matches.saturating_sub(present)
+            }
         }
     }
 
@@ -209,10 +221,10 @@ mod tests {
         assert!(!selection.is_selected(&"a".to_string()));
         selection.toggle("a".to_string());
         assert!(selection.is_selected(&"a".to_string()));
-        assert_eq!(selection.selected_count(10), 1);
+        assert_eq!(selection.selected_count_on_page(10, &[]), 1);
         selection.toggle("a".to_string());
         assert!(!selection.is_selected(&"a".to_string()));
-        assert_eq!(selection.selected_count(10), 0);
+        assert_eq!(selection.selected_count_on_page(10, &[]), 0);
     }
 
     #[test]
@@ -222,13 +234,13 @@ mod tests {
         assert!(!selection.page_all_selected(&page));
         selection.toggle_page(&page);
         assert!(selection.page_all_selected(&page));
-        assert_eq!(selection.selected_count(10), 3);
+        assert_eq!(selection.selected_count_on_page(10, &page), 3);
         selection.toggle("d".to_string());
-        assert_eq!(selection.selected_count(10), 4);
+        assert_eq!(selection.selected_count_on_page(10, &page), 4);
         selection.toggle_page(&page);
         assert!(!selection.page_all_selected(&page));
         assert_eq!(selection.selected_ids(), vec!["d".to_string()]);
-        assert_eq!(selection.selected_count(10), 1);
+        assert_eq!(selection.selected_count_on_page(10, &[]), 1);
     }
 
     #[test]
@@ -237,7 +249,7 @@ mod tests {
         selection.toggle("a".to_string());
         selection.select_all_matches("input:input_a".to_string());
         assert!(selection.is_all_matches());
-        assert_eq!(selection.selected_count(42), 42);
+        assert_eq!(selection.selected_count_on_page(42, &[]), 42);
         assert_eq!(
             selection.target(&"input:input_a".to_string()),
             SelectionTarget::Filter("input:input_a".to_string(), Vec::new())
@@ -252,10 +264,11 @@ mod tests {
         selection.toggle("b".to_string());
         assert!(selection.is_selected(&"a".to_string()));
         assert!(!selection.is_selected(&"b".to_string()));
-        assert_eq!(selection.selected_count(42), 41);
+        let page = vec!["b".to_string()];
+        assert_eq!(selection.selected_count_on_page(42, &page), 41);
         selection.toggle("b".to_string());
         assert!(selection.is_selected(&"b".to_string()));
-        assert_eq!(selection.selected_count(42), 42);
+        assert_eq!(selection.selected_count_on_page(42, &page), 42);
     }
 
     #[test]
@@ -286,7 +299,7 @@ mod tests {
         assert!(!selection.is_selected(&"mq1.in.vod.2.9".to_string()), "generation bump keeps the exclusion");
         selection.toggle("mq1.in.vod.2.9".to_string());
         assert!(selection.is_selected(&"mq1.in.vod.2.9".to_string()), "recheck removes the older exclusion");
-        assert_eq!(selection.selected_count(1), 1);
+        assert_eq!(selection.selected_count_on_page(1, &[]), 1);
     }
 
     #[test]
@@ -298,7 +311,7 @@ mod tests {
         assert!(!selection.page_all_selected(&page));
         selection.toggle_page(&page);
         assert!(selection.page_all_selected(&page));
-        assert_eq!(selection.selected_count(2), 2);
+        assert_eq!(selection.selected_count_on_page(2, &page), 2);
     }
 
     #[test]
@@ -318,7 +331,33 @@ mod tests {
         selection.select_all_matches("input:input_a".to_string());
         selection.toggle("b".to_string());
         selection.retain_exclusions(&["a".to_string()]);
-        assert_eq!(selection.selected_count(1), 1);
+        assert_eq!(selection.selected_count_on_page(1, &["a".to_string()]), 1);
+    }
+
+    #[test]
+    fn selection_page_count_ignores_exclusions_that_left_the_query() {
+        let mut selection = queue_selection();
+        selection.select_all_matches("input:input_a".to_string());
+        for id in 0..50 {
+            selection.toggle(format!("mq1.in.vod.{id}.5"));
+        }
+        // The 50 excluded entries left the queue; the 25 shown rows are selected.
+        let page: Vec<String> = (100..125).map(|id| format!("mq1.in.vod.{id}.1")).collect();
+        assert_eq!(selection.selected_count_on_page(26, &page), 26);
+    }
+
+    #[test]
+    fn selection_page_count_subtracts_only_exclusions_still_on_the_page() {
+        let mut selection = queue_selection();
+        selection.select_all_matches("input:input_a".to_string());
+        selection.toggle("mq1.in.vod.2.5".to_string());
+        selection.toggle("mq1.in.vod.3.5".to_string());
+        selection.toggle("mq1.in.vod.4.5".to_string());
+        // Only the first two exclusions still show; the third left the query.
+        let page = vec!["mq1.in.vod.2.9".to_string(), "mq1.in.vod.3.1".to_string(), "mq1.in.vod.9.1".to_string()];
+        assert_eq!(selection.selected_count_on_page(42, &page), 40);
+        // The identities stay until whole-query evidence prunes them.
+        assert!(!selection.is_selected(&"mq1.in.vod.4.9".to_string()));
     }
 
     #[test]
@@ -330,7 +369,7 @@ mod tests {
         assert!(!selection.clear_if_revision(submitted), "a change after submit stays");
         assert!(selection.is_selected(&"b".to_string()));
         assert!(selection.clear_if_revision(selection.revision()));
-        assert_eq!(selection.selected_count(10), 0);
+        assert_eq!(selection.selected_count_on_page(10, &[]), 0);
     }
 
     #[test]
@@ -341,7 +380,7 @@ mod tests {
         assert_eq!(selection.target(&"input:input_b".to_string()), SelectionTarget::Ids(Vec::new()));
         selection.clear();
         assert!(!selection.is_all_matches());
-        assert_eq!(selection.selected_count(42), 0);
+        assert_eq!(selection.selected_count_on_page(42, &[]), 0);
         assert_eq!(selection.target(&"input:input_b".to_string()), SelectionTarget::Ids(Vec::new()));
     }
 }
