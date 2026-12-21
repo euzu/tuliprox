@@ -1242,12 +1242,10 @@ pub(crate) async fn stream_response_with_provider_handle(
         };
         let has_custom_video = stream_details_has_custom_video(&stream_details);
         let config = app_state.app_config.config.load();
-        let burst_secs = config.shared_burst_secs();
 
-        if should_apply_live_edge_trim(item_type, is_stream_shared, has_custom_video, has_group_runtime, burst_secs) {
+        if should_apply_first_rap_start(item_type, is_stream_shared, has_custom_video, has_group_runtime) {
             if let Some(stream) = stream_details.stream.take() {
-                stream_details.stream =
-                    Some(crate::api::model::LiveEdgeTrimStream::new(stream, Duration::from_secs(burst_secs)).boxed());
+                stream_details.stream = Some(crate::api::model::FirstRapStream::new(stream).boxed());
             }
         }
         let open_failure = open_failure_class(&stream_details);
@@ -1640,23 +1638,18 @@ pub(crate) fn stream_details_has_custom_video(details: &crate::api::model::Strea
     details.custom_reason.is_some() || details.stream_info.as_ref().is_some_and(|(_, _, _, cv)| cv.is_some())
 }
 
-/// Determines whether a stream qualifies for live edge startup trimming.
+/// Determines whether a fresh stream start begins at its first random access point.
 ///
-/// Trimming applies only to shared raw live streams (not direct streams, adaptive HLS/DASH, VOD,
-/// series or catch-up), without custom video substitution, without a failover group runtime (group
-/// streams are trimmed by the splice aligner instead), and with a non-zero burst target.
-pub(crate) fn should_apply_live_edge_trim(
+/// First-RAP start applies only to shared raw live streams (not direct streams, adaptive HLS/DASH,
+/// VOD, series or catch-up), without custom video substitution and without a failover group
+/// runtime (group streams align their first member in the splice aligner instead).
+pub(crate) fn should_apply_first_rap_start(
     item_type: PlaylistItemType,
     is_stream_shared: bool,
     has_custom_video: bool,
     has_group_runtime: bool,
-    shared_burst_secs: u64,
 ) -> bool {
-    item_type == PlaylistItemType::Live
-        && is_stream_shared
-        && !has_custom_video
-        && !has_group_runtime
-        && shared_burst_secs > 0
+    item_type == PlaylistItemType::Live && is_stream_shared && !has_custom_video && !has_group_runtime
 }
 
 #[cfg(test)]
@@ -1665,29 +1658,26 @@ mod tests {
     use shared::model::PlaylistItemType;
 
     #[test]
-    fn test_should_apply_live_edge_trim_matrix() {
-        // Base accepting case: Live, shared, no custom video, no group runtime, burst > 0
-        assert!(should_apply_live_edge_trim(PlaylistItemType::Live, true, false, false, 3));
+    fn test_should_apply_first_rap_start_matrix() {
+        // Base accepting case: Live, shared, no custom video, no group runtime
+        assert!(should_apply_first_rap_start(PlaylistItemType::Live, true, false, false));
 
         // Isolate is_stream_shared == false: direct streams must reject
-        assert!(!should_apply_live_edge_trim(PlaylistItemType::Live, false, false, false, 3));
+        assert!(!should_apply_first_rap_start(PlaylistItemType::Live, false, false, false));
 
         // Isolate item_type: non-Live variants must reject
-        assert!(!should_apply_live_edge_trim(PlaylistItemType::LiveHls, true, false, false, 3));
-        assert!(!should_apply_live_edge_trim(PlaylistItemType::LiveDash, true, false, false, 3));
-        assert!(!should_apply_live_edge_trim(PlaylistItemType::LiveUnknown, true, false, false, 3));
-        assert!(!should_apply_live_edge_trim(PlaylistItemType::Video, true, false, false, 3));
-        assert!(!should_apply_live_edge_trim(PlaylistItemType::Series, true, false, false, 3));
-        assert!(!should_apply_live_edge_trim(PlaylistItemType::Catchup, true, false, false, 3));
+        assert!(!should_apply_first_rap_start(PlaylistItemType::LiveHls, true, false, false));
+        assert!(!should_apply_first_rap_start(PlaylistItemType::LiveDash, true, false, false));
+        assert!(!should_apply_first_rap_start(PlaylistItemType::LiveUnknown, true, false, false));
+        assert!(!should_apply_first_rap_start(PlaylistItemType::Video, true, false, false));
+        assert!(!should_apply_first_rap_start(PlaylistItemType::Series, true, false, false));
+        assert!(!should_apply_first_rap_start(PlaylistItemType::Catchup, true, false, false));
 
         // Isolate custom video: must reject
-        assert!(!should_apply_live_edge_trim(PlaylistItemType::Live, true, true, false, 3));
+        assert!(!should_apply_first_rap_start(PlaylistItemType::Live, true, true, false));
 
-        // Isolate group runtime: must reject (group streams trimmed by splice aligner)
-        assert!(!should_apply_live_edge_trim(PlaylistItemType::Live, true, false, true, 3));
-
-        // Isolate burst_secs == 0: must reject
-        assert!(!should_apply_live_edge_trim(PlaylistItemType::Live, true, false, false, 0));
+        // Isolate group runtime: must reject (group streams align by the splice aligner)
+        assert!(!should_apply_first_rap_start(PlaylistItemType::Live, true, false, true));
     }
 
     fn pcr_burst(video_pid: u16) -> Vec<u8> {
@@ -1789,8 +1779,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_shared_live_ts_stream_holds_startup_burst() {
-        use crate::api::api_utils::tests::group_playback_support::{read_body_until, FakeOriginMode, GroupPlaybackEnv};
+    async fn test_shared_live_ts_stream_starts_at_first_rap_without_hold() {
+        use crate::api::api_utils::tests::group_playback_support::{
+            first_keyframe_pcr, has_pid, read_body_until, FakeOriginMode, GroupPlaybackEnv,
+        };
 
         const VIDEO_PID: u16 = 0x200;
         let env = GroupPlaybackEnv::builder(&["solis"])
@@ -1799,12 +1791,20 @@ mod tests {
             .build()
             .await;
 
+        let started = tokio::time::Instant::now();
         let response = open_plain_live_ts_response(&env, "shared-live-burst", 55202).await;
         assert_eq!(response.status(), axum::http::StatusCode::OK);
 
-        let (body, ended) = read_body_until(response, Duration::from_millis(500), |read| !read.is_empty()).await;
-        assert!(body.is_empty(), "shared live TS stream must hold stalled startup burst past the settle window");
-        assert!(!ended, "shared live TS stream must stay open while holding the startup burst");
+        let (body, ended) = read_body_until(response, Duration::from_secs(2), |read| has_pid(read, VIDEO_PID)).await;
+        let elapsed = started.elapsed();
+
+        assert!(has_pid(&body, VIDEO_PID), "shared live TS stream must deliver the startup burst at once");
+        assert!(!ended, "origin remains open while stalled after the burst");
+        assert!(
+            elapsed < Duration::from_millis(400),
+            "shared fresh start must deliver first bytes before the settle window (elapsed: {elapsed:?})"
+        );
+        assert_eq!(first_keyframe_pcr(&body, VIDEO_PID), Some(0), "shared fresh start begins at the first RAP (GOP 0)");
     }
 
     #[tokio::test]

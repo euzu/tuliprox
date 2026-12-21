@@ -272,8 +272,9 @@ does not notice more than a short freeze. This works for MPEG-TS streams (direct
 where the playlist continues with a discontinuity (see
 [HLS behavior](failover-groups.md#hls-behavior)). Changes apply to the next stream start.
 
-For MPEG-TS, Tuliprox holds the new member (and the first member at stream start) until the provider's start-up burst
-is over and splices it in so that the player is again about `reverse_proxy.stream.shared_burst_secs` (default `10`)
+For MPEG-TS, the first member at stream start begins at once at its first keyframe and passes its start-up burst to
+the player. On a switch, Tuliprox holds the new member until the provider's start-up burst is over and splices it in
+so that the player is again about `reverse_proxy.stream.shared_burst_secs` (default `10`)
 seconds behind live, counting the media the player still has buffered from the previous member. When the player still
 has enough buffered, the new member waits for a fresh keyframe, so the delay stays near `shared_burst_secs` also with
 long keyframe intervals. The delay behind live therefore does not grow with each switch. The hold lasts at most

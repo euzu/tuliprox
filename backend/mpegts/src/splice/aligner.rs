@@ -64,7 +64,8 @@ struct VersionOffsets {
 }
 
 struct FirstRapState {
-    started: Instant,
+    /// Set when the first packet arrives; stays unset for a fresh aligner that has seen no data yet.
+    started: Option<Instant>,
     buffer: BytesMut,
     first_pat: Option<usize>,
     last_pat: Option<usize>,
@@ -75,9 +76,9 @@ struct FirstRapState {
 }
 
 impl FirstRapState {
-    fn new(now: Instant) -> Self {
+    fn pending() -> Self {
         Self {
-            started: now,
+            started: None,
             buffer: BytesMut::new(),
             first_pat: None,
             last_pat: None,
@@ -117,10 +118,12 @@ pub struct TsSpliceAligner {
 }
 
 impl TsSpliceAligner {
+    /// Creates an aligner for a fresh stream start. With a non-zero trim target the first member
+    /// starts at its first RAP without a hold; the target applies to members started later with
+    /// `begin_member`. With a zero target the first member passes through at once.
     #[must_use]
     pub fn new(budget_bytes: usize, first_rap_budget: Duration, trim_budget: Duration, trim_target: Duration) -> Self {
-        let aligning = (!trim_target.is_zero())
-            .then(|| Aligning::Trim(TsLiveEdgeTrim::new(trim_target, trim_budget, budget_bytes)));
+        let aligning = (!trim_target.is_zero()).then(|| Aligning::FirstRap(FirstRapState::pending()));
         Self {
             carry: BytesMut::new(),
             budget_bytes,
@@ -155,7 +158,7 @@ impl TsSpliceAligner {
     #[must_use]
     pub fn hold_deadline(&self, now: Instant) -> Option<Instant> {
         match &self.aligning {
-            Some(Aligning::FirstRap(state)) => Some(state.started + self.first_rap_budget),
+            Some(Aligning::FirstRap(state)) => state.started.map(|started| started + self.first_rap_budget),
             Some(Aligning::Trim(trim)) => trim.next_wake(now),
             None => None,
         }
@@ -178,7 +181,7 @@ impl TsSpliceAligner {
         self.new_member_pending = true;
         let buffered = self.buffer_at(now);
         self.aligning = Some(if self.trim_target.is_zero() {
-            Aligning::FirstRap(FirstRapState::new(now))
+            Aligning::FirstRap(FirstRapState::pending())
         } else {
             let mut trim = TsLiveEdgeTrim::new(self.trim_target, self.trim_budget, self.budget_bytes);
             trim.set_player_buffer(buffered, now);
@@ -193,6 +196,13 @@ impl TsSpliceAligner {
     /// After this call aligning is finished and future packets pass through.
     pub fn finish(&mut self) -> Option<Bytes> { self.finish_at(Instant::now()) }
 
+    /// Holds the first member until its first RAP. No-op when the first member already aligns.
+    pub fn begin_first_rap(&mut self) {
+        if self.aligning.is_none() {
+            self.aligning = Some(Aligning::FirstRap(FirstRapState::pending()));
+        }
+    }
+
     /// Ends a running hold at `now`: returns the held bytes from the best start point, or `None` if nothing is held.
     /// After this call aligning is finished and future packets pass through.
     pub fn finish_at(&mut self, now: Instant) -> Option<Bytes> {
@@ -205,6 +215,28 @@ impl TsSpliceAligner {
                 if buffer.is_empty() {
                     return None;
                 }
+                buffer.advance(start);
+                buffer.freeze()
+            }
+        };
+        if output.is_empty() {
+            return None;
+        }
+        Some(self.complete_aligning(output, now))
+    }
+
+    /// Ends a first-RAP hold at `now`, emitting held packets from the first PAT, or from the
+    /// first packet when no PAT arrived. Unlike `finish_at`, a member without a PAT keeps its bytes.
+    pub fn finish_first_rap_at(&mut self, now: Instant) -> Option<Bytes> {
+        let aligning = self.aligning.take()?;
+        let output = match aligning {
+            Aligning::Trim(mut trim) => trim.finish_at(now)?,
+            Aligning::FirstRap(mut state) => {
+                if state.buffer.is_empty() {
+                    return None;
+                }
+                let start = state.first_pat.unwrap_or(0).min(state.buffer.len());
+                let mut buffer = std::mem::take(&mut state.buffer);
                 buffer.advance(start);
                 buffer.freeze()
             }
@@ -276,6 +308,13 @@ impl TsSpliceAligner {
         let mut aligning = self.aligning.take()?;
         let output = match &mut aligning {
             Aligning::FirstRap(state) => {
+                if !packets.is_empty() {
+                    state.started.get_or_insert(now);
+                }
+                let Some(started) = state.started else {
+                    self.aligning = Some(aligning);
+                    return None;
+                };
                 let mut start = None;
                 for packet in packets.as_chunks::<TS_PACKET_SIZE>().0 {
                     let position = state.buffer.len();
@@ -300,6 +339,14 @@ impl TsSpliceAligner {
                         }
                     }
                     if !state.pmt_after_last_pat {
+                        // New PES starts stay gated; continuations of an open PES keep scanning.
+                        if view.payload_unit_start() {
+                            if self.programs.video().is_some_and(|(pid, _)| pid == view.pid()) {
+                                state.open_pes = None;
+                            }
+                        } else if let Some(pat) = self.continue_open_pes(state, view) {
+                            start = Some(pat);
+                        }
                         continue;
                     }
                     if self.is_keyframe(view) {
@@ -309,7 +356,7 @@ impl TsSpliceAligner {
                     }
                 }
                 let over_budget = state.buffer.len() > self.budget_bytes
-                    || now.saturating_duration_since(state.started) >= self.first_rap_budget;
+                    || now.saturating_duration_since(started) >= self.first_rap_budget;
                 let start = match start {
                     Some(start) => start,
                     None if over_budget => state.first_pat.unwrap_or(0),

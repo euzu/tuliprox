@@ -557,7 +557,148 @@ mod switcher {
 
         disable_burst(&env);
         let driver_zero = GroupFailoverDriver::new(Arc::new(make_ctx()), 0);
-        assert!(!driver_zero.is_aligning());
+        assert!(driver_zero.is_aligning(), "first member holds for the first RAP even with burst 0");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn first_member_budget_is_half_the_no_data_timeout() {
+        let env = GroupPlaybackEnv::builder(&["solis", "korath"]).build().await;
+        let user = env.app_state.app_config.get_user_credentials("viewer").expect("viewer");
+        let ctx = GroupFailoverContext {
+            app_state: Arc::clone(&env.app_state),
+            target: Arc::clone(&env.target),
+            target_name: env.target.name.as_str().into(),
+            group: Arc::clone(&env.group_record),
+            playback: shared::model::FailoverGroupPlayback {
+                failover: FailoverGroupRuntimeConfig {
+                    no_data_timeout_secs: 2,
+                    ..FailoverGroupRuntimeConfig::default()
+                },
+                ..shared::model::FailoverGroupsConfig::default().playback(None)
+            },
+            user: (*user).clone(),
+            fingerprint: crate::auth::Fingerprint::new(
+                "fp".to_string(),
+                "127.0.0.1".to_string(),
+                std::net::SocketAddr::from(([127, 0, 0, 1], 1)),
+            ),
+            req_headers: axum::http::HeaderMap::new(),
+            session_token: "test-first-budget".into(),
+            connection_kind: tuliprox_session::active_provider_manager::ConnectionKind::Normal,
+            connection_permission: shared::model::UserConnectionPermission::Allowed,
+            share_stream: false,
+            base_channel: shared::model::StreamChannel::default(),
+            shared_key: None,
+        };
+        let mut driver = GroupFailoverDriver::new(Arc::new(ctx), 0);
+        let started = clock_now();
+        assert_eq!(driver.process_chunk(Bytes::from(pcr_packet(0))), None, "no-keyframe packet is held");
+        assert_eq!(
+            driver.aligner.hold_deadline(clock_now()),
+            Some(started + Duration::from_secs(1)),
+            "first member budget is half of the 2 s no-data timeout"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn first_member_flush_without_pat_emits_held_packets() {
+        let (_env, mut switcher) = switcher(no_budget()).await;
+        let packet = pcr_packet(0);
+        assert_eq!(switcher.driver.process_chunk(Bytes::from(packet.clone())), None, "PAT-less packet is held");
+
+        assert_eq!(switcher.driver.flush_held(), Some(Bytes::from(packet)), "flush emits the held packet");
+        assert!(!switcher.driver.is_aligning());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn first_member_held_packets_emit_before_switched_member_is_polled() {
+        let (_env, mut switcher) = switcher(no_budget()).await;
+        let packet = pcr_packet(0);
+        assert_eq!(
+            switcher.driver.process_chunk(Bytes::from(packet.clone())),
+            None,
+            "packet is held before the first RAP"
+        );
+
+        let polls = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let counted = {
+            let polls = Arc::clone(&polls);
+            futures::stream::poll_fn(move |_cx| {
+                polls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Poll::Pending
+            })
+            .boxed()
+        };
+        let member = RuntimeMember { index: 1, stream: counted, handle: None, cancel: None, allocation_id: None };
+        switcher.switch = Some((Box::pin(async move { Some(member) }), SwitchReason::UpstreamEof));
+
+        let mut host = FakeHost::new(futures::stream::pending().boxed(), false);
+        match poll_once(&mut switcher, &mut host) {
+            GroupPoll::Data(bytes) => assert_eq!(bytes.as_ref(), packet.as_slice(), "held packets go out first"),
+            other => panic!("expected the held packet before the switched member, got {other:?}"),
+        }
+        assert_eq!(host.installed, 1, "the switch installed the replacement member");
+        assert_eq!(switcher.driver.current, 1);
+        assert_eq!(polls.load(std::sync::atomic::Ordering::SeqCst), 0, "replacement body not polled yet");
+
+        assert!(matches!(poll_once(&mut switcher, &mut host), GroupPoll::Pending), "replacement is polled next");
+        assert_eq!(polls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn first_member_held_packets_emit_when_the_switch_starts() {
+        let (_env, mut switcher) = switcher(FailoverGroupRuntimeConfig::default()).await;
+        let packet = pcr_packet(0);
+        assert_eq!(
+            switcher.driver.process_chunk(Bytes::from(packet.clone())),
+            None,
+            "packet is held before the first RAP"
+        );
+
+        let mut host = FakeHost::new(futures::stream::empty().boxed(), false);
+        match poll_once(&mut switcher, &mut host) {
+            GroupPoll::Data(bytes) => assert_eq!(bytes.as_ref(), packet.as_slice(), "held packets go out first"),
+            other => panic!("expected the held packet when the switch starts, got {other:?}"),
+        }
+        assert_eq!(host.released, 1, "the failed member was released");
+        assert_eq!(host.installed, 0, "the held packets do not wait for the replacement member");
+        assert!(switcher.switch.is_some(), "the switch is still running");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn failed_switch_emits_first_member_held_packets_before_end() {
+        let (_env, mut switcher) = switcher(no_budget()).await;
+        let packet = pcr_packet(0);
+        assert_eq!(
+            switcher.driver.process_chunk(Bytes::from(packet.clone())),
+            None,
+            "packet is held before the first RAP"
+        );
+        switcher.switch = Some((Box::pin(async move { None }), SwitchReason::UpstreamEof));
+
+        let mut host = FakeHost::new(futures::stream::pending().boxed(), false);
+        match poll_once(&mut switcher, &mut host) {
+            GroupPoll::Data(bytes) => {
+                assert_eq!(bytes.as_ref(), packet.as_slice(), "held packets go out before the end");
+            }
+            other => panic!("expected the held packet before the end, got {other:?}"),
+        }
+        assert!(matches!(
+            poll_once(&mut switcher, &mut host),
+            GroupPoll::Ended(GroupEnd::SwitchFailed { reason: SwitchReason::UpstreamEof })
+        ));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn burst_zero_first_member_holds_until_first_rap() {
+        let (_env, mut switcher) = switcher(no_budget()).await;
+        assert!(switcher.driver.is_aligning(), "burst 0 still aligns the first member");
+        assert_eq!(switcher.driver.process_chunk(Bytes::from(pcr_packet(0))), None, "pre-RAP packet is held");
+
+        let gop = member_pcr_gop(0x100, 0, 2);
+        let out = switcher.driver.process_chunk(Bytes::from(gop.clone()));
+        assert_eq!(out, Some(Bytes::from(gop[188..].to_vec())), "emits from the first PAT");
+        assert!(!switcher.driver.is_aligning());
     }
 
     struct SwitchBurstHost {
@@ -672,7 +813,7 @@ mod switcher {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn test_f3_2_group_hold_deadline_flushes_before_stall_timeout() {
+    async fn group_fresh_start_emits_at_first_rap_without_waiting() {
         let failover = FailoverGroupRuntimeConfig {
             no_data_timeout_secs: 4,
             max_outage_secs: 20,
@@ -704,7 +845,7 @@ mod switcher {
                 std::net::SocketAddr::from(([127, 0, 0, 1], 1)),
             ),
             req_headers: axum::http::HeaderMap::new(),
-            session_token: "test-hold-deadline".into(),
+            session_token: "test-fresh-start".into(),
             connection_kind: tuliprox_session::active_provider_manager::ConnectionKind::Normal,
             connection_permission: shared::model::UserConnectionPermission::Allowed,
             share_stream: false,
@@ -712,39 +853,81 @@ mod switcher {
             shared_key: None,
         };
         let mut switcher = GroupSwitcher::new(GroupFailoverDriver::new(Arc::new(ctx), 0));
-
         let (tx, rx) = futures::channel::mpsc::unbounded();
         let mut host = FakeHost::new(rx.boxed(), false);
 
-        // Send a burst chunk: GOP 0. With shared_burst_secs = 3, aligner holds it.
+        // One GOP in the first chunk: its first RAP completes inside the chunk, so poll returns
+        // the data from the PAT at once, with no time advance and no hold.
         let gop0 = member_pcr_gop(0x100, 0, 2);
         tx.unbounded_send(Ok(Bytes::from(gop0.clone()))).unwrap();
-
-        // Poll once to ingest the chunk; returns Pending because data is held.
-        let handle = tokio::spawn(async move {
-            let res = poll(&mut switcher, &mut host).await;
-            (switcher, host, res)
-        });
-
-        // Advance 2 seconds (the hold deadline = min(4s, 4s/2) = 2s):
-        tokio::time::advance(Duration::from_millis(2100)).await;
-
-        let (switcher, host, res) = handle.await.unwrap();
-        // At the hold deadline (before the stall timeout of 4s), data arrives!
+        let res = poll(&mut switcher, &mut host).await;
         match res {
-            GroupPoll::Data(bytes) => {
-                assert_eq!(&bytes[..188], &gop0[188..376], "held burst emitted at deadline (starts at PAT)");
-            }
-            other => panic!("expected GroupPoll::Data at hold deadline, got {other:?}"),
+            GroupPoll::Data(bytes) => assert_eq!(&bytes[..], &gop0[188..], "fresh start emits from the first PAT"),
+            other => panic!("expected GroupPoll::Data at once, got {other:?}"),
         }
-        // Member stays installed, no switch happened!
         assert_eq!(host.released, 0, "no switch occurred");
         assert_eq!(switcher.driver.current, 0, "still on member 0");
-        assert_eq!(
-            switcher.driver.pending_since,
-            Some(tokio::time::Instant::now().into_std()),
-            "pending_since is reset to the flush instant"
-        );
+        assert!(!switcher.driver.is_aligning());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn group_fresh_start_on_bursty_member_emits_first_chunk_at_once() {
+        let failover = FailoverGroupRuntimeConfig {
+            no_data_timeout_secs: 4,
+            max_outage_secs: 20,
+            ..FailoverGroupRuntimeConfig::default()
+        };
+        let env = GroupPlaybackEnv::builder(&["solis", "korath"]).build().await;
+        let mut config = (**env.app_state.app_config.config.load()).clone();
+        if let Some(ref mut reverse_proxy) = config.reverse_proxy {
+            if let Some(ref mut stream) = reverse_proxy.stream {
+                stream.shared_burst_secs = 3;
+            }
+        }
+        env.app_state.app_config.config.store(Arc::new(config));
+
+        let user = env.app_state.app_config.get_user_credentials("viewer").expect("viewer");
+        let ctx = GroupFailoverContext {
+            app_state: Arc::clone(&env.app_state),
+            target: Arc::clone(&env.target),
+            target_name: env.target.name.as_str().into(),
+            group: Arc::clone(&env.group_record),
+            playback: shared::model::FailoverGroupPlayback {
+                failover,
+                ..shared::model::FailoverGroupsConfig::default().playback(None)
+            },
+            user: (*user).clone(),
+            fingerprint: crate::auth::Fingerprint::new(
+                "fp".to_string(),
+                "127.0.0.1".to_string(),
+                std::net::SocketAddr::from(([127, 0, 0, 1], 1)),
+            ),
+            req_headers: axum::http::HeaderMap::new(),
+            session_token: "test-fresh-start".into(),
+            connection_kind: tuliprox_session::active_provider_manager::ConnectionKind::Normal,
+            connection_permission: shared::model::UserConnectionPermission::Allowed,
+            share_stream: false,
+            base_channel: shared::model::StreamChannel::default(),
+            shared_key: None,
+        };
+        let mut switcher = GroupSwitcher::new(GroupFailoverDriver::new(Arc::new(ctx), 0));
+        let (tx, rx) = futures::channel::mpsc::unbounded();
+        let mut host = FakeHost::new(rx.boxed(), false);
+
+        // A startup burst of four GOPs in one chunk emits from the first PAT at once.
+        let mut burst = Vec::new();
+        for sec in 0..4_u64 {
+            burst.extend_from_slice(&member_pcr_gop(0x100, sec, 2));
+        }
+        tx.unbounded_send(Ok(Bytes::from(burst.clone()))).unwrap();
+        let res = poll(&mut switcher, &mut host).await;
+        match res {
+            GroupPoll::Data(bytes) => assert_eq!(&bytes[..], &burst[188..], "burst emits from the first PAT"),
+            other => panic!("expected GroupPoll::Data at once, got {other:?}"),
+        }
+        assert_eq!(host.released, 0, "no switch occurred");
+        assert_eq!(switcher.driver.current, 0, "still on member 0");
+        assert!(!switcher.driver.is_aligning());
     }
 
     #[tokio::test(start_paused = true)]
@@ -791,9 +974,12 @@ mod switcher {
         let mut switcher = GroupSwitcher::new(GroupFailoverDriver::new(Arc::new(ctx), 0));
 
         // Member 0 plays media seconds 0..=4 at once (PCR only, so no PSI versions are emitted): the player buffer
-        // grows by the media delta (4 s) minus the wall time (0 s), all at the same paused instant.
+        // grows by the media delta (4 s) minus the wall time (0 s), all at the same paused instant. The first PCR
+        // packet is held by the first-RAP alignment and dropped by finish_at (it has no PAT); sending it again
+        // passes through and starts the emitted clock.
         let _ = switcher.driver.process_chunk(Bytes::from(pcr_packet(0)));
         let _ = switcher.driver.aligner.finish_at(clock_now());
+        let _ = switcher.driver.process_chunk(Bytes::from(pcr_packet(0)));
         for sec in 1..=4_u64 {
             let _ = switcher.driver.process_chunk(Bytes::from(pcr_packet(sec * 27_000_000)));
         }

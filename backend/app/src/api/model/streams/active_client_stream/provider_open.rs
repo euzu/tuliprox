@@ -1,7 +1,7 @@
 use super::{store_stream_mode, ActiveClientStreamState, StreamMode};
 use crate::{
     api::{
-        api_utils::{plugin_upstream_headers, should_apply_live_edge_trim, stream_details_has_custom_video},
+        api_utils::{plugin_upstream_headers, should_apply_first_rap_start, stream_details_has_custom_video},
         model::{
             connection_manager::PROVIDER_END_PREEMPTED, AppState, BoxedProviderStream, CleanupEvent,
             CustomVideoStreamType, MeteringStream, ProviderStreamFactoryOptions, StreamDetails, TimedClientStream,
@@ -23,14 +23,13 @@ use std::{
         atomic::{AtomicU8, Ordering},
         Arc,
     },
-    time::Duration,
 };
 use tuliprox_session::stream_options::{get_stream_options, StreamResponseMode};
 
 pub(super) struct DeferredProviderOpenContext {
     pub(super) app_state: Arc<AppState>,
     pub(super) provider_stream_factory_options: ProviderStreamFactoryOptions,
-    pub(super) live_edge_trim: Option<Duration>,
+    pub(super) first_rap_start: bool,
 }
 
 pub(super) enum DeferredProviderOpenOutcome {
@@ -254,7 +253,6 @@ pub(super) fn create_deferred_provider_open_future(
     let stream_options = get_stream_options(&app_state.app_config, stream_details.response_mode);
     let config = app_state.app_config.config.load();
     let default_user_agent = config.default_user_agent.clone();
-    let burst_secs = config.shared_burst_secs();
     let disabled_headers = app_state.get_disabled_headers();
     let mut provider_stream_factory_options =
         ProviderStreamFactoryOptions::new(&crate::api::model::ProviderStreamFactoryParams {
@@ -286,21 +284,16 @@ pub(super) fn create_deferred_provider_open_future(
     provider_stream_factory_options.apply_input_options(&input, Some(std::sync::Arc::new(route)));
 
     let has_custom_video = stream_details_has_custom_video(stream_details);
-    let live_edge_trim = if should_apply_live_edge_trim(
+    let first_rap_start = should_apply_first_rap_start(
         stream_channel.item_type,
         stream_channel.shared,
         has_custom_video,
         has_group_runtime,
-        burst_secs,
-    ) {
-        Some(Duration::from_secs(burst_secs))
-    } else {
-        None
-    };
+    );
 
     Some(DeferredProviderOpenState::Pending(Box::new(DeferredProviderOpenContext {
         app_state: Arc::clone(app_state),
         provider_stream_factory_options,
-        live_edge_trim,
+        first_rap_start,
     })))
 }

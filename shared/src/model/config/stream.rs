@@ -141,8 +141,11 @@ pub struct StreamConfigDto {
     pub throttle_kbps: u64,
     #[serde(default = "default_shared_burst_buffer_mb", skip_serializing_if = "is_default_shared_burst_buffer_mb")]
     pub shared_burst_buffer_mb: u64,
-    /// Minimum seconds a new viewer of a shared live MPEG-TS stream starts behind live.
+    /// Minimum seconds a new viewer of a running shared live stream starts behind live.
     /// Playback aligns to a random access point at least this old; `0` sends the whole buffer.
+    /// A fresh shared start and a failover group start begin at the first random access point
+    /// at once, and the player buffers the provider start-up burst; a member switch inside a
+    /// running group keeps the live edge trim against this target.
     #[serde(default = "default_shared_burst_secs", skip_serializing_if = "is_default_shared_burst_secs")]
     pub shared_burst_secs: u64,
     /// Idle timeout in seconds after which a shared-stream subscriber that consumed no data is dropped.

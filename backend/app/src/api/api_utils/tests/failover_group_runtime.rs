@@ -518,9 +518,8 @@ async fn disabled_failover_ends_stream_with_its_member() {
 }
 
 #[tokio::test]
-async fn default_burst_trims_first_member_to_target() {
+async fn default_burst_first_member_starts_at_first_rap() {
     let mut burst = Vec::new();
-    // Newest keyframe at 12 s, default target 10 s behind it: GOP 2.
     for i in 0..=12 {
         burst.extend(member_pcr_gop(SOLIS_PID, i, 2));
     }
@@ -534,7 +533,7 @@ async fn default_burst_trims_first_member_to_target() {
     let response = env.get_xtream_live(env.group_vid).await;
     assert_eq!(response.status(), 200);
     let (body, _ended) = read_body_until(response, Duration::from_secs(5), |read| has_pid(read, SOLIS_PID)).await;
-    let gop2 = member_pcr_gop(SOLIS_PID, 2, 2);
-    assert_eq!(&body[..188], &gop2[188..376], "starts at GOP 2 PAT");
-    assert_eq!(first_keyframe_pcr(&body, SOLIS_PID), Some(180_000), "GOP 2 keyframe PCR is 2s = 180_000 ticks");
+    let gop0 = member_pcr_gop(SOLIS_PID, 0, 2);
+    assert_eq!(&body[..188], &gop0[188..376], "starts at the first PAT");
+    assert_eq!(first_keyframe_pcr(&body, SOLIS_PID), Some(0), "GOP 0 keyframe PCR is 0");
 }

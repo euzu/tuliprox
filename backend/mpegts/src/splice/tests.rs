@@ -201,6 +201,69 @@ fn first_rap_timeout_without_pat_emits_from_first_packet_on_poll_hold() {
 }
 
 #[test]
+fn first_rap_budget_ignores_partial_read_before_first_packet() {
+    let now = Instant::now();
+    let budget = Duration::from_secs(5);
+    let packet = join(&[video_cont(false)]);
+
+    // First member: a read shorter than one packet must not start the budget clock.
+    let mut aligner = TsSpliceAligner::new(1024 * 1024, budget, budget, Duration::ZERO);
+    aligner.begin_first_rap();
+    assert!(matches!(aligner.push(Bytes::from(packet[..100].to_vec()), now), SpliceOutput::Hold));
+    assert_eq!(aligner.hold_deadline(now), None, "no clock before the first complete packet");
+
+    // The completing read lands after the budget measured from the partial read; the hold still
+    // runs from the first complete packet.
+    let first_packet = now + budget + Duration::from_secs(6);
+    assert!(matches!(aligner.push(Bytes::from(packet[100..].to_vec()), first_packet), SpliceOutput::Hold));
+    assert_eq!(aligner.poll_hold(first_packet + Duration::from_millis(4999)), None, "holds within the budget");
+    assert_eq!(
+        aligner.poll_hold(first_packet + budget),
+        Some(packet),
+        "released one budget after the first complete packet"
+    );
+}
+
+#[test]
+fn first_rap_budget_starts_at_first_packet_after_begin_member() {
+    let now = Instant::now();
+    let budget = Duration::from_secs(5);
+    let packet = join(&[video_cont(false)]);
+
+    // Switched member: begin_member alone must not start the budget clock either.
+    let mut aligner = switched_aligner(0, now);
+    assert_eq!(aligner.hold_deadline(now), None, "no clock before the new member sends a packet");
+    assert!(matches!(aligner.push(Bytes::from(packet[..100].to_vec()), now), SpliceOutput::Hold));
+    assert_eq!(aligner.hold_deadline(now), None, "no clock before the first complete packet");
+
+    let first_packet = now + budget + Duration::from_secs(6);
+    assert!(matches!(aligner.push(Bytes::from(packet[100..].to_vec()), first_packet), SpliceOutput::Hold));
+    assert_eq!(aligner.poll_hold(first_packet + Duration::from_millis(4999)), None, "holds within the budget");
+    assert_eq!(
+        aligner.poll_hold(first_packet + budget),
+        Some(packet),
+        "released one budget after the first complete packet"
+    );
+}
+
+#[test]
+fn repeated_pat_inside_open_pes_still_completes_first_rap_on_continuation() {
+    let now = Instant::now();
+    let mut aligner =
+        TsSpliceAligner::new(1024 * 1024, Duration::from_secs(5), Duration::from_secs(5), Duration::from_secs(1));
+    let sei = [vec![0x06], vec![0x05; 150]].concat();
+    let pes_start = pes(VIDEO_PID, false, false, &[&h264(9), &sei]);
+    let idr_continuation = ts(VIDEO_PID, false, None, &[0x00, 0x00, 0x00, 0x01, 0x65, 0x88, 0x84]);
+    let input = join(&[pat(0), video_pmt(0), pes_start, pat(0), idr_continuation]);
+
+    let out = emitted(aligner.push(input, now));
+    let out = packets(&out);
+    assert_eq!(out.len(), 5);
+    assert_eq!(pid_of(out[0]), 0);
+    assert!(!aligner.is_aligning());
+}
+
+#[test]
 fn sets_discontinuity_only_with_existing_adaptation_field() {
     let now = Instant::now();
     let mut aligner = switched_aligner(0, now);
@@ -335,12 +398,12 @@ fn switched_member_with_target_trims_burst_and_continues_psi_versions() {
     let mut aligner = TsSpliceAligner::new(10 * 1024 * 1024, Duration::from_secs(10), Duration::from_secs(10), target);
 
     let base = Instant::now();
+    // The first member starts at its first RAP at once: the first GOP chunk emits in full.
     let m1_gop0 = make_pcr_gop(0, 0, 0);
-    assert!(matches!(aligner.push(join(&m1_gop0), base), SpliceOutput::Hold));
-    let m1_gop1 = make_pcr_gop(1, 0, 0);
-    let out1 = aligner.push(join(&m1_gop1), base + Duration::from_millis(1050));
+    assert_eq!(emitted(aligner.push(join(&m1_gop0), base)), join(&m1_gop0));
     assert!(!aligner.is_aligning());
-    let _ = emitted(out1);
+    let m1_gop1 = make_pcr_gop(1, 0, 0);
+    assert_eq!(emitted(aligner.push(join(&m1_gop1), base + Duration::from_millis(1050))), join(&m1_gop1));
 
     let switch_time = base + Duration::from_millis(1050) + Duration::from_secs(5);
     aligner.begin_member(switch_time);
@@ -374,28 +437,22 @@ fn switched_member_with_target_trims_burst_and_continues_psi_versions() {
 }
 
 #[test]
-fn first_member_with_target_trims_burst_without_rewriting_psi() {
+fn first_member_with_target_starts_at_first_rap_without_rewriting_psi() {
     let target = Duration::from_secs(3);
     let mut aligner = TsSpliceAligner::new(10 * 1024 * 1024, Duration::from_secs(10), Duration::from_secs(10), target);
-    assert!(aligner.is_aligning(), "first member starts aligning when target > 0");
+    assert!(aligner.is_aligning(), "first member aligns to the first RAP when target > 0");
 
     let base = Instant::now();
-    let gops: Vec<Vec<Vec<u8>>> = (0..20).map(|i| make_pcr_gop(i, 7, 0)).collect();
-    for (i, gop) in gops.iter().enumerate() {
-        let now = base + Duration::from_millis(50 * i as u64);
-        let output = aligner.push(join(gop), now);
-        assert!(matches!(output, SpliceOutput::Hold), "first member held during burst at GOP {i}");
-    }
+    // One burst chunk of three GOPs: the first RAP completes inside it, so it emits at once in full.
+    let mut burst = make_pcr_gop(0, 7, 0);
+    burst.extend(make_pcr_gop(1, 7, 0));
+    burst.extend(make_pcr_gop(2, 7, 0));
+    let out = emitted(aligner.push(join(&burst), base));
+    assert!(!aligner.is_aligning(), "first member passes through after the first RAP");
+    assert_eq!(out, join(&burst));
 
-    let gop20 = make_pcr_gop(20, 7, 0);
-    let now = base + Duration::from_millis(2050);
-    let output = aligner.push(join(&gop20), now);
-    assert!(!aligner.is_aligning(), "settled and emitted");
-
-    let out = emitted(output);
     let out_packets = packets(&out);
-
-    assert_eq!(out_packets.len(), 3 * 27, "first member starts at GOP 18 and emits GOPs 18 to 20");
+    assert_eq!(out_packets.len(), 3 * 27, "first member emits from the first RAP of the burst");
     assert_eq!(pid_of(out_packets[0]), 0);
     assert_eq!(pid_of(out_packets[1]), PMT_PID);
     assert_eq!(pid_of(out_packets[2]), VIDEO_PID);
@@ -472,20 +529,21 @@ fn switch_with_buffer_accounts_for_player_lead() {
     let mut aligner = TsSpliceAligner::new(10 * 1024 * 1024, Duration::from_secs(10), Duration::from_secs(10), target);
 
     let base = Instant::now();
-    // First member bursts 20 GOPs and settles at GOP 20 (about 20.96 s PCR).
-    for i in 0..20 {
-        let now = base + Duration::from_millis(50 * i);
-        let output = aligner.push(join(&make_pcr_gop(i, 0, 0)), now);
-        assert!(matches!(output, SpliceOutput::Hold));
+    // First member streams GOPs 0..17 in real time, then bursts GOPs 18..20 at one instant.
+    for i in 0..18 {
+        let now = base + Duration::from_secs(i);
+        let gop = make_pcr_gop(i, 0, 0);
+        assert_eq!(emitted(aligner.push(join(&gop), now)), join(&gop));
     }
-
-    let emit_time = base + Duration::from_millis(2050);
-    let out = aligner.push(join(&make_pcr_gop(20, 0, 0)), emit_time);
+    let emit_time = base + Duration::from_secs(18);
+    for i in 18..=20 {
+        let gop = make_pcr_gop(i, 0, 0);
+        assert_eq!(emitted(aligner.push(join(&gop), emit_time)), join(&gop));
+    }
     assert!(!aligner.is_aligning());
-    let _ = emitted(out);
 
-    // First member was trimmed to target 3 s: emitted GOPs 18..20 (74 frames of PCR advances).
-    let initial_buffer = Duration::from_nanos((3 * FRAMES_PER_GOP - 1) * FRAME_TICKS * 1_000 / 27);
+    // The drained buffer plus GOPs 18..20 is 75 frames of PCR advances.
+    let initial_buffer = Duration::from_nanos(3 * FRAMES_PER_GOP * FRAME_TICKS * 1_000 / 27);
     assert_eq!(aligner.buffer_at(emit_time), initial_buffer);
 
     // Stream for 10 s in real time (GOPs 21..30 at 1 s intervals).
@@ -512,7 +570,7 @@ fn switch_with_buffer_accounts_for_player_lead() {
         assert!(matches!(output, SpliceOutput::Hold));
     }
 
-    // 1960 ms hold: player drains 1.96 s of its 2.96 s buffer, leaving 1.0 s.
+    // 1960 ms hold: player drains 1.96 s of its 3 s buffer, leaving 1.04 s.
     let settle_time = switch_time + Duration::from_millis(1960);
     let output = aligner.push(join(&make_pcr_gop(20, 0, 0)), settle_time);
     assert!(!aligner.is_aligning());
@@ -520,8 +578,8 @@ fn switch_with_buffer_accounts_for_player_lead() {
     let out = emitted(output);
     let out_packets = packets(&out);
 
-    // The effective target evaluated at emit is 3 s - 1 s = 2 s.
-    // In GOP 20 (newest PCR ~20.96 s), newest RAP <= 18.96 s is GOP 19 (at 18.96 s).
+    // The effective target evaluated at emit is 3 s - 1.04 s = 1.96 s.
+    // In GOP 20 (newest PCR ~20.96 s), newest RAP <= 19.0 s is GOP 19 (at 18.96 s).
     // It emits GOPs 19 and 20 (2 GOPs = 54 packets), NOT GOP 18 (3 GOPs = 81 packets).
     assert_eq!(out_packets.len(), 2 * 27, "member 2 starts at GOP 19, not GOP 18");
     assert_eq!(pid_of(out_packets[0]), 0);
@@ -537,14 +595,17 @@ fn three_switches_in_a_row_keep_buffer_bounded() {
     let mut aligner = TsSpliceAligner::new(10 * 1024 * 1024, Duration::from_secs(10), Duration::from_secs(10), target);
 
     let base = Instant::now();
-    // Member 1 bursts and settles.
-    for i in 0..20 {
-        let _ = aligner.push(join(&make_pcr_gop(i, 0, 0)), base + Duration::from_millis(50 * i));
+    // Member 1 streams GOPs 0..17 in real time, then bursts GOPs 18..20 at one instant.
+    for i in 0..18 {
+        let _ = aligner.push(join(&make_pcr_gop(i, 0, 0)), base + Duration::from_secs(i));
     }
-    let m1_emit_time = base + Duration::from_millis(2050);
-    let initial_out = emitted(aligner.push(join(&make_pcr_gop(20, 0, 0)), m1_emit_time));
+    let m1_emit_time = base + Duration::from_secs(18);
+    let mut initial_out = Bytes::new();
+    for i in 18..=20 {
+        initial_out = emitted(aligner.push(join(&make_pcr_gop(i, 0, 0)), m1_emit_time));
+    }
     let initial_packets = packets(&initial_out);
-    assert_eq!(initial_packets.len(), 3 * 27, "first member emits GOPs 18..20");
+    assert_eq!(initial_packets.len(), 27, "first member emits each GOP at once; the last burst GOP is GOP 20");
 
     let mut current_time = m1_emit_time;
     let initial_buffer = aligner.buffer_at(current_time);
@@ -608,18 +669,22 @@ fn test_f3_4_switch_with_3s_buffer_and_2s_hold_evaluates_target_at_emit() {
     let mut aligner = TsSpliceAligner::new(10 * 1024 * 1024, Duration::from_secs(10), Duration::from_secs(10), target);
 
     let base = Instant::now();
-    // First member bursts and settles to establish ~3 s buffer:
-    for i in 0..20 {
-        let _ = aligner.push(join(&make_pcr_gop(i, 0, 0)), base + Duration::from_millis(50 * i));
+    // First member streams GOPs 0..17 in real time, then bursts GOPs 18..20 at one instant
+    // to establish a 3 s player buffer:
+    for i in 0..18 {
+        let _ = aligner.push(join(&make_pcr_gop(i, 0, 0)), base + Duration::from_secs(i));
     }
-    let m1_emit_time = base + Duration::from_millis(2050);
-    let initial_out = emitted(aligner.push(join(&make_pcr_gop(20, 0, 0)), m1_emit_time));
-    assert_eq!(packets(&initial_out).len(), 3 * 27, "member 1 emits 3 GOPs (GOPs 18..20)");
+    let m1_emit_time = base + Duration::from_secs(18);
+    let mut initial_out = Bytes::new();
+    for i in 18..=20 {
+        initial_out = emitted(aligner.push(join(&make_pcr_gop(i, 0, 0)), m1_emit_time));
+    }
+    assert_eq!(packets(&initial_out).len(), 27, "member 1 emits each GOP at once; the last burst GOP is GOP 20");
 
-    let expected_buf = Duration::from_nanos((3 * FRAMES_PER_GOP - 1) * FRAME_TICKS * 1_000 / 27);
+    let expected_buf = Duration::from_nanos(3 * FRAMES_PER_GOP * FRAME_TICKS * 1_000 / 27);
     assert_eq!(aligner.buffer_at(m1_emit_time), expected_buf);
 
-    // Switch at switch_time = m1_emit_time. Buffer at switch is ~2.96 s (~3 s).
+    // Switch at switch_time = m1_emit_time. Buffer at switch is 3 s.
     let switch_time = m1_emit_time;
     aligner.begin_member(switch_time);
     assert!(aligner.is_aligning());
@@ -632,8 +697,8 @@ fn test_f3_4_switch_with_3s_buffer_and_2s_hold_evaluates_target_at_emit() {
     }
 
     // Settle at switch_time + 1.96 s (hold duration is ~2 s):
-    // Player drains 1.96 s from 2.96 s, leaving 1.0 s buffer remaining at emit.
-    // Effective target at emit is 3 - (3 - 2) = 2 s.
+    // Player drains 1.96 s from 3 s, leaving 1.04 s buffer remaining at emit.
+    // Effective target at emit is 3 - 1.04 = 1.96 s.
     let settle_time = switch_time + Duration::from_millis(1960);
     let out = aligner.push(join(&make_pcr_gop(20, 0, 0)), settle_time);
     assert!(!aligner.is_aligning());
@@ -641,9 +706,9 @@ fn test_f3_4_switch_with_3s_buffer_and_2s_hold_evaluates_target_at_emit() {
     let out = emitted(out);
     let out_packets = packets(&out);
 
-    // Target 2 s behind GOP 20 (newest PCR ~20.96 s) is 18.96 s -> starts at GOP 19 (at 18.96 s).
+    // Target 1.96 s behind GOP 20 (newest PCR ~20.96 s) is 19.0 s -> starts at GOP 19 (at 18.96 s).
     // It emits GOPs 19 and 20 (exact GOP: 2 GOPs = 54 packets).
-    assert_eq!(out_packets.len(), 2 * 27, "effective target at emit is 2s (3s - (3s - 2s)): starts at GOP 19 (2 GOPs)");
+    assert_eq!(out_packets.len(), 2 * 27, "effective target at emit is 1.96s (3s - 1.04s): starts at GOP 19 (2 GOPs)");
     assert_eq!(pid_of(out_packets[0]), 0);
     assert_eq!(pid_of(out_packets[1]), PMT_PID);
     assert_eq!(pid_of(out_packets[2]), VIDEO_PID);
@@ -654,11 +719,14 @@ fn switch_buffer_drains_from_the_switch_not_from_the_first_packet() {
     let target = Duration::from_secs(3);
     let mut aligner = TsSpliceAligner::new(10 * 1024 * 1024, Duration::from_secs(10), Duration::from_secs(10), target);
     let base = Instant::now();
-    for i in 0..20 {
-        let _ = aligner.push(join(&make_pcr_gop(i, 0, 0)), base + Duration::from_millis(50 * i));
+    // First member streams GOPs 0..17 in real time, then bursts GOPs 18..20 at one instant.
+    for i in 0..18 {
+        let _ = aligner.push(join(&make_pcr_gop(i, 0, 0)), base + Duration::from_secs(i));
     }
-    let switch_time = base + Duration::from_millis(2050);
-    let _ = emitted(aligner.push(join(&make_pcr_gop(20, 0, 0)), switch_time));
+    let switch_time = base + Duration::from_secs(18);
+    for i in 18..=20 {
+        let _ = emitted(aligner.push(join(&make_pcr_gop(i, 0, 0)), switch_time));
+    }
     aligner.begin_member(switch_time);
 
     // The new member's first bytes arrive 1.5 s after the switch (member open time).
@@ -667,7 +735,7 @@ fn switch_buffer_drains_from_the_switch_not_from_the_first_packet() {
         let out = aligner.push(join(&make_pcr_gop(i, 0, 0)), first_packet + Duration::from_millis(50 * i));
         assert!(matches!(out, SpliceOutput::Hold));
     }
-    // Emit 3.46 s after the switch: the 2.96 s player buffer is drained, so the full 3 s target applies
+    // Emit 3.46 s after the switch: the 3 s player buffer is drained, so the full 3 s target applies
     // and the member starts at GOP 18 (GOPs 18 to 20).
     let out = emitted(aligner.push(join(&make_pcr_gop(20, 0, 0)), first_packet + Duration::from_millis(1960)));
     assert_eq!(packets(&out).len(), 3 * 27, "buffer drained since the switch: start 3 s behind at GOP 18");
@@ -695,18 +763,16 @@ fn five_switches_with_4s_gop_keep_buffer_bounded_and_non_growing() {
     let one_frame = Duration::from_millis(40);
     let max_allowed_buffer = target + super::live_edge::FRESH_RAP_SLACK + one_frame;
 
-    // Member 1 (first member, no player buffer) bursts 4 GOPs (0..3, each 4s) over 150 ms.
-    for i in 0..4 {
-        let _ = aligner.push(join(&make_pcr_gop_4s(i, 0, 0)), base + Duration::from_millis(50 * i));
+    // Member 1 streams GOPs 0..2 in real time, then bursts GOP 3 and the head of GOP 4 at one
+    // instant: after the drained buffer, the emitted media is GOP 3 plus 7 frames (4280 ms).
+    for i in 0..3 {
+        let _ = emitted(aligner.push(join(&make_pcr_gop_4s(i, 0, 0)), base + Duration::from_secs(4 * i)));
     }
-    // Member 1 settles at 600 ms (media reaches 16.0s + 7 frames = 16.28s).
-    // Target 3s behind 16.28s is 13.28s -> newest RAP <= 13.28s is GOP 3 at 12.0s.
-    // Emits GOP 3 (100 frames) + 7 frames = 107 frames = 4280 ms media delta.
+    let m1_emit_time = base + Duration::from_secs(12);
+    let _ = emitted(aligner.push(join(&make_pcr_gop_4s(3, 0, 0)), m1_emit_time));
     let m1_gop4 = make_pcr_gop_4s(4, 0, 0);
-    let m1_emit_time = base + Duration::from_millis(600);
-    let m1_out = emitted(aligner.push(join(&m1_gop4[..10]), m1_emit_time));
+    let _ = emitted(aligner.push(join(&m1_gop4[..9]), m1_emit_time));
     assert!(!aligner.is_aligning());
-    let _ = m1_out;
 
     let mut current_time = m1_emit_time;
     let initial_buf = aligner.buffer_at(current_time);
@@ -889,16 +955,16 @@ fn poll_hold_at_floor_instant_emits_with_psi_rewrite() {
     let mut aligner = TsSpliceAligner::new(10 * 1024 * 1024, Duration::from_secs(10), Duration::from_secs(10), target);
     let base = Instant::now();
 
-    // Member 1 (first member, no player buffer) bursts 4 GOPs (0..3, each 4s) over 150 ms:
-    for i in 0..4 {
-        let _ = aligner.push(join(&make_pcr_gop_4s(i, 0, 0)), base + Duration::from_millis(50 * i));
+    // Member 1 streams GOPs 0..2 in real time, then bursts GOP 3 and the head of GOP 4 at one
+    // instant: after the drained buffer, the emitted media is GOP 3 plus 7 frames (4280 ms).
+    for i in 0..3 {
+        let _ = emitted(aligner.push(join(&make_pcr_gop_4s(i, 0, 0)), base + Duration::from_secs(4 * i)));
     }
-    // Member 1 settles at 600 ms and emits:
+    let m1_emit_time = base + Duration::from_secs(12);
+    let _ = emitted(aligner.push(join(&make_pcr_gop_4s(3, 0, 0)), m1_emit_time));
     let m1_gop4 = make_pcr_gop_4s(4, 0, 0);
-    let m1_emit_time = base + Duration::from_millis(600);
-    let m1_out = emitted(aligner.push(join(&m1_gop4[..10]), m1_emit_time));
+    let _ = emitted(aligner.push(join(&m1_gop4[..9]), m1_emit_time));
     assert!(!aligner.is_aligning());
-    let _ = m1_out;
 
     let initial_buf = aligner.buffer_at(m1_emit_time);
     assert_eq!(initial_buf, Duration::from_millis(4280));
