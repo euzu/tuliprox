@@ -1,7 +1,7 @@
 use super::{
-    create_test_worker, load_metadata_retry_states_from_disk, InputWorkerContext, MetadataUpdateManager, PendingTask,
-    QueueActionResult, QueueEntryId, QueueFilter, QueuePageRequest, QueueRegexTarget, QueueTaskKind, RetryDomain,
-    RetryState, ScopedTaskKey, SubmitTaskResult, TaskKey, TaskRetryState,
+    create_test_worker, load_metadata_retry_states_from_disk, stream_key_digest, InputWorkerContext,
+    MetadataUpdateManager, PendingTask, QueueActionResult, QueueEntryId, QueueEntryKey, QueueFilter, QueuePageRequest,
+    QueueRegexTarget, QueueTaskKind, RetryDomain, RetryState, ScopedTaskKey, SubmitTaskResult, TaskKey, TaskRetryState,
 };
 use crate::manager::queue_view::{persist_queue_ignore_to_disk, QueueStatsState};
 use dashmap::{mapref::entry::Entry, DashMap};
@@ -62,16 +62,24 @@ fn insert_pending(
     pending.generation.store(generation, Ordering::Relaxed);
     ctx.pending_tasks.insert(key.clone(), pending);
     ctx.pending_task_count.fetch_add(1, Ordering::Relaxed);
-    QueueEntryId { input_name: input, task_key: key, generation }
+    QueueEntryId { input_name: input, key: QueueEntryKey::Key(key), generation }
+}
+
+fn concrete_key(id: &QueueEntryId) -> TaskKey {
+    match &id.key {
+        QueueEntryKey::Key(task_key) => task_key.clone(),
+        QueueEntryKey::StreamDigest(_) => panic!("test helper needs a concrete key"),
+    }
 }
 
 fn set_enqueued_at(manager: &MetadataUpdateManager, id: &QueueEntryId, ts: i64) {
+    let task_key = concrete_key(id);
     manager
         .workers
         .get(id.input_name.as_ref())
         .expect("worker context exists")
         .pending_tasks
-        .get(&id.task_key)
+        .get(&task_key)
         .expect("pending entry exists")
         .enqueued_at
         .store(ts, Ordering::Relaxed);
@@ -223,7 +231,7 @@ fn delete_skips_stale_generation_and_missing_entries() {
     let valid = insert_pending(&manager, "input_del", vod_task(31, ResolveReason::Info.into()), 5);
     let stale = QueueEntryId { generation: 4, ..valid.clone() };
     let missing_input = QueueEntryId { input_name: Arc::from("input_gone"), ..valid.clone() };
-    let missing_key = QueueEntryId { task_key: TaskKey::Vod(99), ..valid.clone() };
+    let missing_key = QueueEntryId { key: QueueEntryKey::Key(TaskKey::Vod(99)), ..valid.clone() };
 
     let result = manager.delete_queue_entries(&[stale, valid.clone(), missing_input, missing_key]);
     assert_eq!(result, QueueActionResult { matched: 1, skipped: 3 });
@@ -233,6 +241,60 @@ fn delete_skips_stale_generation_and_missing_entries() {
     let again = manager.delete_queue_entries(&[valid]);
     assert_eq!(again, QueueActionResult { matched: 0, skipped: 1 });
     assert_eq!(pending_count(&manager, "input_del"), 0);
+}
+
+#[test]
+fn stream_key_digest_is_64_hex_and_binds_scope_and_id() {
+    let digest = stream_key_digest("portal", "http://user:pass@host/1.ts?token=q");
+    assert_eq!(digest.len(), 64);
+    assert!(digest.bytes().all(|byte| byte.is_ascii_hexdigit()));
+    assert_eq!(digest, stream_key_digest("portal", "http://user:pass@host/1.ts?token=q"));
+    assert_ne!(digest, stream_key_digest("http://user:pass@host/1.ts?token=q", "portal"));
+    assert_ne!(digest, stream_key_digest("other", "http://user:pass@host/1.ts?token=q"));
+    assert_ne!(digest, stream_key_digest("portal", "http://user:pass@host/2.ts?token=q"));
+    assert_ne!(stream_key_digest("a", "bc"), stream_key_digest("ab", "c"));
+}
+
+#[tokio::test]
+async fn delete_and_ignore_by_stream_digest_resolve_the_concrete_key() {
+    let manager = MetadataUpdateManager::new(CancellationToken::new());
+    let input = "input_stream_digest";
+    let url = "http://streamuser9:streampass9@provider9.example/secret9.m3u8?token=querysecret9";
+    let task = stream_task("", url);
+    let valid = insert_pending(&manager, input, task.clone(), 3);
+    assert_eq!(concrete_key(&valid), TaskKey::Stream { scope: Arc::from("portal"), id: Arc::from(url) });
+    let digest_id = QueueEntryId {
+        input_name: Arc::clone(&valid.input_name),
+        key: QueueEntryKey::StreamDigest(stream_key_digest("portal", url)),
+        generation: 3,
+    };
+    let wrong_id = QueueEntryId {
+        key: QueueEntryKey::StreamDigest(
+            "0000000000000000000000000000000000000000000000000000000000000000".to_string(),
+        ),
+        ..digest_id.clone()
+    };
+
+    let result = manager.delete_queue_entries(std::slice::from_ref(&wrong_id));
+    assert_eq!(result, QueueActionResult { matched: 0, skipped: 1 });
+    assert_eq!(pending_count(&manager, input), 1);
+
+    let result = manager.ignore_queue_entries(&[wrong_id]).await;
+    assert_eq!(result, QueueActionResult { matched: 0, skipped: 1 });
+    assert_eq!(pending_count(&manager, input), 1);
+    assert!(!manager.should_skip_enqueue_cached(input, &task), "wrong digest suppresses nothing");
+
+    let result = manager.delete_queue_entries(std::slice::from_ref(&digest_id));
+    assert_eq!(result, QueueActionResult { matched: 1, skipped: 0 });
+    assert_eq!(pending_count(&manager, input), 0);
+
+    let valid = insert_pending(&manager, input, task.clone(), 4);
+    let digest_id = QueueEntryId { generation: 4, ..digest_id };
+    assert_eq!(valid.generation, 4);
+    let result = manager.ignore_queue_entries(&[digest_id]).await;
+    assert_eq!(result, QueueActionResult { matched: 1, skipped: 0 });
+    assert_eq!(pending_count(&manager, input), 0);
+    assert!(manager.should_skip_enqueue_cached(input, &task), "ignore by digest suppresses the concrete key");
 }
 
 #[tokio::test]
@@ -305,7 +367,7 @@ async fn listing_pages_cover_all_matches_with_exact_totals() {
     let second = insert_pending(&manager, "input_p1", vod_task(62, ResolveReason::Tmdb.into()), 0);
     let third = insert_pending(&manager, "input_p2", stream_task("stream_63", "http://cdn.example/63.ts"), 0);
     let expected: HashSet<(Arc<str>, TaskKey)> =
-        [&first, &second, &third].into_iter().map(|id| (Arc::clone(&id.input_name), id.task_key.clone())).collect();
+        [&first, &second, &third].into_iter().map(|id| (Arc::clone(&id.input_name), concrete_key(id))).collect();
 
     let page1 = manager
         .list_queue(&QueueFilter::default(), &QueuePageRequest { page: 1, page_size: 2 })

@@ -229,8 +229,8 @@ mod task_queue;
 mod worker;
 
 pub use self::queue_view::{
-    QueueActionResult, QueueEntryId, QueueEntryView, QueueFilter, QueueListResult, QueuePageRequest, QueuePauseView,
-    QueueRegexTarget, QueueStatsView, QueueTaskKind, QueueViewError,
+    stream_key_digest, QueueActionResult, QueueEntryId, QueueEntryKey, QueueEntryView, QueueFilter, QueueListResult,
+    QueuePageRequest, QueuePauseView, QueueRegexTarget, QueueStatsView, QueueTaskKind, QueueViewError,
 };
 #[cfg(test)]
 use self::task_queue::SubmitTaskResult;

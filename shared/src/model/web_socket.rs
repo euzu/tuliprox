@@ -142,6 +142,8 @@ pub enum ProtocolMessage {
     PluginImportProgressResponse(PluginImportProgressEvent),
     /// A background job was queued, started, finished, cancelled or reordered.
     JobChangedResponse(crate::model::JobEventDto),
+    /// Metadata queue counts changed. Counts only; the client re-reads the list.
+    MetadataQueueChangedResponse(crate::model::MetadataQueueCountsDto),
 }
 
 impl ProtocolMessage {

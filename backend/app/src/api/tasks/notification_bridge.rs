@@ -303,7 +303,8 @@ pub fn to_notification(message: &EventMessage) -> Option<NotificationEvent> {
         | EventMessage::StreamEnded { .. }
         | EventMessage::RecordingFinished { .. }
         | EventMessage::PluginImportProgress(_)
-        | EventMessage::JobChanged(_) => None,
+        | EventMessage::JobChanged(_)
+        | EventMessage::MetadataQueueChanged(_) => None,
     }
 }
 
@@ -732,6 +733,10 @@ mod tests {
             )),
             crate::api::model::sample_job_changed_event(),
             EventMessage::JobAlert(crate::api::model::sample_job_alert()),
+            EventMessage::MetadataQueueChanged(shared::model::MetadataQueueCountsDto {
+                pending_total: 0,
+                pending_by_kind: Vec::new(),
+            }),
         ];
         assert_eq!(samples.len(), EventKind::ALL.len(), "add the new variant to this list");
         samples

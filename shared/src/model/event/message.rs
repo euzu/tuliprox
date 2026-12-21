@@ -153,6 +153,8 @@ pub enum EventMessage {
     JobChanged(Arc<crate::model::JobEventDto>),
     /// A job needs attention; unlike `JobChanged` this one is notified.
     JobAlert(crate::model::JobAlertDto),
+    /// Metadata queue counts changed. Counts only; clients re-read the list.
+    MetadataQueueChanged(crate::model::MetadataQueueCountsDto),
 }
 
 impl EventMessage {
@@ -241,6 +243,7 @@ impl EventMessage {
             Self::PluginImportProgress(_) => EventKind::PluginImportProgress,
             Self::JobChanged(_) => EventKind::JobChanged,
             Self::JobAlert(_) => EventKind::JobAlert,
+            Self::MetadataQueueChanged(_) => EventKind::MetadataQueueChanged,
         }
     }
 
@@ -359,7 +362,8 @@ impl EventMessage {
             | Self::PluginImportProgress(_)
             // A job's outcome is already notified by the work it ran (a playlist
             // update notifies `playlist.update`); a second notice per job is noise.
-            | Self::JobChanged(_) => return None,
+            | Self::JobChanged(_)
+            | Self::MetadataQueueChanged(_) => return None,
         })
     }
 
@@ -418,6 +422,7 @@ impl EventMessage {
             Self::AuthAudit(event) => encode(event),
             Self::JobChanged(event) => encode(event.as_ref()),
             Self::JobAlert(alert) => encode(alert),
+            Self::MetadataQueueChanged(counts) => encode(counts),
             Self::FailoverGroupMemberSelected { target_id, group_vid, member_vid, tier } => {
                 serde_json::json!({
                     "target_id": target_id,

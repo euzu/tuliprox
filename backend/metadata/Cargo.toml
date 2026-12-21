@@ -22,6 +22,7 @@ tuliprox-repository = { workspace = true }
 tuliprox-session = { workspace = true }
 tuliprox-plugins = { workspace = true, optional = true }
 arc-swap.workspace = true
+blake3.workspace = true
 chrono.workspace = true
 dashmap.workspace = true
 fastrand.workspace = true

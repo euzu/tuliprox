@@ -5597,6 +5597,7 @@ name = "tuliprox-metadata"
 version = "3.3.242"
 dependencies = [
  "arc-swap",
+ "blake3",
  "chrono",
  "dashmap",
  "fastrand 2.5.0",

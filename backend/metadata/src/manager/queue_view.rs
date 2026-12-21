@@ -94,11 +94,31 @@ impl Default for QueuePageRequest {
     fn default() -> Self { Self { page: 1, page_size: 50 } }
 }
 
+/// Key carrier of one queue entry id. Stream keys travel as a digest
+/// only; the concrete stream key stays on the server.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum QueueEntryKey {
+    Key(TaskKey),
+    StreamDigest(String),
+}
+
+/// Hex digest of one stream key. Scope and id are length-prefixed, so
+/// different splits of the same concatenated text digest differently.
+#[must_use]
+pub fn stream_key_digest(scope: &str, id: &str) -> String {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(&(scope.len() as u64).to_le_bytes());
+    hasher.update(scope.as_bytes());
+    hasher.update(&(id.len() as u64).to_le_bytes());
+    hasher.update(id.as_bytes());
+    hasher.finalize().to_hex().to_string()
+}
+
 /// Identity of one queue entry. A stale generation counts as skipped.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct QueueEntryId {
     pub input_name: Arc<str>,
-    pub task_key: TaskKey,
+    pub key: QueueEntryKey,
     pub generation: u64,
 }
 
@@ -392,7 +412,11 @@ struct QueueCandidate {
 fn compile_queue_regex(filter: &QueueFilter) -> Result<Option<Regex>, QueueViewError> {
     match filter.regex_pattern.as_deref() {
         None => Ok(None),
-        Some(pattern) => Regex::new(pattern).map(Some).map_err(|err| QueueViewError::InvalidRegex(err.to_string())),
+        // The error text is static. It never echoes the pattern, so it
+        // cannot carry a stream URL supplied as a pattern.
+        Some(pattern) => Regex::new(pattern)
+            .map(Some)
+            .map_err(|_| QueueViewError::InvalidRegex("pattern does not compile".to_string())),
     }
 }
 
@@ -842,12 +866,39 @@ impl MetadataUpdateManager {
         removed_domain
     }
 
+    /// Resolves a stream digest against the pending keys of one input.
+    /// The scan reads keys only; no task payload is cloned or locked.
+    fn resolve_stream_digest(&self, input_name: &Arc<str>, digest: &str) -> Option<TaskKey> {
+        let worker_ref = self.workers.get(input_name.as_ref())?;
+        for entry in worker_ref.pending_tasks.iter() {
+            if let TaskKey::Stream { scope, id } = entry.key() {
+                if stream_key_digest(scope, id) == digest {
+                    return Some(entry.key().clone());
+                }
+            }
+        }
+        None
+    }
+
+    /// Concrete key of one entry id, or none when a stream digest matches
+    /// no pending stream key of its input.
+    fn resolve_entry_key(&self, id: &QueueEntryId) -> Option<TaskKey> {
+        match &id.key {
+            QueueEntryKey::Key(task_key) => Some(task_key.clone()),
+            QueueEntryKey::StreamDigest(digest) => self.resolve_stream_digest(&id.input_name, digest),
+        }
+    }
+
     /// Deletes the listed entries. Missing entries and stale generations
     /// count as skipped.
     pub fn delete_queue_entries(&self, ids: &[QueueEntryId]) -> QueueActionResult {
         let mut result = QueueActionResult::default();
         for id in ids {
-            if self.remove_queue_entry(&id.input_name, &id.task_key, Some(id.generation)).is_some() {
+            let Some(task_key) = self.resolve_entry_key(id) else {
+                result.skipped += 1;
+                continue;
+            };
+            if self.remove_queue_entry(&id.input_name, &task_key, Some(id.generation)).is_some() {
                 result.matched += 1;
             } else {
                 result.skipped += 1;
@@ -1013,9 +1064,13 @@ impl MetadataUpdateManager {
         let settings = self.queue_ignore_settings().await;
         let mut result = QueueActionResult::default();
         for id in ids {
-            match self.remove_queue_entry(&id.input_name, &id.task_key, Some(id.generation)) {
+            let Some(task_key) = self.resolve_entry_key(id) else {
+                result.skipped += 1;
+                continue;
+            };
+            match self.remove_queue_entry(&id.input_name, &task_key, Some(id.generation)) {
                 Some(domain) => {
-                    self.apply_queue_ignore(&id.input_name, id.task_key.clone(), domain, &settings).await;
+                    self.apply_queue_ignore(&id.input_name, task_key, domain, &settings).await;
                     result.matched += 1;
                 }
                 None => result.skipped += 1,
