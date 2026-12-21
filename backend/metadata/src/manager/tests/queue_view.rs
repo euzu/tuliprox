@@ -11,7 +11,7 @@ use shared::model::{PlaylistItemType, VirtualId, XtreamCluster, XtreamPlaylistIt
 use std::{
     collections::HashSet,
     sync::{
-        atomic::{AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         Arc,
     },
     time::Duration,
@@ -954,6 +954,61 @@ async fn wait_parks_paused_channel_keys_directly_in_order() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn wait_returns_drain_parked_task_after_generation_bump_without_idle_wait() {
+    let (tx, rx) = mpsc::channel::<TaskKey>(8);
+    let key = TaskKey::Vod(7);
+    let pending = pending_with(&[(vod_task(7, ResolveReason::Info.into()), 3)]);
+    let pending_count = Arc::new(AtomicUsize::new(1));
+    let mut worker = create_test_worker("input_a", tx.clone(), rx, Arc::clone(&pending), Arc::clone(&pending_count));
+    let cancel_token = worker.cancel_token.clone();
+    tx.try_send(key.clone()).expect("channel key sends");
+
+    // Simulate a merge racing the drain: it holds the task lock while the
+    // snapshot reads generation 3, then stores the merged task with
+    // generation 4 before releasing the lock. The drain parks the key on
+    // the generation mismatch; nothing paused and no new signal follows.
+    let merged_task = vod_task(7, ResolveReason::MissingDetails.into());
+    let merger_ready = Arc::new(AtomicBool::new(false));
+    let merger_pending = Arc::clone(&pending);
+    let merger_key = key.clone();
+    let merger_ready_flag = Arc::clone(&merger_ready);
+    let bumped_task = merged_task.clone();
+    std::thread::spawn(move || {
+        let entry = merger_pending.get(&merger_key).expect("pending entry exists");
+        let mut task = entry.task.lock();
+        merger_ready_flag.store(true, Ordering::Relaxed);
+        std::thread::sleep(Duration::from_millis(300));
+        *task = bumped_task;
+        entry.generation.store(4, Ordering::Relaxed);
+    });
+    while !merger_ready.load(Ordering::Relaxed) {
+        tokio::task::yield_now().await;
+    }
+
+    let settings = long_idle_settings();
+    let clock_start = tokio::time::Instant::now();
+    let handle = tokio::spawn(async move { worker.wait_for_runnable_task(&settings).await });
+    let real_deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while !handle.is_finished() && std::time::Instant::now() < real_deadline {
+        tokio::task::yield_now().await;
+    }
+    let finished_without_idle_wait = handle.is_finished();
+    if !finished_without_idle_wait {
+        cancel_token.cancel();
+    }
+    let waited = handle.await.expect("worker wait should complete");
+
+    assert!(finished_without_idle_wait, "drain-parked runnable task returns without the idle timeout");
+    assert_eq!(waited, Some((key, merged_task, 4)), "the merged snapshot runs");
+    assert!(
+        tokio::time::Instant::now() - clock_start < Duration::from_secs(10),
+        "clock stays far below the idle timeout"
+    );
+    assert_eq!(pending_count.load(Ordering::Relaxed), 1, "pending count stays exact");
+    assert_eq!(pending.len(), 1, "the entry stays queued");
+}
+
+#[tokio::test(start_paused = true)]
 async fn prefetch_takes_runnable_parked_tasks_before_the_channel() {
     let manager = Arc::new(MetadataUpdateManager::new(CancellationToken::new()));
     let (tx, rx) = mpsc::channel::<TaskKey>(16);
@@ -1139,6 +1194,73 @@ async fn ignored_key_that_reaches_the_queue_never_runs_and_keeps_its_ignore() {
         loaded.get(&key).expect("ignored key still stored").resolve.as_ref().expect("resolve ignore still stored");
     assert_eq!(state.ignored_until_ts, Some(ignore_until_ts), "the ignore survives on disk");
     assert_eq!(state.attempts, 0, "the ignored task never executed");
+}
+
+#[tokio::test]
+async fn run_skips_live_enqueue_suppression_without_retry_state_ignore() {
+    let dir = tempdir().expect("tempdir should be created");
+    let path = dir.path().join("metadata_retry_state.db");
+    let now_ts = chrono::Utc::now().timestamp();
+    let ignore_until_ts = now_ts + 3600;
+    let input = "input_live_ignore";
+    let key = TaskKey::Vod(41);
+
+    let (tx, rx) = mpsc::channel::<TaskKey>(8);
+    let pending = pending_with(&[(vod_task(41, ResolveReason::Info.into()), 3)]);
+    let pending_count = Arc::new(AtomicUsize::new(1));
+    let mut worker = create_test_worker(input, tx.clone(), rx, Arc::clone(&pending), Arc::clone(&pending_count));
+    let scheduled_requeues = Arc::clone(&worker.scheduled_requeues);
+    let cancel_token = worker.cancel_token.clone();
+    // The ignore landed after enqueue and lives only in the shared map;
+    // the worker retry state holds no ignore for this key.
+    worker
+        .enqueue_suppressions
+        .insert((ScopedTaskKey::new(Arc::from(input), key.clone()), RetryDomain::Resolve), ignore_until_ts);
+    worker.retry_states.insert(
+        key.clone(),
+        TaskRetryState {
+            resolve: Some(RetryState {
+                attempts: 0,
+                next_allowed_at_ts: 0,
+                cooldown_until_ts: None,
+                last_error: None,
+                source_last_modified: None,
+                ignored_until_ts: None,
+            }),
+            probe: None,
+            tmdb: None,
+            updated_at_ts: now_ts,
+        },
+    );
+    assert_eq!(
+        worker
+            .retry_states
+            .get(&key)
+            .and_then(|state| state.get(RetryDomain::Resolve))
+            .and_then(|state| state.ignored_until_ts),
+        None,
+        "retry state holds no ignore for the key"
+    );
+    worker.metadata_retry_loaded = true;
+    worker.metadata_retry_state_path = Some(path.clone());
+    worker.last_retry_state_prune_at_ts = Some(now_ts);
+    tx.try_send(key.clone()).expect("key reaches the queue channel");
+
+    let handle = tokio::spawn(worker.run());
+    for _ in 0..1000 {
+        if pending.is_empty() {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    cancel_token.cancel();
+    handle.await.expect("worker run completes");
+
+    assert_eq!(pending_count.load(Ordering::Relaxed), 0, "skipped task leaves the pending count at zero");
+    assert!(pending.is_empty(), "skipped task left the queue");
+    assert!(scheduled_requeues.is_empty(), "skipped task is not scheduled for a retry run");
+    let loaded = load_metadata_retry_states_from_disk(&path).expect("retry state should load");
+    assert!(!loaded.contains_key(&key), "skipped task never executed, so no retry attempt was persisted");
 }
 
 #[tokio::test]

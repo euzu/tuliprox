@@ -345,6 +345,24 @@ impl InputWorker {
                 let mut clear_active_retry_state = false;
 
                 if !skip_execution {
+                    // An ignore recorded after the task passed the enqueue check
+                    // lives only in the shared map until the next persist.
+                    let live_ignore_until_ts = self
+                        .enqueue_suppressions
+                        .get(&(ScopedTaskKey::new(input_name.clone(), current_key.clone()), active_retry_domain))
+                        .map(|entry| *entry)
+                        .filter(|until_ts| *until_ts > now_ts);
+                    if let Some(ignored_until_ts) = live_ignore_until_ts {
+                        debug!(
+                            "[Metadata-Task] Skipping task (queue ignore) for input {input_name}: {task_for_execution} (ignored_until={ignored_until_ts})"
+                        );
+                        self.scheduled_requeues.remove(&current_key);
+                        remove_current_task = true;
+                        skip_execution = true;
+                    }
+                }
+
+                if !skip_execution {
                     if let Some(state_bundle) = self.retry_states.get(&current_key) {
                         if let Some(active_state) = state_bundle.get(active_retry_domain) {
                             if let Some(ignored_until_ts) =
@@ -969,6 +987,12 @@ impl InputWorker {
             }
             if self.cancel_token.is_cancelled() {
                 return None;
+            }
+            // The drain may park a key that is runnable right away (for
+            // example after a merge changed its generation); no signal wakes
+            // the wait below for it.
+            if let Some(snapshot) = self.take_runnable_parked_task() {
+                return Some(snapshot);
             }
 
             // When idle, release read handles to avoid writer starvation.

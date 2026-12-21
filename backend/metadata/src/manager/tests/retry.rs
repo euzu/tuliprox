@@ -196,3 +196,63 @@ fn retry_domain_keeps_resolve_for_mixed_resolve_tasks() {
     };
     assert_eq!(InputWorker::retry_domain_for_task(&task), RetryDomain::Resolve);
 }
+
+#[test]
+fn stale_worker_persist_keeps_a_stored_queue_ignore() {
+    let dir = tempdir().expect("tempdir should be created");
+    let path = dir.path().join("metadata_retry_state.db");
+    let key = TaskKey::Vod(41);
+    let ignore_until_ts = chrono::Utc::now().timestamp() + 3_600;
+    let ignored = TaskRetryState {
+        probe: Some(RetryState { ignored_until_ts: Some(ignore_until_ts), ..blank_retry_state() }),
+        updated_at_ts: 1,
+        ..TaskRetryState::default()
+    };
+    persist_metadata_retry_state_to_disk(&path, &key, Some(&ignored)).expect("ignore persistence should succeed");
+
+    // A worker snapshot taken before the ignore holds only a resolve backoff.
+    let stale = TaskRetryState {
+        resolve: Some(RetryState { attempts: 2, next_allowed_at_ts: 5, ..blank_retry_state() }),
+        updated_at_ts: 1,
+        ..TaskRetryState::default()
+    };
+    persist_metadata_retry_state_to_disk(&path, &key, Some(&stale)).expect("stale persistence should succeed");
+    let loaded = load_metadata_retry_states_from_disk(&path).expect("state load should succeed");
+    let kept = loaded.get(&key).expect("key should stay stored");
+    assert_eq!(kept.probe.as_ref().and_then(|s| s.ignored_until_ts), Some(ignore_until_ts));
+    assert_eq!(kept.resolve.as_ref().map(|s| s.attempts), Some(2));
+
+    // A clear from a stale snapshot keeps the ignore as well.
+    persist_metadata_retry_state_to_disk(&path, &key, None).expect("state clear should succeed");
+    let loaded = load_metadata_retry_states_from_disk(&path).expect("state reload should succeed");
+    let after_clear = loaded.get(&key).expect("ignore should survive the clear");
+    assert_eq!(after_clear.probe.as_ref().and_then(|s| s.ignored_until_ts), Some(ignore_until_ts));
+    assert!(after_clear.resolve.is_none());
+}
+
+#[test]
+fn expired_stored_ignore_is_not_kept() {
+    let dir = tempdir().expect("tempdir should be created");
+    let path = dir.path().join("metadata_retry_state.db");
+    let key = TaskKey::Vod(42);
+    let expired = TaskRetryState {
+        probe: Some(RetryState { ignored_until_ts: Some(10), ..blank_retry_state() }),
+        updated_at_ts: 1,
+        ..TaskRetryState::default()
+    };
+    persist_metadata_retry_state_to_disk(&path, &key, Some(&expired)).expect("persistence should succeed");
+    persist_metadata_retry_state_to_disk(&path, &key, None).expect("state clear should succeed");
+    let loaded = load_metadata_retry_states_from_disk(&path).expect("state reload should succeed");
+    assert!(!loaded.contains_key(&key));
+}
+
+fn blank_retry_state() -> RetryState {
+    RetryState {
+        attempts: 0,
+        next_allowed_at_ts: 0,
+        cooldown_until_ts: None,
+        last_error: None,
+        source_last_modified: None,
+        ignored_until_ts: None,
+    }
+}

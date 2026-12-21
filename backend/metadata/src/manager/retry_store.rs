@@ -129,9 +129,21 @@ pub(super) fn persist_metadata_retry_state_to_disk(
 
     ensure_metadata_retry_db(path)?;
 
+    // A queue ignore on disk outlives a worker snapshot taken before it was
+    // written, so the active ignores of the stored record are kept.
+    let now_ts = chrono::Utc::now().timestamp();
+    let stored = {
+        let mut query = BPlusTreeQuery::<MetadataRetryDbKey, MetadataRetryDbValue>::try_new(path)?;
+        query
+            .query_zero_copy(&db_key)
+            .map_err(|e| io::Error::other(format!("read metadata retry state failed: {e}")))?
+            .and_then(metadata_retry_value_into_task_retry_state)
+    };
+    let merged = merge_stored_ignores(state, stored.as_ref(), now_ts);
+    let state = merged.as_ref().or(state);
+
     let mut update = BPlusTreeUpdate::<MetadataRetryDbKey, MetadataRetryDbValue>::try_new_with_backoff(path)?;
     if let Some(retry_state) = state {
-        let now_ts = chrono::Utc::now().timestamp();
         let value = metadata_retry_value_from_task_retry_state(retry_state, now_ts);
         update
             .upsert_batch(&[(&db_key, &value)])
@@ -140,6 +152,32 @@ pub(super) fn persist_metadata_retry_state_to_disk(
         update.delete(&db_key).map_err(|e| io::Error::other(format!("delete metadata retry state failed: {e}")))?;
     }
     Ok(())
+}
+
+/// Returns the state to write when the stored record holds an active ignore
+/// that `state` lacks or has with an earlier deadline; `None` keeps `state`.
+fn merge_stored_ignores(
+    state: Option<&TaskRetryState>,
+    stored: Option<&TaskRetryState>,
+    now_ts: i64,
+) -> Option<TaskRetryState> {
+    let stored = stored?;
+    let mut merged: Option<TaskRetryState> = None;
+    for domain in [RetryDomain::Resolve, RetryDomain::Probe, RetryDomain::Tmdb] {
+        let Some(stored_until) =
+            stored.get(domain).and_then(|s| s.ignored_until_ts).filter(|until_ts| *until_ts > now_ts)
+        else {
+            continue;
+        };
+        let current_until = state.and_then(|s| s.get(domain)).and_then(|s| s.ignored_until_ts);
+        if current_until.is_some_and(|until_ts| until_ts >= stored_until) {
+            continue;
+        }
+        let bundle = merged.get_or_insert_with(|| state.cloned().unwrap_or_default());
+        bundle.get_mut_or_insert(domain).ignored_until_ts = Some(stored_until);
+        bundle.touch(now_ts);
+    }
+    merged
 }
 
 /// Persists a batch of queue ignores for one input. Point reads load only

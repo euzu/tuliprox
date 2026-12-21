@@ -491,7 +491,10 @@ impl InputWorker {
                 .and_then(|domain_state| domain_state.ignored_until_ts)
                 .filter(|until_ts| *until_ts > now_ts);
             if let Some(ignore_until_ts) = ignore_until_ts {
-                self.enqueue_suppressions.insert((scoped_key.clone(), domain), ignore_until_ts);
+                self.enqueue_suppressions
+                    .entry((scoped_key.clone(), domain))
+                    .and_modify(|until_ts| *until_ts = (*until_ts).max(ignore_until_ts))
+                    .or_insert(ignore_until_ts);
             }
         }
     }
