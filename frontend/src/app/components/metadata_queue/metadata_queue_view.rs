@@ -486,8 +486,9 @@ pub fn MetadataQueueView() -> Html {
                             Err(err) => {
                                 error!("Failed to count the metadata queue selection: {err}");
                                 let is_current = generation == *count_generation.borrow();
-                                let stored = server_count_after_failed_count(is_current, *server_selected_count);
-                                server_selected_count.set(stored);
+                                if let Some(stored) = server_count_after_failed_count(is_current) {
+                                    server_selected_count.set(stored);
+                                }
                             }
                         }
                     });
