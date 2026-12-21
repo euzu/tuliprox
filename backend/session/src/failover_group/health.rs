@@ -71,7 +71,10 @@ pub fn stored_probe_part(member: &GroupMember) -> Option<ProbePart> {
         stored_video: true,
         stored_audio: true,
     };
-    if probe.resolution == VideoResolution::Unknown && probe.codec == VideoCodec::Other && probe.bitrate_kbps == 0 {
+    let video_usable =
+        probe.resolution != VideoResolution::Unknown || probe.codec != VideoCodec::Other || probe.bitrate_kbps > 0;
+    let audio_usable = probe.audio_codec != AudioCodec::Other || probe.audio_channels != AudioChannels::Unknown;
+    if !video_usable && !audio_usable {
         return None;
     }
     Some(probe)
@@ -169,14 +172,19 @@ impl MemberHealthIndex {
     pub fn set_member_keys(&self, keys: HashSet<MemberKey>) {
         self.probe.retain(|key, _| keys.contains(key));
         // Entries of departed members go unless a trial runs or the open period still lasts.
+        // A pruned entry generation stays while its guard can still settle.
         let now = Instant::now();
         self.shared.circuits.retain(|key, entry| {
-            keys.contains(key)
+            let keep = keys.contains(key)
                 || match entry.state {
                     CircuitState::Closed => false,
                     CircuitState::HalfOpenInFlight => true,
                     CircuitState::OpenUntil(until) => now < until,
-                }
+                };
+            if !keep {
+                self.shared.note_pruned_member(key, entry.trial_gen);
+            }
+            keep
         });
         self.member_keys.store(Some(Arc::new(keys)));
     }
@@ -343,10 +351,12 @@ impl MemberHealthIndex {
         let admission = match self.shared.circuits.get_mut(key) {
             None => {
                 if acquired_input_half_open {
-                    // A missing member entry has generation 0 and stays missing.
+                    // A missing member entry stays missing; the guard carries the
+                    // kept pruned generation, or zero when nothing is kept.
+                    let member_gen = self.shared.register_guard_for_absent(key);
                     CircuitAdmission::HalfOpen(HalfOpenGuard {
                         member_key: (Arc::clone(&key.0), Arc::clone(&key.1)),
-                        member_gen: 0,
+                        member_gen,
                         member_trial: false,
                         input_name: Some(Arc::clone(&key.0)),
                         input_gen,
@@ -361,6 +371,7 @@ impl MemberHealthIndex {
             Some(mut member_entry) => match member_entry.state {
                 CircuitState::Closed => {
                     if acquired_input_half_open {
+                        self.shared.register_guard(key);
                         CircuitAdmission::HalfOpen(HalfOpenGuard {
                             member_key: (Arc::clone(&key.0), Arc::clone(&key.1)),
                             member_gen: member_entry.trial_gen,
@@ -383,6 +394,7 @@ impl MemberHealthIndex {
                         member_entry.state = CircuitState::HalfOpenInFlight;
                         member_entry.trial_gen = trial_gen;
                         emit_half_open = true;
+                        self.shared.register_guard(key);
                         CircuitAdmission::HalfOpen(HalfOpenGuard {
                             member_key: (Arc::clone(&key.0), Arc::clone(&key.1)),
                             member_gen: member_entry.trial_gen,
@@ -545,7 +557,7 @@ impl MemberHealthIndex {
                         None
                     }
                 }
-                Entry::Vacant(vacant) if guard.member_gen == 0 => {
+                Entry::Vacant(vacant) if guard.member_gen == self.shared.absent_member_gen(&guard.member_key) => {
                     member_current = true;
                     count_member_failure(&mut vacant.insert(fresh), &policy, now)
                 }
@@ -555,11 +567,10 @@ impl MemberHealthIndex {
                 self.emit_circuit_changed(Arc::clone(&guard.member_key.0), Arc::clone(&guard.member_key.1), state);
             }
         } else {
-            member_current = self
-                .shared
-                .circuits
-                .get(&guard.member_key)
-                .map_or(guard.member_gen == 0, |entry| entry.trial_gen == guard.member_gen);
+            member_current = self.shared.circuits.get(&guard.member_key).map_or_else(
+                || guard.member_gen == self.shared.absent_member_gen(&guard.member_key),
+                |entry| entry.trial_gen == guard.member_gen,
+            );
         }
 
         let mut input_settled = false;
@@ -813,6 +824,40 @@ mod tests {
         member
     }
 
+    fn stored_audio_member(
+        input: &str,
+        stream_id: &str,
+        provider_id: u32,
+        member_vid: u32,
+        audio: &str,
+    ) -> GroupMember {
+        let mut member = test_member(input, stream_id, provider_id, member_vid);
+        member.additional_properties = Some(StreamProperties::Live(Box::new(LiveStreamProperties {
+            audio: Some(audio.into()),
+            ..Default::default()
+        })));
+        member
+    }
+
+    fn stored_video_audio_member(
+        input: &str,
+        stream_id: &str,
+        provider_id: u32,
+        member_vid: u32,
+        video: &str,
+        audio: &str,
+        bitrate: u32,
+    ) -> GroupMember {
+        let mut member = test_member(input, stream_id, provider_id, member_vid);
+        member.additional_properties = Some(StreamProperties::Live(Box::new(LiveStreamProperties {
+            video: Some(video.into()),
+            audio: Some(audio.into()),
+            bitrate,
+            ..LiveStreamProperties::default()
+        })));
+        member
+    }
+
     #[test]
     fn stored_probe_part_parses_video_and_bitrate_bps() {
         let member =
@@ -841,6 +886,57 @@ mod tests {
         assert_eq!(stored_probe_part(&test_member("solis", "1", 1, 101)), None);
         let unknown = stored_member("solis", "1", 1, 101, r#"{"codec_name":"xyz"}"#, 0);
         assert_eq!(stored_probe_part(&unknown), None);
+        let unknown_audio = stored_audio_member("solis", "1", 1, 101, r#"{"codec_name":"xyz"}"#);
+        assert_eq!(stored_probe_part(&unknown_audio), None, "unknown audio alone carries no usable probe");
+    }
+
+    #[test]
+    fn stored_probe_part_keeps_usable_audio_without_usable_video() {
+        let member = stored_audio_member("solis", "1", 1, 101, r#"{"codec_name":"aac","channels":2}"#);
+        let probe = stored_probe_part(&member).expect("audio-only stored probe");
+        assert_eq!(probe.audio_codec, AudioCodec::AAC);
+        assert_eq!(probe.audio_channels, AudioChannels::Stereo);
+        assert_eq!(probe.resolution, VideoResolution::Unknown);
+        assert_eq!(probe.codec, VideoCodec::Other);
+        assert_eq!(probe.bitrate_kbps, 0);
+    }
+
+    #[test]
+    fn seed_stored_probe_keeps_stored_audio_when_refreshed_video_is_unusable() {
+        let index = MemberHealthIndex::new(CircuitPolicy::default());
+        let target: Arc<str> = "Main".into();
+        let seeded = stored_video_audio_member(
+            "solis",
+            "1",
+            1,
+            101,
+            r#"{"codec_name":"h264","width":1920,"height":1080}"#,
+            r#"{"codec_name":"aac","channels":2}"#,
+            4_500_000,
+        );
+        index.seed_stored_probe(&seeded);
+        let refreshed = stored_audio_member("solis", "1", 1, 101, r#"{"codec_name":"aac","channels":2}"#);
+        index.seed_stored_probe(&refreshed);
+        let probe = index.health(&target, &refreshed, Instant::now()).probe.expect("probe keeps the stored audio");
+        assert_eq!(probe.audio_codec, AudioCodec::AAC);
+        assert_eq!(probe.audio_channels, AudioChannels::Stereo);
+        assert_eq!(probe.resolution, VideoResolution::Unknown, "unusable refreshed video replaces the seeded video");
+        assert_eq!(probe.bitrate_kbps, 0);
+    }
+
+    #[test]
+    fn seed_stored_probe_keeps_stored_audio_next_to_a_runtime_video() {
+        let index = MemberHealthIndex::new(CircuitPolicy::default());
+        let target: Arc<str> = "Main".into();
+        let runtime = test_member("solis", "1", 1, 101);
+        index.patch_probe(&member_key(&runtime), Some(r#"{"codec_name":"hevc","width":1280,"height":720}"#), 3_000);
+        let refreshed = stored_audio_member("solis", "1", 1, 101, r#"{"codec_name":"aac","channels":2}"#);
+        index.seed_stored_probe(&refreshed);
+        let probe = index.health(&target, &refreshed, Instant::now()).probe.expect("runtime probe");
+        assert_eq!(probe.resolution, VideoResolution::P720, "the runtime video stays");
+        assert_eq!(probe.codec, VideoCodec::H265);
+        assert_eq!(probe.audio_codec, AudioCodec::AAC, "the stored audio lands next to the runtime video");
+        assert_eq!(probe.audio_channels, AudioChannels::Stereo);
     }
 
     #[test]
@@ -1314,6 +1410,34 @@ mod tests {
         index.record_classified_failure_with(stale, FailureClass::Transport, t1);
 
         assert_eq!(index.circuit_view(&target, t1), CircuitView::Closed);
+    }
+
+    #[test]
+    fn reset_identity_survives_pruning_while_an_earlier_guard_can_still_settle() {
+        let index = MemberHealthIndex::new(
+            CircuitPolicy::new(5, Duration::from_secs(60), Duration::from_secs(60))
+                .with_input(2, Duration::from_secs(120)),
+        );
+        let t0 = Instant::now();
+        index.record_classified_failure(&(Arc::from("solis"), Arc::from("1")), FailureClass::Transport, t0);
+        index.record_classified_failure(&(Arc::from("solis"), Arc::from("2")), FailureClass::Transport, t0);
+        let target: MemberKey = (Arc::from("solis"), Arc::from("3"));
+        let t1 = t0 + Duration::from_secs(61);
+        let CircuitAdmission::HalfOpen(stale) = index.admit(&target, t1) else { panic!("expected half-open") };
+        assert_eq!(stale.member_gen, 0);
+
+        index.reset_circuit(&target);
+        index.set_member_keys(HashSet::new());
+        assert!(index.shared.circuits.get(&target).is_none(), "the closed departed entry prunes");
+
+        index.record_classified_failure_with(stale, FailureClass::Transport, t1);
+        assert!(
+            index.shared.circuits.get(&target).is_none(),
+            "the stale guard must not recreate a member entry after the reset identity pruned"
+        );
+
+        index.set_member_keys(HashSet::new());
+        assert_eq!(index.shared.absent_member_gen(&target), 0, "the settled guard releases the kept identity");
     }
 
     #[test]

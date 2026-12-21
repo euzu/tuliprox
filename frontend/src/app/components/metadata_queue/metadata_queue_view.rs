@@ -99,6 +99,70 @@ fn cleared_queue_selection(
     next
 }
 
+/// Selection held by a reducer, so async completions dispatch against the
+/// current selection instead of the value captured at submit time.
+#[derive(Clone)]
+struct QueueSelection {
+    selection: Selection<String, MetadataQueueFilterDto>,
+}
+
+impl Default for QueueSelection {
+    fn default() -> Self { Self { selection: new_queue_selection() } }
+}
+
+enum QueueSelectionAction {
+    Toggle(String),
+    TogglePage { page_ids: Vec<String>, want_selected: bool },
+    SelectAllMatches(MetadataQueueFilterDto),
+    Clear,
+    PruneExclusions { page_ids: Vec<String>, total_items: u64 },
+    ClearIfRevision(u64),
+}
+
+impl Reducible for QueueSelection {
+    type Action = QueueSelectionAction;
+
+    fn reduce(self: Rc<Self>, action: Self::Action) -> Rc<Self> {
+        match action {
+            QueueSelectionAction::Toggle(id) => {
+                let mut next = self.selection.clone();
+                next.toggle(id);
+                Rc::new(Self { selection: next })
+            }
+            QueueSelectionAction::TogglePage { page_ids, want_selected } => {
+                if self.selection.page_all_selected(&page_ids) == want_selected {
+                    return self;
+                }
+                let mut next = self.selection.clone();
+                next.toggle_page(&page_ids);
+                Rc::new(Self { selection: next })
+            }
+            QueueSelectionAction::SelectAllMatches(filter) => {
+                let mut next = self.selection.clone();
+                next.select_all_matches(filter);
+                Rc::new(Self { selection: next })
+            }
+            QueueSelectionAction::Clear => Rc::new(Self { selection: cleared_queue_selection(&self.selection) }),
+            QueueSelectionAction::PruneExclusions { page_ids, total_items } => {
+                let mut next = self.selection.clone();
+                if prune_exclusions_for_page(&mut next, &page_ids, total_items) {
+                    Rc::new(Self { selection: next })
+                } else {
+                    self
+                }
+            }
+            QueueSelectionAction::ClearIfRevision(revision) => {
+                let mut next = self.selection.clone();
+                if next.clear_if_revision(revision) {
+                    Rc::new(Self { selection: next })
+                } else {
+                    self
+                }
+            }
+        }
+    }
+}
+
 fn row_action_label_key(action: RowAction) -> &'static str {
     match action {
         RowAction::Delete => "LABEL.DELETE",
@@ -170,7 +234,8 @@ pub fn MetadataQueueView() -> Html {
     let data = use_state(|| None::<Rc<MetadataQueueListResponseDto>>);
     let data_filter = use_state(|| None::<MetadataQueueFilterDto>);
     let fetch_failed = use_state(|| false);
-    let selection = use_state(|| Rc::new(new_queue_selection()));
+    let selection = use_reducer(QueueSelection::default);
+    let selection_dispatcher = selection.dispatcher();
     let reload_tick = use_state(|| 0u32);
     let reload_counter = use_mut_ref(|| 0u32);
     let request_generation = use_mut_ref(|| 0u64);
@@ -181,7 +246,7 @@ pub fn MetadataQueueView() -> Html {
         let data = data.clone();
         let data_filter = data_filter.clone();
         let fetch_failed = fetch_failed.clone();
-        let selection = selection.clone();
+        let selection_dispatcher = selection_dispatcher.clone();
         let request_generation = request_generation.clone();
         use_effect_with(
             ((*filter).clone(), *page, *page_size, *reload_tick),
@@ -199,7 +264,7 @@ pub fn MetadataQueueView() -> Html {
                 let data = data.clone();
                 let data_filter = data_filter.clone();
                 let fetch_failed = fetch_failed.clone();
-                let selection = selection.clone();
+                let selection_dispatcher = selection_dispatcher.clone();
                 let request_generation = request_generation.clone();
                 spawn_local(async move {
                     let result = MetadataQueueService::fetch_page(&query).await;
@@ -210,12 +275,10 @@ pub fn MetadataQueueView() -> Html {
                         Ok(response) => {
                             let page_ids: Vec<String> =
                                 response.page.items.iter().map(|item| item.id.clone()).collect();
-                            let mut next_selection = (**selection).clone();
-                            let pruned =
-                                prune_exclusions_for_page(&mut next_selection, &page_ids, response.page.total_items);
-                            if pruned {
-                                selection.set(Rc::new(next_selection));
-                            }
+                            selection_dispatcher.dispatch(QueueSelectionAction::PruneExclusions {
+                                page_ids,
+                                total_items: response.page.total_items,
+                            });
                             data_filter.set(Some(query.filter.clone()));
                             fetch_failed.set(false);
                             data.set(Some(Rc::new(response)));
@@ -291,11 +354,11 @@ pub fn MetadataQueueView() -> Html {
     let apply_filter = {
         let filter = filter.clone();
         let page = page.clone();
-        let selection = selection.clone();
+        let selection_dispatcher = selection_dispatcher.clone();
         Callback::from(move |next: MetadataQueueFilterDto| {
             filter.set(next);
             page.set(1);
-            selection.set(Rc::new(cleared_queue_selection(&selection)));
+            selection_dispatcher.dispatch(QueueSelectionAction::Clear);
         })
     };
 
@@ -362,12 +425,12 @@ pub fn MetadataQueueView() -> Html {
         })
     };
 
+    let current_selection = selection.selection.clone();
+
     let clear_selection = {
-        let selection = selection.clone();
+        let selection_dispatcher = selection_dispatcher.clone();
         Callback::from(move |()| {
-            let mut next = (**selection).clone();
-            next.clear();
-            selection.set(Rc::new(next));
+            selection_dispatcher.dispatch(QueueSelectionAction::Clear);
         })
     };
 
@@ -376,13 +439,14 @@ pub fn MetadataQueueView() -> Html {
     let on_row_action = {
         let services = services.clone();
         let translate = translate.clone();
-        let selection = selection.clone();
+        let submitted_selection = current_selection.clone();
+        let selection_dispatcher = selection_dispatcher.clone();
         let reload_now = reload_now.clone();
         Callback::from(move |(entry, action): (Rc<MetadataQueueEntryDto>, RowAction)| {
-            let submitted_revision = (**selection).revision();
+            let submitted_revision = submitted_selection.revision();
             let services = services.clone();
             let translate = translate.clone();
-            let selection = selection.clone();
+            let selection_dispatcher = selection_dispatcher.clone();
             let reload_now = reload_now.clone();
             spawn_local(async move {
                 match action {
@@ -403,10 +467,8 @@ pub fn MetadataQueueView() -> Html {
                                         ("skipped", &result.skipped.to_string()),
                                     ],
                                 ));
-                                let mut next_selection = (**selection).clone();
-                                if next_selection.clear_if_revision(submitted_revision) {
-                                    selection.set(Rc::new(next_selection));
-                                }
+                                selection_dispatcher
+                                    .dispatch(QueueSelectionAction::ClearIfRevision(submitted_revision));
                                 reload_now.emit(());
                             }
                             Err(err) => {
@@ -449,27 +511,27 @@ pub fn MetadataQueueView() -> Html {
         .unwrap_or_default();
     let page_ids: Vec<String> = entries.iter().map(|entry| entry.id.clone()).collect();
     let total_matches = data.as_ref().map_or(0, |response| response.page.total_items);
-    let current_selection = (*selection).clone();
-    let selected_count = current_selection.selected_count(total_matches);
+    let selected_count = current_selection.selected_count_on_page(total_matches, &page_ids);
     let query_current = query_is_current((*data_filter).as_ref(), &filter);
 
     // Bulk delete and ignore act on the current selection target.
     let on_bulk_action = {
         let services = services.clone();
         let translate = translate.clone();
-        let selection = selection.clone();
-        let filter = filter.clone();
+        let submitted_selection = current_selection.clone();
+        let submitted_filter = (*filter).clone();
+        let selection_dispatcher = selection_dispatcher.clone();
         let reload_now = reload_now.clone();
         Callback::from(move |name: String| {
             if !query_current {
                 return;
             }
             let ignore = name == "bulk_ignore";
-            let submitted_revision = (**selection).revision();
-            let selector = selector_dto(&selection, &filter);
+            let submitted_revision = submitted_selection.revision();
+            let selector = selector_dto(&submitted_selection, &submitted_filter);
             let services = services.clone();
             let translate = translate.clone();
-            let selection = selection.clone();
+            let selection_dispatcher = selection_dispatcher.clone();
             let reload_now = reload_now.clone();
             spawn_local(async move {
                 let result = if ignore {
@@ -484,10 +546,7 @@ pub fn MetadataQueueView() -> Html {
                             "LABEL.METADATA_QUEUE_ACTION_DONE",
                             &[("matched", &result.matched.to_string()), ("skipped", &result.skipped.to_string())],
                         ));
-                        let mut next_selection = (**selection).clone();
-                        if next_selection.clear_if_revision(submitted_revision) {
-                            selection.set(Rc::new(next_selection));
-                        }
+                        selection_dispatcher.dispatch(QueueSelectionAction::ClearIfRevision(submitted_revision));
                         reload_now.emit(());
                     }
                     Err(err) => {
@@ -598,28 +657,23 @@ pub fn MetadataQueueView() -> Html {
     let now = i64::try_from(current_time_secs()).unwrap_or(i64::MAX);
 
     let on_toggle_row = {
-        let selection = selection.clone();
+        let selection_dispatcher = selection_dispatcher.clone();
         Callback::from(move |id: String| {
             if !query_current {
                 return;
             }
-            let mut next = (**selection).clone();
-            next.toggle(id);
-            selection.set(Rc::new(next));
+            selection_dispatcher.dispatch(QueueSelectionAction::Toggle(id));
         })
     };
     let on_select_page = {
-        let selection = selection.clone();
+        let selection_dispatcher = selection_dispatcher.clone();
         let page_ids = page_ids.clone();
         Callback::from(move |want_selected: bool| {
             if !query_current {
                 return;
             }
-            let mut next = (**selection).clone();
-            if next.page_all_selected(&page_ids) != want_selected {
-                next.toggle_page(&page_ids);
-            }
-            selection.set(Rc::new(next));
+            selection_dispatcher
+                .dispatch(QueueSelectionAction::TogglePage { page_ids: page_ids.clone(), want_selected });
         })
     };
 
@@ -762,15 +816,13 @@ pub fn MetadataQueueView() -> Html {
             None
         };
     let on_select_all_matches = {
-        let selection = selection.clone();
+        let selection_dispatcher = selection_dispatcher.clone();
         let filter = filter.clone();
         Callback::from(move |()| {
             if !query_current {
                 return;
             }
-            let mut next = (**selection).clone();
-            next.select_all_matches((*filter).clone());
-            selection.set(Rc::new(next));
+            selection_dispatcher.dispatch(QueueSelectionAction::SelectAllMatches((*filter).clone()));
         })
     };
     let pause_disabled_ids = {
@@ -865,6 +917,7 @@ pub fn MetadataQueueView() -> Html {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use yew::Reducible;
 
     #[test]
     fn select_column_renders_its_header_cell() {
@@ -902,7 +955,7 @@ mod tests {
         // A page covering the whole query proves the entry is gone.
         let whole_query = vec!["mq1.in.vod.3.1".to_string()];
         assert!(prune_exclusions_for_page(&mut selection, &whole_query, 1));
-        assert_eq!(selection.selected_count(1), 1, "the stale exclusion no longer counts");
+        assert_eq!(selection.selected_count_on_page(1, &whole_query), 1, "the stale exclusion no longer counts");
     }
 
     #[test]
@@ -916,6 +969,47 @@ mod tests {
         cleared.toggle("mq1.in.vod.3.1".to_string());
         assert!(!cleared.clear_if_revision(submitted_revision), "the stale action cannot clear the new selection");
         assert!(cleared.is_selected(&"mq1.in.vod.3.1".to_string()), "the newer selection survives");
+    }
+
+    #[test]
+    fn reducer_prunes_exclusions_from_the_latest_selection() {
+        let filter = MetadataQueueFilterDto::default();
+        let state = Rc::new(QueueSelection::default());
+        let state = state.reduce(QueueSelectionAction::SelectAllMatches(filter));
+        let state = state.reduce(QueueSelectionAction::Toggle("mq1.in.vod.2.5".to_string()));
+        assert!(!state.selection.is_selected(&"mq1.in.vod.2.5".to_string()));
+
+        // The page covers the whole query, so the exclusion leaves with the queue.
+        let state = state.reduce(QueueSelectionAction::PruneExclusions {
+            page_ids: vec!["mq1.in.vod.3.1".to_string()],
+            total_items: 1,
+        });
+        assert!(state.selection.is_selected(&"mq1.in.vod.3.1".to_string()));
+        assert!(state.selection.is_selected(&"mq1.in.vod.2.9".to_string()), "the departed exclusion pruned");
+
+        // A partial page never prunes an off-page exclusion.
+        let state = state.reduce(QueueSelectionAction::Toggle("mq1.in.vod.2.5".to_string()));
+        let state = state.reduce(QueueSelectionAction::PruneExclusions {
+            page_ids: vec!["mq1.in.vod.3.1".to_string()],
+            total_items: 10,
+        });
+        assert!(!state.selection.is_selected(&"mq1.in.vod.2.9".to_string()), "off-page exclusion survives");
+    }
+
+    #[test]
+    fn reducer_revision_check_reads_the_current_selection() {
+        let state = Rc::new(QueueSelection::default());
+        let state = state.reduce(QueueSelectionAction::Toggle("mq1.in.vod.2.5".to_string()));
+        let submitted_revision = state.selection.revision();
+
+        // A newer selection lands while the request runs.
+        let state = state.reduce(QueueSelectionAction::Toggle("mq1.in.vod.3.1".to_string()));
+        let state = state.reduce(QueueSelectionAction::ClearIfRevision(submitted_revision));
+        assert!(state.selection.is_selected(&"mq1.in.vod.3.1".to_string()), "the newer selection survives");
+
+        let current = state.selection.revision();
+        let state = state.reduce(QueueSelectionAction::ClearIfRevision(current));
+        assert!(!state.selection.is_selected(&"mq1.in.vod.3.1".to_string()), "an unchanged selection clears");
     }
 
     #[test]
