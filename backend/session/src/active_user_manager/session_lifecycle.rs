@@ -555,7 +555,7 @@ impl ActiveUserManager {
         let identity = session.identity();
         let dropped_tokens = connection_data.add_session(session);
         let divergence_snapshot = Self::collect_divergence_snapshot(connection_data, username);
-        user_connections.prune_tp_bindings_for_removed(username, &dropped_tokens);
+        user_connections.prune_tp_bindings_for_removed(username, &dropped_tokens, &[]);
         let pending_generation =
             user_connections.pending_member_bindings.get(session_token).map(|(_, _, generation)| *generation);
         (version, identity, divergence_snapshot, true, pending_generation)
@@ -1109,7 +1109,7 @@ impl ActiveUserManager {
         let promotions = Self::collect_promotions_after_capacity_release(connection_data);
         let divergence = Self::collect_divergence_snapshot(connection_data, username);
         connections.pending_member_bindings.remove(&session_token);
-        connections.prune_tp_bindings_for_removed(username, std::slice::from_ref(&session_token));
+        connections.prune_tp_bindings_for_removed(username, std::slice::from_ref(&session_token), &[]);
         SessionRemovalPublish { connection_changed, removed_streams, promotions, divergence }
     }
 
@@ -1260,7 +1260,7 @@ impl ActiveUserManager {
             let promotions = Self::collect_promotions_after_capacity_release(connection_data);
 
             let divergence_snapshot = Self::collect_divergence_snapshot(connection_data, username);
-            user_connections.prune_tp_bindings_for_removed(username, &tokens_to_remove);
+            user_connections.prune_tp_bindings_for_removed(username, &tokens_to_remove, &[]);
             user_connections.mark_sessions_ended(tokens_to_remove);
             drop(user_connections);
             self.log_divergence_snapshot(divergence_snapshot).await;

@@ -416,8 +416,16 @@ async fn xtream_player_api_stream_with_query(
                     && req_virtual_id >= RECORDING_VOD_ID_BASE
                     && recording_vod_applies(app_state, &user, &target)
                 {
-                    if let Some(response) =
-                        serve_recording_vod(fingerprint, req_headers, app_state, &user, &target, req_virtual_id).await
+                    if let Some(response) = serve_recording_vod(
+                        fingerprint,
+                        req_headers,
+                        app_state,
+                        &user,
+                        &target,
+                        req_virtual_id,
+                        is_head,
+                    )
+                    .await
                     {
                         return response;
                     }
@@ -658,10 +666,12 @@ async fn xtream_player_api_stream_with_query(
             if !crate::api::api_utils::radio_station_request_valid(app_state, &input, &station_id).await {
                 return axum::http::StatusCode::NOT_FOUND.into_response();
             }
+            let identity = app_state.active_users.request_identity(&user.username, fingerprint, is_head).await;
             let guarded = crate::api::api_utils::resolve_guarded_admission(
                 app_state,
                 &user,
                 fingerprint,
+                &identity,
                 virtual_id.get(),
                 req_headers,
             )
@@ -696,10 +706,12 @@ async fn xtream_player_api_stream_with_query(
                     .await
                     .into_response();
             }
+            let identity = app_state.active_users.request_identity(&user.username, fingerprint, is_head).await;
             let guarded = crate::api::api_utils::resolve_guarded_admission(
                 app_state,
                 &user,
                 fingerprint,
+                &identity,
                 virtual_id.get(),
                 req_headers,
             )
@@ -731,10 +743,12 @@ async fn xtream_player_api_stream_with_query(
         }
 
         if pli.item_type.is_local() {
+            let identity = app_state.active_users.request_identity(&user.username, fingerprint, is_head).await;
             let guarded = crate::api::api_utils::resolve_guarded_admission(
                 app_state,
                 &user,
                 fingerprint,
+                &identity,
                 virtual_id.get(),
                 req_headers,
             )
@@ -810,7 +824,7 @@ async fn xtream_player_api_stream_with_query(
         let playback_ext: &str = if playback_ext.is_empty() { &requested_extension } else { &playback_ext };
 
         let session_vid = if is_group { req_virtual_id } else { virtual_id.get() };
-        let identity = app_state.active_users.resolve_identity(&user.username, fingerprint).await;
+        let identity = app_state.active_users.request_identity(&user.username, fingerprint, is_head).await;
         let session_key = if let Some(resolved) = m3u_timeshift.as_ref() {
             create_m3u_catchup_session_key(&identity, &user.username, session_vid, &resolved.discriminator)
         } else if item_type == PlaylistItemType::Catchup {
@@ -1073,6 +1087,7 @@ async fn xtream_player_api_stream_with_query(
                 connection_admission.kind(),
                 &original_hls_entry_path,
                 HlsRequestStage::Entry,
+                Some(&identity),
             )
             .await
             .into_response();
@@ -1613,7 +1628,7 @@ pub(in crate::api) async fn xtream_player_api_stream_with_resolved_target(
         }
 
         if pli.item_type.is_local() {
-            let identity = app_state.active_users.resolve_identity(&user.username, fingerprint).await;
+            let identity = app_state.active_users.request_identity(&user.username, fingerprint, is_head).await;
             let playback_session_token = create_session_fingerprint_with_identity(
                 &identity,
                 fingerprint,
@@ -1681,7 +1696,7 @@ pub(in crate::api) async fn xtream_player_api_stream_with_resolved_target(
 
         let is_session_request = is_session_based_playback(pli.item_type, playback_ext);
         let session_vid = if is_group { req_virtual_id } else { virtual_id.get() };
-        let identity = app_state.active_users.resolve_identity(&user.username, fingerprint).await;
+        let identity = app_state.active_users.request_identity(&user.username, fingerprint, is_head).await;
         let session_key = if effective_item_type == PlaylistItemType::Catchup {
             create_catchup_session_key(&identity, &user.username, session_vid, stream_req.action_path)
         } else {
@@ -1723,6 +1738,7 @@ pub(in crate::api) async fn xtream_player_api_stream_with_resolved_target(
                 Some(crate::api::model::ConnectionKind::Normal),
                 &original_hls_entry_path,
                 HlsRequestStage::Entry,
+                Some(&identity),
             )
             .await
             .into_response();

@@ -50,7 +50,8 @@ It helps Tuliprox decide:
 ## Client session header
 
 A client app can send an `X-TP-Session-Id` header with a random id that it generates once per app start and keeps
-stable until the app exits. Values must be 1 to 128 visible ASCII characters. Invalid values are ignored.
+stable until the app exits. Values must be 1 to 128 visible ASCII characters, excluding `|` and `@` (both appear
+in session tokens). Invalid values are ignored.
 
 When the header is present, it is the master session identity: requests with the same id resolve to the same
 session even when the client IP or user agent changes. The classic IP and user-agent fingerprint stays as the
@@ -61,7 +62,8 @@ session.
 
 The header id only keys sessions. It is not a credential, it never triggers playback replacement, and the
 same-device rules (such as Same-IP eviction and socket reentry guards) keep using the client IP and fingerprint as
-before. Logs show only a short hash of a session token. The session token itself is exposed to the session owner
+before. In logs, only the `tp:` component of a session token is replaced by a short hash; the other token fields
+stay subject to the existing sensitive-info sanitization. The session token itself is exposed to the session owner
 and to admins, as classic session tokens already are.
 
 ## HLS and why it is especially noticeable

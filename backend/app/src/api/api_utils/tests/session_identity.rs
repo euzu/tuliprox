@@ -375,3 +375,74 @@ async fn forwarded_ip_starting_with_tp_stays_classic_when_resolved() {
     );
     assert_eq!(create_session_fingerprint_with_identity(&identity, &fp, "alice", 42, false), "tp:foo|agent-a|alice|42");
 }
+
+#[tokio::test]
+async fn attempt_failure_cleanup_removes_only_the_attempt_session() {
+    use crate::api::endpoints::m3u_api::{handle_m3u_attempt_failure, m3u_stream_session_key};
+    use shared::model::VirtualId;
+    use std::net::SocketAddr;
+
+    let app_state = create_test_app_state();
+    let addr: SocketAddr = "203.0.113.7:5000".parse().unwrap();
+    let fp = fingerprint_with("203.0.113.7|agent-a", "203.0.113.7", addr, None);
+    let header_fp = fingerprint_with("203.0.113.7|agent-a", "203.0.113.7", addr, Some("start-1"));
+    let mut user = ProxyUserCredentials::default();
+    user.username = "alice".to_string();
+    let pli = shared::model::M3uPlaylistItem::from(&shared::model::PlaylistItem {
+        header: shared::model::PlaylistItemHeader {
+            url: "http://provider.example/live/42.ts".intern(),
+            item_type: PlaylistItemType::Live,
+            ..Default::default()
+        },
+    });
+    let attempt_identity = classic_identity(&fp.key);
+    let classic_token = m3u_stream_session_key(&attempt_identity, &fp, "alice", 42, &pli, None, None);
+    let tp_token = m3u_stream_session_key(&tp_identity("start-1"), &fp, "alice", 42, &pli, None, None);
+    assert_ne!(classic_token, tp_token);
+
+    for token in [&classic_token, &tp_token] {
+        assert_eq!(
+            app_state
+                .active_users
+                .create_user_session(crate::api::model::CreateUserSessionParams {
+                    user: &user,
+                    session_token: token,
+                    virtual_id: 42,
+                    provider: "provider-a",
+                    stream_url: "http://provider.example/live/42.ts",
+                    addr: &addr,
+                    client_ip: "203.0.113.7",
+                    connection_permission: UserConnectionPermission::Allowed,
+                    connection_kind: Some(crate::api::model::ConnectionKind::Normal),
+                    socket_bound: false,
+                })
+                .await,
+            *token
+        );
+    }
+    // A concurrent header request binds the header id after the attempt
+    // resolved its Classic identity and started its playback.
+    assert_eq!(app_state.active_users.resolve_identity("alice", &header_fp).await, tp_identity("start-1"));
+
+    handle_m3u_attempt_failure(
+        &app_state,
+        "alice",
+        &attempt_identity,
+        &fp,
+        42,
+        &pli,
+        None,
+        None,
+        Some(tuliprox_session::failover_group::FailureClass::Stream),
+        None,
+        VirtualId::new(42),
+    )
+    .await;
+
+    assert_eq!(
+        app_state.active_users.get_user_session("alice", &classic_token).await.map(|session| session.token),
+        None
+    );
+    let survivor = app_state.active_users.get_user_session("alice", &tp_token).await.expect("tp session survives");
+    assert_eq!(survivor.token, tp_token);
+}

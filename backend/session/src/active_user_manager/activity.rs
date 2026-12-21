@@ -238,7 +238,7 @@ impl ActiveUserManager {
             // and are removed again; a pre-existing session keeps its state untouched.
             if entry_created {
                 user_connections.by_key.remove(&username);
-                user_connections.prune_tp_bindings_for_removed(&username, std::slice::from_ref(&token));
+                user_connections.prune_tp_bindings_for_removed(&username, std::slice::from_ref(&token), &[]);
             }
             return Err(token);
         }
@@ -258,7 +258,7 @@ impl ActiveUserManager {
             );
             if entry_created {
                 user_connections.by_key.remove(&username);
-                user_connections.prune_tp_bindings_for_removed(&username, &[session_token.to_string()]);
+                user_connections.prune_tp_bindings_for_removed(&username, &[session_token.to_string()], &[]);
             }
             return Err(session_token.to_string());
         }
@@ -282,7 +282,7 @@ impl ActiveUserManager {
         let identity = session.identity();
         let dropped_tokens = connection_data.add_session(session);
         let divergence_snapshot = Self::collect_divergence_snapshot(connection_data, &username);
-        user_connections.prune_tp_bindings_for_removed(&username, &dropped_tokens);
+        user_connections.prune_tp_bindings_for_removed(&username, &dropped_tokens, &[]);
         drop(user_connections);
         self.log_divergence_snapshot(divergence_snapshot).await;
         Ok((token, identity))
@@ -349,22 +349,29 @@ impl ActiveUserManager {
             connections.insert_tp_binding(username, &fingerprint.key, id, current_time_secs());
             return ResolvedIdentity::Tp(id.to_string());
         }
+        self.peek_identity(username, fingerprint).await
+    }
+
+    /// Resolves the identity like [`Self::resolve_identity`] but records
+    /// nothing: a header id resolves to itself without a binding insert.
+    /// HEAD probes take no slot and must leave no binding behind.
+    pub async fn peek_identity(&self, username: &str, fingerprint: &Fingerprint) -> ResolvedIdentity {
+        if let Some(id) = &fingerprint.tp_session_id {
+            return ResolvedIdentity::Tp(id.to_string());
+        }
         let connections = self.connections.read().await;
-        let now = current_time_secs();
-        let alive: Vec<&String> = connections
-            .tp_bindings
-            .get(username)
-            .and_then(|by_key| by_key.get(&fingerprint.key))
-            .map(|ids| {
-                ids.iter()
-                    .filter(|(id, last_seen)| connections.tp_binding_alive(username, id, **last_seen, now))
-                    .map(|(id, _)| id)
-                    .collect()
-            })
-            .unwrap_or_default();
-        match alive.as_slice() {
-            [id] => ResolvedIdentity::Tp((*id).clone()),
-            _ => ResolvedIdentity::Classic(fingerprint.key.clone()),
+        match connections.bound_tp_id(username, &fingerprint.key, current_time_secs()) {
+            Some(id) => ResolvedIdentity::Tp(id),
+            None => ResolvedIdentity::Classic(fingerprint.key.clone()),
+        }
+    }
+
+    /// Peeks for HEAD requests and resolves otherwise.
+    pub async fn request_identity(&self, username: &str, fingerprint: &Fingerprint, is_head: bool) -> ResolvedIdentity {
+        if is_head {
+            self.peek_identity(username, fingerprint).await
+        } else {
+            self.resolve_identity(username, fingerprint).await
         }
     }
 

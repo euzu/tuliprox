@@ -335,6 +335,7 @@ pub(crate) async fn playlist_recording_stream(
         None,
         join_shared,
         is_head,
+        None,
     )
     .await
     .into_response()

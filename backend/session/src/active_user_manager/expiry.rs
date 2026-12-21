@@ -350,23 +350,9 @@ impl ActiveUserManager {
                         .recent_socket_reentry_guards
                         .retain(|_, protection| protection.expires_at > now_instant);
                     user_connections.pending_member_bindings.retain(|_, (expires_at, _, _)| *expires_at > now_instant);
-                    let mut removed_session_tokens: Vec<(String, Vec<String>)> = Vec::new();
-                    for (username, connection_data) in &mut user_connections.by_key {
+                    for connection_data in user_connections.by_key.values_mut() {
                         Self::release_expired_session_reservations(connection_data, now);
-                        let mut removed = Vec::new();
-                        connection_data.sessions.retain(|s| {
-                            let keep = now.saturating_sub(s.ts) < USER_CON_TTL;
-                            if !keep {
-                                removed.push(s.token.clone());
-                            }
-                            keep
-                        });
-                        if !removed.is_empty() {
-                            removed_session_tokens.push((username.clone(), removed));
-                        }
-                    }
-                    for (username, tokens) in &removed_session_tokens {
-                        user_connections.prune_tp_bindings_for_removed(username, tokens);
+                        connection_data.sessions.retain(|s| now.saturating_sub(s.ts) < USER_CON_TTL);
                     }
                     user_connections.by_key.retain(|_k, v| {
                         v.connections > 0 || !v.streams.is_empty() || now.saturating_sub(v.ts) < USER_CON_TTL

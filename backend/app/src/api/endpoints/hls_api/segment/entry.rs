@@ -54,7 +54,7 @@ use tuliprox_repository::{
 };
 use tuliprox_session::{
     failover_group::{BudgetDecision, FailoverBudget, FailureClass, HalfOpenGuard, SelectionMode},
-    ConnectionManager, LegacyHlsRebase, ManagedProviderHandle, MemberBinding,
+    ConnectionManager, LegacyHlsRebase, ManagedProviderHandle, MemberBinding, ResolvedIdentity,
 };
 
 pub(in crate::api::endpoints::hls_api) struct HlsCacheManifestOrigin<'a> {
@@ -102,6 +102,7 @@ pub(in crate::api) async fn handle_hls_stream_request(
     connection_kind: Option<crate::api::model::ConnectionKind>,
     original_hls_entry_path: &str,
     stage: HlsRequestStage<'_>,
+    entry_identity: Option<&ResolvedIdentity>,
 ) -> impl IntoResponse + Send {
     let virtual_id = stream_context.virtual_id();
     if app_state.active_users.is_user_blocked_for_stream(&user.username, VirtualId::new(virtual_id)).await {
@@ -191,6 +192,10 @@ pub(in crate::api) async fn handle_hls_stream_request(
 
     let hls_cache_enabled = hls_cache_enabled_for_user(app_state, target, input, user);
     if hls_cache_enabled {
+        // The cache entry session uses the identity resolved at route entry;
+        // only direct HLS routes without one resolve here, before any admission.
+        let cache_identity =
+            crate::api::api_utils::resolve_attempt_identity(app_state, user, fingerprint, false, entry_identity).await;
         if let Some(group) = entry_group {
             // The shared origin belongs to the selected member, so viewers of the same member share
             // it. The cache path reserves its own provider account; the selection only picks.
@@ -366,6 +371,7 @@ pub(in crate::api) async fn handle_hls_stream_request(
                     app_state,
                     fingerprint,
                     user,
+                    &cache_identity,
                     member_source,
                     virtual_id,
                     user_session,
@@ -386,6 +392,7 @@ pub(in crate::api) async fn handle_hls_stream_request(
                 app_state,
                 fingerprint,
                 user,
+                &cache_identity,
                 member_source,
                 HlsSessionKey::for_group(target.id, group.group_vid.get()),
                 group.group_vid.get(),
@@ -408,6 +415,7 @@ pub(in crate::api) async fn handle_hls_stream_request(
             app_state,
             fingerprint,
             user,
+            &cache_identity,
             origin_source,
             virtual_id,
             user_session,
@@ -669,7 +677,8 @@ pub(in crate::api) async fn handle_hls_stream_request(
             Some(post_refresh_identity),
         )
     } else if let Some(group) = entry_group {
-        let identity = app_state.active_users.resolve_identity(&user.username, fingerprint).await;
+        let identity =
+            crate::api::api_utils::resolve_attempt_identity(app_state, user, fingerprint, false, entry_identity).await;
         let user_session_token = hls_entry_user_session_token(
             &identity,
             fingerprint,
@@ -841,7 +850,8 @@ pub(in crate::api) async fn handle_hls_stream_request(
     } else {
         // Append/shift catchup must keep an m3u-catchup session token even when shared HLS
         // cache is off; otherwise rewritten segments register as LiveHls in the panel.
-        let identity = app_state.active_users.resolve_identity(&user.username, fingerprint).await;
+        let identity =
+            crate::api::api_utils::resolve_attempt_identity(app_state, user, fingerprint, false, entry_identity).await;
         let user_session_token = hls_entry_user_session_token(
             &identity,
             fingerprint,
@@ -2422,6 +2432,7 @@ mod playback_provider_tests {
             None,
             "/iptv/hls/viewer/secret/live/1.m3u8",
             solis_child_stage,
+            None,
         )
         .await
         .into_response();
@@ -2468,6 +2479,7 @@ mod playback_provider_tests {
             None,
             "/iptv/hls/viewer/secret/live/1.m3u8",
             solis_child_stage,
+            None,
         )
         .await
         .into_response();
@@ -2560,6 +2572,7 @@ mod playback_provider_tests {
                     None,
                     "/iptv/hls/viewer/secret/live/1.m3u8",
                     $stage,
+                    None,
                 )
                 .await
                 .into_response()
@@ -2711,6 +2724,7 @@ mod playback_provider_tests {
             None,
             "/iptv/hls/viewer/secret/live/1.m3u8",
             solis_child_stage,
+            None,
         )
         .await
         .into_response();
@@ -2773,6 +2787,7 @@ mod playback_provider_tests {
             None,
             "/iptv/hls/viewer/secret/live/1.m3u8",
             solis_child_stage,
+            None,
         )
         .await
         .into_response();
@@ -3469,6 +3484,7 @@ mod legacy_rebase_tests {
             None,
             "/iptv/hls/viewer/secret/live/1.m3u8",
             solis_child_stage,
+            None,
         )
         .await
         .into_response();

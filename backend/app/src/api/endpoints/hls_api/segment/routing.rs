@@ -272,7 +272,10 @@ pub(in crate::api::endpoints::hls_api) async fn hls_api_stream(
         let lookup_session_token = if let Some(token) = &decoded_hls_token.session_token {
             token.clone()
         } else {
-            let identity = app_state.active_users.resolve_identity(&user.username, &fingerprint).await;
+            let identity = app_state
+                .active_users
+                .request_identity(&user.username, &fingerprint, method == axum::http::Method::HEAD)
+                .await;
             create_session_fingerprint_with_identity(&identity, &fingerprint, &user.username, params.stream_id, false)
         };
         let Some(input) = app_state.app_config.get_input_by_id(params.input_id) else {
@@ -401,11 +404,17 @@ pub(in crate::api::endpoints::hls_api) async fn hls_api_stream_resolved(
     }
     // Manifest vs. media is decided once from the token kind; legacy tokens use the URL heuristic.
     let is_manifest = decoded_hls_token.is_manifest();
-    let lookup_session_token = if let Some(token) = &decoded_hls_token.session_token {
-        token.clone()
+    let (lookup_identity, lookup_session_token) = if let Some(token) = &decoded_hls_token.session_token {
+        // A HEAD probe still passes an identity to the HLS entry, but peeked:
+        // it must not record a binding for a request that takes no slot.
+        let identity =
+            if is_head { Some(app_state.active_users.peek_identity(&user.username, &fingerprint).await) } else { None };
+        (identity, token.clone())
     } else {
-        let identity = app_state.active_users.resolve_identity(&user.username, &fingerprint).await;
-        create_session_fingerprint_with_identity(&identity, &fingerprint, &user.username, virtual_id, false)
+        let identity = app_state.active_users.request_identity(&user.username, &fingerprint, is_head).await;
+        let token =
+            create_session_fingerprint_with_identity(&identity, &fingerprint, &user.username, virtual_id, false);
+        (Some(identity), token)
     };
     let mut user_session =
         app_state.active_users.get_and_update_user_session(&user.username, &lookup_session_token).await;
@@ -603,6 +612,7 @@ pub(in crate::api::endpoints::hls_api) async fn hls_api_stream_resolved(
                 connection_kind,
                 &original_hls_entry_path,
                 manifest_stage,
+                lookup_identity.as_ref(),
             )
             .await
             .into_response();
@@ -673,6 +683,7 @@ pub(in crate::api::endpoints::hls_api) async fn hls_api_stream_resolved(
             &input,
             virtual_id,
             &decoded_hls_token,
+            is_head,
         )
         .await
     }

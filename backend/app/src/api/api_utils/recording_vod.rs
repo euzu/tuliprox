@@ -317,6 +317,7 @@ pub(crate) async fn serve_recording_vod(
     user: &ProxyUserCredentials,
     target: &ConfigTarget,
     vod_id: u32,
+    is_head: bool,
 ) -> Option<Response> {
     if user.permission_denied(&app_state.app_config) {
         return Some(recording_admission_expired_response(app_state, fingerprint, user, target, vod_id, req_headers));
@@ -331,7 +332,7 @@ pub(crate) async fn serve_recording_vod(
 
     let item = recording_vod_item(&entry);
     let stream_channel = create_stream_channel_with_type(target.id, &item, PlaylistItemType::Video);
-    let identity = app_state.active_users.resolve_identity(&user.username, fingerprint).await;
+    let identity = app_state.active_users.request_identity(&user.username, fingerprint, is_head).await;
     let playback_session_token =
         create_session_fingerprint_with_identity(&identity, fingerprint, &user.username, vod_id, false);
     // The same transition guard the local-file path takes: admission and activation of

@@ -637,6 +637,7 @@ mod tests {
             Some(tuliprox_repository::target_stream_item::ResolvedStreamTarget::Item),
             false,
             true,
+            None,
         )
         .await;
         assert_eq!(outcome.response.status(), StatusCode::OK);
@@ -812,6 +813,7 @@ mod tests {
             Some(tuliprox_repository::target_stream_item::ResolvedStreamTarget::Item),
             false,
             false,
+            None,
         )
         .await;
         assert_eq!(outcome.response.status(), StatusCode::OK);
@@ -970,6 +972,7 @@ mod tests {
             Some(tuliprox_repository::target_stream_item::ResolvedStreamTarget::Item),
             false,
             false,
+            None,
         )
         .await;
         assert_eq!(outcome.response.status(), StatusCode::NOT_FOUND, "a disabled radio input answers 404");

@@ -422,3 +422,126 @@ async fn binding_cap_never_evicts_the_binding_just_recorded() {
     assert_eq!(ids.len(), super::USER_SESSION_LIMIT);
     assert!(ids.contains_key("a-new"));
 }
+
+#[tokio::test]
+async fn replacement_with_same_tp_id_keeps_the_incoming_binding() {
+    let manager = Arc::new(test_manager());
+    let user = test_user();
+    let addr = addr();
+    let incoming = "tp:start-1|alice|43";
+
+    assert_eq!(manager.resolve_identity(USERNAME, &fingerprint(Some("start-1"))).await, tp("start-1"));
+    assert_eq!(manager.create_user_session(params(&user, &addr, MASTER_ONE, false)).await, MASTER_ONE);
+    {
+        let mut connections = manager.connections.write().await;
+        let data = connections.by_key.get_mut(USERNAME).unwrap();
+        let session = data.sessions.iter_mut().find(|session| session.token == MASTER_ONE).unwrap();
+        session.playback_id = Some(Arc::from("pb-1"));
+    }
+    // The incoming request records the same id again before the replacement.
+    assert_eq!(manager.resolve_identity(USERNAME, &fingerprint(Some("start-1"))).await, tp("start-1"));
+
+    let (_admission, effect, placeholder_info, _post_commit) = manager
+        .replace_playback_id_and_connection_admission_with_placeholder(
+            USERNAME,
+            2,
+            0,
+            &addr,
+            "pb-1",
+            true,
+            Some(incoming),
+            true,
+            None,
+        )
+        .await;
+
+    assert_eq!(effect.ended_session_tokens, vec![MASTER_ONE.to_string()]);
+    assert_eq!(placeholder_info, None);
+    assert_eq!(session_tokens(&manager).await, Vec::<String>::new());
+    assert_eq!(manager.resolve_identity(USERNAME, &fingerprint(None)).await, tp("start-1"));
+}
+
+#[tokio::test]
+async fn replacement_with_different_tp_id_prunes_the_old_binding() {
+    let manager = Arc::new(test_manager());
+    let user = test_user();
+    let addr = addr();
+    let incoming = "tp:start-2|alice|43";
+
+    assert_eq!(manager.resolve_identity(USERNAME, &fingerprint(Some("start-1"))).await, tp("start-1"));
+    assert_eq!(manager.create_user_session(params(&user, &addr, MASTER_ONE, false)).await, MASTER_ONE);
+    {
+        let mut connections = manager.connections.write().await;
+        let data = connections.by_key.get_mut(USERNAME).unwrap();
+        let session = data.sessions.iter_mut().find(|session| session.token == MASTER_ONE).unwrap();
+        session.playback_id = Some(Arc::from("pb-1"));
+    }
+    assert_eq!(manager.resolve_identity(USERNAME, &fingerprint(Some("start-2"))).await, tp("start-2"));
+
+    let (_admission, effect, _placeholder_info, _post_commit) = manager
+        .replace_playback_id_and_connection_admission_with_placeholder(
+            USERNAME,
+            2,
+            0,
+            &addr,
+            "pb-1",
+            true,
+            Some(incoming),
+            true,
+            None,
+        )
+        .await;
+
+    assert_eq!(effect.ended_session_tokens, vec![MASTER_ONE.to_string()]);
+    assert_eq!(manager.resolve_identity(USERNAME, &fingerprint(None)).await, tp("start-2"));
+    let connections = manager.connections.read().await;
+    let ids: Vec<&String> = connections.tp_bindings.get(USERNAME).unwrap().get(CLASSIC_KEY).unwrap().keys().collect();
+    assert_eq!(ids, vec!["start-2"]);
+}
+
+#[tokio::test]
+async fn gc_ttl_removal_keeps_a_fresh_binding_of_the_same_id() {
+    use shared::utils::current_time_secs;
+    use std::sync::atomic::Ordering;
+
+    let manager = test_manager();
+    let user = test_user();
+    let addr = addr();
+
+    assert_eq!(manager.resolve_identity(USERNAME, &fingerprint(Some("start-1"))).await, tp("start-1"));
+    assert_eq!(manager.create_user_session(params(&user, &addr, MASTER_ONE, false)).await, MASTER_ONE);
+    {
+        let mut connections = manager.connections.write().await;
+        let data = connections.by_key.get_mut(USERNAME).unwrap();
+        data.sessions[0].ts = data.sessions[0].ts.saturating_sub(super::USER_CON_TTL + 1);
+    }
+    // A fresh header request records the same id while the expired
+    // session is still stored; its session insert follows later.
+    assert_eq!(manager.resolve_identity(USERNAME, &fingerprint(Some("start-1"))).await, tp("start-1"));
+    if let Some(gc_ts) = &manager.gc_ts {
+        gc_ts.store(current_time_secs().saturating_sub(super::USER_GC_TTL + 1), Ordering::Release);
+    }
+    manager.gc();
+
+    assert_eq!(session_tokens(&manager).await, Vec::<String>::new());
+    assert_eq!(manager.resolve_identity(USERNAME, &fingerprint(None)).await, tp("start-1"));
+}
+
+#[tokio::test]
+async fn peek_identity_records_no_binding() {
+    let manager = test_manager();
+
+    assert_eq!(manager.peek_identity(USERNAME, &fingerprint(Some("start-1"))).await, tp("start-1"));
+    {
+        let connections = manager.connections.read().await;
+        assert!(connections.tp_bindings.is_empty());
+    }
+    assert_eq!(manager.peek_identity(USERNAME, &fingerprint(None)).await, classic());
+
+    assert_eq!(manager.resolve_identity(USERNAME, &fingerprint(Some("start-1"))).await, tp("start-1"));
+    assert_eq!(manager.peek_identity(USERNAME, &fingerprint(None)).await, tp("start-1"));
+    assert_eq!(manager.peek_identity(USERNAME, &fingerprint(Some("start-2"))).await, tp("start-2"));
+    let connections = manager.connections.read().await;
+    let ids: Vec<&String> = connections.tp_bindings.get(USERNAME).unwrap().get(CLASSIC_KEY).unwrap().keys().collect();
+    assert_eq!(ids, vec!["start-1"]);
+}
