@@ -216,6 +216,13 @@ pub fn normalize_channel(channel: &TvChannelDto) -> TvChannelDto {
 /// or their edits land after submit and are then discarded.
 pub(crate) fn draft_edit_allowed(saving: bool) -> bool { !saving }
 
+/// Whether the channel draft stays locked: a save in flight, a finished
+/// save whose reload failed, or a reload retry. An edit made during the
+/// lock would close unsaved when the retry succeeds.
+pub(crate) fn draft_locked(saving: bool, reload_failed: bool, reload_retrying: bool) -> bool {
+    saving || reload_failed || reload_retrying
+}
+
 /// The draft value for one number input event. Empty or
 /// out-of-range text stores `0`, so submit validation rejects
 /// it instead of silently keeping or clamping the old value.
@@ -625,7 +632,9 @@ pub(crate) fn TvChannelDialog(props: &TvChannelDialogProps) -> Html {
     // until the next valid or blank input clears this flag.
     let number_invalid = use_state(|| false);
 
-    let saving = props.saving;
+    // The lock covers the save, a pending reload after it, and the
+    // reload retry: the draft stays frozen until the dialog closes.
+    let saving = draft_locked(props.saving, props.reload_failed, props.reload_retrying);
     let reload_failed = props.reload_failed;
 
     let previews = use_state(HashMap::<String, FilterPreviewState>::new);
@@ -788,7 +797,7 @@ pub(crate) fn TvChannelDialog(props: &TvChannelDialogProps) -> Html {
             Some("Accept".to_owned()),
             Some("primary".to_string()),
         )
-        .with_disabled(props.saving || reload_failed)],
+        .with_disabled(saving)],
     };
 
     let channel = (*channel_draft).clone();
@@ -1211,28 +1220,32 @@ pub(crate) fn TvChannelDialog(props: &TvChannelDialogProps) -> Html {
 
     let filler_preview_badge = render_preview_badge(previews.get(FILLER_PREVIEW_KEY), &translate);
 
+    // The retry notice sits outside the fieldset: the fieldset takes
+    // the draft lock, and a disabled fieldset would block the retry
+    // that clears the pending reload.
     let content = html! {
-        <fieldset class="tp__tv-channel-dialog" disabled={props.saving}>
+        <>
+            { if props.reload_failed {
+                let retry = props.on_reload_retry.clone();
+                html! {
+                    <div class="tp__tv-channel-dialog__error" role="alert">
+                        <span>{ translate.t("MESSAGES.TV_CHANNEL_SAVE_RELOAD_FAILED") }</span>
+                        <TextButton
+                            name="tv_channel_reload_retry"
+                            icon="Refresh"
+                            title={translate.t("LABEL.RETRY")}
+                            class="secondary"
+                            disabled={props.reload_retrying}
+                            onclick={Callback::from(move |_| retry.emit(()))}
+                        />
+                    </div>
+                }
+            } else {
+                html! {}
+            } }
+            <fieldset class="tp__tv-channel-dialog" disabled={saving}>
             <h2>{ heading }</h2>
             <div class="tp__tv-channel-dialog__body">
-                { if props.reload_failed {
-                    let retry = props.on_reload_retry.clone();
-                    html! {
-                        <div class="tp__tv-channel-dialog__error" role="alert">
-                            <span>{ translate.t("MESSAGES.TV_CHANNEL_SAVE_RELOAD_FAILED") }</span>
-                            <TextButton
-                                name="tv_channel_reload_retry"
-                                icon="Refresh"
-                                title={translate.t("LABEL.RETRY")}
-                                class="secondary"
-                                disabled={props.reload_retrying}
-                                onclick={Callback::from(move |_| retry.emit(()))}
-                            />
-                        </div>
-                    }
-                } else {
-                    html! {}
-                } }
                 { if let Some(err_key) = (*validation_error).as_ref() {
                     html! { <div class="tp__tv-channel-dialog__error">{ translate.t(err_key) }</div> }
                 } else {
@@ -1514,7 +1527,8 @@ pub(crate) fn TvChannelDialog(props: &TvChannelDialogProps) -> Html {
                     </div>
                 </div>
             </div>
-        </fieldset>
+            </fieldset>
+        </>
     };
 
     html! {
@@ -1774,6 +1788,14 @@ mod tests {
     fn saving_blocks_every_draft_edit() {
         assert!(draft_edit_allowed(false));
         assert!(!draft_edit_allowed(true), "filter, select, and drag edits must not land during a save");
+    }
+
+    #[test]
+    fn draft_lock_covers_pending_reload_and_retry() {
+        assert!(draft_edit_allowed(draft_locked(false, false, false)));
+        assert!(!draft_edit_allowed(draft_locked(true, false, false)), "save in flight locks");
+        assert!(!draft_edit_allowed(draft_locked(false, true, false)), "pending reload locks");
+        assert!(!draft_edit_allowed(draft_locked(false, false, true)), "reload retry locks");
     }
 
     #[test]

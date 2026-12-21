@@ -3286,6 +3286,7 @@
     "METADATA_QUEUE_SELECT_ALL_MATCHES": "Sélectionner les {count} correspondances",
     "METADATA_QUEUE_ACTION_DONE": "{matched} correspondants, {skipped} ignorés",
     "METADATA_QUEUE_ACTION_FAILED": "L'action a échoué. Veuillez réessayer.",
+    "METADATA_QUEUE_LOAD_FAILED": "La file de métadonnées n'a pas pu être chargée.",
     "METADATA_QUEUE_COL_TYPE": "Type",
     "METADATA_QUEUE_COL_ENQUEUED": "Mis en file",
     "VIEW_TYPE_METADATA_QUEUE": "File de métadonnées"

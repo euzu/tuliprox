@@ -6,7 +6,7 @@ per channel; streaming that item never reaches a provider. One encoder per chann
 viewer, whatever delivery format a client asks for.
 
 Channels need the video catalog from an enabled scan directory under `library:` in `config.yml`
-whose `content_type` catalogs video files: `auto`, `movie`, `series`, or `recording` (see
+whose `content_type` catalogs video files: `auto`, `movie` or `series` (see
 [Local Media Library](./local-library.md)) and a library scan. The schedule filter matches
 catalog entries the same way target filters do.
 

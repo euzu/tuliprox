@@ -3286,6 +3286,7 @@
     "METADATA_QUEUE_SELECT_ALL_MATCHES": "Select all {count} matches",
     "METADATA_QUEUE_ACTION_DONE": "{matched} matched, {skipped} skipped",
     "METADATA_QUEUE_ACTION_FAILED": "The action failed. Please try again.",
+    "METADATA_QUEUE_LOAD_FAILED": "The metadata queue could not be loaded.",
     "METADATA_QUEUE_COL_TYPE": "Type",
     "METADATA_QUEUE_COL_ENQUEUED": "Enqueued",
     "VIEW_TYPE_METADATA_QUEUE": "Metadata Queue"

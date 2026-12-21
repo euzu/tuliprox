@@ -240,12 +240,12 @@ impl ConfigInputDto {
     }
 
     /// Trims and deduplicates the selected scan directory names. Only the
-    /// `library` and `music_library` inputs read scan directories.
+    /// `library`, `music_library` and `tv_channel` inputs read scan directories.
     pub(super) fn prepare_directories(&mut self) -> Result<(), TuliproxError> {
         self.normalize_directories();
-        if !self.directories.is_empty() && !self.input_type.is_library() {
+        if !self.directories.is_empty() && !self.input_type.is_library() && !self.input_type.is_tv_channel() {
             return Err(TuliproxError::ConfigInput(format!(
-                "directories is only supported for library and music_library inputs, not {} (input: {})",
+                "directories is only supported for library, music_library and tv_channel inputs, not {} (input: {})",
                 self.input_type, self.name
             )));
         }
@@ -600,6 +600,7 @@ impl ConfigInputDto {
 #[cfg(test)]
 mod plugin_input_tests {
     use super::*;
+    use crate::model::{TvChannelDto, TvScheduleItemDto};
 
     fn prepare(dto: &mut ConfigInputDto) -> Result<u16, TuliproxError> { dto.prepare(0, false, &HashSet::new(), None) }
 
@@ -660,6 +661,24 @@ mod plugin_input_tests {
             prepare(&mut dto).expect("library input prepares with directories");
             assert_eq!(dto.directories, vec!["movies", "music"]);
         }
+    }
+
+    #[test]
+    fn directories_are_allowed_for_tv_channel_inputs() {
+        let mut dto = ConfigInputDto {
+            name: "tv".intern(),
+            input_type: InputType::TvChannel,
+            directories: vec![" movies ".to_string(), String::new(), "movies".to_string()],
+            channels: Some(vec![TvChannelDto {
+                name: "Prime".intern(),
+                schedule: vec![TvScheduleItemDto::default()],
+                ..TvChannelDto::default()
+            }]),
+            radio: None,
+            ..ConfigInputDto::default()
+        };
+        prepare(&mut dto).expect("tv_channel input prepares with directories");
+        assert_eq!(dto.directories, vec!["movies"]);
     }
 
     #[test]

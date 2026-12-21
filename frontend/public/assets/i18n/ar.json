@@ -3278,6 +3278,7 @@
     "METADATA_QUEUE_SELECT_ALL_MATCHES": "اختيار كل {count} من التطابقات",
     "METADATA_QUEUE_ACTION_DONE": "طابق {matched}، تم تخطي {skipped}",
     "METADATA_QUEUE_ACTION_FAILED": "فشل الإجراء. يرجى المحاولة مرة أخرى.",
+    "METADATA_QUEUE_LOAD_FAILED": "تعذر تحميل قائمة انتظار البيانات الوصفية.",
     "METADATA_QUEUE_COL_TYPE": "النوع",
     "METADATA_QUEUE_COL_ENQUEUED": "في قائمة الانتظار منذ",
     "VIEW_TYPE_METADATA_QUEUE": "قائمة انتظار البيانات الوصفية"

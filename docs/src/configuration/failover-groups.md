@@ -482,8 +482,11 @@ With `config_hot_reload: true` in `config.yml`, Tuliprox watches the failover fi
   `playlist_group` set explicitly in the file. Removing a correction that only held the policy is such a change as
   well; removing an `order` correction needs a playlist update, because the natural order is not stored. Changes
   to groups or corrections that use member selectors, and switching `shared`, always need a playlist update.
-  Playback selection nevertheless follows a saved order of an existing group at once, also when the order holds a
-  member selector, while the published playlist entry keeps the old representative's fields until the next update.
+  Playback selection follows a saved order of an existing group at once when every selector is a static reference
+  or, for automatic groups, only uses `input`, `title` or `epg_channel_id` criteria. An order with a `name`,
+  `group`, `name_regex` or stream id selector, and a manual group with any dynamic selector, keeps the stored
+  order until the next playlist update. The published playlist entry keeps the old representative's fields until
+  that update either way.
 - **Structural** changes (members, metadata, new or dissolved groups, exclusions) need a playlist update, just like
   changes to `mapping.yml`. Run it with **Apply** in the editor, with `POST /api/v1/playlist/update` or with the next
   scheduled update. Until then the editor shows "saved, apply pending".

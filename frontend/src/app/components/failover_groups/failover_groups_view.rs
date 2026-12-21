@@ -116,6 +116,16 @@ pub fn update_publishes_changes(event: &PlaylistUpdateRunStateEvent, target: &st
     !matches!(event.state, PlaylistUpdateState::Failure) && event.processed_target(target)
 }
 
+/// Toast text for a failed member-circuit reset, or none on success: a
+/// reset that misses its group or member surfaces instead of refreshing
+/// silently.
+fn circuit_reset_error<E: std::fmt::Display>(result: &Result<(), E>) -> Option<String> {
+    match result {
+        Ok(()) => None,
+        Err(err) => Some(err.to_string()),
+    }
+}
+
 /// A counter whose changes re-run the effects that depend on it.
 #[derive(Debug, Default, PartialEq, Eq)]
 struct Tick(u32);
@@ -357,12 +367,17 @@ fn TargetEditor(props: &TargetEditorProps) -> Html {
     let on_re_enable = {
         let refresh = refresh.dispatcher();
         let target = target.clone();
+        let services = services.clone();
         Callback::from(move |member: ChannelMemberRefDto| {
             let Some(vid) = group_vid else { return };
             let refresh = refresh.clone();
             let target = target.clone();
+            let services = services.clone();
             spawn_local(async move {
-                let _ = FailoverService::reset_member_circuit(&target, vid, &member).await;
+                let reset = FailoverService::reset_member_circuit(&target, vid, &member).await;
+                if let Some(message) = circuit_reset_error(&reset) {
+                    services.toastr.error(message);
+                }
                 refresh.dispatch(());
             });
         })

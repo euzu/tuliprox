@@ -110,6 +110,19 @@ pub const fn actions_visible(can_write: bool) -> bool { can_write }
 
 /// The selector a bulk action sends for the current selection: explicit
 /// ids (sorted for a stable request), or the filter in select-all mode.
+/// Stable identity of one queue entry: the entry id without its trailing
+/// generation segment. A reason merge bumps the generation, so filter
+/// mode matches exclusions by this key; the stored full id still goes
+/// to the server, whose exclude match ignores the generation.
+pub fn stable_queue_entry_key(id: &str) -> String {
+    match id.rsplit_once('.') {
+        Some((head, generation)) if !generation.is_empty() && generation.bytes().all(|byte| byte.is_ascii_digit()) => {
+            head.to_string()
+        }
+        _ => id.to_string(),
+    }
+}
+
 pub fn selector_dto(
     selection: &Selection<String, MetadataQueueFilterDto>,
     filter: &MetadataQueueFilterDto,
@@ -190,9 +203,17 @@ mod tests {
     }
 
     #[test]
+    fn stable_queue_entry_key_drops_only_the_generation() {
+        assert_eq!(stable_queue_entry_key("mq1.input%20a.vod.42.7"), "mq1.input%20a.vod.42");
+        assert_eq!(stable_queue_entry_key("mq1.in.sampling.3"), "mq1.in.sampling");
+        assert_eq!(stable_queue_entry_key("mq1.in.vod.x"), "mq1.in.vod.x");
+        assert_eq!(stable_queue_entry_key("plain"), "plain");
+    }
+
+    #[test]
     fn selector_dto_yields_sorted_ids_or_the_filter() {
         let filter = MetadataQueueFilterDto { input: Some("input_a".to_string()), ..MetadataQueueFilterDto::default() };
-        let mut selection = Selection::new();
+        let mut selection = Selection::with_stable_key(|id: &String| id.clone());
         selection.toggle("b".to_string());
         selection.toggle("a".to_string());
         assert_eq!(

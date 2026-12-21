@@ -3286,6 +3286,7 @@
     "METADATA_QUEUE_SELECT_ALL_MATCHES": "Alle {count} Treffer auswählen",
     "METADATA_QUEUE_ACTION_DONE": "{matched} getroffen, {skipped} übersprungen",
     "METADATA_QUEUE_ACTION_FAILED": "Die Aktion ist fehlgeschlagen. Bitte erneut versuchen.",
+    "METADATA_QUEUE_LOAD_FAILED": "Die Metadaten-Warteschlange konnte nicht geladen werden.",
     "METADATA_QUEUE_COL_TYPE": "Typ",
     "METADATA_QUEUE_COL_ENQUEUED": "Eingereiht",
     "VIEW_TYPE_METADATA_QUEUE": "Metadaten-Warteschlange"

@@ -3278,6 +3278,7 @@
     "METADATA_QUEUE_SELECT_ALL_MATCHES": "Выбрать все совпадения ({count})",
     "METADATA_QUEUE_ACTION_DONE": "Совпало: {matched}, пропущено: {skipped}",
     "METADATA_QUEUE_ACTION_FAILED": "Действие не удалось. Попробуйте ещё раз.",
+    "METADATA_QUEUE_LOAD_FAILED": "Очередь метаданных не удалось загрузить.",
     "METADATA_QUEUE_COL_TYPE": "Тип",
     "METADATA_QUEUE_COL_ENQUEUED": "В очереди с",
     "VIEW_TYPE_METADATA_QUEUE": "Очередь метаданных"
