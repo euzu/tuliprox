@@ -3,7 +3,8 @@
 ## Unreleased
 
 - **Metadata queue view.** The web UI shows the live metadata queue with statistics,
-  filters, and delete, ignore, and pause actions. See
+  filters, and delete, ignore, and pause actions. Pause controls are reachable without a
+  selection, and unchecked rows in select-all mode are excluded from bulk actions. See
   [Metadata update](docs/src/configuration/metadata-update.md).
 
 - **24/7 TV channels are available.** A `tv_channel` input turns matching local library entries into

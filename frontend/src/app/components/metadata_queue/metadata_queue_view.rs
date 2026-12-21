@@ -5,8 +5,8 @@
 //! and a generation guard drops stale answers.
 
 use super::format::{
-    actions_visible, format_age_secs, format_enqueued_age, input_is_paused, kind_label_key, row_actions, selector_dto,
-    RowAction,
+    actions_visible, bump_reload_tick, clamped_page, format_age_secs, format_enqueued_age, input_is_paused,
+    kind_label_key, row_actions, selector_dto, RowAction,
 };
 use crate::{
     app::components::{
@@ -35,7 +35,7 @@ use yew::{platform::spawn_local, prelude::*};
 define_table_columns! {
     enum MetadataQueueColumn {
         Actions => ("metadata-queue-actions", "TABLE_COLUMNS.ACTIONS") { can_hide: false, content: false },
-        Select => ("metadata-queue-select", "TABLE_COLUMNS.SELECT") { can_hide: false, content: false },
+        Select => ("metadata-queue-select", "TABLE_COLUMNS.SELECT") { can_hide: false },
         EntryType => ("metadata-queue-type", "LABEL.METADATA_QUEUE_COL_TYPE") { can_hide: false },
         Input => ("metadata-queue-input", "LABEL.INPUT") { can_hide: false },
         Title => ("metadata-queue-title", "LABEL.TITLE") { can_hide: false },
@@ -127,6 +127,7 @@ pub fn MetadataQueueView() -> Html {
     let data = use_state(|| None::<Rc<MetadataQueueListResponseDto>>);
     let selection = use_state(|| Rc::new(Selection::<String, MetadataQueueFilterDto>::new()));
     let reload_tick = use_state(|| 0u32);
+    let reload_counter = use_mut_ref(|| 0u32);
     let request_generation = use_mut_ref(|| 0u64);
 
     // Reading a page: the filter, page and reload tick drive the effect,
@@ -164,15 +165,35 @@ pub fn MetadataQueueView() -> Html {
         );
     }
 
+    // A shrunk page count pulls the current page back instead of
+    // stranding the view on an empty page.
+    {
+        let page = page.clone();
+        let data = data.clone();
+        use_effect_with(data.as_ref().map(|response| response.page.total_pages), move |total_pages| {
+            if let Some(total_pages) = *total_pages {
+                let clamped = clamped_page(*page, total_pages);
+                if clamped != *page {
+                    page.set(clamped);
+                }
+            }
+            || ()
+        });
+    }
+
     // Queue changes re-read the page, coalesced like a burst of events.
+    // The tick comes from a mutable counter, never from a value captured
+    // when this effect was created.
     {
         let services = services.clone();
         let reload_tick = reload_tick.clone();
+        let reload_counter = reload_counter.clone();
         let pending = use_mut_ref(|| false);
         let coalesce_timer = use_mut_ref(|| None::<Timeout>);
         use_effect_with((), move |()| {
             let schedule = {
                 let reload_tick = reload_tick.clone();
+                let reload_counter = reload_counter.clone();
                 let pending = pending.clone();
                 let coalesce_timer = coalesce_timer.clone();
                 move || {
@@ -180,10 +201,12 @@ pub fn MetadataQueueView() -> Html {
                         return;
                     }
                     let reload_tick = reload_tick.clone();
+                    let reload_counter = reload_counter.clone();
                     let pending = pending.clone();
                     *coalesce_timer.borrow_mut() = Some(Timeout::new(300, move || {
                         *pending.borrow_mut() = false;
-                        reload_tick.set(*reload_tick + 1);
+                        let tick = bump_reload_tick(&mut reload_counter.borrow_mut());
+                        reload_tick.set(tick);
                     }));
                 }
             };
@@ -212,7 +235,11 @@ pub fn MetadataQueueView() -> Html {
 
     let reload_now = {
         let reload_tick = reload_tick.clone();
-        Callback::from(move |()| reload_tick.set(*reload_tick + 1))
+        let reload_counter = reload_counter.clone();
+        Callback::from(move |()| {
+            let tick = bump_reload_tick(&mut reload_counter.borrow_mut());
+            reload_tick.set(tick);
+        })
     };
 
     let on_input_change = {
@@ -647,21 +674,22 @@ pub fn MetadataQueueView() -> Html {
         }
         Rc::new(disabled)
     };
+    let pause_options = Rc::new(vec![
+        DropDownOption::new("pause_global", html! { translate.t("LABEL.METADATA_QUEUE_PAUSE_GLOBAL") }, false),
+        DropDownOption::new("pause_type", html! { translate.t("LABEL.METADATA_QUEUE_PAUSE_TYPE") }, false),
+        DropDownOption::new("pause_input", html! { translate.t("LABEL.METADATA_QUEUE_PAUSE_INPUT") }, false),
+        DropDownOption::new("resume_global", html! { translate.t("LABEL.METADATA_QUEUE_RESUME_GLOBAL") }, false),
+        DropDownOption::new("resume_type", html! { translate.t("LABEL.METADATA_QUEUE_RESUME_TYPE") }, false),
+        DropDownOption::new("resume_input", html! { translate.t("LABEL.METADATA_QUEUE_RESUME_INPUT") }, false),
+    ]);
     let bulk_children = html! {
         <>
             <TextButton name="bulk_delete" icon="Delete" title={translate.t("LABEL.DELETE")} onclick={on_bulk_action.clone()} />
             <TextButton name="bulk_ignore" title={translate.t("LABEL.METADATA_QUEUE_IGNORE")} onclick={on_bulk_action.clone()} />
             <DropDownIconButton name="bulk_pause_menu" icon="Pause"
                 aria_label={Some(translate.t("LABEL.METADATA_QUEUE_PAUSE_MENU"))}
-                options={Rc::new(vec![
-                    DropDownOption::new("pause_global", html! { translate.t("LABEL.METADATA_QUEUE_PAUSE_GLOBAL") }, false),
-                    DropDownOption::new("pause_type", html! { translate.t("LABEL.METADATA_QUEUE_PAUSE_TYPE") }, false),
-                    DropDownOption::new("pause_input", html! { translate.t("LABEL.METADATA_QUEUE_PAUSE_INPUT") }, false),
-                    DropDownOption::new("resume_global", html! { translate.t("LABEL.METADATA_QUEUE_RESUME_GLOBAL") }, false),
-                    DropDownOption::new("resume_type", html! { translate.t("LABEL.METADATA_QUEUE_RESUME_TYPE") }, false),
-                    DropDownOption::new("resume_input", html! { translate.t("LABEL.METADATA_QUEUE_RESUME_INPUT") }, false),
-                ])}
-                disabled_ids={Some(pause_disabled_ids)} on_select={on_bulk_pause.clone()} />
+                options={pause_options.clone()}
+                disabled_ids={Some(pause_disabled_ids.clone())} on_select={on_bulk_pause.clone()} />
         </>
     };
 
@@ -686,6 +714,12 @@ pub fn MetadataQueueView() -> Html {
                 </div>
                 <RegexSelectField label={Some(translate.t("LABEL.REGEXP"))} pattern={(*regex_pattern).clone()}
                     target={(*regex_target).clone()} targets={regex_targets} on_change={on_regex_change.clone()} />
+                if actions_visible(can_write) {
+                    <DropDownIconButton name="queue_pause_menu" icon="Pause"
+                        aria_label={Some(translate.t("LABEL.METADATA_QUEUE_PAUSE_MENU"))}
+                        options={pause_options.clone()}
+                        disabled_ids={Some(pause_disabled_ids.clone())} on_select={on_bulk_pause.clone()} />
+                }
             </div>
             if actions_visible(can_write) && selected_count > 0 {
                 <BulkActionBar
@@ -697,10 +731,20 @@ pub fn MetadataQueueView() -> Html {
                     { bulk_children.clone() }
                 </BulkActionBar>
             }
-            <PagedTable<MetadataQueueEntryDto> definition={definition} page={*page}
+            <PagedTable<MetadataQueueEntryDto> definition={definition} page={clamped_page(*page, response.page.total_pages)}
                 page_size={*page_size} total_items={response.page.total_items}
                 total_pages={response.page.total_pages} has_prev={response.page.has_prev} has_next={response.page.has_next}
                 on_page_change={on_page_change.clone()} on_page_size_change={on_page_size_change.clone()} />
         </div>
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn select_column_renders_its_header_cell() {
+        assert!(MetadataQueueColumn::Select.definition().content, "select column carries the page checkbox");
     }
 }

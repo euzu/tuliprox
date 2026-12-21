@@ -137,12 +137,15 @@ pub(super) struct InputWorker {
     // Stores the reason set so that tasks with new/different reasons are not wrongly skipped.
     pub(super) recently_completed_no_change: HashMap<TaskKey, (Instant, ResolveReasonSet)>,
     pub(super) resolve_enqueue_suppressions: Arc<DashMap<ScopedTaskKey, i64>>,
-    pub(super) enqueue_suppressions: Arc<DashMap<ScopedTaskKey, i64>>,
+    pub(super) enqueue_suppressions: Arc<DashMap<(ScopedTaskKey, RetryDomain), i64>>,
     pub(super) tmdb_source_markers: Arc<DashMap<ScopedTaskKey, u64>>,
     pub(super) dirty_retry_state_keys: HashSet<TaskKey>,
     pub(super) queue_pause: Arc<super::queue_view::QueuePauseState>,
     pub(super) queue_stats: Arc<super::queue_view::QueueStatsState>,
     pub(super) queue_changed: Arc<super::queue_view::QueueChangeSignal>,
+    /// Channel key parked aside while a paused head key goes back to the
+    /// channel end; the loop replays it before the next channel receive.
+    pub(super) overflow_key: Option<TaskKey>,
 }
 
 impl InputWorker {
@@ -181,6 +184,11 @@ impl InputWorker {
                 runtime_settings = self.runtime_settings();
                 last_runtime_settings_refresh_at = Instant::now();
             }
+            if next_task.is_none() {
+                if let Some(overflow_key) = self.overflow_key.take() {
+                    next_task = self.load_task_snapshot(overflow_key);
+                }
+            }
             let prefer_probe = consecutive_resolve_tasks >= runtime_settings.probe_fairness_resolve_burst;
             let task_data = if let Some(prefetched) = next_task.take() {
                 if prefer_probe && Self::retry_domain_for_task(&prefetched.1) == RetryDomain::Resolve {
@@ -206,6 +214,13 @@ impl InputWorker {
             let Some((current_key, current_task, current_generation)) = task_data else { break };
             if self.cancel_token.is_cancelled() {
                 break;
+            }
+            // Pause gate: a paused head goes back to the channel end so
+            // unpaused kinds keep running; a deleted entry never runs.
+            match self.wait_while_queue_paused(&current_key, current_generation, &current_task).await {
+                super::queue_view::QueuePauseGate::Run => {}
+                super::queue_view::QueuePauseGate::Defer | super::queue_view::QueuePauseGate::Gone => continue,
+                super::queue_view::QueuePauseGate::Cancelled => break,
             }
             if !self.metadata_retry_loaded {
                 self.ensure_metadata_retry_state_loaded(&input_name, bound_ctx.as_ref(), &runtime_settings).await;
@@ -408,9 +423,6 @@ impl InputWorker {
                     task_for_execution,
                     Self::retry_domain_for_task(&task_for_execution)
                 );
-                if !self.wait_while_queue_paused(&task_for_execution).await {
-                    break;
-                }
                 let task_result = {
                     let Some(_pause_guard) = self.wait_for_update_pause_window().await else {
                         break;
@@ -428,7 +440,7 @@ impl InputWorker {
 
                 match task_result {
                     Ok(task_outcome) => {
-                        self.queue_stats.record_processed(now_ts);
+                        self.queue_stats.record_processed();
                         if Self::is_vod_task_key(&current_key) {
                             processed_vod_count += 1;
                         } else if Self::is_series_task_key(&current_key) {
@@ -582,7 +594,7 @@ impl InputWorker {
                     }
                     Err(e) => {
                         if Self::is_permanent_not_found_error(e.message()) {
-                            self.queue_stats.record_failed(now_ts);
+                            self.queue_stats.record_failed();
                             debug!(
                                 "[Task] Task failed with permanent not-found for input {}: {} (error={})",
                                 input_name,
@@ -698,7 +710,7 @@ impl InputWorker {
                             let attempts = state_after_update.attempts;
 
                             if attempts >= max_attempts {
-                                self.queue_stats.record_failed(now_ts);
+                                self.queue_stats.record_failed();
                                 cycle_failed_tasks = cycle_failed_tasks.saturating_add(1);
                                 cycle_last_error = Some(sanitize_sensitive_info(e.message()).into_owned());
                                 self.scheduled_requeues.remove(&current_key);
@@ -996,7 +1008,7 @@ impl InputWorker {
         }
     }
 
-    fn release_db_handles(&mut self) {
+    pub(super) fn release_db_handles(&mut self) {
         if !self.db_handles.is_empty() {
             self.db_handles.clear();
         }

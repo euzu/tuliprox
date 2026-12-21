@@ -5,9 +5,8 @@
 //! worker to read it.
 
 use super::{
-    load_metadata_retry_states_from_disk, persist_metadata_retry_state_to_disk, spawn_blocking_limited, DbHandle,
-    MetadataUpdateManager, MetadataUpdateRuntimeSettings, RetryDomain, RetryState, ScopedTaskKey, TaskKey,
-    TaskRetryState, METADATA_RETRY_STATE_FILE,
+    persist_queue_ignores_to_disk, spawn_blocking_limited, DbHandle, MetadataUpdateManager,
+    MetadataUpdateRuntimeSettings, RetryDomain, ScopedTaskKey, TaskKey, TaskRetryState, METADATA_RETRY_STATE_FILE,
 };
 use dashmap::{mapref::entry::Entry, DashMap};
 use log::warn;
@@ -15,15 +14,16 @@ use parking_lot::Mutex as ParkingMutex;
 use regex::Regex;
 use shared::model::{PlaylistItemType, XtreamCluster, XtreamPlaylistItem};
 use std::{
-    collections::HashMap,
-    io,
-    path::{Path, PathBuf},
+    collections::{HashMap, HashSet},
+    path::PathBuf,
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
         Arc,
     },
     time::Duration,
 };
+#[cfg(test)]
+use std::{io, path::Path};
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 use tuliprox_core::model::{ProviderIdType, ResolveReasonSet, UpdateTask};
@@ -277,6 +277,24 @@ impl QueuePauseState {
             }
         }
     }
+
+    /// Waits for one resume signal or the bounded poll tick. Returns false
+    /// on cancel. Callers re-check their own pause condition after waking.
+    pub(super) async fn wait_for_resume_signal(&self, cancel_token: &CancellationToken) -> bool {
+        if cancel_token.is_cancelled() {
+            return false;
+        }
+        let notified = self.resume_notify.notified();
+        tokio::pin!(notified);
+        if notified.as_mut().enable() {
+            return true;
+        }
+        tokio::select! {
+            () = cancel_token.cancelled() => false,
+            () = notified => true,
+            () = tokio::time::sleep(Duration::from_millis(250)) => true,
+        }
+    }
 }
 
 const QUEUE_RING_BUCKETS: usize = 60;
@@ -316,14 +334,14 @@ impl Default for QueueStatsState {
 impl QueueStatsState {
     pub(super) fn new() -> Self { Self::default() }
 
-    pub(super) fn record_processed(&self, now_ts: i64) {
-        self.processed_total.fetch_add(1, Ordering::Relaxed);
-        self.record(now_ts, 1, 0);
-    }
+    pub(super) fn record_processed(&self) { self.record_at(chrono::Utc::now().timestamp(), 1, 0) }
 
-    pub(super) fn record_failed(&self, now_ts: i64) {
-        self.failed_total.fetch_add(1, Ordering::Relaxed);
-        self.record(now_ts, 0, 1);
+    pub(super) fn record_failed(&self) { self.record_at(chrono::Utc::now().timestamp(), 0, 1) }
+
+    pub(super) fn record_at(&self, now_ts: i64, processed: u64, failed: u64) {
+        self.processed_total.fetch_add(processed, Ordering::Relaxed);
+        self.failed_total.fetch_add(failed, Ordering::Relaxed);
+        self.record(now_ts, processed, failed);
     }
 
     fn record(&self, now_ts: i64, processed: u64, failed: u64) {
@@ -658,9 +676,10 @@ impl MetadataUpdateManager {
         candidate: &QueueCandidate,
         cache: &mut TitleQueryCache,
     ) -> Option<(String, String)> {
-        let worker_ref = self.workers.get(candidate.input_name.as_ref())?;
-        let entry = worker_ref.pending_tasks.get(&candidate.task_key)?;
+        // Copy the lookup target and drop both map guards before awaiting.
         let target = {
+            let worker_ref = self.workers.get(candidate.input_name.as_ref())?;
+            let entry = worker_ref.pending_tasks.get(&candidate.task_key)?;
             let task = entry.task.lock();
             lookup_target(&task)
         };
@@ -880,6 +899,18 @@ impl MetadataUpdateManager {
         None
     }
 
+    /// Candidate identities a filter action must skip: the excluded ids
+    /// resolved to concrete keys with their generations.
+    fn excluded_candidate_keys(&self, exclude_ids: &[QueueEntryId]) -> HashSet<(Arc<str>, TaskKey, u64)> {
+        let mut excluded = HashSet::new();
+        for id in exclude_ids {
+            if let Some(task_key) = self.resolve_entry_key(id) {
+                excluded.insert((Arc::clone(&id.input_name), task_key, id.generation));
+            }
+        }
+        excluded
+    }
+
     /// Concrete key of one entry id, or none when a stream digest matches
     /// no pending stream key of its input.
     fn resolve_entry_key(&self, id: &QueueEntryId) -> Option<TaskKey> {
@@ -912,11 +943,20 @@ impl MetadataUpdateManager {
 
     /// Deletes every entry matching the filter. Sampling rows are not
     /// deletable and never count as matched.
-    pub async fn delete_queue_by_filter(&self, filter: &QueueFilter) -> Result<QueueActionResult, QueueViewError> {
+    pub async fn delete_queue_by_filter(
+        &self,
+        filter: &QueueFilter,
+        exclude_ids: &[QueueEntryId],
+    ) -> Result<QueueActionResult, QueueViewError> {
         let regex = compile_queue_regex(filter)?;
         let candidates = self.collect_matching_candidates(filter, regex.as_ref()).await;
+        let excluded = self.excluded_candidate_keys(exclude_ids);
         let mut result = QueueActionResult::default();
         for candidate in &candidates {
+            if excluded.contains(&(Arc::clone(&candidate.input_name), candidate.task_key.clone(), candidate.generation))
+            {
+                continue;
+            }
             if self.remove_queue_entry(&candidate.input_name, &candidate.task_key, Some(candidate.generation)).is_some()
             {
                 result.matched += 1;
@@ -933,6 +973,19 @@ impl MetadataUpdateManager {
 
 fn domain_for_queue_task(task: &UpdateTask) -> RetryDomain { super::InputWorker::retry_domain_for_task(task) }
 
+/// Recorded ignores grouped per input for one batched disk write.
+type GroupedIgnores = Vec<(Arc<str>, Vec<(TaskKey, RetryDomain, i64)>)>;
+
+/// Appends one recorded ignore to its per-input group, keeping first-seen
+/// input order so the batch persist stays deterministic.
+fn push_grouped_ignore(grouped: &mut GroupedIgnores, input_name: Arc<str>, ignore: (TaskKey, RetryDomain, i64)) {
+    match grouped.iter_mut().find(|(input, _)| Arc::ptr_eq(input, &input_name) || input.as_ref() == input_name.as_ref())
+    {
+        Some((_, ignores)) => ignores.push(ignore),
+        None => grouped.push((input_name, vec![ignore])),
+    }
+}
+
 fn ignore_cooldown_secs(domain: RetryDomain, settings: &MetadataUpdateRuntimeSettings) -> i64 {
     match domain {
         RetryDomain::Probe => settings.probe_cooldown_secs,
@@ -940,44 +993,22 @@ fn ignore_cooldown_secs(domain: RetryDomain, settings: &MetadataUpdateRuntimeSet
     }
 }
 
-/// Writes one ignore cooldown into the per-input retry state file, keeping
-/// the other domains of the stored bundle. RAM bound: none; the bundle is
-/// loaded and rewritten per ignored entry.
+/// Writes one ignore cooldown into the per-input retry state file through
+/// the batched writer, keeping the other domains of the stored bundle.
+#[cfg(test)]
 pub(super) fn persist_queue_ignore_to_disk(
     path: &Path,
     task_key: &TaskKey,
     domain: RetryDomain,
     until_ts: i64,
 ) -> io::Result<()> {
-    let mut states = load_metadata_retry_states_from_disk(path).unwrap_or_default();
-    let now_ts = chrono::Utc::now().timestamp();
-    let bundle = states.entry(task_key.clone()).or_insert_with(|| TaskRetryState {
-        resolve: None,
-        probe: None,
-        tmdb: None,
-        updated_at_ts: now_ts.max(1),
-    });
-    let preserved_source = bundle.get(domain).and_then(|state| state.source_last_modified);
-    let state = RetryState {
-        attempts: 1,
-        next_allowed_at_ts: until_ts,
-        cooldown_until_ts: Some(until_ts),
-        last_error: Some("ignored from queue view".to_string()),
-        source_last_modified: preserved_source,
-    };
-    match domain {
-        RetryDomain::Resolve => bundle.resolve = Some(state),
-        RetryDomain::Probe => bundle.probe = Some(state),
-        RetryDomain::Tmdb => bundle.tmdb = Some(state),
-    }
-    bundle.touch(now_ts);
-    persist_metadata_retry_state_to_disk(path, task_key, Some(bundle))
+    persist_queue_ignores_to_disk(path, &[(task_key.clone(), domain, until_ts)])
 }
 
 impl MetadataUpdateManager {
     /// Rebuilds the producer-side enqueue suppressions from loaded retry
-    /// states. Resolve cooldowns land in the resolve map; probe cooldowns
-    /// land in the generalized map the ignore action writes.
+    /// states. Resolve cooldowns land in the resolve map; probe and TMDB
+    /// cooldowns land in the generalized map under their own domain key.
     pub(super) fn rebuild_queue_suppressions_for_input(
         &self,
         input_name: &Arc<str>,
@@ -992,10 +1023,12 @@ impl MetadataUpdateManager {
                     self.resolve_enqueue_suppressions.insert(scoped_key.clone(), suppressed_until_ts);
                 }
             }
-            if let Some(probe_state) = state.probe.as_ref() {
-                let suppressed_until_ts = probe_state.cooldown_until_ts.unwrap_or(probe_state.next_allowed_at_ts);
-                if suppressed_until_ts > now_ts {
-                    self.enqueue_suppressions.insert(scoped_key.clone(), suppressed_until_ts);
+            for domain in [RetryDomain::Probe, RetryDomain::Tmdb] {
+                if let Some(domain_state) = state.get(domain) {
+                    let suppressed_until_ts = domain_state.cooldown_until_ts.unwrap_or(domain_state.next_allowed_at_ts);
+                    if suppressed_until_ts > now_ts {
+                        self.enqueue_suppressions.insert((scoped_key.clone(), domain), suppressed_until_ts);
+                    }
                 }
             }
             if let Some(source_last_modified) =
@@ -1006,26 +1039,25 @@ impl MetadataUpdateManager {
         }
     }
 
-    async fn apply_queue_ignore(
+    /// Records one ignore in the runtime suppression map and returns the
+    /// tuple the per-input batch persist writes to disk.
+    fn record_queue_ignore(
         &self,
         input_name: &Arc<str>,
         task_key: TaskKey,
         domain: RetryDomain,
         settings: &MetadataUpdateRuntimeSettings,
-    ) {
+    ) -> (TaskKey, RetryDomain, i64) {
         let until_ts = chrono::Utc::now().timestamp().saturating_add(ignore_cooldown_secs(domain, settings));
         let scoped_key = ScopedTaskKey::new(Arc::clone(input_name), task_key.clone());
-        self.enqueue_suppressions.insert(scoped_key, until_ts);
-        self.persist_queue_ignore(input_name, &task_key, domain, until_ts).await;
+        self.enqueue_suppressions.insert((scoped_key, domain), until_ts);
+        (task_key, domain, until_ts)
     }
 
-    async fn persist_queue_ignore(
-        &self,
-        input_name: &Arc<str>,
-        task_key: &TaskKey,
-        domain: RetryDomain,
-        until_ts: i64,
-    ) {
+    async fn persist_queue_ignores(&self, input_name: &Arc<str>, ignores: Vec<(TaskKey, RetryDomain, i64)>) {
+        if ignores.is_empty() {
+            return;
+        }
         let bound_ctx = {
             let guard = self.ctx.lock().await;
             guard.clone()
@@ -1038,14 +1070,18 @@ impl MetadataUpdateManager {
             return;
         };
         let retry_path: PathBuf = storage_path.join(METADATA_RETRY_STATE_FILE);
-        let task_key = task_key.clone();
-        let result =
-            spawn_blocking_limited(move || persist_queue_ignore_to_disk(&retry_path, &task_key, domain, until_ts))
-                .await;
+        // A failed write keeps the runtime suppression; the log names the input.
+        let result = spawn_blocking_limited(move || persist_queue_ignores_to_disk(&retry_path, &ignores)).await;
         match result {
             Ok(Ok(())) => {}
-            Ok(Err(err)) => warn!("Failed to persist queue ignore for input {input_name}: {err}"),
-            Err(err) => warn!("Failed to persist queue ignore for input {input_name}: {err}"),
+            Ok(Err(err)) => warn!("Failed to persist queue ignores for input {input_name}: {err}"),
+            Err(err) => warn!("Failed to persist queue ignores for input {input_name}: {err}"),
+        }
+    }
+
+    async fn persist_recorded_ignores(&self, grouped: GroupedIgnores) {
+        for (input_name, ignores) in grouped {
+            self.persist_queue_ignores(&input_name, ignores).await;
         }
     }
 
@@ -1063,6 +1099,7 @@ impl MetadataUpdateManager {
     pub async fn ignore_queue_entries(&self, ids: &[QueueEntryId]) -> QueueActionResult {
         let settings = self.queue_ignore_settings().await;
         let mut result = QueueActionResult::default();
+        let mut grouped: GroupedIgnores = Vec::new();
         for id in ids {
             let Some(task_key) = self.resolve_entry_key(id) else {
                 result.skipped += 1;
@@ -1070,34 +1107,49 @@ impl MetadataUpdateManager {
             };
             match self.remove_queue_entry(&id.input_name, &task_key, Some(id.generation)) {
                 Some(domain) => {
-                    self.apply_queue_ignore(&id.input_name, task_key, domain, &settings).await;
+                    let ignore = self.record_queue_ignore(&id.input_name, task_key, domain, &settings);
+                    push_grouped_ignore(&mut grouped, Arc::clone(&id.input_name), ignore);
                     result.matched += 1;
                 }
                 None => result.skipped += 1,
             }
         }
+        self.persist_recorded_ignores(grouped).await;
         if result.matched > 0 {
             self.queue_changed.bump();
         }
         result
     }
 
-    /// Ignores every entry matching the filter. Sampling rows are not
-    /// ignorable and never count as matched.
-    pub async fn ignore_queue_by_filter(&self, filter: &QueueFilter) -> Result<QueueActionResult, QueueViewError> {
+    /// Ignores every entry matching the filter except the excluded ids.
+    /// Sampling rows are not ignorable and never count as matched.
+    pub async fn ignore_queue_by_filter(
+        &self,
+        filter: &QueueFilter,
+        exclude_ids: &[QueueEntryId],
+    ) -> Result<QueueActionResult, QueueViewError> {
         let regex = compile_queue_regex(filter)?;
         let candidates = self.collect_matching_candidates(filter, regex.as_ref()).await;
+        let excluded = self.excluded_candidate_keys(exclude_ids);
         let settings = self.queue_ignore_settings().await;
         let mut result = QueueActionResult::default();
+        let mut grouped: GroupedIgnores = Vec::new();
         for candidate in &candidates {
+            if excluded.contains(&(Arc::clone(&candidate.input_name), candidate.task_key.clone(), candidate.generation))
+            {
+                continue;
+            }
             match self.remove_queue_entry(&candidate.input_name, &candidate.task_key, Some(candidate.generation)) {
                 Some(domain) => {
-                    self.apply_queue_ignore(&candidate.input_name, candidate.task_key.clone(), domain, &settings).await;
+                    let ignore =
+                        self.record_queue_ignore(&candidate.input_name, candidate.task_key.clone(), domain, &settings);
+                    push_grouped_ignore(&mut grouped, Arc::clone(&candidate.input_name), ignore);
                     result.matched += 1;
                 }
                 None => result.skipped += 1,
             }
         }
+        self.persist_recorded_ignores(grouped).await;
         if result.matched > 0 {
             self.queue_changed.bump();
         }
@@ -1114,15 +1166,88 @@ impl MetadataUpdateManager {
     }
 }
 
+/// Outcome of the worker pause gate for one picked task.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum QueuePauseGate {
+    /// The task may run now.
+    Run,
+    /// The task stays queued; its key went back to the channel end.
+    Defer,
+    /// The picked entry no longer exists under its generation.
+    Gone,
+    /// The worker was cancelled while waiting.
+    Cancelled,
+}
+
 impl super::InputWorker {
-    /// Waits while this task is paused. A running entry is never interrupted;
-    /// the wait sits before processing starts. Returns false on cancel.
-    pub(super) async fn wait_while_queue_paused(&self, task: &UpdateTask) -> bool {
+    /// Gates one picked task on the runtime pauses. A paused head task
+    /// releases the cached db handles, goes back to the channel end and
+    /// lets unpaused work run; the gate waits on the resume signal only
+    /// when every pending task is paused. The pending entry is re-checked
+    /// by key and generation after every wait, so a task deleted or
+    /// ignored while parked never runs.
+    pub(super) async fn wait_while_queue_paused(
+        &mut self,
+        key: &TaskKey,
+        generation: u64,
+        task: &UpdateTask,
+    ) -> QueuePauseGate {
         let kind = QueueTaskKind::for_task(task);
-        let pause = Arc::clone(&self.queue_pause);
-        let input_name = self.input_name.clone();
-        self.queue_pause
-            .wait_until_unpaused(&move || pause.is_paused_for(input_name.as_ref(), kind), &self.cancel_token)
-            .await
+        loop {
+            if self.cancel_token.is_cancelled() {
+                return QueuePauseGate::Cancelled;
+            }
+            let generation_mismatch = match self.pending_tasks.get(key) {
+                None => return QueuePauseGate::Gone,
+                Some(entry) if entry.generation.load(Ordering::Relaxed) != generation => true,
+                Some(_) => {
+                    if !self.queue_pause.is_paused_for(self.input_name.as_ref(), kind) {
+                        return QueuePauseGate::Run;
+                    }
+                    false
+                }
+            };
+            // Release cached read handles before any wait, so a parked
+            // worker never holds a file read lock.
+            self.release_db_handles();
+            if (generation_mismatch || self.has_unpaused_pending_task(key, kind)) && self.park_key_at_channel_end(key) {
+                return QueuePauseGate::Defer;
+            }
+            if !self.queue_pause.wait_for_resume_signal(&self.cancel_token).await {
+                return QueuePauseGate::Cancelled;
+            }
+        }
+    }
+
+    /// True when a pending task other than `head_key` is paused by neither
+    /// its kind nor this input.
+    fn has_unpaused_pending_task(&self, head_key: &TaskKey, _head_kind: QueueTaskKind) -> bool {
+        for entry in self.pending_tasks.iter() {
+            if entry.key() == head_key {
+                continue;
+            }
+            let task = entry.task.lock();
+            if !self.queue_pause.is_paused_for(self.input_name.as_ref(), QueueTaskKind::for_task(&task)) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Sends the head key back to the channel end. On a full channel one
+    /// key moves to the overflow slot the loop replays first.
+    fn park_key_at_channel_end(&mut self, key: &TaskKey) -> bool {
+        use tokio::sync::mpsc::error::TrySendError;
+        match self.sender.try_send(key.clone()) {
+            Ok(()) => true,
+            Err(TrySendError::Full(_)) => match self.receiver.try_recv() {
+                Ok(other) => {
+                    self.overflow_key = Some(other);
+                    self.sender.try_send(key.clone()).is_ok()
+                }
+                Err(_) => false,
+            },
+            Err(TrySendError::Closed(_)) => false,
+        }
     }
 }

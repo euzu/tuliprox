@@ -21,7 +21,7 @@ use axum::{
 use serde::Serialize;
 use shared::model::{
     EventMessage, MetadataQueueActionResultDto, MetadataQueueCountsDto, MetadataQueueEntryDto, MetadataQueueFilterDto,
-    MetadataQueueKindCountDto, MetadataQueueKindDto, MetadataQueueListQueryDto, MetadataQueueListResponseDto,
+    MetadataQueueKindCountDto, MetadataQueueKindDto, MetadataQueueListQueryParamsDto, MetadataQueueListResponseDto,
     MetadataQueuePauseDto, MetadataQueuePauseRequestDto, MetadataQueuePauseScopeDto, MetadataQueueRegexTargetDto,
     MetadataQueueSelectorDto, MetadataQueueStatsDto, PageRequestDto, PagedResponseDto, Permission,
 };
@@ -69,10 +69,10 @@ fn target_from_dto(target: MetadataQueueRegexTargetDto) -> QueueRegexTarget {
 
 fn filter_from_dto(filter: &MetadataQueueFilterDto) -> QueueFilter {
     QueueFilter {
-        input_name: filter.input.clone(),
+        input_name: filter.input.clone().filter(|input| !input.is_empty()),
         kind: filter.entry_type.map(kind_from_dto),
         tmdb_only: filter.tmdb,
-        regex_pattern: filter.regex.clone(),
+        regex_pattern: filter.regex.clone().filter(|pattern| !pattern.is_empty()),
         regex_target: target_from_dto(filter.regex_target),
     }
 }
@@ -249,10 +249,10 @@ fn action_result_dto(matched: usize, skipped: usize) -> MetadataQueueActionResul
 
 async fn list_metadata_queue(
     State(app_state): State<Arc<AppState>>,
-    Query(query): Query<MetadataQueueListQueryDto>,
+    Query(query): Query<MetadataQueueListQueryParamsDto>,
 ) -> Response {
     let manager = &app_state.metadata_manager;
-    let filter = filter_from_dto(&query.filter);
+    let filter = filter_from_dto(&MetadataQueueFilterDto::from(&query));
     let mut page_request = PageRequestDto { page: query.page, page_size: query.page_size };
     page_request.normalize_page();
     page_request.normalize_page_size();
@@ -293,9 +293,12 @@ async fn delete_metadata_queue(
             let result = manager.delete_queue_entries(&decoded);
             json_response(StatusCode::OK, &action_result_dto(result.matched, result.skipped + skipped))
         }
-        MetadataQueueSelectorDto::Filter { filter } => {
-            match manager.delete_queue_by_filter(&filter_from_dto(filter)).await {
-                Ok(result) => json_response(StatusCode::OK, &action_result_dto(result.matched, result.skipped)),
+        MetadataQueueSelectorDto::Filter { filter, exclude } => {
+            let (excluded, decode_skipped) = decode_selector_ids(exclude);
+            match manager.delete_queue_by_filter(&filter_from_dto(filter), &excluded).await {
+                Ok(result) => {
+                    json_response(StatusCode::OK, &action_result_dto(result.matched, result.skipped + decode_skipped))
+                }
                 Err(error) => queue_error_response(&error),
             }
         }
@@ -313,9 +316,12 @@ async fn ignore_metadata_queue(
             let result = manager.ignore_queue_entries(&decoded).await;
             json_response(StatusCode::OK, &action_result_dto(result.matched, result.skipped + skipped))
         }
-        MetadataQueueSelectorDto::Filter { filter } => {
-            match manager.ignore_queue_by_filter(&filter_from_dto(filter)).await {
-                Ok(result) => json_response(StatusCode::OK, &action_result_dto(result.matched, result.skipped)),
+        MetadataQueueSelectorDto::Filter { filter, exclude } => {
+            let (excluded, decode_skipped) = decode_selector_ids(exclude);
+            match manager.ignore_queue_by_filter(&filter_from_dto(filter), &excluded).await {
+                Ok(result) => {
+                    json_response(StatusCode::OK, &action_result_dto(result.matched, result.skipped + decode_skipped))
+                }
                 Err(error) => queue_error_response(&error),
             }
         }
@@ -983,5 +989,68 @@ mod tests {
         tokio::time::advance(Duration::from_secs(2)).await;
         tokio::task::yield_now().await;
         assert!(receiver.try_recv().is_err(), "no events after shutdown");
+    }
+
+    #[tokio::test]
+    async fn metadata_queue_flat_query_with_tmdb_bool_lists() {
+        let state = create_test_app_state(Config::default());
+        let router = metadata_queue_api_register_unprotected().with_state(Arc::clone(&state));
+        state.metadata_manager.pause_queue_global();
+        queue_vod(&state, 42, true).await;
+        queue_vod(&state, 43, false).await;
+
+        let (status, _, bytes) = call(
+            &router,
+            "GET",
+            "/metadata-queue?page=1&pageSize=25&tmdb=true&type=resolve_vod&regexTarget=group",
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let listed = list_of(&bytes);
+        assert_eq!(listed.page.total_items, 1);
+        assert_eq!(listed.page.items.len(), 1);
+        assert!(listed.page.items[0].tmdb);
+    }
+
+    #[tokio::test]
+    async fn metadata_queue_empty_filter_strings_are_ignored() {
+        let state = create_test_app_state(Config::default());
+        let router = metadata_queue_api_register_unprotected().with_state(Arc::clone(&state));
+        state.metadata_manager.pause_queue_global();
+        queue_vod(&state, 42, true).await;
+        queue_vod(&state, 43, false).await;
+
+        let (status, _, bytes) = call(&router, "GET", "/metadata-queue?input=&regex=", None, None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(list_of(&bytes).page.total_items, 2);
+    }
+
+    #[tokio::test]
+    async fn metadata_queue_filter_selector_skips_excluded_ids() {
+        let state = create_test_app_state(Config::default());
+        let router = metadata_queue_api_register_unprotected().with_state(Arc::clone(&state));
+        state.metadata_manager.pause_queue_global();
+        queue_vod(&state, 42, true).await;
+        queue_vod(&state, 43, false).await;
+
+        let (status, _, bytes) = call(&router, "GET", "/metadata-queue?input=input_a", None, None).await;
+        assert_eq!(status, StatusCode::OK);
+        let listed = list_of(&bytes);
+        assert_eq!(listed.page.total_items, 2);
+        let excluded_id = listed.page.items[0].id.clone();
+
+        let body = format!(r#"{{"filter":{{"input":"input_a"}},"exclude":["{excluded_id}"]}}"#);
+        let (status, _, bytes) = call(&router, "POST", "/metadata-queue/delete", None, Some(&body)).await;
+        assert_eq!(status, StatusCode::OK);
+        let result: MetadataQueueActionResultDto = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(result.matched, 1);
+
+        let (status, _, bytes) = call(&router, "GET", "/metadata-queue?input=input_a", None, None).await;
+        assert_eq!(status, StatusCode::OK);
+        let remaining = list_of(&bytes);
+        assert_eq!(remaining.page.total_items, 1);
+        assert_eq!(remaining.page.items[0].id, excluded_id, "the excluded row stays queued");
     }
 }

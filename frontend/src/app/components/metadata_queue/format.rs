@@ -33,7 +33,32 @@ pub fn format_age_secs(secs: i64) -> String {
 }
 
 /// The age of an entry enqueued at `enqueued_at` (Unix seconds) at `now`.
-pub fn format_enqueued_age(enqueued_at: i64, now: i64) -> String { format_age_secs(now.saturating_sub(enqueued_at)) }
+/// Sampling rows carry no enqueue time and read as `-`.
+pub fn format_enqueued_age(enqueued_at: i64, now: i64) -> String {
+    if enqueued_at <= 0 {
+        "-".to_string()
+    } else {
+        format_age_secs(now.saturating_sub(enqueued_at))
+    }
+}
+
+/// Advances a reload counter and returns the new tick. The counter lives
+/// in a mutable ref, so every signal increments from the latest value
+/// instead of a value captured when the handler was created.
+pub fn bump_reload_tick(counter: &mut u32) -> u32 {
+    *counter = counter.wrapping_add(1);
+    *counter
+}
+
+/// The page to show for a list whose page count may have shrunk below the
+/// requested page. An empty list stays on page 1.
+pub fn clamped_page(page: u32, total_pages: u32) -> u32 {
+    if total_pages == 0 {
+        1
+    } else {
+        page.clamp(1, total_pages)
+    }
+}
 
 /// One action the row menu of an entry offers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -94,7 +119,10 @@ pub fn selector_dto(
             ids.sort();
             MetadataQueueSelectorDto::Ids { ids }
         }
-        SelectionTarget::Filter(filter) => MetadataQueueSelectorDto::Filter { filter },
+        SelectionTarget::Filter(filter, mut exclude) => {
+            exclude.sort();
+            MetadataQueueSelectorDto::Filter { filter, exclude }
+        }
     }
 }
 
@@ -123,6 +151,24 @@ mod tests {
         assert_eq!(format_age_secs(183_600), "2d 3h");
         assert_eq!(format_enqueued_age(1_700_000_100, 1_700_000_000), "0s");
         assert_eq!(format_enqueued_age(1_700_000_000, 1_700_000_180), "3m");
+        assert_eq!(format_enqueued_age(0, 1_700_000_000), "-");
+        assert_eq!(format_enqueued_age(-5, 1_700_000_000), "-");
+    }
+
+    #[test]
+    fn reload_tick_increments_on_every_signal() {
+        let mut counter = 0u32;
+        assert_eq!(bump_reload_tick(&mut counter), 1);
+        assert_eq!(bump_reload_tick(&mut counter), 2);
+        assert_eq!(bump_reload_tick(&mut counter), 3);
+    }
+
+    #[test]
+    fn page_clamps_to_the_last_available_page() {
+        assert_eq!(clamped_page(9, 3), 3);
+        assert_eq!(clamped_page(2, 3), 2);
+        assert_eq!(clamped_page(1, 0), 1);
+        assert_eq!(clamped_page(5, 0), 1);
     }
 
     #[test]
@@ -154,6 +200,15 @@ mod tests {
             MetadataQueueSelectorDto::Ids { ids: vec!["a".to_string(), "b".to_string()] }
         );
         selection.select_all_matches(filter.clone());
-        assert_eq!(selector_dto(&selection, &filter), MetadataQueueSelectorDto::Filter { filter });
+        assert_eq!(
+            selector_dto(&selection, &filter),
+            MetadataQueueSelectorDto::Filter { filter: filter.clone(), exclude: Vec::new() }
+        );
+        selection.toggle("b".to_string());
+        selection.toggle("a".to_string());
+        assert_eq!(
+            selector_dto(&selection, &filter),
+            MetadataQueueSelectorDto::Filter { filter, exclude: vec!["a".to_string(), "b".to_string()] }
+        );
     }
 }

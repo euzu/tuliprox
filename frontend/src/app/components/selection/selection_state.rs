@@ -4,11 +4,12 @@
 
 use std::collections::HashSet;
 
-/// What a bulk action acts on: the selected ids, or every filter match.
+/// What a bulk action acts on: the selected ids, or every filter match
+/// except the excluded ids the user unchecked.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SelectionTarget<I, F> {
     Ids(Vec<I>),
-    Filter(F),
+    Filter(F, Vec<I>),
 }
 
 #[derive(Debug, Clone)]
@@ -113,8 +114,8 @@ where
     pub fn target(&self, current_filter: &F) -> SelectionTarget<I, F> {
         match &self.mode {
             SelectionMode::Ids(ids) => SelectionTarget::Ids(ids.iter().cloned().collect()),
-            SelectionMode::AllMatches { filter, .. } if filter == current_filter => {
-                SelectionTarget::Filter(filter.clone())
+            SelectionMode::AllMatches { filter, excluded } if filter == current_filter => {
+                SelectionTarget::Filter(filter.clone(), excluded.iter().cloned().collect())
             }
             SelectionMode::AllMatches { .. } => SelectionTarget::Ids(Vec::new()),
         }
@@ -172,7 +173,7 @@ mod tests {
         assert_eq!(selection.selected_count(42), 42);
         assert_eq!(
             selection.target(&"input:input_a".to_string()),
-            SelectionTarget::Filter("input:input_a".to_string())
+            SelectionTarget::Filter("input:input_a".to_string(), Vec::new())
         );
         assert_eq!(selection.selected_ids(), Vec::<String>::new());
     }
@@ -188,6 +189,20 @@ mod tests {
         selection.toggle("b".to_string());
         assert!(selection.is_selected(&"b".to_string()));
         assert_eq!(selection.selected_count(42), 42);
+    }
+
+    #[test]
+    fn selection_all_matches_target_carries_excluded_ids() {
+        let mut selection = text_selection();
+        selection.select_all_matches("input:input_a".to_string());
+        selection.toggle("b".to_string());
+        selection.toggle("c".to_string());
+        let mut excluded = match selection.target(&"input:input_a".to_string()) {
+            SelectionTarget::Filter(_, excluded) => excluded,
+            SelectionTarget::Ids(_) => panic!("filter mode yields a filter target"),
+        };
+        excluded.sort();
+        assert_eq!(excluded, vec!["b".to_string(), "c".to_string()]);
     }
 
     #[test]

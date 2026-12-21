@@ -43,5 +43,6 @@ pub(in crate::manager::tests) fn create_test_worker(
         queue_pause: Arc::new(super::super::queue_view::QueuePauseState::new()),
         queue_stats: Arc::new(super::super::queue_view::QueueStatsState::new()),
         queue_changed: Arc::new(super::super::queue_view::QueueChangeSignal::new()),
+        overflow_key: None,
     }
 }

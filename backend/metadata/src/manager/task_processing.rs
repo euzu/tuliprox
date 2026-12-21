@@ -49,7 +49,11 @@ impl InputWorker {
 
             let generation = entry.generation.load(Ordering::Relaxed);
             let task = entry.task.lock().clone();
-            if Self::retry_domain_for_task(&task) == RetryDomain::Probe {
+            if Self::retry_domain_for_task(&task) == RetryDomain::Probe
+                && !self
+                    .queue_pause
+                    .is_paused_for(self.input_name.as_ref(), super::queue_view::QueueTaskKind::for_task(&task))
+            {
                 return Some((entry.key().clone(), task, generation));
             }
         }

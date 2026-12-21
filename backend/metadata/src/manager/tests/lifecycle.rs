@@ -23,7 +23,7 @@ async fn recent_no_change_skip_ttl_expiry_allows_requeue() {
         source_last_modified: None,
     };
 
-    pending_tasks.insert(key.clone(), PendingTask::new(task.clone()));
+    pending_tasks.insert(key.clone(), PendingTask::new(task.clone(), 0));
     if let Some(entry) = pending_tasks.get(&key) {
         entry.generation.store(1, Ordering::Relaxed);
     }

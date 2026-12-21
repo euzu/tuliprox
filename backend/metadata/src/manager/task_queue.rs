@@ -70,10 +70,10 @@ pub(super) struct PendingTask {
 }
 
 impl PendingTask {
-    pub(super) fn new(task: UpdateTask) -> Self {
+    pub(super) fn new(task: UpdateTask, generation: u64) -> Self {
         Self {
             task: ParkingMutex::new(task),
-            generation: AtomicU64::new(0),
+            generation: AtomicU64::new(generation),
             enqueued_at: AtomicI64::new(chrono::Utc::now().timestamp()),
         }
     }
@@ -104,6 +104,7 @@ impl MetadataUpdateManager {
             last_resolve_enqueue_suppression_prune_at_ts: AtomicI64::new(0),
             sampling_inputs: Arc::new(DashMap::new()),
             enqueue_suppressions: Arc::new(DashMap::new()),
+            next_pending_generation: AtomicU64::new(1),
             queue_pause: Arc::new(super::queue_view::QueuePauseState::new()),
             queue_stats: Arc::new(super::queue_view::QueueStatsState::new()),
             queue_changed: Arc::new(super::queue_view::QueueChangeSignal::new()),
@@ -136,7 +137,9 @@ impl MetadataUpdateManager {
         }
 
         let scoped_key = Self::scoped_task_key(input_name, task);
-        if let Some(entry) = self.enqueue_suppressions.get(&scoped_key) {
+        let domain = InputWorker::retry_domain_for_task(task);
+        let suppression_key = (scoped_key.clone(), domain);
+        if let Some(entry) = self.enqueue_suppressions.get(&suppression_key) {
             let suppressed_until_ts = *entry;
             drop(entry);
             if now_ts < suppressed_until_ts {
@@ -149,10 +152,10 @@ impl MetadataUpdateManager {
                 );
                 return true;
             }
-            self.enqueue_suppressions.remove(&scoped_key);
+            self.enqueue_suppressions.remove(&suppression_key);
         }
 
-        if InputWorker::retry_domain_for_task(task) != RetryDomain::Resolve {
+        if domain != RetryDomain::Resolve {
             return false;
         }
         if let Some(entry) = self.resolve_enqueue_suppressions.get(&scoped_key) {
@@ -334,6 +337,7 @@ impl MetadataUpdateManager {
                                 queue_pause: Arc::clone(&self.queue_pause),
                                 queue_stats: Arc::clone(&self.queue_stats),
                                 queue_changed: Arc::clone(&self.queue_changed),
+                                overflow_key: None,
                             },
                         ));
 
@@ -376,6 +380,7 @@ impl MetadataUpdateManager {
                 ctx.pending_task_count.clone(),
                 &input_name,
                 max_queue_size,
+                &self.next_pending_generation,
                 task_to_queue.clone(),
             )
             .await
@@ -429,6 +434,7 @@ impl MetadataUpdateManager {
         pending_task_count: Arc<AtomicUsize>,
         input_name: &str,
         max_queue_size: usize,
+        generation_counter: &AtomicU64,
         task: UpdateTask,
     ) -> SubmitTaskResult {
         let key = TaskKey::from_task(&task);
@@ -444,7 +450,7 @@ impl MetadataUpdateManager {
                 let mut existing = entry.task.lock();
                 let before = format!("{existing}");
                 if Self::merge_task_payload(&mut existing, task_to_submit) {
-                    entry.generation.fetch_add(1, Ordering::Relaxed);
+                    entry.generation.store(generation_counter.fetch_add(1, Ordering::Relaxed), Ordering::Relaxed);
                     debug!("[Task] Merged task for input {input_name}: before={before}, after={existing}");
                 } else {
                     debug!("[Task] Task already pending for input {input_name} (no merge needed): {existing}");
@@ -481,12 +487,15 @@ impl MetadataUpdateManager {
                     Self::decrement_pending_task_count(&pending_task_count);
                     let mut existing = entry.get().task.lock();
                     if Self::merge_task_payload(&mut existing, task_to_submit) {
-                        entry.get().generation.fetch_add(1, Ordering::Relaxed);
+                        entry
+                            .get()
+                            .generation
+                            .store(generation_counter.fetch_add(1, Ordering::Relaxed), Ordering::Relaxed);
                     }
                     return SubmitTaskResult::QueuedOrMerged;
                 }
                 Entry::Vacant(entry) => {
-                    entry.insert(PendingTask::new(task_to_submit));
+                    entry.insert(PendingTask::new(task_to_submit, generation_counter.fetch_add(1, Ordering::Relaxed)));
                     break;
                 }
             }

@@ -112,6 +112,40 @@ pub struct MetadataQueueListQueryDto {
     pub filter: MetadataQueueFilterDto,
 }
 
+/// Flat query parameters of the paged queue listing, for urlencoded
+/// deserialization. The flattened DTO above rejects a bool filter field
+/// under `serde_urlencoded`, so the GET handler reads this shape instead.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MetadataQueueListQueryParamsDto {
+    #[serde(default = "default_page")]
+    pub page: u32,
+    #[serde(default = "default_page_size")]
+    pub page_size: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input: Option<String>,
+    #[serde(rename = "type", default, skip_serializing_if = "Option::is_none")]
+    pub entry_type: Option<MetadataQueueKindDto>,
+    #[serde(default)]
+    pub tmdb: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub regex: Option<String>,
+    #[serde(default)]
+    pub regex_target: MetadataQueueRegexTargetDto,
+}
+
+impl From<&MetadataQueueListQueryParamsDto> for MetadataQueueFilterDto {
+    fn from(params: &MetadataQueueListQueryParamsDto) -> Self {
+        Self {
+            input: params.input.clone(),
+            entry_type: params.entry_type,
+            tmdb: params.tmdb,
+            regex: params.regex.clone(),
+            regex_target: params.regex_target,
+        }
+    }
+}
+
 /// One page of queue entries plus the queue statistics.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MetadataQueueListResponseDto {
@@ -121,11 +155,19 @@ pub struct MetadataQueueListResponseDto {
 }
 
 /// Bulk action target: explicit ids or every entry matching a filter.
+/// A filter target may carry entry ids the server skips, for rows the
+/// user unchecked in select-all mode.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum MetadataQueueSelectorDto {
-    Ids { ids: Vec<String> },
-    Filter { filter: MetadataQueueFilterDto },
+    Ids {
+        ids: Vec<String>,
+    },
+    Filter {
+        filter: MetadataQueueFilterDto,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        exclude: Vec<String>,
+    },
 }
 
 /// Outcome of a delete or ignore action.
@@ -274,12 +316,25 @@ mod tests {
                     tmdb: true,
                     regex: Some("^Sport".to_string()),
                     regex_target: MetadataQueueRegexTargetDto::Title,
-                }
+                },
+                exclude: Vec::new()
+            }
+        );
+
+        let with_exclude: MetadataQueueSelectorDto = serde_json::from_str(r#"{"filter":{},"exclude":["x"]}"#).unwrap();
+        assert_eq!(
+            with_exclude,
+            MetadataQueueSelectorDto::Filter {
+                filter: MetadataQueueFilterDto::default(),
+                exclude: vec!["x".to_string()]
             }
         );
 
         let empty_filter: MetadataQueueSelectorDto = serde_json::from_str(r#"{"filter":{}}"#).unwrap();
-        assert_eq!(empty_filter, MetadataQueueSelectorDto::Filter { filter: MetadataQueueFilterDto::default() });
+        assert_eq!(
+            empty_filter,
+            MetadataQueueSelectorDto::Filter { filter: MetadataQueueFilterDto::default(), exclude: Vec::new() }
+        );
     }
 
     #[test]

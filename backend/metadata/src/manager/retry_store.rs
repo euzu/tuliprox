@@ -1,4 +1,4 @@
-use super::{RetryState, TaskKey, TaskRetryState};
+use super::{RetryDomain, RetryState, TaskKey, TaskRetryState};
 use std::{collections::HashMap, io, path::Path, sync::Arc};
 use tuliprox_repository::{
     BPlusTree, BPlusTreeQuery, BPlusTreeUpdate, MetadataRetryDbKey, MetadataRetryDbValue, RetryStateDbValue,
@@ -136,5 +136,62 @@ pub(super) fn persist_metadata_retry_state_to_disk(
     } else {
         update.delete(&db_key).map_err(|e| io::Error::other(format!("delete metadata retry state failed: {e}")))?;
     }
+    Ok(())
+}
+
+/// Persists a batch of queue ignores for one input. Point reads load only
+/// the touched keys; one update handle writes them all. A read error aborts
+/// the batch before any write, so sibling domains keep their stored state.
+pub(super) fn persist_queue_ignores_to_disk(path: &Path, ignores: &[(TaskKey, RetryDomain, i64)]) -> io::Result<()> {
+    ensure_metadata_retry_db(path)?;
+
+    let mut bundles: HashMap<TaskKey, TaskRetryState> = HashMap::new();
+    {
+        let mut query = BPlusTreeQuery::<MetadataRetryDbKey, MetadataRetryDbValue>::try_new(path)?;
+        for (task_key, _, _) in ignores {
+            if bundles.contains_key(task_key) {
+                continue;
+            }
+            let db_key = metadata_retry_key_from_task_key(task_key);
+            let existing = query
+                .query_zero_copy(&db_key)
+                .map_err(|e| io::Error::other(format!("read queue ignore state failed: {e}")))?;
+            bundles.insert(
+                task_key.clone(),
+                existing.and_then(metadata_retry_value_into_task_retry_state).unwrap_or_default(),
+            );
+        }
+    }
+
+    let now_ts = chrono::Utc::now().timestamp();
+    for (task_key, domain, until_ts) in ignores {
+        let bundle = bundles.entry(task_key.clone()).or_default();
+        let preserved_source = bundle.get(*domain).and_then(|state| state.source_last_modified);
+        let state = RetryState {
+            attempts: 1,
+            next_allowed_at_ts: *until_ts,
+            cooldown_until_ts: Some(*until_ts),
+            last_error: Some("ignored from queue view".to_string()),
+            source_last_modified: preserved_source,
+        };
+        match domain {
+            RetryDomain::Resolve => bundle.resolve = Some(state),
+            RetryDomain::Probe => bundle.probe = Some(state),
+            RetryDomain::Tmdb => bundle.tmdb = Some(state),
+        }
+        bundle.touch(now_ts);
+    }
+
+    let prepared: Vec<(MetadataRetryDbKey, MetadataRetryDbValue)> = bundles
+        .iter()
+        .map(|(task_key, bundle)| {
+            (metadata_retry_key_from_task_key(task_key), metadata_retry_value_from_task_retry_state(bundle, now_ts))
+        })
+        .collect();
+    let refs: Vec<(&MetadataRetryDbKey, &MetadataRetryDbValue)> =
+        prepared.iter().map(|(key, value)| (key, value)).collect();
+
+    let mut update = BPlusTreeUpdate::<MetadataRetryDbKey, MetadataRetryDbValue>::try_new_with_backoff(path)?;
+    update.upsert_batch(&refs).map_err(|e| io::Error::other(format!("persist queue ignores failed: {e}")))?;
     Ok(())
 }

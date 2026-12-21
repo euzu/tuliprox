@@ -35,7 +35,7 @@ impl RetryState {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) enum RetryDomain {
     Resolve,
     Probe,
@@ -199,21 +199,28 @@ impl InputWorker {
     }
 
     /// Re-applies manager-recorded suppressions for one key to the bundle
-    /// about to persist. The resolve map lands in the resolve slot and the
-    /// generalized ignore map lands in the probe slot, mirroring the reload
-    /// rebuild. A worker snapshot taken before an ignore therefore cannot
-    /// overwrite that ignore. Deadline rule matches the resolve sync: the
-    /// cooldown end when set, else the next-allowed time, active only while
-    /// it sits in the future.
+    /// about to persist. The resolve map lands in the resolve slot and each
+    /// generalized ignore lands in its own domain slot, mirroring the
+    /// reload rebuild. A worker snapshot taken before an ignore therefore
+    /// cannot overwrite that ignore. Deadline rule matches the resolve
+    /// sync: the cooldown end when set, else the next-allowed time, active
+    /// only while it sits in the future.
     fn reapply_recorded_suppressions(&self, key: &TaskKey, bundle: &mut TaskRetryState, now_ts: i64) {
         let scoped_key = ScopedTaskKey::new(self.input_name.clone(), key.clone());
         let resolve_until_ts = self.resolve_enqueue_suppressions.get(&scoped_key).map(|entry| *entry);
-        let enqueue_until_ts = self.enqueue_suppressions.get(&scoped_key).map(|entry| *entry);
         if let Some(until_ts) = resolve_until_ts {
             Self::merge_suppression_deadline(&mut bundle.resolve, until_ts, now_ts);
         }
-        if let Some(until_ts) = enqueue_until_ts {
-            Self::merge_suppression_deadline(&mut bundle.probe, until_ts, now_ts);
+        for domain in [RetryDomain::Resolve, RetryDomain::Probe, RetryDomain::Tmdb] {
+            let suppression_key = (scoped_key.clone(), domain);
+            if let Some(until_ts) = self.enqueue_suppressions.get(&suppression_key).map(|entry| *entry) {
+                let slot = match domain {
+                    RetryDomain::Resolve => &mut bundle.resolve,
+                    RetryDomain::Probe => &mut bundle.probe,
+                    RetryDomain::Tmdb => &mut bundle.tmdb,
+                };
+                Self::merge_suppression_deadline(slot, until_ts, now_ts);
+            }
         }
     }
 

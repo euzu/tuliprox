@@ -87,11 +87,15 @@ pub struct MetadataUpdateManager {
     /// Inputs whose container-extension sampling run is queued or in flight, so a repeated update
     /// does not start a second run that would spend the same portal budget twice.
     sampling_inputs: Arc<DashMap<Arc<str>, ()>>,
-    /// Generalized ignore suppressions for every task type, rebuilt from the
-    /// persisted probe cooldowns on first enqueue per input. RAM bound: one
-    /// entry per ignored task key until its deadline passes and an enqueue
-    /// check prunes it; cleared on shutdown and token rotation.
-    enqueue_suppressions: Arc<DashMap<ScopedTaskKey, i64>>,
+    /// Generalized ignore suppressions keyed by task key and retry domain,
+    /// rebuilt from the persisted cooldowns on first enqueue per input. RAM
+    /// bound: one entry per ignored task key and domain until its deadline
+    /// passes and an enqueue check prunes it; cleared on shutdown and token
+    /// rotation.
+    enqueue_suppressions: Arc<DashMap<(ScopedTaskKey, RetryDomain), i64>>,
+    /// Monotonic generation source for pending entries. RAM bound: one
+    /// counter for the process lifetime.
+    next_pending_generation: AtomicU64,
     /// Runtime pause sets for the queue view. RAM bound: see `QueuePauseState`.
     queue_pause: Arc<queue_view::QueuePauseState>,
     /// Processed and failed counters plus the per-minute ring.
@@ -237,7 +241,9 @@ use self::task_queue::SubmitTaskResult;
 use self::{
     publication::DbHandle,
     retry::{RetryDomain, RetryState, TaskRetryState},
-    retry_store::{load_metadata_retry_states_from_disk, persist_metadata_retry_state_to_disk},
+    retry_store::{
+        load_metadata_retry_states_from_disk, persist_metadata_retry_state_to_disk, persist_queue_ignores_to_disk,
+    },
     settings::{spawn_blocking_limited, MetadataUpdateRuntimeSettings},
     task_queue::{PendingTask, ScopedTaskKey},
     worker::{InputWorker, InputWorkerContext},

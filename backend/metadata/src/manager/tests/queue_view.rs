@@ -9,7 +9,7 @@ use shared::model::{PlaylistItemType, VirtualId, XtreamCluster, XtreamPlaylistIt
 use std::{
     collections::HashSet,
     sync::{
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
         Arc,
     },
     time::Duration,
@@ -58,8 +58,7 @@ fn insert_pending(
             ctx
         }
     };
-    let pending = PendingTask::new(task);
-    pending.generation.store(generation, Ordering::Relaxed);
+    let pending = PendingTask::new(task, generation);
     ctx.pending_tasks.insert(key.clone(), pending);
     ctx.pending_task_count.fetch_add(1, Ordering::Relaxed);
     QueueEntryId { input_name: input, key: QueueEntryKey::Key(key), generation }
@@ -89,14 +88,24 @@ fn pending_count(manager: &MetadataUpdateManager, input_name: &str) -> usize {
     manager.workers.get(input_name).map_or(0, |ctx| ctx.pending_task_count.load(Ordering::Relaxed))
 }
 
+fn pending_with(entries: &[(UpdateTask, u64)]) -> Arc<DashMap<TaskKey, PendingTask>> {
+    let pending: Arc<DashMap<TaskKey, PendingTask>> = Arc::new(DashMap::new());
+    for (task, generation) in entries {
+        pending.insert(TaskKey::from_task(task), PendingTask::new(task.clone(), *generation));
+    }
+    pending
+}
+
 #[tokio::test(start_paused = true)]
 async fn pause_blocks_worker_wait_and_resume_releases_it() {
     let manager = Arc::new(MetadataUpdateManager::new(CancellationToken::new()));
 
     // Global pause blocks a resolve task; resume releases it.
+    let task = vod_task(7, ResolveReason::Info.into());
     let worker = {
         let (tx, rx) = mpsc::channel::<TaskKey>(8);
-        let mut worker = create_test_worker("input_a", tx, rx, Arc::new(DashMap::new()), Arc::new(AtomicUsize::new(0)));
+        let mut worker =
+            create_test_worker("input_a", tx, rx, pending_with(&[(task.clone(), 3)]), Arc::new(AtomicUsize::new(1)));
         worker.queue_pause = Arc::clone(&manager.queue_pause);
         worker
     };
@@ -105,14 +114,14 @@ async fn pause_blocks_worker_wait_and_resume_releases_it() {
         manager.queue_pause_state(),
         super::QueuePauseView { global_paused: true, paused_kinds: vec![], paused_inputs: vec![] }
     );
-    let waiting_worker = worker;
-    let task = vod_task(7, ResolveReason::Info.into());
-    let handle = tokio::spawn(async move { waiting_worker.wait_while_queue_paused(&task).await });
+    let mut waiting_worker = worker;
+    let key = TaskKey::Vod(7);
+    let handle = tokio::spawn(async move { waiting_worker.wait_while_queue_paused(&key, 3, &task).await });
     tokio::time::advance(Duration::from_secs(5)).await;
     tokio::task::yield_now().await;
     assert!(!handle.is_finished(), "global pause blocks the worker wait");
     manager.resume_queue_global();
-    assert!(handle.await.expect("worker wait should complete"));
+    assert_eq!(handle.await.expect("worker wait should complete"), super::super::queue_view::QueuePauseGate::Run);
 }
 
 #[test]
@@ -135,9 +144,11 @@ async fn type_and_input_pauses_block_only_matching_work() {
     let manager = Arc::new(MetadataUpdateManager::new(CancellationToken::new()));
     let make_wait = |input: &'static str, task: UpdateTask| {
         let (tx, rx) = mpsc::channel::<TaskKey>(8);
-        let mut worker = create_test_worker(input, tx, rx, Arc::new(DashMap::new()), Arc::new(AtomicUsize::new(0)));
+        let key = TaskKey::from_task(&task);
+        let mut worker =
+            create_test_worker(input, tx, rx, pending_with(&[(task.clone(), 5)]), Arc::new(AtomicUsize::new(1)));
         worker.queue_pause = Arc::clone(&manager.queue_pause);
-        tokio::spawn(async move { worker.wait_while_queue_paused(&task).await })
+        tokio::spawn(async move { worker.wait_while_queue_paused(&key, 5, &task).await })
     };
 
     // A probe-VOD pause does not block a resolve task.
@@ -146,7 +157,10 @@ async fn type_and_input_pauses_block_only_matching_work() {
     tokio::time::advance(Duration::from_secs(2)).await;
     tokio::task::yield_now().await;
     assert!(resolve_wait.is_finished(), "resolve work ignores the probe-VOD pause");
-    assert!(resolve_wait.await.expect("resolve wait should complete"));
+    assert_eq!(
+        resolve_wait.await.expect("resolve wait should complete"),
+        super::super::queue_view::QueuePauseGate::Run
+    );
 
     // The same pause blocks a probe-stream task; resuming the kind releases it.
     let probe_wait = make_wait("input_a", stream_task("s1", "http://x/1.ts"));
@@ -154,7 +168,10 @@ async fn type_and_input_pauses_block_only_matching_work() {
     tokio::task::yield_now().await;
     assert!(!probe_wait.is_finished(), "probe-VOD pause blocks probe-stream work");
     manager.resume_queue_type(QueueTaskKind::ProbeVod);
-    assert!(probe_wait.await.expect("probe wait should complete after resume"));
+    assert_eq!(
+        probe_wait.await.expect("probe wait should complete after resume"),
+        super::super::queue_view::QueuePauseGate::Run
+    );
 
     // An input pause for another input does not block this input.
     manager.pause_queue_input("input_b");
@@ -162,7 +179,10 @@ async fn type_and_input_pauses_block_only_matching_work() {
     tokio::time::advance(Duration::from_secs(2)).await;
     tokio::task::yield_now().await;
     assert!(other_wait.is_finished(), "input_b pause does not block input_a");
-    assert!(other_wait.await.expect("other-input wait should complete"));
+    assert_eq!(
+        other_wait.await.expect("other-input wait should complete"),
+        super::super::queue_view::QueuePauseGate::Run
+    );
 
     // Pausing this input blocks it; resuming releases it.
     manager.pause_queue_input("input_a");
@@ -171,7 +191,10 @@ async fn type_and_input_pauses_block_only_matching_work() {
     tokio::task::yield_now().await;
     assert!(!own_wait.is_finished(), "input pause blocks its own worker");
     manager.resume_queue_input("input_a");
-    assert!(own_wait.await.expect("input wait should complete after resume"));
+    assert_eq!(
+        own_wait.await.expect("input wait should complete after resume"),
+        super::super::queue_view::QueuePauseGate::Run
+    );
 }
 
 #[tokio::test]
@@ -193,6 +216,7 @@ async fn merge_keeps_oldest_enqueued_at() {
     let (tx, _rx) = mpsc::channel::<TaskKey>(8);
     let pending_tasks: Arc<DashMap<TaskKey, PendingTask>> = Arc::new(DashMap::new());
     let pending_task_count = Arc::new(AtomicUsize::new(0));
+    let generation_counter = AtomicU64::new(1);
 
     let first = MetadataUpdateManager::submit_task(
         tx.clone(),
@@ -200,6 +224,7 @@ async fn merge_keeps_oldest_enqueued_at() {
         Arc::clone(&pending_task_count),
         "input_merge",
         16,
+        &generation_counter,
         vod_task(21, ResolveReason::Info.into()),
     )
     .await;
@@ -214,6 +239,7 @@ async fn merge_keeps_oldest_enqueued_at() {
         pending_task_count,
         "input_merge",
         16,
+        &generation_counter,
         vod_task(21, ResolveReason::Tmdb.into()),
     )
     .await;
@@ -221,7 +247,7 @@ async fn merge_keeps_oldest_enqueued_at() {
 
     let entry = pending_tasks.get(&key).expect("entry kept after merge");
     assert_eq!(entry.enqueued_at.load(Ordering::Relaxed), 1_600_000_000);
-    assert_eq!(entry.generation.load(Ordering::Relaxed), 1);
+    assert_eq!(entry.generation.load(Ordering::Relaxed), 2);
     assert_eq!(pending_tasks.len(), 1);
 }
 
@@ -323,7 +349,8 @@ async fn ignore_suppresses_reenqueue_per_type_and_survives_persisted_reload() {
 
     // The probe suppression carries the probe cooldown (7 days by default).
     let probe_key = ScopedTaskKey::new(Arc::from(input), TaskKey::from_task(&probe_task));
-    let probe_until = *manager.enqueue_suppressions.get(&probe_key).expect("probe suppression stored");
+    let probe_until =
+        *manager.enqueue_suppressions.get(&(probe_key.clone(), RetryDomain::Probe)).expect("probe suppression stored");
     assert!((before_ts + 604_800..=after_ts + 604_800).contains(&probe_until));
 
     // Persist both cooldowns like the resolve suppressions, then rebuild a
@@ -353,7 +380,7 @@ async fn ignore_by_filter_suppresses_matching_kind_only() {
     insert_pending(&manager, "input_f", stream_task("stream_51", "http://cdn.example/51.ts"), 0);
 
     let filter = QueueFilter { kind: Some(QueueTaskKind::ProbeVod), ..QueueFilter::default() };
-    let result = manager.ignore_queue_by_filter(&filter).await.expect("ignore by filter should run");
+    let result = manager.ignore_queue_by_filter(&filter, &[]).await.expect("ignore by filter should run");
     assert_eq!(result, QueueActionResult { matched: 1, skipped: 0 });
     assert_eq!(pending_count(&manager, "input_f"), 1);
     assert!(manager.should_skip_enqueue_cached("input_f", &stream_task("stream_51", "http://cdn.example/51.ts")));
@@ -494,9 +521,9 @@ async fn regex_on_input_matches_and_url_text_never_matches() {
 fn stats_ring_rolls_over_after_one_hour() {
     let stats = QueueStatsState::new();
     let t0: i64 = 1_700_000_100;
-    stats.record_processed(t0);
-    stats.record_processed(t0);
-    stats.record_failed(t0);
+    stats.record_at(t0, 1, 0);
+    stats.record_at(t0, 1, 0);
+    stats.record_at(t0, 0, 1);
 
     assert_eq!(stats.rate_per_minute(t0), 2);
     assert_eq!(stats.errors_last_hour(t0), 1);
@@ -504,7 +531,7 @@ fn stats_ring_rolls_over_after_one_hour() {
     assert_eq!(stats.errors_last_hour(t0 + 3600), 0, "minute 60 falls out of the window");
     assert_eq!(stats.rate_per_minute(t0 + 3600), 0);
 
-    stats.record_processed(t0 + 3600);
+    stats.record_at(t0 + 3600, 1, 0);
     assert_eq!(stats.rate_per_minute(t0 + 3600), 1);
     assert_eq!(stats.errors_last_hour(t0 + 3600), 0);
     assert_eq!(stats.totals(), (3, 1));
@@ -783,8 +810,12 @@ async fn ignore_survives_worker_persist_of_same_key_after_reload() {
     let now_ts = chrono::Utc::now().timestamp();
     let resolve_until_ts = now_ts + 3600;
     let probe_until_ts = now_ts + 7200;
-    manager.enqueue_suppressions.insert(ScopedTaskKey::new(Arc::from(input), resolve_key.clone()), resolve_until_ts);
-    manager.enqueue_suppressions.insert(ScopedTaskKey::new(Arc::from(input), probe_key.clone()), probe_until_ts);
+    manager
+        .enqueue_suppressions
+        .insert((ScopedTaskKey::new(Arc::from(input), resolve_key.clone()), RetryDomain::Resolve), resolve_until_ts);
+    manager
+        .enqueue_suppressions
+        .insert((ScopedTaskKey::new(Arc::from(input), probe_key.clone()), RetryDomain::Probe), probe_until_ts);
 
     let dir = tempdir().expect("tempdir should be created");
     let path = dir.path().join("metadata_retry_state.db");
@@ -819,14 +850,13 @@ async fn ignore_survives_worker_persist_of_same_key_after_reload() {
 
     let loaded = load_metadata_retry_states_from_disk(&path).expect("ignore state should load");
     let loaded_resolve = loaded.get(&resolve_key).expect("resolve key still stored");
+    // The resolve-domain ignore wins over the stale worker snapshot; no
+    // probe ignore exists for this key, so the probe slot stays empty.
     assert_eq!(
         loaded_resolve.resolve.as_ref().map(|state| state.cooldown_until_ts.unwrap_or(state.next_allowed_at_ts)),
-        Some(now_ts + 10)
-    );
-    assert_eq!(
-        loaded_resolve.probe.as_ref().map(|state| state.cooldown_until_ts.unwrap_or(state.next_allowed_at_ts)),
         Some(resolve_until_ts)
     );
+    assert!(loaded_resolve.probe.is_none());
     let loaded_probe = loaded.get(&probe_key).expect("probe key still stored");
     assert!(loaded_probe.resolve.is_none());
     assert_eq!(
@@ -839,4 +869,178 @@ async fn ignore_survives_worker_persist_of_same_key_after_reload() {
     assert!(reloaded.should_skip_enqueue_cached(input, &resolve_task), "resolve ignore survives worker persist");
     assert!(reloaded.should_skip_enqueue_cached(input, &probe_task), "probe ignore survives worker delete persist");
     assert!(!reloaded.should_skip_enqueue_cached(input, &vod_task(42, ResolveReason::Info.into())));
+}
+
+#[tokio::test(start_paused = true)]
+async fn paused_head_task_does_not_block_unpaused_work() {
+    let manager = Arc::new(MetadataUpdateManager::new(CancellationToken::new()));
+    let (tx, rx) = mpsc::channel::<TaskKey>(8);
+    let resolve_task = vod_task(7, ResolveReason::Info.into());
+    let probe_task = stream_task("s1", "http://x/1.ts");
+    let pending = pending_with(&[(resolve_task.clone(), 3), (probe_task, 4)]);
+    let mut worker = create_test_worker("input_a", tx, rx, Arc::clone(&pending), Arc::new(AtomicUsize::new(2)));
+    worker.queue_pause = Arc::clone(&manager.queue_pause);
+    worker.failed_clusters.insert(XtreamCluster::Video);
+    manager.pause_queue_type(QueueTaskKind::ResolveVod);
+    let outcome = worker.wait_while_queue_paused(&TaskKey::Vod(7), 3, &resolve_task).await;
+    assert_eq!(outcome, super::super::queue_view::QueuePauseGate::Defer);
+    assert!(worker.failed_clusters.is_empty(), "parked worker releases its cached db handles");
+    assert_eq!(worker.receiver.try_recv(), Ok(TaskKey::Vod(7)), "head key goes back to the channel end");
+    assert_eq!(pending.len(), 2, "both entries stay queued");
+}
+
+#[tokio::test(start_paused = true)]
+async fn task_deleted_while_parked_never_runs() {
+    let manager = Arc::new(MetadataUpdateManager::new(CancellationToken::new()));
+    let (tx, rx) = mpsc::channel::<TaskKey>(8);
+    let task = vod_task(7, ResolveReason::Info.into());
+    let pending = pending_with(&[(task.clone(), 3)]);
+    let mut worker = create_test_worker("input_a", tx, rx, Arc::clone(&pending), Arc::new(AtomicUsize::new(1)));
+    worker.queue_pause = Arc::clone(&manager.queue_pause);
+    manager.pause_queue_global();
+    let key = TaskKey::Vod(7);
+    let handle = tokio::spawn(async move { worker.wait_while_queue_paused(&key, 3, &task).await });
+    tokio::time::advance(Duration::from_secs(1)).await;
+    tokio::task::yield_now().await;
+    assert!(!handle.is_finished(), "all-paused gate parks on the resume signal");
+    pending.remove(&TaskKey::Vod(7));
+    tokio::time::advance(Duration::from_secs(1)).await;
+    tokio::task::yield_now().await;
+    assert_eq!(
+        handle.await.expect("gate should complete"),
+        super::super::queue_view::QueuePauseGate::Gone,
+        "a task deleted while parked never runs"
+    );
+}
+
+#[tokio::test]
+async fn probe_ignore_on_vod_does_not_block_resolve_and_vice_versa() {
+    let manager = MetadataUpdateManager::new(CancellationToken::new());
+    let input = "input_domains";
+    let probe_only = vod_task(41, ResolveReason::Probe.into());
+    let resolve_task = vod_task(41, ResolveReason::Info.into());
+    let probe_id = insert_pending(&manager, input, probe_only.clone(), 0);
+    assert_eq!(
+        manager.ignore_queue_entries(std::slice::from_ref(&probe_id)).await,
+        QueueActionResult { matched: 1, skipped: 0 }
+    );
+    assert!(manager.should_skip_enqueue_cached(input, &probe_only), "probe ignore blocks the probe-only task");
+    assert!(!manager.should_skip_enqueue_cached(input, &resolve_task), "probe ignore must not block resolve");
+
+    let resolve_id = insert_pending(&manager, input, resolve_task.clone(), 0);
+    let other = MetadataUpdateManager::new(CancellationToken::new());
+    // A resolve ignore on a fresh manager must not block the probe-only task.
+    let resolve_id2 = insert_pending(&other, input, resolve_task.clone(), 0);
+    assert_eq!(
+        other.ignore_queue_entries(std::slice::from_ref(&resolve_id2)).await,
+        QueueActionResult { matched: 1, skipped: 0 }
+    );
+    assert!(other.should_skip_enqueue_cached(input, &resolve_task), "resolve ignore blocks resolve");
+    assert!(!other.should_skip_enqueue_cached(input, &probe_only), "resolve ignore must not block probe");
+    let _ = resolve_id;
+}
+
+#[tokio::test]
+async fn reenqueue_after_delete_gets_a_fresh_generation() {
+    let generation_counter = AtomicU64::new(1);
+    let (tx, _rx) = mpsc::channel::<TaskKey>(8);
+    let pending_tasks: Arc<DashMap<TaskKey, PendingTask>> = Arc::new(DashMap::new());
+    let pending_task_count = Arc::new(AtomicUsize::new(0));
+    MetadataUpdateManager::submit_task(
+        tx.clone(),
+        Arc::clone(&pending_tasks),
+        Arc::clone(&pending_task_count),
+        "input_gen",
+        16,
+        &generation_counter,
+        vod_task(91, ResolveReason::Info.into()),
+    )
+    .await;
+    let first_generation =
+        pending_tasks.get(&TaskKey::Vod(91)).expect("first entry").generation.load(Ordering::Relaxed);
+    pending_tasks.remove(&TaskKey::Vod(91));
+    MetadataUpdateManager::submit_task(
+        tx,
+        pending_tasks.clone(),
+        pending_task_count,
+        "input_gen",
+        16,
+        &generation_counter,
+        vod_task(91, ResolveReason::Info.into()),
+    )
+    .await;
+    let second_generation =
+        pending_tasks.get(&TaskKey::Vod(91)).expect("second entry").generation.load(Ordering::Relaxed);
+    assert_ne!(first_generation, second_generation, "re-enqueued entry must not reuse the deleted generation");
+}
+
+#[test]
+fn ignore_persist_aborts_on_unreadable_retry_db() {
+    let dir = tempdir().expect("tempdir should be created");
+    let path = dir.path().join("metadata_retry_state.db");
+    std::fs::write(&path, b"not a btree database at all........").expect("corrupt fixture");
+    let until_ts = chrono::Utc::now().timestamp() + 3600;
+    let result = persist_queue_ignore_to_disk(&path, &TaskKey::Vod(41), RetryDomain::Probe, until_ts);
+    assert!(result.is_err(), "a read error must abort the ignore write instead of overwriting sibling domains");
+}
+
+#[test]
+fn stats_records_into_the_current_minute() {
+    let stats = QueueStatsState::new();
+    stats.record_processed();
+    assert_eq!(stats.rate_per_minute(chrono::Utc::now().timestamp()), 1);
+}
+
+#[test]
+fn ignore_batch_persists_domains_per_key_without_touching_siblings() {
+    let dir = tempdir().expect("tempdir should be created");
+    let path = dir.path().join("metadata_retry_state.db");
+    let now_ts = chrono::Utc::now().timestamp();
+    persist_queue_ignore_to_disk(&path, &TaskKey::Vod(41), RetryDomain::Resolve, now_ts + 3600)
+        .expect("resolve ignore should persist");
+    persist_queue_ignore_to_disk(&path, &TaskKey::Vod(41), RetryDomain::Probe, now_ts + 7200)
+        .expect("probe ignore should persist");
+    persist_queue_ignore_to_disk(&path, &TaskKey::Vod(42), RetryDomain::Resolve, now_ts + 1800)
+        .expect("sibling key should persist");
+
+    persist_queue_ignore_to_disk(&path, &TaskKey::Vod(41), RetryDomain::Probe, now_ts + 9000)
+        .expect("probe rewrite should persist");
+
+    let loaded = load_metadata_retry_states_from_disk(&path).expect("ignore state should load");
+    let bundle = loaded.get(&TaskKey::Vod(41)).expect("vod 41 stored");
+    assert_eq!(bundle.resolve.as_ref().map(|state| state.cooldown_until_ts), Some(Some(now_ts + 3600)));
+    assert_eq!(bundle.probe.as_ref().map(|state| state.cooldown_until_ts), Some(Some(now_ts + 9000)));
+    let sibling = loaded.get(&TaskKey::Vod(42)).expect("vod 42 stored");
+    assert_eq!(sibling.resolve.as_ref().map(|state| state.cooldown_until_ts), Some(Some(now_ts + 1800)));
+}
+
+#[test]
+fn domain_ignores_survive_reload_without_cross_domain_blocking() {
+    let dir = tempdir().expect("tempdir should be created");
+    let path = dir.path().join("metadata_retry_state.db");
+    let now_ts = chrono::Utc::now().timestamp();
+    persist_queue_ignore_to_disk(&path, &TaskKey::Vod(41), RetryDomain::Probe, now_ts + 7200)
+        .expect("probe ignore should persist");
+    persist_queue_ignore_to_disk(&path, &TaskKey::Vod(42), RetryDomain::Resolve, now_ts + 3600)
+        .expect("resolve ignore should persist");
+
+    let loaded = load_metadata_retry_states_from_disk(&path).expect("ignore state should load");
+    let reloaded = MetadataUpdateManager::new(CancellationToken::new());
+    reloaded.rebuild_queue_suppressions_for_input(&Arc::from("input_domains"), &loaded, now_ts);
+
+    let probe_only_41 = vod_task(41, ResolveReason::Probe.into());
+    let resolve_41 = vod_task(41, ResolveReason::Info.into());
+    assert!(reloaded.should_skip_enqueue_cached("input_domains", &probe_only_41), "probe ignore survives reload");
+    assert!(
+        !reloaded.should_skip_enqueue_cached("input_domains", &resolve_41),
+        "probe ignore must not block resolve after reload"
+    );
+
+    let resolve_42 = vod_task(42, ResolveReason::Info.into());
+    let probe_only_42 = vod_task(42, ResolveReason::Probe.into());
+    assert!(reloaded.should_skip_enqueue_cached("input_domains", &resolve_42), "resolve ignore survives reload");
+    assert!(
+        !reloaded.should_skip_enqueue_cached("input_domains", &probe_only_42),
+        "resolve ignore must not block probe after reload"
+    );
 }
