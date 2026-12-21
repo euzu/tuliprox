@@ -120,6 +120,8 @@ pub(crate) struct GroupFailoverDriver {
     pending_output: Option<Bytes>,
     /// Provider allocation of the current member while a shared stream owns it.
     shared_allocation: Option<AllocationId>,
+    /// True once a switch replaced the member the driver started with.
+    has_switched: bool,
 }
 
 impl GroupFailoverDriver {
@@ -133,9 +135,13 @@ impl GroupFailoverDriver {
         } else {
             SPLICE_BUDGET
         };
+        // The first member starts at its first RAP even with a zero trim target; its budget is the
+        // group hold limit, so the hold ends before the stall detector can fire.
+        let mut aligner = TsSpliceAligner::new(SPLICE_BUDGET_BYTES, hold_limit, hold_limit, trim_target);
+        aligner.begin_first_rap();
         Self {
             budget: FailoverBudget::new(&failover),
-            aligner: TsSpliceAligner::new(SPLICE_BUDGET_BYTES, SPLICE_BUDGET, hold_limit, trim_target),
+            aligner,
             meter: RealtimeMeter::new(failover.slow_source_pct, Duration::from_secs(failover.slow_source_secs)),
             stall_timeout: (failover.no_data_timeout_secs > 0)
                 .then(|| Duration::from_secs(failover.no_data_timeout_secs)),
@@ -148,6 +154,7 @@ impl GroupFailoverDriver {
             underrun: false,
             pending_output: None,
             shared_allocation: None,
+            has_switched: false,
             ctx,
             current,
         }
@@ -191,7 +198,13 @@ impl GroupFailoverDriver {
 
     pub(crate) fn flush_held(&mut self) -> Option<Bytes> {
         self.hold_deadline = None;
-        self.aligner.finish()
+        let now = clock_now();
+        // The first member keeps its held packets without a PAT; a switched member ends without them.
+        if self.has_switched {
+            self.aligner.finish_at(now)
+        } else {
+            self.aligner.finish_first_rap_at(now)
+        }
     }
 
     #[cfg(test)]
@@ -289,9 +302,23 @@ impl GroupFailoverDriver {
         )))
     }
 
+    /// Queues the first member's held packets when a switch starts, so they go out before the
+    /// switch is polled. Later members keep their terminal policy in `flush_held`.
+    pub(crate) fn release_first_member_held(&mut self) {
+        if self.has_switched {
+            return;
+        }
+        self.has_switched = true;
+        self.hold_deadline = None;
+        if let Some(held) = self.aligner.finish_first_rap_at(clock_now()) {
+            self.pending_output = Some(held);
+        }
+    }
+
     /// Continues on the member a switch opened.
     pub(crate) fn on_switched(&mut self, index: usize) {
         let now = clock_now();
+        self.release_first_member_held();
         self.budget.on_switched(index, self.current, now);
         self.current = index;
         self.aligner.begin_member(now);
@@ -730,7 +757,7 @@ impl GroupSwitcher {
                                 let _ = resp.send(Err(SwitchError::TargetFailedUnrestored));
                             }
                         }
-                        return GroupPoll::Ended(GroupEnd::SwitchFailed { reason });
+                        return self.end_with_flush(GroupEnd::SwitchFailed { reason });
                     }
                     Poll::Pending => {
                         return match self.driver.poll_keepalive(cx) {
@@ -796,6 +823,7 @@ impl GroupSwitcher {
             return false;
         };
         debug_if_enabled!("Group stream {} lost its member ({reason:?}); switching", self.driver.group_vid());
+        self.driver.release_first_member_held();
         host.release_member();
         self.switch = Some((switch, reason));
         true
@@ -820,6 +848,7 @@ impl GroupSwitcher {
         self.driver.keepalive.as_mut().reset(tokio::time::Instant::now() + KEEPALIVE_INTERVAL);
 
         let shared_allocation = self.driver.shared_allocation;
+        self.driver.release_first_member_held();
         host.release_member();
 
         let ctx = Arc::clone(&self.driver.ctx);
