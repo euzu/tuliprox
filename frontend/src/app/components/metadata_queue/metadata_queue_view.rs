@@ -75,6 +75,30 @@ fn new_queue_selection() -> Selection<String, MetadataQueueFilterDto> {
     Selection::with_stable_key(|id: &String| stable_queue_entry_key(id))
 }
 
+/// Drops exclusions only when the fetched page holds every match of the
+/// query. Absence from one page proves nothing: the entry may sit on
+/// another page of the same filtered queue.
+fn prune_exclusions_for_page(
+    selection: &mut Selection<String, MetadataQueueFilterDto>,
+    page_ids: &[String],
+    total_items: u64,
+) -> bool {
+    if u64::try_from(page_ids.len()).unwrap_or(u64::MAX) < total_items {
+        return false;
+    }
+    selection.retain_exclusions(page_ids)
+}
+
+/// Clears a selection for a filter change in place, so the revision
+/// advances instead of restarting at zero under an outstanding action.
+fn cleared_queue_selection(
+    current: &Selection<String, MetadataQueueFilterDto>,
+) -> Selection<String, MetadataQueueFilterDto> {
+    let mut next = current.clone();
+    next.clear();
+    next
+}
+
 fn row_action_label_key(action: RowAction) -> &'static str {
     match action {
         RowAction::Delete => "LABEL.DELETE",
@@ -146,7 +170,6 @@ pub fn MetadataQueueView() -> Html {
     let data = use_state(|| None::<Rc<MetadataQueueListResponseDto>>);
     let data_filter = use_state(|| None::<MetadataQueueFilterDto>);
     let fetch_failed = use_state(|| false);
-    let previous_page = use_state(|| None::<Rc<(MetadataQueueFilterDto, u32, u16, Vec<String>)>>);
     let selection = use_state(|| Rc::new(new_queue_selection()));
     let reload_tick = use_state(|| 0u32);
     let reload_counter = use_mut_ref(|| 0u32);
@@ -158,7 +181,6 @@ pub fn MetadataQueueView() -> Html {
         let data = data.clone();
         let data_filter = data_filter.clone();
         let fetch_failed = fetch_failed.clone();
-        let previous_page = previous_page.clone();
         let selection = selection.clone();
         let request_generation = request_generation.clone();
         use_effect_with(
@@ -177,7 +199,6 @@ pub fn MetadataQueueView() -> Html {
                 let data = data.clone();
                 let data_filter = data_filter.clone();
                 let fetch_failed = fetch_failed.clone();
-                let previous_page = previous_page.clone();
                 let selection = selection.clone();
                 let request_generation = request_generation.clone();
                 spawn_local(async move {
@@ -189,39 +210,12 @@ pub fn MetadataQueueView() -> Html {
                         Ok(response) => {
                             let page_ids: Vec<String> =
                                 response.page.items.iter().map(|item| item.id.clone()).collect();
-                            let covers_all =
-                                u64::try_from(page_ids.len()).unwrap_or(u64::MAX) >= response.page.total_items;
-                            let previous = (*previous_page).as_ref().map(|prev| (**prev).clone());
-                            let same_query = previous.as_ref().is_some_and(|(prev_filter, prev_page, prev_size, _)| {
-                                prev_filter == &query.filter
-                                    && *prev_page == query.page
-                                    && *prev_size == query.page_size
-                            });
                             let mut next_selection = (**selection).clone();
-                            let pruned = if covers_all {
-                                next_selection.retain_exclusions(&page_ids)
-                            } else if same_query {
-                                let current_keys: HashSet<String> =
-                                    page_ids.iter().map(|id| stable_queue_entry_key(id)).collect();
-                                let gone: Vec<String> = previous.map_or_else(Vec::new, |(_, _, _, prev_ids)| {
-                                    prev_ids
-                                        .into_iter()
-                                        .filter(|id| !current_keys.contains(&stable_queue_entry_key(id)))
-                                        .collect()
-                                });
-                                next_selection.remove_exclusions(&gone)
-                            } else {
-                                false
-                            };
+                            let pruned =
+                                prune_exclusions_for_page(&mut next_selection, &page_ids, response.page.total_items);
                             if pruned {
                                 selection.set(Rc::new(next_selection));
                             }
-                            previous_page.set(Some(Rc::new((
-                                query.filter.clone(),
-                                query.page,
-                                query.page_size,
-                                page_ids,
-                            ))));
                             data_filter.set(Some(query.filter.clone()));
                             fetch_failed.set(false);
                             data.set(Some(Rc::new(response)));
@@ -301,7 +295,7 @@ pub fn MetadataQueueView() -> Html {
         Callback::from(move |next: MetadataQueueFilterDto| {
             filter.set(next);
             page.set(1);
-            selection.set(Rc::new(new_queue_selection()));
+            selection.set(Rc::new(cleared_queue_selection(&selection)));
         })
     };
 
@@ -889,6 +883,39 @@ mod tests {
         assert!(shows_refresh_error(true, true));
         assert!(!shows_refresh_error(true, false));
         assert!(!shows_refresh_error(false, true));
+    }
+
+    #[test]
+    fn exclusions_drop_only_when_the_page_covers_the_whole_query() {
+        let filter = MetadataQueueFilterDto::default();
+        let mut selection = new_queue_selection();
+        selection.select_all_matches(filter.clone());
+        selection.toggle("mq1.in.vod.2.5".to_string());
+        assert!(!selection.is_selected(&"mq1.in.vod.2.5".to_string()));
+
+        // The entry left this page but the query holds more rows: the
+        // exclusion stays, because the entry may sit on another page.
+        let page_without_it = vec!["mq1.in.vod.3.1".to_string()];
+        assert!(!prune_exclusions_for_page(&mut selection, &page_without_it, 10));
+        assert!(!selection.is_selected(&"mq1.in.vod.2.5".to_string()), "off-page exclusion survives");
+
+        // A page covering the whole query proves the entry is gone.
+        let whole_query = vec!["mq1.in.vod.3.1".to_string()];
+        assert!(prune_exclusions_for_page(&mut selection, &whole_query, 1));
+        assert_eq!(selection.selected_count(1), 1, "the stale exclusion no longer counts");
+    }
+
+    #[test]
+    fn clearing_for_a_filter_change_advances_the_revision() {
+        let mut selection = new_queue_selection();
+        selection.toggle("mq1.in.vod.2.5".to_string());
+        let submitted_revision = selection.revision();
+
+        let mut cleared = cleared_queue_selection(&selection);
+        assert_eq!(cleared.revision(), submitted_revision + 1, "clearing advances the revision");
+        cleared.toggle("mq1.in.vod.3.1".to_string());
+        assert!(!cleared.clear_if_revision(submitted_revision), "the stale action cannot clear the new selection");
+        assert!(cleared.is_selected(&"mq1.in.vod.3.1".to_string()), "the newer selection survives");
     }
 
     #[test]

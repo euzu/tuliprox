@@ -1,5 +1,5 @@
 use super::circuit::{
-    compute_cooldown, record_input_failure_in_shared, CircuitAdmission, CircuitEntry, CircuitPolicy,
+    compute_cooldown, new_member_entry, record_input_failure_in_shared, CircuitAdmission, CircuitEntry, CircuitPolicy,
     CircuitSharedState, CircuitState, CircuitView, FailureClass, HalfOpenGuard, InputFailureFence, MemberKey,
 };
 use arc_swap::{ArcSwap, ArcSwapOption};
@@ -46,10 +46,13 @@ pub struct ProbePart {
     pub audio_codec: AudioCodec,
     pub audio_channels: AudioChannels,
     pub audio_language: Option<Arc<str>>,
-    /// True for a seed copied from stored member data, false for a runtime
-    /// probe result. A newer stored seed refreshes a seed but never a
-    /// runtime result.
-    pub stored: bool,
+    /// True when the video fields are a seed copied from stored member
+    /// data or untouched defaults, false for a runtime probe result. A
+    /// newer stored seed refreshes seeded video fields but never a
+    /// runtime video result.
+    pub stored_video: bool,
+    /// Same provenance for the audio fields.
+    pub stored_audio: bool,
 }
 
 /// Probe data stored on the member at assembly time; `None` when it carries no usable probe.
@@ -65,7 +68,8 @@ pub fn stored_probe_part(member: &GroupMember) -> Option<ProbePart> {
         audio_codec: quality.audio_codec,
         audio_channels: quality.audio_channels,
         audio_language: None,
-        stored: true,
+        stored_video: true,
+        stored_audio: true,
     };
     if probe.resolution == VideoResolution::Unknown && probe.codec == VideoCodec::Other && probe.bitrate_kbps == 0 {
         return None;
@@ -181,24 +185,54 @@ impl MemberHealthIndex {
         self.member_keys.load().as_ref().is_none_or(|keys| keys.contains(key))
     }
 
-    /// Seeds the probe entry from the stored member data. A stored seed is
-    /// refreshed in place so a playlist update wins; a runtime probe entry
-    /// stays unchanged.
+    /// Seeds the probe entry from the stored member data. Stored seeds
+    /// refresh in place per part, so a playlist update wins over seeded
+    /// fields while runtime probe results stay. Unusable stored
+    /// properties drop the seeded parts and keep runtime parts.
     pub fn seed_stored_probe(&self, member: &GroupMember) {
+        use dashmap::mapref::entry::Entry;
+
         let key = member_key(member);
         if !self.tracks_probe(&key) {
             return;
         }
-        if let Some(probe) = stored_probe_part(member) {
-            use dashmap::mapref::entry::Entry;
-            match self.probe.entry(key) {
+        match stored_probe_part(member) {
+            Some(seed) => match self.probe.entry(key) {
                 Entry::Vacant(entry) => {
-                    entry.insert(probe);
+                    entry.insert(seed);
                 }
-                Entry::Occupied(mut entry) if entry.get().stored => {
-                    *entry.get_mut() = probe;
+                Entry::Occupied(mut entry) => {
+                    let part = entry.get_mut();
+                    if part.stored_video {
+                        part.resolution.clone_from(&seed.resolution);
+                        part.codec.clone_from(&seed.codec);
+                        part.bitrate_kbps = seed.bitrate_kbps;
+                    }
+                    if part.stored_audio {
+                        part.audio_codec.clone_from(&seed.audio_codec);
+                        part.audio_channels.clone_from(&seed.audio_channels);
+                        part.audio_language.clone_from(&seed.audio_language);
+                    }
                 }
-                Entry::Occupied(_) => {}
+            },
+            None => {
+                if let Entry::Occupied(mut entry) = self.probe.entry(key) {
+                    let part = entry.get_mut();
+                    if part.stored_video && part.stored_audio {
+                        entry.remove();
+                        return;
+                    }
+                    if part.stored_video {
+                        part.resolution = VideoResolution::default();
+                        part.codec = VideoCodec::default();
+                        part.bitrate_kbps = 0;
+                    }
+                    if part.stored_audio {
+                        part.audio_codec = AudioCodec::default();
+                        part.audio_channels = AudioChannels::default();
+                        part.audio_language = None;
+                    }
+                }
             }
         }
     }
@@ -217,7 +251,7 @@ impl MemberHealthIndex {
                 part.resolution.clone_from(&resolution);
                 part.codec.clone_from(&codec);
                 part.bitrate_kbps = bitrate_kbps;
-                part.stored = false;
+                part.stored_video = false;
             })
             .or_insert_with(|| ProbePart {
                 resolution: resolution.clone(),
@@ -226,7 +260,8 @@ impl MemberHealthIndex {
                 audio_codec: AudioCodec::default(),
                 audio_channels: AudioChannels::default(),
                 audio_language: None,
-                stored: false,
+                stored_video: false,
+                stored_audio: true,
             });
     }
 
@@ -264,7 +299,7 @@ impl MemberHealthIndex {
                 part.audio_codec.clone_from(&audio_codec);
                 part.audio_channels.clone_from(&audio_channels);
                 part.audio_language.clone_from(&audio_language);
-                part.stored = false;
+                part.stored_audio = false;
             })
             .or_insert_with(|| ProbePart {
                 resolution: VideoResolution::default(),
@@ -273,7 +308,8 @@ impl MemberHealthIndex {
                 audio_codec: audio_codec.clone(),
                 audio_channels: audio_channels.clone(),
                 audio_language: audio_language.clone(),
-                stored: false,
+                stored_video: true,
+                stored_audio: false,
             });
     }
 
@@ -303,6 +339,7 @@ impl MemberHealthIndex {
         // 2. Check member circuit
         let mut revert_input = false;
         let mut emit_half_open = false;
+        let trial_gen = self.shared.next_member_gen();
         let admission = match self.shared.circuits.get_mut(key) {
             None => {
                 if acquired_input_half_open {
@@ -344,7 +381,7 @@ impl MemberHealthIndex {
                         CircuitAdmission::Open
                     } else {
                         member_entry.state = CircuitState::HalfOpenInFlight;
-                        member_entry.trial_gen = member_entry.trial_gen.wrapping_add(1);
+                        member_entry.trial_gen = trial_gen;
                         emit_half_open = true;
                         CircuitAdmission::HalfOpen(HalfOpenGuard {
                             member_key: (Arc::clone(&key.0), Arc::clone(&key.1)),
@@ -395,7 +432,8 @@ impl MemberHealthIndex {
         let policy = self.policy.load();
         if class.opens_member_circuit() {
             let opened = {
-                let mut entry = self.shared.circuits.entry(key.clone()).or_default();
+                let fresh = new_member_entry(&self.shared);
+                let mut entry = self.shared.circuits.entry(key.clone()).or_insert(fresh);
                 count_member_failure(&mut entry, &policy, now)
             };
             if let Some(state) = opened {
@@ -433,14 +471,15 @@ impl MemberHealthIndex {
     /// half-open guard admitted before the reset changes nothing when it resolves afterwards.
     pub fn reset_circuit(&self, key: &MemberKey) {
         let mut was_open = {
-            // The entry is created when missing: a guard admitted for a missing member carries
-            // generation 0, and the bump to 1 makes that guard stale as well.
-            let mut entry = self.shared.circuits.entry(key.clone()).or_default();
+            // The entry is created when missing with a fresh generation: a guard
+            // admitted for a missing member carries generation 0 and stays stale.
+            let fresh = new_member_entry(&self.shared);
+            let mut entry = self.shared.circuits.entry(key.clone()).or_insert(fresh);
             let open = entry.state != CircuitState::Closed;
             entry.failures = 0;
             entry.open_level = 0;
             entry.state = CircuitState::Closed;
-            entry.trial_gen = entry.trial_gen.wrapping_add(1);
+            entry.trial_gen = self.shared.next_member_gen();
             open
         };
         if let Some(mut input_entry) = self.shared.input_circuits.get_mut(&key.0) {
@@ -495,6 +534,7 @@ impl MemberHealthIndex {
         } else if class.opens_member_circuit() {
             use dashmap::mapref::entry::Entry;
 
+            let fresh = new_member_entry(&self.shared);
             let opened = match self.shared.circuits.entry(guard.member_key.clone()) {
                 Entry::Occupied(mut occupied) => {
                     let entry = occupied.get_mut();
@@ -507,7 +547,7 @@ impl MemberHealthIndex {
                 }
                 Entry::Vacant(vacant) if guard.member_gen == 0 => {
                     member_current = true;
-                    count_member_failure(&mut vacant.insert(CircuitEntry::default()), &policy, now)
+                    count_member_failure(&mut vacant.insert(fresh), &policy, now)
                 }
                 Entry::Vacant(_) => None,
             };
@@ -846,6 +886,81 @@ mod tests {
             (probe.resolution, probe.codec, probe.bitrate_kbps),
             (VideoResolution::P1080, VideoCodec::H264, 4_500),
             "a runtime probe survives a later stored seed"
+        );
+    }
+
+    #[test]
+    fn seed_stored_probe_removes_seed_when_refreshed_properties_are_unusable() {
+        let index = MemberHealthIndex::new(CircuitPolicy::default());
+        let target: Arc<str> = "Main".into();
+        let seeded =
+            stored_member("solis", "1", 1, 101, r#"{"codec_name":"h264","width":1920,"height":1080}"#, 4_500_000);
+        index.seed_stored_probe(&seeded);
+        assert_eq!(
+            index.health(&target, &seeded, Instant::now()).probe.expect("seeded probe").resolution,
+            VideoResolution::P1080
+        );
+
+        let unusable = test_member("solis", "1", 1, 101);
+        index.seed_stored_probe(&unusable);
+        assert!(
+            index.health(&target, &unusable, Instant::now()).probe.is_none(),
+            "the stale seed leaves with the unusable stored properties"
+        );
+
+        let runtime =
+            stored_member("solis", "2", 1, 102, r#"{"codec_name":"h264","width":1920,"height":1080}"#, 4_500_000);
+        index.patch_probe(&member_key(&runtime), Some(r#"{"codec_name":"hevc","width":1280,"height":720}"#), 3_000);
+        let runtime_unusable = test_member("solis", "2", 1, 102);
+        index.seed_stored_probe(&runtime_unusable);
+        let probe = index.health(&target, &runtime, Instant::now()).probe.expect("runtime probe survives");
+        assert_eq!(probe.resolution, VideoResolution::P720, "a runtime entry survives unusable stored properties");
+    }
+
+    #[test]
+    fn audio_only_runtime_patch_keeps_seeded_video_refreshable() {
+        let index = MemberHealthIndex::new(CircuitPolicy::default());
+        let target: Arc<str> = "Main".into();
+        let seeded =
+            stored_member("solis", "1", 1, 101, r#"{"codec_name":"h264","width":1920,"height":1080}"#, 4_500_000);
+        index.seed_stored_probe(&seeded);
+        index.patch_probe_audio(&member_key(&seeded), Some(r#"[{"codec_name":"aac","channels":2}]"#));
+
+        let refreshed =
+            stored_member("solis", "1", 1, 101, r#"{"codec_name":"hevc","width":1280,"height":720}"#, 3_000_000);
+        index.seed_stored_probe(&refreshed);
+        let probe = index.health(&target, &refreshed, Instant::now()).probe.expect("probe");
+        assert_eq!(probe.resolution, VideoResolution::P720, "seeded video fields refresh after an audio-only patch");
+        assert_eq!(probe.audio_codec, AudioCodec::AAC, "the runtime audio result stays");
+    }
+
+    #[test]
+    fn stale_missing_member_guard_does_not_count_against_recreated_entry() {
+        let index = MemberHealthIndex::new(
+            CircuitPolicy::new(5, Duration::from_secs(60), Duration::from_secs(600))
+                .with_input(2, Duration::from_secs(120)),
+        );
+        let t0 = Instant::now();
+        index.record_classified_failure(&(Arc::from("solis"), Arc::from("1")), FailureClass::Transport, t0);
+        index.record_classified_failure(&(Arc::from("solis"), Arc::from("2")), FailureClass::Transport, t0);
+        let target: MemberKey = (Arc::from("solis"), Arc::from("3"));
+        let t1 = t0 + Duration::from_secs(61);
+        let CircuitAdmission::HalfOpen(stale_guard) = index.admit(&target, t1) else { panic!("expected half-open") };
+        assert_eq!(stale_guard.member_gen, 0);
+
+        // The entry is created, pruned as departed, and recreated before
+        // the stale trial resolves.
+        index.record_classified_failure(&target, FailureClass::Transport, t1);
+        index.set_member_keys(HashSet::new());
+        assert!(index.shared.circuits.get(&target).is_none(), "closed departed entry prunes");
+        index.record_classified_failure(&target, FailureClass::Transport, t1);
+        assert_eq!(index.shared.circuits.get(&target).expect("recreated entry").failures, 1);
+
+        index.record_classified_failure_with(stale_guard, FailureClass::Transport, t1);
+        assert_eq!(
+            index.shared.circuits.get(&target).expect("member entry").failures,
+            1,
+            "a stale trial from the previous incarnation must not count"
         );
     }
 

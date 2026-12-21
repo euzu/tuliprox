@@ -101,6 +101,22 @@ pub struct InputCircuitEntry {
 pub struct CircuitSharedState {
     pub circuits: DashMap<MemberKey, CircuitEntry>,
     pub input_circuits: DashMap<Arc<str>, InputCircuitEntry>,
+    /// Monotonic source of member trial generations. A recreated member
+    /// entry gets a fresh generation, so a stale guard captured for the
+    /// previous entry never matches it. Zero stays the missing-entry
+    /// sentinel and is never handed out.
+    member_gen_counter: std::sync::atomic::AtomicU64,
+}
+
+impl CircuitSharedState {
+    pub(crate) fn next_member_gen(&self) -> u64 {
+        self.member_gen_counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed).wrapping_add(1)
+    }
+}
+
+/// A new member entry carrying a fresh trial generation.
+pub(crate) fn new_member_entry(shared: &CircuitSharedState) -> CircuitEntry {
+    CircuitEntry { trial_gen: shared.next_member_gen(), ..CircuitEntry::default() }
 }
 
 pub struct HalfOpenGuard {

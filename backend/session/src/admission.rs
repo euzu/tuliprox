@@ -430,17 +430,6 @@ async fn snapshot_pending_provider_release(
     Some(snapshot)
 }
 
-/// Ends the session behind a streamless eviction target. False when the
-/// session changed since capture and survives; the caller then skips
-/// later eviction strategies.
-async fn terminate_eviction_target(adm: &AdmissionCtx, username: &str, target: &crate::EvictionTarget) -> bool {
-    let ended = adm.active_users.terminate_eviction_session(username, target).await;
-    if !ended {
-        debug!("Eviction target for user {username} changed since capture, skipping eviction");
-    }
-    ended
-}
-
 /// Waits for a snapshotted provider release and clears its pending mark.
 /// False lets the caller reject: the allocation outlived the close timeout
 /// or the pending mark was already gone.
@@ -544,24 +533,29 @@ where
                 // as the request never waits for its own transport either.
                 let skip_socket_release =
                     target.session_token.is_some() && (!target.session_socket_bound || target.addr == *request_addr);
-                // Without the socket release the guard stays scoped to
-                // the evicted session; other sessions on the shared
-                // address keep their playback.
-                if skip_socket_release && target.session_identity.is_some() {
-                    adm.active_users
-                        .mark_recent_eviction_guard_for_session(username, &target, *request_addr, ttl)
-                        .await;
-                } else {
-                    adm.active_users.mark_recent_eviction_guard_for_addr(&target.addr, *request_addr, ttl).await;
-                }
                 let pending_release =
                     snapshot_pending_provider_release(adm, username, &target, skip_socket_release, request_addr).await;
-                if !skip_socket_release {
-                    adm.connection_manager.release_connection_as_preempted(&target.addr).await;
-                }
-                if !terminate_eviction_target(adm, username, &target).await {
+                // The fence, the guard insertion and the session removal
+                // commit in one write-lock section. Without the socket
+                // release the guard stays scoped to the evicted session;
+                // other sessions on the shared address keep their playback.
+                // A refused eviction publishes nothing and skips the
+                // socket release too, so a stream that attached after
+                // capture keeps playing. A target the address release or
+                // another path already ended reports AlreadyGone and
+                // falls through to the retry below.
+                let guard_for_session = skip_socket_release && target.session_identity.is_some();
+                let outcome = adm
+                    .active_users
+                    .guard_and_terminate_eviction_session(username, &target, *request_addr, ttl, guard_for_session)
+                    .await;
+                if outcome == crate::active_user_manager::EvictionOutcome::Survived {
+                    debug!("Eviction target for user {username} changed since capture, skipping eviction");
                     evictions_ineffective = true;
                     continue;
+                }
+                if !skip_socket_release {
+                    adm.connection_manager.release_connection_as_preempted(&target.addr).await;
                 }
                 // This request cannot wait for its own transport to close.
                 if !wait_pending_release(adm, username, &target, pending_release).await {

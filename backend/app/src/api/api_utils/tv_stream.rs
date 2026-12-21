@@ -387,9 +387,11 @@ async fn tv_ts_response_guarded(
             session_guard.activate_completed(created, identity);
         } else {
             // Activation already cleaned up its own session:
-            // the guard must not fire for a later retry.
+            // the guard must not fire for a later retry. The
+            // activation rejection answers with the admission
+            // marker, unlike a post-admission watch failure.
             session_guard.disarm();
-            return unavailable_response(TV_RETRY_AFTER_SECS);
+            return admission_exhausted_response(TV_RETRY_AFTER_SECS);
         }
     }
     let viewer_ttl = Duration::from_secs(get_hls_session_ttl_secs(app_state));
@@ -1880,6 +1882,51 @@ mod tests {
         }
         assert_eq!(instances.ts_supervisor(0).subscriber_count().await, 0);
         assert_eq!(state.active_users.user_connections(&user.username).await, 0);
+    }
+
+    #[tokio::test]
+    async fn ts_late_admission_rejection_carries_the_marker() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let (state, target, tv_input) = tv_test_state(temp.path());
+        let instances = FakeTvInstances::new(temp.path().join("fake-origin"), 2);
+        state.tv.register_fake_channel_for_test("test-tv::Prime", "test-tv", tv_channel_config(), &instances).await;
+        let user = test_user(1);
+
+        let first = entry_response(
+            &state,
+            &target,
+            &tv_input,
+            &user,
+            &fingerprint(55251),
+            UserConnectionPermission::Allowed,
+            false,
+        )
+        .await;
+        assert_eq!(first.status(), StatusCode::OK);
+        assert_eq!(state.active_users.user_connections(&user.username).await, 1);
+        assert_eq!(instances.ts_pipeline(0).starts(), 1);
+
+        // The slot is taken after admission already answered Allowed for
+        // this request shape: activation rejects late and the TS answer
+        // must carry the admission marker, not a plain watch failure.
+        let second = entry_response(
+            &state,
+            &target,
+            &tv_input,
+            &user,
+            &fingerprint_key("fp-late-device", 55252),
+            UserConnectionPermission::Allowed,
+            false,
+        )
+        .await;
+        assert_eq!(second.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(second.headers().get("retry-after").expect("retry-after"), "5");
+        assert_eq!(
+            second.headers().get(shared::model::HEADER_TULIPROX_REJECTION).expect("admission rejection marker"),
+            "admission_rejected"
+        );
+        assert_eq!(state.active_users.user_connections(&user.username).await, 1, "still one counted session");
+        assert_eq!(instances.ts_pipeline(0).starts(), 1, "late rejection starts no remuxer");
     }
 
     #[tokio::test]

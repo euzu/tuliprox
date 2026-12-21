@@ -675,7 +675,8 @@ mod tests {
                 audio_codec: shared::model::AudioCodec::AAC,
                 audio_channels: shared::model::AudioChannels::Stereo,
                 audio_language: None,
-                stored: false,
+                stored_video: false,
+                stored_audio: false,
             }),
             circuit: CircuitView::Closed,
         };
@@ -694,7 +695,8 @@ mod tests {
                 audio_codec: shared::model::AudioCodec::AAC,
                 audio_channels: shared::model::AudioChannels::Stereo,
                 audio_language: None,
-                stored: false,
+                stored_video: false,
+                stored_audio: false,
             }),
             circuit: CircuitView::Closed,
         };
@@ -713,7 +715,8 @@ mod tests {
                 audio_codec: shared::model::AudioCodec::AAC,
                 audio_channels: shared::model::AudioChannels::Stereo,
                 audio_language: None,
-                stored: false,
+                stored_video: false,
+                stored_audio: false,
             }),
             circuit: CircuitView::Closed,
         };
