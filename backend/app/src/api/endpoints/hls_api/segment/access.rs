@@ -22,6 +22,7 @@ use tuliprox_hls::api::{
     HlsLeasePlaybackMode, HlsLeaseStartupAdmissionState, HlsLogIdentity, HlsMediaActivityMarker, HlsMediaLeaseIdentity,
     HlsQosMeterInit, HlsQosRuntimeConfig, HlsSessionHandle, ProxySessionId,
 };
+use tuliprox_session::ResolvedIdentity;
 
 pub(in crate::api::endpoints::hls_api) fn log_hls_initial_strip_publication(
     proxy_session_id: &ProxySessionId,
@@ -232,7 +233,7 @@ pub(in crate::api::endpoints::hls_api) async fn hls_live_lease_identity_is_curre
 }
 
 pub(in crate::api::endpoints::hls_api) fn create_hls_cache_user_session_token(
-    identity: &str,
+    identity: &ResolvedIdentity,
     fingerprint: &Fingerprint,
     username: &str,
     virtual_id: u32,

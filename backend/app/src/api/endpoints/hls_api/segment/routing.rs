@@ -39,6 +39,7 @@ use std::sync::Arc;
 use tuliprox_repository::target_stream_item::{
     classify_virtual_id, member_to_m3u_item, member_to_xtream_item, ResolvedStreamTarget,
 };
+use tuliprox_session::ResolvedIdentity;
 
 pub(in crate::api::endpoints::hls_api) fn hls_stream_context_or_unavailable(
     item: &impl PlaylistEntry,
@@ -200,7 +201,7 @@ pub(in crate::api::endpoints::hls_api) async fn resolve_stream_channel(
 }
 
 pub(in crate::api::endpoints::hls_api) fn hls_entry_user_session_token(
-    identity: &str,
+    identity: &ResolvedIdentity,
     fingerprint: &Fingerprint,
     username: &str,
     virtual_id: u32,

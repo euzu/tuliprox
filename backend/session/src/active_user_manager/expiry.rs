@@ -16,11 +16,14 @@ use std::{
 };
 
 impl UserConnectionData {
-    pub(super) fn gc(&mut self) {
-        if self.sessions.len() > USER_SESSION_LIMIT {
-            self.sessions.sort_by_key(|e| std::cmp::Reverse(e.ts));
-            self.sessions.truncate(USER_SESSION_LIMIT);
+    /// Drops the oldest sessions past the per-user limit and returns their
+    /// tokens, so callers can prune state keyed by the removed sessions.
+    pub(super) fn gc(&mut self) -> Vec<String> {
+        if self.sessions.len() <= USER_SESSION_LIMIT {
+            return Vec::new();
         }
+        self.sessions.sort_by_key(|e| std::cmp::Reverse(e.ts));
+        self.sessions.drain(USER_SESSION_LIMIT..).map(|session| session.token).collect()
     }
 }
 
@@ -286,6 +289,7 @@ impl ActiveUserManager {
 
                 if remove_user {
                     user_connections.by_key.remove(&entry.username);
+                    user_connections.retain_live_tp_bindings(&entry.username, current_time_secs());
                 }
             }
         } // locks released here
@@ -346,31 +350,32 @@ impl ActiveUserManager {
                         .recent_socket_reentry_guards
                         .retain(|_, protection| protection.expires_at > now_instant);
                     user_connections.pending_member_bindings.retain(|_, (expires_at, _, _)| *expires_at > now_instant);
-                    for connection_data in user_connections.by_key.values_mut() {
+                    let mut removed_session_tokens: Vec<(String, Vec<String>)> = Vec::new();
+                    for (username, connection_data) in &mut user_connections.by_key {
                         Self::release_expired_session_reservations(connection_data, now);
-                        connection_data.sessions.retain(|s| now.saturating_sub(s.ts) < USER_CON_TTL);
+                        let mut removed = Vec::new();
+                        connection_data.sessions.retain(|s| {
+                            let keep = now.saturating_sub(s.ts) < USER_CON_TTL;
+                            if !keep {
+                                removed.push(s.token.clone());
+                            }
+                            keep
+                        });
+                        if !removed.is_empty() {
+                            removed_session_tokens.push((username.clone(), removed));
+                        }
+                    }
+                    for (username, tokens) in &removed_session_tokens {
+                        user_connections.prune_tp_bindings_for_removed(username, tokens);
                     }
                     user_connections.by_key.retain(|_k, v| {
                         v.connections > 0 || !v.streams.is_empty() || now.saturating_sub(v.ts) < USER_CON_TTL
                     });
-                    // Prune header bindings no live session carries; users without sessions lose theirs.
-                    {
-                        let UserConnections { ref by_key, ref mut tp_bindings, .. } = *user_connections;
-                        tp_bindings.retain(|username, bindings| {
-                            let Some(data) = by_key.get(username) else {
-                                return false;
-                            };
-                            bindings.retain(|_, ids| {
-                                ids.retain(|id| {
-                                    data.sessions.iter().any(|session| {
-                                        session.is_live()
-                                            && super::connections::tp_id_in_token(&session.token) == Some(id.as_str())
-                                    })
-                                });
-                                !ids.is_empty()
-                            });
-                            !bindings.is_empty()
-                        });
+                    // Prune header bindings that are not alive; a fresh binding
+                    // within the creation grace stays until its session lands.
+                    let binding_users: Vec<String> = user_connections.tp_bindings.keys().cloned().collect();
+                    for username in &binding_users {
+                        user_connections.retain_live_tp_bindings(username, now);
                     }
                     let UserConnections { ref by_key, ref mut key_by_addr, .. } = *user_connections;
                     key_by_addr.retain(|addr, registration| {

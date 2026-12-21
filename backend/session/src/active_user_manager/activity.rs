@@ -8,12 +8,41 @@ use shared::{
     utils::{current_time_secs, sanitize_sensitive_info, Internable},
 };
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
+    fmt,
     net::SocketAddr,
     sync::{atomic::AtomicBool, Arc},
     time::{Duration, Instant},
 };
 use tuliprox_core::{model::Fingerprint, utils::debug_if_enabled};
+
+/// The identity component one request resolved to: a header session id, or
+/// the classic fingerprint key. Typed so a classic key that happens to start
+/// with `tp:` (a forwarded IP value) never reads as a header identity.
+#[derive(Clone, PartialEq, Eq)]
+pub enum ResolvedIdentity {
+    Tp(String),
+    Classic(String),
+}
+
+impl ResolvedIdentity {
+    /// The `tp:<id>` or classic key form embedded in session tokens.
+    pub fn component(&self) -> String {
+        match self {
+            Self::Tp(id) => format!("tp:{id}"),
+            Self::Classic(key) => key.clone(),
+        }
+    }
+}
+
+impl fmt::Debug for ResolvedIdentity {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Tp(id) => write!(formatter, "Tp({})", tuliprox_core::model::short_hash_for_log(id)),
+            Self::Classic(key) => formatter.debug_tuple("Classic").field(key).finish(),
+        }
+    }
+}
 
 impl ActiveUserManager {
     pub(super) fn new_user_session(params: &UserSessionParams<'_>) -> UserSession {
@@ -209,6 +238,7 @@ impl ActiveUserManager {
             // and are removed again; a pre-existing session keeps its state untouched.
             if entry_created {
                 user_connections.by_key.remove(&username);
+                user_connections.prune_tp_bindings_for_removed(&username, std::slice::from_ref(&token));
             }
             return Err(token);
         }
@@ -228,6 +258,7 @@ impl ActiveUserManager {
             );
             if entry_created {
                 user_connections.by_key.remove(&username);
+                user_connections.prune_tp_bindings_for_removed(&username, &[session_token.to_string()]);
             }
             return Err(session_token.to_string());
         }
@@ -249,8 +280,9 @@ impl ActiveUserManager {
         });
         let token = session.token.clone();
         let identity = session.identity();
-        connection_data.add_session(session);
+        let dropped_tokens = connection_data.add_session(session);
         let divergence_snapshot = Self::collect_divergence_snapshot(connection_data, &username);
+        user_connections.prune_tp_bindings_for_removed(&username, &dropped_tokens);
         drop(user_connections);
         self.log_divergence_snapshot(divergence_snapshot).await;
         Ok((token, identity))
@@ -304,30 +336,48 @@ impl ActiveUserManager {
     }
 
     /// Resolves the identity component of a session token for one request.
-    /// With the header id: records the (classic key, id) binding under the
-    /// write lock and returns `tp:<id>`. Without it: returns `tp:<id>` when
-    /// exactly one id is bound to the classic key, else the classic key.
-    /// No session token ever changes; callers build tokens from the result.
-    pub async fn resolve_identity(&self, username: &str, fingerprint: &Fingerprint) -> String {
+    /// With the header id: records the (classic key, id) binding with its
+    /// last-seen time under the write lock and returns the header identity.
+    /// Without it: returns the header identity when exactly one alive id is
+    /// bound to the classic key, else the classic key. A binding is alive
+    /// while a live session carries its id or its last-seen is within the
+    /// creation grace. No session token ever changes; callers build tokens
+    /// from the result.
+    pub async fn resolve_identity(&self, username: &str, fingerprint: &Fingerprint) -> ResolvedIdentity {
         if let Some(id) = &fingerprint.tp_session_id {
             let mut connections = self.write_connections().await;
-            connections
-                .tp_bindings
-                .entry(username.to_string())
-                .or_default()
-                .entry(fingerprint.key.clone())
-                .or_default()
-                .insert(id.to_string());
-            return format!("tp:{id}");
+            connections.insert_tp_binding(username, &fingerprint.key, id, current_time_secs());
+            return ResolvedIdentity::Tp(id.to_string());
         }
         let connections = self.connections.read().await;
-        let bound = connections.tp_bindings.get(username).and_then(|by_key| by_key.get(&fingerprint.key));
-        if bound.is_some_and(|ids| ids.len() == 1) {
-            if let Some(id) = bound.and_then(|ids| ids.iter().next()) {
-                return format!("tp:{id}");
-            }
+        let now = current_time_secs();
+        let alive: Vec<&String> = connections
+            .tp_bindings
+            .get(username)
+            .and_then(|by_key| by_key.get(&fingerprint.key))
+            .map(|ids| {
+                ids.iter()
+                    .filter(|(id, last_seen)| connections.tp_binding_alive(username, id, **last_seen, now))
+                    .map(|(id, _)| id)
+                    .collect()
+            })
+            .unwrap_or_default();
+        match alive.as_slice() {
+            [id] => ResolvedIdentity::Tp((*id).clone()),
+            _ => ResolvedIdentity::Classic(fingerprint.key.clone()),
         }
-        fingerprint.key.clone()
+    }
+
+    /// Clears every header binding of one user (proxy-user delete flow).
+    pub async fn clear_user_tp_bindings(&self, username: &str) {
+        self.write_connections().await.clear_user_tp_bindings(username);
+    }
+
+    /// Keeps only the header bindings of the given configured users. A user
+    /// removed from the config loses theirs, so a later user with the same
+    /// name starts without inherited bindings.
+    pub async fn retain_tp_binding_users(&self, usernames: &HashSet<String>) {
+        self.write_connections().await.retain_tp_binding_users(usernames);
     }
 
     pub async fn get_and_update_user_session(&self, username: &str, token: &str) -> Option<UserSession> {

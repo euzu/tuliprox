@@ -1149,6 +1149,7 @@ impl ActiveUserManager {
             }
             if user_removed {
                 user_connections.by_key.remove(username);
+                user_connections.retain_live_tp_bindings(username, current_time_secs());
             }
 
             (connection_changed, user_removed, promotions, divergence_snapshot)
@@ -1198,6 +1199,7 @@ impl ActiveUserManager {
 
             if user_removed {
                 user_connections.by_key.remove(username);
+                user_connections.retain_live_tp_bindings(username, current_time_secs());
             }
 
             (connection_changed, user_removed, promotions, divergence_snapshot, removed_streams)

@@ -339,7 +339,7 @@ impl ActiveProviderManager {
             log::debug!(
                 "Provider admission rejected: reason=ReservedForOther conflict=provider-capacity account={} owner={} active_connections={current_connections} limit={max_connections} idle_foreign_reserved_slots={idle_foreign_reservations}",
                 sanitize_sensitive_info(provider_name.as_ref()),
-                session_owner.map_or_else(|| "<none>".to_string(), |owner| sanitize_sensitive_info(&tuliprox_core::model::session_token_for_log(owner)).into_owned()),
+                session_owner.map_or_else(|| "<none>".to_string(), tuliprox_core::model::session_token_for_log),
             );
         }
         blocked

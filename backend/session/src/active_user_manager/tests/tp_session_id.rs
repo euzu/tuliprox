@@ -1,4 +1,5 @@
 use super::{ActiveUserManager, CreateUserSessionParams, PlaybackLifecycle};
+use crate::ResolvedIdentity;
 use arc_swap::ArcSwapOption;
 use shared::model::UserConnectionPermission;
 use std::{net::SocketAddr, sync::Arc};
@@ -10,6 +11,10 @@ const CLASSIC_KEY: &str = "198.51.100.1|agent-1";
 const CLASSIC: &str = "198.51.100.1|agent-1|alice|42";
 const MASTER_ONE: &str = "tp:start-1|alice|42";
 const MASTER_TWO: &str = "tp:start-2|alice|42";
+
+fn tp(id: &str) -> ResolvedIdentity { ResolvedIdentity::Tp(id.to_string()) }
+
+fn classic() -> ResolvedIdentity { ResolvedIdentity::Classic(CLASSIC_KEY.to_string()) }
 
 fn test_manager() -> ActiveUserManager {
     let config = Config::default();
@@ -68,14 +73,14 @@ async fn header_then_header_less_same_fingerprint_same_token_one_slot() {
     let addr = addr();
 
     let identity = manager.resolve_identity(USERNAME, &fingerprint(Some("start-1"))).await;
-    assert_eq!(identity, "tp:start-1");
-    let token = format!("{identity}|{USERNAME}|42");
+    assert_eq!(identity, tp("start-1"));
+    let token = format!("{}|{USERNAME}|42", identity.component());
     assert_eq!(token, MASTER_ONE);
     assert_eq!(manager.create_user_session(params(&user, &addr, &token, false)).await, MASTER_ONE);
 
     let identity = manager.resolve_identity(USERNAME, &fingerprint(None)).await;
-    assert_eq!(identity, "tp:start-1");
-    let token = format!("{identity}|{USERNAME}|42");
+    assert_eq!(identity, tp("start-1"));
+    let token = format!("{}|{USERNAME}|42", identity.component());
     assert_eq!(manager.create_user_session(params(&user, &addr, &token, false)).await, MASTER_ONE);
     assert_eq!(session_tokens(&manager).await, vec![MASTER_ONE.to_string()]);
 }
@@ -86,12 +91,12 @@ async fn two_ids_on_one_fingerprint_header_less_gets_classic_identity() {
     let user = test_user();
     let addr = addr();
 
-    assert_eq!(manager.resolve_identity(USERNAME, &fingerprint(Some("start-1"))).await, "tp:start-1");
+    assert_eq!(manager.resolve_identity(USERNAME, &fingerprint(Some("start-1"))).await, tp("start-1"));
     assert_eq!(manager.create_user_session(params(&user, &addr, MASTER_ONE, false)).await, MASTER_ONE);
-    assert_eq!(manager.resolve_identity(USERNAME, &fingerprint(Some("start-2"))).await, "tp:start-2");
+    assert_eq!(manager.resolve_identity(USERNAME, &fingerprint(Some("start-2"))).await, tp("start-2"));
     assert_eq!(manager.create_user_session(params(&user, &addr, MASTER_TWO, false)).await, MASTER_TWO);
 
-    assert_eq!(manager.resolve_identity(USERNAME, &fingerprint(None)).await, CLASSIC_KEY);
+    assert_eq!(manager.resolve_identity(USERNAME, &fingerprint(None)).await, classic());
     assert_eq!(manager.create_user_session(params(&user, &addr, CLASSIC, false)).await, CLASSIC);
     assert_eq!(
         session_tokens(&manager).await,
@@ -106,8 +111,8 @@ async fn header_less_only_classic_token_is_byte_identical() {
     let addr = addr();
 
     let identity = manager.resolve_identity(USERNAME, &fingerprint(None)).await;
-    assert_eq!(identity, CLASSIC_KEY);
-    let token = format!("{identity}|{USERNAME}|42");
+    assert_eq!(identity, classic());
+    let token = format!("{}|{USERNAME}|42", identity.component());
     assert_eq!(token, CLASSIC);
     assert_eq!(manager.create_user_session(params(&user, &addr, &token, false)).await, CLASSIC);
     assert_eq!(session_tokens(&manager).await, vec![CLASSIC.to_string()]);
@@ -119,10 +124,10 @@ async fn header_less_session_is_not_merged_into_later_header_session() {
     let user = test_user();
     let addr = addr();
 
-    assert_eq!(manager.resolve_identity(USERNAME, &fingerprint(None)).await, CLASSIC_KEY);
+    assert_eq!(manager.resolve_identity(USERNAME, &fingerprint(None)).await, classic());
     assert_eq!(manager.create_user_session(params(&user, &addr, CLASSIC, false)).await, CLASSIC);
 
-    assert_eq!(manager.resolve_identity(USERNAME, &fingerprint(Some("start-1"))).await, "tp:start-1");
+    assert_eq!(manager.resolve_identity(USERNAME, &fingerprint(Some("start-1"))).await, tp("start-1"));
     assert_eq!(manager.create_user_session(params(&user, &addr, MASTER_ONE, false)).await, MASTER_ONE);
     assert_eq!(session_tokens(&manager).await, vec![CLASSIC.to_string(), MASTER_ONE.to_string()]);
 }
@@ -134,7 +139,7 @@ async fn socket_bound_and_catchup_tokens_keep_scope_with_tp_identity() {
     let addr_one: SocketAddr = "198.51.100.1:5000".parse().unwrap();
     let addr_two: SocketAddr = "198.51.100.1:5001".parse().unwrap();
 
-    assert_eq!(manager.resolve_identity(USERNAME, &fingerprint(Some("start-1"))).await, "tp:start-1");
+    assert_eq!(manager.resolve_identity(USERNAME, &fingerprint(Some("start-1"))).await, tp("start-1"));
     let socket_one = "tp:start-1@198.51.100.1:5000|alice|42";
     let socket_two = "tp:start-1@198.51.100.1:5001|alice|42";
     assert_eq!(manager.create_user_session(params(&user, &addr_one, socket_one, true)).await, socket_one);
@@ -143,7 +148,7 @@ async fn socket_bound_and_catchup_tokens_keep_scope_with_tp_identity() {
     let catchup_one = "catchup|tp:start-1|alice|42|archive|1";
     let catchup_two = "catchup|tp:start-1|alice|42|archive|2";
     assert_eq!(manager.create_user_session(params(&user, &addr_one, catchup_one, false)).await, catchup_one);
-    assert_eq!(manager.create_user_session(params(&user, &addr_one, catchup_two, false)).await, catchup_two);
+    assert_eq!(manager.create_user_session(params(&user, &addr_two, catchup_two, false)).await, catchup_two);
 
     assert_eq!(
         session_tokens(&manager).await,
@@ -158,11 +163,14 @@ async fn sealed_hls_tp_session_is_found_by_sealed_token_without_header() {
     let addr = addr();
     let sealed = "tp:start-1|alice|42|hls|0123456789abcdef";
 
-    assert_eq!(manager.resolve_identity(USERNAME, &fingerprint(Some("start-1"))).await, "tp:start-1");
+    assert_eq!(manager.resolve_identity(USERNAME, &fingerprint(Some("start-1"))).await, tp("start-1"));
     assert_eq!(manager.create_user_session(params(&user, &addr, sealed, false)).await, sealed);
 
     let roaming = Fingerprint::new("203.0.113.9|agent-2".to_string(), "203.0.113.9".to_string(), addr);
-    assert_eq!(manager.resolve_identity(USERNAME, &roaming).await, "203.0.113.9|agent-2");
+    assert_eq!(
+        manager.resolve_identity(USERNAME, &roaming).await,
+        ResolvedIdentity::Classic("203.0.113.9|agent-2".to_string())
+    );
     let found = manager.get_user_session(USERNAME, sealed).await.expect("sealed session");
     assert_eq!(found.token, sealed);
 }
@@ -176,14 +184,23 @@ async fn gc_prunes_bindings_when_no_live_session_carries_the_id() {
     let user = test_user();
     let addr = addr();
 
-    assert_eq!(manager.resolve_identity(USERNAME, &fingerprint(Some("start-1"))).await, "tp:start-1");
+    assert_eq!(manager.resolve_identity(USERNAME, &fingerprint(Some("start-1"))).await, tp("start-1"));
     assert_eq!(manager.create_user_session(params(&user, &addr, MASTER_ONE, false)).await, MASTER_ONE);
-    assert_eq!(manager.resolve_identity(USERNAME, &fingerprint(None)).await, "tp:start-1");
+    assert_eq!(manager.resolve_identity(USERNAME, &fingerprint(None)).await, tp("start-1"));
 
     {
         let mut connections = manager.connections.write().await;
         let data = connections.by_key.get_mut(USERNAME).unwrap();
         data.sessions[0].lifecycle = PlaybackLifecycle::Expired;
+        let last_seen = connections
+            .tp_bindings
+            .get_mut(USERNAME)
+            .unwrap()
+            .get_mut(CLASSIC_KEY)
+            .unwrap()
+            .get_mut("start-1")
+            .unwrap();
+        *last_seen = current_time_secs().saturating_sub(super::TP_BINDING_GRACE_SECS + 1);
     }
     if let Some(gc_ts) = &manager.gc_ts {
         gc_ts.store(current_time_secs().saturating_sub(super::USER_GC_TTL + 1), Ordering::Release);
@@ -193,7 +210,121 @@ async fn gc_prunes_bindings_when_no_live_session_carries_the_id() {
     let connections = manager.connections.read().await;
     assert_eq!(connections.tp_bindings.get(USERNAME), None);
     drop(connections);
-    assert_eq!(manager.resolve_identity(USERNAME, &fingerprint(None)).await, CLASSIC_KEY);
+    assert_eq!(manager.resolve_identity(USERNAME, &fingerprint(None)).await, classic());
+}
+
+#[tokio::test]
+async fn gc_before_session_insert_keeps_the_fresh_binding() {
+    use shared::utils::current_time_secs;
+    use std::sync::atomic::Ordering;
+
+    let manager = test_manager();
+    let user = test_user();
+    let addr = addr();
+
+    // The header request binds the id; the GC runs before the session
+    // insert (`create_user_session` calls it first) and must not wipe the
+    // binding that has no session yet.
+    assert_eq!(manager.resolve_identity(USERNAME, &fingerprint(Some("start-1"))).await, tp("start-1"));
+    if let Some(gc_ts) = &manager.gc_ts {
+        gc_ts.store(current_time_secs().saturating_sub(super::USER_GC_TTL + 1), Ordering::Release);
+    }
+    manager.gc();
+
+    assert_eq!(manager.create_user_session(params(&user, &addr, MASTER_ONE, false)).await, MASTER_ONE);
+    assert_eq!(manager.resolve_identity(USERNAME, &fingerprint(None)).await, tp("start-1"));
+    assert_eq!(session_tokens(&manager).await, vec![MASTER_ONE.to_string()]);
+}
+
+#[tokio::test]
+async fn restart_s1_to_s2_header_less_resolves_to_s2_after_s1_session_ended() {
+    let manager = test_manager();
+    let user = test_user();
+    let addr = addr();
+
+    assert_eq!(manager.resolve_identity(USERNAME, &fingerprint(Some("start-1"))).await, tp("start-1"));
+    assert_eq!(manager.create_user_session(params(&user, &addr, MASTER_ONE, false)).await, MASTER_ONE);
+    // The app restarts and binds a new id on the same fingerprint.
+    assert_eq!(manager.resolve_identity(USERNAME, &fingerprint(Some("start-2"))).await, tp("start-2"));
+    assert_eq!(manager.create_user_session(params(&user, &addr, MASTER_TWO, false)).await, MASTER_TWO);
+    assert_eq!(manager.resolve_identity(USERNAME, &fingerprint(None)).await, classic());
+
+    assert!(manager.terminate_session(USERNAME, MASTER_ONE).await);
+    assert_eq!(manager.resolve_identity(USERNAME, &fingerprint(None)).await, tp("start-2"));
+    assert_eq!(session_tokens(&manager).await, vec![MASTER_TWO.to_string()]);
+}
+
+#[tokio::test]
+async fn binding_cap_drops_the_oldest_last_seen() {
+    use shared::utils::current_time_secs;
+
+    let manager = test_manager();
+    let now = current_time_secs();
+    for index in 0..super::USER_SESSION_LIMIT {
+        let id = format!("start-{index}");
+        assert_eq!(manager.resolve_identity(USERNAME, &fingerprint(Some(&id))).await, tp(&id));
+    }
+    {
+        let mut connections = manager.connections.write().await;
+        let ids = connections.tp_bindings.get_mut(USERNAME).unwrap().get_mut(CLASSIC_KEY).unwrap();
+        assert_eq!(ids.len(), super::USER_SESSION_LIMIT);
+        ids.insert("start-0".to_string(), now.saturating_sub(120));
+        for index in 1..super::USER_SESSION_LIMIT {
+            ids.insert(format!("start-{index}"), now);
+        }
+    }
+
+    assert_eq!(manager.resolve_identity(USERNAME, &fingerprint(Some("start-new"))).await, tp("start-new"));
+
+    let connections = manager.connections.read().await;
+    let ids = connections.tp_bindings.get(USERNAME).unwrap().get(CLASSIC_KEY).unwrap();
+    assert_eq!(ids.len(), super::USER_SESSION_LIMIT);
+    assert!(!ids.contains_key("start-0"));
+    assert!(ids.contains_key("start-1"));
+    assert!(ids.contains_key("start-new"));
+}
+
+#[tokio::test]
+async fn clear_and_retain_drop_user_bindings() {
+    use std::collections::HashSet;
+
+    let manager = test_manager();
+
+    assert_eq!(manager.resolve_identity(USERNAME, &fingerprint(Some("start-1"))).await, tp("start-1"));
+    let bob = Fingerprint::new("203.0.113.9|agent-9".to_string(), "203.0.113.9".to_string(), addr())
+        .with_tp_session_id(Some(Arc::from("bob-1")));
+    assert_eq!(manager.resolve_identity("bob", &bob).await, tp("bob-1"));
+
+    manager.retain_tp_binding_users(&HashSet::from(["bob".to_string()])).await;
+    assert_eq!(manager.resolve_identity(USERNAME, &fingerprint(None)).await, classic());
+    assert_eq!(
+        manager.resolve_identity("bob", &Fingerprint::new(bob.key.clone(), bob.client_ip.clone(), bob.addr)).await,
+        tp("bob-1")
+    );
+
+    manager.clear_user_tp_bindings("bob").await;
+    assert_eq!(
+        manager.resolve_identity("bob", &Fingerprint::new(bob.key.clone(), bob.client_ip.clone(), bob.addr)).await,
+        ResolvedIdentity::Classic(bob.key.clone())
+    );
+    let connections = manager.connections.read().await;
+    assert!(connections.tp_bindings.is_empty());
+}
+
+#[tokio::test]
+async fn forwarded_ip_starting_with_tp_stays_classic() {
+    use axum::http::{HeaderMap, HeaderValue};
+
+    let manager = test_manager();
+    let mut headers = HeaderMap::new();
+    headers.insert("user-agent", HeaderValue::from_static("agent-1"));
+    headers.insert("x-real-ip", HeaderValue::from_static("tp:foo"));
+    let fp = Fingerprint::from_headers_and_addr(&headers, addr());
+    assert_eq!(fp.key, "tp:foo|agent-1");
+    assert_eq!(fp.tp_session_id, None);
+    assert_eq!(manager.resolve_identity(USERNAME, &fp).await, ResolvedIdentity::Classic("tp:foo|agent-1".to_string()));
+    let connections = manager.connections.read().await;
+    assert!(connections.tp_bindings.is_empty());
 }
 
 #[tokio::test]
@@ -207,7 +338,11 @@ async fn invalid_header_ids_resolve_to_classic_without_binding() {
         headers.insert("x-tp-session-id", HeaderValue::from_str(value).unwrap());
         let fp = Fingerprint::from_headers_and_addr(&headers, addr());
         assert_eq!(fp.tp_session_id, None, "value: {value}");
-        assert_eq!(manager.resolve_identity(USERNAME, &fp).await, "198.51.100.1|agent-1", "value: {value}");
+        assert_eq!(
+            manager.resolve_identity(USERNAME, &fp).await,
+            ResolvedIdentity::Classic("198.51.100.1|agent-1".to_string()),
+            "value: {value}"
+        );
     }
     let connections = manager.connections.read().await;
     assert!(connections.tp_bindings.is_empty());
@@ -241,7 +376,7 @@ async fn session_token_logs_do_not_contain_raw_tp_id() {
     let user = test_user();
     let addr = addr();
 
-    assert_eq!(manager.resolve_identity(USERNAME, &fingerprint(Some("start-1"))).await, "tp:start-1");
+    assert_eq!(manager.resolve_identity(USERNAME, &fingerprint(Some("start-1"))).await, tp("start-1"));
     assert_eq!(manager.create_user_session(params(&user, &addr, MASTER_ONE, false)).await, MASTER_ONE);
     if let Ok(mut captured) = CAPTURED_LOGS.lock() {
         captured.clear();

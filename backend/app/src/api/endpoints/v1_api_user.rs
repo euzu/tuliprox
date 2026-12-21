@@ -251,6 +251,7 @@ async fn save_config_api_proxy_user(
     // Point the music state store at the published accounts. State
     // files of accounts that are not published stay on disk.
     app_state.subsonic_users.sync_accounts(&new_api_proxy);
+    crate::api::api_utils::sync_tp_bindings_with_config(&app_state).await;
     // Only after the write succeeded and the new config is live: an event
     // published before the store could describe a state no reader can see.
     app_state.event_manager.send_event(EventMessage::UserLifecycle(UserLifecycleEvent::new(
@@ -379,6 +380,9 @@ async fn delete_config_api_proxy_user(
             // A password change does not reach this path and keeps
             // the state.
             app_state.subsonic_users.sync_accounts(&new_api_proxy);
+            // The deleted username leaves its header bindings behind unless
+            // they go here; a recreated user must not inherit them.
+            app_state.active_users.clear_user_tp_bindings(&username).await;
             if let Some(key) = &deleted_music_key {
                 let still_used = new_api_proxy
                     .user

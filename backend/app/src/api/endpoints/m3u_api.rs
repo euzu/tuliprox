@@ -49,7 +49,7 @@ use shared::{
 };
 use std::{borrow::Cow, sync::Arc};
 use tuliprox_repository::target_stream_item::{classify_virtual_id, member_to_m3u_item, ResolvedStreamTarget};
-use tuliprox_session::failover_group::FailureClass;
+use tuliprox_session::{failover_group::FailureClass, ResolvedIdentity};
 
 async fn m3u_api(
     user: Arc<ProxyUserCredentials>,
@@ -159,7 +159,7 @@ fn effective_playback_extension<'a>(
 }
 
 pub(crate) fn m3u_stream_session_key(
-    identity: &str,
+    identity: &ResolvedIdentity,
     fingerprint: &Fingerprint,
     username: &str,
     session_vid: u32,
@@ -1559,19 +1559,22 @@ async fn m3u_api_catchup(
             return outcome.into_response();
         }
 
-        let session_vid = classified.group().map_or(cand_pli.virtual_id.get(), |g| g.group_vid.get());
-        let identity = app_state.active_users.resolve_identity(&user.username, &fingerprint).await;
-        let session_key =
-            create_m3u_catchup_session_key(&identity, &user.username, session_vid, &archive_discriminator);
-        handle_stream_failure_for_group(
-            &app_state,
-            &user.username,
-            session_key.as_str(),
-            outcome.failure_class,
-            classified.group().map(|g| &**g),
-            cand_pli.virtual_id,
-        )
-        .await;
+        // A failed HEAD probe stays read-only: no binding, no failure handling.
+        if method != axum::http::Method::HEAD {
+            let session_vid = classified.group().map_or(cand_pli.virtual_id.get(), |g| g.group_vid.get());
+            let identity = app_state.active_users.resolve_identity(&user.username, &fingerprint).await;
+            let session_key =
+                create_m3u_catchup_session_key(&identity, &user.username, session_vid, &archive_discriminator);
+            handle_stream_failure_for_group(
+                &app_state,
+                &user.username,
+                session_key.as_str(),
+                outcome.failure_class,
+                classified.group().map(|g| &**g),
+                cand_pli.virtual_id,
+            )
+            .await;
+        }
         last_response = Some(outcome.into_response());
     }
 

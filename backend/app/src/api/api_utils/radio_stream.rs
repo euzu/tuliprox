@@ -32,6 +32,7 @@ use shared::{
 };
 use std::sync::Arc;
 use tuliprox_channels::{audio::icy::DEFAULT_METAINT, CodecKind, FanoutError, IcyInterleaver};
+use tuliprox_session::ResolvedIdentity;
 
 /// Resolves the station id of a playlist item, when the item is a
 /// station item. The decision never reads the mappable `url`: a
@@ -308,7 +309,7 @@ pub(crate) async fn radio_head_info_for_station(
 }
 
 fn station_session_token(
-    identity: &str,
+    identity: &ResolvedIdentity,
     fingerprint: &Fingerprint,
     username: &str,
     station: &VisibleRadioStation,
@@ -493,9 +494,10 @@ mod tests {
             xtream_item: None,
             m3u_item: None,
         };
+        let identity = ResolvedIdentity::Classic(fp.key.clone());
         assert_ne!(
-            station_session_token(&fp.key, &fp, "alice", &jazz),
-            station_session_token(&fp.key, &fp, "alice", &blues),
+            station_session_token(&identity, &fp, "alice", &jazz),
+            station_session_token(&identity, &fp, "alice", &blues),
             "distinct subsonic-only stations must not collide on virtual_id 0"
         );
     }

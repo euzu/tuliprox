@@ -2,7 +2,7 @@ use super::{
     get_adaptive_session_ttl_secs, release_session_addr, ActiveUserConnectionParams, ActiveUserManager,
     AdmissionRejectionReason, ConnectionAdmission, DeferredWakes, MemberBinding, PlaybackLifecycle, ReleasedConnection,
     SessionChangeSignal, SessionIdentity, SessionProviderHeaders, StreamRequestClaim, StreamRequestDetach, UserSession,
-    DIVERGENCE_CACHE_CAPACITY, ENDED_SESSION_RECREATE_BLOCK,
+    DIVERGENCE_CACHE_CAPACITY, ENDED_SESSION_RECREATE_BLOCK, TP_BINDING_GRACE_SECS, USER_SESSION_LIMIT,
 };
 use crate::{
     active_provider_manager::ConnectionKind, connection_manager::CleanupEvent, stream::uses_direct_body_idle_timeout,
@@ -247,9 +247,11 @@ impl UserConnectionData {
         }
     }
 
-    pub(super) fn add_session(&mut self, session: UserSession) {
-        self.gc();
+    /// Adds a session and returns the tokens the gc dropped past the limit.
+    pub(super) fn add_session(&mut self, session: UserSession) -> Vec<String> {
+        let dropped = self.gc();
         self.sessions.push(session);
+        dropped
     }
 
     pub(super) fn release_addr_from_sessions(&mut self, addr: &SocketAddr) -> HashMap<String, Option<SocketAddr>> {
@@ -415,6 +417,107 @@ impl UserConnections {
     ) -> Option<(&UserConnectionData, &UserSession)> {
         self.live_session(username, token).filter(|(_, session)| session.identity() == identity)
     }
+
+    /// True while a live session of the user carries the header id.
+    fn tp_id_has_live_session(&self, username: &str, id: &str) -> bool {
+        self.by_key.get(username).is_some_and(|data| {
+            data.sessions.iter().any(|session| session.is_live() && tp_id_in_token(&session.token) == Some(id))
+        })
+    }
+
+    /// A binding is alive while a live session carries its id, or while its
+    /// last-seen sits within the creation grace (the session insert follows
+    /// the bind, so a fresh binding has no session yet).
+    pub(super) fn tp_binding_alive(&self, username: &str, id: &str, last_seen: u64, now: u64) -> bool {
+        self.tp_id_has_live_session(username, id) || now.saturating_sub(last_seen) < TP_BINDING_GRACE_SECS
+    }
+
+    /// Records one binding at `now`, refreshing its last-seen. Past the
+    /// per-user cap the bindings with the oldest last-seen go first.
+    pub(super) fn insert_tp_binding(&mut self, username: &str, key: &str, id: &str, now: u64) {
+        let by_key = self.tp_bindings.entry(username.to_string()).or_default();
+        by_key.entry(key.to_string()).or_default().insert(id.to_string(), now);
+        let total: usize = by_key.values().map(HashMap::len).sum();
+        if total > USER_SESSION_LIMIT {
+            let mut oldest: Vec<(u64, String, String)> = by_key
+                .iter()
+                .flat_map(|(key, ids)| ids.iter().map(move |(id, last_seen)| (*last_seen, key.clone(), id.clone())))
+                .collect();
+            oldest.sort();
+            for (_, key, id) in oldest.iter().take(total - USER_SESSION_LIMIT) {
+                if let Some(ids) = by_key.get_mut(key) {
+                    ids.remove(id);
+                }
+            }
+            by_key.retain(|_, ids| !ids.is_empty());
+        }
+    }
+
+    /// Drops the bindings of one user that are not alive at `now`.
+    pub(super) fn retain_live_tp_bindings(&mut self, username: &str, now: u64) {
+        let live_ids: HashSet<String> = self
+            .by_key
+            .get(username)
+            .map(|data| {
+                data.sessions
+                    .iter()
+                    .filter(|session| session.is_live())
+                    .filter_map(|session| tp_id_in_token(&session.token).map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default();
+        self.tp_bindings.retain(|user, bindings| {
+            if user != username {
+                return true;
+            }
+            bindings.retain(|_, ids| {
+                ids.retain(|id, last_seen| {
+                    live_ids.contains(id) || now.saturating_sub(*last_seen) < TP_BINDING_GRACE_SECS
+                });
+                !ids.is_empty()
+            });
+            !bindings.is_empty()
+        });
+    }
+
+    /// Drops the header ids of removed sessions at once, unless another
+    /// live session of the user still carries the id.
+    pub(super) fn prune_tp_bindings_for_removed(&mut self, username: &str, removed_tokens: &[String]) {
+        if !self.tp_bindings.contains_key(username) {
+            return;
+        }
+        let removed_ids: Vec<String> =
+            removed_tokens.iter().filter_map(|token| tp_id_in_token(token).map(str::to_string)).collect();
+        if removed_ids.is_empty() {
+            return;
+        }
+        let UserConnections { by_key, tp_bindings, .. } = self;
+        let Some(bindings) = tp_bindings.get_mut(username) else { return };
+        for id in &removed_ids {
+            let still_live = by_key.get(username).is_some_and(|data| {
+                data.sessions
+                    .iter()
+                    .any(|session| session.is_live() && tp_id_in_token(&session.token) == Some(id.as_str()))
+            });
+            if !still_live {
+                for ids in bindings.values_mut() {
+                    ids.remove(id);
+                }
+            }
+        }
+        bindings.retain(|_, ids| !ids.is_empty());
+        if bindings.is_empty() {
+            tp_bindings.remove(username);
+        }
+    }
+
+    /// Clears every header binding of one user (user delete, config removal).
+    pub(super) fn clear_user_tp_bindings(&mut self, username: &str) { self.tp_bindings.remove(username); }
+
+    /// Keeps only the bindings of the given configured users.
+    pub(super) fn retain_tp_binding_users(&mut self, usernames: &HashSet<String>) {
+        self.tp_bindings.retain(|username, _| usernames.contains(username));
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -432,12 +535,13 @@ pub(super) struct UserConnections {
     pub(super) ended_sessions: HashMap<String, Instant>,
     pub(super) recent_socket_reentry_guards: HashMap<String, RecentWinnerProtection>,
     pub(super) pending_member_bindings: HashMap<String, (Instant, MemberBinding, u64)>,
-    /// Header session bindings per user: classic fingerprint key to header ids.
-    /// One entry per (user, classic key, header id). The session GC prunes an
-    /// entry when no live session of the user carries the header id, and drops
-    /// a user with no live sessions, so the table stays within the per-user
-    /// session cap in live use.
-    pub(super) tp_bindings: HashMap<String, HashMap<String, HashSet<String>>>,
+    /// Header session bindings per user: classic fingerprint key to header
+    /// ids with their last-seen unix time. Bound: at most `USER_SESSION_LIMIT`
+    /// bindings per user (insert drops the oldest past the cap); a binding
+    /// lives while a live session of the user carries its id or its last-seen
+    /// is within the creation grace, and session removal prunes its ids at
+    /// once when no other live session carries them.
+    pub(super) tp_bindings: HashMap<String, HashMap<String, HashMap<String, u64>>>,
     pub(super) by_key: HashMap<String, UserConnectionData>,
     pub(super) key_by_addr: HashMap<SocketAddr, SocketRegistration>,
 }
@@ -874,6 +978,7 @@ impl ActiveUserManager {
             let mut preserved_updates = Vec::new();
             let mut promotions = Vec::new();
             let mut connection_count_changed = false;
+            let mut removed_tp_prunes: Vec<(String, Vec<String>)> = Vec::new();
             for username in &disconnected_users {
                 if let Some(connection_data) = user_connections.by_key.get_mut(username) {
                     let previous_connection_count = connection_data.connections;
@@ -948,6 +1053,7 @@ impl ActiveUserManager {
                         .retain(|_, claim| streams.iter().any(|stream| stream.uid == claim.stream_uid));
                     if !preserve_session_streams && !removed_session_tokens.is_empty() {
                         connection_data.sessions.retain(|session| !removed_session_tokens.contains(&session.token));
+                        removed_tp_prunes.push((username.clone(), removed_session_tokens.iter().cloned().collect()));
                     }
                     for kind in released_kinds {
                         connection_data.decrement_kind(kind);
@@ -974,6 +1080,9 @@ impl ActiveUserManager {
                     }
                     connection_count_changed |= connection_data.connections != previous_connection_count;
                 }
+            }
+            for (username, tokens) in &removed_tp_prunes {
+                user_connections.prune_tp_bindings_for_removed(username, tokens);
             }
             let state_changed = had_registration || !disconnected_users.is_empty();
             (

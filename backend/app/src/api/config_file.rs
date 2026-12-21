@@ -358,6 +358,7 @@ impl ConfigFile {
                 // under an old name reads only its own key. Nothing
                 // is deleted on a reload.
                 app_state.subsonic_users.sync_from_config(&app_state.app_config);
+                crate::api::api_utils::sync_tp_bindings_with_config(app_state).await;
                 let paths = app_state.app_config.paths.load();
                 info!("Loaded Api Proxy File: {:?}", paths.api_proxy_file_path);
             }

@@ -22,6 +22,7 @@ use shared::{
 };
 use std::{sync::Arc, time::Duration};
 use tuliprox_hls::api::MAX_HLS_MANIFEST_BYTES;
+use tuliprox_session::ResolvedIdentity;
 use url::Url;
 
 pub(super) enum CatchupPayload {
@@ -269,14 +270,14 @@ pub(crate) fn get_catchup_session_ttl_secs(app_state: &Arc<AppState>) -> u64 {
 }
 
 pub fn create_catchup_session_key(
-    identity: &str,
+    identity: &ResolvedIdentity,
     username: &str,
     virtual_id: u32,
     archive_discriminator: &str,
 ) -> String {
     concat_string!(
         "catchup|",
-        identity,
+        &identity.component(),
         "|",
         username,
         "|",
@@ -287,10 +288,19 @@ pub fn create_catchup_session_key(
 }
 
 pub fn create_m3u_catchup_session_key(
-    identity: &str,
+    identity: &ResolvedIdentity,
     username: &str,
     virtual_id: u32,
     archive_discriminator: &str,
 ) -> String {
-    concat_string!("m3u-catchup|", identity, "|", username, "|", &virtual_id.to_string(), "|", archive_discriminator)
+    concat_string!(
+        "m3u-catchup|",
+        &identity.component(),
+        "|",
+        username,
+        "|",
+        &virtual_id.to_string(),
+        "|",
+        archive_discriminator
+    )
 }

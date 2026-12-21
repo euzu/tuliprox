@@ -11,6 +11,11 @@ use shared::{
     utils::Internable,
 };
 use std::{net::SocketAddr, sync::Arc};
+use tuliprox_session::ResolvedIdentity;
+
+fn tp_identity(id: &str) -> ResolvedIdentity { ResolvedIdentity::Tp(id.to_string()) }
+
+fn classic_identity(key: &str) -> ResolvedIdentity { ResolvedIdentity::Classic(key.to_string()) }
 
 #[tokio::test]
 async fn test_get_session_reservation_ttl_secs_uses_hls_ttl_for_live_dash() {
@@ -301,7 +306,7 @@ fn fingerprint_only_tokens_are_byte_identical_to_classic_form() {
     assert_eq!(create_session_fingerprint(&fp, "alice", 42, false), "203.0.113.7|agent-a|alice|42");
     assert_eq!(create_session_fingerprint(&fp, "alice", 42, true), "203.0.113.7:5000|alice|42");
     assert_eq!(
-        create_catchup_session_key(&fp.key, "alice", 42, "/timeshift/3600/1700000000/"),
+        create_catchup_session_key(&classic_identity(&fp.key), "alice", 42, "/timeshift/3600/1700000000/"),
         "catchup|203.0.113.7|agent-a|alice|42|timeshift/3600/1700000000"
     );
 }
@@ -318,11 +323,11 @@ fn socket_bound_header_token_keeps_address_component() {
 #[test]
 fn catchup_keys_use_identity_after_prefix() {
     assert_eq!(
-        create_catchup_session_key("tp:start-1", "alice", 42, "/timeshift/3600/1700000000/"),
+        create_catchup_session_key(&tp_identity("start-1"), "alice", 42, "/timeshift/3600/1700000000/"),
         "catchup|tp:start-1|alice|42|timeshift/3600/1700000000"
     );
     assert_eq!(
-        create_m3u_catchup_session_key("tp:start-1", "alice", 42, "archive|1700000000|0"),
+        create_m3u_catchup_session_key(&tp_identity("start-1"), "alice", 42, "archive|1700000000|0"),
         "m3u-catchup|tp:start-1|alice|42|archive|1700000000|0"
     );
 }
@@ -333,13 +338,40 @@ fn identity_builders_keep_socket_address_and_classic_form() {
     let fp = fingerprint_with("203.0.113.7|agent-a", "203.0.113.7", addr, None);
 
     assert_eq!(
-        create_session_fingerprint_with_identity("tp:start-1", &fp, "alice", 42, true),
+        create_session_fingerprint_with_identity(&tp_identity("start-1"), &fp, "alice", 42, true),
         "tp:start-1@203.0.113.7:5000|alice|42"
     );
-    assert_eq!(create_session_fingerprint_with_identity("tp:start-1", &fp, "alice", 42, false), "tp:start-1|alice|42");
-    assert_eq!(create_session_fingerprint_with_identity(&fp.key, &fp, "alice", 42, true), "203.0.113.7:5000|alice|42");
     assert_eq!(
-        create_session_fingerprint_with_identity(&fp.key, &fp, "alice", 42, false),
+        create_session_fingerprint_with_identity(&tp_identity("start-1"), &fp, "alice", 42, false),
+        "tp:start-1|alice|42"
+    );
+    assert_eq!(
+        create_session_fingerprint_with_identity(&classic_identity(&fp.key), &fp, "alice", 42, true),
+        "203.0.113.7:5000|alice|42"
+    );
+    assert_eq!(
+        create_session_fingerprint_with_identity(&classic_identity(&fp.key), &fp, "alice", 42, false),
         "203.0.113.7|agent-a|alice|42"
     );
+}
+
+#[tokio::test]
+async fn forwarded_ip_starting_with_tp_stays_classic_when_resolved() {
+    use axum::http::{HeaderMap, HeaderValue};
+
+    let app_state = create_test_app_state();
+    let addr: SocketAddr = "203.0.113.7:5000".parse().unwrap();
+    let mut headers = HeaderMap::new();
+    headers.insert("user-agent", HeaderValue::from_static("agent-a"));
+    headers.insert("x-real-ip", HeaderValue::from_static("tp:foo"));
+    let fp = Fingerprint::from_headers_and_addr(&headers, addr);
+    assert_eq!(fp.key, "tp:foo|agent-a");
+
+    let identity = app_state.active_users.resolve_identity("alice", &fp).await;
+    assert_eq!(identity, classic_identity("tp:foo|agent-a"));
+    assert_eq!(
+        create_session_fingerprint_with_identity(&identity, &fp, "alice", 42, true),
+        "203.0.113.7:5000|alice|42"
+    );
+    assert_eq!(create_session_fingerprint_with_identity(&identity, &fp, "alice", 42, false), "tp:foo|agent-a|alice|42");
 }

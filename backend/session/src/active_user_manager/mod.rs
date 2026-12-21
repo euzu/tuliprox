@@ -33,6 +33,10 @@ const USER_GC_TTL: u64 = 900;
 const USER_CON_TTL: u64 = 1_800;
 // 30 minutes
 const USER_SESSION_LIMIT: usize = 50;
+/// Creation grace for a header binding: a binding younger than this stays
+/// alive without a session, so the session insert that follows the bind
+/// cannot lose it to a GC run in between.
+const TP_BINDING_GRACE_SECS: u64 = 60;
 
 const ANON_SOCKET_TTL: u64 = 300;
 // 5 Min
@@ -348,6 +352,12 @@ mod session_lifecycle;
 use self::observability::divergence_key;
 #[cfg(test)]
 use self::observability::DivergenceKind;
+pub use self::{
+    activity::ResolvedIdentity,
+    eviction::EvictionOutcome,
+    observability::SharedStreamProviderProjection,
+    session_lifecycle::{next_session_incarnation, PlaceholderCleanupGuard},
+};
 use self::{
     connections::{
         create_socket_reentry_guard_key, decide_connection_kind, url_host_key, PromotionAction, SocketRegistration,
@@ -360,9 +370,4 @@ use self::{
         get_adaptive_session_ttl_secs, release_session_addr, remember_session_addr, stream_history_session_id,
         uses_session_reentry_guard, UserSessionParams,
     },
-};
-pub use self::{
-    eviction::EvictionOutcome,
-    observability::SharedStreamProviderProjection,
-    session_lifecycle::{next_session_incarnation, PlaceholderCleanupGuard},
 };

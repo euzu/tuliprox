@@ -1539,14 +1539,20 @@ pub(in crate::api) async fn xtream_player_api_stream_with_resolved_target(
         }
 
         if let Some(station_id) = radio_station_id_for(&input, pli.override_source_url()) {
-            let identity = app_state.active_users.resolve_identity(&user.username, fingerprint).await;
-            let playback_session_token = create_session_fingerprint_with_identity(
-                &identity,
-                fingerprint,
-                &user.username,
-                virtual_id.get(),
-                false,
-            );
+            // A HEAD probe answers from the registry only; resolving here
+            // would record a binding for a request that takes no slot.
+            let playback_session_token = if is_head {
+                None
+            } else {
+                let identity = app_state.active_users.resolve_identity(&user.username, fingerprint).await;
+                Some(create_session_fingerprint_with_identity(
+                    &identity,
+                    fingerprint,
+                    &user.username,
+                    virtual_id.get(),
+                    false,
+                ))
+            };
             return radio_stream_response_guarded(
                 fingerprint,
                 app_state,
@@ -1558,7 +1564,7 @@ pub(in crate::api) async fn xtream_player_api_stream_with_resolved_target(
                 &user,
                 shared::model::UserConnectionPermission::Allowed,
                 crate::api::model::ConnectionKind::Normal,
-                Some(playback_session_token.as_str()),
+                playback_session_token.as_deref(),
                 None,
                 None,
                 None,
@@ -1569,14 +1575,20 @@ pub(in crate::api) async fn xtream_player_api_stream_with_resolved_target(
         }
 
         if let Some(channel_id) = tv_channel_id_for(&input, pli.override_source_url()) {
-            let identity = app_state.active_users.resolve_identity(&user.username, fingerprint).await;
-            let playback_session_token = create_session_fingerprint_with_identity(
-                &identity,
-                fingerprint,
-                &user.username,
-                virtual_id.get(),
-                false,
-            );
+            // A HEAD probe answers with headers only; resolving here would
+            // record a binding for a request that activates no viewer.
+            let playback_session_token = if is_head {
+                None
+            } else {
+                let identity = app_state.active_users.resolve_identity(&user.username, fingerprint).await;
+                Some(create_session_fingerprint_with_identity(
+                    &identity,
+                    fingerprint,
+                    &user.username,
+                    virtual_id.get(),
+                    false,
+                ))
+            };
             let is_hls_request = stream_ext == Some(HLS_EXT);
             return tv_stream_response_guarded(
                 fingerprint,
@@ -1589,7 +1601,7 @@ pub(in crate::api) async fn xtream_player_api_stream_with_resolved_target(
                 &user,
                 shared::model::UserConnectionPermission::Allowed,
                 crate::api::model::ConnectionKind::Normal,
-                Some(playback_session_token.as_str()),
+                playback_session_token.as_deref(),
                 None,
                 None,
                 None,

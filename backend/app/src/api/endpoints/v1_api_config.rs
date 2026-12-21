@@ -1296,6 +1296,7 @@ async fn save_config_api_proxy_config(
             .into_response();
     }
     app_state.subsonic_users.sync_from_config(&app_state.app_config);
+    crate::api::api_utils::sync_tp_bindings_with_config(&app_state).await;
 
     let updated_revision = match read_file_revision(&api_proxy_file_path).await {
         Ok(revision) => revision,

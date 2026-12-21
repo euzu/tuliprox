@@ -15,6 +15,7 @@ use shared::{
 };
 use smallvec::SmallVec;
 use std::{net::SocketAddr, sync::Arc};
+use tuliprox_session::ResolvedIdentity;
 
 pub(crate) const HEADER_TULIPROX_PLAYBACK_ID: &str = "X-Tuliprox-Playback-Id";
 pub(crate) const HEADER_PLAYBACK_SESSION_ID: &str = "X-Playback-Session-Id";
@@ -92,6 +93,21 @@ pub(crate) async fn resolve_guarded_admission(
     )
     .await;
     GuardedAdmission { playback_session_token, transition_guard, admission, grace_mode, request_class }
+}
+
+/// Drops header bindings of users missing from the published api-proxy
+/// config, so a user removed from the config leaves nothing behind for a
+/// later user with the same name.
+pub(crate) async fn sync_tp_bindings_with_config(app_state: &Arc<AppState>) {
+    if let Some(api_proxy) = app_state.app_config.api_proxy.load().as_ref() {
+        let usernames: std::collections::HashSet<String> = api_proxy
+            .user
+            .iter()
+            .flat_map(|target_user| target_user.credentials.iter())
+            .map(|user| user.username.clone())
+            .collect();
+        app_state.active_users.retain_tp_binding_users(&usernames).await;
+    }
 }
 
 pub(crate) fn get_hls_session_ttl_secs(app_state: &Arc<AppState>) -> u64 {
@@ -172,20 +188,21 @@ pub fn create_classic_session_fingerprint_u64(
 /// The socket-aware identity component built from a resolved identity:
 /// a header identity keeps `tp:<id>` plus the peer address, the classic
 /// identity becomes the peer address itself.
-fn identity_component(identity: &str, fingerprint: &Fingerprint, socket_bound: bool) -> String {
+fn identity_component(identity: &ResolvedIdentity, fingerprint: &Fingerprint, socket_bound: bool) -> String {
     if !socket_bound {
-        return identity.to_string();
+        return identity.component();
     }
-    match identity.strip_prefix("tp:") {
-        Some(id) => format!("tp:{id}@{}", fingerprint.addr),
-        None => fingerprint.addr.to_string(),
+    match identity {
+        ResolvedIdentity::Tp(id) => format!("tp:{id}@{}", fingerprint.addr),
+        ResolvedIdentity::Classic(_) => fingerprint.addr.to_string(),
     }
 }
 
 /// Builds a session token from the identity resolved at route entry
-/// (`tp:<id>` or the classic fingerprint key) instead of the fingerprint alone.
+/// (a header identity or the classic fingerprint key) instead of the
+/// fingerprint alone.
 pub fn create_session_fingerprint_with_identity(
-    identity: &str,
+    identity: &ResolvedIdentity,
     fingerprint: &Fingerprint,
     username: &str,
     virtual_id: u32,
@@ -195,7 +212,7 @@ pub fn create_session_fingerprint_with_identity(
 }
 
 pub fn create_session_fingerprint_u64_with_identity(
-    identity: &str,
+    identity: &ResolvedIdentity,
     fingerprint: &Fingerprint,
     username: &str,
     virtual_id: u64,
@@ -211,7 +228,7 @@ pub fn create_session_fingerprint_u64_with_identity(
 }
 
 pub(crate) fn create_playback_session_fingerprint_with_identity(
-    identity: &str,
+    identity: &ResolvedIdentity,
     fingerprint: &Fingerprint,
     username: &str,
     virtual_id: u32,

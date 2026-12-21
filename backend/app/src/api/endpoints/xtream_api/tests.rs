@@ -913,9 +913,10 @@ fn m3u_timeshift_resolver_distinguishes_time_windows() {
     assert_ne!(first.url, second.url);
     assert_ne!(first.discriminator, second.discriminator);
     let fp = Fingerprint::new("fp".to_string(), "127.0.0.1".to_string(), "127.0.0.1:0".parse().unwrap());
+    let identity = tuliprox_session::ResolvedIdentity::Classic(fp.key.clone());
     assert_ne!(
-        crate::api::api_utils::create_m3u_catchup_session_key(&fp.key, "alice", 100, &first.discriminator),
-        crate::api::api_utils::create_m3u_catchup_session_key(&fp.key, "alice", 100, &second.discriminator),
+        crate::api::api_utils::create_m3u_catchup_session_key(&identity, "alice", 100, &first.discriminator),
+        crate::api::api_utils::create_m3u_catchup_session_key(&identity, "alice", 100, &second.discriminator),
     );
 }
 
@@ -1833,6 +1834,39 @@ async fn xtream_token_tv_sessions_are_keyed_by_the_proxy_username() {
             .await
             .is_some(),
         "the recording session is stored under the recording token"
+    );
+}
+
+#[tokio::test]
+async fn xtream_internal_tv_head_records_no_header_binding() {
+    use super::{xtream_player_api_stream_with_resolved_target, InternalPlaybackSource};
+    use tuliprox_session::ResolvedIdentity;
+
+    let dir = tempdir().expect("temp dir");
+    let (app_state, target, _input, _instances) = tv_channel_xtream_test_state(&dir).await;
+    let fingerprint = Fingerprint::new("fp".to_string(), "127.0.0.1".to_string(), "127.0.0.1:12345".parse().unwrap())
+        .with_tp_session_id(Some(Arc::from("head-1")));
+
+    let response = xtream_player_api_stream_with_resolved_target(
+        &fingerprint,
+        &HeaderMap::new(),
+        &app_state,
+        Arc::clone(&target),
+        InternalPlaybackSource::WebUi,
+        ApiStreamRequest::from(ApiStreamContext::Live, "", "", "100.ts", ""),
+        None,
+        false,
+        None,
+        true,
+    )
+    .await
+    .into_response();
+    assert_eq!(response.status(), axum::http::StatusCode::OK);
+
+    let plain = Fingerprint::new("fp".to_string(), "127.0.0.1".to_string(), "127.0.0.1:12345".parse().unwrap());
+    assert_eq!(
+        app_state.active_users.resolve_identity("api_user", &plain).await,
+        ResolvedIdentity::Classic("fp".to_string())
     );
 }
 
