@@ -64,7 +64,8 @@ struct VersionOffsets {
 }
 
 struct FirstRapState {
-    started: Instant,
+    /// Set when the first packet arrives; stays unset for a fresh aligner that has seen no data yet.
+    started: Option<Instant>,
     buffer: BytesMut,
     first_pat: Option<usize>,
     last_pat: Option<usize>,
@@ -77,7 +78,18 @@ struct FirstRapState {
 impl FirstRapState {
     fn new(now: Instant) -> Self {
         Self {
-            started: now,
+            started: Some(now),
+            buffer: BytesMut::new(),
+            first_pat: None,
+            last_pat: None,
+            pmt_after_last_pat: false,
+            open_pes: None,
+        }
+    }
+
+    fn pending() -> Self {
+        Self {
+            started: None,
             buffer: BytesMut::new(),
             first_pat: None,
             last_pat: None,
@@ -117,10 +129,12 @@ pub struct TsSpliceAligner {
 }
 
 impl TsSpliceAligner {
+    /// Creates an aligner for a fresh stream start. With a non-zero trim target the first member
+    /// starts at its first RAP without a hold; the target applies to members started later with
+    /// `begin_member`. With a zero target the first member passes through at once.
     #[must_use]
     pub fn new(budget_bytes: usize, first_rap_budget: Duration, trim_budget: Duration, trim_target: Duration) -> Self {
-        let aligning = (!trim_target.is_zero())
-            .then(|| Aligning::Trim(TsLiveEdgeTrim::new(trim_target, trim_budget, budget_bytes)));
+        let aligning = (!trim_target.is_zero()).then(|| Aligning::FirstRap(FirstRapState::pending()));
         Self {
             carry: BytesMut::new(),
             budget_bytes,
@@ -155,7 +169,7 @@ impl TsSpliceAligner {
     #[must_use]
     pub fn hold_deadline(&self, now: Instant) -> Option<Instant> {
         match &self.aligning {
-            Some(Aligning::FirstRap(state)) => Some(state.started + self.first_rap_budget),
+            Some(Aligning::FirstRap(state)) => state.started.map(|started| started + self.first_rap_budget),
             Some(Aligning::Trim(trim)) => trim.next_wake(now),
             None => None,
         }
@@ -276,6 +290,7 @@ impl TsSpliceAligner {
         let mut aligning = self.aligning.take()?;
         let output = match &mut aligning {
             Aligning::FirstRap(state) => {
+                let started = *state.started.get_or_insert(now);
                 let mut start = None;
                 for packet in packets.as_chunks::<TS_PACKET_SIZE>().0 {
                     let position = state.buffer.len();
@@ -309,7 +324,7 @@ impl TsSpliceAligner {
                     }
                 }
                 let over_budget = state.buffer.len() > self.budget_bytes
-                    || now.saturating_duration_since(state.started) >= self.first_rap_budget;
+                    || now.saturating_duration_since(started) >= self.first_rap_budget;
                 let start = match start {
                     Some(start) => start,
                     None if over_budget => state.first_pat.unwrap_or(0),

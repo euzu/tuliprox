@@ -271,7 +271,7 @@ async fn test_active_client_stream_immediate_provider_stream_emits_meter_batches
 }
 
 #[tokio::test]
-async fn test_deferred_provider_open_skips_live_edge_trim_for_direct_stream() {
+async fn test_deferred_provider_open_skips_first_rap_start_for_direct_stream() {
     let app_state = create_test_app_state();
     let provider_name = "provider_1".intern();
     let addr = "127.0.0.1:55016".parse().unwrap();
@@ -302,13 +302,13 @@ async fn test_deferred_provider_open_skips_live_edge_trim_for_direct_stream() {
     .expect("deferred provider open context");
 
     let DeferredProviderOpenState::Pending(context) = deferred else { panic!("new deferred open must start pending") };
-    assert_eq!(context.live_edge_trim, None);
+    assert!(!context.first_rap_start);
     drop(context);
     app_state.connection_manager.release_provider_handle(Some(provider_handle));
 }
 
 #[tokio::test]
-async fn test_deferred_provider_open_applies_live_edge_trim_for_shared_stream() {
+async fn test_deferred_provider_open_applies_first_rap_start_for_shared_stream() {
     let app_state = create_test_app_state();
     let provider_name = "provider_1".intern();
     let addr = "127.0.0.1:55021".parse().unwrap();
@@ -340,13 +340,13 @@ async fn test_deferred_provider_open_applies_live_edge_trim_for_shared_stream() 
     .expect("deferred provider open context");
 
     let DeferredProviderOpenState::Pending(context) = deferred else { panic!("new deferred open must start pending") };
-    assert_eq!(context.live_edge_trim, Some(Duration::from_secs(shared::defaults::default_shared_burst_secs())));
+    assert!(context.first_rap_start);
     drop(context);
     app_state.connection_manager.release_provider_handle(Some(provider_handle));
 }
 
 #[tokio::test]
-async fn test_deferred_provider_open_live_edge_trim_rejects_zero_burst() {
+async fn test_deferred_provider_open_applies_first_rap_start_with_zero_burst() {
     let provider_name = "provider_1".intern();
     let addr = "127.0.0.1:55017".parse().unwrap();
     let fingerprint = create_test_fingerprint(addr);
@@ -382,13 +382,13 @@ async fn test_deferred_provider_open_live_edge_trim_rejects_zero_burst() {
     .expect("deferred provider open context");
 
     let DeferredProviderOpenState::Pending(context) = deferred else { panic!("new deferred open must start pending") };
-    assert_eq!(context.live_edge_trim, None);
+    assert!(context.first_rap_start);
     drop(context);
     app_state.connection_manager.release_provider_handle(Some(provider_handle));
 }
 
 #[tokio::test]
-async fn test_deferred_provider_open_live_edge_trim_rejects_non_live_item_types() {
+async fn test_deferred_provider_open_first_rap_start_rejects_non_live_item_types() {
     let provider_name = "provider_1".intern();
     let addr = "127.0.0.1:55018".parse().unwrap();
     let fingerprint = create_test_fingerprint(addr);
@@ -430,14 +430,14 @@ async fn test_deferred_provider_open_live_edge_trim_rejects_non_live_item_types(
         let DeferredProviderOpenState::Pending(context) = deferred else {
             panic!("new deferred open must start pending")
         };
-        assert_eq!(context.live_edge_trim, None);
+        assert!(!context.first_rap_start);
         drop(context);
         app_state.connection_manager.release_provider_handle(Some(provider_handle));
     }
 }
 
 #[tokio::test]
-async fn test_deferred_provider_open_live_edge_trim_rejects_group_runtime() {
+async fn test_deferred_provider_open_first_rap_start_rejects_group_runtime() {
     let provider_name = "provider_1".intern();
     let addr = "127.0.0.1:55019".parse().unwrap();
     let fingerprint = create_test_fingerprint(addr);
@@ -470,13 +470,13 @@ async fn test_deferred_provider_open_live_edge_trim_rejects_group_runtime() {
     .expect("deferred provider open context");
 
     let DeferredProviderOpenState::Pending(context) = deferred else { panic!("new deferred open must start pending") };
-    assert_eq!(context.live_edge_trim, None);
+    assert!(!context.first_rap_start);
     drop(context);
     app_state.connection_manager.release_provider_handle(Some(provider_handle));
 }
 
 #[tokio::test]
-async fn test_deferred_provider_open_live_edge_trim_rejects_custom_video() {
+async fn test_deferred_provider_open_first_rap_start_rejects_custom_video() {
     let provider_name = "provider_1".intern();
     let addr = "127.0.0.1:55020".parse().unwrap();
     let fingerprint = create_test_fingerprint(addr);
@@ -510,7 +510,7 @@ async fn test_deferred_provider_open_live_edge_trim_rejects_custom_video() {
     .expect("deferred provider open context");
 
     let DeferredProviderOpenState::Pending(context) = deferred else { panic!("new deferred open must start pending") };
-    assert_eq!(context.live_edge_trim, None);
+    assert!(!context.first_rap_start);
     drop(context);
     app_state.connection_manager.release_provider_handle(Some(provider_handle));
 }
