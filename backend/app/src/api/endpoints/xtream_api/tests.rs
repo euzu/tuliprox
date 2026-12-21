@@ -1871,6 +1871,93 @@ async fn xtream_internal_tv_head_records_no_header_binding() {
 }
 
 #[tokio::test]
+async fn xtream_internal_head_maintenance_failure_keeps_live_session() {
+    use super::{xtream_player_api_stream_with_resolved_target, InternalPlaybackSource};
+    use tuliprox_session::ResolvedIdentity;
+
+    let dir = tempdir().expect("temp dir");
+    let config = Config {
+        storage_dir: dir.path().to_string_lossy().into_owned(),
+        user_access_control: true,
+        ..Config::default()
+    };
+    let app_state = create_test_app_state(config);
+    let target = Arc::new(short_epg_target());
+    let mut item = short_epg_live_item();
+    item.provider_id = 100;
+    item.input_name = "provider_a".intern();
+    item.url = "http://127.0.0.1:1/live/user/pass/100.ts".intern();
+    let input = ConfigInput {
+        id: 1,
+        name: "provider_a".intern(),
+        input_type: InputType::Xtream,
+        url: "http://127.0.0.1:1".to_string(),
+        username: Some("user".to_string()),
+        password: Some("pass".to_string()),
+        enabled: true,
+        max_connections: 5,
+        ..ConfigInput::default()
+    };
+    cache_xtream_test_item(&app_state, &target, item, Some(input)).await;
+    app_state.maintenance.add("provider_a", None, 1).await.expect("maintenance");
+
+    let addr: std::net::SocketAddr = "127.0.0.1:55403".parse().expect("addr");
+    let fingerprint = Fingerprint::new("127.0.0.1|agent-1".to_string(), "127.0.0.1".to_string(), addr)
+        .with_tp_session_id(Some(Arc::from("head-1")));
+    let identity = ResolvedIdentity::Tp("head-1".to_string());
+    let session_key = crate::api::api_utils::create_playback_session_fingerprint_with_identity(
+        &identity,
+        &fingerprint,
+        "api_user",
+        100,
+        PlaylistItemType::Live,
+        Some(".ts"),
+    );
+    let user = crate::api::api_utils::create_api_proxy_user(&app_state);
+    app_state
+        .active_users
+        .create_user_session(crate::api::model::CreateUserSessionParams {
+            user: &user,
+            session_token: &session_key,
+            virtual_id: 100,
+            provider: "provider_a",
+            stream_url: "http://127.0.0.1:1/live/user/pass/100.ts",
+            addr: &addr,
+            client_ip: "127.0.0.1",
+            connection_permission: shared::model::UserConnectionPermission::Allowed,
+            connection_kind: Some(crate::api::model::ConnectionKind::Normal),
+            socket_bound: true,
+        })
+        .await;
+    assert_eq!(
+        app_state.active_users.get_user_session("api_user", &session_key).await.map(|session| session.token),
+        Some(session_key.clone())
+    );
+
+    let response = xtream_player_api_stream_with_resolved_target(
+        &fingerprint,
+        &HeaderMap::new(),
+        &app_state,
+        Arc::clone(&target),
+        InternalPlaybackSource::WebUi,
+        ApiStreamRequest::from(ApiStreamContext::Live, "", "", "100.ts", ""),
+        None,
+        false,
+        None,
+        true,
+    )
+    .await
+    .into_response();
+
+    assert_eq!(
+        app_state.active_users.get_user_session("api_user", &session_key).await.map(|session| session.token),
+        Some(session_key),
+        "a failed HEAD probe must not terminate the live session; status was {}",
+        response.status()
+    );
+}
+
+#[tokio::test]
 async fn xtream_timeshift_for_switched_off_channel_returns_not_found() -> Result<(), String> {
     let dir = tempdir().map_err(|err| err.to_string())?;
     let input = m3u_timeshift_input();

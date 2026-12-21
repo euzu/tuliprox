@@ -312,7 +312,7 @@ async fn clear_and_retain_drop_user_bindings() {
 }
 
 #[tokio::test]
-async fn forwarded_ip_starting_with_tp_stays_classic() {
+async fn forwarded_ip_starting_with_tp_is_ignored() {
     use axum::http::{HeaderMap, HeaderValue};
 
     let manager = test_manager();
@@ -320,9 +320,13 @@ async fn forwarded_ip_starting_with_tp_stays_classic() {
     headers.insert("user-agent", HeaderValue::from_static("agent-1"));
     headers.insert("x-real-ip", HeaderValue::from_static("tp:foo"));
     let fp = Fingerprint::from_headers_and_addr(&headers, addr());
-    assert_eq!(fp.key, "tp:foo|agent-1");
+    assert_eq!(fp.client_ip, "198.51.100.1");
+    assert_eq!(fp.key, "198.51.100.1|agent-1");
     assert_eq!(fp.tp_session_id, None);
-    assert_eq!(manager.resolve_identity(USERNAME, &fp).await, ResolvedIdentity::Classic("tp:foo|agent-1".to_string()));
+    assert_eq!(
+        manager.resolve_identity(USERNAME, &fp).await,
+        ResolvedIdentity::Classic("198.51.100.1|agent-1".to_string())
+    );
     let connections = manager.connections.read().await;
     assert!(connections.tp_bindings.is_empty());
 }

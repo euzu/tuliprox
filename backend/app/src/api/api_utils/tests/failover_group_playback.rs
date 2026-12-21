@@ -380,6 +380,69 @@ async fn timeshift_failover_skips_candidate_returning_custom_video_and_cleans_up
 }
 
 #[tokio::test]
+async fn xtream_timeshift_candidates_keep_the_entry_identity_after_first_cleanup() {
+    use crate::{api::api_utils::create_catchup_session_key, auth::Fingerprint, model::ProxyUserCredentials};
+    use tuliprox_session::ResolvedIdentity;
+
+    let env = GroupPlaybackEnv::builder(&["solis", "korath"])
+        .without_plain_channel()
+        .channel_unavailable_video()
+        .origin_status("solis", 503)
+        .with_member_archives(&[Some(7), Some(7)])
+        .build()
+        .await;
+
+    let start = (chrono::Utc::now() - chrono::Duration::days(1)).format("%Y-%m-%d:%H-%M").to_string();
+    let action_path = format!("60/{start}");
+    let addr: SocketAddr = "127.0.0.1:12345".parse().expect("addr");
+    let tp_token =
+        create_catchup_session_key(&ResolvedIdentity::Tp("start-1".to_string()), "viewer", env.group_vid, &action_path);
+    let classic_token = create_catchup_session_key(
+        &ResolvedIdentity::Classic("127.0.0.1|".to_string()),
+        "viewer",
+        env.group_vid,
+        &action_path,
+    );
+
+    let mut user = ProxyUserCredentials::default();
+    user.username = "viewer".to_string();
+    let bound = Fingerprint::new("127.0.0.1|".to_string(), "127.0.0.1".to_string(), addr)
+        .with_tp_session_id(Some("start-1".into()));
+    assert_eq!(
+        env.app_state.active_users.resolve_identity("viewer", &bound).await,
+        ResolvedIdentity::Tp("start-1".to_string())
+    );
+    env.app_state
+        .active_users
+        .create_user_session(crate::api::model::CreateUserSessionParams {
+            user: &user,
+            session_token: &tp_token,
+            virtual_id: env.group_vid,
+            provider: "solis",
+            stream_url: "http://127.0.0.1:1/timeshift/100.ts",
+            addr: &addr,
+            client_ip: "127.0.0.1",
+            connection_permission: shared::model::UserConnectionPermission::Allowed,
+            connection_kind: Some(crate::api::model::ConnectionKind::Normal),
+            socket_bound: false,
+        })
+        .await;
+
+    let res = env.get_xtream_timeshift(env.group_vid, "60", &start).await;
+    assert_eq!(res.status(), 200);
+    assert_eq!(env.origin_hits("solis"), 1);
+    assert_eq!(env.origin_hits("korath"), 1);
+    assert_eq!(
+        env.app_state.active_users.get_user_session("viewer", &tp_token).await.map(|session| session.token),
+        Some(tp_token)
+    );
+    assert_eq!(
+        env.app_state.active_users.get_user_session("viewer", &classic_token).await.map(|session| session.token),
+        None
+    );
+}
+
+#[tokio::test]
 async fn xtream_catchup_table_virtual_id_resolves_group_and_plays() {
     use axum::http::Request;
     use tower::ServiceExt;

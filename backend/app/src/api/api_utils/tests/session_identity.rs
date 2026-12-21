@@ -356,7 +356,7 @@ fn identity_builders_keep_socket_address_and_classic_form() {
 }
 
 #[tokio::test]
-async fn forwarded_ip_starting_with_tp_stays_classic_when_resolved() {
+async fn forwarded_ip_starting_with_tp_is_ignored_when_resolved() {
     use axum::http::{HeaderMap, HeaderValue};
 
     let app_state = create_test_app_state();
@@ -365,15 +365,19 @@ async fn forwarded_ip_starting_with_tp_stays_classic_when_resolved() {
     headers.insert("user-agent", HeaderValue::from_static("agent-a"));
     headers.insert("x-real-ip", HeaderValue::from_static("tp:foo"));
     let fp = Fingerprint::from_headers_and_addr(&headers, addr);
-    assert_eq!(fp.key, "tp:foo|agent-a");
+    assert_eq!(fp.client_ip, "203.0.113.7");
+    assert_eq!(fp.key, "203.0.113.7|agent-a");
 
     let identity = app_state.active_users.resolve_identity("alice", &fp).await;
-    assert_eq!(identity, classic_identity("tp:foo|agent-a"));
+    assert_eq!(identity, classic_identity("203.0.113.7|agent-a"));
     assert_eq!(
         create_session_fingerprint_with_identity(&identity, &fp, "alice", 42, true),
         "203.0.113.7:5000|alice|42"
     );
-    assert_eq!(create_session_fingerprint_with_identity(&identity, &fp, "alice", 42, false), "tp:foo|agent-a|alice|42");
+    assert_eq!(
+        create_session_fingerprint_with_identity(&identity, &fp, "alice", 42, false),
+        "203.0.113.7|agent-a|alice|42"
+    );
 }
 
 #[tokio::test]

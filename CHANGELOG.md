@@ -4,7 +4,7 @@
 
 - **Client session header.** Clients can send `X-TP-Session-Id` with an id generated once per app start. The id is
   the master session identity and stays stable across IP and user-agent changes, while the classic fingerprint
-  remains the fallback for header-less requests. See
+  remains the fallback for header-less requests; non-IP `X-Real-IP` or `X-Forwarded-For` values are ignored. See
   [Sessions, HLS, Catchup and Reconnects](docs/src/configuration/connection-handling-sessions-and-reconnects.md).
 
 - **Subsonic step in the setup wizard.** The first-run setup wizard gains a **Subsonic** step directly after

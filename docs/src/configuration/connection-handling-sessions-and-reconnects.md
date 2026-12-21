@@ -58,7 +58,8 @@ session even when the client IP or user agent changes. The classic IP and user-a
 fallback. A header request records which header id belongs to its fingerprint. A request without the header maps
 to the bound id of the same client fingerprint when exactly one id is bound; with none or several bound ids it
 uses the classic fingerprint identity. A session started without the header is not merged into a later header
-session.
+session. Values in `X-Real-IP` or the first `X-Forwarded-For` entry that do not parse as an IP address are
+ignored in favor of the next source.
 
 The header id only keys sessions. It is not a credential, it never triggers playback replacement, and the
 same-device rules (such as Same-IP eviction and socket reentry guards) keep using the client IP and fingerprint as
