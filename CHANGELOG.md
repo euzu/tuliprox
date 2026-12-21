@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- **Subsonic step in the setup wizard.** The first-run setup wizard gains a **Subsonic** step directly after
+  the **Library** step, with the same fields as the Subsonic config page. Per-user scrobbling tokens and the
+  failover group, panel, and job settings stay out of the wizard. See
+  [Music API](docs/src/configuration/music-api.md).
+
 - **Metadata queue view.** The web UI shows the live metadata queue with statistics,
   filters, and delete, ignore, and pause actions. Pause controls are reachable without a
   selection, and unchecked rows in select-all mode are excluded from bulk actions. See
