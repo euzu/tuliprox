@@ -1182,6 +1182,17 @@ pub(super) enum QueuePauseGate {
     Cancelled,
 }
 
+/// Outcome of draining immediate channel signals in the worker waits.
+#[derive(Debug, Clone)]
+pub(super) enum ChannelDrain {
+    /// A runnable task snapshot, gated run at pick time.
+    Task((TaskKey, UpdateTask, u64)),
+    /// The worker was cancelled while draining.
+    Cancelled,
+    /// No runnable signal remains in the channel right now.
+    Drained,
+}
+
 impl super::InputWorker {
     /// Gates one picked task on the runtime pauses. A paused task releases
     /// the cached db handles and parks its key worker-locally, never back
@@ -1250,5 +1261,33 @@ impl super::InputWorker {
             }
         }
         None
+    }
+
+    /// Drains the channel signals available right now. Paused keys park
+    /// directly, so one drain parks every paused key in channel order
+    /// without rescanning the parked deque for each key. Phantom signals
+    /// drop out silently.
+    pub(super) fn drain_channel_park_paused(&mut self, channel_open: &mut bool) -> ChannelDrain {
+        loop {
+            match self.receiver.try_recv() {
+                Ok(key) => {
+                    if self.cancel_token.is_cancelled() {
+                        return ChannelDrain::Cancelled;
+                    }
+                    if let Some(snapshot) = self.load_task_snapshot(key) {
+                        match self.gate_parked_task(&snapshot.0, snapshot.2, &snapshot.1) {
+                            QueuePauseGate::Run => return ChannelDrain::Task(snapshot),
+                            QueuePauseGate::Parked | QueuePauseGate::Gone => {}
+                            QueuePauseGate::Cancelled => return ChannelDrain::Cancelled,
+                        }
+                    }
+                }
+                Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
+                    *channel_open = false;
+                    return ChannelDrain::Drained;
+                }
+                Err(tokio::sync::mpsc::error::TryRecvError::Empty) => return ChannelDrain::Drained,
+            }
+        }
     }
 }

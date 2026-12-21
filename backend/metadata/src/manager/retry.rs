@@ -165,6 +165,7 @@ impl InputWorker {
         // full `UpdateTask` payload for all variants.
         for (key, state) in loaded {
             self.sync_resolve_enqueue_suppression_from_retry_state(&key, &state, now_ts);
+            self.sync_enqueue_suppressions_from_retry_state(&key, &state, now_ts);
             self.retry_states.insert(key, state);
         }
         self.prune_retry_tracking_maps(now_ts, runtime_settings).await;
@@ -472,6 +473,26 @@ impl InputWorker {
             self.set_resolve_enqueue_suppression(current_key, suppressed_until_ts);
         } else {
             self.clear_resolve_enqueue_suppression(current_key);
+        }
+    }
+
+    /// Syncs active ignore deadlines into the enqueue suppressions, so a
+    /// resumed worker suppresses re-enqueue exactly like the manager side.
+    pub(super) fn sync_enqueue_suppressions_from_retry_state(
+        &self,
+        current_key: &TaskKey,
+        state: &TaskRetryState,
+        now_ts: i64,
+    ) {
+        let scoped_key = ScopedTaskKey::new(self.input_name.clone(), current_key.clone());
+        for domain in [RetryDomain::Resolve, RetryDomain::Probe, RetryDomain::Tmdb] {
+            let ignore_until_ts = state
+                .get(domain)
+                .and_then(|domain_state| domain_state.ignored_until_ts)
+                .filter(|until_ts| *until_ts > now_ts);
+            if let Some(ignore_until_ts) = ignore_until_ts {
+                self.enqueue_suppressions.insert((scoped_key.clone(), domain), ignore_until_ts);
+            }
         }
     }
 

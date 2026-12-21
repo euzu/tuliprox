@@ -347,11 +347,26 @@ impl InputWorker {
                 if !skip_execution {
                     if let Some(state_bundle) = self.retry_states.get(&current_key) {
                         if let Some(active_state) = state_bundle.get(active_retry_domain) {
-                            if let Some(cooldown_until_ts) = active_state.cooldown_until_ts {
-                                if now_ts < cooldown_until_ts {
-                                    let cooldown_label =
-                                        if active_retry_domain == RetryDomain::Probe { "probe" } else { "resolve" };
-                                    debug!(
+                            if let Some(ignored_until_ts) =
+                                active_state.ignored_until_ts.filter(|ignored_until_ts| *ignored_until_ts > now_ts)
+                            {
+                                debug!(
+                                    "[Metadata-Task] Skipping task (queue ignore) for input {}: {} (ignored_until={}, remaining={}s)",
+                                    input_name,
+                                    task_for_execution,
+                                    ignored_until_ts,
+                                    ignored_until_ts.saturating_sub(now_ts)
+                                );
+                                self.scheduled_requeues.remove(&current_key);
+                                remove_current_task = true;
+                                skip_execution = true;
+                            }
+                            if !skip_execution {
+                                if let Some(cooldown_until_ts) = active_state.cooldown_until_ts {
+                                    if now_ts < cooldown_until_ts {
+                                        let cooldown_label =
+                                            if active_retry_domain == RetryDomain::Probe { "probe" } else { "resolve" };
+                                        debug!(
                                         "[Metadata-Task] Skipping task ({} cooldown) for input {}: {} (cooldown_until={}, remaining={}s)",
                                         cooldown_label,
                                         input_name,
@@ -359,11 +374,12 @@ impl InputWorker {
                                         cooldown_until_ts,
                                         cooldown_until_ts.saturating_sub(now_ts)
                                     );
-                                    self.scheduled_requeues.remove(&current_key);
-                                    remove_current_task = true;
-                                    skip_execution = true;
-                                } else {
-                                    clear_active_retry_state = true;
+                                        self.scheduled_requeues.remove(&current_key);
+                                        remove_current_task = true;
+                                        skip_execution = true;
+                                    } else {
+                                        clear_active_retry_state = true;
+                                    }
                                 }
                             }
 
@@ -831,15 +847,7 @@ impl InputWorker {
                 if self.cancel_token.is_cancelled() {
                     break;
                 }
-                while let Ok(key) = self.receiver.try_recv() {
-                    if self.cancel_token.is_cancelled() {
-                        break;
-                    }
-                    if let Some(snapshot) = self.load_task_snapshot(key) {
-                        next_task = Some(snapshot);
-                        break;
-                    }
-                }
+                next_task = self.prefetch_next_task();
             }
 
             let channel_has_work = next_task.is_some() || !self.receiver.is_empty();
@@ -913,6 +921,19 @@ impl InputWorker {
         debug!("Metadata worker stopped for input {input_name}");
     }
 
+    /// Fills the prefetch slot. A runnable parked task wins over channel
+    /// keys, so resumed work keeps its parked-before-channel order.
+    pub(super) fn prefetch_next_task(&mut self) -> Option<(TaskKey, UpdateTask, u64)> {
+        if let Some(snapshot) = self.take_runnable_parked_task() {
+            return Some(snapshot);
+        }
+        let mut channel_open = true;
+        match self.drain_channel_park_paused(&mut channel_open) {
+            super::queue_view::ChannelDrain::Task(snapshot) => Some(snapshot),
+            super::queue_view::ChannelDrain::Cancelled | super::queue_view::ChannelDrain::Drained => None,
+        }
+    }
+
     /// Waits for the next runnable task. Parked keys promote before new
     /// channel keys. With nothing runnable the worker parks on a select
     /// over the channel, the resume signal, the next scheduled requeue
@@ -938,26 +959,13 @@ impl InputWorker {
                 return Some(snapshot);
             }
 
-            // Fast path: drain immediate signals until we find a real pending task.
+            // Fast path: drain immediate signals until we find a runnable
+            // task. Paused keys park directly in channel order.
             let mut channel_open = true;
-            loop {
-                match self.receiver.try_recv() {
-                    Ok(key) => {
-                        if self.cancel_token.is_cancelled() {
-                            return None;
-                        }
-                        if let Some(snapshot) = self.load_task_snapshot(key) {
-                            return Some(snapshot);
-                        }
-                    }
-                    Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
-                        channel_open = false;
-                        break;
-                    }
-                    Err(tokio::sync::mpsc::error::TryRecvError::Empty) => {
-                        break;
-                    }
-                }
+            match self.drain_channel_park_paused(&mut channel_open) {
+                super::queue_view::ChannelDrain::Task(snapshot) => return Some(snapshot),
+                super::queue_view::ChannelDrain::Cancelled => return None,
+                super::queue_view::ChannelDrain::Drained => {}
             }
             if self.cancel_token.is_cancelled() {
                 return None;
@@ -991,7 +999,18 @@ impl InputWorker {
                                 return None;
                             }
                             if let Some(snapshot) = self.load_task_snapshot(key) {
-                                return Some(snapshot);
+                                match self.gate_parked_task(&snapshot.0, snapshot.2, &snapshot.1) {
+                                    super::queue_view::QueuePauseGate::Run => return Some(snapshot),
+                                    super::queue_view::QueuePauseGate::Parked
+                                    | super::queue_view::QueuePauseGate::Gone => {
+                                        match self.drain_channel_park_paused(&mut channel_open) {
+                                            super::queue_view::ChannelDrain::Task(task) => return Some(task),
+                                            super::queue_view::ChannelDrain::Cancelled => return None,
+                                            super::queue_view::ChannelDrain::Drained => {}
+                                        }
+                                    }
+                                    super::queue_view::QueuePauseGate::Cancelled => return None,
+                                }
                             }
                         }
                         None => return None,

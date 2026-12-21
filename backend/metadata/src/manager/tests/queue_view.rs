@@ -923,6 +923,80 @@ async fn unpaused_scheduled_task_runs_behind_parked_paused_head() {
     assert_eq!(pending.len(), 2, "both entries stay queued");
 }
 
+#[tokio::test(start_paused = true)]
+async fn wait_parks_paused_channel_keys_directly_in_order() {
+    let manager = Arc::new(MetadataUpdateManager::new(CancellationToken::new()));
+    let (tx, rx) = mpsc::channel::<TaskKey>(16);
+    let task7 = vod_task(7, ResolveReason::Info.into());
+    let task8 = vod_task(8, ResolveReason::Info.into());
+    let task9 = vod_task(9, ResolveReason::Info.into());
+    let pending = pending_with(&[(task7.clone(), 3), (task8.clone(), 4), (task9.clone(), 5)]);
+    let mut worker = create_test_worker("input_a", tx.clone(), rx, pending, Arc::new(AtomicUsize::new(3)));
+    worker.queue_pause = Arc::clone(&manager.queue_pause);
+    manager.pause_queue_global();
+    for key in [TaskKey::Vod(7), TaskKey::Vod(8), TaskKey::Vod(9)] {
+        tx.try_send(key).expect("channel key sends");
+    }
+
+    let settings = long_idle_settings();
+    let waited = tokio::time::timeout(Duration::ZERO, worker.wait_for_runnable_task(&settings)).await;
+    assert!(waited.is_err(), "paused channel keys park inside the wait instead of returning");
+    assert_eq!(
+        worker.parked.iter().cloned().collect::<Vec<_>>(),
+        vec![TaskKey::Vod(7), TaskKey::Vod(8), TaskKey::Vod(9)],
+        "drained paused keys wait parked in channel order"
+    );
+
+    manager.resume_queue_global();
+    let promoted: Vec<TaskKey> =
+        std::iter::from_fn(|| worker.take_runnable_parked_task().map(|(key, _, _)| key)).collect();
+    assert_eq!(promoted, vec![TaskKey::Vod(7), TaskKey::Vod(8), TaskKey::Vod(9)]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn prefetch_takes_runnable_parked_tasks_before_the_channel() {
+    let manager = Arc::new(MetadataUpdateManager::new(CancellationToken::new()));
+    let (tx, rx) = mpsc::channel::<TaskKey>(16);
+    let task7 = vod_task(7, ResolveReason::Info.into());
+    let task8 = vod_task(8, ResolveReason::Info.into());
+    let pending = pending_with(&[
+        (task7.clone(), 3),
+        (task8.clone(), 4),
+        (vod_task(9, ResolveReason::Info.into()), 5),
+        (vod_task(10, ResolveReason::Info.into()), 6),
+    ]);
+    let mut worker = create_test_worker("input_a", tx.clone(), rx, pending, Arc::new(AtomicUsize::new(4)));
+    worker.queue_pause = Arc::clone(&manager.queue_pause);
+    manager.pause_queue_global();
+    assert_eq!(worker.gate_parked_task(&TaskKey::Vod(7), 3, &task7), QueuePauseGate::Parked);
+    assert_eq!(worker.gate_parked_task(&TaskKey::Vod(8), 4, &task8), QueuePauseGate::Parked);
+
+    // The channel stays fed while the parked tasks resume.
+    manager.resume_queue_global();
+    tx.try_send(TaskKey::Vod(9)).expect("channel key sends");
+    tx.try_send(TaskKey::Vod(10)).expect("channel key sends");
+
+    assert_eq!(
+        worker.prefetch_next_task().map(|(key, _task, generation)| (key, generation)),
+        Some((TaskKey::Vod(7), 3)),
+        "resumed parked tasks prefetch before channel keys"
+    );
+    assert_eq!(
+        worker.prefetch_next_task().map(|(key, _task, generation)| (key, generation)),
+        Some((TaskKey::Vod(8), 4))
+    );
+    assert_eq!(
+        worker.prefetch_next_task().map(|(key, _task, generation)| (key, generation)),
+        Some((TaskKey::Vod(9), 5)),
+        "channel keys follow in order"
+    );
+    assert_eq!(
+        worker.prefetch_next_task().map(|(key, _task, generation)| (key, generation)),
+        Some((TaskKey::Vod(10), 6))
+    );
+    assert!(worker.prefetch_next_task().is_none());
+}
+
 #[test]
 fn full_channel_with_paused_keys_loses_no_key() {
     let manager = Arc::new(MetadataUpdateManager::new(CancellationToken::new()));
@@ -1009,6 +1083,62 @@ async fn shutdown_while_all_tasks_parked_ends_the_worker_wait() {
 
     manager.shutdown();
     assert_eq!(handle.await.expect("worker wait should complete"), None, "shutdown ends the parked wait");
+}
+
+#[tokio::test]
+async fn ignored_key_that_reaches_the_queue_never_runs_and_keeps_its_ignore() {
+    let dir = tempdir().expect("tempdir should be created");
+    let path = dir.path().join("metadata_retry_state.db");
+    let now_ts = chrono::Utc::now().timestamp();
+    let ignore_until_ts = now_ts + 3600;
+    let key = TaskKey::Vod(41);
+    persist_queue_ignore_to_disk(&path, &key, RetryDomain::Resolve, ignore_until_ts).expect("ignore persists");
+
+    let (tx, rx) = mpsc::channel::<TaskKey>(8);
+    let pending = pending_with(&[(vod_task(41, ResolveReason::Info.into()), 3)]);
+    let mut worker =
+        create_test_worker("input_ignored", tx.clone(), rx, Arc::clone(&pending), Arc::new(AtomicUsize::new(1)));
+    let scheduled_requeues = Arc::clone(&worker.scheduled_requeues);
+    let cancel_token = worker.cancel_token.clone();
+    // The key reached the queue before enqueue-time state loaded; the
+    // worker-side retry state carries the ignore from disk.
+    worker.retry_states.insert(
+        key.clone(),
+        TaskRetryState {
+            resolve: Some(RetryState {
+                attempts: 0,
+                next_allowed_at_ts: 0,
+                cooldown_until_ts: None,
+                last_error: None,
+                source_last_modified: None,
+                ignored_until_ts: Some(ignore_until_ts),
+            }),
+            probe: None,
+            tmdb: None,
+            updated_at_ts: now_ts,
+        },
+    );
+    worker.metadata_retry_loaded = true;
+    worker.metadata_retry_state_path = Some(path.clone());
+    tx.try_send(key.clone()).expect("ignored key reaches the queue channel");
+
+    let handle = tokio::spawn(worker.run());
+    for _ in 0..1000 {
+        if pending.is_empty() {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    cancel_token.cancel();
+    handle.await.expect("worker run completes");
+
+    assert!(pending.is_empty(), "ignored task is removed from the queue without running");
+    assert!(scheduled_requeues.is_empty(), "ignored task is not scheduled for a retry run");
+    let loaded = load_metadata_retry_states_from_disk(&path).expect("ignore state should load");
+    let state =
+        loaded.get(&key).expect("ignored key still stored").resolve.as_ref().expect("resolve ignore still stored");
+    assert_eq!(state.ignored_until_ts, Some(ignore_until_ts), "the ignore survives on disk");
+    assert_eq!(state.attempts, 0, "the ignored task never executed");
 }
 
 #[tokio::test]
@@ -1191,6 +1321,62 @@ fn domain_ignores_survive_reload_without_cross_domain_blocking() {
     assert!(
         !reloaded.should_skip_enqueue_cached("input_domains", &probe_only_42),
         "resolve ignore must not block probe after reload"
+    );
+}
+
+#[test]
+fn loaded_ignore_state_syncs_into_enqueue_suppressions() {
+    let (tx, rx) = mpsc::channel::<TaskKey>(8);
+    let worker = create_test_worker("input_sync", tx, rx, Arc::new(DashMap::new()), Arc::new(AtomicUsize::new(0)));
+    let now_ts = chrono::Utc::now().timestamp();
+    let key = TaskKey::Vod(41);
+    let ignore_state = |until_ts| RetryState {
+        attempts: 0,
+        next_allowed_at_ts: 0,
+        cooldown_until_ts: None,
+        last_error: None,
+        source_last_modified: None,
+        ignored_until_ts: Some(until_ts),
+    };
+    let state = TaskRetryState {
+        resolve: Some(ignore_state(now_ts + 3600)),
+        probe: Some(ignore_state(now_ts + 7200)),
+        tmdb: Some(ignore_state(now_ts + 9000)),
+        updated_at_ts: now_ts,
+    };
+    worker.sync_enqueue_suppressions_from_retry_state(&key, &state, now_ts);
+
+    let scoped = ScopedTaskKey::new(Arc::from("input_sync"), key.clone());
+    assert_eq!(
+        worker.enqueue_suppressions.get(&(scoped.clone(), RetryDomain::Resolve)).map(|entry| *entry),
+        Some(now_ts + 3600)
+    );
+    assert_eq!(
+        worker.enqueue_suppressions.get(&(scoped.clone(), RetryDomain::Probe)).map(|entry| *entry),
+        Some(now_ts + 7200)
+    );
+    assert_eq!(worker.enqueue_suppressions.get(&(scoped, RetryDomain::Tmdb)).map(|entry| *entry), Some(now_ts + 9000));
+
+    // An expired ignore and a plain backoff load into no suppression.
+    let expired_key = TaskKey::Vod(42);
+    let expired = TaskRetryState {
+        resolve: Some(RetryState {
+            attempts: 2,
+            next_allowed_at_ts: now_ts + 600,
+            cooldown_until_ts: Some(now_ts + 600),
+            last_error: Some("boom".to_string()),
+            source_last_modified: None,
+            ignored_until_ts: Some(now_ts - 1),
+        }),
+        probe: None,
+        tmdb: None,
+        updated_at_ts: now_ts,
+    };
+    worker.sync_enqueue_suppressions_from_retry_state(&expired_key, &expired, now_ts);
+    let scoped_expired = ScopedTaskKey::new(Arc::from("input_sync"), expired_key);
+    assert!(
+        worker.enqueue_suppressions.get(&(scoped_expired, RetryDomain::Resolve)).is_none(),
+        "expired ignore loads into no suppression"
     );
 }
 

@@ -214,6 +214,20 @@ fn decode_entry_id(id: &str) -> Option<QueueEntryId> {
     Some(QueueEntryId { input_name, key, generation })
 }
 
+/// Reports whether an id has the minted sampling shape
+/// `mq1.<input>.sampling.<generation>`. Sampling rows carry no task
+/// key, so an exclude entry of this shape excludes nothing.
+fn is_sampling_entry_id(id: &str) -> bool {
+    let segments: Vec<&str> = id.split('.').collect();
+    let [prefix, input, discriminator, generation] = segments.as_slice() else {
+        return false;
+    };
+    *prefix == ENTRY_ID_PREFIX
+        && *discriminator == "sampling"
+        && percent_decode(input).is_some()
+        && generation.parse::<u64>().is_ok()
+}
+
 fn entry_dto(view: &QueueEntryView) -> MetadataQueueEntryDto {
     // A stream row carries no title or group. The concrete stream key
     // holds a URL, so neither field may echo view text for such a row.
@@ -287,14 +301,19 @@ fn decode_selector_ids(ids: &[String]) -> (Vec<QueueEntryId>, usize) {
 
 /// Decodes an exclude list. Unlike `ids`, a malformed exclude id rejects
 /// the whole request: silently dropping it would act on rows the caller
-/// meant to keep. Lists above the cap reject as well.
+/// meant to keep. Valid sampling ids carry no task key and exclude
+/// nothing. Lists above the cap reject as well.
 fn decode_exclude_ids(exclude: &[String]) -> Result<Vec<QueueEntryId>, &'static str> {
     if exclude.len() > MAX_SELECTOR_IDS {
         return Err("exclude list exceeds the maximum length");
     }
-    let (decoded, skipped) = decode_selector_ids(exclude);
-    if skipped > 0 {
-        return Err("malformed exclude entry id");
+    let mut decoded = Vec::with_capacity(exclude.len());
+    for id in exclude {
+        if let Some(entry_id) = decode_entry_id(id) {
+            decoded.push(entry_id);
+        } else if !is_sampling_entry_id(id) {
+            return Err("malformed exclude entry id");
+        }
     }
     Ok(decoded)
 }
@@ -1095,6 +1114,42 @@ mod tests {
         let (status, _, bytes) = call(&router, "GET", "/metadata-queue?input=input_a", None, None).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(list_of(&bytes).page.total_items, 1, "a rejected exclude deletes nothing");
+    }
+
+    #[tokio::test]
+    async fn metadata_queue_sampling_id_in_exclude_is_a_noop_not_a_bad_request() {
+        let state = create_test_app_state(Config::default());
+        let router = metadata_queue_api_register_unprotected().with_state(Arc::clone(&state));
+        state.metadata_manager.pause_queue_global();
+        queue_vod(&state, 42, true).await;
+        queue_vod(&state, 43, false).await;
+
+        let sampling_id = encode_entry_id("input_a", None, 0);
+        assert_eq!(sampling_id, "mq1.input_a.sampling.0");
+
+        for malformed in
+            ["mq1.input_a.sampling", "mq1.input_a.sampling.x", "mq1.%zz.sampling.0", "mq1.input_a.sampling.0.extra"]
+        {
+            let body = format!(r#"{{"filter":{{"input":"input_a"}},"exclude":["{malformed}"]}}"#);
+            let (status, _, _) = call(&router, "POST", "/metadata-queue/delete", None, Some(&body)).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "malformed sampling exclude rejects: {malformed}");
+        }
+        let (status, _, bytes) = call(&router, "GET", "/metadata-queue?input=input_a", None, None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(list_of(&bytes).page.total_items, 2, "rejected excludes delete nothing");
+
+        let body = format!(r#"{{"filter":{{"input":"input_a"}},"exclude":["{sampling_id}"]}}"#);
+        let (status, _, bytes) = call(&router, "POST", "/metadata-queue/delete", None, Some(&body)).await;
+        assert_eq!(status, StatusCode::OK, "valid sampling exclude is a no-op: {}", String::from_utf8_lossy(&bytes));
+        let result: MetadataQueueActionResultDto = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(result, MetadataQueueActionResultDto { matched: 2, skipped: 0 });
+
+        queue_vod(&state, 44, false).await;
+        let body = format!(r#"{{"filter":{{"input":"input_a"}},"exclude":["{sampling_id}"]}}"#);
+        let (status, _, bytes) = call(&router, "POST", "/metadata-queue/ignore", None, Some(&body)).await;
+        assert_eq!(status, StatusCode::OK, "sampling exclude is a no-op for ignore too");
+        let result: MetadataQueueActionResultDto = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(result, MetadataQueueActionResultDto { matched: 1, skipped: 0 });
     }
 
     #[tokio::test]
