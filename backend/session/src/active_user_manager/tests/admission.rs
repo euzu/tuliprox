@@ -1361,10 +1361,164 @@ async fn streamless_eviction_aborts_when_a_stream_attached_after_capture() {
             session_token: Some(token.as_str()),
         }));
     }
-    let _ended = manager.terminate_eviction_session("streamless-attach-user", &target).await;
+    let outcome = manager
+        .guard_and_terminate_eviction_session(
+            "streamless-attach-user",
+            &target,
+            "127.0.0.1:55964".parse().unwrap(),
+            Duration::from_secs(10),
+            true,
+        )
+        .await;
+    assert_eq!(outcome, crate::active_user_manager::EvictionOutcome::Survived);
     assert!(
         manager.get_user_session("streamless-attach-user", &token).await.is_some(),
         "a session that attached a stream after capture survives the fenced eviction"
+    );
+    assert!(!manager.is_session_ended(&token).await, "the refused eviction marks nothing ended");
+}
+
+/// Builds one counted streamless session and its eviction target.
+async fn streamless_eviction_setup(
+    manager: &ActiveUserManager,
+    username: &str,
+    token: &str,
+    addr: &SocketAddr,
+    virtual_id: u32,
+    socket_bound: bool,
+) -> crate::EvictionTarget {
+    let user = test_user_credentials(username, 1, 0);
+    manager
+        .create_user_session(CreateUserSessionParams {
+            user: &user,
+            session_token: token,
+            virtual_id,
+            provider: "provider-a",
+            stream_url: "",
+            addr,
+            client_ip: "",
+            connection_permission: UserConnectionPermission::Allowed,
+            connection_kind: Some(ConnectionKind::Normal),
+            socket_bound,
+        })
+        .await;
+    manager.mark_grace_active(username, token).await;
+    let candidate = manager
+        .get_eviction_candidates(username, "127.0.0.1")
+        .await
+        .into_iter()
+        .next()
+        .expect("streamless candidate exists");
+    crate::EvictionTarget {
+        addr: candidate.addr,
+        virtual_id: candidate.virtual_id,
+        uid: candidate.uid,
+        session_token: candidate.session_token.clone(),
+        session_identity: candidate.session_identity,
+        session_socket_bound: candidate.session_socket_bound,
+    }
+}
+
+#[tokio::test]
+async fn refused_eviction_publishes_no_ended_marker() {
+    let config = Config::default();
+    let geoip = Arc::new(ArcSwapOption::<GeoIp>::default());
+    let event_manager = Arc::new(EventManager::new());
+    let manager = ActiveUserManager::new(&config, &geoip, &event_manager);
+    let addr: SocketAddr = "127.0.0.1:55971".parse().unwrap();
+    let protected_addr: SocketAddr = "127.0.0.1:55972".parse().unwrap();
+    let target =
+        streamless_eviction_setup(&manager, "refused-eviction-user", "tok-refused-eviction", &addr, 9045, false).await;
+    let token = target.session_token.clone().expect("session token");
+    {
+        let mut connections = manager.connections.write().await;
+        let data = connections.by_key.get_mut("refused-eviction-user").unwrap();
+        data.streams.push(shared::model::StreamInfo::new(shared::model::StreamInfoParams {
+            uid: 7,
+            meter_uid: 7,
+            username: "refused-eviction-user",
+            addr: &addr,
+            client_ip: "127.0.0.1",
+            provider: "provider-a".intern(),
+            stream_channel: test_channel(9045),
+            user_agent: "ua".to_string(),
+            country_code: None,
+            session_token: Some(token.as_str()),
+        }));
+    }
+
+    let outcome = manager
+        .guard_and_terminate_eviction_session(
+            "refused-eviction-user",
+            &target,
+            protected_addr,
+            Duration::from_secs(10),
+            true,
+        )
+        .await;
+    assert_eq!(outcome, crate::active_user_manager::EvictionOutcome::Survived);
+    assert!(
+        manager.get_user_session("refused-eviction-user", &token).await.is_some(),
+        "the retained session stays visible to live-session lookups"
+    );
+    assert!(!manager.is_session_ended(&token).await, "a refused eviction marks nothing ended");
+    assert_eq!(manager.user_connections("refused-eviction-user").await, 1);
+}
+
+#[tokio::test]
+async fn eviction_ends_session_guards_it_and_reports_already_gone_on_repeat() {
+    let config = Config::default();
+    let geoip = Arc::new(ArcSwapOption::<GeoIp>::default());
+    let event_manager = Arc::new(EventManager::new());
+    let manager = ActiveUserManager::new(&config, &geoip, &event_manager);
+    let addr: SocketAddr = "127.0.0.1:55973".parse().unwrap();
+    let protected_addr: SocketAddr = "127.0.0.1:55974".parse().unwrap();
+    let target = streamless_eviction_setup(&manager, "evict-user", "tok-evict", &addr, 9046, false).await;
+    let token = target.session_token.clone().expect("session token");
+
+    let outcome = manager
+        .guard_and_terminate_eviction_session("evict-user", &target, protected_addr, Duration::from_secs(10), true)
+        .await;
+    assert_eq!(outcome, crate::active_user_manager::EvictionOutcome::Ended);
+    assert!(manager.get_user_session("evict-user", &token).await.is_none());
+    assert!(manager.is_session_ended(&token).await, "an ended eviction marks the token ended");
+    assert_eq!(manager.user_connections("evict-user").await, 0);
+
+    let outcome = manager
+        .guard_and_terminate_eviction_session("evict-user", &target, protected_addr, Duration::from_secs(10), true)
+        .await;
+    assert_eq!(outcome, crate::active_user_manager::EvictionOutcome::AlreadyGone);
+}
+
+#[tokio::test]
+async fn eviction_after_address_release_reports_already_gone() {
+    let config = Config::default();
+    let geoip = Arc::new(ArcSwapOption::<GeoIp>::default());
+    let event_manager = Arc::new(EventManager::new());
+    let manager = ActiveUserManager::new(&config, &geoip, &event_manager);
+    let addr: SocketAddr = "127.0.0.1:55975".parse().unwrap();
+    let protected_addr: SocketAddr = "127.0.0.1:55976".parse().unwrap();
+    let target = streamless_eviction_setup(&manager, "released-eviction-user", "tok-released", &addr, 9047, true).await;
+    assert_eq!(manager.user_connections("released-eviction-user").await, 1);
+
+    // The address release ends the sessions at the address before the
+    // session-scoped termination runs.
+    manager.terminate_sessions_for_addr("released-eviction-user", &addr).await;
+    assert_eq!(manager.user_connections("released-eviction-user").await, 0);
+
+    let outcome = manager
+        .guard_and_terminate_eviction_session(
+            "released-eviction-user",
+            &target,
+            protected_addr,
+            Duration::from_secs(10),
+            false,
+        )
+        .await;
+    assert_eq!(
+        outcome,
+        crate::active_user_manager::EvictionOutcome::AlreadyGone,
+        "a target the release already removed is gone, not surviving"
     );
 }
 
@@ -1389,6 +1543,8 @@ async fn streamless_candidate_uses_stored_client_ip() {
             connection_permission: UserConnectionPermission::Allowed,
             connection_kind: Some(ConnectionKind::Normal),
             socket_bound: false,
+            tp_session_id: None,
+            classic_fallback_token: None,
             tp_session_id: None,
             classic_fallback_token: None,
         })

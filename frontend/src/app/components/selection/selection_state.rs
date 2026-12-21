@@ -176,20 +176,6 @@ where
         changed
     }
 
-    /// Drops exclusions for `gone`, matched by stable key. Returns
-    /// whether anything changed.
-    pub fn remove_exclusions(&mut self, gone: &[I]) -> bool {
-        let stable_key = self.stable_key;
-        let SelectionMode::AllMatches { excluded, .. } = &mut self.mode else { return false };
-        let before = excluded.len();
-        excluded.retain(|candidate| !gone.iter().any(|row| Self::stable_matches(stable_key, candidate, row)));
-        let changed = excluded.len() != before;
-        if changed {
-            self.revision += 1;
-        }
-        changed
-    }
-
     /// The action target for the filter the list currently shows. A stale
     /// filter snapshot yields no ids instead of acting on the old filter.
     pub fn target(&self, current_filter: &F) -> SelectionTarget<I, F> {
@@ -333,18 +319,6 @@ mod tests {
         selection.toggle("b".to_string());
         selection.retain_exclusions(&["a".to_string()]);
         assert_eq!(selection.selected_count(1), 1);
-    }
-
-    #[test]
-    fn selection_remove_exclusions_matches_across_generations() {
-        let mut selection = queue_selection();
-        selection.select_all_matches("input:input_a".to_string());
-        selection.toggle("mq1.in.vod.2.5".to_string());
-        selection.toggle("mq1.in.vod.3.1".to_string());
-        selection.remove_exclusions(&["mq1.in.vod.2.9".to_string()]);
-        assert!(selection.is_selected(&"mq1.in.vod.2.9".to_string()));
-        assert!(!selection.is_selected(&"mq1.in.vod.3.1".to_string()));
-        assert_eq!(selection.selected_count(2), 1);
     }
 
     #[test]

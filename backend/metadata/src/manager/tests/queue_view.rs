@@ -549,7 +549,11 @@ async fn change_signal_wakes_waiters_on_pause_and_delete() {
     assert!(woken_version > seen);
 }
 
-async fn bind_title_test_ctx(manager: &Arc<MetadataUpdateManager>, storage_dir: &str, input_name: &str) {
+async fn bind_title_test_ctx(
+    manager: &Arc<MetadataUpdateManager>,
+    storage_dir: &str,
+    input_name: &str,
+) -> Arc<tuliprox_session::EventManager> {
     use arc_swap::{ArcSwap, ArcSwapOption};
     use shared::model::ConfigPaths;
     use tuliprox_core::model::{AppConfig, ConfigInput, HttpClients, MaintenanceRegistry, SourcesConfig, UpdateGuard};
@@ -621,7 +625,7 @@ async fn bind_title_test_ctx(manager: &Arc<MetadataUpdateManager>, storage_dir: 
             app_config,
             active_provider,
             connection_manager,
-            events: event_manager,
+            events: event_manager.clone(),
             playlists: Arc::new(PlaylistStorageState::new()),
             update_guard: UpdateGuard::new(),
             http_clients,
@@ -629,6 +633,35 @@ async fn bind_title_test_ctx(manager: &Arc<MetadataUpdateManager>, storage_dir: 
             plugins: crate::ctx::WorkerPlugins::default(),
         })
         .await;
+    event_manager
+}
+
+#[tokio::test]
+async fn settle_cycle_emits_completed_for_changes_and_stays_silent_without() {
+    use shared::model::EventMessage;
+
+    let dir = tempdir().expect("tempdir should be created");
+    let storage_dir = dir.path().display().to_string();
+    let input = "input_settle";
+    let manager = Arc::new(MetadataUpdateManager::new(CancellationToken::new()));
+    let events = bind_title_test_ctx(&manager, &storage_dir, input).await;
+    let mut receiver = events.get_event_channel();
+
+    let (tx, rx) = mpsc::channel::<TaskKey>(8);
+    let mut worker = create_test_worker(input, tx, rx, Arc::new(DashMap::new()), Arc::new(AtomicUsize::new(0)));
+    worker.bound_ctx = manager.ctx.lock().await.clone();
+    let bound_ctx = worker.bound_ctx.clone();
+
+    assert!(worker.flush_and_settle_cycle(input, bound_ctx.as_ref(), true, 0, None).await);
+    let completed = tokio::time::timeout(Duration::from_secs(5), receiver.recv())
+        .await
+        .expect("completion arrives")
+        .expect("channel open");
+    assert_eq!(completed, EventMessage::InputMetadataUpdatesCompleted(Arc::from(input)));
+
+    assert!(worker.flush_and_settle_cycle(input, bound_ctx.as_ref(), false, 0, None).await);
+    let silent = tokio::time::timeout(Duration::from_millis(50), receiver.recv()).await;
+    assert!(silent.is_err(), "a cycle without changes emits no completion: {silent:?}");
 }
 
 #[tokio::test]

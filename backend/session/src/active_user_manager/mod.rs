@@ -367,6 +367,7 @@ use self::{
     },
 };
 pub use self::{
+    eviction::EvictionOutcome,
     observability::SharedStreamProviderProjection,
     session_lifecycle::{next_session_incarnation, PlaceholderCleanupGuard},
 };

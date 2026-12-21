@@ -208,7 +208,23 @@ impl InputWorker {
                 self.wait_for_runnable_task(&runtime_settings).await
             };
 
-            let Some((current_key, current_task, current_generation)) = task_data else { break };
+            let Some((current_key, current_task, current_generation)) = task_data else {
+                // An externally emptied queue (delete or ignore of the
+                // last pending task) ends the wait without a final loop
+                // pass: settle the cycle here so changes from earlier in
+                // the cycle still publish. Cancellation keeps its path.
+                if queue_cycle_active && !self.cancel_token.is_cancelled() {
+                    self.flush_and_settle_cycle(
+                        &input_name,
+                        bound_ctx.as_ref(),
+                        cycle_had_changes,
+                        cycle_failed_tasks,
+                        cycle_last_error.as_ref(),
+                    )
+                    .await;
+                }
+                break;
+            };
             if self.cancel_token.is_cancelled() {
                 break;
             }
@@ -218,7 +234,40 @@ impl InputWorker {
                 super::queue_view::QueuePauseGate::Run => {
                     self.unpark_key(&current_key);
                 }
-                super::queue_view::QueuePauseGate::Parked | super::queue_view::QueuePauseGate::Gone => continue,
+                super::queue_view::QueuePauseGate::Parked => continue,
+                super::queue_view::QueuePauseGate::Gone => {
+                    // Deleting or ignoring the last pending task skips the
+                    // loop tail that settles a finished cycle. Settle here
+                    // when nothing remains; parked tasks stay pending and
+                    // keep the cycle open.
+                    if queue_cycle_active
+                        && next_task.is_none()
+                        && self.pending_tasks.is_empty()
+                        && self.receiver.is_empty()
+                        && self.scheduled_requeues.is_empty()
+                    {
+                        if !self
+                            .flush_and_settle_cycle(
+                                &input_name,
+                                bound_ctx.as_ref(),
+                                cycle_had_changes,
+                                cycle_failed_tasks,
+                                cycle_last_error.as_ref(),
+                            )
+                            .await
+                        {
+                            break;
+                        }
+                        queue_cycle_active = false;
+                        cycle_had_changes = false;
+                        cycle_failed_tasks = 0;
+                        cycle_last_error = None;
+                        processed_vod_count = 0;
+                        processed_series_count = 0;
+                        consecutive_resolve_tasks = 0;
+                    }
+                    continue;
+                }
                 super::queue_view::QueuePauseGate::Cancelled => break,
             }
             if !self.metadata_retry_loaded {
@@ -898,36 +947,22 @@ impl InputWorker {
             }
 
             if queue_cycle_active && queue_completely_empty {
-                self.last_cycle_completed_at_ts = Some(chrono::Utc::now().timestamp());
+                if !self
+                    .flush_and_settle_cycle(
+                        &input_name,
+                        bound_ctx.as_ref(),
+                        cycle_had_changes,
+                        cycle_failed_tasks,
+                        cycle_last_error.as_ref(),
+                    )
+                    .await
+                {
+                    break;
+                }
                 queue_cycle_active = false;
                 processed_vod_count = 0;
                 processed_series_count = 0;
                 consecutive_resolve_tasks = 0;
-                if cycle_had_changes {
-                    info!("All pending metadata resolves completed for input {input_name} (with changes)");
-                    if let Some(ctx) = bound_ctx.clone() {
-                        ctx.events.emit(EventMessage::InputMetadataUpdatesCompleted(input_name.clone()));
-                    }
-                } else {
-                    debug!("All pending metadata resolves completed for input {input_name} (no changes, skipping playlist update trigger)");
-                }
-                // Reported alongside the completion rather than instead of it:
-                // a cycle can both produce changes and exhaust tasks, and
-                // suppressing the completion would also suppress the playlist
-                // update it triggers.
-                if cycle_failed_tasks > 0 {
-                    warn!(
-                        "Metadata update cycle for input {input_name} exhausted {cycle_failed_tasks} task(s) without resolving them"
-                    );
-                    if let Some(ctx) = bound_ctx.clone() {
-                        ctx.events.emit(EventMessage::InputMetadataUpdatesFailed(MetadataUpdateFailure::new(
-                            input_name.clone(),
-                            cycle_failed_tasks,
-                            cycle_had_changes,
-                            cycle_last_error.clone(),
-                        )));
-                    }
-                }
                 cycle_had_changes = false;
                 cycle_failed_tasks = 0;
                 cycle_last_error = None;
@@ -944,6 +979,57 @@ impl InputWorker {
         self.flush_dirty_retry_states().await;
 
         debug!("Metadata worker stopped for input {input_name}");
+    }
+
+    /// Flushes buffered results and settles a finished cycle: the
+    /// completion event fires when the cycle changed metadata, and the
+    /// failure event alongside it when tasks exhausted their retries.
+    /// Returns false when the update pause window closed through
+    /// cancellation; the caller then stops without settling.
+    pub(super) async fn flush_and_settle_cycle(
+        &mut self,
+        input_name: &str,
+        bound_ctx: Option<&BoundMetadataUpdateCtx>,
+        cycle_had_changes: bool,
+        cycle_failed_tasks: usize,
+        cycle_last_error: Option<&String>,
+    ) -> bool {
+        if !self.batch_buffer.is_empty() {
+            self.release_db_handles();
+            let Some(_pause_guard) = self.wait_for_update_pause_window().await else {
+                return false;
+            };
+            Self::flush_batch_static(input_name, bound_ctx, &mut self.batch_buffer).await;
+        }
+        self.last_cycle_completed_at_ts = Some(chrono::Utc::now().timestamp());
+        if cycle_had_changes {
+            info!("All pending metadata resolves completed for input {input_name} (with changes)");
+            if let Some(ctx) = bound_ctx {
+                ctx.events.emit(EventMessage::InputMetadataUpdatesCompleted(Arc::from(input_name)));
+            }
+        } else {
+            debug!(
+                "All pending metadata resolves completed for input {input_name} (no changes, skipping playlist update trigger)"
+            );
+        }
+        // Reported alongside the completion rather than instead of it:
+        // a cycle can both produce changes and exhaust tasks, and
+        // suppressing the completion would also suppress the playlist
+        // update it triggers.
+        if cycle_failed_tasks > 0 {
+            warn!(
+                "Metadata update cycle for input {input_name} exhausted {cycle_failed_tasks} task(s) without resolving them"
+            );
+            if let Some(ctx) = bound_ctx {
+                ctx.events.emit(EventMessage::InputMetadataUpdatesFailed(MetadataUpdateFailure::new(
+                    Arc::from(input_name),
+                    cycle_failed_tasks,
+                    cycle_had_changes,
+                    cycle_last_error.cloned(),
+                )));
+            }
+        }
+        true
     }
 
     /// Fills the prefetch slot. A runnable parked task wins over channel
