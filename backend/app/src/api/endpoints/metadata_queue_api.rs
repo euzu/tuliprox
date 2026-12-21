@@ -2,12 +2,13 @@
 //! runtime pauses.
 //!
 //! * `GET  /metadata-queue`          one page of entries plus the statistics
+//! * `POST /metadata-queue/count`    how many entries a selector covers
 //! * `POST /metadata-queue/delete`   remove entries by ids or by filter
 //! * `POST /metadata-queue/ignore`   remove entries and suppress re-enqueue
 //! * `POST /metadata-queue/pause`    pause or resume globally, per type or per input
 //!
-//! Listing and statistics take `PlaylistRead`; every action takes
-//! `PlaylistWrite`. Entry ids are opaque strings. Responses carry
+//! Listing, statistics and counting take `PlaylistRead`; every action
+//! takes `PlaylistWrite`. Entry ids are opaque strings. Responses carry
 //! `Cache-Control: private, no-store`.
 
 use crate::api::{auth_middleware::permission_layer, model::AppState};
@@ -20,10 +21,11 @@ use axum::{
 };
 use serde::Serialize;
 use shared::model::{
-    EventMessage, MetadataQueueActionResultDto, MetadataQueueCountsDto, MetadataQueueEntryDto, MetadataQueueFilterDto,
-    MetadataQueueKindCountDto, MetadataQueueKindDto, MetadataQueueListQueryParamsDto, MetadataQueueListResponseDto,
-    MetadataQueuePauseDto, MetadataQueuePauseRequestDto, MetadataQueuePauseScopeDto, MetadataQueueRegexTargetDto,
-    MetadataQueueSelectorDto, MetadataQueueStatsDto, PageRequestDto, PagedResponseDto, Permission,
+    EventMessage, MetadataQueueActionResultDto, MetadataQueueCountResponseDto, MetadataQueueCountsDto,
+    MetadataQueueEntryDto, MetadataQueueFilterDto, MetadataQueueKindCountDto, MetadataQueueKindDto,
+    MetadataQueueListQueryParamsDto, MetadataQueueListResponseDto, MetadataQueuePauseDto, MetadataQueuePauseRequestDto,
+    MetadataQueuePauseScopeDto, MetadataQueueRegexTargetDto, MetadataQueueSelectorDto, MetadataQueueStatsDto,
+    PageRequestDto, PagedResponseDto, Permission,
 };
 use std::{sync::Arc, time::Duration};
 use tokio_util::sync::CancellationToken;
@@ -318,6 +320,40 @@ fn decode_exclude_ids(exclude: &[String]) -> Result<Vec<QueueEntryId>, &'static 
     Ok(decoded)
 }
 
+fn count_response(matched: usize) -> MetadataQueueCountResponseDto {
+    MetadataQueueCountResponseDto { matched: u64::try_from(matched).unwrap_or(u64::MAX) }
+}
+
+/// Counts what a delete or ignore with this selector would act on. The
+/// selector, its caps and its validation match those actions; a
+/// malformed exclude rejects the request instead of counting rows the
+/// caller meant to keep.
+async fn count_metadata_queue(
+    State(app_state): State<Arc<AppState>>,
+    Json(selector): Json<MetadataQueueSelectorDto>,
+) -> Response {
+    let manager = &app_state.metadata_manager;
+    match &selector {
+        MetadataQueueSelectorDto::Ids { ids } => {
+            if ids.len() > MAX_SELECTOR_IDS {
+                return error_response(StatusCode::BAD_REQUEST, "ids list exceeds the maximum length");
+            }
+            let (decoded, _) = decode_selector_ids(ids);
+            json_response(StatusCode::OK, &count_response(manager.count_queue_entries(&decoded)))
+        }
+        MetadataQueueSelectorDto::Filter { filter, exclude } => {
+            let excluded = match decode_exclude_ids(exclude) {
+                Ok(excluded) => excluded,
+                Err(message) => return error_response(StatusCode::BAD_REQUEST, message),
+            };
+            match manager.count_queue_by_filter(&filter_from_dto(filter), &excluded).await {
+                Ok(matched) => json_response(StatusCode::OK, &count_response(matched)),
+                Err(error) => queue_error_response(&error),
+            }
+        }
+    }
+}
+
 async fn delete_metadata_queue(
     State(app_state): State<Arc<AppState>>,
     Json(selector): Json<MetadataQueueSelectorDto>,
@@ -410,7 +446,11 @@ async fn pause_metadata_queue(
     json_response(StatusCode::OK, &pause_dto(&manager.queue_pause_state()))
 }
 
-fn read_routes() -> Router<Arc<AppState>> { Router::new().route("/metadata-queue", get(list_metadata_queue)) }
+fn read_routes() -> Router<Arc<AppState>> {
+    Router::new()
+        .route("/metadata-queue", get(list_metadata_queue))
+        .route("/metadata-queue/count", post(count_metadata_queue))
+}
 
 fn write_routes() -> Router<Arc<AppState>> {
     Router::new()
@@ -827,6 +867,57 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn metadata_queue_count_subtracts_exclusions_still_in_the_queue() -> Result<(), Box<dyn std::error::Error>> {
+        let config = config_with_web_auth();
+        let Some(web_auth) = config.web_ui.as_ref().and_then(|web_ui| web_ui.auth.as_ref()) else {
+            return Err("missing web auth".into());
+        };
+        let reader =
+            create_jwt_web_user(web_auth, "reader", Permission::PlaylistRead.into(), 0, UserId::from("web:reader"))?;
+        let state = create_test_app_state(config);
+        queue_vod(&state, 1, false).await;
+        queue_vod(&state, 2, false).await;
+        queue_vod(&state, 3, false).await;
+        let router = metadata_queue_api_register_with_permissions(&state).with_state(Arc::clone(&state));
+
+        let (status, _, body) = call(&router, "GET", "/metadata-queue?input=input_a", Some(&reader), None).await;
+        assert_eq!(status, StatusCode::OK);
+        let listed = list_of(&body);
+        assert_eq!(listed.page.total_items, 3);
+        let first_id = listed.page.items.first().map_or_else(|| "missing".to_string(), |entry| entry.id.clone());
+        let departed_id = encode_entry_id("input_a", Some(&TaskKey::Vod(999)), 1);
+
+        // A read user may count; the excluded entry still in the queue
+        // leaves the count, the departed exclusion does not.
+        let body = format!(r#"{{"filter":{{"input":"input_a"}},"exclude":["{first_id}","{departed_id}"]}}"#);
+        let (status, headers, bytes) = call(&router, "POST", "/metadata-queue/count", Some(&reader), Some(&body)).await;
+        assert_eq!(status, StatusCode::OK, "count body: {}", String::from_utf8_lossy(&bytes));
+        assert_eq!(headers.get(header::CACHE_CONTROL).unwrap(), "private, no-store");
+        let count: MetadataQueueCountResponseDto = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(count, MetadataQueueCountResponseDto { matched: 2 });
+
+        let body = format!(r#"{{"filter":{{"input":"input_a"}},"exclude":["{first_id}"]}}"#);
+        let (status, _, _) = call(&router, "POST", "/metadata-queue/delete", Some(&reader), Some(&body)).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "count is a read, delete stays a write");
+
+        let (status, _, _) =
+            call(&router, "POST", "/metadata-queue/count", Some(&reader), Some(r#"{"filter":{},"exclude":["bad"]}"#))
+                .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "a malformed exclude rejects the count");
+
+        let (status, _, _) =
+            call(&router, "POST", "/metadata-queue/count", Some(&reader), Some(r#"{"filter":{"regex":"("}}"#)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "a bad regex rejects the count");
+
+        let body = format!(r#"{{"filter":{{"input":"input_a"}},"exclude":["{first_id}","{first_id}"]}}"#);
+        let (status, _, bytes) = call(&router, "POST", "/metadata-queue/count", Some(&reader), Some(&body)).await;
+        assert_eq!(status, StatusCode::OK);
+        let count: MetadataQueueCountResponseDto = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(count.matched, 2, "a repeated exclusion leaves the count once");
+        Ok(())
     }
 
     #[tokio::test]

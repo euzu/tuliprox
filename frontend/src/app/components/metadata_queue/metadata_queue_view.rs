@@ -5,8 +5,9 @@
 //! and a generation guard drops stale answers.
 
 use super::format::{
-    actions_visible, bump_reload_tick, clamped_page, format_age_secs, format_enqueued_age, input_is_paused,
-    kind_label_key, row_actions, selector_dto, stable_queue_entry_key, RowAction,
+    actions_visible, bump_reload_tick, clamped_page, displayed_selected_count, format_age_secs, format_enqueued_age,
+    input_is_paused, kind_label_key, pause_input_target as pause_input_for, pause_type_target as pause_type_for,
+    row_actions, selector_dto, stable_queue_entry_key, RowAction,
 };
 use crate::{
     app::components::{
@@ -239,6 +240,9 @@ pub fn MetadataQueueView() -> Html {
     let reload_tick = use_state(|| 0u32);
     let reload_counter = use_mut_ref(|| 0u32);
     let request_generation = use_mut_ref(|| 0u64);
+    let server_selected_count = use_state(|| None::<u64>);
+    let count_generation = use_mut_ref(|| 0u64);
+    let count_timer = use_mut_ref(|| None::<Timeout>);
 
     // Reading a page: the filter, page and reload tick drive the effect,
     // and the generation drops answers a newer read already superseded.
@@ -427,6 +431,50 @@ pub fn MetadataQueueView() -> Html {
 
     let current_selection = selection.selection.clone();
 
+    // The filter-mode count comes from the server, debounced and
+    // generation guarded. It re-reads when the selection, its
+    // exclusions or the queue change; the last answer stays shown
+    // while a new one loads.
+    {
+        let count_query_current = query_is_current((*data_filter).as_ref(), &filter);
+        let count_selector = if count_query_current && current_selection.is_all_matches() {
+            Some(selector_dto(&current_selection, &filter))
+        } else {
+            None
+        };
+        let server_selected_count = server_selected_count.clone();
+        let count_generation = count_generation.clone();
+        let count_timer = count_timer.clone();
+        use_effect_with((count_selector, *reload_tick), move |(selector, _tick)| {
+            let generation = {
+                let mut current = count_generation.borrow_mut();
+                *current += 1;
+                *current
+            };
+            *count_timer.borrow_mut() = None;
+            if let Some(selector) = selector.clone() {
+                let server_selected_count = server_selected_count.clone();
+                let count_generation = count_generation.clone();
+                *count_timer.borrow_mut() = Some(Timeout::new(300, move || {
+                    spawn_local(async move {
+                        match MetadataQueueService::count(&selector).await {
+                            Ok(result) => {
+                                if generation == *count_generation.borrow() {
+                                    server_selected_count.set(Some(result.matched));
+                                }
+                            }
+                            Err(err) => error!("Failed to count the metadata queue selection: {err}"),
+                        }
+                    });
+                }));
+            }
+            let count_timer = count_timer.clone();
+            move || {
+                count_timer.borrow_mut().take();
+            }
+        });
+    }
+
     let clear_selection = {
         let selection_dispatcher = selection_dispatcher.clone();
         Callback::from(move |()| {
@@ -511,7 +559,7 @@ pub fn MetadataQueueView() -> Html {
         .unwrap_or_default();
     let page_ids: Vec<String> = entries.iter().map(|entry| entry.id.clone()).collect();
     let total_matches = data.as_ref().map_or(0, |response| response.page.total_items);
-    let selected_count = current_selection.selected_count_on_page(total_matches, &page_ids);
+    let selected_count = displayed_selected_count(&current_selection, &filter, *server_selected_count, total_matches);
     let query_current = query_is_current((*data_filter).as_ref(), &filter);
 
     // Bulk delete and ignore act on the current selection target.
@@ -559,12 +607,10 @@ pub fn MetadataQueueView() -> Html {
     };
 
     // The type and input a per-type or per-input pause acts on: the
-    // filter first, then the first selected entry.
-    let first_selected_entry =
-        current_selection.selected_ids().iter().find_map(|id| entries.iter().find(|entry| &entry.id == id).cloned());
-    let pause_type_target = filter.entry_type.or_else(|| first_selected_entry.as_ref().map(|entry| entry.entry_type));
-    let pause_input_target =
-        filter.input.clone().or_else(|| first_selected_entry.as_ref().map(|entry| entry.input.clone()));
+    // filter first, else the one value every selected row shares. A
+    // mixed selection leaves the item disabled.
+    let pause_type_target = pause_type_for(filter.entry_type, &current_selection, &entries);
+    let pause_input_target = pause_input_for(filter.input.as_deref(), &current_selection, &entries);
 
     let on_bulk_pause = {
         let services = services.clone();
@@ -955,7 +1001,7 @@ mod tests {
         // A page covering the whole query proves the entry is gone.
         let whole_query = vec!["mq1.in.vod.3.1".to_string()];
         assert!(prune_exclusions_for_page(&mut selection, &whole_query, 1));
-        assert_eq!(selection.selected_count_on_page(1, &whole_query), 1, "the stale exclusion no longer counts");
+        assert!(selection.is_selected(&"mq1.in.vod.2.5".to_string()), "the stale exclusion no longer excludes");
     }
 
     #[test]
@@ -978,6 +1024,7 @@ mod tests {
         let state = state.reduce(QueueSelectionAction::SelectAllMatches(filter));
         let state = state.reduce(QueueSelectionAction::Toggle("mq1.in.vod.2.5".to_string()));
         assert!(!state.selection.is_selected(&"mq1.in.vod.2.5".to_string()));
+        let submitted_revision = state.selection.revision();
 
         // The page covers the whole query, so the exclusion leaves with the queue.
         let state = state.reduce(QueueSelectionAction::PruneExclusions {
@@ -986,6 +1033,7 @@ mod tests {
         });
         assert!(state.selection.is_selected(&"mq1.in.vod.3.1".to_string()));
         assert!(state.selection.is_selected(&"mq1.in.vod.2.9".to_string()), "the departed exclusion pruned");
+        assert_eq!(state.selection.revision(), submitted_revision, "pruning leaves the revision untouched");
 
         // A partial page never prunes an off-page exclusion.
         let state = state.reduce(QueueSelectionAction::Toggle("mq1.in.vod.2.5".to_string()));

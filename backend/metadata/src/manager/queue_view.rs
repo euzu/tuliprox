@@ -955,6 +955,46 @@ impl MetadataUpdateManager {
         result
     }
 
+    /// Counts the listed entries still present at their generation.
+    /// Missing entries and stale generations do not count.
+    pub fn count_queue_entries(&self, ids: &[QueueEntryId]) -> usize {
+        let mut matched = 0_usize;
+        let mut digest_maps: HashMap<Arc<str>, HashMap<String, TaskKey>> = HashMap::new();
+        for id in ids {
+            let Some(task_key) = self.resolve_entry_key(id, &mut digest_maps) else {
+                continue;
+            };
+            let present = self.workers.get(id.input_name.as_ref()).is_some_and(|worker_ref| {
+                worker_ref
+                    .pending_tasks
+                    .get(&task_key)
+                    .is_some_and(|entry| entry.generation.load(Ordering::Relaxed) == id.generation)
+            });
+            if present {
+                matched += 1;
+            }
+        }
+        matched
+    }
+
+    /// Counts the entries a filter action would act on: the filter
+    /// matches minus the excluded entries still in the queue. Sampling
+    /// rows never count, matching the delete and ignore actions. The
+    /// matching reuses the filter actions; no entry leaves the queue.
+    pub async fn count_queue_by_filter(
+        &self,
+        filter: &QueueFilter,
+        exclude_ids: &[QueueEntryId],
+    ) -> Result<usize, QueueViewError> {
+        let regex = compile_queue_regex(filter)?;
+        let candidates = self.collect_matching_candidates(filter, regex.as_ref()).await;
+        let excluded = self.excluded_candidate_keys(exclude_ids);
+        Ok(candidates
+            .iter()
+            .filter(|candidate| !excluded.contains(&(Arc::clone(&candidate.input_name), candidate.task_key.clone())))
+            .count())
+    }
+
     /// Deletes every entry matching the filter. Sampling rows are not
     /// deletable and never count as matched.
     pub async fn delete_queue_by_filter(

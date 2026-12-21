@@ -170,6 +170,14 @@ pub enum MetadataQueueSelectorDto {
     },
 }
 
+/// How many entries a filter selector covers right now: the filter
+/// matches minus the excluded entries still in the queue.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MetadataQueueCountResponseDto {
+    pub matched: u64,
+}
+
 /// Outcome of a delete or ignore action.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -403,6 +411,15 @@ mod tests {
         assert!(json.contains(r#""stats":"#), "stats present: {json}");
         let decoded: MetadataQueueListResponseDto = serde_json::from_str(&json).unwrap();
         assert_eq!(decoded, response);
+    }
+
+    #[test]
+    fn metadata_queue_count_response_round_trip() {
+        let value = MetadataQueueCountResponseDto { matched: 7 };
+        let json = serde_json::to_string(&value).unwrap();
+        assert_eq!(json, r#"{"matched":7}"#);
+        let decoded: MetadataQueueCountResponseDto = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded, value);
     }
 
     #[test]
