@@ -207,6 +207,13 @@ impl TsSpliceAligner {
     /// After this call aligning is finished and future packets pass through.
     pub fn finish(&mut self) -> Option<Bytes> { self.finish_at(Instant::now()) }
 
+    /// Holds the first member until its first RAP. No-op when the first member already aligns.
+    pub fn begin_first_rap(&mut self) {
+        if self.aligning.is_none() {
+            self.aligning = Some(Aligning::FirstRap(FirstRapState::pending()));
+        }
+    }
+
     /// Ends a running hold at `now`: returns the held bytes from the best start point, or `None` if nothing is held.
     /// After this call aligning is finished and future packets pass through.
     pub fn finish_at(&mut self, now: Instant) -> Option<Bytes> {
@@ -219,6 +226,28 @@ impl TsSpliceAligner {
                 if buffer.is_empty() {
                     return None;
                 }
+                buffer.advance(start);
+                buffer.freeze()
+            }
+        };
+        if output.is_empty() {
+            return None;
+        }
+        Some(self.complete_aligning(output, now))
+    }
+
+    /// Ends a first-RAP hold at `now`, emitting held packets from the first PAT, or from the
+    /// first packet when no PAT arrived. Unlike `finish_at`, a member without a PAT keeps its bytes.
+    pub fn finish_first_rap_at(&mut self, now: Instant) -> Option<Bytes> {
+        let aligning = self.aligning.take()?;
+        let output = match aligning {
+            Aligning::Trim(mut trim) => trim.finish_at(now)?,
+            Aligning::FirstRap(mut state) => {
+                if state.buffer.is_empty() {
+                    return None;
+                }
+                let start = state.first_pat.unwrap_or(0).min(state.buffer.len());
+                let mut buffer = std::mem::take(&mut state.buffer);
                 buffer.advance(start);
                 buffer.freeze()
             }

@@ -557,7 +557,59 @@ mod switcher {
 
         disable_burst(&env);
         let driver_zero = GroupFailoverDriver::new(Arc::new(make_ctx()), 0);
-        assert!(!driver_zero.is_aligning());
+        assert!(driver_zero.is_aligning(), "first member holds for the first RAP even with burst 0");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn first_member_budget_is_half_the_no_data_timeout() {
+        let env = GroupPlaybackEnv::builder(&["solis", "korath"]).build().await;
+        let user = env.app_state.app_config.get_user_credentials("viewer").expect("viewer");
+        let ctx = GroupFailoverContext {
+            app_state: Arc::clone(&env.app_state),
+            target: Arc::clone(&env.target),
+            target_name: env.target.name.as_str().into(),
+            group: Arc::clone(&env.group_record),
+            playback: shared::model::FailoverGroupPlayback {
+                failover: FailoverGroupRuntimeConfig {
+                    no_data_timeout_secs: 2,
+                    ..FailoverGroupRuntimeConfig::default()
+                },
+                ..shared::model::FailoverGroupsConfig::default().playback(None)
+            },
+            user: (*user).clone(),
+            fingerprint: crate::auth::Fingerprint::new(
+                "fp".to_string(),
+                "127.0.0.1".to_string(),
+                std::net::SocketAddr::from(([127, 0, 0, 1], 1)),
+            ),
+            req_headers: axum::http::HeaderMap::new(),
+            session_token: "test-first-budget".into(),
+            connection_kind: tuliprox_session::active_provider_manager::ConnectionKind::Normal,
+            connection_permission: shared::model::UserConnectionPermission::Allowed,
+            share_stream: false,
+            base_channel: shared::model::StreamChannel::default(),
+            shared_key: None,
+        };
+        let mut driver = GroupFailoverDriver::new(Arc::new(ctx), 0);
+        let started = clock_now();
+        assert_eq!(driver.process_chunk(Bytes::from(pcr_packet(0))), None, "no-keyframe packet is held");
+        assert_eq!(
+            driver.aligner.hold_deadline(clock_now()),
+            Some(started + Duration::from_secs(1)),
+            "first member budget is half of the 2 s no-data timeout"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn burst_zero_first_member_holds_until_first_rap() {
+        let (_env, mut switcher) = switcher(no_budget()).await;
+        assert!(switcher.driver.is_aligning(), "burst 0 still aligns the first member");
+        assert_eq!(switcher.driver.process_chunk(Bytes::from(pcr_packet(0))), None, "pre-RAP packet is held");
+
+        let gop = member_pcr_gop(0x100, 0, 2);
+        let out = switcher.driver.process_chunk(Bytes::from(gop.clone()));
+        assert_eq!(out, Some(Bytes::from(gop[188..].to_vec())), "emits from the first PAT");
+        assert!(!switcher.driver.is_aligning());
     }
 
     struct SwitchBurstHost {

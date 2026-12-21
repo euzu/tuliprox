@@ -133,9 +133,13 @@ impl GroupFailoverDriver {
         } else {
             SPLICE_BUDGET
         };
+        // The first member starts at its first RAP even with a zero trim target; its budget is the
+        // group hold limit, so the hold ends before the stall detector can fire.
+        let mut aligner = TsSpliceAligner::new(SPLICE_BUDGET_BYTES, hold_limit, hold_limit, trim_target);
+        aligner.begin_first_rap();
         Self {
             budget: FailoverBudget::new(&failover),
-            aligner: TsSpliceAligner::new(SPLICE_BUDGET_BYTES, SPLICE_BUDGET, hold_limit, trim_target),
+            aligner,
             meter: RealtimeMeter::new(failover.slow_source_pct, Duration::from_secs(failover.slow_source_secs)),
             stall_timeout: (failover.no_data_timeout_secs > 0)
                 .then(|| Duration::from_secs(failover.no_data_timeout_secs)),

@@ -13,7 +13,7 @@ use tuliprox_mpegts::{
     splice::{SpliceOutput, TsSpliceAligner},
 };
 
-/// Wall-clock budget for waiting for the first random access point of a fresh start.
+/// Budget for waiting for the first random access point of a fresh start, on the Tokio clock.
 pub const START_BUDGET: Duration = Duration::from_secs(5);
 
 /// Maximum bytes buffered while waiting for the first random access point.
@@ -60,20 +60,17 @@ impl HoldingState {
         Self { aligner, carry: BytesMut::with_capacity(SYNC_PROBE_BYTES), deadline_sleep: None, synced: false }
     }
 
-    /// Arms the deadline sleep to the aligner hold deadline, the instant the first-RAP wait ends
-    /// without new data.
-    fn arm_deadline(&mut self, now: std::time::Instant) {
-        let Some(deadline) = self.aligner.hold_deadline(now).filter(|deadline| *deadline > now) else {
-            self.deadline_sleep = None;
-            return;
-        };
-        let deadline = tokio::time::Instant::from_std(deadline);
-        match &mut self.deadline_sleep {
-            Some(sleep) => sleep.as_mut().reset(deadline),
-            None => self.deadline_sleep = Some(Box::pin(tokio::time::sleep_until(deadline))),
+    /// Arms the budget sleep at the first non-empty chunk, so a stalled short start ends at the budget.
+    fn arm_budget(&mut self) {
+        if self.deadline_sleep.is_none() {
+            let deadline = tokio::time::Instant::now() + START_BUDGET;
+            self.deadline_sleep = Some(Box::pin(tokio::time::sleep_until(deadline)));
         }
     }
 }
+
+/// Stream start instants follow the Tokio clock, so aligner budgets and sleeps share one domain.
+fn clock_now() -> std::time::Instant { tokio::time::Instant::now().into_std() }
 
 fn confirmed_ts_sync_offset(buf: &[u8]) -> Option<usize> {
     let limit = buf.len().min(SYNC_PROBE_BYTES);
@@ -103,16 +100,17 @@ impl<S> FirstRapStream<S> {
         }
     }
 
-    /// Ends the hold with the aligner's held bytes (from its first PAT) plus the unaligned tail.
-    /// Input that never confirmed TS sync passes through byte-identical from the carry.
+    /// Ends the hold with the aligner's held bytes (from its first PAT, or its first packet without
+    /// one) plus the unaligned tail that follows them. Input that never confirmed TS sync passes
+    /// through byte-identical from the carry.
     fn finish_hold(&mut self, then: After) {
         let State::Holding(mut holding) = std::mem::replace(&mut self.state, State::Ended) else {
             return;
         };
-        let now = std::time::Instant::now();
+        let now = clock_now();
         let mut chunks = VecDeque::new();
         if holding.synced {
-            if let Some(emitted) = holding.aligner.finish_at(now).filter(|bytes| !bytes.is_empty()) {
+            if let Some(emitted) = holding.aligner.finish_first_rap_at(now).filter(|bytes| !bytes.is_empty()) {
                 chunks.push_back(emitted);
             }
         }
@@ -174,7 +172,7 @@ where
                     return Poll::Ready(Some(Ok(chunk)));
                 }
                 State::Holding(holding) => {
-                    let now = std::time::Instant::now();
+                    let now = clock_now();
 
                     if let Some(sleep) = &mut holding.deadline_sleep {
                         if sleep.as_mut().poll(cx).is_ready() {
@@ -195,6 +193,7 @@ where
                             if chunk.is_empty() {
                                 continue;
                             }
+                            holding.arm_budget();
 
                             holding.carry.extend_from_slice(&chunk);
                             if !holding.synced {
@@ -219,7 +218,7 @@ where
                             let packets = holding.carry.split_to(whole).freeze();
 
                             match holding.aligner.push(packets, now) {
-                                SpliceOutput::Hold => holding.arm_deadline(now),
+                                SpliceOutput::Hold => {}
                                 SpliceOutput::Emit(emitted) => {
                                     this.finish_emitted(VecDeque::from([emitted]), After::PassThrough);
                                 }
@@ -546,5 +545,111 @@ mod tests {
         let raw = Bytes::from_static(b"raw bytes after the first RAP");
         tx.unbounded_send(Ok(raw.clone())).unwrap();
         assert_eq!(ok_bytes(stream.next().await), raw);
+    }
+
+    fn poll_once<S>(stream: &mut FirstRapStream<S>) -> Poll<Option<Result<Bytes, StreamError>>>
+    where
+        S: Stream<Item = Result<Bytes, StreamError>> + Unpin + Send,
+    {
+        let waker = futures::task::noop_waker();
+        let mut cx = std::task::Context::from_waker(&waker);
+        Pin::new(stream).poll_next(&mut cx)
+    }
+
+    fn patless_chunk() -> Vec<u8> {
+        let mut chunk = ts_packet(0x100, false, None, &[0x11; 20]);
+        chunk.extend_from_slice(&ts_packet(0x100, false, None, &[0x22; 20]));
+        chunk
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_patless_ts_budget_timeout_emits_from_first_packet() {
+        let (tx, rx) = futures::channel::mpsc::unbounded();
+        let mut stream = FirstRapStream::new(rx);
+        let chunk = patless_chunk();
+        tx.unbounded_send(Ok(Bytes::from(chunk.clone()))).unwrap();
+
+        assert!(matches!(poll_once(&mut stream), Poll::Pending), "holds before the budget");
+        tokio::time::advance(START_BUDGET + Duration::from_secs(1)).await;
+        match poll_once(&mut stream) {
+            Poll::Ready(Some(Ok(bytes))) => assert_eq!(bytes, Bytes::from(chunk)),
+            other => panic!("expected the held packets at the budget, got {other:?}"),
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_patless_ts_eof_emits_packets_plus_tail() {
+        let mut chunk = patless_chunk();
+        chunk.extend(std::iter::repeat_n(0xAB_u8, 100));
+        let stream = futures::stream::iter(vec![Ok(Bytes::from(chunk.clone()))]);
+        let mut first_rap = FirstRapStream::new(stream);
+
+        let mut received = ok_bytes(first_rap.next().await).to_vec();
+        received.extend_from_slice(&ok_bytes(first_rap.next().await));
+        assert_eq!(received, chunk);
+        assert!(first_rap.next().await.is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_patless_ts_error_emits_packets_then_error() {
+        let chunk = patless_chunk();
+        let stream = futures::stream::iter(vec![
+            Ok(Bytes::from(chunk.clone())),
+            Err(StreamError::Stream("upstream boom".into())),
+        ]);
+        let mut first_rap = FirstRapStream::new(stream);
+
+        assert_eq!(ok_bytes(first_rap.next().await), Bytes::from(chunk));
+        match first_rap.next().await {
+            Some(Err(StreamError::Stream(message))) => assert_eq!(message, "upstream boom"),
+            other => panic!("expected the upstream error, got {other:?}"),
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_budget_holds_after_time_advance_before_first_chunk() {
+        let (tx, rx) = futures::channel::mpsc::unbounded();
+        let mut stream = FirstRapStream::new(rx);
+
+        tokio::time::advance(Duration::from_secs(10)).await;
+        let chunk = no_keyframe_chunk();
+        tx.unbounded_send(Ok(Bytes::from(chunk.clone()))).unwrap();
+
+        assert!(matches!(poll_once(&mut stream), Poll::Pending), "holds until the budget from the first chunk");
+        tokio::time::advance(START_BUDGET + Duration::from_secs(1)).await;
+        match poll_once(&mut stream) {
+            Poll::Ready(Some(Ok(bytes))) => assert_eq!(bytes, Bytes::from(chunk)),
+            other => panic!("expected the held chunk at the budget, got {other:?}"),
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_single_packet_stall_emits_at_budget() {
+        let (tx, rx) = futures::channel::mpsc::unbounded();
+        let mut stream = FirstRapStream::new(rx);
+        let packet = pat_packet(0);
+        tx.unbounded_send(Ok(Bytes::from(packet.clone()))).unwrap();
+
+        assert!(matches!(poll_once(&mut stream), Poll::Pending), "holds the single packet");
+        tokio::time::advance(START_BUDGET + Duration::from_secs(1)).await;
+        match poll_once(&mut stream) {
+            Poll::Ready(Some(Ok(bytes))) => assert_eq!(bytes, Bytes::from(packet)),
+            other => panic!("expected the single packet at the budget, got {other:?}"),
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_short_non_ts_stall_emits_at_budget() {
+        let (tx, rx) = futures::channel::mpsc::unbounded();
+        let mut stream = FirstRapStream::new(rx);
+        let chunk = Bytes::from(vec![0xAB_u8; 100]);
+        tx.unbounded_send(Ok(chunk.clone())).unwrap();
+
+        assert!(matches!(poll_once(&mut stream), Poll::Pending), "holds the short chunk");
+        tokio::time::advance(START_BUDGET + Duration::from_secs(1)).await;
+        match poll_once(&mut stream) {
+            Poll::Ready(Some(Ok(bytes))) => assert_eq!(bytes, chunk),
+            other => panic!("expected the short chunk at the budget, got {other:?}"),
+        }
     }
 }

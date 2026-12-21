@@ -13,8 +13,8 @@
 - **Shared and failover group live starts are instant again.** A fresh shared MPEG-TS stream and the first member of
   a failover group now start at the first keyframe at once, without holding the provider start-up burst back; the
   player buffers the burst. Member switches inside a running group keep the live edge trim, so the delay behind live
-  stays bounded. `reverse_proxy.stream.shared_burst_secs` now only sets how far behind live a new viewer of an
-  already running shared stream starts.
+  stays bounded. `reverse_proxy.stream.shared_burst_secs` now only sets the join depth for a new viewer of an
+  already running shared stream and the alignment target for member switches inside a running failover group.
 - TS TV viewers start further behind the live edge, so playback no longer stalls between encoder chunks.
 - The per-user connection limit now counts TV viewers correctly, and eviction can replace a TV viewer
   to free a slot.
