@@ -3460,6 +3460,79 @@ async fn get_playlists_disk_pass_skips_owner_loaded_mid_call() {
 }
 
 #[tokio::test]
+async fn get_playlists_never_lists_a_disk_playlist_that_turned_private() {
+    let dir = tempfile::TempDir::new().expect("temp dir");
+    let (state, fixture) = state_with_fixture_in(Some(dir.path()));
+    let alpha = fixture.track_id("Alpha Song");
+    let seed_dir = dir.path().to_path_buf();
+    let seed_store = crate::api::model::SubsonicUserState::new(move || seed_dir.clone());
+    seed_store.seed_accounts_for_test(&[("bob", Some("bob-id")), ("carol", Some("carol-id"))]);
+    for (owner, key, id, name) in
+        [("bob", "music:bob-id", "pl-bob", "BobPublic"), ("carol", "music:carol-id", "pl-carol", "CarolPublic")]
+    {
+        seed_store
+            .update(key, |data| {
+                data.username = owner.to_string();
+                let order = data.next_playlist_order;
+                data.next_playlist_order = data.next_playlist_order.saturating_add(1);
+                data.upsert_playlist(crate::api::model::PlaylistData {
+                    id: id.to_string(),
+                    name: name.to_string(),
+                    comment: None,
+                    public: true,
+                    created_ms: 1,
+                    changed_ms: 1,
+                    entries: vec![alpha.clone()],
+                    source_url: None,
+                    order,
+                    revision: 0,
+                });
+                Ok(())
+            })
+            .await
+            .expect("seed owner");
+        seed_store.flush_user(key).await.expect("flush owner");
+    }
+    let primed = state.subsonic_users.disk_snapshots_cached().await;
+    for owner in ["bob", "carol"] {
+        assert!(
+            primed
+                .iter()
+                .any(|listing| listing.username == owner && listing.playlists.iter().any(|header| header.public)),
+            "primed listing holds {owner} public copy: {primed:?}"
+        );
+        assert!(!state.subsonic_users.is_loaded(&format!("music:{owner}-id")), "{owner} stays unloaded");
+    }
+    // Bob turns the playlist private on disk after the listing
+    // was primed, so the primed header still reads public.
+    let seed_dir = dir.path().to_path_buf();
+    let seed_store = crate::api::model::SubsonicUserState::new(move || seed_dir.clone());
+    seed_store.seed_accounts_for_test(&[("bob", Some("bob-id")), ("carol", Some("carol-id"))]);
+    seed_store
+        .update("music:bob-id", |data| {
+            for playlist in &mut data.playlists {
+                if playlist.id == "pl-bob" {
+                    playlist.public = false;
+                }
+            }
+            data.touch_playlist("pl-bob");
+            Ok(())
+        })
+        .await
+        .expect("bob turns private");
+    seed_store.flush_user("music:bob-id").await.expect("flush private");
+    drop(seed_store);
+    state.subsonic_users.inject_disk_listing_for_test(primed);
+    let auth = auth_query("alice", "musicpass");
+    let (_, body) = call(&state, Method::GET, &format!("/rest/getPlaylists?f=json&{auth}"), None).await;
+    let value: Value = serde_json::from_str(&body).expect("json body");
+    let listed = value["subsonic-response"]["playlists"]["playlist"].as_array().cloned().unwrap_or_default();
+    let ids: Vec<&str> = listed.iter().filter_map(|playlist| playlist["id"].as_str()).collect();
+    assert!(ids.contains(&"pl-carol"), "the public control playlist lists: {body}");
+    assert!(!ids.contains(&"pl-bob"), "a playlist that turned private never lists: {body}");
+}
+
+#[tokio::test]
 async fn starred_rating_and_play_caps_reject_one_past_the_limit() {
     let (state, fixture) = state_with_fixture();
     let alpha = fixture.track_id("Alpha Song");

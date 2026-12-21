@@ -2103,9 +2103,9 @@ pub struct SubsonicUserState {
     /// Playlist headers of unloaded user files, keyed by path and
     /// validated by mtime plus length. Bounded by file count; see
     /// `DiskHeaderCache`.
-    disk_cache: Mutex<DiskHeaderCache>,
-    disk_listing_cache: DiskListingCache,
-    disk_listing_generation: AtomicU64,
+    disk_cache: Arc<Mutex<DiskHeaderCache>>,
+    disk_listing_cache: Arc<DiskListingCache>,
+    disk_listing_generation: Arc<AtomicU64>,
     disk_reads: AtomicU64,
     /// Incarnation id per effective key. Ids come from one store-wide
     /// counter, so a recreated account never reuses an older id, not
@@ -2179,13 +2179,16 @@ impl SubsonicUserState {
     /// existing persist path first, fenced on the epoch captured
     /// here. The drop then runs under the capture lock and the
     /// write gate, in the flush path's lock order, and rechecks
-    /// configured, epoch, retirement and idleness under the data
-    /// lock: a writer that committed meanwhile refreshed the
-    /// access time, so the state stays loaded. A writer that
-    /// passed its load before the drop reads `loaded` false under
-    /// the data lock and fences like a retired entry; a writer
-    /// still waiting in its load takes the gate after the drop
-    /// and reloads the flushed state.
+    /// configured, epoch, retirement, idleness, the baseline and
+    /// the dirty sets under the data lock: a writer that committed
+    /// meanwhile refreshed the access time, so the state stays
+    /// loaded, and an unknown baseline keeps the only copy that
+    /// can still reconcile against disk. A writer that passed its
+    /// load before the drop reads `loaded` false under the data
+    /// lock and fences like a retired entry; a writer still
+    /// waiting in its load takes the gate after the drop and
+    /// reloads the flushed state. The drop evicts the user file
+    /// from the disk header cache and invalidates the listing.
     async fn unload_entry(&self, key: &str, entry: &Arc<UserEntry>) {
         if entry.retired.load(Ordering::SeqCst)
             || !entry.loaded.load(Ordering::SeqCst)
@@ -2216,13 +2219,28 @@ impl SubsonicUserState {
             || !self.is_configured(key)
             || self.epoch(key) != epoch
             || !idle
+            || entry.baseline_is_unknown()
             || !data.dirty_records.is_empty()
             || !data.removed_records.is_empty()
         {
             return;
         }
+        // The drop resets the bookkeeping of the loaded copy: the
+        // persisted marker, the loaded-from-disk flag and the
+        // baseline belong to the next load, and the rollover and
+        // flush generations fence stale snapshots and debounced
+        // flushes. Retirement, the access time and the per-key
+        // locks keep their identity across load cycles.
+        entry.flush_generation.fetch_add(1, Ordering::SeqCst);
+        entry.loaded_from_disk.store(false, Ordering::SeqCst);
+        entry.clear_baseline_unknown();
+        let generation = entry.rollover_generation.fetch_add(1, Ordering::SeqCst).wrapping_add(1);
+        entry.mark_persisted(generation, 0);
         entry.loaded.store(false, Ordering::SeqCst);
         *data = UserStateData::default();
+        drop(data);
+        lock(&self.disk_cache).remove(&self.user_path(key));
+        self.invalidate_disk_listing();
     }
 
     fn open(storage_dir: PathBuf, shutdown: Option<CancellationToken>) -> Self {
@@ -2241,9 +2259,9 @@ impl SubsonicUserState {
             scrobble_hook: Mutex::new(None),
             lastfm_pending: Mutex::new(HashMap::new()),
             shutdown,
-            disk_cache: Mutex::new(DiskHeaderCache::default()),
-            disk_listing_cache: Mutex::new(None),
-            disk_listing_generation: AtomicU64::new(0),
+            disk_cache: Arc::new(Mutex::new(DiskHeaderCache::default())),
+            disk_listing_cache: Arc::new(Mutex::new(None)),
+            disk_listing_generation: Arc::new(AtomicU64::new(0)),
             disk_reads: AtomicU64::new(0),
             epochs: Mutex::new(HashMap::new()),
             incarnations: AtomicU64::new(0),
@@ -2662,9 +2680,17 @@ impl SubsonicUserState {
     /// share the cache lock with the store of a finished scan, so a
     /// stale scan never lands in the cache.
     fn invalidate_disk_listing(&self) {
-        let mut cache = lock(&self.disk_listing_cache);
-        *cache = None;
-        self.disk_listing_generation.fetch_add(1, Ordering::SeqCst);
+        Self::clear_disk_listing(&self.disk_listing_cache, &self.disk_listing_generation);
+    }
+
+    /// Clears one cached disk listing and fences every scan that
+    /// started before the clear. The debounced flush runs without
+    /// the store, so it shares this helper over the cloned cache
+    /// handles.
+    fn clear_disk_listing(cache: &DiskListingCache, generation: &AtomicU64) {
+        let mut cached = lock(cache);
+        *cached = None;
+        generation.fetch_add(1, Ordering::SeqCst);
     }
 
     /// The next `Last.fm` authorization attempt number. One store-wide
@@ -2900,6 +2926,7 @@ impl SubsonicUserState {
                         ] {
                             let _ = tokio::fs::remove_file(&sidecar).await;
                         }
+                        lock(&self.disk_cache).remove(&path);
                         log::warn!(
                             "Subsonic user state {} is unreadable: {err}. Moved to {}. Starting empty.",
                             path.display(),
@@ -3113,6 +3140,18 @@ impl SubsonicUserState {
                     log::warn!("pending directory sync retry for {key} failed before the load: {err}");
                 }
             }
+            // Under the capture lock an entry the idle sweep
+            // unloaded holds nothing dirty: skip the load instead
+            // of reloading the dropped state. The unload reset
+            // leaves the marker at its rollover generation, past
+            // zero; a never-loaded entry keeps the zero marker
+            // and still loads below, so its flush surfaces load
+            // failures. The pending sync retry above already ran
+            // without loading in both cases.
+            let rollover = entry.rollover_generation.load(Ordering::SeqCst);
+            if !entry.loaded.load(Ordering::SeqCst) && rollover > 0 && entry.persisted_marker() == (rollover, 0) {
+                return Ok(());
+            }
             self.ensure_loaded(entry, key).await?;
             if entry.retired.load(Ordering::SeqCst) {
                 return Err(UserStateError::Retired);
@@ -3120,7 +3159,12 @@ impl SubsonicUserState {
             let username = self.username_for_key(key).ok_or(UserStateError::Retired)?;
             let snapshot = entry.capture(&username);
             match persist_snapshot(&self.storage_dir, &self.pending_dir_syncs, entry, key, &username, snapshot).await? {
-                PersistOutcome::Written { .. } | PersistOutcome::AlreadyPersisted => return Ok(()),
+                PersistOutcome::Written { .. } => {
+                    lock(&self.disk_cache).remove(&path);
+                    self.invalidate_disk_listing();
+                    return Ok(());
+                }
+                PersistOutcome::AlreadyPersisted => return Ok(()),
                 PersistOutcome::Retired => return Err(UserStateError::Retired),
                 PersistOutcome::Stale => {}
             }
@@ -3151,7 +3195,9 @@ impl SubsonicUserState {
     }
 
     /// Writes every configured key whose committed version is not
-    /// persisted yet. A configured key with a pending chain sync
+    /// persisted yet. An unloaded entry without a pending sync
+    /// holds nothing dirty and stays unloaded. A configured key
+    /// with a pending chain sync
     /// joins the flush even without a loaded entry, so a restored
     /// account retries its sync at shutdown instead of
     /// acknowledging a publication nobody confirmed. Retired and
@@ -3189,11 +3235,40 @@ impl SubsonicUserState {
     }
 
     /// Flushes one key at shutdown, logging a failure instead of
-    /// stopping the flush of the remaining keys.
+    /// stopping the flush of the remaining keys. A loaded entry
+    /// flushes its state; an unloaded entry holds nothing dirty,
+    /// so only its pending directory sync retries, without
+    /// loading the database.
     async fn flush_one_for_shutdown(&self, key: &str) {
-        if let Err(err) = self.flush_user(key).await {
-            let username = self.username_for_key(key).unwrap_or_else(|| key.to_string());
-            log::warn!("Subsonic user state flush for {username} failed: {err}");
+        let path = self.user_path(key);
+        let entry = lock(&self.users).get(key).cloned();
+        let loaded = entry
+            .as_ref()
+            .is_some_and(|entry| entry.loaded.load(Ordering::SeqCst) && !entry.retired.load(Ordering::SeqCst));
+        let dirty = entry.as_ref().is_some_and(|entry| {
+            let data = lock(&entry.data);
+            !data.dirty_records.is_empty() || !data.removed_records.is_empty()
+        });
+        if loaded || dirty {
+            if let Err(err) = self.flush_user(key).await {
+                let username = self.username_for_key(key).unwrap_or_else(|| key.to_string());
+                log::warn!("Subsonic user state flush for {username} failed: {err}");
+            }
+            return;
+        }
+        if self.pending_dir_syncs.is_pending(&path) {
+            if let Ok(entry) = self.entry_for_active(key) {
+                let _gate = entry.write_lock.lock().await;
+                if entry.retired.load(Ordering::SeqCst) {
+                    return;
+                }
+                if let Err(err) =
+                    retry_dir_sync_pending(&self.pending_dir_syncs, &entry, &path, &self.storage_dir).await
+                {
+                    let username = self.username_for_key(key).unwrap_or_else(|| key.to_string());
+                    log::warn!("Subsonic user state flush for {username} failed: {err}");
+                }
+            }
         }
     }
 
@@ -3203,6 +3278,9 @@ impl SubsonicUserState {
         let Some(username) = self.username_for_key(key) else { return };
         let storage_dir = self.storage_dir.clone();
         let pending_dir_syncs = Arc::clone(&self.pending_dir_syncs);
+        let disk_cache = Arc::clone(&self.disk_cache);
+        let disk_listing_cache = Arc::clone(&self.disk_listing_cache);
+        let disk_listing_generation = Arc::clone(&self.disk_listing_generation);
         let entry = Arc::clone(entry);
         let key = key.to_string();
         let shutdown = self.shutdown.clone();
@@ -3225,11 +3303,29 @@ impl SubsonicUserState {
                 return;
             }
             let _capture_guard = entry.capture_lock.lock().await;
-            let snapshot = entry.capture(&username);
-            if let Err(err) =
-                persist_snapshot(&storage_dir, &pending_dir_syncs, &entry, &key, &username, snapshot).await
+            // Recheck under the capture lock: an unload that
+            // landed while this flush waited bumped the
+            // generation and dropped the state, so capturing now
+            // would flush an empty copy over the disk state. An
+            // unloaded entry flushed clean at its unload, and a
+            // reload plus a later commit schedules its own flush.
+            if entry.flush_generation.load(Ordering::SeqCst) != generation
+                || entry.retired.load(Ordering::SeqCst)
+                || !entry.loaded.load(Ordering::SeqCst)
             {
-                log::warn!("Subsonic user state flush for {username} failed: {err}");
+                return;
+            }
+            let snapshot = entry.capture(&username);
+            let path = storage_dir.join("subsonic").join("users").join(format!("{}.db", state_stem(&key)));
+            match persist_snapshot(&storage_dir, &pending_dir_syncs, &entry, &key, &username, snapshot).await {
+                Ok(PersistOutcome::Written { .. }) => {
+                    lock(&disk_cache).remove(&path);
+                    Self::clear_disk_listing(&disk_listing_cache, &disk_listing_generation);
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    log::warn!("Subsonic user state flush for {username} failed: {err}");
+                }
             }
         });
     }
@@ -6634,9 +6730,9 @@ mod tests {
             scrobble_hook: std::sync::Mutex::new(None),
             lastfm_pending: std::sync::Mutex::new(std::collections::HashMap::new()),
             shutdown: Some(token.clone()),
-            disk_cache: std::sync::Mutex::new(super::DiskHeaderCache::default()),
-            disk_listing_cache: std::sync::Mutex::new(None),
-            disk_listing_generation: std::sync::atomic::AtomicU64::new(0),
+            disk_cache: std::sync::Arc::new(std::sync::Mutex::new(super::DiskHeaderCache::default())),
+            disk_listing_cache: std::sync::Arc::new(std::sync::Mutex::new(None)),
+            disk_listing_generation: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
             disk_reads: std::sync::atomic::AtomicU64::new(0),
             epochs: std::sync::Mutex::new(std::collections::HashMap::new()),
             incarnations: std::sync::atomic::AtomicU64::new(0),
@@ -7567,6 +7663,168 @@ mod tests {
         assert_eq!(after.starred.get("song-1"), Some(&100));
         assert_eq!(after.starred.get("song-2"), None, "the fenced write never lands");
         assert_eq!(after.starred.len(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn debounced_flush_waiting_on_the_capture_lock_never_captures_an_unloaded_state() {
+        let dir = TempDir::new().expect("temp dir");
+        let store = test_store(dir.path());
+        store
+            .update("music:alice", |data| {
+                data.set_starred("song-1".to_string(), 100);
+                Ok(())
+            })
+            .await
+            .expect("seed commit");
+        store.flush_user("music:alice").await.expect("seed flush");
+        let entry = store.entry_for("music:alice");
+        // Hold the capture lock so the debounced flush reaches its
+        // recheck only after the unload drop simulated below.
+        let capture_hold = entry.capture_lock.lock().await;
+        store
+            .update("music:alice", |data| {
+                data.set_starred("song-2".to_string(), 200);
+                Ok(())
+            })
+            .await
+            .expect("dirty commit");
+        // Let the debounced flush register its timer before the
+        // clock moves, then let it wake and queue on the hold.
+        for _ in 0..1000 {
+            tokio::task::yield_now().await;
+        }
+        tokio::time::advance(std::time::Duration::from_secs(2)).await;
+        for _ in 0..1000 {
+            tokio::task::yield_now().await;
+        }
+        // A cancelled flush left the baseline unknown and the
+        // unload drop cleared the loaded copy while the debounced
+        // flush waited on the capture lock.
+        entry.mark_baseline_unknown();
+        entry.loaded.store(false, std::sync::atomic::Ordering::SeqCst);
+        *super::lock(&entry.data) = UserStateData::default();
+        drop(capture_hold);
+        // FIFO: taking the capture lock again proves the waiting
+        // flush ran to its end (skip or persist) before the read.
+        let _settle = entry.capture_lock.lock().await;
+        let on_disk = read_state_db(&user_file(dir.path(), "music:alice"));
+        assert_eq!(on_disk.version, 1);
+        assert_eq!(
+            on_disk.starred.get("song-1"),
+            Some(&100),
+            "the waiting flush never captures the dropped copy over the disk state"
+        );
+    }
+
+    #[tokio::test]
+    async fn reload_after_the_file_vanished_persists_the_next_commits() {
+        let dir = TempDir::new().expect("temp dir");
+        let store = test_store(dir.path());
+        for index in 1..=5_u64 {
+            store
+                .update("music:alice", |data| {
+                    data.set_starred(format!("song-{index}"), 100);
+                    Ok(())
+                })
+                .await
+                .expect("commit");
+            store.flush_user("music:alice").await.expect("flush");
+        }
+        let entry = store.entry_for("music:alice");
+        backdate_access(&entry, 301);
+        store.unload_idle_entries().await;
+        assert!(!store.is_loaded("music:alice"), "the idle state unloads");
+        // The file vanishes outside the store, sidecars included.
+        let path = user_file(dir.path(), "music:alice");
+        let stem = path.file_stem().expect("stem").to_string_lossy().into_owned();
+        for sidecar in std::fs::read_dir(path.parent().expect("parent")).expect("users dir") {
+            let sidecar = sidecar.expect("dir entry");
+            if sidecar.file_name().to_string_lossy().starts_with(&stem) {
+                std::fs::remove_file(sidecar.path()).expect("state file removed");
+            }
+        }
+        for index in 6..=10_u64 {
+            store
+                .update("music:alice", |data| {
+                    data.set_starred(format!("song-{index}"), 100);
+                    Ok(())
+                })
+                .await
+                .expect("commit after vanish");
+            store.flush_user("music:alice").await.expect("flush after vanish");
+        }
+        let on_disk = read_state_db(&path);
+        assert_eq!(on_disk.version, 5);
+        assert_eq!(on_disk.starred.len(), 5, "every commit after the vanish reaches disk: {:?}", on_disk.starred);
+        for index in 6..=10_u64 {
+            assert_eq!(on_disk.starred.get(&format!("song-{index}")), Some(&100));
+        }
+    }
+
+    #[tokio::test]
+    async fn listing_after_unload_includes_the_unloaded_user() {
+        let dir = TempDir::new().expect("temp dir");
+        let store = test_store(dir.path());
+        store
+            .update("music:bob", |data| {
+                let order = data.next_playlist_order;
+                data.next_playlist_order = data.next_playlist_order.saturating_add(1);
+                data.upsert_playlist(super::PlaylistData {
+                    id: "pl-bob".to_string(),
+                    name: "BobPublic".to_string(),
+                    comment: None,
+                    public: true,
+                    created_ms: 1,
+                    changed_ms: 1,
+                    entries: vec!["song-1".to_string()],
+                    source_url: None,
+                    order,
+                    revision: 1,
+                });
+                Ok(())
+            })
+            .await
+            .expect("commit");
+        store.flush_user("music:bob").await.expect("flush");
+        // Prime the listing cache while bob is loaded: a loaded
+        // owner stays out of the disk listing.
+        let primed = store.disk_snapshots_cached().await;
+        assert!(primed.iter().all(|listing| listing.username != "bob"), "loaded bob stays out: {primed:?}");
+        let entry = store.entry_for("music:bob");
+        backdate_access(&entry, 301);
+        store.unload_idle_entries().await;
+        assert!(!store.is_loaded("music:bob"), "bob unloads");
+        let listing = store.disk_snapshots_cached().await;
+        let bob = listing.iter().find(|listing| listing.username == "bob").expect("bob lists after unload");
+        assert_eq!(bob.playlists.len(), 1);
+        assert_eq!(bob.playlists[0].id, "pl-bob");
+        assert!(bob.playlists[0].public);
+    }
+
+    #[tokio::test]
+    async fn flush_all_skips_unloaded_users_and_retries_only_their_pending_sync() {
+        let dir = TempDir::new().expect("temp dir");
+        let store = test_store(dir.path());
+        for (key, song) in [("music:alice", "song-1"), ("music:bob", "song-2")] {
+            store
+                .update(key, |data| {
+                    data.set_starred(song.to_string(), 100);
+                    Ok(())
+                })
+                .await
+                .expect("commit");
+            store.flush_user(key).await.expect("flush");
+        }
+        let entry = store.entry_for("music:bob");
+        backdate_access(&entry, 301);
+        store.unload_idle_entries().await;
+        assert!(!store.is_loaded("music:bob"), "bob unloads");
+        let bob_path = user_file(dir.path(), "music:bob");
+        store.pending_dir_syncs.mark_pending(&bob_path);
+        store.flush_all().await;
+        assert!(!store.is_loaded("music:bob"), "the shutdown flush does not load bob");
+        assert!(!store.pending_dir_syncs.is_pending(&bob_path), "the pending sync retries without loading");
+        assert_eq!(read_state_db(&bob_path).starred.get("song-2"), Some(&100));
     }
 
     #[tokio::test]

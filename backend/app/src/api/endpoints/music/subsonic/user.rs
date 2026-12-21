@@ -252,8 +252,15 @@ async fn other_public_playlists(state: &AppState, view: &MusicView, name: &str) 
         // wire reads that one playlist's entries from disk.
         for header in &listing.playlists {
             if header.public {
-                if let Some((_, playlist)) = store.disk_playlist(&header.id).await {
-                    result.push(playlist_wire(view, &playlist, &listing.username));
+                // The header passes at listing time; the disk
+                // read rechecks owner and visibility, so a
+                // playlist that turned private meanwhile never
+                // lists under another owner.
+                match store.disk_playlist(&header.id).await {
+                    Some((found_owner, playlist)) if found_owner == listing.username && playlist.public => {
+                        result.push(playlist_wire(view, &playlist, &listing.username));
+                    }
+                    _ => {}
                 }
             }
         }
