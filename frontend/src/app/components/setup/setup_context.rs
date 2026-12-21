@@ -19,6 +19,7 @@ const VIDEO: &str = "video";
 const METADATA_UPDATE: &str = "metadata_update";
 const HDHOMERUN: &str = "hdhomerun";
 const LIBRARY: &str = "library";
+const SUBSONIC: &str = "subsonic";
 const MCP: &str = "mcp";
 const SOURCES: &str = "sources";
 const API_USERS: &str = "api_users";
@@ -41,6 +42,7 @@ pub enum SetupStep {
     MetadataUpdate,
     HdHomerun,
     Library,
+    Subsonic,
     Mcp,
     Sources,
     ApiUsers,
@@ -52,7 +54,7 @@ pub enum SetupStep {
 
 impl SetupStep {
     #[cfg(test)]
-    pub const ALL_VARIANTS: [Self; 19] = [
+    pub const ALL_VARIANTS: [Self; 20] = [
         Self::Welcome,
         Self::Api,
         Self::WebUi,
@@ -66,6 +68,7 @@ impl SetupStep {
         Self::MetadataUpdate,
         Self::HdHomerun,
         Self::Library,
+        Self::Subsonic,
         Self::Mcp,
         Self::Sources,
         Self::ApiUsers,
@@ -74,7 +77,7 @@ impl SetupStep {
         Self::Finish,
     ];
 
-    pub const ORDER: [Self; 19] = [
+    pub const ORDER: [Self; 20] = [
         Self::Welcome,
         Self::Api,
         Self::WebUi,
@@ -88,6 +91,7 @@ impl SetupStep {
         Self::MetadataUpdate,
         Self::HdHomerun,
         Self::Library,
+        Self::Subsonic,
         Self::Mcp,
         Self::Sources,
         Self::ApiUsers,
@@ -136,6 +140,7 @@ impl SetupStep {
             Self::MetadataUpdate => "SETUP.LABEL.METADATA_UPDATE",
             Self::HdHomerun => "SETUP.LABEL.HDHOMERUN",
             Self::Library => "SETUP.LABEL.LIBRARY",
+            Self::Subsonic => "SETUP.LABEL.SUBSONIC",
             Self::Mcp => "SETUP.LABEL.MCP",
             Self::Sources => "SETUP.LABEL.SOURCES",
             Self::ApiUsers => "SETUP.LABEL.API_USERS",
@@ -160,6 +165,7 @@ impl SetupStep {
             Self::MetadataUpdate => "SETUP.DESC.METADATA_UPDATE",
             Self::HdHomerun => "SETUP.DESC.HDHOMERUN",
             Self::Library => "SETUP.DESC.LIBRARY",
+            Self::Subsonic => "SETUP.DESC.SUBSONIC",
             Self::Mcp => "SETUP.DESC.MCP",
             Self::Sources => "SETUP.DESC.SOURCES",
             Self::ApiUsers => "SETUP.DESC.API_USERS",
@@ -183,6 +189,7 @@ impl SetupStep {
             Self::MetadataUpdate => Some(ConfigPage::MetadataUpdate),
             Self::HdHomerun => Some(ConfigPage::HdHomerun),
             Self::Library => Some(ConfigPage::Library),
+            Self::Subsonic => Some(ConfigPage::Subsonic),
             Self::Mcp => Some(ConfigPage::Mcp),
             Self::Schedules => Some(ConfigPage::Schedules),
             Self::Welcome | Self::Sources | Self::ApiUsers | Self::Plugins | Self::Finish => None,
@@ -206,6 +213,7 @@ impl SetupStep {
             SetupStep::MetadataUpdate => METADATA_UPDATE,
             SetupStep::HdHomerun => HDHOMERUN,
             SetupStep::Library => LIBRARY,
+            SetupStep::Subsonic => SUBSONIC,
             SetupStep::Mcp => MCP,
             SetupStep::Sources => SOURCES,
             SetupStep::ApiUsers => API_USERS,
@@ -273,7 +281,7 @@ impl PartialEq for SetupContext {
 
 #[cfg(test)]
 mod tests {
-    use super::SetupStep;
+    use super::{ConfigPage, SetupStep};
     use std::collections::BTreeSet;
 
     #[test]
@@ -298,6 +306,33 @@ mod tests {
         assert_eq!(SetupStep::Finish.prev_visible(false), Some(SetupStep::Schedules));
         assert_eq!(SetupStep::Finish.next_visible(true), None);
         assert_eq!(SetupStep::Welcome.prev_visible(false), None);
+    }
+
+    #[test]
+    fn the_subsonic_step_sits_between_library_and_mcp() {
+        assert_eq!(SetupStep::Library.next_visible(false), Some(SetupStep::Subsonic));
+        assert_eq!(SetupStep::Subsonic.prev_visible(false), Some(SetupStep::Library));
+        assert_eq!(SetupStep::Subsonic.next_visible(false), Some(SetupStep::Mcp));
+        assert_eq!(SetupStep::Library.next_visible(true), Some(SetupStep::Subsonic));
+        assert_eq!(SetupStep::Subsonic.next_visible(true), Some(SetupStep::Mcp));
+        assert_eq!(SetupStep::Mcp.prev_visible(false), Some(SetupStep::Subsonic));
+    }
+
+    #[test]
+    fn the_subsonic_step_has_exact_position_keys_and_config_page() {
+        assert_eq!(SetupStep::ORDER.len(), 20);
+        assert_eq!(SetupStep::ALL_VARIANTS.len(), 20);
+        assert_eq!(SetupStep::Library.index(), 12);
+        assert_eq!(SetupStep::Subsonic.index(), 13);
+        assert_eq!(SetupStep::Mcp.index(), 14);
+        assert_eq!(SetupStep::Finish.index(), 19);
+        assert_eq!(SetupStep::Subsonic.as_str(), "subsonic");
+        assert_eq!(SetupStep::Subsonic.title_key(), "SETUP.LABEL.SUBSONIC");
+        assert_eq!(SetupStep::Subsonic.description_key(), "SETUP.DESC.SUBSONIC");
+        assert_eq!(SetupStep::Subsonic.config_page(), Some(ConfigPage::Subsonic));
+        assert_eq!(SetupStep::visible(false).len(), 19);
+        assert_eq!(SetupStep::visible(true).len(), 20);
+        assert!(SetupStep::visible(false).contains(&SetupStep::Subsonic));
     }
 
     #[test]
