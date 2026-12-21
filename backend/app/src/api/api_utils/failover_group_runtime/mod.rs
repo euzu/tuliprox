@@ -120,6 +120,8 @@ pub(crate) struct GroupFailoverDriver {
     pending_output: Option<Bytes>,
     /// Provider allocation of the current member while a shared stream owns it.
     shared_allocation: Option<AllocationId>,
+    /// True once a switch replaced the member the driver started with.
+    has_switched: bool,
 }
 
 impl GroupFailoverDriver {
@@ -152,6 +154,7 @@ impl GroupFailoverDriver {
             underrun: false,
             pending_output: None,
             shared_allocation: None,
+            has_switched: false,
             ctx,
             current,
         }
@@ -195,7 +198,13 @@ impl GroupFailoverDriver {
 
     pub(crate) fn flush_held(&mut self) -> Option<Bytes> {
         self.hold_deadline = None;
-        self.aligner.finish()
+        let now = clock_now();
+        // The first member keeps its held packets without a PAT; a switched member ends without them.
+        if self.has_switched {
+            self.aligner.finish_at(now)
+        } else {
+            self.aligner.finish_first_rap_at(now)
+        }
     }
 
     #[cfg(test)]
@@ -296,6 +305,7 @@ impl GroupFailoverDriver {
     /// Continues on the member a switch opened.
     pub(crate) fn on_switched(&mut self, index: usize) {
         let now = clock_now();
+        self.has_switched = true;
         self.budget.on_switched(index, self.current, now);
         self.current = index;
         self.aligner.begin_member(now);

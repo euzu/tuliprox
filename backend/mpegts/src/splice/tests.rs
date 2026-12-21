@@ -201,6 +201,23 @@ fn first_rap_timeout_without_pat_emits_from_first_packet_on_poll_hold() {
 }
 
 #[test]
+fn repeated_pat_inside_open_pes_still_completes_first_rap_on_continuation() {
+    let now = Instant::now();
+    let mut aligner =
+        TsSpliceAligner::new(1024 * 1024, Duration::from_secs(5), Duration::from_secs(5), Duration::from_secs(1));
+    let sei = [vec![0x06], vec![0x05; 150]].concat();
+    let pes_start = pes(VIDEO_PID, false, false, &[&h264(9), &sei]);
+    let idr_continuation = ts(VIDEO_PID, false, None, &[0x00, 0x00, 0x00, 0x01, 0x65, 0x88, 0x84]);
+    let input = join(&[pat(0), video_pmt(0), pes_start, pat(0), idr_continuation]);
+
+    let out = emitted(aligner.push(input, now));
+    let out = packets(&out);
+    assert_eq!(out.len(), 5);
+    assert_eq!(pid_of(out[0]), 0);
+    assert!(!aligner.is_aligning());
+}
+
+#[test]
 fn sets_discontinuity_only_with_existing_adaptation_field() {
     let now = Instant::now();
     let mut aligner = switched_aligner(0, now);

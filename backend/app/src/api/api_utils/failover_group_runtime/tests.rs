@@ -601,6 +601,16 @@ mod switcher {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn first_member_flush_without_pat_emits_held_packets() {
+        let (_env, mut switcher) = switcher(no_budget()).await;
+        let packet = pcr_packet(0);
+        assert_eq!(switcher.driver.process_chunk(Bytes::from(packet.clone())), None, "PAT-less packet is held");
+
+        assert_eq!(switcher.driver.flush_held(), Some(Bytes::from(packet)), "flush emits the held packet");
+        assert!(!switcher.driver.is_aligning());
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn burst_zero_first_member_holds_until_first_rap() {
         let (_env, mut switcher) = switcher(no_budget()).await;
         assert!(switcher.driver.is_aligning(), "burst 0 still aligns the first member");

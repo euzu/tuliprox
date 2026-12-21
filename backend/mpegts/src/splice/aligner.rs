@@ -344,6 +344,14 @@ impl TsSpliceAligner {
                         }
                     }
                     if !state.pmt_after_last_pat {
+                        // New PES starts stay gated; continuations of an open PES keep scanning.
+                        if view.payload_unit_start() {
+                            if self.programs.video().is_some_and(|(pid, _)| pid == view.pid()) {
+                                state.open_pes = None;
+                            }
+                        } else if let Some(pat) = self.continue_open_pes(state, view) {
+                            start = Some(pat);
+                        }
                         continue;
                     }
                     if self.is_keyframe(view) {
